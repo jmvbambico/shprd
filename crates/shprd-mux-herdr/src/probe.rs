@@ -135,7 +135,7 @@ pub(crate) fn build(version: String, protocol: u32, methods: &[String]) -> Probe
 }
 
 impl HerdrMux {
-    fn socket_path(&self) -> Result<PathBuf, ProbeError> {
+    pub(crate) fn socket_path(&self) -> Result<PathBuf, ProbeError> {
         self.socket
             .clone()
             .or_else(|| std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from))
