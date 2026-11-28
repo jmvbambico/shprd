@@ -30,6 +30,7 @@ use crate::ctx::{CliError, Ctx};
 /// A directory that is not a git repository is left alone: a run there is a
 /// log-only run, which is what the record-only paths and the tests use.
 pub fn start(ctx: &Ctx, args: &RunStartArgs) -> Result<(), CliError> {
+    offer_archive_of_finished_log(ctx, args.yes)?;
     refuse_a_run_in_flight(ctx)?;
     let repo = ctx.root.to_string_lossy().to_string();
     let kind = EventKind::RunStarted {
@@ -76,6 +77,86 @@ fn int_worktree_line(ctx: &Ctx, run: &str, integration: &str) -> Option<String> 
          landing, so you can `git switch {integration}` in your checkout between lands",
         path.display()
     ))
+}
+
+/// Where a finished run's log is kept: `<root>/.shprd/runs/<run-id>.jsonl`.
+fn archive_path(ctx: &Ctx, run_id: &str) -> Result<std::path::PathBuf, CliError> {
+    let plain = !run_id.is_empty()
+        && run_id != "."
+        && run_id != ".."
+        && !run_id.contains(['/', '\\', '\0']);
+    if !plain {
+        return Err(CliError::Invalid(anyhow!(
+            "cannot archive run {run_id:?}: its id is not a plain file name"
+        )));
+    }
+    Ok(ctx
+        .root
+        .join(".shprd")
+        .join("runs")
+        .join(format!("{run_id}.jsonl")))
+}
+
+/// Refuses, before anything is written, when the finished run's archive name is
+/// taken, so a close never ends a run it then cannot archive.
+fn check_archive_free(ctx: &Ctx, run_id: &str) -> Result<(), CliError> {
+    let dest = archive_path(ctx, run_id)?;
+    if dest.exists() {
+        return Err(CliError::Invalid(anyhow!(
+            "refusing to archive run {run_id}: {} already exists\nmove or rename it, then try again",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Moves the finished log to `.shprd/runs/<run-id>.jsonl`, atomically.
+///
+/// The log is hard-linked to its new name (which fails if the name exists, so
+/// nothing is overwritten) and the old name removed: at every instant the log
+/// is whole under one name or both.
+pub fn archive_log(ctx: &Ctx, run_id: &str) -> Result<std::path::PathBuf, CliError> {
+    let dest = archive_path(ctx, run_id)?;
+    let dir = dest
+        .parent()
+        .ok_or_else(|| CliError::other(anyhow!("archive path has no parent")))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|err| CliError::other(anyhow!(err).context("making .shprd/runs")))?;
+    std::fs::hard_link(&ctx.log_path, &dest).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            CliError::Invalid(anyhow!(
+                "refusing to archive run {run_id}: {} already exists",
+                dest.display()
+            ))
+        } else {
+            CliError::other(anyhow!(err).context("archiving the run's log"))
+        }
+    })?;
+    std::fs::remove_file(&ctx.log_path)
+        .map_err(|err| CliError::other(anyhow!(err).context("removing the archived log")))?;
+    Ok(dest)
+}
+
+/// A start on a finished log offers to archive it, so the person types no `mv`.
+fn offer_archive_of_finished_log(ctx: &Ctx, yes: bool) -> Result<(), CliError> {
+    let state = ctx.state()?;
+    let (true, Some(run)) = (state.finished, &state.run) else {
+        return Ok(());
+    };
+    let run_id = run.run_id.clone();
+    check_archive_free(ctx, &run_id)?;
+    let dest = archive_path(ctx, &run_id)?;
+    let question = format!(
+        "run {run_id} has already finished in this repository's log: archive it to {} and \
+         start the new run? [y/N] ",
+        dest.display()
+    );
+    if !confirm::answered(yes, "shprd run start", &question)? {
+        return Ok(());
+    }
+    let dest = archive_log(ctx, &run_id)?;
+    println!("archived run {run_id} to {}", dest.display());
+    Ok(())
 }
 
 /// Refuses to start while this log's run has not ended, naming it and the verbs
@@ -245,13 +326,29 @@ fn ensure_branch(repo: &Path, base: &str, branch: &str) -> Result<bool, CliError
 /// escalation.
 pub fn finish(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>, end: EndRun) -> Result<(), CliError> {
     let state = ctx.state()?;
+    let archive = end.archive;
     let kind = end_kind(&state, end)?;
     ctx.check(&kind)?;
+    // A close that cannot archive must not end the run first.
+    let archive_as = if archive {
+        let id = run_id(&state).to_string();
+        check_archive_free(ctx, &id)?;
+        Some(id)
+    } else {
+        None
+    };
     let watch = watch_pane(ctx);
     spawn::close_at_run_end(mux, ctx, home, watch.as_ref());
     let event = ctx.commit(kind)?;
     print_abandoned(&state, &event);
-    emit(ctx, &event)
+    emit(ctx, &event)?;
+    if let Some(id) = archive_as {
+        let dest = archive_log(ctx, &id)?;
+        if !ctx.json {
+            println!("archived run {id} to {}", dest.display());
+        }
+    }
+    Ok(())
 }
 
 /// `shprd run finish` against the host the human is working in.
@@ -275,7 +372,9 @@ pub fn close_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
         &spawn::real_mux(),
         ctx,
         home,
-        EndRun::finish(false, false).acting_as(confirm::named_actor()),
+        EndRun::finish(false, false)
+            .archiving()
+            .acting_as(confirm::named_actor()),
     )
 }
 
@@ -404,6 +503,8 @@ pub(crate) struct EndRun {
     pub yes: bool,
     /// The command a refusal names, e.g. `shprd run finish --abandon`.
     pub verb: &'static str,
+    /// Move the finished log to `.shprd/runs/<run-id>.jsonl` once it is closed.
+    pub archive: bool,
     /// The actor the environment named, read at the verb's boundary.
     ///
     /// Empty is "nothing was named", which is a human. The constructors leave
@@ -420,8 +521,16 @@ impl EndRun {
             abandon,
             yes,
             verb: FINISH_VERB,
+            archive: false,
             actor: String::new(),
         }
+    }
+
+    /// Also move the finished log to `.shprd/runs/<run-id>.jsonl`.
+    #[must_use]
+    pub const fn archiving(mut self) -> Self {
+        self.archive = true;
+        self
     }
 
     /// The actor the environment named, for the abandon's human check.
@@ -1377,7 +1486,75 @@ mod tests {
             run_id: "r9".to_string(),
             base: "main".to_string(),
             integration: integration.to_string(),
+            yes: true,
         }
+    }
+
+    #[test]
+    fn close_archives_the_log_and_the_next_run_starts_without_a_manual_step() -> Result<()> {
+        let (fixture, ctx, mux) = end_fixture()?;
+        landed_on_the_base(&ctx)?;
+        let id = run_id(&ctx.state().map_err(failed)?).to_string();
+        let end = EndRun::finish(false, false).archiving();
+        finish(&mux, &ctx, Some(fixture.home.path()), end).map_err(failed)?;
+        let archived = fixture
+            .repo
+            .path()
+            .join(".shprd/runs")
+            .join(format!("{id}.jsonl"));
+        assert!(archived.is_file(), "the finished log is archived");
+        assert!(!ctx.log_path.exists(), "the live log is gone");
+        // The archive is a whole log: it still reads as the finished run.
+        let past = shprd_core::log::EventLog::open(&archived).map_err(|e| anyhow!("{e:?}"))?;
+        drop(past);
+        start(&ctx, &start_args("main")).map_err(failed)?;
+        let state = ctx.state().map_err(failed)?;
+        assert!(!state.finished);
+        assert_eq!(run_id(&state), "r9");
+        Ok(())
+    }
+
+    #[test]
+    fn start_on_a_finished_log_archives_it_instead_of_refusing() -> Result<()> {
+        let (fixture, ctx, mux) = end_fixture()?;
+        landed_on_the_base(&ctx)?;
+        let id = run_id(&ctx.state().map_err(failed)?).to_string();
+        finish(&mux, &ctx, Some(fixture.home.path()), EndRun::plain()).map_err(failed)?;
+        start(&ctx, &start_args("main")).map_err(failed)?;
+        assert!(
+            fixture
+                .repo
+                .path()
+                .join(".shprd/runs")
+                .join(format!("{id}.jsonl"))
+                .is_file()
+        );
+        assert_eq!(run_id(&ctx.state().map_err(failed)?), "r9");
+        Ok(())
+    }
+
+    #[test]
+    fn close_refuses_when_the_archive_name_exists_and_ends_nothing() -> Result<()> {
+        let (fixture, ctx, mux) = end_fixture()?;
+        landed_on_the_base(&ctx)?;
+        let id = run_id(&ctx.state().map_err(failed)?).to_string();
+        let runs = fixture.repo.path().join(".shprd/runs");
+        std::fs::create_dir_all(&runs)?;
+        std::fs::write(runs.join(format!("{id}.jsonl")), "keep")?;
+        let end = EndRun::finish(false, false).archiving();
+        let err = finish(&mux, &ctx, Some(fixture.home.path()), end)
+            .err()
+            .context("an existing archive must refuse the close")?;
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(
+            !ctx.state().map_err(failed)?.finished,
+            "the run is not ended"
+        );
+        assert_eq!(
+            std::fs::read_to_string(runs.join(format!("{id}.jsonl")))?,
+            "keep"
+        );
+        Ok(())
     }
 
     #[test]
