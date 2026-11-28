@@ -459,7 +459,7 @@ fn kept_slot(slot: &Mutex<Option<Resolution>>) -> std::sync::MutexGuard<'_, Opti
 /// the desktop when they are not.
 fn open(resolution: &mut Resolution) -> Box<dyn Host> {
     if resolution.kind != HostKind::HerdrDesktop {
-        return Box::new(shprd_mux_herdr::HerdrMux::new());
+        return Box::new(shprd_mux_herdr::HerdrMux::connect());
     }
     match HcHost::connect(endpoint(), window()) {
         Ok(host) => Box::new(host),
@@ -470,7 +470,7 @@ fn open(resolution: &mut Resolution) -> Box<dyn Host> {
             // different things about the same run.
             fell_back_at_open(resolution, &error.to_string());
             eprintln!("warning: {}", resolution.why);
-            Box::new(shprd_mux_herdr::HerdrMux::new())
+            Box::new(shprd_mux_herdr::HerdrMux::connect())
         }
     }
 }

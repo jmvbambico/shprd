@@ -136,6 +136,25 @@ impl Default for HerdrMux {
 }
 
 impl HerdrMux {
+    /// An adapter for the `herdr` on `PATH` that probes the server once, at
+    /// connect, so [`HerdrMux::detected`] knows its version, protocol and
+    /// methods.
+    ///
+    /// The probe is best effort: a server that is down or answers in a shape
+    /// this crate does not know leaves [`HerdrMux::detected`] empty and the
+    /// adapter usable, because the first real verb reports the real problem.
+    pub fn connect() -> Self {
+        Self::new().probed_at_connect()
+    }
+
+    /// Run the connect-time probe on this adapter and keep the adapter either
+    /// way; the result is read back with [`HerdrMux::detected`].
+    pub fn probed_at_connect(self) -> Self {
+        // Ignored on purpose: see `connect`.
+        let _ = self.probe();
+        self
+    }
+
     /// An adapter for a specific `herdr` binary.
     pub fn with_bin(bin: impl Into<PathBuf>) -> Self {
         Self {

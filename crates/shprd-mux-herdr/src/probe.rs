@@ -241,3 +241,20 @@ mod tests {
         assert!(mux.detected().is_none());
     }
 }
+
+#[cfg(test)]
+mod connect_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::HerdrMux;
+
+    #[test]
+    fn connect_probe_on_a_dead_socket_leaves_nothing_detected() {
+        let dir = std::env::temp_dir().join("shprd-probe-dead-socket");
+        let mux = HerdrMux::new()
+            .with_environment(dir.join("none.sock"), &dir)
+            .probed_at_connect();
+        assert!(mux.detected().is_none());
+        assert!(mux.probe().is_err());
+    }
+}
