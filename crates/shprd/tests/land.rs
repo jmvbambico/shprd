@@ -202,6 +202,11 @@ impl Fixture {
 
     /// Starts run `r1`, cut from `main`, integrating on `main`.
     fn start(&self) {
+        self.start_run("r1");
+    }
+
+    /// Starts run `id` on `main`, after letting the checkout go of it.
+    fn start_run(&self, id: &str) {
         // The run lands on `main`, which git lets one worktree hold: the
         // checkout lets go of it first, as `run start` asks of a person.
         self.git(&["switch", "--detach"]);
@@ -209,7 +214,7 @@ impl Fixture {
             "run",
             "start",
             "--run-id",
-            "r1",
+            id,
             "--base",
             "main",
             "--integration",
@@ -1295,6 +1300,25 @@ fn a_dropped_task_stops_blocking_landing_and_is_listed_in_the_pull_request() {
     assert!(
         body.contains("cross-vendor-review: passed"),
         "the dropped task is not an integrated task to review: {body}"
+    );
+}
+
+#[test]
+fn run_close_archives_the_log_and_the_next_run_starts_with_no_manual_step() {
+    // `shprd run close` is exactly what the board's close confirmation runs in
+    // its own process, so this is the board's path too.
+    let fixture = landed();
+    fixture.ok(&["run", "close"]);
+    let archived = fixture.root.join(".shprd/runs/r1.jsonl");
+    assert!(archived.is_file(), "the finished log is archived");
+    assert!(
+        !fixture.root.join(".shprd/events.jsonl").exists(),
+        "the live log is gone"
+    );
+    fixture.start_run("r2");
+    assert!(
+        archived.is_file(),
+        "the archive stays after the next run starts"
     );
 }
 
