@@ -689,7 +689,7 @@ fn tracked_dirty(path: &Path) -> Result<bool, String> {
 }
 
 /// The size of a folder tree in bytes, never following a link.
-fn dir_size(path: &Path) -> u64 {
+pub fn dir_size(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
     };

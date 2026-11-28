@@ -227,6 +227,11 @@ pub(crate) fn worker_with_hub(
         after_write: None,
         hub,
         news,
+        free_space: if record_only() {
+            None
+        } else {
+            Some(shprd_server::disk::df_free_space())
+        },
     })
 }
 
