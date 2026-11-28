@@ -56,9 +56,12 @@ mod adapter;
 mod cli;
 mod events;
 mod panes;
+mod probe;
 mod shell;
 mod tabs;
 mod workspaces;
+
+pub use probe::{Probe, ProbeError};
 
 use std::path::{Path, PathBuf};
 
@@ -79,6 +82,8 @@ pub struct HerdrMux {
     /// where herdr answers `ok`). A refusal is remembered so the capability
     /// flags stop promising something the host will not do.
     refused: std::sync::Mutex<Refused>,
+    /// What [`HerdrMux::probe`] last learned about the server.
+    probed: std::sync::Mutex<Option<Probe>>,
 }
 
 /// Which verbs a host has refused, so the capability flags can say so.
@@ -119,6 +124,7 @@ impl HerdrMux {
             home: None,
             seen: std::sync::Mutex::new(None),
             refused: std::sync::Mutex::new(Refused::default()),
+            probed: std::sync::Mutex::new(None),
         }
     }
 }
