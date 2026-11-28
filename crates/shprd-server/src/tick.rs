@@ -691,15 +691,9 @@ impl Worker {
             &ready,
         );
         // Past runs' worktrees and handed-in tasks' build output are found on
-        // disk, not in the plan; a dirty past worktree is listed, never removed.
+        // disk, not in the plan; a dirty past worktree is kept and reported as a step, never removed.
         if let Some(name) = repo_name.as_deref() {
-            actions.extend(
-                shprd_git::janitor::scan(&self.repo, &layout, name, &state)
-                    .into_iter()
-                    .filter(|action| {
-                        !matches!(action, shprd_git::janitor::Action::KeepDirtyWorktree { .. })
-                    }),
-            );
+            actions.extend(shprd_git::janitor::scan(&self.repo, &layout, name, &state));
         }
         // Another verb holds the lock: leave everything, and the failure record,
         // exactly as they were, and look again next pass.

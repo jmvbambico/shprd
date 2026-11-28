@@ -592,6 +592,7 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
     let resolved_base = worktree::resolve(&base);
     let mut actions = Vec::new();
     let mut past: Vec<PathBuf> = Vec::new();
+    let mut current: Vec<(String, PathBuf)> = Vec::new();
     if let Ok(listing) = Git::new(repo).run(&["worktree", "list", "--porcelain"]) {
         for line in listing.lines() {
             let Some(path) = line.strip_prefix("worktree ") else {
@@ -604,12 +605,18 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
             let rest = rest.to_path_buf();
             let path = base.join(&rest);
             let mut parts = rest.components();
-            let (Some(first), Some(_)) = (parts.next(), parts.next()) else {
+            let Some(first) = parts.next() else {
                 continue;
             };
-            if first.as_os_str().to_str() == Some(run.run_id.as_str())
-                || !worktree::inside_root(&layout.root, &path)
-            {
+            let second = parts.next();
+            if !worktree::inside_root(&layout.root, &path) {
+                continue;
+            }
+            if first.as_os_str().to_str() == Some(run.run_id.as_str()) {
+                // A task worktree of the current run: its build output may go.
+                if let Some(task) = second.and_then(|part| part.as_os_str().to_str()) {
+                    current.push((task.to_string(), path));
+                }
                 continue;
             }
             past.push(path);
@@ -623,26 +630,32 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
         }
     }
     for ((kind, name), record) in &state.resources {
-        let (ResourceKind::Worktree, ResourceStatus::Live, Some(task)) =
+        if let (ResourceKind::Worktree, ResourceStatus::Live, Some(task)) =
             (kind, &record.status, &record.task)
-        else {
-            continue;
-        };
-        let handed_in = state.tasks.get(task).is_some_and(|entry| {
+        {
+            let path = PathBuf::from(name);
+            if worktree::inside_root(&layout.root, &path)
+                && !current.iter().any(|(_, known)| *known == path)
+            {
+                current.push((task.clone(), path));
+            }
+        }
+    }
+    for (task, path) in current {
+        let handed_in = state.tasks.get(&task).is_some_and(|entry| {
             matches!(
                 entry.status,
                 TaskStatus::Reported | TaskStatus::Passed | TaskStatus::Integrated
             )
         });
-        let path = PathBuf::from(name);
-        if !handed_in || !worktree::inside_root(&layout.root, &path) || past.contains(&path) {
+        if !handed_in || past.contains(&path) {
             continue;
         }
         let target = path.join("target");
         let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir());
         if is_dir {
             actions.push(Action::RemoveBuildOutput {
-                task: task.clone(),
+                task,
                 bytes: dir_size(&target),
                 path: target,
             });

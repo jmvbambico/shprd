@@ -724,3 +724,40 @@ fn removes_target_of_a_handed_in_task_and_reports_the_size() {
     assert!(created.path.exists(), "only target/ goes");
     assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
 }
+
+#[test]
+fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let flat = layout.root.join(repo_name(&repo)).join("m11-close");
+    if let Some(parent) = flat.parent() {
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let flat_str = flat.to_string_lossy().into_owned();
+    repo.git(&["worktree", "add", "--detach", &flat_str, "main"]);
+    let current = create_in(&repo, "cur", "T3");
+    let target = current.path.join("target");
+    std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("out"), vec![0u8; 512]).unwrap_or_else(|e| panic!("{e}"));
+
+    // The ledger holds the run and task but no worktree resource: found on disk.
+    let mut events = integrated_run("cur", "T3", &current.branch, &current.path, 1_000);
+    events.retain(|e| !matches!(e.kind, EventKind::Resource { .. }));
+    let state = fold(&events);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    assert!(
+        actions.contains(&Action::RemovePastWorktree { path: flat.clone() }),
+        "{actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::RemoveBuildOutput { path, .. } if *path == target)),
+        "{actions:?}"
+    );
+    for outcome in janitor::execute(&repo.path, &layout, &actions) {
+        assert!(outcome.result.is_ok(), "{outcome:?}");
+    }
+    assert!(!flat.exists());
+    assert!(!target.exists());
+}
