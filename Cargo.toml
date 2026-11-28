@@ -9,6 +9,7 @@ members = [
     "crates/shprd-mux",
     "crates/shprd-mux-herdr",
     "crates/shprd-mux-hc",
+    "crates/shprd-api",
     "crates/shprd-server",
     "crates/shprd-remote",
     "crates/shprd",
