@@ -1,5 +1,6 @@
 //! The herdr TUI plugin manifest parses and declares what the task requires.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::path::PathBuf;
 
 fn manifest() -> toml::Table {
