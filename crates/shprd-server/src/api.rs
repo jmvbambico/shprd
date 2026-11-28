@@ -846,6 +846,16 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
         blocking(move || crate::snapshot::auto_landing(&repo, home.as_deref(), &folded)).await?
     };
     crate::snapshot::apply_landing(&mut snapshot, &landing);
+    // The integration pull request leaves once merged or closed on the forge.
+    if snapshot.integration_pr.is_some() {
+        let repo = state.repo.clone();
+        snapshot = blocking(move || {
+            let forge = shprd_git::forge::GhForge::new(&repo);
+            crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &forge);
+            snapshot
+        })
+        .await?;
+    }
     // The host is asked off the runtime: a host call blocks on its own.
     let live = state.live.clone();
     let repo = state.repo.clone();

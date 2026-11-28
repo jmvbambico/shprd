@@ -176,7 +176,9 @@ export function tabRows(space, panes, state, coordinator = null, icons = {}) {
     const named = parseTabName(tab?.name);
     const shape = tabState(tab, panes, state);
     const task = taskOf(state, named.task);
-    const program = tabProgram(panes, tab?.id) ?? taskTabProgram(panes, tab?.id, state, icons);
+    // A task's tab wears its harness's icon (`taskTabProgram`) before anything its panes
+    // report: the chat pane reports a program of its own with no icon, which used to win.
+    const program = taskTabProgram(panes, tab?.id, state, icons) ?? tabProgram(panes, tab?.id);
     // The coordinator's tab is its role's, not the repository's: the role's display
     // name from the settings, and the icon of the harness the role runs now.
     const mine = shprdCoordinatorTab(tab);

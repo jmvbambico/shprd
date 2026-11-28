@@ -73,26 +73,29 @@ Verified 2026-10-27:
 
 ## tuios speaks herdr
 
-tuios v0.10.1 contains a deliberate herdr compatibility layer (tracked against
-herdr 0.9.3):
+tuios v0.13.3 (current, 2026-11-28) contains a deliberate herdr compatibility
+layer (tracked against herdr 0.9.5):
 
 - **Plugins.** It parses `herdr-plugin.toml` and runs startup, actions, events,
   panes and link handlers (`internal/herdrplugin/`). Its daemon answers
-  `plugin.*` requests (`internal/session/herdr_plugins.go:24-38`).
+  `plugin.*` requests (`internal/session/herdr_plugins.go`).
 - **Socket.** It serves a herdr-compatible socket with about 60 herdr methods
   (`session.snapshot`, `pane.split/read/send_text/send_keys`, `agent.*`,
   `worktree.*`, `events.wait`) and answers `unsupported` for the rest
-  (`internal/session/herdr_api.go:254-319`).
+  (`internal/session/herdr_api.go`).
 - **CLI shim.** `HERDR_BIN_PATH` points at a `herdr` → tuios link
   (`internal/herdrcli/`).
-- **One condition.** `HERDR_ENV`, `HERDR_SOCKET_PATH` and `HERDR_PANE_ID` are
-  injected only into panes running a known agent harness, or into every pane
-  with `[agents] herdr_protocol = "always"` (`internal/config/agents.go:71-75`).
+- **One condition.** `HERDR_ENV`, `HERDR_SOCKET_PATH` and `HERDR_PANE_ID` go
+  into every pane by default, which is `[agents] herdr_protocol = "always"`;
+  `"agents"` tells only panes that start a known agent harness directly, and
+  `"off"` tells none (`internal/config/agents.go`). A pane told about the socket
+  then reads as a herdr pane to anything that checks `HERDR_ENV`.
 
 Consequences:
 
-- **herdr-mobile-relay may run on tuios** with `herdr_protocol = "always"`.
-  Whether every method the relay needs is supported still needs checking.
+- **herdr-mobile-relay may run on tuios** because every pane is told about the
+  socket by default. Whether every method the relay needs is supported still
+  needs checking. That is planned after M12, since M12 is herdr TUI only.
 - **The herdr adapter may work on tuios through this layer.** M8 starts by
   running shprd's herdr adapter against it, then adds the tuios-native extras
   (pane grants, `ask-human`, resumable events).

@@ -115,6 +115,7 @@ from the web app and its login, and is not part of M11.
 tuios has its own remote surfaces: `tuios-web`, SSH server mode, `hosts`, and
 `register-push`. Their pairing and auth model is unverified, and the web app's
 login does not cover them. **herdr-mobile-relay may also run on tuios**, since
-tuios hosts herdr plugins and serves a herdr-compatible socket when
-`[agents] herdr_protocol = "always"` is set (see
-[Multiplexers](multiplexers.md#tuios-speaks-herdr)). That gets tested in M12.
+tuios hosts herdr plugins and serves a herdr-compatible socket, which every pane
+is told about by default (see
+[Multiplexers](multiplexers.md#tuios-speaks-herdr)). That gets tested after M12,
+since M12 is herdr TUI only.

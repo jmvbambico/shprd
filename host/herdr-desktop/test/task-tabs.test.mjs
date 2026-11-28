@@ -139,6 +139,10 @@ test("the tab wears the icon of the harness on the task: the worker's while work
 
   const working = structuredClone(STATE);
   assert.equal(iconOf(working).icon, "claude.svg");
+  // The chat pane reports a program of its own with no icon: it must not hide the harness's.
+  herdr.setPanes([{ pane: "p-tab-t", mod: "shprd-chat", tab: "tab-t", props: { space: "T1" }, program: { name: "shprd-chat", icon: null } }]);
+  assert.equal(iconOf(working).icon, "claude.svg", "a program with no icon does not win");
+  showTab("T1");
   assert.equal(iconOf(working).label, "T1");
 
   const review = structuredClone(STATE);

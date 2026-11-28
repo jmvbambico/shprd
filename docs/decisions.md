@@ -135,3 +135,12 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   reviewer is pi on GLM. This replaces the Shepherdr coordinator.
 - **When shprd misbehaves while coordinating, that is planned as a task.** It is
   not worked around.
+
+## 2026-11-28
+
+- **M12 is herdr TUI only.** tuios moves to a later milestone, by the person's
+  decision; the terminal host work is not split across two multiplexers at once.
+  See [plan.md](plan.md#m12--herdr-tui).
+- **The API types get their own crate.** `shprd-api` holds the DTOs, actions and
+  ts-rs bindings, so `shprd-tui` and the web app read one shape instead of
+  reaching into the service.

@@ -32,6 +32,15 @@ pub struct Pr {
     pub head: String,
 }
 
+/// Where a branch's newest pull request stands, open, merged or closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrLook {
+    /// The URL a human opens to read it.
+    pub url: String,
+    /// True while the forge still has it open.
+    pub open: bool,
+}
+
 /// What the forge says about a pull request right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrStatus {
@@ -92,6 +101,16 @@ pub trait Forge {
     ///
     /// Fails when the forge cannot be asked.
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError>;
+
+    /// The newest pull request whose head is `head`, open, merged or closed, or
+    /// `None` when there never was one (or the forge cannot say).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn newest(&self, _head: &str) -> Result<Option<PrLook>, ForgeError> {
+        Ok(None)
+    }
 
     /// Opens a pull request from `head` into `base`, with `title` and the body
     /// read from `body_file`.
@@ -379,6 +398,31 @@ impl GhForge {
 }
 
 impl Forge for GhForge {
+    fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "list".to_string(),
+            "--head".to_string(),
+            head.to_string(),
+            "--state".to_string(),
+            "all".to_string(),
+            "--limit".to_string(),
+            "1".to_string(),
+            "--json".to_string(),
+            "url,state".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value = self.parse(&text, "pr list")?;
+        let Some(found) = value.as_array().and_then(|rows| rows.first()) else {
+            return Ok(None);
+        };
+        let open = matches!(found.get("state"), Some(Value::String(state)) if state == "OPEN");
+        Ok(Some(PrLook {
+            url: self.text(found, "url")?,
+            open,
+        }))
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         let args = vec![
             "pr".to_string(),

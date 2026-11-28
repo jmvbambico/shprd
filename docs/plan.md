@@ -38,6 +38,7 @@ crates/
   shprd-mux-hc/     Herdr desktop through herdr-core (`hc`)
   shprd-remote/     the web login, sessions, gate and tunnels (M11)
   shprd-server/     the service: HTTP + WebSocket API, auth, event hub, tick loop
+  shprd-api/        the API types every client reads: DTOs, actions, ts-rs bindings (M12)
   shprd/            the binary: clap CLI, wiring
 data/
   harness/*.toml    one file per agent CLI
@@ -227,8 +228,8 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
   (Cloudflare, ngrok, tunnl.gg, Tailscale) with a password login, and the
   engine's guarantees (ledger, engine-recorded review, integration gate).
 - **Herdr desktop first, then the terminal hosts.** Herdr desktop gets a
-  layout plus thin JS mods. herdr TUI gets a plugin, and tuios installs the same
-  plugin (`tuios plugins install`, with `[herdr] manifest`). rex is planned
+  layout plus thin JS mods. herdr TUI gets a plugin; tuios is planned for a
+  milestone after M12 (the person's decision, 2026-11-28). rex is planned
   later.
 - **One Rust service, many thin UIs.** `shprd serve` holds all logic. The
   desktop mods, the TypeScript web app and the terminal panels are clients; the
@@ -237,7 +238,7 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
 
 ```
 M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr desktop ─┬─► M11 web + remote ─┐
-                                                                                └─► M12 herdr TUI + tuios ┴─► M13 release ─► (later) rex
+                                                                              └─► M12 herdr TUI ────┴─► M13 release ─► (later) rex
 ```
 
 ### Workspace changes
@@ -247,10 +248,11 @@ M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr
 | `shprd-core`, `shprd-git`, `shprd-views`, `shprd-watch` | keep |
 | `shprd-roster` | becomes `shprd-agents`: Shepherdr-style roles plus custom roles, one adapter per agent CLI; detection, models, quota and launch env stay |
 | `shprd-mux` | moves from tabs to Shepherdr's space-per-task model; `naming.rs` goes |
-| `shprd-mux-herdr` | kept for the herdr TUI and tuios port; `keys.rs` goes (the plugin manifest declares keys); detects host capabilities at connect |
+| `shprd-mux-herdr` | kept for the herdr TUI and tuios port; `keys.rs` goes (herdr binds keys in the user's `config.toml`); detects host capabilities at connect |
 | `shprd-mux-hc` | **new**: Herdr desktop through herdr-core (`hc`) |
 | `shprd-server` | **new**: axum HTTP + WebSocket API, login, tunnels, embedded web app |
-| `shprd-tui` | emptied now; rebuilt in M12 as terminal versions of the desktop panels |
+| `shprd-api` | **new** (M12): the API types a client needs — DTOs, actions and the ts-rs bindings — so the web app and `shprd-tui` share one shape |
+| `shprd-tui` | emptied now; rebuilt in M12 as a herdr TUI client (Tasks+Graph, chat, needs-you/accept, Settings) |
 | `shprd-mux-tuios` | deleted: tuios speaks the herdr protocol |
 | `shprd` | `up`, `launch`, `keys` deleted (tab-per-agent); `spawn` loses its tab handling; the other verbs stay and the service calls them |
 | `web/` | **new**: Vite + React 19 + TypeScript, types generated from Rust with ts-rs |
@@ -259,7 +261,8 @@ M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr
 Stack as built through M11: tokio, axum, tower-http, ts-rs, rust-embed, argon2,
 qrcode, tracing on the Rust side (the rate limits are shprd's own, in
 `shprd-remote`); Vite, React 19, xterm.js, marked + DOMPurify and Vitest on the
-web side. ratatui + crossterm for `shprd-tui` is still the M12 plan.
+web side. ratatui + crossterm for `shprd-tui` is still the M12 plan, and the
+API types move to `shprd-api` so the terminal panels read the same shapes.
 
 ---
 
@@ -526,14 +529,18 @@ Known gaps:
 
 ---
 
-## M12 · herdr TUI and tuios
+## M12 · herdr TUI
 
-`plugin/herdr-plugin.toml` (actions, panes, events) and
-`plugin/tuios-plugin.toml`; `shprd-tui` panels that mirror the desktop mods as
-closely as a terminal allows; capability checks in `shprd-mux-herdr` with a
-polling fallback where tuios lacks `terminal.attach`.
+Herdr TUI only. tuios moves to a later milestone by the person's decision.
 
-**Gate:** the M10 flow passes on herdr TUI and on tuios.
+`plugin/herdr-plugin.toml` (actions, panes, events); `shprd-tui` panels that
+mirror the desktop mods as closely as a terminal allows: Tasks+Graph, chat,
+needs-you and accept, and Settings; the API types in a new crate, `shprd-api`,
+shared with the web app; capability checks in `shprd-mux-herdr`, with socket
+events and snapshot polling as the fallback where the host lacks an event
+stream.
+
+**Gate:** the M10 flow passes on herdr TUI.
 
 ---
 

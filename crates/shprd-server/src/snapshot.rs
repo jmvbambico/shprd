@@ -97,7 +97,86 @@ fn integration_pr(state: &RunState) -> Option<IntegrationPrDto> {
         base: run.base_branch.clone(),
         branch: run.integration_branch.clone(),
         landed: u32::try_from(landed).unwrap_or(u32::MAX),
+        url: None,
     })
+}
+
+/// How long a forge answer about the integration pull request is believed.
+const PR_LOOK_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What the repository and the forge say about the integration pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrVerdict {
+    /// Merged or closed, or the branch has nothing left to merge: no entry.
+    Gone,
+    /// Still to review, with its forge URL when the forge has one.
+    Open(Option<String>),
+}
+
+/// Whether `branch` carries anything `base` lacks, by git alone; `None` when
+/// either side is unknown here.
+fn has_unmerged(repo: &std::path::Path, base: &str, branch: &str) -> Option<bool> {
+    let git = shprd_git::git::Git::new(repo);
+    let first = |names: [String; 2]| names.into_iter().find(|n| git.rev_parse(n).is_ok());
+    let base = first([format!("origin/{base}"), base.to_string()])?;
+    let branch = first([branch.to_string(), format!("origin/{branch}")])?;
+    let count = git
+        .run(&["rev-list", "--count", &format!("{base}..{branch}")])
+        .ok()?;
+    Some(count.trim() != "0")
+}
+
+/// Judges the integration pull request: gone once the forge reports it merged or
+/// closed, or when the branch has nothing left to merge; otherwise open.
+pub(crate) fn judge_integration_pr(
+    repo: &std::path::Path,
+    base: &str,
+    branch: &str,
+    forge: &dyn shprd_git::forge::Forge,
+) -> PrVerdict {
+    if has_unmerged(repo, base, branch) == Some(false) {
+        return PrVerdict::Gone;
+    }
+    match forge.newest(branch) {
+        Ok(Some(look)) if look.open => PrVerdict::Open(Some(look.url)),
+        Ok(Some(_)) => PrVerdict::Gone,
+        Ok(None) | Err(_) => PrVerdict::Open(None),
+    }
+}
+
+/// Settles the snapshot's integration pull request against the repository and
+/// the forge (answers are kept for [`PR_LOOK_TTL`]), so a merged or closed pull
+/// request never shows and a restart reads the same truth from them.
+pub(crate) fn settle_integration_pr(
+    snapshot: &mut SnapshotDto,
+    repo: &std::path::Path,
+    forge: &dyn shprd_git::forge::Forge,
+) {
+    type Key = (std::path::PathBuf, String, String);
+    static CACHE: std::sync::Mutex<Vec<(Key, std::time::Instant, PrVerdict)>> =
+        std::sync::Mutex::new(Vec::new());
+    let Some(pr) = snapshot.integration_pr.as_mut() else {
+        return;
+    };
+    let key: Key = (repo.to_path_buf(), pr.base.clone(), pr.branch.clone());
+    let cached = CACHE.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|(k, at, _)| *k == key && at.elapsed() < PR_LOOK_TTL)
+            .map(|(_, _, verdict)| verdict.clone())
+    });
+    let verdict = cached.unwrap_or_else(|| {
+        let verdict = judge_integration_pr(repo, &pr.base, &pr.branch, forge);
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.retain(|(k, _, _)| *k != key);
+            cache.push((key, std::time::Instant::now(), verdict.clone()));
+        }
+        verdict
+    });
+    match verdict {
+        PrVerdict::Gone => snapshot.integration_pr = None,
+        PrVerdict::Open(url) => pr.url = url,
+    }
 }
 
 /// The tasks the engine will land by itself, once they are Ready: the merge
@@ -379,7 +458,7 @@ fn report(report: &shprd_core::state::Report) -> ReportDto {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{RunState, snapshot};
+    use super::{PrVerdict, RunState, judge_integration_pr, snapshot};
     use crate::dto::{DerivedStatusDto, NeedKindDto, TaskStatusDto};
     use shprd_core::ask::AskKind;
     use shprd_core::event::{Actor, Event, EventKind};
@@ -1074,6 +1153,112 @@ mod tests {
             });
         }
         RunState::fold(&events).expect("the fixture log folds")
+    }
+
+    struct FakeForge(Option<shprd_git::forge::PrLook>);
+
+    impl shprd_git::forge::Forge for FakeForge {
+        fn find_open(
+            &self,
+            _head: &str,
+        ) -> Result<Option<shprd_git::forge::Pr>, shprd_git::forge::ForgeError> {
+            Ok(None)
+        }
+        fn create(
+            &self,
+            _base: &str,
+            _head: &str,
+            _title: &str,
+            _body_file: &std::path::Path,
+        ) -> Result<shprd_git::forge::Pr, shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn edit_body(
+            &self,
+            _n: u64,
+            _f: &std::path::Path,
+        ) -> Result<(), shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn status(
+            &self,
+            _n: u64,
+        ) -> Result<shprd_git::forge::PrStatus, shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn merge(&self, _n: u64, _s: &str) -> Result<(), shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn newest(
+            &self,
+            _head: &str,
+        ) -> Result<Option<shprd_git::forge::PrLook>, shprd_git::forge::ForgeError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_integration_pr_leaves_once_merged_closed_or_empty() {
+        use shprd_git::forge::PrLook;
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "a",
+            ],
+            vec!["checkout", "-q", "-b", "integration/x"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "b",
+            ],
+        ] {
+            git.run(&args).expect("git");
+        }
+        let open = FakeForge(Some(PrLook {
+            url: "https://forge/pr/1".into(),
+            open: true,
+        }));
+        let closed = FakeForge(Some(PrLook {
+            url: "https://forge/pr/1".into(),
+            open: false,
+        }));
+        let none = FakeForge(None);
+        let judge = |f: &FakeForge| judge_integration_pr(dir.path(), "main", "integration/x", f);
+        assert_eq!(
+            judge(&open),
+            PrVerdict::Open(Some("https://forge/pr/1".into()))
+        );
+        assert_eq!(
+            judge(&closed),
+            PrVerdict::Gone,
+            "merged or closed on the forge"
+        );
+        assert_eq!(
+            judge(&none),
+            PrVerdict::Open(None),
+            "no forge word keeps it"
+        );
+        // Once main has everything the branch has, there is nothing to merge.
+        git.run(&["checkout", "-q", "main"]).expect("git");
+        git.run(&["merge", "-q", "--ff-only", "integration/x"])
+            .expect("git");
+        assert_eq!(judge(&open), PrVerdict::Gone, "nothing left to merge");
     }
 
     #[test]
