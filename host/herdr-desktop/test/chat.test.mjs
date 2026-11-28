@@ -32,6 +32,8 @@ import {
   markdownOf,
   messageKey,
   paneChat,
+  taskOfTab,
+  taskTerminal,
   safeLink,
   spaceOf,
   spaceOfTab,
