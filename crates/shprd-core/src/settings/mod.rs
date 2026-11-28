@@ -2188,6 +2188,18 @@ impl Release {
             _ => base,
         }
     }
+
+    /// The checks that must pass: the setting when it names any, else the ones
+    /// the forge marks required, else every check the pull request has.
+    pub fn required_checks(&self, forge_required: &[String], all: &[String]) -> Vec<String> {
+        if !self.checks.is_empty() {
+            self.checks.clone()
+        } else if !forge_required.is_empty() {
+            forge_required.to_vec()
+        } else {
+            all.to_vec()
+        }
+    }
 }
 
 /// How a release branch is brought up to date with its target.

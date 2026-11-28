@@ -1404,3 +1404,19 @@ fn worktree_files_are_per_repo_text_and_empty_by_default() {
     let key = Key::parse("tasks.worktree_files").expect("the key parses");
     assert_eq!(key.kind(), Kind::Text);
 }
+
+#[test]
+fn release_checks_fall_back_to_forge_required_then_all() {
+    let names = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let all = names(&["fmt", "lint", "test"]);
+    let required = names(&["test"]);
+    let mut release = Release {
+        target: String::new(),
+        sync: SyncStrategy::Merge,
+        checks: Vec::new(),
+    };
+    assert_eq!(release.required_checks(&required, &all), required);
+    assert_eq!(release.required_checks(&[], &all), all);
+    release.checks = names(&["fmt"]);
+    assert_eq!(release.required_checks(&required, &all), names(&["fmt"]));
+}
