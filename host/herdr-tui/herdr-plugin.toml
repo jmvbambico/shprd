@@ -1,0 +1,79 @@
+# herdr-plugin.toml: the shprd plugin for the herdr TUI (tuios installs the
+# same folder). Keys are not declared here: herdr binds them in the person's
+# own config.toml, e.g.
+#   [[keys.command]]
+#   key = "prefix+t"
+#   type = "plugin_action"
+#   command = "shprd.open-tasks"
+# `shprd` must be on PATH. Commands run without a shell, in the plugin folder;
+# herdr injects the workspace, tab and pane ids into the environment.
+
+id = "shprd"
+name = "shprd"
+version = "0.1.0"
+description = "Orchestrate coding agents from herdr: tasks, chat, asks and settings as panes."
+min_herdr_version = "0.9.0"
+platforms = ["linux", "macos"]
+
+# The four panes. Each runs the shprd TUI on one view.
+[[panes]]
+id = "tasks"
+title = "shprd: Tasks"
+placement = "split"
+command = ["shprd", "tui", "tasks"]
+
+[[panes]]
+id = "chat"
+title = "shprd: Chat"
+placement = "split"
+command = ["shprd", "tui", "chat"]
+
+[[panes]]
+id = "asks"
+title = "shprd: Asks"
+placement = "split"
+command = ["shprd", "tui", "asks"]
+
+[[panes]]
+id = "settings"
+title = "shprd: Settings"
+placement = "zoomed"
+command = ["shprd", "tui", "settings"]
+
+# One action per pane, opened through herdr by entrypoint id.
+[[actions]]
+id = "open-tasks"
+title = "shprd: Open Tasks"
+description = "Open the shprd task board in a pane."
+contexts = ["workspace"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "shprd", "--entrypoint", "tasks"]
+
+[[actions]]
+id = "open-chat"
+title = "shprd: Open Chat"
+description = "Open the shprd chat in a pane."
+contexts = ["workspace"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "shprd", "--entrypoint", "chat"]
+
+[[actions]]
+id = "open-asks"
+title = "shprd: Open Asks"
+description = "Open the questions agents are waiting on."
+contexts = ["workspace"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "shprd", "--entrypoint", "asks"]
+
+[[actions]]
+id = "open-settings"
+title = "shprd: Open Settings"
+description = "Open the shprd settings."
+contexts = ["workspace"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "shprd", "--entrypoint", "settings"]
+
+# Events: herdr tells shprd what happened; shprd reads HERDR_PLUGIN_EVENT_JSON.
+[[events]]
+on = "pane.closed"
+command = ["shprd", "host", "event", "pane-closed"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["shprd", "host", "event", "agent-status"]
