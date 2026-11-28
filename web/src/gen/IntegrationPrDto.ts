@@ -15,4 +15,8 @@ branch: string,
 /**
  * How many tasks landed on it.
  */
-landed: number, };
+landed: number, 
+/**
+ * The pull request's forge URL, when the forge has one open for it.
+ */
+url?: string, };

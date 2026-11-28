@@ -1733,7 +1733,7 @@ test("the Drop dialog never draws two Drop task controls, and Enter, Esc and a b
 
 // --- "For you" holds only what is the person's (m11-close T6) -----------------------------
 
-import { counts as boardCounts, forYou, integrationRow, rowActions as boardRowActions } from "../mods/lib/board.js";
+import { counts as boardCounts, forYou, integrationRow, integrationUrl, rowActions as boardRowActions } from "../mods/lib/board.js";
 import { panelButtons as stripButtons } from "../mods/lib/tabstrip.js";
 
 const COORD = {
@@ -1791,7 +1791,10 @@ test("the integration pull request is the one card For you adds once every task 
   const state = { ...COORD, tasks: [], integration_pr: { base: "main", branch: "integration/m11", landed: 3 } };
   const row = integrationRow(state);
   assert.equal(row.synthetic, "integration_pr");
-  assert.match(row.title, /main/);
+  assert.match(row.title, /from integration\/m11 into main/, "names its real source and target");
+  assert.equal(integrationUrl(row), null, "no forge URL: it opens nothing");
+  const withUrl = integrationRow({ ...state, integration_pr: { ...state.integration_pr, url: "https://github.com/o/r/pull/9" } });
+  assert.equal(integrationUrl(withUrl), "https://github.com/o/r/pull/9", "a click opens the pull request");
   assert.equal(boardCounts(state).needs, 1);
   const you = listView(state, {}).groups.find((g) => g.key === "you");
   assert.equal(you.tasks[0].id, "PR");
