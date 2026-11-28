@@ -44,6 +44,7 @@ import {
   secondLine,
   taskIds,
   forYou,
+  integrationUrl,
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
@@ -332,10 +333,11 @@ export default class Tasks extends View {
    * keeping a copy that a reload can lose.
    */
   open(task, view = "chat") {
-    // The integration pull request is no task: it opens the coordinator's chat.
+    // The integration pull request is no task: it opens the pull request on the
+    // forge, and with no URL known opens nothing (never an empty thread).
     if (task?.synthetic) {
-      openThread({ task: null, title: "" }, view);
-      this.cx.notify();
+      const url = integrationUrl(task);
+      if (url !== null) this.cx.open_url(url);
       return;
     }
     openThread({ task: task?.id ?? null, title: task?.title ?? "" }, view);

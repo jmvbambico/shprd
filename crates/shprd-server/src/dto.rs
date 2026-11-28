@@ -849,6 +849,10 @@ pub struct IntegrationPrDto {
     pub branch: String,
     /// How many tasks landed on it.
     pub landed: u32,
+    /// The pull request's forge URL, when the forge has one open for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
 }
 
 /// One space of the sidebar's tree: a repository.
