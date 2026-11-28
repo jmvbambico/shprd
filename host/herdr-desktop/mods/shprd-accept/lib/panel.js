@@ -486,31 +486,40 @@ export const TASK_TABS_KEY = "shprd.task-tabs";
 /** The mod a task's tab shows, and the name of the tab's title: the task id. */
 const TASK_CHAT_MOD = "shprd-chat";
 
+/** The tabs of every space, with the space's id, as the window lists them. */
+function allTabs() {
+  return (spaces() ?? []).flatMap((space) => (space?.tabs ?? []).map((tab) => ({ ...tab, space: space.id })));
+}
+
+/** Whether a tab is the one shprd made for a space's coordinator. */
+const isCoordinatorTab = (tab) => /(^|\/)shprd-coordinator(-|$)/.test(String(tab?.id ?? ""));
+
 /**
- * The tab that already shows a task's chat, or null.
+ * The tab that is a task's tab, or null.
  *
- * **What it keys on.** `panes()` exposes a mod pane's `props`, so a tab is the
- * pane whose mod is `shprd-chat` and whose props are `{space: <task id>}`; its
- * `tab` is the tab id. The shared table `shprd.task-tabs` is the fallback for the
- * moment between `tab.new` and the pane list catching up (a quick second click),
- * and counts only while that tab id is still one of Herdr's.
+ * **What it keys on.** The tab's name: `openTaskChat` titles the tab with the task id, and the
+ * name holds whichever view the tab is on. It never reads a pane's `props`: the app's `panes()`
+ * lists a mod pane with none, so a lookup on them found no tab and every click made another
+ * (SHP-25). The shared table `shprd.task-tabs` is the fallback for the moment between `tab.new`
+ * and the list catching up (a quick second click), and counts only while that tab id is still
+ * one of the window's.
  */
 export function taskTabOf(taskId) {
   if (!taskId) return null;
-  const pane = (panes() ?? []).find((p) => p?.mod === TASK_CHAT_MOD && p?.props?.space === taskId && p?.tab);
-  if (pane) return pane.tab;
+  const tabs = allTabs();
+  const named = tabs.find((tab) => !isCoordinatorTab(tab) && String(tab?.name ?? "").trim() === taskId);
+  if (named) return named.id;
   const remembered = (shared(TASK_TABS_KEY) ?? {})[taskId];
-  const alive = (spaces() ?? []).some((space) => (space?.tabs ?? []).some((tab) => tab?.id === remembered));
-  return remembered && alive ? remembered : null;
+  return remembered && tabs.some((tab) => tab?.id === remembered) ? remembered : null;
 }
 
-/** The task whose chat tab is the shown one, or null: the row or node to draw selected. */
+/** The task whose tab is the shown one, or null: the row or node to draw selected. */
 export function activeTaskId() {
   const space = (spaces() ?? []).find((entry) => entry?.active);
   const tab = (space?.tabs ?? []).find((entry) => entry?.active);
-  if (!tab) return null;
-  const pane = (panes() ?? []).find((p) => p?.mod === TASK_CHAT_MOD && p?.tab === tab.id && p?.props?.space && p.props.space !== "coordinator");
-  return pane?.props?.space ?? null;
+  if (!tab || isCoordinatorTab(tab)) return null;
+  const name = String(tab.name ?? "").trim();
+  return name !== "" && !name.includes("·") ? name : null;
 }
 
 /**
@@ -580,9 +589,12 @@ export function endedTabs(tasks, tabs, activeTab, known = []) {
  */
 export function sweepTaskTabs(state, { startup = false } = {}) {
   if (!Array.isArray(state?.tasks)) return [];
+  // Only a tab showing the chat closes: in its Terminal view it holds the agent's own terminal,
+  // and closing that tab would end the agent.
+  const names = new Map(allTabs().map((tab) => [tab.id, isCoordinatorTab(tab) ? "" : String(tab.name ?? "").trim()]));
   const tabs = (panes() ?? [])
-    .filter((p) => p?.mod === TASK_CHAT_MOD && p?.tab && p?.props?.space && p.props.space !== "coordinator")
-    .map((p) => ({ tab: p.tab, task: p.props.space }));
+    .filter((p) => p?.mod === TASK_CHAT_MOD && p?.tab && names.get(p.tab))
+    .map((p) => ({ tab: p.tab, task: names.get(p.tab) }));
   const space = (spaces() ?? []).find((entry) => entry?.active);
   const activeTab = (space?.tabs ?? []).find((entry) => entry?.active)?.id ?? null;
   const known = Object.keys(shared(TASK_TABS_KEY) ?? {});
