@@ -637,3 +637,90 @@ fn a_dropped_final_attempt_is_archived_under_its_own_ref_and_cleaned_up() {
         "the dropped attempt's branch must be gone, not stranded"
     );
 }
+
+/// The repo's directory name, as `worktree::create` and the janitor's scan use.
+fn repo_name(repo: &Repo) -> String {
+    match repo.path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => panic!("repo path has a name"),
+    }
+}
+
+fn create_in(repo: &Repo, run: &str, task: &str) -> worktree::Worktree {
+    match worktree::create(&repo.path, &repo.layout(), run, task, "main") {
+        Ok(created) => created,
+        Err(err) => panic!("create must succeed: {err}"),
+    }
+}
+
+#[test]
+fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let clean = create_in(&repo, "old", "T1");
+    let dirty = create_in(&repo, "old", "T2");
+    let current = create_in(&repo, "cur", "T3");
+    repo.write("README.md", "x");
+    support::git_in(&dirty.path, &["ls-files"]);
+    // A tracked file changed in the dirty worktree.
+    let tracked = support::git_in(&dirty.path, &["ls-files"]);
+    let first = tracked.lines().next().unwrap_or("README.md").to_string();
+    std::fs::write(dirty.path.join(&first), "changed\n").unwrap_or_else(|e| panic!("{e}"));
+    // Spent untracked output in the clean one does not block removal.
+    std::fs::write(clean.path.join("junk.txt"), "x").unwrap_or_else(|e| panic!("{e}"));
+
+    let events = integrated_run("cur", "T3", &current.branch, &current.path, 1_000);
+    let state = fold(&events);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    assert!(
+        actions.contains(&Action::RemovePastWorktree {
+            path: clean.path.clone()
+        }),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&Action::KeepDirtyWorktree {
+            path: dirty.path.clone()
+        }),
+        "{actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::RemovePastWorktree { path } if *path == current.path)),
+        "the current run is never a past run: {actions:?}"
+    );
+
+    for outcome in janitor::execute(&repo.path, &layout, &actions) {
+        assert!(outcome.result.is_ok(), "{outcome:?}");
+    }
+    assert!(!clean.path.exists());
+    assert!(dirty.path.exists(), "a dirty worktree is never removed");
+    assert!(current.path.exists());
+    assert!(
+        !repo.git(&["branch", "--list", &clean.branch]).is_empty(),
+        "the branch stays"
+    );
+}
+
+#[test]
+fn removes_target_of_a_handed_in_task_and_reports_the_size() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let created = create_in(&repo, "cur", "T1");
+    let target = created.path.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("debug/out"), vec![0u8; 2048]).unwrap_or_else(|e| panic!("{e}"));
+
+    let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
+    let state = fold(&events);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert!(actions[0].describe().contains("2.0 KB"), "{actions:?}");
+
+    let outcomes = janitor::execute(&repo.path, &layout, &actions);
+    assert_eq!(janitor::freed_bytes(&outcomes), 2048);
+    assert!(!target.exists());
+    assert!(created.path.exists(), "only target/ goes");
+    assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
+}

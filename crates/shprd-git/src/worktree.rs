@@ -631,7 +631,7 @@ pub(crate) fn inside_root(root: &Path, path: &Path) -> bool {
 
 /// Replaces `path` with an absolute, symlink-free path, resolving as much of
 /// it as exists and appending the rest unchanged.
-fn resolve(path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     let mut prefix = path.to_path_buf();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {

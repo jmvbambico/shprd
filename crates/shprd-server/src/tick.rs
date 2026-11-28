@@ -682,14 +682,25 @@ impl Worker {
         let ready = clean::eligible(&state, live, now_ms);
         let mut failed: Vec<(String, String, String)> = Vec::new();
         let previous = clean::CleanFailures::read(&self.state_dir, &self.repo);
-        let actions = clean::only_for(
-            shprd_git::janitor::plan(&state, &events, &layout, now_ms, u32::MAX),
-            &ready,
-        );
         let repo_name = self
             .repo
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
+        let mut actions = clean::only_for(
+            shprd_git::janitor::plan(&state, &events, &layout, now_ms, u32::MAX),
+            &ready,
+        );
+        // Past runs' worktrees and handed-in tasks' build output are found on
+        // disk, not in the plan; a dirty past worktree is listed, never removed.
+        if let Some(name) = repo_name.as_deref() {
+            actions.extend(
+                shprd_git::janitor::scan(&self.repo, &layout, name, &state)
+                    .into_iter()
+                    .filter(|action| {
+                        !matches!(action, shprd_git::janitor::Action::KeepDirtyWorktree { .. })
+                    }),
+            );
+        }
         // Another verb holds the lock: leave everything, and the failure record,
         // exactly as they were, and look again next pass.
         let lock = match repo_name
