@@ -778,3 +778,35 @@ fn a_custom_role_id_may_be_any_id_and_case() {
     let refused = fixture.refused(&["set", "roles.my role.kind", "worker"]);
     assert!(refused.contains("no dots, spaces"), "{refused}");
 }
+
+#[test]
+fn release_flow_settings_round_trip_for_a_repository() {
+    let fixture = Fixture::new();
+    fixture.ok(&["set", "tasks.release_target", "release/1", "--for-repo"]);
+    fixture.ok(&["set", "tasks.release_sync", "rebase", "--for-repo"]);
+    fixture.ok(&["set", "tasks.release_checks", "fmt,test", "--for-repo"]);
+    let text = Fixture::text(&fixture.settings());
+    assert!(text.contains("release_target = \"release/1\""), "{text}");
+    assert!(text.contains("release_sync = \"rebase\""), "{text}");
+    assert!(text.contains("release_checks"), "{text}");
+
+    let document = json(&fixture.ok(&["show", "--json"]));
+    for key in [
+        "tasks.release_target",
+        "tasks.release_sync",
+        "tasks.release_checks",
+    ] {
+        assert_eq!(row(&document, key)["source"], "repo_entry", "{key}");
+    }
+    assert_eq!(
+        row(&document, "tasks.release_checks")["value"],
+        serde_json::json!(["fmt", "test"])
+    );
+
+    let refused = fixture.refused(&["set", "tasks.release_sync", "squash", "--for-repo"]);
+    assert!(refused.contains("merge"), "{refused}");
+
+    fixture.ok(&["unset", "tasks.release_sync", "--for-repo"]);
+    let document = json(&fixture.ok(&["show", "--json"]));
+    assert_eq!(row(&document, "tasks.release_sync")["source"], "built_in");
+}

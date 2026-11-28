@@ -950,3 +950,60 @@ fn a_value_round_trips_through_json() {
     assert_eq!(Value::from_json(&serde_json::json!(null)), None);
     assert_eq!(Value::from_json(&serde_json::json!(1.5)), None);
 }
+
+#[test]
+fn release_settings_round_trip_per_repository() {
+    let home = home();
+    let loaded = Loaded::read(home.path(), None).expect("an empty home loads");
+    let defaults = loaded.resolve(None).tasks().release;
+    assert_eq!(defaults.target, "");
+    assert_eq!(defaults.sync, SyncStrategy::Merge);
+    assert!(defaults.checks.is_empty());
+    // Nothing is hard-coded to main: the run's own branches decide.
+    assert_eq!(
+        defaults.target_for(Some("integration/m12"), "main"),
+        "integration/m12"
+    );
+    assert_eq!(defaults.target_for(None, "develop"), "develop");
+
+    let scope = Scope::Repo("mine".to_owned());
+    let mut loaded = loaded;
+    for (key, value) in [
+        ("tasks.release_target", Value::Text("release/1".to_owned())),
+        ("tasks.release_sync", Value::Text("rebase".to_owned())),
+        (
+            "tasks.release_checks",
+            Value::List(vec!["fmt".to_owned(), "test".to_owned()]),
+        ),
+    ] {
+        let key = Key::parse(key).expect("the key parses");
+        key.check(&value).expect("the value fits");
+        loaded
+            .write(home.path(), &scope, &key, Some(value), None)
+            .expect("the write succeeds");
+        loaded = Loaded::read(home.path(), None).expect("the file reads back");
+    }
+    let file = loaded.file.clone();
+    let resolved = resolve(
+        &file,
+        &Request {
+            repo: Some("mine"),
+            repo_file: None,
+            task: None,
+        },
+    );
+    let release = resolved.tasks().release;
+    assert_eq!(
+        release.target_for(Some("integration/m12"), "main"),
+        "release/1"
+    );
+    assert_eq!(release.sync, SyncStrategy::Rebase);
+    assert_eq!(release.checks, ["fmt", "test"]);
+    assert_eq!(
+        source_of(&resolved, "tasks.release_sync"),
+        Some(Source::RepoEntry)
+    );
+    let bad = Key::parse("tasks.release_sync").expect("parses");
+    assert!(bad.check(&Value::Text("squash".to_owned())).is_err());
+    assert!(!bad.is_repo_allowed(), "a committed file may not widen it");
+}
