@@ -121,8 +121,11 @@ def main():
         time.sleep(8)
         json.dump(sc.ls(e), open(f"{out}/ls-after-open.json", "w"), indent=1)
         sc.shot(e, out, "2-task-tab")
-        r = sc.run(["herdr-app", "do", "panes"], e, timeout=20)
-        open(f"{out}/panes.txt", "w").write(r.stdout + r.stderr)
+        # The switch's Terminal view: the chat's own command, which sets what its Terminal button sets.
+        sc.app_do(e, "shprd-chat.terminal")
+        time.sleep(10)
+        json.dump(sc.ls(e), open(f"{out}/ls-terminal.json", "w"), indent=1)
+        sc.shot(e, out, "3-terminal-view")
         if args.hold:
             open(f"{base}/env.sh", "w").write("".join(f"export {k}='{v}'\n" for k, v in e.items()))
             sc.say(f"HOLD base={base} folder={folder}")
