@@ -85,6 +85,24 @@ pub struct LastPass {
     pub failed: Vec<FailedStep>,
 }
 
+impl From<&crate::pass::LastPass> for crate::dto::LastTickDto {
+    fn from(last: &crate::pass::LastPass) -> Self {
+        Self {
+            at_ms: last.at_ms,
+            steps: last.steps,
+            failed: last
+                .failed
+                .iter()
+                .map(|step| crate::dto::FailedStepDto {
+                    task: step.task.clone(),
+                    step: step.step.clone(),
+                    error: step.error.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
 impl LastPass {
     /// The record of the pass that produced `report`.
     pub fn of(report: &TickReport, repo: &Path, at_ms: u64) -> Self {

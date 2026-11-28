@@ -1334,6 +1334,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shprd-api"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shprd-core",
+ "shprd-remote",
+ "shprd-views",
+ "ts-rs",
+]
+
+[[package]]
 name = "shprd-core"
 version = "0.0.0"
 dependencies = [
@@ -1419,6 +1431,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shprd-agents",
+ "shprd-api",
  "shprd-core",
  "shprd-git",
  "shprd-remote",

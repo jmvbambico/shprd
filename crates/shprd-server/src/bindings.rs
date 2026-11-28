@@ -14,7 +14,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::dto;
 use crate::error::ServerError;
 
 /// The header every generated file starts with.
@@ -76,7 +75,7 @@ pub fn stale(dir: &Path) -> Result<Vec<String>, ServerError> {
 
 /// Every file's name and contents, including `index.ts`.
 fn generated() -> Result<Vec<(String, String)>, ServerError> {
-    let mut files = dto::exports()?;
+    let mut files = shprd_api::exports(&config())?;
     files.sort_by(|left, right| left.0.cmp(&right.0));
     let mut index = String::from(NOTE);
     index.push('\n');

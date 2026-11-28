@@ -1,6 +1,6 @@
 //! Regenerates `web/src/gen/` from the DTOs.
 //!
-//! Run it whenever a type in `crates/shprd-server/src/dto.rs` changes; the
+//! Run it whenever a type in `crates/shprd-api/src/dto.rs` changes; the
 //! `bindings_are_current` test fails until the output is committed.
 
 use shprd_server::bindings;

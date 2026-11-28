@@ -13,6 +13,7 @@ rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shprd-agents = { path = "../shprd-agents" }
+shprd-api = { path = "../shprd-api" }
 shprd-core = { path = "../shprd-core" }
 shprd-git = { path = "../shprd-git" }
 shprd-remote = { path = "../shprd-remote" }
