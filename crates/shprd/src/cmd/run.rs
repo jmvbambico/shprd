@@ -1546,7 +1546,10 @@ mod tests {
             .err()
             .context("an existing archive must refuse the close")?;
         assert!(err.to_string().contains("already exists"), "{err}");
-        assert!(!ctx.state().map_err(failed)?.finished, "the run is not ended");
+        assert!(
+            !ctx.state().map_err(failed)?.finished,
+            "the run is not ended"
+        );
         assert_eq!(
             std::fs::read_to_string(runs.join(format!("{id}.jsonl")))?,
             "keep"
