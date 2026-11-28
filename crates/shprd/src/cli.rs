@@ -738,6 +738,10 @@ pub struct RunStartArgs {
     /// Branch landed work is integrated on.
     #[arg(long, value_name = "BRANCH")]
     pub integration: String,
+    /// Archive a finished log without asking, in a debug build only: a release
+    /// binary ignores it and still asks at a terminal.
+    #[arg(long, hide = !cfg!(debug_assertions))]
+    pub yes: bool,
 }
 
 /// Agent-facing verbs.
