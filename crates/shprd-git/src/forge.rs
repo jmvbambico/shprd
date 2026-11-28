@@ -145,6 +145,17 @@ pub trait Forge {
         Ok(None)
     }
 
+    /// The names of pull request `number`'s checks that failed, in the order
+    /// the forge lists them. Empty when none failed or the forge does not say.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        let _ = number;
+        Ok(Vec::new())
+    }
+
     /// Closes pull request `number` unmerged, leaving `comment` on it.
     ///
     /// A forge that cannot close one does nothing: the stale pull request is
@@ -304,17 +315,36 @@ impl GhForge {
         Ok((approved, merged, head_sha))
     }
 
-    /// `gh pr checks <n>`, read as a verdict: 0 passed, 8 still running, any
-    /// other failure.
-    fn checks(&self, number: u64) -> Result<Option<bool>, ForgeError> {
+    /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
+    ///
+    /// `gh` exits nonzero when checks are pending (8) or failing (1), but
+    /// still prints one tab-separated row per check on stdout, so the rows are
+    /// kept and read whatever the exit code. A failed row is a failure even
+    /// when others are still pending.
+    fn checks(&self, number: u64) -> Result<(Option<bool>, Vec<String>), ForgeError> {
         let args = vec!["pr".to_string(), "checks".to_string(), number.to_string()];
         let output = self.exec(&args)?;
-        match output.status.code() {
-            Some(0) => Ok(Some(true)),
-            // 8 is `gh`'s "checks still pending": not a failure, no verdict.
-            Some(8) => Ok(None),
-            _ => Ok(Some(false)),
-        }
+        let failed = Self::failed_rows(&String::from_utf8_lossy(&output.stdout));
+        let verdict = match output.status.code() {
+            Some(0) => Some(true),
+            // 8 is `gh`'s "checks still pending": no verdict unless a row failed.
+            Some(8) if failed.is_empty() => None,
+            _ => Some(false),
+        };
+        Ok((verdict, failed))
+    }
+
+    /// The names in the rows of `gh pr checks` output whose state is a failure.
+    fn failed_rows(stdout: &str) -> Vec<String> {
+        stdout
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.split('\t');
+                let name = cells.next()?.trim();
+                let state = cells.next()?.trim();
+                (!name.is_empty() && state.eq_ignore_ascii_case("fail")).then(|| name.to_string())
+            })
+            .collect()
     }
 
     /// Parses one JSON answer, naming what it was for.
@@ -420,7 +450,7 @@ impl Forge for GhForge {
         let (approved, merged, head_sha) = self.view(number)?;
         Ok(PrStatus {
             approved,
-            checks_passed: self.checks(number)?,
+            checks_passed: self.checks(number)?.0,
             merged,
             head_sha,
         })
@@ -444,15 +474,22 @@ impl Forge for GhForge {
             "view".to_string(),
             number.to_string(),
             "--json".to_string(),
-            "mergeable".to_string(),
+            "mergeable,mergeStateStatus".to_string(),
         ];
         let text = self.run(&args)?;
         let value: Value = self.parse(&text, "pr view mergeable")?;
+        let state = value.get("mergeStateStatus").and_then(Value::as_str);
         Ok(match value.get("mergeable").and_then(Value::as_str) {
             Some("CONFLICTING") => Some(false),
+            // A dirty merge state is a conflict even when `mergeable` lags.
+            _ if state == Some("DIRTY") => Some(false),
             Some("MERGEABLE") => Some(true),
             _ => None,
         })
+    }
+
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        Ok(self.checks(number)?.1)
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
@@ -815,7 +852,7 @@ mod tests {
                   list) cat \"$dir/list.json\" ;;\n\
                   create) echo 'https://example.invalid/pull/8' ;;\n\
                   view) cat \"$dir/view.json\" ;;\n\
-                  checks) exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
+                  checks) cat \"$dir/checks.txt\" 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
                   edit|merge) exit 0 ;;\n\
                   *) echo 'unknown verb' >&2; exit 3 ;;\n\
                 esac\n";
@@ -1024,6 +1061,56 @@ mod tests {
             Some(false),
             "any other exit is a failure"
         );
+    }
+
+    const ROWS: &str = "build\tpass\t1m\thttps://x/1\nlint\tfail\t2s\thttps://x/2\ntest\tpending\t0\thttps://x/3\n";
+
+    #[test]
+    fn failing_check_names_survive_a_nonzero_exit() {
+        for code in ["1", "8"] {
+            let script = Script::new(code);
+            script.write("checks.txt", ROWS);
+            let forge = match script.forge() {
+                Ok(forge) => forge,
+                Err(err) => panic!("forge: {err}"),
+            };
+            assert_eq!(forge.failing_checks(7).ok(), Some(vec!["lint".to_string()]));
+            assert_eq!(status_of(&script).checks_passed, Some(false), "exit {code}");
+        }
+    }
+
+    #[test]
+    fn pending_rows_without_a_failure_are_no_verdict_and_pass_has_no_failures() {
+        let pending = Script::new("8");
+        pending.write("checks.txt", "build\tpending\t0\thttps://x/1\n");
+        assert_eq!(status_of(&pending).checks_passed, None);
+        let pass = Script::new("0");
+        pass.write("checks.txt", "build\tpass\t1m\thttps://x/1\n");
+        assert_eq!(status_of(&pass).checks_passed, Some(true));
+        assert_eq!(
+            pass.forge().and_then(|f| f.failing_checks(7)).ok(),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn mergeable_reads_conflict_clean_and_unknown() {
+        let cases = [
+            ("CONFLICTING", "DIRTY", Some(false)),
+            ("UNKNOWN", "DIRTY", Some(false)),
+            ("MERGEABLE", "CLEAN", Some(true)),
+            ("UNKNOWN", "UNKNOWN", None),
+        ];
+        for (mergeable, state, want) in cases {
+            let script = Script::new("0");
+            script.write(
+                "view.json",
+                &format!("{{\"mergeable\":\"{mergeable}\",\"mergeStateStatus\":\"{state}\"}}"),
+            );
+            let got = script.forge().and_then(|f| f.mergeable(7));
+            assert_eq!(got.ok(), Some(want), "{mergeable}/{state}");
+            assert!(script.calls().contains("mergeable,mergeStateStatus"));
+        }
     }
 
     #[test]
