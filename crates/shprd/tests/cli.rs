@@ -1349,6 +1349,102 @@ fn run_start_creates_the_integration_branch_from_the_base() {
     );
 }
 
+/// A bare `origin` whose `main` is one commit past the local `main`, which is
+/// stale: returns the remote's tip and the bare repository's path.
+fn stale_local_base(git: &GitRepo) -> (String, std::path::PathBuf) {
+    let bare = git.path.join("..").join(format!(
+        "origin-{}.git",
+        git.path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    ));
+    let bare_text = bare.to_string_lossy().into_owned();
+    git.git(&["init", "--bare", "-b", "main", &bare_text]);
+    git.git(&["remote", "add", "origin", &bare_text]);
+    git.git(&["push", "origin", "main"]);
+    git.git(&["commit", "--allow-empty", "-m", "remote only"]);
+    git.git(&["push", "origin", "main"]);
+    let tip = git.git(&["rev-parse", "main"]);
+    git.git(&["reset", "--hard", "HEAD~1"]);
+    (tip, bare)
+}
+
+/// With a stale local base, `run start` cuts the integration branch from the
+/// remote's tip and pushes the new branch there.
+#[test]
+fn run_start_cuts_from_the_remote_base_and_pushes_the_branch() {
+    let git = GitRepo::new();
+    let root = git.path.clone();
+    let (remote_tip, bare) = stale_local_base(&git);
+    assert_ne!(
+        git.git(&["rev-parse", "main"]),
+        remote_tip,
+        "local is stale"
+    );
+
+    let printed = run(
+        &root,
+        &[
+            "run",
+            "start",
+            "--run-id",
+            "m9",
+            "--base",
+            "main",
+            "--integration",
+            "integration/m9",
+            "--json",
+        ],
+    );
+    assert!(printed.status.success(), "{printed:?}");
+    assert!(
+        String::from_utf8_lossy(&printed.stderr).contains("behind the remote"),
+        "warns that the local base is behind: {printed:?}"
+    );
+    assert_eq!(git.git(&["rev-parse", "integration/m9"]), remote_tip);
+    let bare_text = bare.to_string_lossy().into_owned();
+    let pushed = git.git(&["--git-dir", &bare_text, "rev-parse", "integration/m9"]);
+    assert_eq!(pushed, remote_tip, "the new branch is on the remote");
+}
+
+/// A different branch of that name on the remote is refused, and untouched.
+#[test]
+fn run_start_refuses_a_different_remote_integration_branch() {
+    let git = GitRepo::new();
+    let root = git.path.clone();
+    let (_, bare) = stale_local_base(&git);
+    git.git(&["push", "origin", "main:refs/heads/integration/m9"]);
+    git.git(&["commit", "--allow-empty", "-m", "someone else"]);
+    git.git(&["push", "-f", "origin", "HEAD:refs/heads/integration/m9"]);
+    git.git(&["reset", "--hard", "HEAD~1"]);
+    let bare_text = bare.to_string_lossy().into_owned();
+    let theirs = git.git(&["--git-dir", &bare_text, "rev-parse", "integration/m9"]);
+
+    let out = run(
+        &root,
+        &[
+            "run",
+            "start",
+            "--run-id",
+            "m9",
+            "--base",
+            "main",
+            "--integration",
+            "integration/m9",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already has a branch"),
+        "{out:?}"
+    );
+    assert!(!git.has_ref("integration/m9"), "no local branch was made");
+    assert_eq!(
+        git.git(&["--git-dir", &bare_text, "rev-parse", "integration/m9"]),
+        theirs
+    );
+}
+
 /// A base branch that is not there either is the person's mistake, and the run
 /// must not start half made.
 #[test]
