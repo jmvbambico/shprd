@@ -107,12 +107,21 @@ export function integrationRow(state) {
   const n = Number(pr.landed ?? 0);
   return {
     id: "PR",
-    title: `Review the pull request into ${pr.base}`,
+    title: `Review the pull request from ${pr.branch} into ${pr.base}`,
+    url: typeof pr.url === "string" ? pr.url : "",
     status: "integration_pr",
     synthetic: "integration_pr",
-    derived: { status: "needs_you", need: "attention", reason: `${n} ${n === 1 ? "task" : "tasks"} landed on ${pr.branch}`, for_you: true },
+    derived: { status: "needs_you", need: "attention", reason: `${n} ${n === 1 ? "task" : "tasks"} landed`, for_you: true },
     added_at_ms: Number.MAX_SAFE_INTEGER,
   };
+}
+
+/**
+ * Where a click on the integration pull request's row goes: the forge URL, or
+ * null when there is none (it then opens nothing, never an empty task thread).
+ */
+export function integrationUrl(row) {
+  return row?.synthetic === "integration_pr" && typeof row.url === "string" && row.url.startsWith("http") ? row.url : null;
 }
 
 /** The counts a badge or the status bar shows, over the live tasks. */

@@ -212,7 +212,8 @@ export default class Tabs extends View {
     try {
       this.icons = harnessIcons(await knownAgents());
     } catch {
-      // No icons: the tab is words only.
+      // No icons yet: the tab is words only, and the next paint asks again.
+      this.iconsRead = false;
     }
   }
 
