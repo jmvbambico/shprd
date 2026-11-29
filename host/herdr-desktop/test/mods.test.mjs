@@ -202,7 +202,7 @@ test("a task row carries the word, the colour and the reason the service gave it
   const rows = sidebarRows(STATE, SPACES);
   const t3 = rows.tasks.find((row) => row.id === "T3");
   assert.equal(t3.word, "Needs you");
-  assert.equal(t3.tone, "red");
+  assert.equal(t3.tone, "amber");
   assert.equal(t3.glyph, "dot");
   assert.equal(t3.needs, true);
   assert.equal(t3.ready, false);
