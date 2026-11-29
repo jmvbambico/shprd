@@ -209,6 +209,59 @@ pub fn archive_to(repo: &Path, branch: &str, ref_name: &str) -> Result<Archived,
     })
 }
 
+/// The archive ref a retry should use for `branch`'s tip, starting from `ref_name`.
+///
+/// `ref_name` itself when it is free, already holds the tip, or holds an
+/// ancestor of it (that one is moved forward by [`archive_attempt`]). When it
+/// holds some other commit it is kept as it is, and the first free
+/// `<ref_name>-<n>` (n from 2), or one already holding the tip, is returned.
+/// Writes nothing.
+pub fn free_attempt_ref(repo: &Path, branch: &str, ref_name: &str) -> Result<String, ArchiveError> {
+    let git = Git::new(repo);
+    let wanted = git.rev_parse(branch)?;
+    let mut candidate = ref_name.to_string();
+    let mut n = 1u32;
+    loop {
+        match ref_sha(&git, &candidate)? {
+            None => return Ok(candidate),
+            Some(found) if found == wanted => return Ok(candidate),
+            Some(found) if is_ancestor(&git, &found, &wanted) => return Ok(candidate),
+            Some(_) => {
+                n += 1;
+                candidate = format!("{ref_name}-{n}");
+            }
+        }
+    }
+}
+
+/// True when `older` is an ancestor of `newer`.
+fn is_ancestor(git: &Git, older: &str, newer: &str) -> bool {
+    git.run(&["merge-base", "--is-ancestor", older, newer])
+        .is_ok()
+}
+
+/// Like [`archive_to`], but an existing ref that holds an ancestor of the
+/// branch's tip is moved forward to the tip instead of refused.
+pub fn archive_attempt(
+    repo: &Path,
+    branch: &str,
+    ref_name: &str,
+) -> Result<Archived, ArchiveError> {
+    let git = Git::new(repo);
+    let wanted = git.rev_parse(branch)?;
+    if let Some(found) = ref_sha(&git, ref_name)?
+        && found != wanted
+        && is_ancestor(&git, &found, &wanted)
+    {
+        git.run(&["update-ref", ref_name, &wanted, &found])?;
+        return Ok(Archived {
+            ref_name: ref_name.to_string(),
+            sha: wanted,
+        });
+    }
+    archive_to(repo, branch, ref_name)
+}
+
 /// Writes a bundle of `<base>..<branch>` to `out`.
 ///
 /// Returns `Ok(None)`, and writes no file, when the range is empty: there is
