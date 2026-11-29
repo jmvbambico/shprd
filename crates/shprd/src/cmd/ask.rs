@@ -236,6 +236,8 @@ pub fn hook(args: &AskHookArgs, repo: Option<&Path>) -> Result<(), CliError> {
         return Ok(());
     }
     let queue = AskQueue::for_repo(&root);
+    // The watch pass closes the card when this process is gone.
+    let _ = queue.set_owner(&task, &id, std::process::id());
     let Some(answer) = wait_for_answer(&queue, &task, &id, timeout_secs) else {
         return Ok(());
     };

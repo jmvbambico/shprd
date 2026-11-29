@@ -32,6 +32,63 @@ use crate::cmd::spawn::{self, Program, SpawnEnv};
 use crate::cmd::{deliver, review, verdict};
 use crate::ctx::{CliError, Ctx};
 
+/// Whether process `pid` is still running.
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(true)
+}
+
+/// Closes every open card whose waiting hook is gone.
+///
+/// A permission prompt answered in the pane, declined by the program's own
+/// timeout or left behind by an agent that moved on kills the hook behind it,
+/// and nobody is left to read the card's answer. The card is answered with its
+/// refusing choice (the hook that would act on it is gone) and leaves For you.
+/// A card with no recorded owner, or one already answered, is left alone.
+fn close_stale_asks(env: &SpawnEnv<'_>, state: &RunState, now_ms: u64, lines: &mut Vec<String>) {
+    let queue = shprd_core::ask::AskQueue::for_repo(&env.ctx.root);
+    let engine = env.ctx.as_actor(Actor::Engine);
+    for ((task, ask), record) in &state.asks {
+        if record.answer.is_some() || record.expires_at_ms.is_some_and(|until| until <= now_ms) {
+            continue;
+        }
+        let Some(pid) = queue.owner_of(task, ask) else {
+            continue;
+        };
+        if process_alive(pid) || matches!(queue.answer_of(task, ask), Ok(Some(_))) {
+            continue;
+        }
+        let answer = record
+            .options
+            .iter()
+            .find(|option| {
+                matches!(
+                    option.trim().to_ascii_lowercase().as_str(),
+                    "deny" | "reject" | "no"
+                )
+            })
+            .or(record.options.last())
+            .cloned()
+            .unwrap_or_else(|| String::from("no longer waiting"));
+        let _ = queue.answer(task, ask, &answer, now_ms);
+        match engine.commit(EventKind::AskAnswered {
+            task: task.clone(),
+            ask: ask.clone(),
+            answer,
+        }) {
+            Ok(_) => lines.push(format!(
+                "closed the card {ask} of {task}: its prompt is gone"
+            )),
+            Err(err) => eprintln!("warning: could not close the card {ask} of {task}: {err}"),
+        }
+    }
+}
+
 /// The newest `*.jsonl` file in `dir`, if the directory holds one.
 ///
 /// A directory that cannot be read yields `None`: a missing record says
@@ -189,6 +246,7 @@ impl Watcher {
         let mut lines = Vec::new();
         self.tick_cooldowns(env, &state, now_ms, &mut lines)?;
         self.tick_reviews(mux, env, &state, &mut lines)?;
+        close_stale_asks(env, &state, now_ms, &mut lines);
         for task in state.tasks.values() {
             // Only work in flight is watched: a task that reported has nothing
             // to hand over, and one a human dropped is nobody's worker to miss.
@@ -4144,6 +4202,60 @@ project_dirs = []
             integrated[0].line,
             "all tasks integrated: shprd gate, then shprd land"
         );
+    }
+
+    /// SHP-30: a permission card whose prompt is gone (the hook behind it died:
+    /// answered in the pane, auto-declined, or the agent moved on) closes within
+    /// one watch pass, while one whose hook still waits stays open.
+    #[test]
+    fn a_permission_card_closes_when_its_prompt_is_gone() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        let queue = AskQueue::for_repo(&ctx.root);
+        let raise = |id: &str, pid: u32| {
+            let ask = Ask::new(id, "T1", AskKind::Permission, "Run: cargo test", 1_000)
+                .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+                .expires_at(4_102_444_800_000);
+            queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+            queue
+                .set_owner("T1", id, pid)
+                .unwrap_or_else(|err| panic!("{err}"));
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: id.to_string(),
+                ask_kind: AskKind::Permission,
+                text: "Run: cargo test".to_string(),
+                options: vec!["Allow".to_string(), "Deny".to_string()],
+                created_at_ms: 1_000,
+                expires_at_ms: ask.expires_at_ms,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        };
+        // A hook that has exited, reaped so its pid is free.
+        let mut gone = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|err| panic!("{err}"));
+        let dead = gone.id();
+        gone.wait().unwrap_or_else(|err| panic!("{err}"));
+        raise("gone", dead);
+        raise("waiting", std::process::id());
+
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let answer_of = |id: &str| {
+            state.asks[&("T1".to_string(), id.to_string())]
+                .answer
+                .as_ref()
+                .map(|a| a.text.clone())
+        };
+        assert_eq!(answer_of("gone").as_deref(), Some("Deny"));
+        assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
     }
 
     #[test]
