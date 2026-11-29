@@ -17,8 +17,25 @@ pub const GIB: u64 = 1024 * 1024 * 1024;
 /// be read, which never holds a start.
 pub type FreeSpace = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
+/// The variable a debug build reads instead of `df`: a fixed number of free
+/// bytes, so tests never depend on the host disk. Release builds ignore it.
+pub const FREE_BYTES_ENV: &str = "SHPRD_TEST_FREE_BYTES";
+
+/// The free bytes `FREE_BYTES_ENV` fixes, in debug builds only.
+fn fixed_free_bytes() -> Option<u64> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var(FREE_BYTES_ENV).ok()?.trim().parse().ok()
+}
+
 /// The real reader: asks `df` about the nearest folder that exists.
+///
+/// A debug build with `SHPRD_TEST_FREE_BYTES` set reports that number instead.
 pub fn df_free_space() -> FreeSpace {
+    if let Some(bytes) = fixed_free_bytes() {
+        return Arc::new(move |_| Some(bytes));
+    }
     Arc::new(|path| {
         let existing = path.ancestors().find(|dir| dir.is_dir())?;
         let out = std::process::Command::new("df")
