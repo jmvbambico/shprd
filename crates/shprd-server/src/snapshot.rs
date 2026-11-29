@@ -551,7 +551,7 @@ fn report(report: &shprd_core::state::Report) -> ReportDto {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{PrVerdict, RunState, judge_integration_pr, snapshot};
+    use super::{LandWaits, PrVerdict, RunState, judge_integration_pr, snapshot};
     use crate::dto::{DerivedStatusDto, NeedKindDto, TaskStatusDto};
     use shprd_core::ask::AskKind;
     use shprd_core::event::{Actor, Event, EventKind};
