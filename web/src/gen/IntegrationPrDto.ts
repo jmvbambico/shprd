@@ -19,4 +19,9 @@ landed: number,
 /**
  * The pull request's forge URL, when the forge has one open for it.
  */
-url?: string, };
+url?: string, 
+/**
+ * The head commit the pull request was checked clean and green at, when the
+ * forge said so.
+ */
+head?: string, };
