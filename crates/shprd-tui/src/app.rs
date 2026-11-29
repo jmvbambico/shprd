@@ -13,6 +13,7 @@ use shprd_api::dto::Action;
 
 use crate::chat::ChatState;
 use crate::panels::{Panel, registry};
+use crate::settings::SettingsState;
 use crate::view::View;
 
 /// The TUI's state.
@@ -24,6 +25,8 @@ pub struct App {
     pub view: View,
     /// The chat panel's conversation.
     pub chat: ChatState,
+    /// The settings panel's state.
+    pub settings: SettingsState,
     /// Set when the person quits.
     pub quit: bool,
     /// The footer's line: what the last key did, or why the service refused it.
@@ -46,6 +49,7 @@ impl App {
             selected: 0,
             view: View::default(),
             chat: ChatState::default(),
+            settings: SettingsState::default(),
             quit: false,
             message: None,
             refresh: false,
@@ -60,6 +64,11 @@ impl App {
     /// Whether the chat panel is the shown one.
     pub fn on_chat(&self) -> bool {
         self.panels[self.selected].title() == "Chat"
+    }
+
+    /// Whether the settings panel is the shown one.
+    pub fn on_settings(&self) -> bool {
+        self.panels[self.selected].title() == "Settings"
     }
 
     /// Moves to the next panel, wrapping.
@@ -137,6 +146,8 @@ impl App {
         }
         if self.on_chat() {
             self.chat.render(frame, body, &self.view);
+        } else if self.on_settings() {
+            self.settings.render(frame, body);
         } else {
             self.panels[self.selected].render(frame, body, &self.view);
         }

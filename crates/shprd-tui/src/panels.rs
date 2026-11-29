@@ -204,7 +204,9 @@ fn kind(kind: AskKindDto) -> &'static str {
     }
 }
 
-/// The settings panel, which is not built yet: it says what it will hold.
+/// The settings panel's tab. Its body is [`crate::settings::SettingsState`]'s,
+/// which owns the edit in flight; this only holds the tab title and draws the
+/// empty frame when asked without that state.
 pub struct Settings;
 
 impl Panel for Settings {
@@ -212,32 +214,8 @@ impl Panel for Settings {
         "Settings"
     }
 
-    fn render(&self, frame: &mut Frame, area: Rect, view: &View) {
-        let mut lines = vec![
-            Line::from("Settings panel (not built yet)"),
-            Line::default(),
-        ];
-        if view.counts.needs + view.counts.ready > 0 {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "{} need you · {} ready",
-                    view.counts.needs, view.counts.ready
-                ),
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-        for need in view.needs.iter().filter(|need| need.for_you) {
-            lines.push(Line::from(Span::styled(
-                need.body.clone(),
-                Style::default().fg(color(Tone::Waiting)),
-            )));
-        }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(Block::default().borders(Borders::ALL).title("Settings"))
-                .wrap(Wrap { trim: true }),
-            area,
-        );
+    fn render(&self, frame: &mut Frame, area: Rect, _view: &View) {
+        crate::settings::SettingsState::default().render(frame, area);
     }
 }
 
