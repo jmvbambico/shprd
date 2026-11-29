@@ -128,6 +128,7 @@ pub fn news(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use shprd_git::forge::{Pr, PrStatus};
     use std::path::Path;
