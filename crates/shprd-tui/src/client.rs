@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use shprd_api::dto::{HealthDto, SnapshotDto};
+use shprd_api::dto::{Action, ActionReply, ErrorBody, HealthDto, SnapshotDto};
 
 /// Why the service could not be reached.
 #[derive(Debug, thiserror::Error)]
@@ -118,6 +118,39 @@ impl Client {
             url.push_str(&encode(repo));
         }
         get_json(&self.agent, &url, Some(&self.token))
+    }
+
+    /// `POST /api/action`: one of the existing action kinds, as the person.
+    ///
+    /// A refusal is an error carrying the service's own one-line reason, so the
+    /// panel can show why a key did nothing.
+    pub fn act(&self, action: &Action) -> Result<ActionReply, ClientError> {
+        let body =
+            serde_json::to_string(action).map_err(|err| ClientError::Request(err.to_string()))?;
+        let mut response = self
+            .agent
+            .post(&format!("{}/api/action", self.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .header("X-Shprd", "1")
+            .send(body)
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        let ok = response.status().is_success();
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        if ok {
+            serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
+        } else {
+            let reason = serde_json::from_str::<ErrorBody>(&text)
+                .map(|body| body.message)
+                .unwrap_or_else(|_| format!("refused ({})", response.status()));
+            Err(ClientError::Request(reason))
+        }
     }
 }
 

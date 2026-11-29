@@ -48,13 +48,13 @@ pub const ORDER: [DerivedStatusDto; 8] = [
 /// The tone a row is drawn in, from the mods' status colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// To do, scheduled, queued and done: a row that is not moving.
+    /// To do, scheduled and queued: a row that is not moving.
     Dim,
     /// An agent is on it.
     Blue,
     /// Waiting on a person, or a card that needs a decision.
-    Red,
-    /// Ready to land, or landing.
+    Waiting,
+    /// Ready to land, landing, or done.
     Green,
     /// A failed attempt or a provider that gave up.
     Failed,
@@ -146,6 +146,16 @@ pub struct TaskRow {
     pub for_you: bool,
     /// How far along its agent said it was, from 0 to 100.
     pub progress: Option<u8>,
+    /// The tasks that must land first.
+    pub deps: Vec<String>,
+    /// The phase the Graph groups it under, when it has one.
+    pub phase: Option<String>,
+    /// Where the log has it, for the keys that only fit some states.
+    pub lifecycle: TaskStatusDto,
+    /// Repo-relative paths it may change.
+    pub scope: Vec<String>,
+    /// What must be true when it is done.
+    pub acceptance: Vec<String>,
 }
 
 /// One group of the Tasks panel: a word, and the rows under it.
@@ -386,6 +396,11 @@ fn row_of(task: &TaskDto) -> TaskRow {
         line: cut(&second_line(task), LINE_MAX),
         for_you: task.derived.for_you,
         progress: task.last_status.as_ref().and_then(|status| status.progress),
+        deps: task.deps.clone(),
+        phase: task.phase.clone(),
+        lifecycle: task.status,
+        scope: task.scope.clone(),
+        acceptance: task.acceptance.clone(),
     }
 }
 
@@ -433,12 +448,11 @@ fn tone(task: &TaskDto) -> Tone {
     }
     match derived.status {
         DerivedStatusDto::Working => Tone::Blue,
-        DerivedStatusDto::NeedsYou => Tone::Red,
-        DerivedStatusDto::Ready | DerivedStatusDto::Merging => Tone::Green,
-        DerivedStatusDto::ToDo
-        | DerivedStatusDto::Scheduled
-        | DerivedStatusDto::Queued
-        | DerivedStatusDto::Done => Tone::Dim,
+        DerivedStatusDto::NeedsYou => Tone::Waiting,
+        DerivedStatusDto::Ready | DerivedStatusDto::Merging | DerivedStatusDto::Done => Tone::Green,
+        DerivedStatusDto::ToDo | DerivedStatusDto::Scheduled | DerivedStatusDto::Queued => {
+            Tone::Dim
+        }
     }
 }
 

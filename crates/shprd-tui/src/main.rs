@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyEventKind};
 use shprd_tui::app::App;
 use shprd_tui::client::state_dir;
 use shprd_tui::feed::{Feed, FeedEvent};
@@ -60,6 +60,10 @@ fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
                 }
             }
             FeedEvent::Snapshot(snapshot) => model.snapshot(*snapshot, now_ms()),
+            FeedEvent::Acted { what, result } => {
+                app.acted(&what, result);
+                feed.refresh();
+            }
             FeedEvent::Gone { reason } => model.away(reason, now_ms()),
         }
     }
@@ -84,13 +88,14 @@ fn run(
         terminal.draw(|frame| app.render(frame))?;
         if event::poll(FRAME)? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
-                    KeyCode::Tab | KeyCode::Right => app.next(),
-                    KeyCode::BackTab | KeyCode::Left => app.prev(),
-                    KeyCode::Char('r') => feed.refresh(),
-                    _ => {}
-                },
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if let Some((what, action)) = app.key(key) {
+                        feed.act(what, action);
+                    }
+                    if std::mem::take(&mut app.refresh) {
+                        feed.refresh();
+                    }
+                }
                 // A resize redraws on the next pass; nothing else is ours.
                 _ => {}
             }

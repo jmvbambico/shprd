@@ -32,7 +32,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shprd_api::dto::{ChangeDto, ClientMessage, SnapshotDto, WsMessage};
+use shprd_api::dto::{Action, ChangeDto, ClientMessage, SnapshotDto, WsMessage};
 use tungstenite::Message;
 
 use crate::client::Client;
@@ -77,6 +77,13 @@ pub enum FeedEvent {
     Change(Box<ChangeDto>),
     /// `GET /api/state`, whole: the board as the service folds it.
     Snapshot(Box<SnapshotDto>),
+    /// A posted action was answered: it took, or the service said why not.
+    Acted {
+        /// What was asked, in a word (`start T3`).
+        what: String,
+        /// Nothing on success, the service's reason on a refusal.
+        result: Result<(), String>,
+    },
     /// The service stopped answering: the socket went, or the board would not
     /// read. The worker tries again by itself.
     Gone {
@@ -91,6 +98,9 @@ pub struct Feed {
     events: Receiver<FeedEvent>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    tx: Sender<FeedEvent>,
+    dir: PathBuf,
+    repo: Option<String>,
 }
 
 /// The flags the screen sets and the worker reads.
@@ -122,6 +132,7 @@ impl Feed {
         });
         let worker = {
             let shared = Arc::clone(&shared);
+            let (dir, repo, tx) = (dir.clone(), repo.clone(), tx.clone());
             thread::Builder::new()
                 .name("shprd-tui-feed".to_owned())
                 .spawn(move || run(&shared, &dir, repo, &tx))
@@ -131,6 +142,9 @@ impl Feed {
             events,
             shared,
             worker,
+            tx,
+            dir,
+            repo,
         }
     }
 
@@ -142,6 +156,21 @@ impl Feed {
     /// Asks the worker for `GET /api/state` at its next chance.
     pub fn refresh(&self) {
         self.shared.refresh.store(true, Ordering::Relaxed);
+    }
+
+    /// Posts one action to `/api/action` on its own thread and answers with a
+    /// [`FeedEvent::Acted`], so a slow service never stops the keyboard.
+    pub fn act(&self, what: String, action: Action) {
+        let (tx, dir, repo) = (self.tx.clone(), self.dir.clone(), self.repo.clone());
+        let _ = thread::Builder::new()
+            .name("shprd-tui-act".to_owned())
+            .spawn(move || {
+                let result = Client::connect(&dir, repo)
+                    .and_then(|client| client.act(&action))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string());
+                send(&tx, FeedEvent::Acted { what, result });
+            });
     }
 
     /// Asks the worker to drop its socket and open a fresh one.
