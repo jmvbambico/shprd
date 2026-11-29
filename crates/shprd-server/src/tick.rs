@@ -1419,7 +1419,7 @@ impl Worker {
                 else {
                     return false;
                 };
-                match Git::new(&PathBuf::from(&attempt.worktree)).head_sha() {
+                match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
                     Ok(head) => !shprd_core::tick::same_commit(&head, reported),
                     Err(_) => true,
                 }
