@@ -489,6 +489,12 @@ pub struct Worker {
     /// as before and keeps no news. A wired desk still tells nobody when the run
     /// has no coordinator pane recorded, and keeps the lines for a later pass.
     pub news: Option<NewsDesk>,
+    /// Reads the free space of the worktree root's volume for the disk floor
+    /// (`tasks.min_free_gb`).
+    ///
+    /// `None` when the caller has no disk to guard (a test, a record-only
+    /// pass): no start is then held.
+    pub free_space: Option<crate::disk::FreeSpace>,
 }
 
 impl Worker {
@@ -621,6 +627,9 @@ impl Worker {
             if working >= usize::try_from(config.tick.max_running.max(1)).unwrap_or(usize::MAX) {
                 return;
             }
+            if self.disk_held().is_some() {
+                return;
+            }
             let step = Step::Start { task: task.clone() };
             match (self.start)(&self.repo, &task) {
                 Ok(detail) if detail.starts_with(start_queue::QUEUED_PREFIX) => return,
@@ -638,6 +647,105 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Whether a new worker must wait for disk space; the reason when it must.
+    ///
+    /// Below `tasks.min_free_gb` the janitor's cleanup of past runs and handed-in
+    /// build output runs first. If the disk is still below the floor, one
+    /// run-wide card says how much is free and what the root holds, and nothing
+    /// starts. The first check above the floor clears the hold, so starts resume
+    /// by themselves. A running worker is never touched.
+    fn disk_held(&self) -> Option<String> {
+        use shprd_core::settings::Loaded;
+
+        let read = self.free_space.as_ref()?;
+        let loaded = Loaded::read(&self.home, Some(&self.repo)).ok()?;
+        let floor_gb = loaded.resolve(None).tasks().min_free_gb;
+        let marker = crate::disk::marker(&self.state_dir);
+        if floor_gb == 0 {
+            let _ = std::fs::remove_file(&marker);
+            return None;
+        }
+        let floor = u64::from(floor_gb) * crate::disk::GIB;
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let mut free = read(&layout.root)?;
+        if free >= floor {
+            let _ = std::fs::remove_file(&marker);
+            return None;
+        }
+        self.clean_for_space(&layout);
+        free = read(&layout.root).unwrap_or(free);
+        if free >= floor {
+            let _ = std::fs::remove_file(&marker);
+            return None;
+        }
+        if !marker.exists() {
+            let body = crate::disk::card_body(
+                free,
+                floor_gb,
+                &layout.root,
+                &crate::disk::holdings(&layout.root),
+            );
+            let raised = self.commit(EventKind::Escalated {
+                task: None,
+                body,
+                default_action: String::from(
+                    "shprd starts workers again by itself once free space is back above the floor; free some space, or lower `tasks.min_free_gb`",
+                ),
+            });
+            match raised {
+                Ok(_) => {
+                    let written = std::fs::create_dir_all(&self.state_dir)
+                        .and_then(|()| std::fs::write(&marker, b"held"));
+                    if let Err(err) = written {
+                        tracing::warn!(%err, "could not write the disk hold marker");
+                    }
+                }
+                Err(err) => tracing::warn!(%err, "the disk floor card could not be recorded"),
+            }
+        }
+        Some(format!(
+            "{} free, below the {floor_gb} GB floor",
+            shprd_git::janitor::human_size(free)
+        ))
+    }
+
+    /// The janitor's disk cleanup, for a start that found the disk below its
+    /// floor: past runs' worktrees and handed-in tasks' build output.
+    fn clean_for_space(&self, layout: &Layout) {
+        let Ok((state, _)) = ledger::load(&self.repo) else {
+            return;
+        };
+        let Some(run) = state.run.clone() else {
+            return;
+        };
+        let Some(name) = self
+            .repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let Ok(Some(lock)) = integrate::try_lock_run(&self.home, &name, &run.run_id) else {
+            return;
+        };
+        let actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state);
+        for outcome in shprd_git::janitor::execute(&self.repo, layout, &actions) {
+            match outcome.result {
+                Ok(kinds) => {
+                    for kind in kinds {
+                        if let Err(err) = self.commit(kind) {
+                            tracing::warn!(%err, "could not record a cleanup");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(step = %outcome.action.describe(), %error, "a cleanup for space failed")
+                }
+            }
+        }
+        drop(lock);
     }
 
     /// Cleans up the worktrees, branches and windows of tasks that landed or were
@@ -1565,6 +1673,14 @@ impl Worker {
     ) -> StepReport {
         let mut cause: Option<String> = None;
         let result = match step {
+            Step::Start { .. } | Step::SendBack { .. } if self.disk_held().is_some() => {
+                // Held, not failed: the task stays queued and the next pass asks again.
+                return StepReport::done(
+                    step,
+                    "held: the disk is below its free-space floor",
+                    None,
+                );
+            }
             Step::Start { task } => self.start_task(task),
             Step::Review { task } => self.review_task(state, task),
             Step::SkipReview { task } => self.skip_review(state, task),

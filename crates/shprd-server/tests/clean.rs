@@ -274,6 +274,7 @@ impl Fixture {
             after_write: None,
             hub: Hub::new(),
             news: None,
+            free_space: None,
         }
     }
 
