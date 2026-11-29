@@ -43,24 +43,82 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
-/// Closes every open card whose waiting hook is gone.
+/// How long a permission card must be open before its pane may call it stale.
 ///
-/// A permission prompt answered in the pane, declined by the program's own
-/// timeout or left behind by an agent that moved on kills the hook behind it,
-/// and nobody is left to read the card's answer. The card is answered with its
-/// refusing choice (the hook that would act on it is gone) and leaves For you.
-/// A card with no recorded owner, or one already answered, is left alone.
-fn close_stale_asks(env: &SpawnEnv<'_>, state: &RunState, now_ms: u64, lines: &mut Vec<String>) {
+/// A prompt takes a moment to draw after the hook raises its card; reading the
+/// pane inside that window would close a card whose prompt is about to appear.
+const PROMPT_DRAW_GRACE_MS: u64 = 15_000;
+
+/// Screen text that means a permission prompt is waiting for a keypress.
+const PERMISSION_PROMPT_MARKERS: [&str; 5] = [
+    "do you want to",
+    "esc to cancel",
+    "(y/n)",
+    "don't ask again",
+    "allow this",
+];
+
+/// Whether the pane of `task` is readable and shows no permission prompt.
+///
+/// `false` whenever the answer is uncertain: no pane, a host that will not
+/// hand the screen over, or a host that reports the agent blocked.
+fn prompt_is_gone(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
+    let Some(attempt) = task.attempts.last() else {
+        return false;
+    };
+    let Some(tab) = recorded_tab(env, &task.id, attempt.n) else {
+        return false;
+    };
+    let Ok(Some(pane)) = pane_for(mux, env, &tab) else {
+        return false;
+    };
+    if matches!(mux.agent_state(&pane), Ok(AgentState::Blocked)) {
+        return false;
+    }
+    let Ok(screen) = mux.read(&pane, 20) else {
+        return false;
+    };
+    let screen = screen.to_lowercase();
+    !PERMISSION_PROMPT_MARKERS
+        .iter()
+        .any(|marker| screen.contains(marker))
+}
+
+/// Closes every open permission card whose prompt is gone.
+///
+/// A prompt answered in the pane, declined by the program's own timeout or left
+/// behind by an agent that moved on leaves nobody to read the card's answer,
+/// yet its hook may sit blocked for the rest of the card's life. The prompt is
+/// gone when the hook that raised the card has exited, or when the worker's
+/// pane (after a short draw grace) no longer shows a permission prompt. The
+/// card is answered with its refusing choice and leaves For you. A card with no
+/// owner and no readable pane, or one already answered, is left alone.
+fn close_stale_asks(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    state: &RunState,
+    now_ms: u64,
+    lines: &mut Vec<String>,
+) {
     let queue = shprd_core::ask::AskQueue::for_repo(&env.ctx.root);
     let engine = env.ctx.as_actor(Actor::Engine);
     for ((task, ask), record) in &state.asks {
         if record.answer.is_some() || record.expires_at_ms.is_some_and(|until| until <= now_ms) {
             continue;
         }
-        let Some(pid) = queue.owner_of(task, ask) else {
+        if matches!(queue.answer_of(task, ask), Ok(Some(_))) {
             continue;
-        };
-        if process_alive(pid) || matches!(queue.answer_of(task, ask), Ok(Some(_))) {
+        }
+        let hook_gone = queue
+            .owner_of(task, ask)
+            .is_some_and(|pid| !process_alive(pid));
+        let pane_gone = record.kind == shprd_core::ask::AskKind::Permission
+            && now_ms.saturating_sub(record.created_at_ms) >= PROMPT_DRAW_GRACE_MS
+            && state
+                .tasks
+                .get(task)
+                .is_some_and(|task| prompt_is_gone(mux, env, task));
+        if !hook_gone && !pane_gone {
             continue;
         }
         let answer = record
@@ -246,7 +304,7 @@ impl Watcher {
         let mut lines = Vec::new();
         self.tick_cooldowns(env, &state, now_ms, &mut lines)?;
         self.tick_reviews(mux, env, &state, &mut lines)?;
-        close_stale_asks(env, &state, now_ms, &mut lines);
+        close_stale_asks(mux, env, &state, now_ms, &mut lines);
         for task in state.tasks.values() {
             // Only work in flight is watched: a task that reported has nothing
             // to hand over, and one a human dropped is nobody's worker to miss.
@@ -4256,6 +4314,60 @@ project_dirs = []
         };
         assert_eq!(answer_of("gone").as_deref(), Some("Deny"));
         assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
+    }
+
+    /// SHP-30: a prompt answered in the pane while its hook still waits closes
+    /// the card in one pass; a prompt still on screen keeps it open.
+    #[test]
+    fn a_permission_card_closes_when_the_pane_no_longer_shows_its_prompt() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
+        let queue = AskQueue::for_repo(&ctx.root);
+        // The hook (this process) stays alive throughout.
+        let ask = Ask::new("live", "T1", AskKind::Permission, "Run: cargo test", 1_000)
+            .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "live", std::process::id())
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "live".to_string(),
+            ask_kind: AskKind::Permission,
+            text: "Run: cargo test".to_string(),
+            options: vec!["Allow".to_string(), "Deny".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: ask.expires_at_ms,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        let answered = || {
+            let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+            state.asks[&("T1".to_string(), "live".to_string())]
+                .answer
+                .as_ref()
+                .map(|a| a.text.clone())
+        };
+        let mut watcher = Watcher::new(Policy::default());
+        mux.set_screen(
+            &pane,
+            "Bash command\ncargo test\nDo you want to proceed?\n1. Yes",
+        );
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(answered(), None, "a prompt on screen keeps its card");
+        // Resolved in the pane, without the board.
+        mux.set_screen(&pane, "ran cargo test\nall green");
+        watcher
+            .tick(&mux, &env, 1_700_000_005_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(answered().as_deref(), Some("Deny"));
     }
 
     #[test]
