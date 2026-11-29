@@ -184,11 +184,16 @@ fn herdr_lists_shprd(herdr: &Path) -> bool {
         .args(["plugin", "list"])
         .output()
         .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .any(|l| l.trim_start().starts_with("- shprd "))
+            out.status.success() && output_names_shprd(&String::from_utf8_lossy(&out.stdout))
         })
         .unwrap_or(false)
+}
+
+/// True when any token of the list output (plain text, a table or JSON) is
+/// exactly `shprd`.
+fn output_names_shprd(text: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')))
+        .any(|t| t == "shprd")
 }
 
 #[cfg(test)]
@@ -211,6 +216,15 @@ mod tests {
         let out = merge_block(&text, &key_block()).unwrap();
         assert!(out.starts_with("top = 1\n") && out.ends_with("bottom = 2\n"));
         assert!(!out.contains("stale"));
+    }
+
+    #[test]
+    fn list_output_formats_are_recognised() {
+        assert!(output_names_shprd("- shprd (linked)\n"));
+        assert!(output_names_shprd("NAME  PATH\nshprd  /x/y\n"));
+        assert!(output_names_shprd("[{\"name\": \"shprd\", \"id\":1}]"));
+        assert!(!output_names_shprd("- shprd-other\n- foo\n"));
+        assert!(!output_names_shprd(""));
     }
 
     #[test]
