@@ -63,7 +63,13 @@ fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
             FeedEvent::Gone { reason } => model.away(reason, now_ms()),
         }
     }
+    let was_live = model.view().link.is_live();
     model.tick(now_ms());
+    // The board just went stale with the socket still open: a silent socket is
+    // a dead one, so open another rather than wait on it.
+    if was_live && !model.view().link.is_live() {
+        feed.reconnect();
+    }
     app.view = model.view().clone();
 }
 

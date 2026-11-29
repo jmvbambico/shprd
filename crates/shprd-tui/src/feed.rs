@@ -97,6 +97,7 @@ pub struct Feed {
 struct Shared {
     stop: AtomicBool,
     refresh: AtomicBool,
+    reconnect: AtomicBool,
 }
 
 impl std::fmt::Debug for Feed {
@@ -117,6 +118,7 @@ impl Feed {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             refresh: AtomicBool::new(false),
+            reconnect: AtomicBool::new(false),
         });
         let worker = {
             let shared = Arc::clone(&shared);
@@ -141,6 +143,16 @@ impl Feed {
     pub fn refresh(&self) {
         self.shared.refresh.store(true, Ordering::Relaxed);
     }
+
+    /// Asks the worker to drop its socket and open a fresh one.
+    ///
+    /// The screen calls this when the service has been quiet for too long: a
+    /// socket that is open but no longer answered is as dead as one that
+    /// closed, and only a new one (and the snapshot it reads first) clears the
+    /// banner.
+    pub fn reconnect(&self) {
+        self.shared.reconnect.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Feed {
@@ -155,6 +167,8 @@ impl Drop for Feed {
 /// The worker: connect, follow, and connect again until it is told to stop.
 fn run(shared: &Shared, dir: &std::path::Path, repo: Option<String>, tx: &Sender<FeedEvent>) {
     while !shared.stop.load(Ordering::Relaxed) {
+        // A reconnect asked for before this try is answered by this try.
+        shared.reconnect.store(false, Ordering::Relaxed);
         let client = match Client::connect(dir, repo.clone()) {
             Ok(client) => client,
             Err(err) => {
@@ -217,6 +231,10 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
+        }
+        // The screen found the socket silent: drop it and open another.
+        if shared.reconnect.swap(false, Ordering::Relaxed) {
+            return Ok(Outcome::Reconnect);
         }
         // The screen's own asks: `r`, and a notice past the board it has.
         if shared.refresh.swap(false, Ordering::Relaxed) {
