@@ -111,9 +111,8 @@ test("a start that fails says why, in the row, and does not retry every look", a
   await view.start();
   assert.equal(view.failure, "no such folder: /repo/demo", "the first line, not the stack");
   assert.equal(view.service, null);
-  const word = view.actions(herdr.theme()).find((action) => action.id === "service").word;
-  assert.equal(word, "shprd: no such folder: /repo/demo");
   assert.equal(herdr.shared("service.status").phase, "failed");
+  assert.equal(herdr.shared("service.status").reason, "no such folder: /repo/demo", "the bar's chip reads it");
 
   // The next look inside the retry window starts nothing.
   const before = herdr.HC_CALLS.length;
@@ -145,16 +144,6 @@ test("SHPR-70: a folder that is not a git repository is served all the same", as
   assert.ok(!String(view.failure ?? "").includes("not a git repository"), `no refusal: ${view.failure}`);
 });
 
-test("SHPR-70: a chat line that could not be sent says why in the sidebar's foot", async () => {
-  const { view } = await footer();
-  view.service = { record: { port: 1 } };
-  herdr.setShared(SEND_PROBLEM, { folder: "/repo/demo", text: "I couldn't make this folder a git repository: no space left" });
-  const word = view.actions(herdr.theme()).find((action) => action.id === "service").word;
-  assert.match(word, /demo: I couldn't make this folder a git repository/);
-  herdr.setShared(SEND_PROBLEM, { folder: "/elsewhere", text: "not ours" });
-  assert.equal(view.actions(herdr.theme()).find((action) => action.id === "service").word, "shprd: service up · demo");
-  herdr.setShared(SEND_PROBLEM, null);
-});
 
 test("a window with no service starts the one by itself; an up service is left alone", async () => {
   const { view } = await footer();
@@ -185,9 +174,11 @@ test("switching spaces starts nothing and only changes the repository the row na
   ]);
   view.folder = "/repo/other";
   const calls = herdr.HC_CALLS.length;
-  assert.equal(view.actions(herdr.theme())[2].word, "shprd: service up · other");
+  view.publish();
+  assert.equal(herdr.shared("service.status").repo, "other");
   view.folder = "/repo/demo";
-  assert.equal(view.actions(herdr.theme())[2].word, "shprd: service up · demo");
+  view.publish();
+  assert.equal(herdr.shared("service.status").repo, "demo");
   assert.equal(herdr.HC_CALLS.length, calls, "no start, no kill");
 });
 
@@ -225,22 +216,38 @@ test("a start that the core is already serving is not run twice", async () => {
 
 // -- the footer's rows -----------------------------------------------------
 
-test("the footer's rows are the app's settings, shprd's own, and the service", async () => {
+test("the footer's rows are the app's settings, shprd's own, and Add machine", async () => {
   const { view } = await footer();
   const actions = view.actions(herdr.theme());
   assert.deepEqual(
     actions.map((action) => action.id),
-    ["settings", "shprd", "service"],
-    "Shepherdr's three rows, with shprd's service in place of Add machine",
+    ["settings", "shprd", "machine"],
+    "Shepherdr's three rows: Add machine is back where the service row was",
   );
-  // The service row is a click only while there is nothing to look at.
-  view.folder = "/repo/demo";
-  assert.equal(typeof view.actions(herdr.theme())[2].onClick, "function");
-  herdr.setSpaces([{ id: "s1", active: true, folder: "/repo/demo" }]);
-  view.folder = "/repo/demo";
-  view.service = { record: { port: 7311 } };
-  assert.equal(view.actions(herdr.theme())[2].onClick, null);
-  assert.equal(view.actions(herdr.theme())[2].word, "shprd: service up · demo");
+  assert.equal(actions[2].word, "Add machine");
+  actions[2].onClick();
+  assert.deepEqual(herdr.RUNS.at(-1), { name: "mod.open", args: { name: "machine-add" } });
+});
+
+test("a space on another machine is never sent to the service as a repository", async () => {
+  const { view } = await footer();
+  view.service = { base: "http://127.0.0.1:7001", dir: "/s", record: { id: "x", port: 7001 }, token: "t" };
+  herdr.setSpaces([
+    { id: "s1", active: false, folder: "/repo/demo", machine: null },
+    { id: "s2", active: true, folder: "/home/other/repo", machine: "box" },
+  ]);
+  const sent = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push({ url, init });
+    return { ok: true, status: 200, text: async () => "{}", json: async () => ({}) };
+  };
+  try {
+    await view.sync();
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.deepEqual(JSON.parse(sent[0].init.body), { folders: ["/repo/demo"] });
 });
 
 test("the shprd row opens the settings window over the layout, not a panel tab", async () => {
@@ -340,8 +347,6 @@ test("a missed look while the pid is alive keeps showing up, and starts or kills
   assert.equal(view.service, was, "the service it had is still shown");
   assert.equal(herdr.shared("service.status").phase, "up");
   assert.equal(herdr.HC_CALLS.length, 0, "no kill, no start");
-  const word = view.actions(herdr.theme()).find((action) => action.id === "service").word;
-  assert.match(word, /service up/);
 });
 
 test("a window that never saw the service says reconnecting while its pid is alive, never Starting", async () => {
@@ -349,9 +354,6 @@ test("a window that never saw the service says reconnecting while its pid is ali
   await view.inspect(view.cx);
   assert.equal(herdr.shared("service.status").phase, "reconnecting");
   assert.equal(herdr.HC_CALLS.length, 0);
-  const row = view.actions(herdr.theme()).find((action) => action.id === "service");
-  assert.equal(row.word, "shprd: reconnecting…");
-  assert.equal(row.onClick, null);
 });
 
 test("a probe that cannot run does not make a service dead", async () => {
@@ -384,4 +386,34 @@ test("while a self-update is replacing the service the footer starts nothing", a
   herdr.setExec(async (command, args) => (command === "kill" ? { code: 1, stdout: "", stderr: "" } : shell()(command, args)));
   await view.inspect(view.cx);
   assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "a stale mark is ignored");
+});
+
+
+// -- the bottom bar's service chip -------------------------------------------
+
+test("the bottom bar's chip reads 'shprd · up' or red 'shprd · down', and the run sits at the right", async () => {
+  const { default: Status } = await import("../mods/shprd-status/main.js");
+  const { record, walk } = await import("./stub-gpui.js");
+  herdr.reset();
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/repo/demo", branch: "feat/x" }]);
+  const texts = (root) => walk(root).flatMap((node) => node.kids.filter((kid) => typeof kid === "string"));
+  record(true);
+  try {
+    const bar = new Status();
+    bar.cx = context().cx;
+    bar.state = null;
+    bar.service = { record: { port: 1 } };
+    let words = texts(bar.render());
+    assert.ok(words.includes("shprd · up"), `up: ${words}`);
+    assert.ok(!words.some((w) => w.endsWith("· shprd")), "no trailing repo name");
+    assert.ok(walk(bar.render()).some((node) => node.idv === "status-service"));
+    bar.service = null;
+    bar.failure = null;
+    words = texts(bar.render());
+    assert.ok(words.includes("shprd · down"), `down: ${words}`);
+    assert.ok(words.includes("This computer"));
+    assert.ok(words.indexOf("This computer") < words.indexOf("shprd · down") && words.indexOf("shprd · down") < words.indexOf("feat/x"), "chip after the machine, branch at the right");
+  } finally {
+    record(false);
+  }
 });

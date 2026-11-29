@@ -20,12 +20,12 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { keys, run, spaces, theme, window } from "herdr";
+import { keys, run, shared, spaces, theme, window } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { SEND_PROBLEM, activeFolder, adoptCache, attach, downNotice, forgetAll, normalizeFolder, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { counts, lastFailure, runShort, since } from "./lib/board.js";
 import { needTask } from "./lib/asks.js";
-import { badge, countBadge, icon, openNeeds } from "./lib/panel.js";
+import { badge, countBadge, icon, openNeeds, openSettings } from "./lib/panel.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { followChanges } from "./lib/watch.js";
 
@@ -162,6 +162,31 @@ export default class Status extends View {
       .child(div().text_color(color ?? t.muted).child(text));
   }
 
+  /**
+   * The service's one chip: `shprd · up`, or red `shprd · down` (or the reason it
+   * is down). A chat line that could not be sent says so here in red while the
+   * service is up. Clicking opens shprd's settings; the footer mod is what finds
+   * and starts the service.
+   */
+  chip(t, colors, live) {
+    const problem = shared(SEND_PROBLEM);
+    const stuck =
+      live && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(activeFolder() ?? "") ? String(problem.text).slice(0, 140) : null;
+    const word = stuck ?? (live ? "shprd · up" : this.failure ?? "shprd · down");
+    return h_flex()
+      .id("status-service")
+      .flex_none()
+      .gap(6)
+      .items_center()
+      .px(6)
+      .h(20)
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .hover((style) => style.bg(t.hover))
+      .on_click(() => openSettings())
+      .child(div().text_color(stuck || !live ? colors.red : colors.green).child(word));
+  }
+
   render() {
     syncRepo(this);
     const t = theme();
@@ -185,13 +210,7 @@ export default class Status extends View {
       .text_size(TEXT.label)
       .text_color(t.muted)
       .child(this.label(t, "monitor", "This computer"))
-      .when(live && Boolean(this.state), (el) =>
-        el.child(div().flex_none().text_color(t.foreground).child(this.failure ?? runShort(this.state))),
-      )
-      .when(!live, (el) =>
-        el.child(div().flex_none().text_color(colors.red).child(this.failure ?? "shprd · down")),
-      )
-      .when(Boolean(branch), (el) => el.child(this.label(t, "branch", branch)))
+      .child(this.chip(t, colors, live))
       .when(live && need > 0, (el) =>
         el.child(
           h_flex()
@@ -212,6 +231,12 @@ export default class Status extends View {
         ),
       )
       .child(div().flex_1())
+      // The run and the branch sit together at the right, before the failure and
+      // the key hint, so the service chip has the room next to "This computer".
+      .when(live && Boolean(this.state), (el) =>
+        el.child(div().flex_none().text_color(t.foreground).child(this.failure ?? runShort(this.state))),
+      )
+      .when(Boolean(branch), (el) => el.child(this.label(t, "branch", branch)))
       // The last pass's failure sits at the right, before the key hint and never
       // instead of it: it has a width of its own and is cut inside it, so a long
       // error cannot push the way out of the window off the edge.

@@ -44,7 +44,6 @@ import { exec, hc, home, readTextFile, run, setShared, shared, spaces, theme } f
 
 import {
   Client,
-  SEND_PROBLEM,
   SERVICE_STATUS,
   SERVICE_TERMINAL,
   activeFolder,
@@ -61,7 +60,7 @@ import {
   terminalName,
 } from "./lib/client.js";
 import { icon, openSettings } from "./lib/panel.js";
-import { SPACE, TEXT, tone } from "./lib/tokens.js";
+import { SPACE, TEXT } from "./lib/tokens.js";
 
 /** How often the footer asks whether the service is up. */
 const FLOOR_MS = 8000;
@@ -309,44 +308,17 @@ export default class Chrome extends View {
   /**
    * The footer's rows, in order: what each one says and what its click does.
    *
-   * The first two are Shepherdr's (`mods/workspace-chrome-shepherdr`): the app's
-   * settings and shprd's own; the third — shprd's twist — is the service. A row is
-   * an icon and a word and nothing else, so the service's state is the word and
-   * the icon's colour: green when it answers, amber while it starts, red when it
-   * does not.
+   * Shepherdr's three: the app's settings, shprd's own, and Herdr's own *Add
+   * machine*, which opens Herdr's `machine-add` dialog by asking for it (nothing of
+   * Herdr's is copied). The service's state is not a row any more: it is a chip in
+   * the bottom bar (`shprd-status`); this footer still finds and starts the
+   * service and publishes its state.
    */
   actions(t) {
-    const online = this.service !== null;
-    const name = repoName(this.folder ?? "");
-    const word = online
-      ? name
-        ? `shprd: service up · ${name}`
-        : "shprd: service up"
-      : this.reconnecting
-        ? "shprd: reconnecting…"
-        : this.starting
-        ? "shprd: starting the service…"
-        : this.failure
-          ? `shprd: ${this.failure}`
-          : "shprd: service not up";
-    const colors = tone(t);
-    // A chat line that could not be sent (a folder git would not take) says why
-    // here too, in the chat's own words, while the service itself is fine.
-    const problem = shared(SEND_PROBLEM);
-    const stuck =
-      online && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(this.folder ?? "")
-        ? String(problem.text).slice(0, 140)
-        : null;
     return [
       { id: "settings", word: "Settings", icon: "settings", color: t.muted, onClick: () => run("app.settings") },
       { id: "shprd", word: "shprd", icon: "crook", color: t.muted, onClick: () => openSettings() },
-      {
-        id: "service",
-        word: stuck ? `${name || "shprd"}: ${stuck}` : word,
-        icon: "plug",
-        color: stuck ? colors.red : online ? colors.green : this.reconnecting ? t.muted : this.starting ? colors.amber : colors.red,
-        onClick: online || this.starting || this.reconnecting ? null : () => this.start(),
-      },
+      { id: "machine", word: "Add machine", icon: "plus", color: t.dim, onClick: () => run("mod.open", { name: "machine-add" }) },
     ];
   }
 
@@ -378,6 +350,9 @@ function spaceFolders() {
   const seen = new Map();
   try {
     for (const space of spaces() ?? []) {
+      // A space on another machine (`machine` set) has a folder there, not here:
+      // sending it would register a remote folder as a local repository.
+      if (space?.machine) continue;
       const raw = space?.folder ? String(space.folder) : "";
       const key = normalizeFolder(raw);
       if (key && !seen.has(key)) seen.set(key, raw.replace(/\/+$/, ""));
