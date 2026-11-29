@@ -1,12 +1,23 @@
 //! `shprd-tui`: the terminal client binary (its own bin, not a `shprd` subcommand).
+//!
+//! It does no I/O of its own beyond the keyboard and the screen: the state
+//! directory is resolved here, and everything else — the socket, the snapshots,
+//! the reconnect — is [`shprd_tui::feed`], folded by [`shprd_tui::view`]. A
+//! service that stops answering turns into a banner and a reconnect, never a
+//! frozen frame, because nothing that can block runs on the drawing thread.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use shprd_tui::app::App;
-use shprd_tui::client::{Client, state_dir};
+use shprd_tui::client::state_dir;
+use shprd_tui::feed::{Feed, FeedEvent};
+use shprd_tui::view::{Effect, ViewModel};
+
+/// How often the frame is redrawn, and the keyboard read, ms.
+const FRAME: Duration = Duration::from_millis(100);
 
 fn main() -> Result<()> {
     let home = std::env::var_os("HOME")
@@ -19,69 +30,70 @@ fn main() -> Result<()> {
         .map(|p| p.display().to_string());
 
     let mut app = App::new();
-    let mut client = Client::connect(&dir, repo.clone());
-    refresh(&mut app, &mut client, &dir, &repo);
+    let mut model = ViewModel::new();
+    let feed = Feed::spawn(dir, repo);
+    feed.refresh();
 
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, &mut app, &mut client, &dir, &repo);
+    let result = run(&mut terminal, &mut app, &mut model, &feed);
     ratatui::restore();
     result
 }
 
-fn refresh(
-    app: &mut App,
-    client: &mut Result<Client, shprd_tui::client::ClientError>,
-    dir: &std::path::Path,
-    repo: &Option<String>,
-) {
-    if client.is_err() {
-        *client = Client::connect(dir, repo.clone());
-    }
-    let result = match client.as_ref() {
-        Ok(c) => c.state(),
-        Err(err) => Err(shprd_tui::client::ClientError::Request(err.to_string())),
-    };
-    match result {
-        Ok(snapshot) => {
-            app.model.snapshot = Some(snapshot);
-            app.model.error = None;
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Folds everything the worker saw since the last frame into the view.
+fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
+    while let Some(event) = feed.try_recv() {
+        match event {
+            FeedEvent::Hello { seq } => model.hello(seq, now_ms()),
+            FeedEvent::Heard => model.heard(now_ms()),
+            FeedEvent::Change(change) => {
+                if model.change(*change, now_ms()) == Effect::Refetch {
+                    feed.refresh();
+                }
+            }
+            FeedEvent::Snapshot(snapshot) => model.snapshot(*snapshot, now_ms()),
+            FeedEvent::Gone { reason } => model.away(reason, now_ms()),
         }
-        Err(err) => {
-            // A dead service changes its id; reconnect on the next pass.
-            app.model.error = Some(err.to_string());
-            *client = Client::connect(dir, repo.clone());
-        }
     }
+    let was_live = model.view().link.is_live();
+    model.tick(now_ms());
+    // The board just went stale with the socket still open: a silent socket is
+    // a dead one, so open another rather than wait on it.
+    if was_live && !model.view().link.is_live() {
+        feed.reconnect();
+    }
+    app.view = model.view().clone();
 }
 
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    client: &mut Result<Client, shprd_tui::client::ClientError>,
-    dir: &std::path::Path,
-    repo: &Option<String>,
+    model: &mut ViewModel,
+    feed: &Feed,
 ) -> Result<()> {
-    let mut idle = 0;
     while !app.quit {
-        terminal.draw(|f| app.render(f))?;
-        if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                match key.code {
+        drain(app, model, feed);
+        terminal.draw(|frame| app.render(frame))?;
+        if event::poll(FRAME)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
                     KeyCode::Tab | KeyCode::Right => app.next(),
                     KeyCode::BackTab | KeyCode::Left => app.prev(),
-                    KeyCode::Char('r') => idle = 20,
+                    KeyCode::Char('r') => feed.refresh(),
                     _ => {}
-                }
+                },
+                // A resize redraws on the next pass; nothing else is ours.
+                _ => {}
             }
-        } else {
-            idle += 1;
-        }
-        if idle >= 20 {
-            idle = 0;
-            refresh(app, client, dir, repo);
         }
     }
     Ok(())

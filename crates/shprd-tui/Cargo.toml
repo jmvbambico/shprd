@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 shprd-api = { path = "../shprd-api" }
 thiserror.workspace = true
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 ureq.workspace = true
 
 [dev-dependencies]
