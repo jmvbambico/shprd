@@ -993,6 +993,14 @@ fn tick_task(
         watcher.watches.remove(&key);
         return Ok(());
     }
+    // A worker whose pane is gone and that never handed in is recorded stopped
+    // in this very pass, so its slot frees even if nothing can replace it. The
+    // hand-off below restarts it (a stopped attempt may be handed on, worktree
+    // and commits kept) and a failed or exhausted one leaves the escalation
+    // card the coordinator restarts it from.
+    if process_exited {
+        stop_lost_attempt(env, events, &task.id, attempt.n, true, lines);
+    }
     let record_error = record_error(
         program,
         &env.transcript_roots,
@@ -1049,7 +1057,6 @@ fn tick_task(
                         // escalation this records parks the watch from the next
                         // tick on, and nothing here decides it twice.
                         escalate(env, &task.id, &err, lines);
-                        stop_lost_attempt(env, events, &task.id, attempt.n, process_exited, lines);
                         break;
                     }
                 }
@@ -1061,8 +1068,6 @@ fn tick_task(
                     default_action: String::from("pick the task up by hand"),
                 })?;
                 lines.push(format!("escalated {}: {reason}", task.id));
-                // A worker that keeps dying is a lost attempt, not a working one.
-                stop_lost_attempt(env, events, &task.id, attempt.n, process_exited, lines);
             }
             // No quota call is wired yet, so a probe that is due reads as
             // recovered because the cooldown is over, not because anything
@@ -2385,7 +2390,6 @@ project_dirs = []
         let policy = Policy::default();
         let t0 = 1_700_000_000_000u64;
         let mut watcher = Watcher::new(policy.clone());
-        let mut stops = 0;
         for round in 0..=policy.exit_budget {
             let fresh = one_exit(
                 &mut watcher,
@@ -2395,9 +2399,12 @@ project_dirs = []
                 1,
                 t0 + 10_000 * round as u64,
             );
-            stops += count(&fresh, |kind| matches!(kind, EventKind::TaskStopped { .. }));
+            assert_eq!(
+                count(&fresh, |kind| matches!(kind, EventKind::TaskStopped { .. })),
+                1,
+                "every exit with no report is stopped in the pass that sees it: {fresh:?}"
+            );
         }
-        assert_eq!(stops, 1, "the lost attempt is stopped once");
         let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(state.tasks["T1"].status, TaskStatus::Failed);
         assert!(!state.tasks["T1"].attempts[0].worktree.is_empty());
