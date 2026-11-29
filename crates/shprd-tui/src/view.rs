@@ -685,6 +685,7 @@ mod tests {
             branch: "integration/m12".to_owned(),
             landed: 3,
             url: None,
+            head: None,
         });
         model.snapshot(snapshot, at(1_000));
         let counts = model.view().counts;
