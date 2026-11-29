@@ -299,21 +299,135 @@ fn ensure_branch(repo: &Path, base: &str, branch: &str) -> Result<bool, CliError
     if git.branch_exists(branch).unwrap_or(false) {
         return Ok(false);
     }
-    if git.rev_parse(base).is_err() {
+    let remote = shprd_git::worktree::remote_of(&git);
+    // With a remote, its base is the truth: a stale local ref must never be the
+    // point a run's tasks are cut from.
+    let remote_tip = match remote.as_deref() {
+        Some(name) => fetch_remote_base(&git, name, base).map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "refusing to start run: could not fetch {base:?} from {name}: {err}\nthe \
+                 integration branch is never cut from a local {base:?} that may be stale; fix \
+                 the remote and start again"
+            ))
+        })?,
+        None => None,
+    };
+    let local_tip = git.rev_parse(base).ok();
+    let start = match (&remote_tip, &local_tip) {
+        (Some(tip), local) => {
+            warn_if_behind(&git, base, local.as_deref(), tip);
+            tip.clone()
+        }
+        (None, _) if remote.is_some() => {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to start run: {} has no branch {base:?}, so {branch:?} cannot be cut \
+                 from it (a local {base:?} may be stale and is never used when a remote is \
+                 configured)\nname a base that exists on the remote with --base, or push \
+                 {base:?} first",
+                remote.as_deref().unwrap_or("the remote")
+            )));
+        }
+        (None, Some(local)) => local.clone(),
+        (None, None) => {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to start run: branch {base:?} does not exist in {}, so {branch:?} \
+                 cannot be cut from it\nname an existing base with --base, or make {base:?} \
+                 first (`git branch {base}`)",
+                repo.display()
+            )));
+        }
+    };
+    // A different branch of that name on the remote is the person's: refuse
+    // before anything is made, rather than push over it or cut a rival.
+    if let Some(name) = remote.as_deref()
+        && let Some(theirs) = remote_branch_tip(&git, name, branch)
+        && theirs != start
+    {
         return Err(CliError::Invalid(anyhow!(
-            "refusing to start run: branch {base:?} does not exist in {}, so {branch:?} cannot be \
-             cut from it\nname an existing base with --base, or make {base:?} first (`git branch \
-             {base}`)",
-            repo.display()
+            "refusing to start run: {name} already has a branch {branch:?} at {theirs}, which is \
+             not the tip of {base:?} ({start}); shprd never overwrites it\nuse a different \
+             --integration name, or delete or rename that remote branch"
         )));
     }
-    git.run(&["branch", branch, base]).map_err(|err| {
+    git.run(&["branch", branch, &start]).map_err(|err| {
         CliError::Invalid(anyhow!(
             "refusing to start run: could not create the integration branch {branch:?} from \
              {base:?}: {err}"
         ))
     })?;
+    if let Some(name) = remote.as_deref()
+        && remote_branch_tip(&git, name, branch).is_none()
+    {
+        // A new branch only: a plain push, never forced.
+        let spec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        if let Err(err) = git.run(&["push", name, &spec]) {
+            let _ = git.run(&["branch", "-D", branch]);
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to start run: could not push the new integration branch {branch:?} to \
+                 {name}: {err}\nthe branch was not kept; fix the remote and start again"
+            )));
+        }
+    }
     Ok(true)
+}
+
+/// Fetches `base` from `remote` and answers its tip.
+///
+/// `Ok(None)` means the remote was reached and has no such branch (then the
+/// local base is all there is). A remote that cannot be reached or fetched from
+/// is an `Err`: the local base may be stale, so it must not be used.
+fn fetch_remote_base(git: &Git, remote: &str, base: &str) -> Result<Option<String>, String> {
+    let heads = git
+        .run(&[
+            "ls-remote",
+            "--heads",
+            remote,
+            &format!("refs/heads/{base}"),
+        ])
+        .map_err(|err| err.to_string())?;
+    if heads.trim().is_empty() {
+        return Ok(None);
+    }
+    let tracking = format!("refs/remotes/{remote}/{base}");
+    let spec = format!("+refs/heads/{base}:{tracking}");
+    git.run(&["fetch", remote, &spec])
+        .map_err(|err| err.to_string())?;
+    git.rev_parse(&tracking)
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+/// The tip of `branch` on `remote`, or `None` when the remote has none.
+fn remote_branch_tip(git: &Git, remote: &str, branch: &str) -> Option<String> {
+    let out = git
+        .run(&[
+            "ls-remote",
+            "--heads",
+            remote,
+            &format!("refs/heads/{branch}"),
+        ])
+        .ok()?;
+    out.split_whitespace().next().map(str::to_string)
+}
+
+/// Warns when the local `base` is not the remote's tip, so the person knows the
+/// branch was cut from the remote's, not from theirs.
+fn warn_if_behind(git: &Git, base: &str, local: Option<&str>, remote_tip: &str) {
+    let Some(local) = local else {
+        return;
+    };
+    if local == remote_tip {
+        return;
+    }
+    let behind = git
+        .run(&["rev-list", "--count", &format!("{local}..{remote_tip}")])
+        .unwrap_or_default();
+    eprintln!(
+        "warning: local {base:?} is behind the remote by {} commit(s); the integration branch is \
+         cut from the remote's {base:?}, not the local one (update it with `git fetch` and a \
+         fast-forward of {base:?})",
+        behind.trim()
+    );
 }
 
 /// Records that the run is over, closing the tabs it left open.

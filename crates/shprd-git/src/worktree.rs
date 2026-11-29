@@ -428,7 +428,7 @@ pub fn host_of_url(url: &str) -> Option<String> {
 ///
 /// Shepherdr reads the remotes the same way, and a repository with no remote at
 /// all simply branches from its local base.
-pub(crate) fn remote_of(git: &Git) -> Option<String> {
+pub fn remote_of(git: &Git) -> Option<String> {
     let remotes = git.run(&["remote"]).ok()?;
     let names: Vec<&str> = remotes
         .lines()
