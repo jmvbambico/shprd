@@ -167,7 +167,11 @@ impl FactsSource for LiveFacts {
             Ok(None) => {
                 // Nothing is open. A pull request the log knows about may still
                 // have merged, and that is the fact worth having.
-                let number = known.map(|known| known.number)?;
+                // No pull request at all is a fact too, and the planner needs
+                // it to know a landing has one to open.
+                let Some(number) = known.map(|known| known.number) else {
+                    return Some(PrFacts::default());
+                };
                 let status = forge.status(number).ok()?;
                 Some(PrFacts {
                     open: !status.merged,
@@ -2687,6 +2691,18 @@ impl Worker {
                 let seq = self.record_conflict(found, &base, &err)?;
                 return Ok(StepReport::done(&step, conflict_message(task, &err), seq));
             }
+            // Red CI under `checks`: the task goes back with the failing check's
+            // name and log tail, as a failed `ci` gate the planner reads.
+            Err(LandError::ChecksFailed { number }) => {
+                let seq = self.record_ci_failure(found, forge, number)?;
+                return Ok(StepReport::done(
+                    &step,
+                    format!(
+                        "{task}'s pull request checks failed; sent back with the failing check's log"
+                    ),
+                    seq,
+                ));
+            }
             Err(err) => return Err(land_fail(err, task)),
         };
         let seq = self.record_landing(state, task, &base, &landed)?;
@@ -2850,6 +2866,54 @@ impl Worker {
             default_action: String::from("redo the task on top of the latest"),
         })?;
         self.notify(Some(escalated));
+        Ok(Some(failed))
+    }
+
+    /// Records red CI as a failed `ci` gate whose findings name each failing
+    /// check with its log tail, and closes the stale pull request.
+    ///
+    /// A verdict with no failing check named (a repository with no CI, a forge
+    /// that cannot say) is not a failure to send back: it is reported and the
+    /// next pass asks again.
+    fn record_ci_failure(
+        &self,
+        task: &Task,
+        forge: &dyn Forge,
+        number: u64,
+    ) -> Result<Option<u64>, String> {
+        let names = forge
+            .failing_checks(number)
+            .map_err(|err| format!("could not read pull request {number}'s checks: {err}"))?;
+        if names.is_empty() {
+            return Err(format!(
+                "pull request {number}'s checks failed but the forge named none, so {} stays put",
+                task.id
+            ));
+        }
+        let findings = names
+            .iter()
+            .map(|name| {
+                let tail = forge.failure_log(number, name).unwrap_or_default();
+                land::ci_finding(name, &tail)
+            })
+            .collect();
+        let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
+        let failed = self.commit(EventKind::GateFailed {
+            task: task.id.clone(),
+            attempt,
+            gate: shprd_core::rules::CI_FAILED_GATE.to_string(),
+            findings,
+            source: None,
+        })?;
+        self.notify(Some(failed));
+        // Best effort: the new attempt opens its own pull request.
+        let _ = forge.close(
+            number,
+            &format!(
+                "{} is being redone because its CI checks failed; the new attempt opens its own pull request.",
+                task.id
+            ),
+        );
         Ok(Some(failed))
     }
 

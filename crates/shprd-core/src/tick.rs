@@ -494,12 +494,20 @@ fn step_for(
         };
         return match policy {
             MergePolicy::Auto => Some(land),
-            // The checks are the forge's to report: while they run, or while the
-            // forge cannot say, nothing depends on them being green. A local
-            // landing has no forge to ask, so its checks are the hand-in's own
-            // report, which `ready_to_land` already read and accepted.
+            // The checks are the forge's to report. A local landing has no forge
+            // to ask, so its checks are the hand-in's own report, which
+            // `ready_to_land` already read and accepted. With a forge, the
+            // landing is what opens the pull request, so a task with none yet
+            // is landed to get one (it waits there); once one is open the
+            // landing waits only while its checks run, and runs again when they
+            // settle: green merges, red is recorded as a failed `ci` gate.
             MergePolicy::Checks if facts.local => Some(land),
-            MergePolicy::Checks => (pr.and_then(|pr| pr.checks) == Some(true)).then_some(land),
+            MergePolicy::Checks => match pr {
+                // The forge could not be asked: nothing is decided from it.
+                None => None,
+                Some(pr) if pr.open && pr.checks.is_none() => None,
+                Some(_) => Some(land),
+            },
             MergePolicy::Ask => {
                 if approval_matches(task, pr) {
                     Some(land)
@@ -574,7 +582,7 @@ fn after_failed_review(
     }
     // A landing that clashed with work that landed after the task was cut is
     // not a review failure: it goes back at once and spends no review round.
-    let conflict = rules::landing_conflict(task);
+    let conflict = rules::landing_conflict(task) || rules::ci_failed(task);
     if !conflict {
         gate::latest_failed_review(task)?;
     }
@@ -1361,9 +1369,11 @@ mod tests {
         let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
         assert!(steps.is_empty(), "checks are still running: {steps:?}");
 
+        // A red verdict runs the landing, which records the failed check and
+        // never merges; only a pending verdict is waited out.
         facts.prs.get_mut("A").expect("inserted").checks = Some(false);
         let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
-        assert!(steps.is_empty(), "failed checks do not land: {steps:?}");
+        assert_eq!(steps.len(), 1, "{steps:?}");
 
         facts.prs.get_mut("A").expect("inserted").checks = Some(true);
         let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
@@ -1374,6 +1384,25 @@ mod tests {
                 policy: MergePolicy::Checks,
             }]
         );
+    }
+
+    #[test]
+    fn a_checks_policy_opens_the_pull_request_when_there_is_none() {
+        // The landing is what opens the pull request, so a task with none yet
+        // is landed to get one; the forge being unreachable decides nothing.
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.prs.insert("A".to_string(), PrFacts::default());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Checks, 4));
+        assert!(steps.is_empty(), "{steps:?}");
     }
 
     #[test]

@@ -175,6 +175,17 @@ pub trait Forge {
         Ok(Vec::new())
     }
 
+    /// The last lines of the log of pull request `number`'s failed check
+    /// `check`. Empty when the forge does not say.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
+        let _ = (number, check);
+        Ok(String::new())
+    }
+
     /// Closes pull request `number` unmerged, leaving `comment` on it.
     ///
     /// A forge that cannot close one does nothing: the stale pull request is
@@ -234,6 +245,22 @@ impl GhForge {
         let user = user.trim();
         self.user = (!user.is_empty()).then(|| user.to_string());
         self
+    }
+
+    /// How many trailing log lines a failed check's finding carries.
+    const LOG_TAIL_LINES: usize = 20;
+
+    /// The run id in a check's link (`.../actions/runs/<id>/job/<id>`), if any.
+    fn run_id_from_link(link: &str) -> Option<String> {
+        let rest = link.split("/runs/").nth(1)?;
+        let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// The last `n` lines of `text`.
+    fn tail_lines(text: &str, n: usize) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
     }
 
     /// The same forge, running `program` instead of `gh`.
@@ -536,6 +563,32 @@ impl Forge for GhForge {
         Ok(self.checks(number)?.1)
     }
 
+    fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "checks".to_string(),
+            number.to_string(),
+            "--json".to_string(),
+            "name,link".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value: Value = self.parse(&text, "pr checks")?;
+        let run_id = value.as_array().into_iter().flatten().find_map(|row| {
+            (row.get("name")?.as_str()? == check)
+                .then(|| Self::run_id_from_link(row.get("link")?.as_str()?))?
+        });
+        let Some(run_id) = run_id else {
+            return Ok(String::new());
+        };
+        let args = vec![
+            "run".to_string(),
+            "view".to_string(),
+            run_id,
+            "--log-failed".to_string(),
+        ];
+        Ok(Self::tail_lines(&self.run(&args)?, Self::LOG_TAIL_LINES))
+    }
+
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -583,6 +636,9 @@ struct FakeState {
     merge_silent: bool,
     /// The pull requests the forge reports as conflicting with their base.
     conflicting: BTreeSet<u64>,
+    /// The failed checks `failing_checks` lists per pull request, each with the
+    /// log tail `failure_log` answers.
+    failing: BTreeMap<u64, Vec<(String, String)>>,
     /// What `newest` answers with, when the script sets one.
     newest: Option<PrLook>,
     /// A pull request a rival opens in the moment between `find_open` and
@@ -602,6 +658,7 @@ impl Default for FakeState {
             merge_fails: false,
             merge_silent: false,
             conflicting: BTreeSet::new(),
+            failing: BTreeMap::new(),
             newest: None,
             rival: None,
         }
@@ -735,6 +792,11 @@ impl FakeForge {
         self.state.borrow_mut().statuses.insert(number, status);
     }
 
+    /// Scripts the failed checks of pull request `number`, as `(name, log tail)`.
+    pub fn set_failing(&self, number: u64, checks: Vec<(String, String)>) {
+        self.state.borrow_mut().failing.insert(number, checks);
+    }
+
     /// Scripts `pr` as the open pull request `find_open` answers with.
     pub fn add_open(&self, pr: Pr) {
         self.state.borrow_mut().open.push(pr);
@@ -856,6 +918,29 @@ impl Forge for FakeForge {
             .conflicting
             .contains(&number)
             .then_some(false))
+    }
+
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.record(format!("failing_checks {number}"));
+        Ok(self
+            .state
+            .borrow()
+            .failing
+            .get(&number)
+            .map(|rows| rows.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_default())
+    }
+
+    fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
+        self.record(format!("failure_log {number} {check}"));
+        Ok(self
+            .state
+            .borrow()
+            .failing
+            .get(&number)
+            .and_then(|rows| rows.iter().find(|(name, _)| name == check))
+            .map(|(_, log)| log.clone())
+            .unwrap_or_default())
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
