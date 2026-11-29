@@ -149,7 +149,8 @@ async fn the_state_lists_the_space_and_the_agents_with_their_terminals() {
         "the repo's current branch"
     );
     let agents = state["live_agents"].as_array().expect("live_agents");
-    assert_eq!(agents.len(), 2);
+    // The list is of live agents: the fixture's finished one is not listed.
+    assert_eq!(agents.len(), 1);
     assert_eq!(agents[0]["role"], "worker");
     assert_eq!(agents[0]["task"], "T1");
     assert_eq!(agents[0]["state"], "working");
@@ -158,8 +159,6 @@ async fn the_state_lists_the_space_and_the_agents_with_their_terminals() {
         "a window binds a terminal block to it"
     );
     assert_eq!(agents[0]["space"], space);
-    assert_eq!(agents[1]["state"], "done");
-    assert_eq!(agents[1]["ended_ms"], 30);
 }
 
 #[tokio::test]
