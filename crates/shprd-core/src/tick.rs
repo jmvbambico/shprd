@@ -296,7 +296,7 @@ pub struct Input<'a> {
     pub review: bool,
 }
 
-/// Plans one pass: every action to take now, in task id order.
+/// Plans one pass: every action to take now, in [`start_order`].
 ///
 /// A finished run, or one that never started, gets nothing: there is nothing to
 /// advance. Otherwise each task is asked, in id order, for the one thing that
@@ -323,7 +323,8 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
     let max_running = input.config.tick.max_running.max(1);
     let mut running = running_count(state, input.facts, input.phases);
     let mut steps = Vec::new();
-    for (id, task) in &state.tasks {
+    for task in start_order(state) {
+        let id = &task.id;
         let phase = input
             .phases
             .get(id)
@@ -334,6 +335,67 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
         }
     }
     steps
+}
+
+/// The tasks in the order a pass asks them, which is the order slots go out.
+///
+/// A retry of a task already in progress comes first, then the task the most
+/// others wait on (transitively, counting only dependents that have not
+/// finished), then the oldest queued, then the numeric id, so `SHP-3` comes
+/// before `SHP-30` instead of after `SHP-29`.
+fn start_order(state: &RunState) -> Vec<&Task> {
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for task in state.tasks.values() {
+        for dep in &task.deps {
+            dependents.entry(dep).or_default().push(&task.id);
+        }
+    }
+    let open = |id: &str| {
+        state
+            .tasks
+            .get(id)
+            .is_some_and(|t| !matches!(t.status, TaskStatus::Integrated | TaskStatus::Dropped))
+    };
+    let count = |root: &str| -> usize {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            for next in dependents.get(id).into_iter().flatten() {
+                if open(next) && seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        seen.remove(root);
+        seen.len()
+    };
+    let mut keyed: Vec<_> = state
+        .tasks
+        .values()
+        .map(|task| {
+            let key = (
+                std::cmp::Reverse(!task.attempts.is_empty()),
+                std::cmp::Reverse(count(&task.id)),
+                task.added_at_ms,
+                id_key(&task.id),
+            );
+            (key, task)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, task)| task).collect()
+}
+
+/// A task id as a sort key: the prefix, then the number as a number, then the
+/// whole id for ids that do not end in one.
+fn id_key(id: &str) -> (String, u64, String) {
+    match id.rsplit_once('-') {
+        Some((prefix, n)) => match n.parse::<u64>() {
+            Ok(n) => (prefix.to_string(), n, id.to_string()),
+            Err(_) => (id.to_string(), 0, id.to_string()),
+        },
+        None => (id.to_string(), 0, id.to_string()),
+    }
 }
 
 /// The one thing that moves `task` forward now, if there is one.
@@ -1008,6 +1070,70 @@ mod tests {
                 deps: Vec::new(),
             },
         )
+    }
+
+    #[test]
+    fn the_task_most_others_wait_on_starts_first() {
+        // One slot. SHP-9 is added first and nothing waits on it; SHP-30
+        // is waited on by SHP-31 and, through it, SHP-32.
+        let log = vec![
+            started(1),
+            added(2, "SHP-9", &[]),
+            added(3, "SHP-30", &[]),
+            added(4, "SHP-31", &["SHP-30"]),
+            added(5, "SHP-32", &["SHP-31"]),
+        ];
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 1));
+        assert_eq!(
+            steps,
+            vec![Step::Start {
+                task: "SHP-30".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn queued_tasks_start_in_numeric_not_string_id_order() {
+        // Added in one batch, so the same moment: only the id breaks the tie.
+        let mut log = run_with(&["SHP-29", "SHP-3", "SHP-30"]);
+        for event in &mut log[1..] {
+            event.at_ms = 5000;
+        }
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 2));
+        let started: Vec<_> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Start { task } => Some(task.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, ["SHP-3", "SHP-29"]);
+        assert_eq!(
+            super::start_order(&state)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["SHP-3", "SHP-29", "SHP-30"]
+        );
+    }
+
+    #[test]
+    fn a_retry_of_a_task_in_progress_outranks_dependents() {
+        let log = vec![
+            started(1),
+            added(2, "SHP-5", &[]),
+            added(3, "SHP-6", &[]),
+            added(4, "SHP-7", &["SHP-6"]),
+            spawned(5, "SHP-5", 1),
+        ];
+        let state = folded(&log);
+        let order: Vec<_> = super::start_order(&state)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(order, ["SHP-5", "SHP-6", "SHP-7"]);
     }
 
     #[test]
