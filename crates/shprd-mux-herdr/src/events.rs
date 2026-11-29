@@ -164,7 +164,10 @@ impl HerdrMux {
     /// Pretend the probe saw this server (tests only).
     #[cfg(test)]
     pub(crate) fn set_detected_for_test(&self, probe: crate::Probe) {
-        *self.probed.lock().unwrap() = Some(probe);
+        match self.probed.lock() {
+            Ok(mut slot) => *slot = Some(probe),
+            Err(poisoned) => *poisoned.into_inner() = Some(probe),
+        }
     }
 
     /// The remembered snapshot, recovering from a poisoned lock instead of
@@ -182,10 +185,10 @@ impl HerdrMux {
     /// "the state of every pane at startup" is not a change; it still waits out
     /// the timeout so the caller's contract ("wait up to `timeout`") holds.
     pub(crate) fn poll_events(&self, timeout: Duration) -> Result<Vec<MuxEvent>> {
-        if self.detected().is_some_and(|probe| probe.events_subscribe) {
-            if let Some(events) = self.stream_events(timeout) {
-                return Ok(events);
-            }
+        if self.detected().is_some_and(|probe| probe.events_subscribe)
+            && let Some(events) = self.stream_events(timeout)
+        {
+            return Ok(events);
         }
         self.poll_snapshots(timeout)
     }
