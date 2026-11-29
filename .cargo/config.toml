@@ -1,5 +1,0 @@
-# Tests never read the machine's real free space: debug builds of shprd take
-# the disk-floor reading from this variable (see `shprd_server::disk`), so a
-# full disk cannot fail `cargo test`. Release builds ignore it.
-[env]
-SHPRD_TEST_FREE_BYTES = "1099511627776"
