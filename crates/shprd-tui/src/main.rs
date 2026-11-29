@@ -15,6 +15,7 @@ use shprd_tui::app::App;
 use shprd_tui::chat::ChatWorker;
 use shprd_tui::client::state_dir;
 use shprd_tui::feed::{Feed, FeedEvent};
+use shprd_tui::settings::{Command as SettingsCommand, SettingsWorker};
 use shprd_tui::view::{Effect, ViewModel};
 
 /// How often the frame is redrawn, and the keyboard read, ms.
@@ -33,7 +34,8 @@ fn main() -> Result<()> {
     let mut app = App::new();
     let mut model = ViewModel::new();
     let mut feed = Feed::spawn(dir.clone(), repo.clone());
-    let chat = ChatWorker::spawn(dir, repo);
+    let chat = ChatWorker::spawn(dir.clone(), repo.clone());
+    let settings = SettingsWorker::spawn(dir, repo);
     feed.refresh();
 
     let mut terminal = ratatui::init();
@@ -43,6 +45,7 @@ fn main() -> Result<()> {
         &mut model,
         &mut feed,
         chat.as_ref().ok(),
+        settings.as_ref().ok(),
     );
     ratatui::restore();
     result
@@ -105,12 +108,40 @@ fn pump_chat(app: &mut App, chat: Option<&ChatWorker>) {
     }
 }
 
+/// Hands a command to the settings thread, or says why it cannot.
+fn submit_settings(app: &mut App, worker: Option<&SettingsWorker>, command: SettingsCommand) {
+    let result = match worker {
+        Some(worker) => worker.submit(command),
+        None => Err("settings are unavailable: their thread could not start".to_owned()),
+    };
+    if let Err(reason) = result {
+        app.settings.busy = false;
+        app.settings.error = Some(reason);
+    }
+}
+
+/// Folds what the settings thread saw, and asks for the first read when due.
+fn pump_settings(app: &mut App, worker: Option<&SettingsWorker>) {
+    if let Some(worker) = worker {
+        while let Some(event) = worker.try_recv() {
+            app.settings.apply(event);
+        }
+    }
+    if app.on_settings()
+        && app.settings.error.is_none()
+        && let Some(command) = app.settings.due()
+    {
+        submit_settings(app, worker, command);
+    }
+}
+
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     model: &mut ViewModel,
     feed: &mut Feed,
     chat: Option<&ChatWorker>,
+    settings: Option<&SettingsWorker>,
 ) -> Result<()> {
     while !app.quit {
         drain(app, model, feed);
@@ -119,6 +150,7 @@ fn run(
             feed.retry();
         }
         pump_chat(app, chat);
+        pump_settings(app, settings);
         terminal.draw(|frame| app.render(frame))?;
         if event::poll(FRAME)? {
             match event::read()? {
@@ -130,6 +162,24 @@ fn run(
                         _ => {
                             if let Some(command) = app.chat.key(key, &app.view) {
                                 submit(app, chat, command);
+                            }
+                        }
+                    }
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press && app.on_settings() => {
+                    if app.settings.is_editing() {
+                        if let Some(command) = app.settings.key(key) {
+                            submit_settings(app, settings, command);
+                        }
+                    } else {
+                        match key.code {
+                            KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
+                            KeyCode::Tab | KeyCode::Right => app.next(),
+                            KeyCode::BackTab | KeyCode::Left => app.prev(),
+                            _ => {
+                                if let Some(command) = app.settings.key(key) {
+                                    submit_settings(app, settings, command);
+                                }
                             }
                         }
                     }

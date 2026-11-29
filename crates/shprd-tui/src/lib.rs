@@ -5,4 +5,5 @@ pub mod chat;
 pub mod client;
 pub mod feed;
 pub mod panels;
+pub mod settings;
 pub mod view;

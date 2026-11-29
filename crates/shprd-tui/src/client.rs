@@ -10,7 +10,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use shprd_api::dto::{
     AnswerAsk, AskReply, ChatAnswerDto, ChatAnswerReply, ChatDto, ChatSendDto, ChatSendReply,
-    ChatStopDto, ChatStopReply, HealthDto, SnapshotDto,
+    ChatStopDto, ChatStopReply, HealthDto, SettingsDto, SettingsPutDto, SettingsWriteDto,
+    SnapshotDto,
 };
 
 /// Why the service could not be reached.
@@ -171,6 +172,46 @@ impl Client {
     /// `POST /api/asks/answer`: answer one ask.
     pub fn answer_ask(&self, body: &AnswerAsk) -> Result<AskReply, ClientError> {
         self.post("/api/asks/answer", body)
+    }
+
+    /// `GET /api/settings`: every key, its value and the layer it came from.
+    pub fn settings(&self) -> Result<SettingsDto, ClientError> {
+        get_json(
+            &self.agent,
+            &format!("{}/api/settings", self.base),
+            Some(&self.token),
+        )
+    }
+
+    /// `PUT /api/settings`: writes (or, with no value, removes) one key. A write
+    /// the service refuses comes back as its own message, not a status code.
+    pub fn settings_put(&self, body: &SettingsPutDto) -> Result<SettingsWriteDto, ClientError> {
+        let text =
+            serde_json::to_string(body).map_err(|err| ClientError::Request(err.to_string()))?;
+        let mut response = self
+            .agent
+            .put(&format!("{}/api/settings", self.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header("Content-Type", "application/json")
+            .send(text)
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        let ok = response.status().is_success();
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        if !ok {
+            let message = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str().map(str::to_owned)))
+                .unwrap_or(text);
+            return Err(ClientError::Request(message));
+        }
+        serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
     }
 
     fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
