@@ -1315,6 +1315,85 @@ async fn a_task_flagged_for_a_protected_path_is_accepted_under_auto_and_its_card
     );
 }
 
+/// Passes T1's independent review, so it is Ready to land: the state the land
+/// step reads.
+fn passed(fixture: Fixture) -> Fixture {
+    let path = fixture.repo.path().join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&path).expect("the log opens");
+    let request = log
+        .append(
+            Actor::Engine,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "codex".to_string(),
+                degraded: false,
+                note: None,
+            },
+            &SystemClock,
+        )
+        .expect("the request appends");
+    log.append(
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: "T1".to_string(),
+            attempt: 1,
+            gate: shprd_core::gate::REVIEW_GATE.to_string(),
+            findings: Vec::new(),
+            source: Some(shprd_core::event::ReviewSource {
+                reviewer: "codex".to_string(),
+                findings_sha256: "0".repeat(64),
+                request_seq: request.seq,
+            }),
+        },
+        &SystemClock,
+    )
+    .expect("the verdict appends");
+    fixture
+}
+
+#[tokio::test]
+async fn a_ready_task_on_a_protected_path_waits_for_the_person_under_checks() {
+    let fixture = passed(with_a_task_branch_also_changing(&["AGENTS.md"]))
+        .settings("[tasks]\nmerge = \"checks\"\n");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["derived"]["status"], json!("ready"), "{task}");
+    assert_eq!(task["derived"]["for_you"], json!(true), "{task}");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
+    // And the Accept it offers lands: the approval is recorded.
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+#[tokio::test]
+async fn a_ready_task_that_lands_by_itself_is_not_for_you() {
+    for policy in ["checks", "auto"] {
+        let fixture =
+            passed(with_a_task_branch()).settings(&format!("[tasks]\nmerge = \"{policy}\"\n"));
+        let state = fixture.send(Method::GET, "/api/state", None).await;
+        let task = task_in(&state, "T1");
+        assert_eq!(
+            task["derived"]["status"],
+            json!("merging"),
+            "{policy}: {task}"
+        );
+        assert_eq!(task["derived"]["for_you"], json!(false), "{policy}: {task}");
+        assert_eq!(task["awaits_accept"], json!(false), "{policy}: {task}");
+    }
+}
+
+#[tokio::test]
+async fn a_ready_task_waits_for_the_person_where_the_policy_asks() {
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["derived"]["for_you"], json!(true), "{task}");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
+}
+
 #[tokio::test]
 async fn accepting_is_allowed_where_the_policy_asks() {
     let fixture = with_a_task_branch().settings("[tasks]\nmerge = \"ask\"\n");

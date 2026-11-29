@@ -72,6 +72,11 @@ pub fn holdings(root: &Path) -> String {
         .join("; ")
 }
 
+/// Whether `body` is a disk-floor card's words ([`card_body`]).
+pub fn is_card(body: &str) -> bool {
+    body.starts_with("Only ") && body.contains(" is free on the disk holding ")
+}
+
 /// The card's words: how much is free, the floor, and what the root holds.
 pub fn card_body(free: u64, floor_gb: u32, root: &Path, holds: &str) -> String {
     format!(

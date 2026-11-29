@@ -257,6 +257,33 @@ fn starts_resume_by_themselves_once_space_is_back() {
     assert_eq!(fixture.cards().len(), 1, "resuming raises nothing");
 }
 
+#[test]
+fn a_cleared_disk_card_is_closed_even_when_nothing_waits_to_start() {
+    let fixture = Fixture::new();
+    fixture.free.store(3 * GIB, Ordering::SeqCst);
+    let worker = fixture.worker(fixture.plain());
+    worker.tick().expect("the pass ran");
+    let dismissed = |fixture: &Fixture| {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::NeedDismissed { .. }))
+            .count()
+    };
+    assert_eq!(
+        dismissed(&fixture),
+        0,
+        "the card is open while the disk is low"
+    );
+    // Space is back and the task was handed in: no start is attempted, and the
+    // card must still close.
+    fixture.free.store(70 * GIB, Ordering::SeqCst);
+    worker.tick().expect("the pass ran");
+    assert_eq!(dismissed(&fixture), 1, "the cleared card is closed");
+    worker.tick().expect("the pass ran");
+    assert_eq!(dismissed(&fixture), 1, "and closed once");
+}
+
 /// Both sides of the floor with an injected reading (never the host's disk):
 /// a floor of 10 GB holds the start at 9 GB free and lets it through at 11 GB.
 #[test]

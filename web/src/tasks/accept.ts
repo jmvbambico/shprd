@@ -250,7 +250,10 @@ export function verbs(task: TaskDto | null, policy: string | null): Verbs {
     return { accept: false, acceptBlocked: null, sendBack: false, drop: false, note: null };
   }
   const reviewed = status === "passed" || task.derived.status === "ready";
-  const accept = reviewed && asksFirst(policy);
+  // The engine's land step says who waits (`awaits_accept`): a protected path
+  // asks the person whatever the merge policy.
+  const waits = task.awaits_accept === true || asksFirst(policy);
+  const accept = reviewed && waits;
   const acceptBlocked = accept ? (task.accept_blocked ?? null) : null;
   return {
     accept,
@@ -259,7 +262,7 @@ export function verbs(task: TaskDto | null, policy: string | null): Verbs {
     drop: live,
     note: acceptBlocked
       ? `Can't accept yet: ${acceptBlocked}`
-      : reviewed && !asksFirst(policy)
+      : reviewed && !waits
         ? `tasks.merge is ${policy}: ${task.id} lands without an approval`
         : null,
   };
