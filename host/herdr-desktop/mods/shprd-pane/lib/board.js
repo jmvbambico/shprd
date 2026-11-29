@@ -105,13 +105,17 @@ export function integrationRow(state) {
   const pr = state?.integration_pr;
   if (!pr) return null;
   const n = Number(pr.landed ?? 0);
+  // The commit the pull request was checked clean and green at, when the service
+  // knows it: the person sees which head the "needs you" verdict is about.
+  const head = typeof pr.head === "string" && pr.head ? pr.head.slice(0, 7) : "";
+  const reason = `${n} ${n === 1 ? "task" : "tasks"} landed${head ? `, checked at ${head}` : ""}`;
   return {
     id: "PR",
     title: `Review the pull request from ${pr.branch} into ${pr.base}`,
     url: typeof pr.url === "string" ? pr.url : "",
     status: "integration_pr",
     synthetic: "integration_pr",
-    derived: { status: "needs_you", need: "attention", reason: `${n} ${n === 1 ? "task" : "tasks"} landed`, for_you: true },
+    derived: { status: "needs_you", need: "attention", reason, for_you: true },
     added_at_ms: Number.MAX_SAFE_INTEGER,
   };
 }

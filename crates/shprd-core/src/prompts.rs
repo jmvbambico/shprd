@@ -323,6 +323,16 @@ const ASSISTANT_M11_PRE_BOARD_BUTTONS: &str =
 const ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST: &str =
     "20b992a8a0cfbdaa80f53aa1c7be4e9174719fa0d9f1db8980ed27e0202a9810";
 
+/// The coordinator wording before it read the project's own git flow at run
+/// start and set the release settings from it.
+#[cfg(test)]
+const ASSISTANT_M12_PRE_GIT_FLOW: &str =
+    include_str!("../../../data/templates/history/assistant-m12-pre-git-flow.md");
+
+/// The SHA-256 of [`ASSISTANT_M12_PRE_GIT_FLOW`].
+const ASSISTANT_M12_PRE_GIT_FLOW_DIGEST: &str =
+    "7e7607ce635ce3905696937edb73c1d6719e5f8ff321f1208f1fe0f1a275e1e0";
+
 /// The coordinator's retired defaults.
 const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M9_ASKS_DIGEST,
@@ -336,6 +346,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M11_SCOPE_DIGEST,
     ASSISTANT_M11_ASK_PERSON_DIGEST,
     ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST,
+    ASSISTANT_M12_PRE_GIT_FLOW_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
