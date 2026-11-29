@@ -1,10 +1,16 @@
-//! The frame: a tab bar over the selected panel, and the key handling.
+//! The frame: a tab bar, the link's banner, and the selected panel.
+//!
+//! The app owns nothing but the view model and the tab index; every word on
+//! screen comes from [`crate::view::View`], so a test can draw a whole screen
+//! from a fixture without a service.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::widgets::Tabs;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::{Paragraph, Tabs};
 
-use crate::panels::{Model, Panel, registry};
+use crate::panels::{Panel, registry};
+use crate::view::View;
 
 /// The TUI's state.
 pub struct App {
@@ -12,7 +18,7 @@ pub struct App {
     /// Index of the shown panel.
     pub selected: usize,
     /// What the panels draw from.
-    pub model: Model,
+    pub view: View,
     /// Set when the person quits.
     pub quit: bool,
 }
@@ -29,7 +35,7 @@ impl App {
         Self {
             panels: registry(),
             selected: 0,
-            model: Model::default(),
+            view: View::default(),
             quit: false,
         }
     }
@@ -49,24 +55,49 @@ impl App {
         self.selected = (self.selected + self.panels.len() - 1) % self.panels.len();
     }
 
-    /// Draws the whole frame.
+    /// Moves to the panel at `index`, when there is one.
+    pub fn select(&mut self, index: usize) {
+        if index < self.panels.len() {
+            self.selected = index;
+        }
+    }
+
+    /// Draws the whole frame: the tabs, the banner when the service is away, and
+    /// the panel.
     pub fn render(&self, frame: &mut Frame) {
-        let [bar, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
-        frame.render_widget(Tabs::new(self.titles()).select(self.selected), bar);
-        self.panels[self.selected].render(frame, body, &self.model);
+        let [bar, banner, body] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(if self.view.link.is_live() { 0 } else { 1 }),
+            Constraint::Min(0),
+        ])
+        .areas(frame.area());
+        frame.render_widget(
+            Tabs::new(self.titles())
+                .select(self.selected)
+                .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+            bar,
+        );
+        if let Some(notice) = self.view.link.notice(self.view.now_ms) {
+            let style = match self.view.link {
+                crate::view::Link::Away { .. } => Style::default().fg(Color::Red),
+                _ => Style::default().fg(Color::Yellow),
+            };
+            frame.render_widget(Paragraph::new(notice).style(style), banner);
+        }
+        self.panels[self.selected].render(frame, body, &self.view);
     }
 }
-
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::view::Link;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use shprd_api::dto::SnapshotDto;
 
     fn dump(app: &App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
         terminal
             .backend()
@@ -77,26 +108,108 @@ mod tests {
             .collect()
     }
 
+    fn board() -> SnapshotDto {
+        serde_json::from_str(include_str!("../tests/fixtures/board.json")).expect("the fixture")
+    }
+
     #[test]
     fn renders_tabs_and_first_panel() {
         let mut app = App::new();
-        app.model.error = Some("no shprd service is running".into());
+        app.view.link = Link::Away {
+            reason: "no shprd service is running".into(),
+            since_ms: 0,
+        };
+        app.view.now_ms = 3_000;
         let text = dump(&app);
         for title in ["Tasks", "Chat", "Asks", "Settings"] {
             assert!(text.contains(title), "{title} missing");
         }
-        assert!(text.contains("no shprd service is running"));
+        assert!(text.contains("service away"), "{text}");
+        assert!(text.contains("no shprd service is running"), "{text}");
     }
 
     #[test]
-    fn every_panel_renders() {
+    fn the_tasks_panel_draws_the_board_by_its_words() {
         let mut app = App::new();
+        let mut model = crate::view::ViewModel::new();
+        model.snapshot(board(), 1_000);
+        app.view = model.view().clone();
+        let text = dump(&app);
+        for part in [
+            "Needs you",
+            "T3",
+            "the count badge overflows its row at ten",
+            "Working",
+            "T1",
+            "Ready",
+            "Done",
+        ] {
+            assert!(text.contains(part), "{part} missing from:\n{text}");
+        }
+        assert!(!text.contains("T7"), "a dropped task is not drawn");
+        assert!(!text.contains("service away"));
+    }
+
+    #[test]
+    fn every_panel_renders_and_the_tabs_wrap() {
+        let mut app = App::new();
+        let mut model = crate::view::ViewModel::new();
+        model.snapshot(board(), 1_000);
+        app.view = model.view().clone();
         for _ in 0..app.titles().len() {
-            assert!(dump(&app).contains("not built yet"));
+            let text = dump(&app);
+            assert!(!text.is_empty(), "panel {} drew nothing", app.selected);
             app.next();
         }
         assert_eq!(app.selected, 0);
         app.prev();
         assert_eq!(app.selected, 3);
+        app.select(1);
+        assert_eq!(app.selected, 1);
+        assert!(dump(&app).contains("Chat panel (not built yet)"));
+        app.select(9);
+        assert_eq!(app.selected, 1, "an index out of range changes nothing");
+    }
+
+    #[test]
+    fn the_asks_panel_names_what_waits_on_the_person() {
+        let mut app = App::new();
+        let mut model = crate::view::ViewModel::new();
+        model.snapshot(board(), 1_000);
+        app.view = model.view().clone();
+        app.select(2);
+        let text = dump(&app);
+        assert!(text.contains("May I run cargo test?"), "{text}");
+        assert!(text.contains("allow / deny"), "{text}");
+        assert!(
+            text.contains("the count badge overflows its row at ten"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_board_with_nothing_on_it_says_what_to_do() {
+        let mut app = App::new();
+        let mut model = crate::view::ViewModel::new();
+        model.snapshot(
+            SnapshotDto {
+                seq: 0,
+                run: None,
+                last_tick: None,
+                hint: Some("no tasks yet: say what you want in the chat".to_owned()),
+                tasks: vec![],
+                agents: vec![],
+                needs: vec![],
+                asks: vec![],
+                finished: false,
+                integration_pr: None,
+                spaces: vec![],
+                live_agents: vec![],
+                role_titles: Default::default(),
+            },
+            1_000,
+        );
+        app.view = model.view().clone();
+        assert!(dump(&app).contains("no tasks yet: say what you want in the chat"));
     }
 }

@@ -52,6 +52,7 @@ pub fn state_dir(home: &Path, xdg_state: Option<&str>) -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct Client {
     base: String,
+    port: u16,
     token: String,
     repo: Option<String>,
     agent: ureq::Agent,
@@ -84,10 +85,24 @@ impl Client {
         }
         Ok(Self {
             base,
+            port: record.port,
             token,
             repo,
             agent,
         })
+    }
+
+    /// The `GET /api/ws` URL for this service, with the token in the query.
+    ///
+    /// A browser — and this socket — cannot set a header on a handshake, so the
+    /// service accepts the bearer token in the query on that one route; the
+    /// socket never leaves loopback.
+    pub fn socket_url(&self) -> String {
+        format!(
+            "ws://127.0.0.1:{}/api/ws?token={}",
+            self.port,
+            encode(&self.token)
+        )
     }
 
     /// `GET /api/health`.
@@ -174,5 +189,17 @@ mod tests {
     #[test]
     fn encodes_query() {
         assert_eq!(encode("/a b"), "/a%20b");
+    }
+
+    #[test]
+    fn the_socket_url_carries_the_port_and_the_token() {
+        let client = Client {
+            base: "http://127.0.0.1:18080".to_owned(),
+            port: 18080,
+            token: "abc".to_owned(),
+            repo: None,
+            agent: ureq::Agent::config_builder().build().into(),
+        };
+        assert_eq!(client.socket_url(), "ws://127.0.0.1:18080/api/ws?token=abc");
     }
 }

@@ -1895,6 +1895,7 @@ dependencies = [
  "shprd-api",
  "tempfile",
  "thiserror",
+ "tungstenite 0.30.0",
  "ureq",
 ]
 
