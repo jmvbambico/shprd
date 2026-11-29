@@ -170,6 +170,16 @@ pub(crate) fn judge_integration_pr(
     }
 }
 
+/// The target branch's head here (the remote one when known), or empty when the
+/// branch is unknown; part of the verdict cache key.
+fn target_head(repo: &std::path::Path, base: &str) -> String {
+    let git = shprd_git::git::Git::new(repo);
+    [format!("origin/{base}"), base.to_string()]
+        .iter()
+        .find_map(|n| git.rev_parse(n).ok())
+        .unwrap_or_default()
+}
+
 /// Settles the snapshot's integration pull request against the repository and
 /// the forge (answers are kept for [`PR_LOOK_TTL`]), so a merged or closed pull
 /// request never shows and a restart reads the same truth from them.
@@ -180,16 +190,19 @@ pub(crate) fn settle_integration_pr(
     forge: &dyn shprd_git::forge::Forge,
 ) {
     type Key = (std::path::PathBuf, String, String);
-    type Entry = (Key, std::time::Instant, PrVerdict, Option<String>);
+    type Entry = (Key, std::time::Instant, PrVerdict, Option<(String, String)>);
     static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
     let Some(pr) = snapshot.integration_pr.as_mut() else {
         return;
     };
     let key: Key = (repo.to_path_buf(), pr.base.clone(), pr.branch.clone());
     // The head the forge shows now; a cached answer holds only for that head.
+    // The target branch's head counts too: when it moves, mergeability
+    // changes without the pull request head moving.
     let head_now = |branch: &str| {
         let open = forge.find_open(branch).ok().flatten()?;
-        forge.status(open.number).ok().map(|st| st.head_sha)
+        let head = forge.status(open.number).ok().map(|st| st.head_sha)?;
+        Some((head, target_head(repo, &pr.base)))
     };
     let cached = CACHE.lock().ok().and_then(|cache| {
         cache
@@ -1412,8 +1425,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn configured_checks_decide_which_failures_hold_the_card() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+            .into_iter()
+            .chain(["--allow-empty", "-m"]);
+        git.run(&["init", "-q", "-b", "main"]).expect("git");
+        git.run(&commit.clone().chain(["a"]).collect::<Vec<_>>())
+            .expect("git");
+        git.run(&["checkout", "-q", "-b", "integration/x"])
+            .expect("git");
+        git.run(&commit.chain(["b"]).collect::<Vec<_>>())
+            .expect("git");
+        let mut release = release();
+        release.checks = vec!["lint".into()];
+        let judge = |failing: &[&str]| {
+            let forge = GatedForge {
+                mergeable: Some(true),
+                checks: Some(false),
+                failing: failing.iter().map(|s| s.to_string()).collect(),
+            };
+            judge_integration_pr(dir.path(), "main", "integration/x", &release, &forge)
+        };
+        assert!(
+            matches!(judge(&["docs"]), PrVerdict::Open { .. }),
+            "a red job outside release.checks does not hide the card"
+        );
+        assert_eq!(
+            judge(&["docs", "lint"]),
+            PrVerdict::Held,
+            "a red required check hides it"
+        );
+    }
+
     /// A forge whose pull request head moves with a shared cell.
-    struct MovingForge(std::cell::RefCell<String>);
+    struct MovingForge(std::cell::RefCell<String>, std::cell::Cell<bool>);
 
     impl shprd_git::forge::Forge for MovingForge {
         fn find_open(
@@ -1466,7 +1514,7 @@ mod tests {
             Ok(())
         }
         fn mergeable(&self, _: u64) -> Result<Option<bool>, shprd_git::forge::ForgeError> {
-            Ok(Some(true))
+            Ok(Some(self.1.get()))
         }
     }
 
@@ -1497,7 +1545,7 @@ mod tests {
             .expect("git");
         git.run(&commit("b").iter().map(String::as_str).collect::<Vec<_>>())
             .expect("git");
-        let forge = MovingForge(std::cell::RefCell::new("aaa111".into()));
+        let forge = MovingForge(std::cell::RefCell::new("aaa111".into()), true.into());
         let release = release();
         let mut snap = snapshot(&run_with_a_task(), NOW);
         let shown = |snap: &mut crate::dto::SnapshotDto| {
@@ -1517,6 +1565,53 @@ mod tests {
             shown(&mut snap).as_deref(),
             Some("bbb222"),
             "a new head is checked again, not served from the cache"
+        );
+    }
+
+    #[test]
+    fn a_cached_verdict_does_not_outlive_the_target_branch_moving() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = |m: &str| {
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+                .into_iter()
+                .chain(["--allow-empty", "-m", m])
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let run = |args: Vec<String>| {
+            git.run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                .expect("git")
+        };
+        run(vec!["init".into(), "-q".into(), "-b".into(), "main".into()]);
+        run(commit("a"));
+        run(["checkout", "-q", "-b", "integration/t"]
+            .map(String::from)
+            .to_vec());
+        run(commit("b"));
+        let forge = MovingForge(std::cell::RefCell::new("aaa111".into()), true.into());
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let shown = |snap: &mut crate::dto::SnapshotDto| {
+            snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+                base: "main".into(),
+                branch: "integration/t".into(),
+                landed: 1,
+                url: None,
+                head: None,
+            });
+            crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
+            snap.integration_pr.is_some()
+        };
+        assert!(shown(&mut snap), "clean and green shows the card");
+        // The target moves and the pull request turns conflicting; its own
+        // head is unchanged.
+        run(["checkout", "-q", "main"].map(String::from).to_vec());
+        run(commit("c"));
+        forge.1.set(false);
+        assert!(
+            !shown(&mut snap),
+            "a moved target is judged again, not served from the cache"
         );
     }
 
