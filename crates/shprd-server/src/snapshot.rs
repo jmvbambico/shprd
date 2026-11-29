@@ -1425,6 +1425,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn configured_checks_decide_which_failures_hold_the_card() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+            .into_iter()
+            .chain(["--allow-empty", "-m"]);
+        git.run(&["init", "-q", "-b", "main"]).expect("git");
+        git.run(&commit.clone().chain(["a"]).collect::<Vec<_>>())
+            .expect("git");
+        git.run(&["checkout", "-q", "-b", "integration/x"])
+            .expect("git");
+        git.run(&commit.chain(["b"]).collect::<Vec<_>>())
+            .expect("git");
+        let mut release = release();
+        release.checks = vec!["lint".into()];
+        let judge = |failing: &[&str]| {
+            let forge = GatedForge {
+                mergeable: Some(true),
+                checks: Some(false),
+                failing: failing.iter().map(|s| s.to_string()).collect(),
+            };
+            judge_integration_pr(dir.path(), "main", "integration/x", &release, &forge)
+        };
+        assert!(
+            matches!(judge(&["docs"]), PrVerdict::Open { .. }),
+            "a red job outside release.checks does not hide the card"
+        );
+        assert_eq!(
+            judge(&["docs", "lint"]),
+            PrVerdict::Held,
+            "a red required check hides it"
+        );
+    }
+
     /// A forge whose pull request head moves with a shared cell.
     struct MovingForge(std::cell::RefCell<String>, std::cell::Cell<bool>);
 
