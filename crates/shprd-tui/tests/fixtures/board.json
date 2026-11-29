@@ -1,0 +1,238 @@
+{
+  "seq": 25,
+  "run": {
+    "id": "m12b",
+    "repo": "/tmp/shprd-tui-fixture/shop",
+    "base_branch": "main",
+    "integration_branch": "integration/m12"
+  },
+  "last_tick": {
+    "at_ms": 1794744052435,
+    "steps": 2,
+    "failed": [
+      {
+        "task": "T3",
+        "step": "land",
+        "error": "could not run git: No such file or directory (os error 2)"
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "Spaces sidebar",
+      "status": "working",
+      "derived": { "status": "working" },
+      "scope": ["crates/shprd-tui"],
+      "acceptance": ["it works"],
+      "tags": [],
+      "skills": [],
+      "deps": [],
+      "last_status": {
+        "message": "the rows draw; the counts next",
+        "progress": 62,
+        "seq": 9
+      },
+      "attempts": [
+        {
+          "n": 1,
+          "agent": "claude",
+          "model": "claude-opus-5-5",
+          "worktree": "/tmp/shprd-tui-fixture/wt/T1",
+          "branch": "shprd/m12b/T1",
+          "gates": [],
+          "reviews": []
+        }
+      ],
+      "added_at_ms": 1794744000001,
+      "touched_at_ms": 1794744000001
+    },
+    {
+      "id": "T2",
+      "title": "Tab strip",
+      "status": "passed",
+      "derived": { "status": "ready" },
+      "scope": ["crates/shprd-tui"],
+      "acceptance": ["it works"],
+      "tags": [],
+      "skills": [],
+      "deps": [],
+      "attempts": [
+        {
+          "n": 1,
+          "agent": "claude",
+          "model": "claude-opus-5-5",
+          "worktree": "/tmp/shprd-tui-fixture/wt/T2",
+          "branch": "shprd/m12b/T2",
+          "report": {
+            "status": "completed",
+            "summary": "tabs show the agent, its role and its state",
+            "tests": ["cargo test --workspace"],
+            "checks": [],
+            "changed_paths": [],
+            "commit": "4f2c1ab",
+            "skills_used": [],
+            "proofs": []
+          },
+          "gates": [{ "gate": "review", "passed": true, "findings": [], "proven": true }],
+          "reviews": [{ "reviewer": "codex", "degraded": false }]
+        }
+      ],
+      "added_at_ms": 1794744000002,
+      "touched_at_ms": 1794744000002
+    },
+    {
+      "id": "T3",
+      "title": "Status bar",
+      "status": "failed",
+      "derived": {
+        "status": "needs_you",
+        "need": "attention",
+        "reason": "the count badge overflows its row at ten"
+      },
+      "scope": ["crates/shprd-tui"],
+      "acceptance": ["it works"],
+      "tags": [],
+      "skills": [],
+      "deps": [],
+      "attempts": [
+        {
+          "n": 1,
+          "agent": "claude",
+          "model": "claude-opus-5-5",
+          "worktree": "/tmp/shprd-tui-fixture/wt/T3",
+          "branch": "shprd/m12b/T3",
+          "report": {
+            "status": "completed",
+            "summary": "the bar counts every word and the last pass's failure",
+            "tests": ["cargo test --workspace"],
+            "checks": [],
+            "changed_paths": [],
+            "commit": "4f2c1ab",
+            "skills_used": [],
+            "proofs": []
+          },
+          "gates": [
+            {
+              "gate": "review",
+              "passed": false,
+              "findings": [
+                {
+                  "severity": "major",
+                  "title": "the count badge overflows its row at ten",
+                  "location": "host/herdr-desktop/mods/shprd-status/main.js:88",
+                  "detail": "A count of ten is wider than the 20 px badge, so it pushes the word past the bar."
+                }
+              ],
+              "proven": true
+            }
+          ],
+          "reviews": [{ "reviewer": "codex", "degraded": false }]
+        }
+      ],
+      "added_at_ms": 1794744000003,
+      "touched_at_ms": 1794744000003
+    },
+    {
+      "id": "T4",
+      "title": "Toasts",
+      "status": "integrated",
+      "derived": { "status": "done" },
+      "scope": ["crates/shprd-tui"],
+      "acceptance": ["it works"],
+      "tags": [],
+      "skills": [],
+      "deps": [],
+      "attempts": [
+        {
+          "n": 1,
+          "agent": "claude",
+          "model": "claude-opus-5-5",
+          "worktree": "/tmp/shprd-tui-fixture/wt/T4",
+          "branch": "shprd/m12b/T4",
+          "report": {
+            "status": "completed",
+            "summary": "toasts: one per news item, deduped by seq, three at most",
+            "tests": ["cargo test --workspace"],
+            "checks": [],
+            "changed_paths": [],
+            "commit": "4f2c1ab",
+            "skills_used": [],
+            "proofs": []
+          },
+          "gates": [{ "gate": "review", "passed": true, "findings": [], "proven": true }],
+          "reviews": [{ "reviewer": "codex", "degraded": false }]
+        }
+      ],
+      "added_at_ms": 1794744000004,
+      "touched_at_ms": 1794744000004
+    },
+    {
+      "id": "T5",
+      "title": "Sidebar badges",
+      "status": "queued",
+      "derived": { "status": "to_do" },
+      "scope": ["crates/shprd-tui"],
+      "acceptance": ["it works"],
+      "tags": [],
+      "skills": [],
+      "deps": [],
+      "attempts": [],
+      "added_at_ms": 1794744000005,
+      "touched_at_ms": 1794744000005
+    },
+    {
+      "id": "T6",
+      "title": "Coordinator news",
+      "status": "integrated",
+      "derived": { "status": "done" },
+      "scope": ["crates/shprd-tui"],
+      "acceptance": ["it works"],
+      "tags": [],
+      "skills": [],
+      "deps": ["T1"],
+      "attempts": [],
+      "added_at_ms": 1794744000006,
+      "touched_at_ms": 1794744000006
+    },
+    {
+      "id": "T7",
+      "title": "An abandoned idea",
+      "status": "dropped",
+      "derived": { "status": "done" },
+      "dropped_reason": "not this milestone",
+      "scope": [],
+      "acceptance": [],
+      "tags": [],
+      "skills": [],
+      "deps": [],
+      "attempts": [],
+      "added_at_ms": 1794744000007,
+      "touched_at_ms": 1794744000007
+    }
+  ],
+  "agents": [{ "id": "claude", "dry": false }],
+  "needs": [
+    {
+      "task": "T3",
+      "body": "T3: the count badge overflows its row at ten",
+      "default_action": "fix the badge, then `shprd agent spawn --task T3`",
+      "seq": 18,
+      "kind": "decision",
+      "actions": ["retry", "drop"],
+      "key": "T3",
+      "for_you": true
+    }
+  ],
+  "asks": [
+    {
+      "id": "a1",
+      "task": "T1",
+      "kind": "permission",
+      "text": "May I run cargo test?",
+      "options": ["allow", "deny"],
+      "created_at_ms": 1794744000100
+    }
+  ],
+  "finished": false
+}
