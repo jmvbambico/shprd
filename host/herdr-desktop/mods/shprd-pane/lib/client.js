@@ -253,6 +253,41 @@ export function repoName(folder) {
   return text.split("/").filter(Boolean).pop() ?? "";
 }
 
+/**
+ * The git branch of `folder`, read from the repository's own files, or null.
+ *
+ * Herdr's own `space.branch` is empty for a space whose folder it did not detect
+ * as a repository, so the status bar reads `.git/HEAD` itself: from the folder or
+ * the nearest parent that has one, following a worktree's `.git` file to its real
+ * git folder. A detached head is its short hash. `read` is `readTextFile`
+ * unless a test supplies its own.
+ */
+export async function gitBranch(folder, read = readTextFile) {
+  let dir = normalizeFolder(folder);
+  for (let depth = 0; dir && depth < 8; depth += 1) {
+    const dotgit = `${dir}/.git`;
+    let head = await read(`${dotgit}/HEAD`).catch(() => null);
+    if (head == null) {
+      const pointer = await read(dotgit).catch(() => null);
+      const target = /^gitdir:\s*(.+)$/m.exec(pointer ?? "")?.[1]?.trim();
+      if (target) {
+        const gitDir = target.startsWith("/") ? target : `${dir}/${target}`;
+        head = await read(`${gitDir}/HEAD`).catch(() => null);
+      }
+    }
+    if (head != null) {
+      const line = String(head).trim();
+      const named = /^ref:\s*refs\/heads\/(.+)$/.exec(line);
+      if (named) return named[1];
+      return /^[0-9a-f]{7,}$/.test(line) ? line.slice(0, 7) : null;
+    }
+    const cut = dir.lastIndexOf("/");
+    if (cut <= 0) break;
+    dir = dir.slice(0, cut);
+  }
+  return null;
+}
+
 /** The folder of the space the window shows, or null. */
 export function activeFolder() {
   try {
