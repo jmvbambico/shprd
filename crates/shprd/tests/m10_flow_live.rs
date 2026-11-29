@@ -42,14 +42,12 @@ use shprd_tui::app::App;
 use shprd_tui::client::{Client, state_dir};
 use shprd_tui::view::ViewModel;
 
-mod support;
-
-use support::isolate;
-
 #[path = "../../shprd-mux-herdr/tests/support/live_server.rs"]
 mod live_server;
 
 use live_server::LiveServer;
+// One module per rule: `live_server` already carries the isolation rule.
+use live_server::herdr_env::isolate;
 
 /// The binary under test, built by cargo for this integration test.
 const BIN: &str = env!("CARGO_BIN_EXE_shprd");
@@ -91,6 +89,9 @@ impl Rig<'_> {
             .env("HERDR_SOCKET_PATH", self.server.socket())
             .env("SHPRD_AGENT_READY_TIMEOUT_MS", "2000")
             .env_remove("SHPRD_ACTOR")
+            .env_remove("SHPRD_REPO")
+            .env_remove("SHPRD_BIN")
+            .env_remove("SHPRD_TASK")
             .env_remove("GH_TOKEN");
         command
     }
