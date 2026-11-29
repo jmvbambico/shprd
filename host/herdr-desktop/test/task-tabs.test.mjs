@@ -92,7 +92,11 @@ test("an ended task's tab closes when it is not shown, and once the person leave
 
   herdr.RUNS.length = 0;
   showTab("T1", "tab-t", { active: true });
-  assert.equal(activeTaskId(), "T1");
+  assert.equal(activeTaskId(STATE.tasks), "T1");
+  assert.equal(activeTaskId(null), null, "no board loaded: nothing is selected");
+  // An ordinary tab named like no task is never a task tab.
+  herdr.setSpaces([{ id: "sp1", active: true, tabs: [{ id: "tab-a", name: "Assistant", active: true }] }]);
+  assert.equal(activeTaskId(STATE.tasks), null);
   assert.deepEqual(sweepTaskTabs(landed), [], "the shown tab stays");
   showTab("T1", "tab-t", { active: false });
   assert.deepEqual(sweepTaskTabs(landed), ["T1"], "closed once left");

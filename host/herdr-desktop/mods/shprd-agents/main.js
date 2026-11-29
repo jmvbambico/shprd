@@ -231,7 +231,7 @@ export default class Agents extends View {
    * program at the right; under it the state and how long it has been so.
    */
   row(t, colors, row) {
-    const picked = this.picked === row.id || (row.task && activeTaskId() === row.task);
+    const picked = this.picked === row.id || (row.task && activeTaskId(this.state?.tasks) === row.task);
     return h_flex()
       .id(`agent-${row.id}`)
       .h(44)

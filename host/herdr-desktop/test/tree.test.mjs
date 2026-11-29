@@ -116,16 +116,15 @@ test("a Herdr space in the served folder shows the served space's tasks, under i
   assert.equal(resolveSpace(withId, "herdr:sp9", []), "sp-shop");
 });
 
-test("a finished agent stays in the Agents pane 30 minutes; a coordinator stays", () => {
+test("the Agents list holds only live agents: finished and landed ones leave, a coordinator stays", () => {
   const ended = (ms) => ({ id: "x", space: "sp-shprd", task: "SHPR-28", role: "reviewer", program: "codex", state: "done", ended_ms: NOW - ms });
-  assert.equal(agentKept(ended(29 * 60_000), NOW), true);
-  assert.equal(agentKept(ended(30 * 60_000), NOW), false);
+  assert.equal(agentKept(ended(60_000), NOW), false);
   assert.equal(agentKept({ ...ended(5 * 3600_000), role: "coordinator", task: null }, NOW), true);
-  assert.equal(agentKept({ ...ended(0), ended_ms: undefined, since_ms: NOW - 31 * 60_000 }, NOW), false);
-  const aged = { ...state, live_agents: [ended(31 * 60_000), ...state.live_agents.filter((agent) => agent.state !== "done")] };
-  assert.equal(agentRows(aged, { now: NOW }).filter((row) => row.state === "done").length, 0);
-  // The fixture's own done reviewer ended 12 minutes ago: still shown.
-  assert.equal(agentRows(state, { now: NOW }).filter((row) => row.state === "done").length, 1);
+  const working = { id: "w", task: "T9", role: "worker", state: "working" };
+  assert.equal(agentKept(working, NOW, [{ id: "T9", status: "working", derived: { status: "working" } }]), true);
+  assert.equal(agentKept(working, NOW, [{ id: "T9", status: "integrated", derived: { status: "done" } }]), false);
+  assert.equal(agentKept(working, NOW, [{ id: "T9", status: "dropped", derived: { status: "dropped" } }]), false);
+  assert.equal(agentRows(state, { now: NOW }).filter((row) => row.state === "done").length, 0);
 });
 
 test("a state with no spaces still draws one, from its run", () => {
@@ -136,7 +135,7 @@ test("a state with no spaces still draws one, from its run", () => {
 
 test("agents: needs you first, with role, program and state", () => {
   const rows = agentRows(state, { now: NOW });
-  assert.equal(rows.length, 8);
+  assert.equal(rows.length, 7);
   assert.equal(rows[0].state, "needs_you");
   const worker = rows.find((row) => row.task === "SHPR-22");
   assert.deepEqual([worker.role, worker.program, worker.line], ["Worker", "claude", "working · 4m"]);
@@ -147,9 +146,9 @@ test("agents: needs you first, with role, program and state", () => {
 
 test("grouped agents put a heading per space before its rows", () => {
   const rows = agentRows(state, { grouped: true, now: NOW });
-  assert.deepEqual(rows.filter((row) => row.kind === "head").map((row) => [row.name, row.count]), [["shprd", 5], ["shop", 2], ["relay", 1]]);
+  assert.deepEqual(rows.filter((row) => row.kind === "head").map((row) => [row.name, row.count]), [["shprd", 4], ["shop", 2], ["relay", 1]]);
   assert.equal(rows[0].kind, "head");
-  assert.equal(rows.length, 8 + 3);
+  assert.equal(rows.length, 7 + 3);
 });
 
 test("the graph groups by phase, hangs a task under its last dependency and says what it waits for", () => {
