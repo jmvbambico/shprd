@@ -65,15 +65,15 @@ fn run(
     while !app.quit {
         terminal.draw(|f| app.render(f))?;
         if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
-                        KeyCode::Tab | KeyCode::Right => app.next(),
-                        KeyCode::BackTab | KeyCode::Left => app.prev(),
-                        KeyCode::Char('r') => idle = 20,
-                        _ => {}
-                    }
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
+                    KeyCode::Tab | KeyCode::Right => app.next(),
+                    KeyCode::BackTab | KeyCode::Left => app.prev(),
+                    KeyCode::Char('r') => idle = 20,
+                    _ => {}
                 }
             }
         } else {
