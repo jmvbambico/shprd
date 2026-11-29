@@ -551,6 +551,50 @@ stream.
 Release binaries with the web app embedded, Homebrew tap, install docs per
 host, a clean-machine run on each host, `THIRD_PARTY_NOTICES.md` audit.
 
+### After M12: cross-machine spikes
+
+The maintainer decided on 2026-11-29 to explore cross-machine orchestration
+after M12. v0.1.0 stays single-machine; these two report-only spikes decide
+whether it gets built. Nothing here changes a crate.
+
+1. **Herdr desktop, Add machine, shprd on a second Mac.** Add the second Mac
+   with Add machine. Record every prompt, what runs where (service, workers,
+   worktrees, agent logins), whether `hc exec --on` can run `shprd --version`
+   there, and whether the shprd layout shows the remote space safely (today the
+   footer would send a remote space's folder to the local service as a
+   repository).
+2. **The "two boards" design.** Each Mac runs its own `shprd serve` and
+   coordinator. The coordinator on Mac A files a task on Mac B's board by
+   running B's shprd over ssh (`ssh B shprd agent task add ... --json`). B's
+   service picks it up, B's worker pushes a branch to origin and opens the
+   pull request, and only A lands. List every step that needed a person.
+
+**Per-multiplexer support** (study of 2026-11-29; Herdr columns run on this
+Mac, rex and tuios from public docs only):
+
+| Multiplexer | Remote machines natively | Cross-machine verdict |
+|---|---|---|
+| Herdr desktop | yes: `hc run --on`, `machine.exec`, files, events carry a machine | yes, remote workers or two boards |
+| herdr TUI | partial: whole remote servers via `herdr --machine`, not single panes | partial: two boards yes; remote workers only by driving B's whole server |
+| rex | partial, unverified: Rex server over ssh or Tailscale; beta, license not found, not installed | partial: two boards yes; remote workers likely, not proven |
+| tuios | yes on paper: remote panes, `--host`, linked hosts with allow lists | yes on paper; not run live |
+
+Sources: `hc` 0.1.22 schema and help, `herdr` 0.9.5 help and its docs
+(Connecting machines, CLI reference), Rex docs (Remote access, CLI reference,
+Server API), tuios v0.13.3 docs (SESSIONS.md, CLI_REFERENCE.md, protocol.md).
+
+**Gaps in the code today:**
+
+- The `Host` trait in `shprd-mux` has no machine argument; a launch has only a
+  local `cwd`.
+- `shprd-mux-hc` knows the wire has machines but never sends `on`.
+- `shprd-git` is local only: worktrees, gates, landing and the forge run local
+  git and `gh`.
+- `shprd-remote` is the web app's login, not a peer link; the bearer token is
+  the full local key and must not travel.
+
+---
+
 ### Later: rex, then tuios last
 
 rex is the next multiplexer milestone after the herdr TUI (M12) and still waits
