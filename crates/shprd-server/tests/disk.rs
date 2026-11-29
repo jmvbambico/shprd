@@ -257,6 +257,24 @@ fn starts_resume_by_themselves_once_space_is_back() {
     assert_eq!(fixture.cards().len(), 1, "resuming raises nothing");
 }
 
+/// Both sides of the floor with an injected reading (never the host's disk):
+/// a floor of 10 GB holds the start at 9 GB free and lets it through at 11 GB.
+#[test]
+fn the_floor_holds_starts_just_below_it_and_lets_them_through_just_above() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join(".config").join("shprd");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("settings.toml"), "[tasks]\nmin_free_gb = 10\n").expect("write");
+    fixture.free.store(9 * GIB, Ordering::SeqCst);
+    let worker = fixture.worker(fixture.plain());
+    worker.tick().expect("the pass ran");
+    assert!(fixture.started().is_empty(), "held below the floor");
+    assert_eq!(fixture.cards().len(), 1, "one card says why");
+    fixture.free.store(11 * GIB, Ordering::SeqCst);
+    worker.tick().expect("the pass ran");
+    assert_eq!(fixture.started(), vec!["A".to_string()]);
+}
+
 #[test]
 fn a_floor_of_zero_never_holds() {
     let fixture = Fixture::new();
