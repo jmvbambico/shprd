@@ -364,6 +364,34 @@ pub fn try_lock_run(home: &Path, repo_name: &str, run: &str) -> std::io::Result<
     }
 }
 
+/// The file the land lock of `task` in `repo_name` sits on.
+///
+/// Per repository and task, not per run: the service's own tick and a hand-run
+/// `shprd tick` or `shprd land` may be on different runs' state but one task's
+/// branch and one pull request.
+#[must_use]
+pub fn land_lock_path(home: &Path, repo_name: &str, task: &str) -> PathBuf {
+    home.join(".shprd")
+        .join("locks")
+        .join(format!("{repo_name}-{task}-land.lock"))
+}
+
+/// Takes the task's land lock, blocking until it is free.
+///
+/// Whoever holds it is the only one pushing the task's branch, opening or
+/// merging its pull request and recording the landing. A second lander waits,
+/// then re-reads the log and finds the task landed, so it neither opens a
+/// second pull request nor records a failure.
+///
+/// # Errors
+///
+/// Fails when the lock file cannot be opened or locked.
+pub fn lock_land(home: &Path, repo_name: &str, task: &str) -> std::io::Result<RunLock> {
+    let file = open_lock(land_lock_path(home, repo_name, task))?;
+    file.lock()?;
+    Ok(RunLock { _file: file })
+}
+
 /// Opens (making its folder and the file itself) the lock `path` names.
 fn open_lock(path: PathBuf) -> std::io::Result<File> {
     if let Some(dir) = path.parent() {
@@ -625,4 +653,27 @@ fn split_nul(text: &str) -> Vec<String> {
         .filter(|field| !field.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test unwraps its fixture")]
+mod land_lock_tests {
+    use super::*;
+
+    #[test]
+    fn the_land_lock_is_held_by_one_lander_at_a_time_and_per_task() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path();
+        let first = lock_land(home, "repo", "T1").expect("the first lock");
+        // The same task's lock is taken; another task's is free.
+        let held = open_lock(land_lock_path(home, "repo", "T1")).expect("open");
+        assert!(matches!(
+            held.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let other = open_lock(land_lock_path(home, "repo", "T2")).expect("open");
+        assert!(other.try_lock().is_ok());
+        drop(first);
+        assert!(held.try_lock().is_ok());
+    }
 }

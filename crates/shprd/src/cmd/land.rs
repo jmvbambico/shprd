@@ -129,6 +129,15 @@ fn land_task(
         )));
     }
     let config = load_config(ctx, home)?;
+    // One land of a task at a time across processes: the service's own tick may
+    // be landing this task now. Waiting here, then reading the log, finds the
+    // task landed instead of opening a second pull request.
+    let _land = {
+        let home = resolve_home(home)?;
+        let repo_name = repo_name(ctx)?;
+        shprd_git::integrate::lock_land(&home, &repo_name, task_id)
+            .map_err(|err| CliError::other(anyhow!(err).context("taking the land lock")))?
+    };
     let (state, events) = ctx.load()?;
     let run = state.run.as_ref().ok_or_else(|| {
         CliError::Invalid(anyhow!(

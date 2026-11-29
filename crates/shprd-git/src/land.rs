@@ -486,6 +486,11 @@ pub fn land(
     if let Some(reached) = already_landed(git, &head, &base, landing.has_work)? {
         return Ok(landed_already(landing, reached, head));
     }
+    if let Some(pr) = merged_at(forge, landing, &head) {
+        // Someone else's landing (a second tick, a hand-run verb, a person on
+        // the forge) already merged this very commit: adopt it, open nothing.
+        return Ok(Landed::AlreadyMerged { pr: Some(pr), head });
+    }
     push(git, landing.branch)?;
     let pr = open_or_refresh(forge, landing)?;
     let status = forge.status(pr.number)?;
@@ -972,8 +977,33 @@ fn open_or_refresh(forge: &dyn Forge, landing: &Landing<'_>) -> Result<Pr, Forge
             forge.edit_body(pr.number, landing.body)?;
             Ok(pr)
         }
-        None => forge.create(landing.base, landing.branch, landing.title, landing.body),
+        None => match forge.create(landing.base, landing.branch, landing.title, landing.body) {
+            Ok(pr) => Ok(pr),
+            // Another landing opened the pull request between the look and the
+            // create ("already exists"): adopt the one that is open now.
+            Err(refused) => match forge.find_open(landing.branch) {
+                Ok(Some(pr)) => Ok(pr),
+                _ => Err(refused),
+            },
+        },
     }
+}
+
+/// The branch's newest pull request, when the forge reports it merged at
+/// exactly `head`. Any doubt (no pull request, still open, another commit, a
+/// forge that cannot say) answers `None` and the landing goes on as usual.
+fn merged_at(forge: &dyn Forge, landing: &Landing<'_>, head: &str) -> Option<Pr> {
+    let look = forge.newest(landing.branch).ok().flatten()?;
+    if look.open {
+        return None;
+    }
+    let number = look.url.rsplit('/').next()?.parse::<u64>().ok()?;
+    let status = forge.status(number).ok()?;
+    (status.merged && status.head_sha == head).then(|| Pr {
+        number,
+        url: look.url,
+        head: landing.branch.to_string(),
+    })
 }
 
 /// Merges the pull request at `head` and checks that the forge says so.
@@ -992,7 +1022,7 @@ fn merge_now(forge: &dyn Forge, pr: Pr, head: String) -> Result<Landed, LandErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::{FakeForge, PrStatus};
+    use crate::forge::{FakeForge, PrLook, PrStatus};
     use crate::worktree::Layout;
     use std::path::PathBuf;
     use std::process::Command;
@@ -1144,6 +1174,84 @@ mod tests {
             policy,
             approved,
         )
+    }
+
+    #[test]
+    fn a_pull_request_already_merged_at_the_tip_is_adopted() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = FakeForge::new();
+        forge.set_newest(PrLook {
+            url: "https://example.invalid/pull/7".to_string(),
+            open: false,
+        });
+        forge.set_status(
+            7,
+            PrStatus {
+                approved: false,
+                checks_passed: Some(true),
+                merged: true,
+                head_sha: fixture.head.clone(),
+            },
+        );
+        let landed = match land_with(&fixture, &forge, MergePolicy::Auto, false) {
+            Ok(landed) => landed,
+            Err(err) => panic!("a merged pull request must be adopted: {err}"),
+        };
+        assert_eq!(
+            landed,
+            Landed::AlreadyMerged {
+                pr: Some(Pr {
+                    number: 7,
+                    url: "https://example.invalid/pull/7".to_string(),
+                    head: "shprd/r1/T1".to_string(),
+                }),
+                head: fixture.head.clone(),
+            }
+        );
+        assert!(
+            !forge.calls().iter().any(|call| call.starts_with("create")),
+            "{:?}",
+            forge.calls()
+        );
+    }
+
+    #[test]
+    fn a_merged_pull_request_at_another_commit_is_not_adopted() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = fixture.forge(Some(true));
+        forge.set_newest(PrLook {
+            url: "https://example.invalid/pull/7".to_string(),
+            open: false,
+        });
+        forge.set_status(
+            7,
+            PrStatus {
+                approved: false,
+                checks_passed: Some(true),
+                merged: true,
+                head_sha: "0000000".to_string(),
+            },
+        );
+        assert!(matches!(
+            land_with(&fixture, &forge, MergePolicy::Auto, false),
+            Ok(Landed::Merged { .. })
+        ));
+    }
+
+    #[test]
+    fn a_pull_request_opened_by_a_rival_during_the_land_is_adopted() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = fixture.forge(Some(true));
+        forge.set_rival(Pr {
+            number: 1,
+            url: "https://example.invalid/pull/1".to_string(),
+            head: "shprd/r1/T1".to_string(),
+        });
+        let landed = match land_with(&fixture, &forge, MergePolicy::Auto, false) {
+            Ok(landed) => landed,
+            Err(err) => panic!("'already exists' must adopt, not fail: {err}"),
+        };
+        assert!(matches!(landed, Landed::Merged { ref pr, .. } if pr.number == 1));
     }
 
     #[test]

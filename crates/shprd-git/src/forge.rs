@@ -583,6 +583,12 @@ struct FakeState {
     merge_silent: bool,
     /// The pull requests the forge reports as conflicting with their base.
     conflicting: BTreeSet<u64>,
+    /// What `newest` answers with, when the script sets one.
+    newest: Option<PrLook>,
+    /// A pull request a rival opens in the moment between `find_open` and
+    /// `create`: `create` then fails as the forge does ("already exists") and
+    /// the pull request is open from then on.
+    rival: Option<Pr>,
 }
 
 impl Default for FakeState {
@@ -596,6 +602,8 @@ impl Default for FakeState {
             merge_fails: false,
             merge_silent: false,
             conflicting: BTreeSet::new(),
+            newest: None,
+            rival: None,
         }
     }
 }
@@ -732,6 +740,18 @@ impl FakeForge {
         self.state.borrow_mut().open.push(pr);
     }
 
+    /// Scripts the pull request `newest` answers with (an open, merged or
+    /// closed one).
+    pub fn set_newest(&self, look: PrLook) {
+        self.state.borrow_mut().newest = Some(look);
+    }
+
+    /// Scripts a rival that opens `pr` just before this forge's next `create`,
+    /// so that `create` fails with "already exists".
+    pub fn set_rival(&self, pr: Pr) {
+        self.state.borrow_mut().rival = Some(pr);
+    }
+
     /// Records one call, in memory and in the journal when there is one.
     fn record(&self, line: String) {
         self.state.borrow_mut().calls.push(line.clone());
@@ -750,6 +770,13 @@ impl Default for FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
+        // Not journaled: it is a look, and the landing's call sequence is the
+        // thing the tests read.
+        let _ = head;
+        Ok(self.state.borrow().newest.clone())
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         self.record(format!("find_open {head}"));
         let found = self
@@ -774,6 +801,14 @@ impl Forge for FakeForge {
             body_file.display()
         ));
         let mut state = self.state.borrow_mut();
+        if let Some(rival) = state.rival.take() {
+            state.open.push(rival);
+            return Err(ForgeError::Failed {
+                args: vec!["pr".to_string(), "create".to_string()],
+                code: Some(1),
+                stderr: format!("a pull request for branch {head:?} already exists"),
+            });
+        }
         let number = state.next_number;
         state.next_number += 1;
         let url = match &state.create_url {
