@@ -404,16 +404,44 @@ test("the bottom bar's chip reads 'shprd · up' or red 'shprd · down', and the 
     bar.state = null;
     bar.service = { record: { port: 1 } };
     let words = texts(bar.render());
+    bar.state = { run: { id: "m12b" }, tasks: [{ id: "T1", status: "ready" }] };
+    const ordered = texts(bar.render());
+    const at = (w) => ordered.findIndex((x) => String(x).startsWith(w));
+    assert.ok(at("This computer") < at("shprd · up") && at("shprd · up") < at("run m12b") && at("run m12b") < at("feat/x"), `order: ${ordered}`);
+    bar.state = null;
     assert.ok(words.includes("shprd · up"), `up: ${words}`);
     assert.ok(!words.some((w) => w.endsWith("· shprd")), "no trailing repo name");
     assert.ok(walk(bar.render()).some((node) => node.idv === "status-service"));
+    assert.ok(JSON.stringify(walk(bar.render())).includes("plug.svg"), "the chip wears the plug icon");
     bar.service = null;
     bar.failure = null;
     words = texts(bar.render());
     assert.ok(words.includes("shprd · down"), `down: ${words}`);
     assert.ok(words.includes("This computer"));
-    assert.ok(words.indexOf("This computer") < words.indexOf("shprd · down") && words.indexOf("shprd · down") < words.indexOf("feat/x"), "chip after the machine, branch at the right");
+    assert.ok(words.indexOf("This computer") < words.indexOf("shprd · down") && words.indexOf("shprd · down") < words.indexOf("feat/x"), "chip after the machine, branch after the chip");
+    // Herdr names no branch: the bar reads the repository's HEAD itself.
+    herdr.setSpaces([{ id: "s1", active: true, folder: "/repo/demo" }]);
+    herdr.putFile("/repo/demo/.git/HEAD", "ref: refs/heads/feat/head\n");
+    await bar.readBranch();
+    assert.equal(bar.branch, "feat/head");
+    assert.ok(texts(bar.render()).includes("feat/head"), "branch from HEAD shows");
   } finally {
     record(false);
   }
+});
+
+test("gitBranch reads HEAD in a folder, a parent, a worktree's .git file, and a detached head", async () => {
+  const { gitBranch } = await import("../mods/lib/client.js");
+  const files = {
+    "/r/.git/HEAD": "ref: refs/heads/main\n",
+    "/w/.git": "gitdir: /r/.git/worktrees/w\n",
+    "/r/.git/worktrees/w/HEAD": "ref: refs/heads/shprd/x\n",
+    "/d/.git/HEAD": "0123456789abcdef0123456789abcdef01234567\n",
+  };
+  const read = async (path) => (path in files ? files[path] : Promise.reject(new Error("no")));
+  assert.equal(await gitBranch("/r", read), "main");
+  assert.equal(await gitBranch("/r/sub/dir", read), "main");
+  assert.equal(await gitBranch("/w", read), "shprd/x");
+  assert.equal(await gitBranch("/d", read), "0123456");
+  assert.equal(await gitBranch("/none", read), null);
 });
