@@ -1479,22 +1479,15 @@ mod tests {
         }
     }
 
-    /// Held by every test that writes then runs a stub CLI: a fork from another
-    /// test thread can inherit the stub's write handle and fail the exec as busy.
-    static STUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// A stub CLI in `dir` that exits `code`, saying `says` on stderr.
-    fn stub_cli(dir: &Path, name: &str, code: i32, says: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\necho '{says}' >&2\nexit {code}\n"),
-        )
-        .unwrap_or_else(|err| panic!("{err}"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|err| panic!("{err}"));
-        path
+    /// A system program that exits `code`: no stub file is written, so a test
+    /// never races another thread's fork over a busy executable.
+    fn system_exit(code: i32) -> PathBuf {
+        let name = if code == 0 { "true" } else { "false" };
+        ["/usr/bin", "/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join(name))
+            .find(|path| path.exists())
+            .unwrap_or_else(|| panic!("no system `{name}`"))
     }
 
     /// A detection of harness `id`, as a fake probe reports it.
@@ -1511,9 +1504,7 @@ mod tests {
 
     #[test]
     fn start_warnings_name_a_found_harness_that_fails_to_start() {
-        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
-        let bad = stub_cli(dir.path(), "claude", 134, "dyld: Library not loaded");
+        let bad = system_exit(1);
         let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
             vec![detection("claude", Some(bad.clone()), SignIn::SignedIn)]
         };
@@ -1521,16 +1512,14 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .any(|w| w.starts_with("claude fails to start") && w.contains("dyld")),
+                .any(|w| w.starts_with("claude fails to start") && w.contains("exited 1")),
             "{warnings:?}"
         );
     }
 
     #[test]
     fn start_warnings_are_quiet_about_a_found_harness_that_starts() {
-        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
-        let good = stub_cli(dir.path(), "claude", 0, "claude 1.0.0");
+        let good = system_exit(0);
         let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
             vec![detection("claude", Some(good.clone()), SignIn::SignedIn)]
         };
@@ -1543,9 +1532,7 @@ mod tests {
 
     #[test]
     fn start_warnings_skip_a_missing_harness_and_a_failed_auth() {
-        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
-        let good = stub_cli(dir.path(), "codex", 0, "codex 1.0.0");
+        let good = system_exit(0);
         let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
             vec![
                 detection("claude", None, SignIn::Unknown("not installed".to_owned())),
