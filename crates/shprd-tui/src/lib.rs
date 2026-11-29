@@ -6,4 +6,5 @@ pub mod client;
 pub mod feed;
 pub mod panels;
 pub mod settings;
+pub mod tasks;
 pub mod view;

@@ -32,7 +32,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shprd_api::dto::{ChangeDto, ClientMessage, SnapshotDto, WsMessage};
+use shprd_api::dto::{
+    Action, ChangeDto, ClientMessage, DerivedStatusDto, SnapshotDto, TaskChangesDto, WsMessage,
+};
 use tungstenite::Message;
 
 use crate::client::Client;
@@ -77,6 +79,16 @@ pub enum FeedEvent {
     Change(Box<ChangeDto>),
     /// `GET /api/state`, whole: the board as the service folds it.
     Snapshot(Box<SnapshotDto>),
+    /// A posted action was answered: it took, or the service said why not.
+    Acted {
+        /// What was asked, in a word (`start T3`).
+        what: String,
+        /// Nothing on success, the service's reason on a refusal.
+        result: Result<(), String>,
+    },
+    /// `GET /api/tasks/{id}/changes` for a task waiting on Accept: the only
+    /// place the protected-path flag is read from.
+    Changes(Box<TaskChangesDto>),
     /// The service stopped answering: the socket went, or the board would not
     /// read. The worker tries again by itself.
     Gone {
@@ -188,6 +200,21 @@ impl Feed {
         self.shared.refresh.store(true, Ordering::Relaxed);
     }
 
+    /// Posts one action to `/api/action` on its own thread and answers with a
+    /// [`FeedEvent::Acted`], so a slow service never stops the keyboard.
+    pub fn act(&self, what: String, action: Action) {
+        let (tx, dir, repo) = (self.tx.clone(), self.dir.clone(), self.repo.clone());
+        let _ = thread::Builder::new()
+            .name("shprd-tui-act".to_owned())
+            .spawn(move || {
+                let result = Client::connect(&dir, repo)
+                    .and_then(|client| client.act(&action))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string());
+                send(&tx, FeedEvent::Acted { what, result });
+            });
+    }
+
     /// Asks the worker to drop its socket and open a fresh one.
     ///
     /// The screen calls this when the service has been quiet for too long: a
@@ -258,6 +285,24 @@ enum Outcome {
     Reconnect,
 }
 
+/// Sends a snapshot, then the changes of every task waiting on the person's
+/// Accept, so the screen can flag a protected path. A failed read leaves the
+/// task unflagged rather than failing the board.
+fn send_snapshot(client: &Client, tx: &Sender<FeedEvent>, snapshot: SnapshotDto) {
+    let waiting: Vec<String> = snapshot
+        .tasks
+        .iter()
+        .filter(|task| task.derived.for_you && task.derived.status == DerivedStatusDto::Ready)
+        .map(|task| task.id.clone())
+        .collect();
+    send(tx, FeedEvent::Snapshot(Box::new(snapshot)));
+    for id in waiting {
+        if let Ok(changes) = client.changes(&id) {
+            send(tx, FeedEvent::Changes(Box::new(changes)));
+        }
+    }
+}
+
 /// Follows one socket until it goes, and answers what the screen asked.
 fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Outcome, String> {
     let mut socket = Socket::connect(&client.socket_url())?;
@@ -269,7 +314,7 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
     // The board as it is at this connect: a reconnect must not leave the screen
     // on a picture from before the outage.
     match client.state() {
-        Ok(snapshot) => send(tx, FeedEvent::Snapshot(Box::new(snapshot))),
+        Ok(snapshot) => send_snapshot(client, tx, snapshot),
         Err(err) => return Err(err.to_string()),
     }
     loop {
@@ -283,7 +328,7 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
         // The screen's own asks: `r`, and a notice past the board it has.
         if shared.refresh.swap(false, Ordering::Relaxed) {
             match client.state() {
-                Ok(snapshot) => send(tx, FeedEvent::Snapshot(Box::new(snapshot))),
+                Ok(snapshot) => send_snapshot(client, tx, snapshot),
                 Err(err) => return Err(err.to_string()),
             }
         }

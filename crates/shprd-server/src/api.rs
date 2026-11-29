@@ -854,9 +854,10 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     // The integration pull request leaves once merged or closed on the forge.
     if snapshot.integration_pr.is_some() {
         let repo = state.repo.clone();
+        let release = crate::release::settings(state.home.as_deref(), &repo);
         snapshot = blocking(move || {
             let forge = shprd_git::forge::GhForge::new(&repo);
-            crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &forge);
+            crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &release, &forge);
             snapshot
         })
         .await?;

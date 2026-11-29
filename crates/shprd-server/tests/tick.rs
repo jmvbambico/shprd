@@ -1462,7 +1462,14 @@ fn a_task_that_already_landed_is_never_landed_again() {
             report.steps
         );
     }
-    assert!(forge.calls().is_empty(), "{:?}", forge.calls());
+    // The release pull request's gate may look at the forge (a read); landing
+    // never touches it.
+    let writes: Vec<String> = forge
+        .calls()
+        .into_iter()
+        .filter(|call| !call.starts_with("find_open"))
+        .collect();
+    assert!(writes.is_empty(), "{writes:?}");
     assert_eq!(
         fixture
             .events()

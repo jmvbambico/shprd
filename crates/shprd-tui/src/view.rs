@@ -48,13 +48,13 @@ pub const ORDER: [DerivedStatusDto; 8] = [
 /// The tone a row is drawn in, from the mods' status colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// To do, scheduled, queued and done: a row that is not moving.
+    /// To do, scheduled and queued: a row that is not moving.
     Dim,
     /// An agent is on it.
     Blue,
     /// Waiting on a person, or a card that needs a decision.
-    Red,
-    /// Ready to land, or landing.
+    Waiting,
+    /// Ready to land, landing, or done.
     Green,
     /// A failed attempt or a provider that gave up.
     Failed,
@@ -146,6 +146,16 @@ pub struct TaskRow {
     pub for_you: bool,
     /// How far along its agent said it was, from 0 to 100.
     pub progress: Option<u8>,
+    /// The tasks that must land first.
+    pub deps: Vec<String>,
+    /// The phase the Graph groups it under, when it has one.
+    pub phase: Option<String>,
+    /// Where the log has it, for the keys that only fit some states.
+    pub lifecycle: TaskStatusDto,
+    /// Repo-relative paths it may change.
+    pub scope: Vec<String>,
+    /// What must be true when it is done.
+    pub acceptance: Vec<String>,
 }
 
 /// One group of the Tasks panel: a word, and the rows under it.
@@ -190,6 +200,9 @@ pub struct View {
     pub needs: Vec<NeedDto>,
     /// Every ask still waiting, oldest first.
     pub asks: Vec<AskDto>,
+    /// The protected paths each task waiting on Accept changed without
+    /// declaring them, by task id (`GET /api/tasks/{id}/changes`).
+    pub protected: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// The mutable side of the fold: the view, and what it has already fetched.
@@ -230,6 +243,26 @@ impl ViewModel {
         self.view.needs = snapshot.needs.clone();
         self.view.asks = snapshot.asks.clone();
         self.fold_rows(&snapshot);
+        // A flag belongs to a task still waiting on Accept; the feed re-reads it
+        // after every snapshot.
+        let view = &mut self.view;
+        let groups = &view.groups;
+        view.protected.retain(|id, _| {
+            groups.iter().flat_map(|group| &group.tasks).any(|task| {
+                &task.id == id && task.for_you && task.status == DerivedStatusDto::Ready
+            })
+        });
+    }
+
+    /// Folds one task's changes in: the protected paths its Accept will flag.
+    pub fn changes(&mut self, changes: &shprd_api::dto::TaskChangesDto) {
+        if changes.protected.is_empty() {
+            self.view.protected.remove(&changes.task);
+        } else {
+            self.view
+                .protected
+                .insert(changes.task.clone(), changes.protected.clone());
+        }
     }
 
     /// Folds the socket's hello in: the log's sequence where the service is now.
@@ -386,6 +419,11 @@ fn row_of(task: &TaskDto) -> TaskRow {
         line: cut(&second_line(task), LINE_MAX),
         for_you: task.derived.for_you,
         progress: task.last_status.as_ref().and_then(|status| status.progress),
+        deps: task.deps.clone(),
+        phase: task.phase.clone(),
+        lifecycle: task.status,
+        scope: task.scope.clone(),
+        acceptance: task.acceptance.clone(),
     }
 }
 
@@ -433,12 +471,11 @@ fn tone(task: &TaskDto) -> Tone {
     }
     match derived.status {
         DerivedStatusDto::Working => Tone::Blue,
-        DerivedStatusDto::NeedsYou => Tone::Red,
-        DerivedStatusDto::Ready | DerivedStatusDto::Merging => Tone::Green,
-        DerivedStatusDto::ToDo
-        | DerivedStatusDto::Scheduled
-        | DerivedStatusDto::Queued
-        | DerivedStatusDto::Done => Tone::Dim,
+        DerivedStatusDto::NeedsYou => Tone::Waiting,
+        DerivedStatusDto::Ready | DerivedStatusDto::Merging | DerivedStatusDto::Done => Tone::Green,
+        DerivedStatusDto::ToDo | DerivedStatusDto::Scheduled | DerivedStatusDto::Queued => {
+            Tone::Dim
+        }
     }
 }
 
@@ -662,6 +699,7 @@ mod tests {
             branch: "integration/m12".to_owned(),
             landed: 3,
             url: None,
+            head: None,
         });
         model.snapshot(snapshot, at(1_000));
         let counts = model.view().counts;

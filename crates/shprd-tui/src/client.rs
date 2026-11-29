@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use shprd_api::dto::{
-    AnswerAsk, AskReply, ChatAnswerDto, ChatAnswerReply, ChatDto, ChatSendDto, ChatSendReply,
-    ChatStopDto, ChatStopReply, HealthDto, SettingsDto, SettingsPutDto, SettingsWriteDto,
-    SnapshotDto,
+    Action, ActionReply, AnswerAsk, AskReply, ChatAnswerDto, ChatAnswerReply, ChatDto, ChatSendDto,
+    ChatSendReply, ChatStopDto, ChatStopReply, HealthDto, SettingsDto, SettingsPutDto,
+    SettingsWriteDto, SnapshotDto, TaskChangesDto,
 };
 
 /// Why the service could not be reached.
@@ -123,6 +123,16 @@ impl Client {
         }
         get_json(&self.agent, &url, Some(&self.token))
     }
+
+    /// `GET /api/tasks/{id}/changes`: what a task changed, protected paths included.
+    pub fn changes(&self, task: &str) -> Result<TaskChangesDto, ClientError> {
+        let mut url = format!("{}/api/tasks/{}/changes", self.base, encode(task));
+        if let Some(repo) = &self.repo {
+            url.push_str("?repo=");
+            url.push_str(&encode(repo));
+        }
+        get_json(&self.agent, &url, Some(&self.token))
+    }
 }
 
 impl Client {
@@ -188,30 +198,47 @@ impl Client {
     pub fn settings_put(&self, body: &SettingsPutDto) -> Result<SettingsWriteDto, ClientError> {
         let text =
             serde_json::to_string(body).map_err(|err| ClientError::Request(err.to_string()))?;
-        let mut response = self
-            .agent
-            .put(&format!("{}/api/settings", self.base))
-            .config()
-            .http_status_as_error(false)
-            .build()
+        let request = self.agent.put(&format!("{}/api/settings", self.base));
+        self.send_checked(request.config().http_status_as_error(false).build(), text)
+    }
+
+    /// `POST /api/action`: one of the existing action kinds, as the person.
+    ///
+    /// A refusal is an error carrying the service's own one-line reason, so the
+    /// panel can show why a key did nothing.
+    pub fn act(&self, action: &Action) -> Result<ActionReply, ClientError> {
+        let body =
+            serde_json::to_string(action).map_err(|err| ClientError::Request(err.to_string()))?;
+        let request = self.agent.post(&format!("{}/api/action", self.base));
+        self.send_checked(request.config().http_status_as_error(false).build(), body)
+    }
+
+    /// Sends a JSON body with the token; a refusal is the service's own message.
+    fn send_checked<T: serde::de::DeserializeOwned>(
+        &self,
+        request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        body: String,
+    ) -> Result<T, ClientError> {
+        let mut response = request
             .header("Authorization", &format!("Bearer {}", self.token))
-            .header("x-shprd", "1")
             .header("Content-Type", "application/json")
-            .send(text)
+            .header("X-Shprd", "1")
+            .send(body)
             .map_err(|err| ClientError::Request(err.to_string()))?;
         let ok = response.status().is_success();
         let text = response
             .body_mut()
             .read_to_string()
             .map_err(|err| ClientError::Request(err.to_string()))?;
-        if !ok {
-            let message = serde_json::from_str::<serde_json::Value>(&text)
+        if ok {
+            serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
+        } else {
+            let reason = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
                 .and_then(|v| v.get("message").and_then(|m| m.as_str().map(str::to_owned)))
-                .unwrap_or(text);
-            return Err(ClientError::Request(message));
+                .unwrap_or_else(|| format!("refused ({})", response.status()));
+            Err(ClientError::Request(reason))
         }
-        serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
     }
 
     fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
