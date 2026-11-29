@@ -240,6 +240,14 @@ impl Forge for SharedFake {
         self.with(|forge| forge.mergeable(number))
     }
 
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.with(|forge| forge.failing_checks(number))
+    }
+
+    fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
+        self.with(|forge| forge.failure_log(number, check))
+    }
+
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
         self.with(|forge| forge.close(number, comment))
     }
@@ -3416,4 +3424,136 @@ fn a_start_the_cap_held_back_waits_queued_and_starts_on_a_later_pass() {
         "{free:?}"
     );
     assert!(shprd_server::start_queue::waiting(&state_dir).is_empty());
+}
+
+/// A task ready to land at a real tip that has a bare remote to push to, with
+/// the fake forge's pull request for it open at `checks`.
+fn checks_fixture(
+    checks: Option<bool>,
+) -> (
+    Fixture,
+    Arc<SharedFake>,
+    Worker,
+    (TempDir, String, String),
+    TempDir,
+) {
+    let mut tip = real_tip();
+    let remote = TempDir::new().expect("remote dir");
+    git_in(remote.path(), &["init", "--bare", "-b", "main"]);
+    git_in(
+        tip.0.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &remote.path().display().to_string(),
+        ],
+    );
+    git_in(tip.0.path(), &["push", "origin", "main"]);
+    // The task's branch carries a commit of its own beyond the base.
+    git_in(tip.0.path(), &["checkout", "-b", "shprd/r1/A"]);
+    std::fs::write(tip.0.path().join("b.txt"), "b\n").expect("write");
+    git_in(tip.0.path(), &["add", "b.txt"]);
+    git_in(tip.0.path(), &["commit", "-m", "task work"]);
+    tip.2 = git_in(tip.0.path(), &["rev-parse", "HEAD"]);
+    let mut log = vec![started()];
+    log.extend(ready_at(2, &tip));
+    let fixture = Fixture::new(log);
+    let forge = Arc::new(SharedFake::new(vec![(
+        Pr {
+            number: 1,
+            url: String::from("https://example.invalid/pull/1"),
+            head: String::from("shprd/r1/A"),
+        },
+        PrStatus {
+            approved: false,
+            checks_passed: checks,
+            merged: false,
+            head_sha: tip.2.clone(),
+        },
+    )]));
+    forge.with(|f| {
+        f.set_failing(
+            1,
+            vec![(
+                String::from("test (ubuntu)"),
+                String::from("thread 'x' panicked: boom"),
+            )],
+        );
+    });
+    let shared: SharedForge = forge.clone();
+    let facts: Arc<dyn FactsSource> = Arc::new(shprd_server::LiveFacts::new(
+        Arc::clone(&shared),
+        Arc::new(|_state| BTreeSet::new()),
+    ));
+    let worker = fixture.worker(
+        facts,
+        shared,
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    (fixture, forge, worker, tip, remote)
+}
+
+#[test]
+fn checks_policy_with_pending_checks_does_not_land() {
+    let (fixture, forge, worker, _tip, _remote) = checks_fixture(None);
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.steps.is_empty(), "{:?}", report.steps);
+    assert!(!forge.calls().iter().any(|c| c.starts_with("merge")));
+    assert_eq!(
+        fixture.state().tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Passed)
+    );
+}
+
+#[test]
+fn checks_policy_with_green_checks_lands() {
+    let (fixture, forge, worker, _tip, _remote) = checks_fixture(Some(true));
+    let report = worker.tick().expect("the pass ran");
+    let land = report.steps.iter().find(|s| s.action == "land");
+    assert!(land.is_some_and(|s| s.ok), "{:?}", report.steps);
+    assert!(forge.calls().iter().any(|c| c.starts_with("merge 1")));
+    assert_eq!(
+        fixture.state().tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Integrated)
+    );
+}
+
+#[test]
+fn checks_policy_with_a_failed_check_sends_the_task_back_naming_the_check() {
+    let (fixture, forge, worker, _tip, _remote) = checks_fixture(Some(false));
+    let report = worker.tick().expect("the pass ran");
+    let land = report.steps.iter().find(|s| s.action == "land");
+    assert!(land.is_some_and(|s| s.ok), "{:?}", report.steps);
+    assert!(!forge.calls().iter().any(|c| c.starts_with("merge")));
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    assert!(
+        shprd_core::rules::ci_failed(task),
+        "a failed ci gate is recorded"
+    );
+    let gate = task
+        .latest_attempt()
+        .and_then(|attempt| attempt.gates.last())
+        .expect("a gate");
+    assert_eq!(gate.findings.len(), 1);
+    assert!(gate.findings[0].title.contains("test (ubuntu)"));
+    assert!(gate.findings[0].detail.contains("panicked: boom"));
+
+    // The next pass sends the task back at once: a new attempt is started.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let again = Fixture::worker(
+        &fixture,
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::clone(&calls)),
+    );
+    let next = again.tick().expect("the second pass ran");
+    assert!(
+        next.steps.iter().any(|s| s.action == "send_back"),
+        "{:?}",
+        next.steps
+    );
 }

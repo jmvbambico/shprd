@@ -409,6 +409,26 @@ pub fn conflict_finding(base: &str, files: &[String]) -> shprd_core::event::Find
     }
 }
 
+/// The finding a failed CI check becomes: its name, and the tail of its log so
+/// the next attempt sees what broke without opening the forge.
+pub fn ci_finding(check: &str, log_tail: &str) -> shprd_core::event::Finding {
+    let tail = log_tail.trim();
+    shprd_core::event::Finding {
+        severity: shprd_core::event::Severity::Major,
+        title: format!("CI check `{check}` failed on the pull request"),
+        location: None,
+        detail: if tail.is_empty() {
+            format!(
+                "the check `{check}` failed; the forge gave no log. Reproduce it locally, fix it, hand in again"
+            )
+        } else {
+            format!(
+                "the check `{check}` failed. The end of its log:\n\n```\n{tail}\n```\n\nFix it, hand in again"
+            )
+        },
+    }
+}
+
 /// What a forge client's own complaint comes to, in plain words.
 ///
 /// The forge's own error is never swallowed: a complaint shprd cannot name
