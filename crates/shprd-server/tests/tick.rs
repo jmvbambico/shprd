@@ -613,7 +613,7 @@ fn a_step_that_fails_the_same_way_three_passes_asks_a_person_once() {
     // And the board reads the card as the person's: the row says Needs you,
     // exactly as `needs` does.
     let now = SystemClock.now_ms();
-    let board = shprd_server::dto::SnapshotDto::from_state(&fixture.state(), now);
+    let board = shprd_server::snapshot::snapshot(&fixture.state(), now);
     assert_eq!(board.needs.len(), 1, "{:?}", board.needs);
     let row = board
         .tasks
@@ -2216,7 +2216,7 @@ fn an_exhausted_review_puts_one_card_in_the_state() {
     assert_eq!(event.actor, Actor::Engine, "the engine records the card");
 
     let state = fixture.state();
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, 1_700_000_000_000);
+    let snapshot = shprd_server::snapshot::snapshot(&state, 1_700_000_000_000);
     assert_eq!(snapshot.needs.len(), 1, "{:?}", snapshot.needs);
     let card = &snapshot.needs[0];
     assert_eq!(card.task.as_deref(), Some("A"));
@@ -2233,7 +2233,7 @@ fn an_exhausted_review_puts_one_card_in_the_state() {
     let again = worker.tick().expect("the second pass ran");
     assert!(again.steps.is_empty(), "{again:?}");
     let state = fixture.state();
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, 1_700_000_000_000);
+    let snapshot = shprd_server::snapshot::snapshot(&state, 1_700_000_000_000);
     assert_eq!(snapshot.needs.len(), 1, "{:?}", snapshot.needs);
 }
 
@@ -2304,7 +2304,7 @@ fn a_retry_answer_makes_the_pass_send_the_task_back() {
     // The card was about attempt 2, and the task is on attempt 3: the board
     // stops showing it, and the choices with it.
     let state = fixture.state();
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, 1_700_000_000_000);
+    let snapshot = shprd_server::snapshot::snapshot(&state, 1_700_000_000_000);
     assert!(snapshot.needs.is_empty(), "{:?}", snapshot.needs);
     assert!(snapshot.asks.is_empty(), "{:?}", snapshot.asks);
 }
@@ -2328,7 +2328,7 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
     let first = worker.tick().expect("the pass ran");
     assert_eq!(first.steps[0].action, "verdict", "{first:?}");
     let state = fixture.state();
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, 1_700_000_000_000);
+    let snapshot = shprd_server::snapshot::snapshot(&state, 1_700_000_000_000);
     assert!(
         snapshot.needs.is_empty(),
         "one round of two is not a card: {:?}",
@@ -2399,7 +2399,7 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
     assert_eq!(second.steps.len(), 1, "{second:?}");
     assert_eq!(second.steps[0].action, "verdict", "{second:?}");
     let state = fixture.state();
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, 1_700_000_000_000);
+    let snapshot = shprd_server::snapshot::snapshot(&state, 1_700_000_000_000);
     assert_eq!(
         snapshot.needs.len(),
         1,
@@ -2414,7 +2414,7 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
     assert_eq!(third.steps.len(), 1, "{third:?}");
     assert_eq!(third.steps[0].action, "escalate", "{third:?}");
     let state = fixture.state();
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, 1_700_000_000_000);
+    let snapshot = shprd_server::snapshot::snapshot(&state, 1_700_000_000_000);
     assert_eq!(snapshot.needs.len(), 1, "one card: {:?}", snapshot.needs);
     assert_eq!(
         snapshot.asks.len(),
@@ -2445,7 +2445,7 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
     let fourth = worker.tick().expect("the fourth pass ran");
     assert!(fourth.steps.is_empty(), "{fourth:?}");
     let state = fixture.state();
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, 1_700_000_000_000);
+    let snapshot = shprd_server::snapshot::snapshot(&state, 1_700_000_000_000);
     assert_eq!(snapshot.needs.len(), 1, "{:?}", snapshot.needs);
     assert_eq!(snapshot.asks.len(), 1, "{:?}", snapshot.asks);
 }
@@ -2858,7 +2858,7 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
         "{:?}",
         ask.options
     );
-    let snapshot = shprd_server::dto::SnapshotDto::from_state(&state, later);
+    let snapshot = shprd_server::snapshot::snapshot(&state, later);
     assert_eq!(snapshot.asks.len(), 1, "the board shows the card");
 
     // `review again` records a new request; a second silence is a new card.

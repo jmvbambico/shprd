@@ -838,7 +838,7 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     .await?;
     let (folded, last) = loaded;
     let (folded, _) = folded.map_err(|err| ApiReject::internal(err.to_string()))?;
-    let mut snapshot = SnapshotDto::from_state(&folded, SystemClock.now_ms());
+    let mut snapshot = crate::snapshot::snapshot(&folded, SystemClock.now_ms());
     snapshot.last_tick = last.as_ref().map(crate::dto::LastTickDto::from);
     // A Ready task the engine lands by itself is Landing, never the person's.
     let landing = {
@@ -887,7 +887,7 @@ async fn graph(State(state): State<AppState>) -> Result<Json<GraphDto>, ApiRejec
         .await?
         .map_err(|err| ApiReject::internal(err.to_string()))?
         .map(|run| run.run_id);
-    Ok(Json(GraphDto::new(
+    Ok(Json(crate::graph::graph_dto(
         &state.repo,
         run.as_deref(),
         dagr.as_ref(),

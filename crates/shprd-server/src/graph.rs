@@ -19,6 +19,7 @@
 //! after every ledger write and what the graph block in the Herdr window runs,
 //! so a run's document is checked and drawn by the same binary.
 
+use crate::dto::{DagrDto, DagrOriginDto, GraphDto};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -466,6 +467,53 @@ impl From<Result<Located, Missing>> for Dagr {
             Ok(located) => Self::Found(located),
             Err(missing) => Self::Missing(missing),
         }
+    }
+}
+
+impl From<Origin> for DagrOriginDto {
+    fn from(origin: Origin) -> Self {
+        match origin {
+            Origin::Env => DagrOriginDto::Env,
+            Origin::Setting => DagrOriginDto::Setting,
+            Origin::Path => DagrOriginDto::Path,
+            Origin::Plugin => DagrOriginDto::Plugin,
+        }
+    }
+}
+
+/// The answer for `repo`, whose run is `run` (when one has started), with
+/// what the binary found when it looked for dagr.
+pub fn graph_dto(repo: &std::path::Path, run: Option<&str>, dagr: Option<&Dagr>) -> GraphDto {
+    let run_json = run_json(repo);
+    let (details, argv, message) = match dagr {
+        Some(Dagr::Found(located)) => (
+            Some(DagrDto {
+                path: located.path.display().to_string(),
+                origin: DagrOriginDto::from(located.origin),
+            }),
+            located.command(&run_json),
+            None,
+        ),
+        Some(Dagr::Missing(missing)) => (None, Vec::new(), Some(missing.message())),
+        // A service nobody told reads nothing of the machine, so it says so
+        // rather than pretending the machine has no dagr.
+        None => (
+            None,
+            Vec::new(),
+            Some(format!(
+                "this service was not told where dagr is: set `{}` and restart it",
+                SETTING
+            )),
+        ),
+    };
+    GraphDto {
+        repo: repo.display().to_string(),
+        run_json: run_json.display().to_string(),
+        run: run.map(str::to_owned),
+        dagr: details,
+        argv,
+        setting: SETTING.to_owned(),
+        message,
     }
 }
 
