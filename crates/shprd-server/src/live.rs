@@ -222,7 +222,8 @@ pub(crate) fn decorate(
         .into_iter()
         .filter(|row| {
             row.role == "coordinator"
-                || (row.state != "done" && !row.task.as_deref().is_some_and(|task| over.contains(&task)))
+                || (row.state != "done"
+                    && !row.task.as_deref().is_some_and(|task| over.contains(&task)))
         })
         .collect();
     snapshot.live_agents = rows
