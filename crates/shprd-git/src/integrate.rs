@@ -656,6 +656,7 @@ fn split_nul(text: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test unwraps its fixture")]
 mod land_lock_tests {
     use super::*;
 
