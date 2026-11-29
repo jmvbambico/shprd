@@ -182,19 +182,24 @@ fn contradicted_stops_line(count: u32) -> (Level, String) {
     }
 }
 
+/// How `run start` probes the installed agent CLIs: the environment, the
+/// harness table and the roles in, one [`Detection`] per harness out.
+type Probe<'a> = &'a dyn Fn(&Facts, &[HarnessSpec], &Roles) -> Vec<Detection>;
+
 /// What `run start` warns about: the programs that fail to start, and whether
 /// the reviewer's model reads images. Only warnings, never a refusal.
 pub fn start_warnings(home: Option<&Path>) -> Vec<String> {
-    let facts = Facts::resolve(home);
+    start_warnings_with(Facts::resolve(home), &detect_every)
+}
+
+/// [`start_warnings`] with the machine facts and the harness probe passed in, so
+/// a test can answer for the CLIs without launching a real one.
+fn start_warnings_with(facts: Facts, probe: Probe<'_>) -> Vec<String> {
     let mut scratch = Report::default();
     let specs = data(&mut scratch, &facts);
     let roles = config_section(&mut scratch, &facts);
     let clean = worker_env(&facts);
-    let detections = if probe_skipped(&facts) {
-        Vec::new()
-    } else {
-        detect_every(&facts, &specs, &roles)
-    };
+    let detections = probe(&facts, &specs, &roles);
     let mut report = Report::default();
     preflight_section(&mut report, &facts, &specs, &detections, &clean);
     if let Some(reviewer) = roles.reviewer.as_deref() {
@@ -205,15 +210,6 @@ pub fn start_warnings(home: Option<&Path>) -> Vec<String> {
             .add(Level::Warn, "reviewer not set, so no cross-vendor review");
     }
     warnings_of(&report)
-}
-
-/// Whether `run start` skips probing the installed agent CLIs.
-///
-/// Only a debug build honours `SHPRD_SKIP_START_PROBE=1` (the test support sets
-/// it), so a test never launches a real `opencode`, `kilo` or `pi`; a release
-/// build always probes.
-fn probe_skipped(facts: &Facts) -> bool {
-    cfg!(debug_assertions) && marked(&facts.current, "SHPRD_SKIP_START_PROBE")
 }
 
 /// The text of every warning line on the page.
@@ -1469,6 +1465,100 @@ mod tests {
         config.roster.orchestrator = orchestrator.map(str::to_owned);
         config.roster.workers = workers.iter().map(|agent| (*agent).to_owned()).collect();
         config
+    }
+
+    /// Facts for a start-warnings test: `path_env` is the only `PATH` the page
+    /// sees, so no real agent CLI or `node` can be found.
+    fn facts_on(path_env: &str) -> Facts {
+        Facts {
+            current: BTreeMap::new(),
+            path_env: path_env.to_owned(),
+            home: None,
+            repo: None,
+            data: crate::cmd::roster::resolve_data_dir(),
+        }
+    }
+
+    /// Held by every test that writes then runs a stub CLI: a fork from another
+    /// test thread can inherit the stub's write handle and fail the exec as busy.
+    static STUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A stub CLI in `dir` that exits `code`, saying `says` on stderr.
+    fn stub_cli(dir: &Path, name: &str, code: i32, says: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho '{says}' >&2\nexit {code}\n"),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|err| panic!("{err}"));
+        path
+    }
+
+    /// A detection of harness `id`, as a fake probe reports it.
+    fn detection(id: &str, binary: Option<PathBuf>, signin: SignIn) -> Detection {
+        Detection {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            vendor: shprd_agents::spec::Vendor::Anthropic,
+            binary,
+            version: None,
+            signin,
+        }
+    }
+
+    #[test]
+    fn start_warnings_name_a_found_harness_that_fails_to_start() {
+        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
+        let bad = stub_cli(dir.path(), "claude", 134, "dyld: Library not loaded");
+        let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
+            vec![detection("claude", Some(bad.clone()), SignIn::SignedIn)]
+        };
+        let warnings = start_warnings_with(facts_on(""), &probe);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("claude fails to start") && w.contains("dyld")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn start_warnings_are_quiet_about_a_found_harness_that_starts() {
+        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
+        let good = stub_cli(dir.path(), "claude", 0, "claude 1.0.0");
+        let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
+            vec![detection("claude", Some(good.clone()), SignIn::SignedIn)]
+        };
+        let warnings = start_warnings_with(facts_on(""), &probe);
+        assert!(
+            !warnings.iter().any(|w| w.contains("claude")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn start_warnings_skip_a_missing_harness_and_a_failed_auth() {
+        let _guard = STUB_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
+        let good = stub_cli(dir.path(), "codex", 0, "codex 1.0.0");
+        let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
+            vec![
+                detection("claude", None, SignIn::Unknown("not installed".to_owned())),
+                detection("codex", Some(good.clone()), SignIn::SignedOut),
+            ]
+        };
+        let warnings = start_warnings_with(facts_on(""), &probe);
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("claude") || w.contains("codex")),
+            "a missing harness and a signed-out one are not start failures: {warnings:?}"
+        );
     }
 
     #[test]
