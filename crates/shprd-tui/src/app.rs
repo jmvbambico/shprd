@@ -4,10 +4,12 @@
 //! screen comes from [`crate::view::View`], so a test can draw a whole screen
 //! from a fixture without a service.
 
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Paragraph, Tabs};
+use shprd_api::dto::Action;
 
 use crate::chat::ChatState;
 use crate::panels::{Panel, registry};
@@ -24,6 +26,10 @@ pub struct App {
     pub chat: ChatState,
     /// Set when the person quits.
     pub quit: bool,
+    /// The footer's line: what the last key did, or why the service refused it.
+    pub message: Option<String>,
+    /// Set when the person asked for a fresh board; the caller clears it.
+    pub refresh: bool,
 }
 
 impl Default for App {
@@ -41,6 +47,8 @@ impl App {
             view: View::default(),
             chat: ChatState::default(),
             quit: false,
+            message: None,
+            refresh: false,
         }
     }
 
@@ -71,13 +79,47 @@ impl App {
         }
     }
 
+    /// Handles one key: the shown panel first, then the app's own keys.
+    ///
+    /// Answers the action the key posts, if any, for the caller to send.
+    pub fn key(&mut self, key: KeyEvent) -> Option<(String, Action)> {
+        let keyed = self.panels[self.selected].key(key, &self.view);
+        if keyed.note.is_some() {
+            self.message = keyed.note;
+        }
+        if keyed.handled {
+            if let Some((what, _)) = &keyed.action {
+                self.message = Some(format!("{what}…"));
+            }
+            return keyed.action;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Tab | KeyCode::Right => self.next(),
+            KeyCode::BackTab | KeyCode::Left => self.prev(),
+            KeyCode::Char('r') => self.refresh = true,
+            KeyCode::Char(c @ '1'..='9') => self.select(usize::from(c as u8 - b'1')),
+            _ => {}
+        }
+        None
+    }
+
+    /// Notes how a posted action ended.
+    pub fn acted(&mut self, what: &str, result: Result<(), String>) {
+        self.message = Some(match result {
+            Ok(()) => format!("{what}: done"),
+            Err(reason) => format!("{what}: {reason}"),
+        });
+    }
+
     /// Draws the whole frame: the tabs, the banner when the service is away, and
     /// the panel.
     pub fn render(&self, frame: &mut Frame) {
-        let [bar, banner, body] = Layout::vertical([
+        let [bar, banner, body, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(if self.view.link.is_live() { 0 } else { 1 }),
             Constraint::Min(0),
+            Constraint::Length(u16::from(self.message.is_some())),
         ])
         .areas(frame.area());
         frame.render_widget(
@@ -97,6 +139,12 @@ impl App {
             self.chat.render(frame, body, &self.view);
         } else {
             self.panels[self.selected].render(frame, body, &self.view);
+        }
+        if let Some(message) = &self.message {
+            frame.render_widget(
+                Paragraph::new(message.clone()).style(Style::default().fg(Color::Yellow)),
+                footer,
+            );
         }
     }
 }

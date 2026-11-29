@@ -1800,6 +1800,9 @@ test("the integration pull request is the one card For you adds once every task 
   assert.equal(integrationUrl(row), null, "no forge URL: it opens nothing");
   const withUrl = integrationRow({ ...state, integration_pr: { ...state.integration_pr, url: "https://github.com/o/r/pull/9" } });
   assert.equal(integrationUrl(withUrl), "https://github.com/o/r/pull/9", "a click opens the pull request");
+  assert.equal(row.derived.reason, "3 tasks landed", "no head known: no commit shown");
+  const checked = integrationRow({ ...state, integration_pr: { ...state.integration_pr, head: "0123456789abcdef" } });
+  assert.equal(checked.derived.reason, "3 tasks landed, checked at 0123456", "the card shows the head it was checked at");
   assert.equal(boardCounts(state).needs, 1);
   const you = listView(state, {}).groups.find((g) => g.key === "you");
   assert.equal(you.tasks[0].id, "PR");
