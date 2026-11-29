@@ -129,6 +129,10 @@ impl World {
             ],
         );
         git(&repo, &["init", "-q", "-b", "main"]);
+        // The sync commits a merge from inside the repository, so it needs an
+        // identity of its own; CI machines have no global one.
+        git(&repo, &["config", "user.name", "shprd test"]);
+        git(&repo, &["config", "user.email", "test@shprd.invalid"]);
         git(
             &repo,
             &["remote", "add", "origin", origin.to_str().unwrap()],
