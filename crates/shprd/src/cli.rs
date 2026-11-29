@@ -183,6 +183,12 @@ pub enum Command {
     /// writes nothing the second time; `--dry-run` writes nothing and prints
     /// the same plan.
     Install(InstallArgs),
+    /// Link the shprd plugin into herdr and bind its keys in herdr's
+    /// `config.toml`, between `# >>> shprd` and `# <<< shprd` markers.
+    ///
+    /// Idempotent: a second run changes nothing, and no line outside the
+    /// markers is ever touched. `--dry-run` prints the change and writes nothing.
+    Setup(SetupArgs),
     /// Apply an accepted change to shprd itself: build it, swap it in, restart
     /// once, and roll back when the new one does not come up. The service starts
     /// this when `tasks.self_update` is on; it is not for typing.
@@ -478,6 +484,27 @@ pub struct InstallArgs {
     /// `--app-home` or `$HERDR_APP_HOME` is never refused.
     #[arg(long)]
     pub allow_agent: bool,
+}
+
+/// Arguments for `setup`.
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Print the change without writing or linking anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// herdr's config file; defaults to `<XDG_CONFIG_HOME or ~/.config>/herdr/config.toml`.
+    #[arg(long, value_name = "PATH")]
+    pub herdr_config: Option<PathBuf>,
+    /// The `herdr` binary to run; defaults to `herdr` on `PATH`.
+    #[arg(long, value_name = "PATH")]
+    pub herdr_bin: Option<PathBuf>,
+    /// The plugin folder to link (holding `herdr-plugin.toml`).
+    #[arg(long, value_name = "PATH")]
+    pub plugin_dir: Option<PathBuf>,
+    /// Link `<PATH>/host/herdr-tui` from a checkout instead of the copy this
+    /// binary carries.
+    #[arg(long = "from-repo", value_name = "PATH")]
+    pub repo_dir: Option<PathBuf>,
 }
 
 /// The hosts `shprd install` can set up.
