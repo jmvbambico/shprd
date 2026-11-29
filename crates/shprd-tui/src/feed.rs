@@ -15,10 +15,13 @@
 //! ([`crate::view::Effect`]), and the screen asks for a refresh. That is one
 //! place where "is this board current?" is decided.
 //!
-//! A socket that closes, errors or never opens is ordinary: the worker says
-//! [`FeedEvent::Gone`] and tries again a couple of seconds later. The service
-//! ends every socket after five minutes by design, so a proactive reconnect a
-//! little before that is normal housekeeping and says nothing to the screen.
+//! A socket that closes, errors or never opens is ordinary. The service ends
+//! every socket after five minutes by design, so a proactive reconnect a little
+//! before that cap is normal housekeeping and says nothing to the screen; so does
+//! a close frame, which is how the service ends a socket it bounded. Only a
+//! socket that never opened, or one that broke, is [`FeedEvent::Gone`] — the one
+//! thing the panels call *service away* — and the worker tries again a couple of
+//! seconds later, so a dead service never leaves a frozen board.
 
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
