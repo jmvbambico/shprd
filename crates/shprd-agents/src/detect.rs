@@ -532,6 +532,36 @@ pub fn detect(
     env: &[(String, Option<String>)],
     model: Option<&str>,
 ) -> Detection {
+    detect_with(spec, path_env, env, model, ProbeTimeouts::default())
+}
+
+/// How long each detection probe may run before it is killed.
+#[derive(Debug, Clone, Copy)]
+struct ProbeTimeouts {
+    /// The version probe.
+    version: Duration,
+    /// The sign-in probe.
+    signin: Duration,
+}
+
+impl Default for ProbeTimeouts {
+    fn default() -> Self {
+        Self {
+            version: VERSION_TIMEOUT,
+            signin: SIGNIN_TIMEOUT,
+        }
+    }
+}
+
+/// [`detect`] with the probe timeouts injected, so a test is not at the mercy of
+/// machine load.
+fn detect_with(
+    spec: &HarnessSpec,
+    path_env: &str,
+    env: &[(String, Option<String>)],
+    model: Option<&str>,
+    timeouts: ProbeTimeouts,
+) -> Detection {
     let binary = find_binary(&spec.detect.binary, path_env);
     let Some(binary) = binary else {
         return Detection {
@@ -543,8 +573,8 @@ pub fn detect(
             signin: SignIn::Unknown("not installed".to_owned()),
         };
     };
-    let version = detect_version(&binary, &spec.detect.version_args, env, VERSION_TIMEOUT);
-    let signin = detect_signin(spec, &binary, env, model, SIGNIN_TIMEOUT);
+    let version = detect_version(&binary, &spec.detect.version_args, env, timeouts.version);
+    let signin = detect_signin(spec, &binary, env, model, timeouts.signin);
     Detection {
         id: spec.id.clone(),
         name: spec.name.clone(),
@@ -566,12 +596,23 @@ pub fn detect_all(
     env: &[(String, Option<String>)],
     models: &BTreeMap<String, String>,
 ) -> Vec<Detection> {
+    detect_all_with(specs, path_env, env, models, ProbeTimeouts::default())
+}
+
+/// [`detect_all`] with the probe timeouts injected.
+fn detect_all_with(
+    specs: &[HarnessSpec],
+    path_env: &str,
+    env: &[(String, Option<String>)],
+    models: &BTreeMap<String, String>,
+    timeouts: ProbeTimeouts,
+) -> Vec<Detection> {
     thread::scope(|scope| {
         let handles: Vec<_> = specs
             .iter()
             .map(|spec| {
                 let model = models.get(&spec.id).map(String::as_str);
-                scope.spawn(move || detect(spec, path_env, env, model))
+                scope.spawn(move || detect_with(spec, path_env, env, model, timeouts))
             })
             .collect();
         handles
@@ -588,6 +629,15 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// Timeouts far beyond any load, so a slow fake still answers. The hang test
+    /// uses its own short one.
+    fn patient() -> ProbeTimeouts {
+        ProbeTimeouts {
+            version: Duration::from_secs(120),
+            signin: Duration::from_secs(120),
+        }
+    }
 
     /// Codex's catalog is a quarter of a megabyte: a probe that does not drain its
     /// pipes blocks the child on its write and reads as a timeout.
@@ -789,7 +839,7 @@ project_dirs = []
             "case \"$1\" in\n  --version) echo 'fake 1.2.3' ;;\n  auth) exit 0 ;;\nesac",
         );
         let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
-        let found = detect(&spec, &path_of(dir.path()), &[], None);
+        let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.binary, Some(dir.path().join("fake")));
         assert_eq!(found.version.as_deref(), Some("1.2.3"));
         assert_eq!(found.signin, SignIn::SignedIn);
@@ -808,7 +858,7 @@ project_dirs = []
             "case \"$1\" in\n  auth) exit 1 ;;\nesac",
         );
         let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
-        let found = detect(&spec, &path_of(dir.path()), &[], None);
+        let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.version, None);
         assert_eq!(found.signin, SignIn::SignedOut);
     }
@@ -838,7 +888,7 @@ project_dirs = []
             Err(error) => panic!("tempdir failed: {error}"),
         };
         let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
-        let found = detect(&spec, &path_of(dir.path()), &[], None);
+        let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.binary, None);
         assert_eq!(found.version, None);
         assert_eq!(found.signin, SignIn::Unknown("not installed".to_owned()));
@@ -853,10 +903,10 @@ project_dirs = []
         write_script(dir.path(), "fake", "exit 0");
         let signin = r#"["auth", "check", "--model", "{model}"]"#;
         let spec = spec("fake", r#"["--version"]"#, signin);
-        let found = detect(&spec, &path_of(dir.path()), &[], None);
+        let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.signin, SignIn::Unknown("needs a model".to_owned()));
 
-        let found = detect(&spec, &path_of(dir.path()), &[], Some("m/one"));
+        let found = detect_with(&spec, &path_of(dir.path()), &[], Some("m/one"), patient());
         assert_eq!(found.signin, SignIn::SignedIn);
     }
 
@@ -869,7 +919,7 @@ project_dirs = []
         write_script(dir.path(), "fake", "exit 0");
         let mut spec = spec("fake", r#"["--version"]"#, r#"["auth"]"#);
         spec.detect.signin_args = None;
-        let found = detect(&spec, &path_of(dir.path()), &[], None);
+        let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.signin, SignIn::Unknown("no probe".to_owned()));
     }
 
@@ -928,7 +978,13 @@ project_dirs = []
             spec("one", r#"["--version"]"#, r#"["auth"]"#),
             spec("two", r#"["--version"]"#, r#"["auth"]"#),
         ];
-        let found = detect_all(&specs, &path_of(dir.path()), &[], &BTreeMap::new());
+        let found = detect_all_with(
+            &specs,
+            &path_of(dir.path()),
+            &[],
+            &BTreeMap::new(),
+            patient(),
+        );
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].version.as_deref(), Some("1.0"));
         assert_eq!(found[1].version.as_deref(), Some("2.0"));
