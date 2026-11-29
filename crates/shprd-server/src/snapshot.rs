@@ -795,12 +795,12 @@ mod tests {
         state.tasks.get_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
         let mut snap = snapshot(&state, NOW);
         assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
-        apply_start_queue(&mut snap, &[String::from("T1")]);
+        super::apply_start_queue(&mut snap, &[String::from("T1")]);
         let derived = &snap.tasks[0].derived;
         assert_eq!(derived.status, DerivedStatusDto::Queued);
         assert!(!derived.for_you && derived.need.is_none());
         let mut other = snapshot(&state, NOW);
-        apply_start_queue(&mut other, &[String::from("T9")]);
+        super::apply_start_queue(&mut other, &[String::from("T9")]);
         assert_eq!(other.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
     }
 

@@ -488,7 +488,7 @@ export default class Spaces extends View {
           )
           .when(task.sub, (el) =>
             el.child(
-              div().h(16).pl(22).flex().items_center().truncate().text_size(TEXT.id).text_color(t.dim).child(task.sub),
+              div().h(16).pl(22).flex().items_center().truncate().text_size(TEXT.id).text_color(task.status === "needs_you" ? (colors[task.color] ?? t.dim) : t.dim).child(task.sub),
             ),
           ),
       );

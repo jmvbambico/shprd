@@ -847,7 +847,10 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     };
     crate::snapshot::apply_landing(&mut snapshot, &landing);
     // A failed task whose retry already waits for a slot reads Queued.
-    crate::snapshot::apply_start_queue(&mut snapshot, &crate::start_queue::waiting(&state.state_dir));
+    crate::snapshot::apply_start_queue(
+        &mut snapshot,
+        &crate::start_queue::waiting(&state.state_dir),
+    );
     // The integration pull request leaves once merged or closed on the forge.
     if snapshot.integration_pr.is_some() {
         let repo = state.repo.clone();
