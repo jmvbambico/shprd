@@ -1980,7 +1980,13 @@ fn check_handed_off(
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
-    if found.status != TaskStatus::Working {
+    // An attempt the watchdog stopped because its worker was gone is Failed
+    // with no hand-in; handing it on restarts it, worktree and commits kept.
+    let stopped_unreported = found.status == TaskStatus::Failed
+        && found
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.stopped);
+    if found.status != TaskStatus::Working && !stopped_unreported {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Working",
