@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use shprd_api::dto::{HealthDto, SnapshotDto};
+use shprd_api::dto::{HealthDto, SnapshotDto, TaskChangesDto};
 
 /// Why the service could not be reached.
 #[derive(Debug, thiserror::Error)]
@@ -113,6 +113,16 @@ impl Client {
     /// `GET /api/state`: the whole board.
     pub fn state(&self) -> Result<SnapshotDto, ClientError> {
         let mut url = format!("{}/api/state", self.base);
+        if let Some(repo) = &self.repo {
+            url.push_str("?repo=");
+            url.push_str(&encode(repo));
+        }
+        get_json(&self.agent, &url, Some(&self.token))
+    }
+
+    /// `GET /api/tasks/{id}/changes`: what a task changed, protected paths included.
+    pub fn changes(&self, task: &str) -> Result<TaskChangesDto, ClientError> {
+        let mut url = format!("{}/api/tasks/{}/changes", self.base, encode(task));
         if let Some(repo) = &self.repo {
             url.push_str("?repo=");
             url.push_str(&encode(repo));
