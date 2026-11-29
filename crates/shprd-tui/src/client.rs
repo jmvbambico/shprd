@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use shprd_api::dto::{Action, ActionReply, ErrorBody, HealthDto, SnapshotDto};
+use shprd_api::dto::{
+    Action, ActionReply, AnswerAsk, AskReply, ChatAnswerDto, ChatAnswerReply, ChatDto, ChatSendDto,
+    ChatSendReply, ChatStopDto, ChatStopReply, ErrorBody, HealthDto, SnapshotDto, TaskChangesDto,
+};
 
 /// Why the service could not be reached.
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +123,66 @@ impl Client {
         get_json(&self.agent, &url, Some(&self.token))
     }
 
+    /// `GET /api/tasks/{id}/changes`: what a task changed, protected paths included.
+    pub fn changes(&self, task: &str) -> Result<TaskChangesDto, ClientError> {
+        let mut url = format!("{}/api/tasks/{}/changes", self.base, encode(task));
+        if let Some(repo) = &self.repo {
+            url.push_str("?repo=");
+            url.push_str(&encode(repo));
+        }
+        get_json(&self.agent, &url, Some(&self.token))
+    }
+}
+
+impl Client {
+    /// `GET /api/chat`: a space's conversation. With neither cursor, the newest
+    /// page; `since` follows forward, `before` goes back.
+    pub fn chat_page(
+        &self,
+        space: &str,
+        since: &str,
+        before: &str,
+    ) -> Result<ChatDto, ClientError> {
+        let mut url = format!("{}/api/chat?space={}", self.base, encode(space));
+        if !since.is_empty() {
+            url.push_str("&since=");
+            url.push_str(&encode(since));
+        }
+        if !before.is_empty() {
+            url.push_str("&before=");
+            url.push_str(&encode(before));
+        }
+        get_json(&self.agent, &url, Some(&self.token))
+    }
+
+    /// `POST /api/chat`: one line of the person's input.
+    pub fn chat_send(&self, space: &str, text: &str) -> Result<ChatSendReply, ClientError> {
+        let body = ChatSendDto {
+            space: space.to_owned(),
+            text: text.to_owned(),
+            attachments: None,
+        };
+        self.post("/api/chat", &body)
+    }
+
+    /// `POST /api/chat/stop`: Escape in the space's agent.
+    pub fn chat_stop(&self, space: &str) -> Result<ChatStopReply, ClientError> {
+        let body = ChatStopDto {
+            space: space.to_owned(),
+        };
+        self.post("/api/chat/stop", &body)
+    }
+
+    /// `POST /api/chat/answer`: answer the question the terminal waits on.
+    pub fn chat_answer(&self, body: &ChatAnswerDto) -> Result<ChatAnswerReply, ClientError> {
+        self.post("/api/chat/answer", body)
+    }
+
+    /// `POST /api/asks/answer`: answer one ask.
+    pub fn answer_ask(&self, body: &AnswerAsk) -> Result<AskReply, ClientError> {
+        self.post("/api/asks/answer", body)
+    }
+
     /// `POST /api/action`: one of the existing action kinds, as the person.
     ///
     /// A refusal is an error carrying the service's own one-line reason, so the
@@ -151,6 +214,28 @@ impl Client {
                 .unwrap_or_else(|_| format!("refused ({})", response.status()));
             Err(ClientError::Request(reason))
         }
+    }
+
+    fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        let text =
+            serde_json::to_string(body).map_err(|err| ClientError::Request(err.to_string()))?;
+        let mut response = self
+            .agent
+            .post(&format!("{}{}", self.base, path))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header("Content-Type", "application/json")
+            .send(text)
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
     }
 }
 

@@ -11,6 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Paragraph, Tabs};
 use shprd_api::dto::Action;
 
+use crate::chat::ChatState;
 use crate::panels::{Panel, registry};
 use crate::view::View;
 
@@ -21,6 +22,8 @@ pub struct App {
     pub selected: usize,
     /// What the panels draw from.
     pub view: View,
+    /// The chat panel's conversation.
+    pub chat: ChatState,
     /// Set when the person quits.
     pub quit: bool,
     /// The footer's line: what the last key did, or why the service refused it.
@@ -42,6 +45,7 @@ impl App {
             panels: registry(),
             selected: 0,
             view: View::default(),
+            chat: ChatState::default(),
             quit: false,
             message: None,
             refresh: false,
@@ -51,6 +55,11 @@ impl App {
     /// The panel titles, in tab order.
     pub fn titles(&self) -> Vec<&'static str> {
         self.panels.iter().map(|p| p.title()).collect()
+    }
+
+    /// Whether the chat panel is the shown one.
+    pub fn on_chat(&self) -> bool {
+        self.panels[self.selected].title() == "Chat"
     }
 
     /// Moves to the next panel, wrapping.
@@ -126,7 +135,11 @@ impl App {
             };
             frame.render_widget(Paragraph::new(notice).style(style), banner);
         }
-        self.panels[self.selected].render(frame, body, &self.view);
+        if self.on_chat() {
+            self.chat.render(frame, body, &self.view);
+        } else {
+            self.panels[self.selected].render(frame, body, &self.view);
+        }
         if let Some(message) = &self.message {
             frame.render_widget(
                 Paragraph::new(message.clone()).style(Style::default().fg(Color::Yellow)),
@@ -169,7 +182,7 @@ mod tests {
         };
         app.view.now_ms = 3_000;
         let text = dump(&app);
-        for title in ["Tasks", "Chat", "Asks", "Settings"] {
+        for title in ["Tasks", "Chat", "Needs you", "Settings"] {
             assert!(text.contains(title), "{title} missing");
         }
         assert!(text.contains("service away"), "{text}");
@@ -214,7 +227,7 @@ mod tests {
         assert_eq!(app.selected, 3);
         app.select(1);
         assert_eq!(app.selected, 1);
-        assert!(dump(&app).contains("Chat panel (not built yet)"));
+        assert!(dump(&app).contains("coordinator"));
         app.select(9);
         assert_eq!(app.selected, 1, "an index out of range changes nothing");
     }
@@ -233,6 +246,63 @@ mod tests {
             text.contains("the count badge overflows its row at ten"),
             "{text}"
         );
+    }
+
+    fn needs_you_text(snapshot: SnapshotDto, protected: Option<&str>) -> String {
+        let mut model = crate::view::ViewModel::new();
+        model.snapshot(snapshot, 1_000);
+        if let Some(path) = protected {
+            model.changes(&shprd_api::dto::TaskChangesDto {
+                task: "T2".into(),
+                base: "integration/m1".into(),
+                branch: "shprd/T2".into(),
+                merge_base: "abc".into(),
+                commit_count: 1,
+                commits: vec![],
+                files: vec![],
+                added: 1,
+                deleted: 0,
+                protected: vec![path.into()],
+            });
+        }
+        let mut app = App::new();
+        app.view = model.view().clone();
+        app.select(2);
+        dump(&app)
+    }
+
+    #[test]
+    fn needs_you_lists_asks_and_accept_and_flags_a_protected_path() {
+        let text = needs_you_text(board(), Some("AGENTS.md"));
+        for part in [
+            "Needs you",
+            "permission: May I run cargo test?",
+            "allow / deny",
+            "Accept: Tab strip",
+            "Touches protected paths: AGENTS.md",
+        ] {
+            assert!(text.contains(part), "{part} missing from:\n{text}");
+        }
+        let plain = needs_you_text(board(), None);
+        assert!(plain.contains("Accept: Tab strip"), "{plain}");
+        assert!(!plain.contains("protected"), "{plain}");
+    }
+
+    #[test]
+    fn needs_you_leaves_out_what_is_not_the_persons() {
+        let mut snapshot = board();
+        for task in &mut snapshot.tasks {
+            task.derived.for_you = false;
+        }
+        for need in &mut snapshot.needs {
+            need.for_you = false;
+        }
+        snapshot.asks.clear();
+        let text = needs_you_text(snapshot, Some("AGENTS.md"));
+        assert!(text.contains("nothing is waiting for you"), "{text}");
+        assert!(!text.contains("Accept"), "{text}");
+        assert!(!text.contains("count badge"), "{text}");
+        assert!(!text.contains("protected"), "{text}");
     }
 
     #[test]

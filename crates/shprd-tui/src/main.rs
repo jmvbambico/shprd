@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use shprd_tui::app::App;
+use shprd_tui::chat::ChatWorker;
 use shprd_tui::client::state_dir;
 use shprd_tui::feed::{Feed, FeedEvent};
 use shprd_tui::view::{Effect, ViewModel};
@@ -31,11 +32,18 @@ fn main() -> Result<()> {
 
     let mut app = App::new();
     let mut model = ViewModel::new();
-    let feed = Feed::spawn(dir, repo);
+    let mut feed = Feed::spawn(dir.clone(), repo.clone());
+    let chat = ChatWorker::spawn(dir, repo);
     feed.refresh();
 
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, &mut app, &mut model, &feed);
+    let result = run(
+        &mut terminal,
+        &mut app,
+        &mut model,
+        &mut feed,
+        chat.as_ref().ok(),
+    );
     ratatui::restore();
     result
 }
@@ -64,6 +72,7 @@ fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
                 app.acted(&what, result);
                 feed.refresh();
             }
+            FeedEvent::Changes(changes) => model.changes(&changes),
             FeedEvent::Gone { reason } => model.away(reason, now_ms()),
         }
     }
@@ -77,17 +86,59 @@ fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
     app.view = model.view().clone();
 }
 
+/// Hands a command to the chat thread, or says why it cannot.
+fn submit(app: &mut App, chat: Option<&ChatWorker>, command: shprd_tui::chat::Command) {
+    let result = match chat {
+        Some(chat) => chat.submit(command),
+        None => Err("chat is unavailable: its thread could not start".to_owned()),
+    };
+    if let Err(reason) = result {
+        app.chat.error = Some(reason);
+    }
+}
+
+/// Folds what the chat thread saw, and asks for the next read when one is due.
+fn pump_chat(app: &mut App, chat: Option<&ChatWorker>) {
+    let Some(worker) = chat else { return };
+    while let Some(event) = worker.try_recv() {
+        app.chat.apply(event);
+    }
+    if app.on_chat()
+        && let Some(command) = app.chat.due(now_ms())
+    {
+        submit(app, chat, command);
+    }
+}
+
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     model: &mut ViewModel,
-    feed: &Feed,
+    feed: &mut Feed,
+    chat: Option<&ChatWorker>,
 ) -> Result<()> {
     while !app.quit {
         drain(app, model, feed);
+        if !app.view.link.is_live() {
+            // A feed thread that never started is started again here.
+            feed.retry();
+        }
+        pump_chat(app, chat);
         terminal.draw(|frame| app.render(frame))?;
         if event::poll(FRAME)? {
             match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press && app.on_chat() => {
+                    match key.code {
+                        KeyCode::Tab | KeyCode::Right => app.next(),
+                        KeyCode::BackTab | KeyCode::Left => app.prev(),
+                        KeyCode::Esc if app.chat.input.is_empty() => app.quit = true,
+                        _ => {
+                            if let Some(command) = app.chat.key(key, &app.view) {
+                                submit(app, chat, command);
+                            }
+                        }
+                    }
+                }
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if let Some((what, action)) = app.key(key) {
                         feed.act(what, action);

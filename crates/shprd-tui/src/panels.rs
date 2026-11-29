@@ -107,54 +107,75 @@ impl Panel for Chat {
     }
 }
 
-/// What waits on the person: the asks, and the cards that need a decision.
-pub struct Asks;
+/// What waits on the person and only on them: answer asks, decision cards and
+/// Accept, with the protected-path flag where Accept would land it.
+pub struct NeedsYou;
 
-impl Panel for Asks {
+impl Panel for NeedsYou {
     fn title(&self) -> &'static str {
-        "Asks"
+        "Needs you"
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, view: &View) {
+        let red = Style::default().fg(color(Tone::Waiting));
+        let dim = Style::default().fg(Color::DarkGray);
+        let dot = format!("{} ", glyph(shprd_api::dto::DerivedStatusDto::NeedsYou));
         let mut lines = Vec::new();
         for ask in &view.asks {
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{} ", glyph(shprd_api::dto::DerivedStatusDto::NeedsYou)),
-                    Style::default().fg(color(Tone::Waiting)),
-                ),
-                Span::styled(
-                    format!("{:<9} ", cut(&ask.task, ID_MAX)),
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(dot.clone(), red),
+                Span::styled(format!("{:<9} ", cut(&ask.task, ID_MAX)), dim),
                 Span::raw(format!("{}: {}", kind(ask.kind), ask.text)),
             ]));
             if !ask.options.is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!("            {}", ask.options.join(" / ")),
-                    Style::default().fg(Color::DarkGray),
+                    dim,
                 )));
             }
         }
-        for need in &view.needs {
+        for need in view.needs.iter().filter(|need| need.for_you) {
             let who = need.task.clone().unwrap_or_else(|| "run".to_owned());
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{} ", glyph(shprd_api::dto::DerivedStatusDto::NeedsYou)),
-                    Style::default().fg(color(Tone::Waiting)),
-                ),
-                Span::styled(
-                    format!("{:<9} ", cut(&who, ID_MAX)),
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(dot.clone(), red),
+                Span::styled(format!("{:<9} ", cut(&who, ID_MAX)), dim),
                 Span::raw(need.body.clone()),
             ]));
             if !need.actions.is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!("            {}", need.actions.join(" / ")),
-                    Style::default().fg(Color::DarkGray),
+                    dim,
                 )));
             }
+        }
+        let accepts = view
+            .groups
+            .iter()
+            .filter(|group| group.status == shprd_api::dto::DerivedStatusDto::Ready)
+            .flat_map(|group| &group.tasks)
+            .filter(|task| task.for_you);
+        for task in accepts {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} ", glyph(task.status)),
+                    Style::default().fg(color(task.tone)),
+                ),
+                Span::styled(format!("{:<9} ", cut(&task.id, ID_MAX)), dim),
+                Span::raw(format!("Accept: {}", task.title)),
+            ]));
+            if let Some(paths) = view.protected.get(&task.id) {
+                lines.push(Line::from(Span::styled(
+                    format!("            Touches protected paths: {}", paths.join(", ")),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+        }
+        if view.integration_pr.is_some() {
+            lines.push(Line::from(vec![
+                Span::styled(dot.clone(), red),
+                Span::styled(format!("{:<9} ", "run"), dim),
+                Span::raw("Accept: the integration pull request"),
+            ]));
         }
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -162,12 +183,12 @@ impl Panel for Asks {
                     crate::view::Link::Live => "nothing is waiting for you",
                     _ => "no board yet",
                 },
-                Style::default().fg(Color::DarkGray),
+                dim,
             )));
         }
         frame.render_widget(
             Paragraph::new(lines)
-                .block(Block::default().borders(Borders::ALL).title("Asks"))
+                .block(Block::default().borders(Borders::ALL).title("Needs you"))
                 .wrap(Wrap { trim: true }),
             area,
         );
@@ -220,12 +241,12 @@ impl Panel for Settings {
     }
 }
 
-/// The registry: tasks, chat, asks, settings, in tab order.
+/// The registry: tasks, chat, needs you, settings, in tab order.
 pub fn registry() -> Vec<Box<dyn Panel>> {
     vec![
         Box::new(crate::tasks::TasksPanel::new()),
         Box::new(Chat),
-        Box::new(Asks),
+        Box::new(NeedsYou),
         Box::new(Settings),
     ]
 }
