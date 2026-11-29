@@ -152,16 +152,16 @@ pub(crate) fn judge_integration_pr(
             // cleanly and its checks pass; the head it was checked at rides
             // along so a new head is checked again.
             let url = Some(look.url);
+            // Fail closed: a lookup that cannot establish clean and green holds.
             let Ok(Some(pr)) = forge.find_open(branch) else {
-                return PrVerdict::Open { url, head: None };
+                return PrVerdict::Held;
             };
             match crate::release::judge(forge, pr.number, release) {
                 Ok(crate::release::Verdict::Ready { head }) => PrVerdict::Open {
                     url,
                     head: Some(head),
                 },
-                Ok(_) => PrVerdict::Held,
-                Err(_) => PrVerdict::Open { url, head: None },
+                Ok(_) | Err(_) => PrVerdict::Held,
             }
         }
         Ok(Some(_)) => PrVerdict::Gone,
@@ -1449,10 +1449,8 @@ mod tests {
             |f: &FakeForge| judge_integration_pr(dir.path(), "main", "integration/x", &release, f);
         assert_eq!(
             judge(&open),
-            PrVerdict::Open {
-                url: Some("https://forge/pr/1".into()),
-                head: None
-            }
+            PrVerdict::Held,
+            "a pull request that cannot be looked up is held, never shown unchecked"
         );
         assert_eq!(
             judge(&closed),

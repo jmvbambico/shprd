@@ -53,6 +53,7 @@ pub fn judge(forge: &dyn Forge, number: u64, release: &Release) -> Result<Verdic
         None => return Ok(Verdict::Pending),
         Some(false) => {
             let failing = forge.failing_checks(number)?;
+            let had_names = !failing.is_empty();
             let counted: Vec<String> = if release.checks.is_empty() {
                 failing
             } else {
@@ -61,7 +62,9 @@ pub fn judge(forge: &dyn Forge, number: u64, release: &Release) -> Result<Verdic
                     .filter(|name| release.checks.iter().any(|want| want == name))
                     .collect()
             };
-            if release.checks.is_empty() || !counted.is_empty() {
+            // A red status with no job named stays held; only a named failure
+            // outside the configured list is ignored.
+            if release.checks.is_empty() || !counted.is_empty() || !had_names {
                 return Ok(Verdict::Failing(counted));
             }
         }
@@ -235,6 +238,8 @@ mod tests {
             &release(&["lint"]),
         );
         assert_eq!(got.unwrap(), Verdict::Failing(vec!["lint".into()]));
+        let got = judge(&fake(None, Some(false), &[]), 1, &release(&["lint"]));
+        assert_eq!(got.unwrap(), Verdict::Failing(vec![]), "red with no names");
     }
 
     #[test]
