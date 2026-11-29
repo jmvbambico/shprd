@@ -1392,21 +1392,18 @@ impl Worker {
             .collect()
     }
 
-    /// The live tasks ready to land whose branch tip is not the commit their
-    /// hand-in named: the worker wrote again after reporting, so the landing must
-    /// wait for its next hand-in.
+    /// The tasks ready to land whose branch tip is not the commit their hand-in
+    /// named: the worker wrote again after reporting (even if it has since
+    /// exited), so the landing must wait for its next hand-in.
     ///
-    /// Only a live task that could land is read, so a pass runs git for the few
-    /// panes still open at the gate. A tip git cannot read counts as moved: the
-    /// safe answer is to wait.
+    /// Only a task that could land is read, so a pass runs git for the few tasks
+    /// at the gate. A tip git cannot read counts as moved while its pane is live.
     fn moved_tasks(&self, state: &RunState, live: &BTreeSet<String>) -> BTreeSet<String> {
         state
             .tasks
             .values()
             .filter(|task| {
-                live.contains(&task.id)
-                    && task.status == TaskStatus::Passed
-                    && shprd_core::rules::ready_to_land(task).is_ok()
+                task.status == TaskStatus::Passed && shprd_core::rules::ready_to_land(task).is_ok()
             })
             .filter(|task| {
                 let Some(attempt) = task.latest_attempt() else {
@@ -1421,7 +1418,9 @@ impl Worker {
                 };
                 match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
                     Ok(head) => !shprd_core::tick::same_commit(&head, reported),
-                    Err(_) => true,
+                    // A pane still open whose tip cannot be read waits; a worker
+                    // that is gone has nothing left to write.
+                    Err(_) => live.contains(&task.id),
                 }
             })
             .map(|task| task.id.clone())

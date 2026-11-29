@@ -142,7 +142,7 @@ pub struct Facts {
     /// waits for the person's Accept, as under `ask`. Nothing is refused.
     #[serde(default)]
     pub protected: BTreeSet<String>,
-    /// The live tasks whose branch tip is not the commit their hand-in named: the
+    /// The tasks whose branch tip is not the commit their hand-in named: the
     /// worker committed again after reporting.
     ///
     /// Only a task the planner could land is looked at. A worker pane that is
@@ -412,6 +412,7 @@ fn step_for(
         && !facts.moved.contains(&task.id)
         && rules::ready_to_land(task).is_ok();
     let busy = matches!(phase, Phase::Merging)
+        || facts.moved.contains(&task.id)
         || (!finished && (facts.is_live(&task.id) || matches!(phase, Phase::Working)));
     // A task already landed is never landed again, whatever its approvals or
     // overrides: `ready_to_land` accepts an accepted failure at any status.
@@ -1650,6 +1651,15 @@ mod tests {
         facts.moved.insert("A".to_string());
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
         assert!(steps.is_empty(), "its agent is working again: {steps:?}");
+    }
+
+    #[test]
+    fn a_task_that_committed_after_the_review_and_exited_is_not_landed() {
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.moved.insert("A".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
     }
 
     #[test]
