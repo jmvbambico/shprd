@@ -200,13 +200,13 @@ pub fn hook(args: &AskHookArgs, repo: Option<&Path>) -> Result<(), CliError> {
     // run's: `resolve_root` follows a linked worktree to the repository.
     let root = resolve_root(repo)?;
     let payload = Payload::read();
-    if args.kind.is_none() {
-        if let Some(refusal) = dangerous_rm_denial(&payload) {
-            // Claude Code's own check on an `rm` of a variable path would sit
-            // blocked until it auto-declines; answer it now, with the rewrite.
-            println!("{refusal}");
-            return Ok(());
-        }
+    // Claude Code's own check on an `rm` of a variable path would sit blocked
+    // until it auto-declines; answer it now, with the rewrite.
+    if args.kind.is_none()
+        && let Some(refusal) = dangerous_rm_denial(&payload)
+    {
+        println!("{refusal}");
+        return Ok(());
     }
     let made = match (&args.kind, &args.text) {
         // A test, or a program whose payload shprd cannot read, may spell the
