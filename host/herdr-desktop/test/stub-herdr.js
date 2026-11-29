@@ -266,3 +266,13 @@ export function setFocused(next) {
 export function focused() {
   return FOCUSED;
 }
+
+/** `keys()`: the keymap's bindings; none unless a test sets them. */
+export function keys() {
+  return [];
+}
+
+/** `window()`: the window's facts; the platform is not macOS here. */
+export function window() {
+  return { platform: "linux", fullscreen: false };
+}

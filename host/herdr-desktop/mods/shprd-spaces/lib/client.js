@@ -257,6 +257,9 @@ export function repoName(folder) {
 export function activeFolder() {
   try {
     const space = (spaces() ?? []).find((entry) => entry.active);
+    // A space on another machine has a folder on *that* machine: it is never a
+    // repository of the local service.
+    if (space?.machine) return null;
     return space?.folder ? String(space.folder) : null;
   } catch {
     return null;
