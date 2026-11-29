@@ -65,6 +65,7 @@ pub use shprd_api::dto;
 pub mod changes;
 pub mod chat;
 pub mod clean;
+pub mod disk;
 pub mod engine;
 pub mod error;
 pub mod graph;
