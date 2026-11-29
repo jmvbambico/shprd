@@ -110,6 +110,11 @@ impl Rig<'_> {
     /// Draws the Tasks panel from the live service, as `shprd-tui` does, until
     /// `needle` shows (the service folds the log a moment after the CLI wrote it).
     fn panel_shows(&self, needle: &str) -> String {
+        self.panel_shows_any(&[needle])
+    }
+
+    /// Like `panel_shows`, but any one of `needles` ends the wait.
+    fn panel_shows_any(&self, needles: &[&str]) -> String {
         let dir = state_dir(&self.home, self.state.to_str());
         let client = Client::connect(&dir, Some(self.repo.display().to_string()))
             .expect("the TUI connects through the discovery files");
@@ -131,14 +136,14 @@ impl Rig<'_> {
                     .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if text.contains(needle) {
-                    println!("--- Tasks panel, waiting for {needle:?} ---\n{text}");
+                if needles.iter().any(|needle| text.contains(needle)) {
+                    println!("--- Tasks panel, waiting for {needles:?} ---\n{text}");
                     return text;
                 }
             }
             sleep(Duration::from_millis(250));
         }
-        panic!("the panel never showed {needle:?}; last frame:\n{text}");
+        panic!("the panel never showed {needles:?}; last frame:\n{text}");
     }
 }
 
@@ -328,7 +333,17 @@ fn the_m10_flow_runs_on_herdr_and_shows_in_the_tui_panels() {
 
     // 5. The review runs: a request, then the reviewer's empty findings and the
     // engine's verdict. (A real reviewer is a model; the live test stands in.)
-    review(&rig, "L1");
+    // The hand-in is visible first: the task waits on its gates, no verdict yet.
+    let panel = rig.panel_shows_any(&["Running its gates", "In review"]);
+    assert!(panel.contains("L1"), "{panel}");
+    review_request(&rig, "L1");
+    // The pending review is visible: nothing lands without a verdict.
+    let panel = rig.panel_shows("In review");
+    assert!(panel.contains("L1"), "{panel}");
+    review_verdict(&rig, "L1");
+    // The passed review is visible (or the landing already followed it).
+    let panel = rig.panel_shows_any(&["Reviewed", "Done"]);
+    assert!(panel.contains("L1"), "{panel}");
 
     // 6. Under `merge = "auto"` the service's own pass lands it into the
     // integration branch (a passed review is the only gate left); the panel
@@ -361,8 +376,8 @@ fn shprd_git_worktree(rig: &Rig<'_>) -> PathBuf {
     path
 }
 
-/// Requests the review and records the verdict that answers it.
-fn review(rig: &Rig<'_>, task: &str) {
+/// Requests the review of `task`'s first attempt.
+fn review_request(rig: &Rig<'_>, task: &str) {
     use shprd_core::event::{Actor, Event, EventKind};
     let path = rig.repo.join(".shprd").join("events.jsonl");
     let text = std::fs::read_to_string(&path).expect("read the log");
@@ -381,6 +396,10 @@ fn review(rig: &Rig<'_>, task: &str) {
     };
     let line = serde_json::to_string(&event).expect("serialize the request");
     std::fs::write(&path, format!("{text}{line}\n")).expect("append the request");
+}
+
+/// Records the reviewer's empty findings and the engine's verdict on them.
+fn review_verdict(rig: &Rig<'_>, task: &str) {
     let packet = rig
         .home
         .join(".shprd")
