@@ -1275,6 +1275,65 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
 /// while the branch never moved — a task recorded as landed with its work
 /// missing from the integration branch.
 #[test]
+fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure() {
+    // A pass planned the landing from a log that is about to move: another
+    // process (a hand-run `shprd tick`) holds the task's land lock and lands it.
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let forge = Arc::new(SharedFake::new(vec![]));
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge.clone(),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let repo_name = fixture
+        .repo
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .expect("the repo has a name");
+    let held = shprd_git::integrate::lock_land(&fixture.home, &repo_name, "A").expect("lock");
+    let report = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| worker.tick().expect("the pass ran"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !pass.is_finished(),
+            "the second land must wait for the lock"
+        );
+        append(
+            &fixture,
+            Actor::Engine,
+            EventKind::TaskLanded {
+                task: String::from("A"),
+                base: String::from("main"),
+                head: String::from("abc123"),
+                number: Some(1),
+                outcome: shprd_core::event::LandOutcome::Merged,
+            },
+        );
+        drop(held);
+        pass.join().expect("the pass finished")
+    });
+    let lands: Vec<_> = report.steps.iter().filter(|s| s.action == "land").collect();
+    assert_eq!(lands.len(), 1, "{:?}", report.steps);
+    assert!(
+        lands[0].ok,
+        "a waited land is not a failure: {:?}",
+        lands[0]
+    );
+    assert!(forge.calls().is_empty(), "{:?}", forge.calls());
+    let events = fixture.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TaskLanded { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn the_idle_sweep_leaves_the_integration_branch_alone_while_a_landing_holds_the_lock() {
     let fixture = Fixture::new(vec![started(), added(2, "A")]);
     git_in(&fixture.repo, &["init", "-b", "main"]);

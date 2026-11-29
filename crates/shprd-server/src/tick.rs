@@ -2507,6 +2507,34 @@ impl Worker {
         task: &str,
         policy: MergePolicy,
     ) -> Result<StepReport, LandFail> {
+        let repo_name = self
+            .repo
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                format!(
+                    "cannot name the repository: {} has no last path component",
+                    self.repo.display()
+                )
+            })?;
+        // One land of a task at a time across processes: a hand-run `shprd tick`
+        // or `shprd land` waits here, then finds the task landed.
+        let _land = integrate::lock_land(&self.home, &repo_name, task)
+            .map_err(|err| LandFail::at(task, "taking the land lock", err))?;
+        // What the pass planned from is older than whatever landed while this
+        // one waited, so the log is read again under the lock.
+        let fresh = ledger::load(&self.repo).ok().map(|(fresh, _)| fresh);
+        self.land_task_locked(fresh.as_ref().unwrap_or(state), task, policy)
+    }
+
+    /// The landing itself, run with the task's land lock held and `state` read
+    /// under it.
+    fn land_task_locked(
+        &self,
+        state: &RunState,
+        task: &str,
+        policy: MergePolicy,
+    ) -> Result<StepReport, LandFail> {
         let step = Step::Land {
             task: task.to_string(),
             policy,
@@ -2518,7 +2546,8 @@ impl Worker {
         if matches!(
             found.status,
             shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
-        ) {
+        ) || found.pr.as_ref().is_some_and(|pr| pr.merged)
+        {
             // Already landed: record nothing and open no pull request.
             return Ok(StepReport::done(&step, "already landed", None));
         }
