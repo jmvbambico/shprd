@@ -2938,6 +2938,54 @@ project_dirs = []
     }
 
     #[test]
+    fn a_claude_to_pi_handoff_leaves_a_cross_vendor_review_unblocked() {
+        // The attempt started on claude/sonnet and was handed to pi on
+        // deepseek: the attempt's model is pi's, so the vendor check reads the
+        // agent now writing, not `pi/sonnet`, which names no family.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported_with(&ctx, "claude", Some("sonnet"));
+        // A handoff of a handed-in task reopens it first, as the verb does.
+        ctx.commit(EventKind::TaskReopened {
+            task: "T1".to_string(),
+            attempt: 1,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::HandedOff {
+            task: "T1".to_string(),
+            from_agent: "claude".to_string(),
+            to_agent: "pi".to_string(),
+            checkpoint: "abc".to_string(),
+            reason: Some("test".to_string()),
+            to_model: Some("deepseek/deepseek-v4.1-flash".to_string()),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: ReportStatus::Completed,
+            summary: "pi finished it".to_string(),
+            tests: vec!["cargo test".to_string()],
+            checks: vec![shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            )],
+            changed_paths: vec!["README.md".to_string()],
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        let env = scratch.review_env_with(&ctx, Some("codex/gpt-5-codex"), family_programs());
+        let mux = scratch.mux();
+
+        let report = review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+
+        assert!(!report.degraded, "the review is cross-vendor");
+        assert!(report.dir.is_dir(), "the packet was written");
+    }
+
+    #[test]
     fn a_pi_worker_on_claude_cannot_be_reviewed_by_claude_code() {
         // Two CLIs, one model family: this is not cross-vendor review, so it is
         // refused rather than passed.
