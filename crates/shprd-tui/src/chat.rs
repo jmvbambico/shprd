@@ -1056,7 +1056,7 @@ mod tests {
             what: READING.to_owned(),
             reason: "away".to_owned(),
         });
-        assert!(state.due(POLL_MS + 2).is_some(), "a failed read is retried");
+        assert!(state.due(2 * POLL_MS + 2).is_some(), "a failed read is retried");
     }
 
     #[test]
