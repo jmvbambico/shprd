@@ -54,7 +54,7 @@ test("a click opens the task's chat as one tab in its repo space, titled with th
   assert.equal(made.length, 1);
   assert.equal(made[0].args.name, "T1", "its title is the task id");
   assert.equal(made[0].args.mod, "shprd-chat");
-  assert.deepEqual(JSON.parse(made[0].args.props), { space: "T1" }, "fixed to the task, not the following thread");
+  assert.deepEqual(made[0].args.props, { space: "T1" }, "an object (run stores a string as given, and the chat would read no space)");
   assert.equal(made[0].args.focus, true);
   assert.equal(herdr.shared("shprd.chat.composer").space, "T1", "the composer takes the keyboard");
   assert.equal(herdr.shared("shprd.chat.focus"), null, "no card unless an ask waits");

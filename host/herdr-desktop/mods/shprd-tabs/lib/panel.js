@@ -558,7 +558,8 @@ export function openTaskChat(p, { card = false } = {}) {
     name: task,
     ...(target ? { space: target } : {}),
     mod: TASK_CHAT_MOD,
-    props: JSON.stringify({ space: task }),
+    // An object: `run` stores a string as given, and the chat reads `props().space`.
+    props: { space: task },
     focus: true,
   });
   const tab = typeof made?.tab === "string" ? made.tab : typeof made === "string" ? made : null;
