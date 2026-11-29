@@ -246,6 +246,25 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, ids: &std::collections::
     }
 }
 
+/// Words for a failed task whose retry already waits for a worker slot.
+pub const RETRY_QUEUED: &str = "Retry waits for a worker slot";
+
+/// Reads a failed task whose retry the coordinator already queued (`shprd agent
+/// spawn` at the cap) as Queued: nothing is left for anyone to decide.
+///
+/// `waiting` are the task ids in the start queue. Only a task that reads Needs
+/// you is touched, so a queued first start keeps its own words.
+pub(crate) fn apply_start_queue(snapshot: &mut SnapshotDto, waiting: &[String]) {
+    for task in &mut snapshot.tasks {
+        if task.derived.status == DerivedStatusDto::NeedsYou && waiting.contains(&task.id) {
+            task.derived.status = DerivedStatusDto::Queued;
+            task.derived.need = None;
+            task.derived.reason = Some(RETRY_QUEUED.to_string());
+            task.derived.for_you = false;
+        }
+    }
+}
+
 /// Whether the card `body` names is about the attempt the task is on.
 ///
 /// A card for a review that spent its rounds names its attempt, and it is
@@ -768,6 +787,21 @@ mod tests {
         let run_wide = snapshot(&state, NOW);
         assert_eq!(run_wide.needs.len(), 1, "{:?}", run_wide.needs);
         assert!(run_wide.needs[0].task.is_none());
+    }
+
+    #[test]
+    fn a_failed_task_with_a_queued_retry_reads_queued() {
+        let mut state = run_with_a_task();
+        state.tasks.get_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
+        let mut snap = snapshot(&state, NOW);
+        assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
+        super::apply_start_queue(&mut snap, &[String::from("T1")]);
+        let derived = &snap.tasks[0].derived;
+        assert_eq!(derived.status, DerivedStatusDto::Queued);
+        assert!(!derived.for_you && derived.need.is_none());
+        let mut other = snapshot(&state, NOW);
+        super::apply_start_queue(&mut other, &[String::from("T9")]);
+        assert_eq!(other.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
     }
 
     #[test]

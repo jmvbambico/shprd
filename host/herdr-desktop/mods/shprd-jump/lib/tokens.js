@@ -146,15 +146,13 @@ export const STATUS_COLOR = {
 };
 
 /**
- * The token a task's glyph or word is drawn in. A needs-you task whose attempt
- * failed (`need` stopped or provider, or a failed task) reads `failed`; any other
- * waiting task reads `waiting`.
+ * The token a task's glyph or word is drawn in, from the derived word alone, so
+ * every pane agrees: done, ready and merging green, working sky blue, anything
+ * waiting on someone (a failed attempt waiting on a decision too) amber. Red
+ * (`failed`) is not a status word; only a Failed group or filter draws it.
  */
 export function statusColor(task) {
-  const derived = task?.derived ?? {};
-  if (task?.status === "failed" || derived.status === "failed") return "failed";
-  if (derived.status === "needs_you" && (derived.need === "stopped" || derived.need === "provider")) return "failed";
-  return STATUS_COLOR[derived.status];
+  return STATUS_COLOR[task?.derived?.status];
 }
 
 /**
@@ -170,7 +168,7 @@ export const STATUS = {
   scheduled: { word: "Scheduled", tone: "dim", glyph: "calendar" },
   queued: { word: "Queued", tone: "dim", glyph: "clock" },
   working: { word: "Working", tone: "amber", glyph: "pie" },
-  needs_you: { word: "Needs you", tone: "red", glyph: "dot" },
+  needs_you: { word: "Needs you", tone: "amber", glyph: "dot" },
   ready: { word: "Ready", tone: "green", glyph: "tick" },
   merging: { word: "Merging", tone: "green", glyph: "spin" },
   done: { word: "Done", tone: "dim", glyph: "tick" },

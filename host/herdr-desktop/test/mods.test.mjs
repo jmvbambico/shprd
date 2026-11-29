@@ -202,7 +202,7 @@ test("a task row carries the word, the colour and the reason the service gave it
   const rows = sidebarRows(STATE, SPACES);
   const t3 = rows.tasks.find((row) => row.id === "T3");
   assert.equal(t3.word, "Needs you");
-  assert.equal(t3.tone, "red");
+  assert.equal(t3.tone, "amber");
   assert.equal(t3.glyph, "dot");
   assert.equal(t3.needs, true);
   assert.equal(t3.ready, false);
@@ -881,7 +881,12 @@ test("the card shows the task the panel picked", () => {
   const head = acceptHead(boardTask("T2"));
   assert.equal(head.id, "T2");
   assert.equal(head.word, "needs you");
-  assert.equal(head.tone, "red", "the engine wants the person, so the header says so");
+  assert.equal(head.tone, "amber", "the engine wants the person, so the header says so in the waiting colour");
+  // The tone is the one status table's, so a failed task waiting on a decision
+  // reads amber here too rather than a red of its own.
+  assert.equal(acceptHead({ ...boardTask("T2"), status: "failed" }).tone, "amber");
+  assert.equal(acceptHead(boardTask("T5")).tone, "amber", "working is amber in the one table too");
+  assert.equal(acceptHead(boardTask("T1")).tone, "dim", "a done task's glyph is dim, its colour token green");
   assert.match(head.question, /^Accept T2\?$/);
 });
 

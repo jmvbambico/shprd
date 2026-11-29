@@ -55,10 +55,13 @@ export const ROLE = {
  */
 export const SUFFIX = { review: "reviewer", worker: "worker" };
 
+/** Whether a tab's status is one that waits on someone (the host says blocked, shprd needs_you). */
+const isNeed = (status) => status === "blocked" || status === "needs_you";
+
 /** Herdr's agent states, as a pill names and colours them. */
 export const LIVE = {
   working: { word: "Working", tone: "amber", color: "working", glyph: "pie" },
-  blocked: { word: "Needs you", tone: "red", color: "waiting", glyph: "dot" },
+  blocked: { word: "Needs you", tone: "amber", color: "waiting", glyph: "dot" },
   done: { word: "Finished", tone: "green", color: "done", glyph: "tick" },
   idle: { word: "Idle", tone: "dim", glyph: "ring" },
 };
@@ -202,11 +205,11 @@ export function tabRows(space, panes, state, coordinator = null, icons = {}) {
       color: shape.color,
       glyph: shape.glyph,
       from: shape.from,
-      needs: shape.tone === "red",
+      needs: isNeed(shape.status),
       // The badge's two numbers: one task is one tab, so a pill's count is at most
       // one of each — what needs the person (red) and what is ready (green). They
       // are counts, not flags, because the badge is the one that takes two.
-      need: shape.tone === "red" ? 1 : 0,
+      need: isNeed(shape.status) ? 1 : 0,
       ready: shape.tone === "green" ? 1 : 0,
       // The pill's icon: the program's own, from the app's table (`name` for the
       // tab's own title when nobody named it).
@@ -347,7 +350,7 @@ export function pillCounts(rows) {
   const tally = { total: 0, working: 0, needs: 0, ready: 0 };
   for (const row of rows ?? []) {
     tally.total += 1;
-    if (row.tone === "red") tally.needs += 1;
+    if (isNeed(row.status)) tally.needs += 1;
     else if (row.tone === "amber") tally.working += 1;
     else if (row.tone === "green") tally.ready += 1;
   }

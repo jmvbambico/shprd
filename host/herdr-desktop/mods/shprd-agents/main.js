@@ -279,7 +279,7 @@ export default class Agents extends View {
               .flex()
               .items_center()
               .text_size(TEXT.label)
-              .text_color(row.state === "needs_you" ? colors.red : t.dim)
+              .text_color(row.state === "needs_you" ? colors.waiting : t.dim)
               .child(row.line),
           ),
       );

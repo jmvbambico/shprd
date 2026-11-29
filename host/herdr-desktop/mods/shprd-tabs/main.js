@@ -575,7 +575,7 @@ export default class Tabs extends View {
    * what matters.
    */
   pill(t, colors, row) {
-    const fill = row.tone === "dim" ? t.dim : (colors[row.tone] ?? t.dim);
+    const fill = row.tone === "dim" ? t.dim : (colors[row.color ?? row.tone] ?? t.dim);
     const line = row.active ? t.raised : t.chrome;
     return h_flex()
       .id(`tab-${row.id}`)
