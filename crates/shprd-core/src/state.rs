@@ -996,6 +996,11 @@ impl RunState {
                     && let Some(current) = entry.attempts.last_mut()
                 {
                     current.agent = to_agent.clone();
+                    // A stopped attempt handed on is running again.
+                    if current.stopped && entry.status == TaskStatus::Failed {
+                        current.stopped = false;
+                        entry.status = TaskStatus::Working;
+                    }
                 }
             }
             EventKind::Nudged {

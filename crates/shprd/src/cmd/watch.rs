@@ -1049,6 +1049,7 @@ fn tick_task(
                         // escalation this records parks the watch from the next
                         // tick on, and nothing here decides it twice.
                         escalate(env, &task.id, &err, lines);
+                        stop_lost_attempt(env, events, &task.id, attempt.n, process_exited, lines);
                         break;
                     }
                 }
@@ -1060,6 +1061,8 @@ fn tick_task(
                     default_action: String::from("pick the task up by hand"),
                 })?;
                 lines.push(format!("escalated {}: {reason}", task.id));
+                // A worker that keeps dying is a lost attempt, not a working one.
+                stop_lost_attempt(env, events, &task.id, attempt.n, process_exited, lines);
             }
             // No quota call is wired yet, so a probe that is due reads as
             // recovered because the cooldown is over, not because anything
@@ -1103,6 +1106,44 @@ fn tick_task(
         }
     }
     Ok(())
+}
+
+/// Whether the attempt ever handed in, with any status.
+fn has_reported(events: &[Event], task: &str, attempt: u32) -> bool {
+    events.iter().any(|event| {
+        matches!(&event.kind, EventKind::Reported { task: id, attempt: n, .. }
+            if id == task && *n == attempt)
+    })
+}
+
+/// Records an attempt whose worker is gone, that nobody could replace and that
+/// never reported, as stopped.
+///
+/// Without it the board keeps the task Working for ever, its slot stays taken
+/// and a restart is refused. The escalation the caller already raised is the
+/// card the coordinator restarts it from, keeping the worktree and its commits.
+/// An attempt that handed in is left alone: the hand-in is the engine's to
+/// review. A failed write is a line in the pass, not a failed pass.
+fn stop_lost_attempt(
+    env: &SpawnEnv<'_>,
+    events: &[Event],
+    task: &str,
+    attempt: u32,
+    process_exited: bool,
+    lines: &mut Vec<String>,
+) {
+    if !process_exited || has_reported(events, task, attempt) {
+        return;
+    }
+    match env.ctx.commit(EventKind::TaskStopped {
+        task: task.to_string(),
+        attempt,
+    }) {
+        Ok(_) => lines.push(format!(
+            "stopped {task}: its worker is gone and no report followed"
+        )),
+        Err(err) => lines.push(format!("cannot record {task} as stopped: {err}")),
+    }
 }
 
 /// Records that a hand-off failed, without stopping the pass.
@@ -2332,6 +2373,77 @@ project_dirs = []
         assert_eq!(escalations, 1, "the exit past the budget escalates");
     }
 
+    /// A worker that keeps dying with no report is recorded as stopped, so the
+    /// board stops saying Working, the slot is free and a restart is allowed.
+    #[test]
+    fn a_dead_worker_that_never_reported_is_recorded_as_stopped() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let policy = Policy::default();
+        let t0 = 1_700_000_000_000u64;
+        let mut watcher = Watcher::new(policy.clone());
+        let mut stops = 0;
+        for round in 0..=policy.exit_budget {
+            let fresh = one_exit(
+                &mut watcher,
+                &ctx,
+                &env,
+                &mux,
+                1,
+                t0 + 10_000 * round as u64,
+            );
+            stops += count(&fresh, |kind| matches!(kind, EventKind::TaskStopped { .. }));
+        }
+        assert_eq!(stops, 1, "the lost attempt is stopped once");
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Failed);
+        assert!(!state.tasks["T1"].attempts[0].worktree.is_empty());
+        let later = one_exit(&mut watcher, &ctx, &env, &mux, 1, t0 + 100_000);
+        assert!(later.is_empty(), "nothing more is decided: {later:?}");
+    }
+
+    /// A worker that handed in and then ended is the engine's to review, not a
+    /// lost attempt: nothing is stopped.
+    #[test]
+    fn a_pane_gone_after_a_report_is_not_stopped() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        ctx.commit(EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: ReportStatus::Completed,
+            summary: "did it".to_string(),
+            tests: Vec::new(),
+            checks: vec![shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            )],
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        let mut watcher = Watcher::new(Policy::default());
+        let t0 = 1_700_000_000_000u64;
+        for round in 0..5u64 {
+            let fresh = one_exit(&mut watcher, &ctx, &env, &mux, 1, t0 + 10_000 * round);
+            assert_eq!(
+                count(&fresh, |kind| matches!(kind, EventKind::TaskStopped { .. })),
+                0,
+                "{fresh:?}"
+            );
+        }
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert_ne!(state.tasks["T1"].status, TaskStatus::Failed);
+    }
+
     /// The exit streak is the log's, not a counter in memory: a watchdog that
     /// restarts must not hand off an attempt whose budget is already spent.
     #[test]
@@ -2721,22 +2833,7 @@ project_dirs = []
         // A human gives up on the attempt and spawns the next one: the log now
         // holds a worker newer than the escalation, so the watchdog watches
         // again instead of staying parked.
-        ctx.commit(EventKind::Reported {
-            task: "T1".to_string(),
-            attempt: 1,
-            status: ReportStatus::Failed,
-            summary: "died four times".to_string(),
-            tests: Vec::new(),
-            checks: vec![shprd_core::event::CheckReport::passed(
-                "tests",
-                "cargo test",
-            )],
-            changed_paths: Vec::new(),
-            commit: None,
-            skills_used: Vec::new(),
-            proofs: Vec::new(),
-        })
-        .unwrap_or_else(|err| panic!("{err}"));
+        // The stop the watchdog recorded already left the attempt Failed.
         // The human also clears the dead attempt's worktree and branch.
         let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
         let dead = &state.tasks["T1"].attempts[0];
