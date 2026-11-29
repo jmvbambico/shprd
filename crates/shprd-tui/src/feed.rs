@@ -33,7 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use shprd_api::dto::{
-    ChangeDto, ClientMessage, DerivedStatusDto, SnapshotDto, TaskChangesDto, WsMessage,
+    Action, ChangeDto, ClientMessage, DerivedStatusDto, SnapshotDto, TaskChangesDto, WsMessage,
 };
 use tungstenite::Message;
 
@@ -79,6 +79,13 @@ pub enum FeedEvent {
     Change(Box<ChangeDto>),
     /// `GET /api/state`, whole: the board as the service folds it.
     Snapshot(Box<SnapshotDto>),
+    /// A posted action was answered: it took, or the service said why not.
+    Acted {
+        /// What was asked, in a word (`start T3`).
+        what: String,
+        /// Nothing on success, the service's reason on a refusal.
+        result: Result<(), String>,
+    },
     /// `GET /api/tasks/{id}/changes` for a task waiting on Accept: the only
     /// place the protected-path flag is read from.
     Changes(Box<TaskChangesDto>),
@@ -191,6 +198,21 @@ impl Feed {
     /// Asks the worker for `GET /api/state` at its next chance.
     pub fn refresh(&self) {
         self.shared.refresh.store(true, Ordering::Relaxed);
+    }
+
+    /// Posts one action to `/api/action` on its own thread and answers with a
+    /// [`FeedEvent::Acted`], so a slow service never stops the keyboard.
+    pub fn act(&self, what: String, action: Action) {
+        let (tx, dir, repo) = (self.tx.clone(), self.dir.clone(), self.repo.clone());
+        let _ = thread::Builder::new()
+            .name("shprd-tui-act".to_owned())
+            .spawn(move || {
+                let result = Client::connect(&dir, repo)
+                    .and_then(|client| client.act(&action))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string());
+                send(&tx, FeedEvent::Acted { what, result });
+            });
     }
 
     /// Asks the worker to drop its socket and open a fresh one.

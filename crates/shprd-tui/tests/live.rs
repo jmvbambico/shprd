@@ -270,6 +270,7 @@ fn wait(model: &mut ViewModel, feed: &Feed, what: &str, done: impl Fn(&ViewModel
                 FeedEvent::Snapshot(snapshot) => model.snapshot(*snapshot, now()),
                 FeedEvent::Changes(changes) => model.changes(&changes),
                 FeedEvent::Gone { reason } => model.away(reason, now()),
+                FeedEvent::Acted { .. } => {}
             }
         }
         model.tick(now());
@@ -388,6 +389,7 @@ fn a_clean_close_is_not_an_outage() {
                 FeedEvent::Snapshot(snapshot) => model.snapshot(*snapshot, now()),
                 FeedEvent::Changes(changes) => model.changes(&changes),
                 FeedEvent::Gone { reason } => model.away(reason, now()),
+                FeedEvent::Acted { .. } => {}
             }
         }
         model.tick(now());

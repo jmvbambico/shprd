@@ -1025,6 +1025,11 @@ mod tests {
                 line: String::new(),
                 for_you: false,
                 progress: None,
+                deps: vec![],
+                phase: None,
+                lifecycle: shprd_api::dto::TaskStatusDto::Working,
+                scope: vec![],
+                acceptance: vec![],
             }],
         });
         assert_eq!(ChatState::spaces(&view), vec!["coordinator", "T1"]);

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use shprd_api::dto::{
-    AnswerAsk, AskReply, ChatAnswerDto, ChatAnswerReply, ChatDto, ChatSendDto, ChatSendReply,
-    ChatStopDto, ChatStopReply, HealthDto, SnapshotDto, TaskChangesDto,
+    Action, ActionReply, AnswerAsk, AskReply, ChatAnswerDto, ChatAnswerReply, ChatDto, ChatSendDto,
+    ChatSendReply, ChatStopDto, ChatStopReply, ErrorBody, HealthDto, SnapshotDto, TaskChangesDto,
 };
 
 /// Why the service could not be reached.
@@ -181,6 +181,39 @@ impl Client {
     /// `POST /api/asks/answer`: answer one ask.
     pub fn answer_ask(&self, body: &AnswerAsk) -> Result<AskReply, ClientError> {
         self.post("/api/asks/answer", body)
+    }
+
+    /// `POST /api/action`: one of the existing action kinds, as the person.
+    ///
+    /// A refusal is an error carrying the service's own one-line reason, so the
+    /// panel can show why a key did nothing.
+    pub fn act(&self, action: &Action) -> Result<ActionReply, ClientError> {
+        let body =
+            serde_json::to_string(action).map_err(|err| ClientError::Request(err.to_string()))?;
+        let mut response = self
+            .agent
+            .post(&format!("{}/api/action", self.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .header("X-Shprd", "1")
+            .send(body)
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        let ok = response.status().is_success();
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| ClientError::Request(err.to_string()))?;
+        if ok {
+            serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
+        } else {
+            let reason = serde_json::from_str::<ErrorBody>(&text)
+                .map(|body| body.message)
+                .unwrap_or_else(|_| format!("refused ({})", response.status()));
+            Err(ClientError::Request(reason))
+        }
     }
 
     fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
