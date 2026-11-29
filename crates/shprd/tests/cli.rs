@@ -1439,6 +1439,35 @@ fn run_start_refuses_when_the_remote_cannot_be_fetched() {
     assert!(!git.has_ref("integration/m9"), "no branch was cut");
 }
 
+/// A remote that lacks the named base is refused: a stale local branch of that
+/// name is never the fallback.
+#[test]
+fn run_start_refuses_when_the_remote_lacks_the_base() {
+    let git = GitRepo::new();
+    let root = git.path.clone();
+    stale_local_base(&git);
+    git.git(&["branch", "only-local", "main"]);
+    let out = run(
+        &root,
+        &[
+            "run",
+            "start",
+            "--run-id",
+            "m9",
+            "--base",
+            "only-local",
+            "--integration",
+            "integration/m9",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("has no branch"),
+        "{out:?}"
+    );
+    assert!(!git.has_ref("integration/m9"), "no branch was cut");
+}
+
 /// A different branch of that name on the remote is refused, and untouched.
 #[test]
 fn run_start_refuses_a_different_remote_integration_branch() {

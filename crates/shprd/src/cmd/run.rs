@@ -318,6 +318,15 @@ fn ensure_branch(repo: &Path, base: &str, branch: &str) -> Result<bool, CliError
             warn_if_behind(&git, base, local.as_deref(), tip);
             tip.clone()
         }
+        (None, _) if remote.is_some() => {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to start run: {} has no branch {base:?}, so {branch:?} cannot be cut \
+                 from it (a local {base:?} may be stale and is never used when a remote is \
+                 configured)\nname a base that exists on the remote with --base, or push \
+                 {base:?} first",
+                remote.as_deref().unwrap_or("the remote")
+            )));
+        }
         (None, Some(local)) => local.clone(),
         (None, None) => {
             return Err(CliError::Invalid(anyhow!(
