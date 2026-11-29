@@ -96,6 +96,20 @@ pub struct Feed {
     events: Receiver<FeedEvent>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    tx: Sender<FeedEvent>,
+    dir: PathBuf,
+    repo: Option<String>,
+    starter: Starter,
+}
+
+/// Starts the worker's thread; the real one is [`spawn_thread`].
+type Starter = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>;
+
+/// The real thread start.
+fn spawn_thread(body: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("shprd-tui-feed".to_owned())
+        .spawn(body)
 }
 
 /// The flags the screen sets and the worker reads.
@@ -119,23 +133,53 @@ impl Feed {
     /// through [`Client::connect`] on every try, so a service that restarted on
     /// a new port is found again rather than remembered.
     pub fn spawn(dir: PathBuf, repo: Option<String>) -> Self {
+        Self::spawn_with(dir, repo, spawn_thread)
+    }
+
+    /// [`Feed::spawn`] with the thread start injected, so a test can make it
+    /// fail. A thread that cannot start is told to the screen as
+    /// [`FeedEvent::Gone`], never swallowed, and [`Feed::retry`] starts it again.
+    fn spawn_with(dir: PathBuf, repo: Option<String>, starter: Starter) -> Self {
         let (tx, events) = channel();
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             refresh: AtomicBool::new(false),
             reconnect: AtomicBool::new(false),
         });
-        let worker = {
-            let shared = Arc::clone(&shared);
-            thread::Builder::new()
-                .name("shprd-tui-feed".to_owned())
-                .spawn(move || run(&shared, &dir, repo, &tx))
-                .ok()
-        };
-        Self {
+        let mut feed = Self {
             events,
             shared,
-            worker,
+            worker: None,
+            tx,
+            dir,
+            repo,
+            starter,
+        };
+        feed.start();
+        feed
+    }
+
+    /// Starts the worker thread when none is running, telling the screen when
+    /// it cannot start.
+    fn start(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let (dir, repo, tx) = (self.dir.clone(), self.repo.clone(), self.tx.clone());
+        match (self.starter)(Box::new(move || run(&shared, &dir, repo, &tx))) {
+            Ok(handle) => self.worker = Some(handle),
+            Err(err) => send(
+                &self.tx,
+                FeedEvent::Gone {
+                    reason: format!("the feed could not start: {err}"),
+                },
+            ),
+        }
+    }
+
+    /// Starts the worker again when it never started; a running one is left
+    /// alone. The screen calls this while the service is away.
+    pub fn retry(&mut self) {
+        if self.worker.is_none() {
+            self.start();
         }
     }
 
@@ -420,5 +464,29 @@ mod tests {
         let event = feed.try_recv();
         assert!(matches!(event, Some(FeedEvent::Gone { .. })), "{event:?}");
         drop(feed);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod spawn_tests {
+    use super::*;
+
+    fn refuse(_: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+        Err(std::io::Error::other("no threads left"))
+    }
+
+    #[test]
+    fn a_thread_that_cannot_start_is_a_service_away_event_and_retried() {
+        let mut feed = Feed::spawn_with(PathBuf::from("/nonexistent"), None, refuse);
+        match feed.try_recv() {
+            Some(FeedEvent::Gone { reason }) => {
+                assert!(reason.contains("no threads left"), "{reason}");
+            }
+            other => panic!("expected Gone, got {other:?}"),
+        }
+        assert!(feed.try_recv().is_none());
+        feed.retry();
+        assert!(matches!(feed.try_recv(), Some(FeedEvent::Gone { .. })));
     }
 }

@@ -9,6 +9,7 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Paragraph, Tabs};
 
+use crate::chat::ChatState;
 use crate::panels::{Panel, registry};
 use crate::view::View;
 
@@ -19,6 +20,8 @@ pub struct App {
     pub selected: usize,
     /// What the panels draw from.
     pub view: View,
+    /// The chat panel's conversation.
+    pub chat: ChatState,
     /// Set when the person quits.
     pub quit: bool,
 }
@@ -36,6 +39,7 @@ impl App {
             panels: registry(),
             selected: 0,
             view: View::default(),
+            chat: ChatState::default(),
             quit: false,
         }
     }
@@ -43,6 +47,11 @@ impl App {
     /// The panel titles, in tab order.
     pub fn titles(&self) -> Vec<&'static str> {
         self.panels.iter().map(|p| p.title()).collect()
+    }
+
+    /// Whether the chat panel is the shown one.
+    pub fn on_chat(&self) -> bool {
+        self.panels[self.selected].title() == "Chat"
     }
 
     /// Moves to the next panel, wrapping.
@@ -84,7 +93,11 @@ impl App {
             };
             frame.render_widget(Paragraph::new(notice).style(style), banner);
         }
-        self.panels[self.selected].render(frame, body, &self.view);
+        if self.on_chat() {
+            self.chat.render(frame, body, &self.view);
+        } else {
+            self.panels[self.selected].render(frame, body, &self.view);
+        }
     }
 }
 #[cfg(test)]
@@ -166,7 +179,7 @@ mod tests {
         assert_eq!(app.selected, 3);
         app.select(1);
         assert_eq!(app.selected, 1);
-        assert!(dump(&app).contains("Chat panel (not built yet)"));
+        assert!(dump(&app).contains("coordinator"));
         app.select(9);
         assert_eq!(app.selected, 1, "an index out of range changes nothing");
     }
