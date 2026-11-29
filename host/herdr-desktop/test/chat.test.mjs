@@ -32,6 +32,8 @@ import {
   markdownOf,
   messageKey,
   paneChat,
+  taskOfTab,
+  taskTerminal,
   safeLink,
   spaceOf,
   spaceOfTab,
@@ -454,9 +456,28 @@ test("the switch is drawn on agent panes of a chat space, and on a chat with a l
     space: "T1",
     canSwitch: true,
     chatOnly: false,
+    taskTab: false,
   });
   assert.equal(agentOf("p9", [{ ...parked[0], state: "gone" }]), null, "a dead agent has nothing to go back to");
   assert.equal(paneChat({ pane: chat, terminals: [], spaces: SPACES }).canSwitch, false);
+});
+
+test("SHP-25: a task's tab is found by its name and its agent's labels, with no pane props", () => {
+  const spaces = [{ id: "sp", tabs: [{ id: "shprd-coordinator-sp", name: "Orchestrator" }, { id: "tbT", name: "T1" }] }];
+  const live = [{ address: "tw", state: "live", labels: { "shprd.task": "T1", "shprd.role": "worker" } }];
+  assert.equal(taskOfTab("tbT", spaces, live), "T1");
+  assert.equal(taskOfTab("shprd-coordinator-sp", spaces, live), null, "never the coordinator's");
+  assert.equal(taskOfTab("tbT", spaces, []), null, "a name that no agent carries is not a task");
+  // The chat pane lists no props and nothing is parked behind it: still T1's chat, with its worker to switch to.
+  const chat = { pane: "p1", mod: CHAT_MOD, tab: "tbT" };
+  assert.deepEqual(paneChat({ pane: chat, terminals: live, spaces }), { chatMode: true, agent: "tw", space: "T1", canSwitch: true, chatOnly: true, taskTab: true });
+  // The reviewer's terminal wins while it runs.
+  const both = [...live, { address: "tr", state: "live", labels: { "shprd.task": "T1", "shprd.role": "reviewer" } }];
+  assert.equal(taskTerminal("T1", both), "tr");
+  assert.equal(taskTerminal("T1", [{ ...live[0], state: "gone" }]), null);
+  // Back on the terminal view, the tab is still T1's, not the coordinator's.
+  const term = { pane: "p2", terminal: "tw", tab: "tbT", status: "idle" };
+  assert.equal(paneChat({ pane: term, terminals: live, spaces }).space, "T1");
 });
 
 test("the thread's chat reads the task it is shown and starts over for another", async () => {

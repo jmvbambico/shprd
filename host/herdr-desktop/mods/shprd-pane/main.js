@@ -164,6 +164,11 @@ export default class Pane extends View {
     const terminal = view.agent;
     const own = terminal ? panes().find((entry) => entry.terminal === terminal) : null;
     // Not running, or still in a pane of its own: just close the chat.
+    if (own && view.taskTab) {
+      // A task's tab keeps its chat: the agent already has a pane elsewhere, which is shown.
+      run("pane.focus", { pane: own.pane });
+      return;
+    }
     if (!terminal || own) {
       run("pane.close", { pane: chat });
       if (terminal) hc(["label", terminal, `${PARK_LABEL}=`]);
