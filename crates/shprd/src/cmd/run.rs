@@ -302,9 +302,16 @@ fn ensure_branch(repo: &Path, base: &str, branch: &str) -> Result<bool, CliError
     let remote = shprd_git::worktree::remote_of(&git);
     // With a remote, its base is the truth: a stale local ref must never be the
     // point a run's tasks are cut from.
-    let remote_tip = remote
-        .as_deref()
-        .and_then(|name| fetch_remote_base(&git, name, base));
+    let remote_tip = match remote.as_deref() {
+        Some(name) => fetch_remote_base(&git, name, base).map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "refusing to start run: could not fetch {base:?} from {name}: {err}\nthe \
+                 integration branch is never cut from a local {base:?} that may be stale; fix \
+                 the remote and start again"
+            ))
+        })?,
+        None => None,
+    };
     let local_tip = git.rev_parse(base).ok();
     let start = match (&remote_tip, &local_tip) {
         (Some(tip), local) => {
@@ -355,16 +362,30 @@ fn ensure_branch(repo: &Path, base: &str, branch: &str) -> Result<bool, CliError
     Ok(true)
 }
 
-/// Fetches `base` from `remote` and answers its tip, or `None` when the remote
-/// has no such branch or cannot be reached (then the local base is all there is).
-fn fetch_remote_base(git: &Git, remote: &str, base: &str) -> Option<String> {
+/// Fetches `base` from `remote` and answers its tip.
+///
+/// `Ok(None)` means the remote was reached and has no such branch (then the
+/// local base is all there is). A remote that cannot be reached or fetched from
+/// is an `Err`: the local base may be stale, so it must not be used.
+fn fetch_remote_base(git: &Git, remote: &str, base: &str) -> Result<Option<String>, String> {
+    let heads = git
+        .run(&[
+            "ls-remote",
+            "--heads",
+            remote,
+            &format!("refs/heads/{base}"),
+        ])
+        .map_err(|err| err.to_string())?;
+    if heads.trim().is_empty() {
+        return Ok(None);
+    }
     let tracking = format!("refs/remotes/{remote}/{base}");
     let spec = format!("+refs/heads/{base}:{tracking}");
-    if let Err(err) = git.run(&["fetch", remote, &spec]) {
-        eprintln!("warning: could not fetch {base:?} from {remote}: {err}");
-        return None;
-    }
-    git.rev_parse(&tracking).ok()
+    git.run(&["fetch", remote, &spec])
+        .map_err(|err| err.to_string())?;
+    git.rev_parse(&tracking)
+        .map(Some)
+        .map_err(|err| err.to_string())
 }
 
 /// The tip of `branch` on `remote`, or `None` when the remote has none.

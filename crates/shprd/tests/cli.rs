@@ -1407,6 +1407,38 @@ fn run_start_cuts_from_the_remote_base_and_pushes_the_branch() {
     assert_eq!(pushed, remote_tip, "the new branch is on the remote");
 }
 
+/// A remote that cannot be reached is refused: the local base may be stale, so
+/// the integration branch is never cut from it.
+#[test]
+fn run_start_refuses_when_the_remote_cannot_be_fetched() {
+    let git = GitRepo::new();
+    let root = git.path.clone();
+    let (_, bare) = stale_local_base(&git);
+    let gone = bare.with_extension("moved");
+    if let Err(err) = std::fs::rename(&bare, &gone) {
+        panic!("move the remote away: {err}");
+    }
+    let out = run(
+        &root,
+        &[
+            "run",
+            "start",
+            "--run-id",
+            "m9",
+            "--base",
+            "main",
+            "--integration",
+            "integration/m9",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not fetch"),
+        "{out:?}"
+    );
+    assert!(!git.has_ref("integration/m9"), "no branch was cut");
+}
+
 /// A different branch of that name on the remote is refused, and untouched.
 #[test]
 fn run_start_refuses_a_different_remote_integration_branch() {
