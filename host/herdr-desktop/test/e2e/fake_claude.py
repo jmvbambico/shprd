@@ -108,8 +108,13 @@ def ask(spec, number):
     osc("idle")
 
 
-append("user", "Reviews fail to start, why?")
-append("assistant", [{"type": "text", "text": "The retry failed the same way. I need one decision from you."}])
+if re.fullmatch(r"[A-Z]+-?\d+", os.path.basename(cwd)):
+    # A task's worktree is named for its task: its worker's own conversation.
+    append("user", f"Work on {os.path.basename(cwd)}.")
+    append("assistant", [{"type": "text", "text": f"I am the worker of {os.path.basename(cwd)}. Reading the task now."}])
+else:
+    append("user", "Reviews fail to start, why?")
+    append("assistant", [{"type": "text", "text": "The retry failed the same way. I need one decision from you."}])
 osc("idle")
 out.write("fake claude ready\r\n")
 out.flush()

@@ -541,14 +541,19 @@ pub enum TaskKey {
     SelfUpdate,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     AutoClean,
+    /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
+    MinFreeGb,
     /// The `gh` account every forge call uses; empty uses whichever is active.
     GhUser,
     /// The three-letter prefix of auto-assigned task ids; empty derives it from the repository's name.
     IdPrefix,
 }
 
+/// The free gigabytes `tasks.min_free_gb` keeps when nothing sets it.
+pub const DEFAULT_MIN_FREE_GB: u32 = 20;
+
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 22] = [
+pub const TASK_KEYS: [TaskKey; 23] = [
     TaskKey::Merge,
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
@@ -569,6 +574,7 @@ pub const TASK_KEYS: [TaskKey; 22] = [
     TaskKey::ReleaseChecks,
     TaskKey::SelfUpdate,
     TaskKey::AutoClean,
+    TaskKey::MinFreeGb,
     TaskKey::GhUser,
     TaskKey::IdPrefix,
 ];
@@ -597,6 +603,7 @@ impl TaskKey {
             Self::ReleaseChecks => "release_checks",
             Self::SelfUpdate => "self_update",
             Self::AutoClean => "auto_clean",
+            Self::MinFreeGb => "min_free_gb",
             Self::GhUser => "gh_user",
             Self::IdPrefix => "id_prefix",
         }
@@ -625,6 +632,7 @@ impl TaskKey {
             Self::ArchiveAfter => Some((0, 3650)),
             Self::TickSecs => Some((1, 3600)),
             Self::NewsSettleSecs => Some((0, 3600)),
+            Self::MinFreeGb => Some((0, 100_000)),
             _ => None,
         }
     }
@@ -799,7 +807,8 @@ impl Key {
                 | TaskKey::MaxRunning
                 | TaskKey::ArchiveAfter
                 | TaskKey::TickSecs
-                | TaskKey::NewsSettleSecs => Kind::Number,
+                | TaskKey::NewsSettleSecs
+                | TaskKey::MinFreeGb => Kind::Number,
                 _ => Kind::Text,
             },
             Self::GraphDagr => Kind::Text,
@@ -1590,6 +1599,10 @@ pub fn builtin() -> Layer {
     layer.set(Key::Task(TaskKey::Worktrees), Value::Switch(true));
     layer.set(Key::Task(TaskKey::SelfUpdate), Value::Switch(false));
     layer.set(Key::Task(TaskKey::AutoClean), Value::Switch(true));
+    layer.set(
+        Key::Task(TaskKey::MinFreeGb),
+        Value::Number(i64::from(DEFAULT_MIN_FREE_GB)),
+    );
     layer.set(Key::Task(TaskKey::Base), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::GhUser), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::IdPrefix), Value::Text(String::new()));
@@ -2139,6 +2152,8 @@ pub struct Tasks {
     pub self_update: bool,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     pub auto_clean: bool,
+    /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
+    pub min_free_gb: u32,
     /// The branch new tasks start from and merge into.
     pub base: String,
     /// The `gh` account pinned for forge calls; empty means the active one.
@@ -2375,6 +2390,7 @@ impl Resolved {
             worktrees: self.on(TaskKey::Worktrees, true),
             self_update: self.on(TaskKey::SelfUpdate, false),
             auto_clean: self.on(TaskKey::AutoClean, true),
+            min_free_gb: self.count(TaskKey::MinFreeGb, DEFAULT_MIN_FREE_GB),
             base: self.text(TaskKey::Base).unwrap_or_default().to_owned(),
             gh_user: self
                 .text(TaskKey::GhUser)

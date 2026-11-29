@@ -176,7 +176,9 @@ export function tabRows(space, panes, state, coordinator = null, icons = {}) {
     const named = parseTabName(tab?.name);
     const shape = tabState(tab, panes, state);
     const task = taskOf(state, named.task);
-    const program = tabProgram(panes, tab?.id) ?? taskTabProgram(panes, tab?.id, state, icons);
+    // A task's tab wears its harness's icon (`taskTabProgram`) before anything its panes
+    // report: the chat pane reports a program of its own with no icon, which used to win.
+    const program = taskTabProgram(tab, state, icons) ?? tabProgram(panes, tab?.id);
     // The coordinator's tab is its role's, not the repository's: the role's display
     // name from the settings, and the icon of the harness the role runs now.
     const mine = shprdCoordinatorTab(tab);
@@ -237,18 +239,29 @@ export function taskHarness(task, state) {
 }
 
 /**
- * What a task's chat tab shows as its program: the icon of the harness on that
- * task (`taskHarness`), from the app's own table of agents (`icons`, harness id to
+ * The task a tab is the task tab of: its name is a task's id on the board (`openTaskChat`
+ * titles the tab with the id), and it is not a coordinator tab. The tab's name is the
+ * key, never a pane's `props`: the app's `panes()` lists a mod pane with no props at all,
+ * so a lookup on them found no task tab and the pill never got its icon (SHP-25). It holds
+ * whichever view the tab is on (the chat, or the agent's terminal after the switch).
+ */
+export function taskIdOfTab(tab, state) {
+  if (!tab || shprdCoordinatorTab(tab)) return null;
+  const name = String(tab.name ?? "").trim();
+  return name !== "" && taskOf(state, name) ? name : null;
+}
+
+/**
+ * What a task tab shows as its program: the icon of the harness on that task
+ * (`taskHarness`), from the app's own table of agents (`icons`, harness id to
  * `{icon, tint}`). It is read each paint, so it changes with the task's state.
  */
-export function taskTabProgram(panes, tabId, state, icons = {}) {
-  const chat = (panes ?? []).find(
-    (pane) => pane?.tab === tabId && pane?.mod === "shprd-chat" && pane?.props?.space && pane.props.space !== "coordinator",
-  );
-  if (!chat) return null;
-  const id = taskHarness(taskOf(state, chat.props.space), state);
-  const found = id ? icons[id] : null;
-  return found ? { name: id, icon: found.icon, tint: Boolean(found.tint) } : null;
+export function taskTabProgram(tab, state, icons = {}) {
+  const id = taskIdOfTab(tab, state);
+  if (!id) return null;
+  const harness = taskHarness(taskOf(state, id), state);
+  const found = harness ? icons[harness] : null;
+  return found ? { name: harness, icon: found.icon, tint: Boolean(found.tint) } : null;
 }
 
 /**

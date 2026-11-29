@@ -34,7 +34,8 @@ beforeEach(() => {
 
 /** The window after `tab.new`: a chat pane for the task in a tab of its space, shown or not. */
 function showTab(task, tab = "tab-t", { active = false } = {}) {
-  herdr.setPanes([{ pane: `p-${tab}`, mod: "shprd-chat", tab, props: { space: task } }]);
+  // The app lists a mod pane with no props: the tab is found by its name.
+  herdr.setPanes([{ pane: `p-${tab}`, mod: "shprd-chat", tab }]);
   const spaces = structuredClone(SPACES);
   spaces[1].tabs.push({ id: tab, name: task, active });
   if (active) {
@@ -100,6 +101,7 @@ test("an ended task's tab closes when it is not shown, and once the person leave
   assert.deepEqual(sweepTaskTabs({ tasks: [{ id: "T1", status: "dropped", derived: { status: "done" } }] }), ["T1"], "dropped");
   herdr.RUNS.length = 0;
   herdr.setPanes([]);
+  herdr.setSpaces(structuredClone(SPACES));
   openTaskChat({ task: "T1", herdr: "sp2" });
   herdr.RUNS.length = 0;
   showTab("T1");
@@ -139,6 +141,10 @@ test("the tab wears the icon of the harness on the task: the worker's while work
 
   const working = structuredClone(STATE);
   assert.equal(iconOf(working).icon, "claude.svg");
+  // The chat pane reports a program of its own with no icon: it must not hide the harness's.
+  herdr.setPanes([{ pane: "p-tab-t", mod: "shprd-chat", tab: "tab-t", program: { name: "shprd-chat", icon: null } }]);
+  assert.equal(iconOf(working).icon, "claude.svg", "a program with no icon does not win");
+  showTab("T1");
   assert.equal(iconOf(working).label, "T1");
 
   const review = structuredClone(STATE);

@@ -49,8 +49,10 @@ pub fn plan_verb(
     // A plan without a run would be empty; say so instead of printing nothing.
     let run = run_id(&state)?;
     let now_ms = SystemClock.now_ms();
+    let repo_name = crate::cmd::land::repo_name(ctx)?;
     if !args.apply {
-        let actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
+        let mut actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
+        actions.extend(janitor::scan(&ctx.root, &layout, &repo_name, &state));
         print_plan(ctx, &actions);
         return Ok(());
     }
@@ -59,9 +61,9 @@ pub fn plan_verb(
     // may not read a worktree this run is about to delete, and the plan must
     // not list something another verb has already moved.
     let home = resolve_home(home)?;
-    let repo_name = crate::cmd::land::repo_name(ctx)?;
     let _lock = run_lock::lock_run(&home, &repo_name, &run)?;
-    let actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
+    let mut actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
+    actions.extend(janitor::scan(&ctx.root, &layout, &repo_name, &state));
     let outcomes = janitor::execute(&ctx.root, &layout, &actions);
     let mut failures = 0u32;
     for outcome in &outcomes {
@@ -76,6 +78,14 @@ pub fn plan_verb(
                 failures = failures.saturating_add(1);
                 eprintln!("error: {}: {err}", outcome.action.describe());
             }
+        }
+    }
+    let freed = janitor::freed_bytes(&outcomes);
+    if freed > 0 {
+        if ctx.json {
+            println!("{}", json!({ "freed_bytes": freed }));
+        } else {
+            println!("freed {}", janitor::human_size(freed));
         }
     }
     if failures > 0 {

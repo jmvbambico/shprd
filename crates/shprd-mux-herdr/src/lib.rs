@@ -31,11 +31,12 @@
 //! takes an argv and this adapter quotes it element by element before handing it
 //! to the pane, so a branch name or a title is never re-parsed as shell syntax.
 //!
-//! Events come from [`shprd_mux::Host::subscribe`], which polls
-//! `herdr api snapshot` and diffs it: herdr 0.9.5 exposes `events.subscribe` and
-//! `events.wait` on the socket but nothing on the CLI, so events produced while
-//! nobody was polling are lost and [`shprd_mux::Capabilities::resumable_events`]
-//! is `false`.
+//! Events come from [`shprd_mux::Host::subscribe`]: herdr's socket
+//! `events.subscribe` when the connect probe saw it, otherwise (or when the
+//! socket is missing) a poll of `herdr api snapshot` diffed between calls.
+//! Events produced between two waits are lost either way, so
+//! [`shprd_mux::Capabilities::resumable_events`] is `false`. Agent output stays
+//! on `pane.read` polling.
 //!
 //! # Spaces, and tuios
 //!
@@ -56,9 +57,12 @@ mod adapter;
 mod cli;
 mod events;
 mod panes;
+mod probe;
 mod shell;
 mod tabs;
 mod workspaces;
+
+pub use probe::{Probe, ProbeError};
 
 use std::path::{Path, PathBuf};
 
@@ -79,6 +83,8 @@ pub struct HerdrMux {
     /// where herdr answers `ok`). A refusal is remembered so the capability
     /// flags stop promising something the host will not do.
     refused: std::sync::Mutex<Refused>,
+    /// What [`HerdrMux::probe`] last learned about the server.
+    probed: std::sync::Mutex<Option<Probe>>,
 }
 
 /// Which verbs a host has refused, so the capability flags can say so.
@@ -119,6 +125,7 @@ impl HerdrMux {
             home: None,
             seen: std::sync::Mutex::new(None),
             refused: std::sync::Mutex::new(Refused::default()),
+            probed: std::sync::Mutex::new(None),
         }
     }
 }
@@ -130,6 +137,25 @@ impl Default for HerdrMux {
 }
 
 impl HerdrMux {
+    /// An adapter for the `herdr` on `PATH` that probes the server once, at
+    /// connect, so [`HerdrMux::detected`] knows its version, protocol and
+    /// methods.
+    ///
+    /// The probe is best effort: a server that is down or answers in a shape
+    /// this crate does not know leaves [`HerdrMux::detected`] empty and the
+    /// adapter usable, because the first real verb reports the real problem.
+    pub fn connect() -> Self {
+        Self::new().probed_at_connect()
+    }
+
+    /// Run the connect-time probe on this adapter and keep the adapter either
+    /// way; the result is read back with [`HerdrMux::detected`].
+    pub fn probed_at_connect(self) -> Self {
+        // Ignored on purpose: see `connect`.
+        let _ = self.probe();
+        self
+    }
+
     /// An adapter for a specific `herdr` binary.
     pub fn with_bin(bin: impl Into<PathBuf>) -> Self {
         Self {
