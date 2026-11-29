@@ -200,6 +200,14 @@ pub fn hook(args: &AskHookArgs, repo: Option<&Path>) -> Result<(), CliError> {
     // run's: `resolve_root` follows a linked worktree to the repository.
     let root = resolve_root(repo)?;
     let payload = Payload::read();
+    if args.kind.is_none() {
+        if let Some(refusal) = dangerous_rm_denial(&payload) {
+            // Claude Code's own check on an `rm` of a variable path would sit
+            // blocked until it auto-declines; answer it now, with the rewrite.
+            println!("{refusal}");
+            return Ok(());
+        }
+    }
     let made = match (&args.kind, &args.text) {
         // A test, or a program whose payload shprd cannot read, may spell the
         // ask out directly.
@@ -655,6 +663,46 @@ fn decision(kind: AskKind, question: Option<&str>, input: &Value, answer: &str) 
     })
 }
 
+/// The message a worker gets when its `rm` of a variable path is refused.
+const DANGEROUS_RM_MESSAGE: &str = "Denied: this rm deletes a path built from a variable that may be empty. \
+Rewrite it with a literal path (rm -f /private/tmp/claude-501/<task>/x.rc) or guard the variable \
+(rm -f \"${D:?}\"/*.rc), then run it again.";
+
+/// Whether a shell command runs `rm` on an argument with an unguarded `$VAR`.
+fn has_dangerous_rm(command: &str) -> bool {
+    let spaced = command
+        .replace(';', " ; ")
+        .replace('&', " & ")
+        .replace('|', " | ")
+        .replace('\n', " ; ");
+    let mut in_rm = false;
+    for token in spaced.split_whitespace() {
+        match token {
+            ";" | "&" | "|" => in_rm = false,
+            "rm" | "/bin/rm" => in_rm = true,
+            _ if in_rm && token.contains('$') && !token.contains(":?") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The immediate denial for a Bash `rm` on a possibly-empty variable path.
+fn dangerous_rm_denial(payload: &Payload) -> Option<Value> {
+    if payload.tool != "Bash" {
+        return None;
+    }
+    let command = payload.input.get("command")?.as_str()?;
+    has_dangerous_rm(command).then(|| {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": { "behavior": "deny", "message": DANGEROUS_RM_MESSAGE },
+            }
+        })
+    })
+}
+
 /// Whether an answer means "no".
 fn is_denial(answer: &str) -> bool {
     let word = answer
@@ -683,8 +731,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Payload, decision, find_ask, is_denial, list_line, raise_options, show_text,
-        strip_recommended, words,
+        Payload, dangerous_rm_denial, decision, find_ask, is_denial, list_line, raise_options,
+        show_text, strip_recommended, words,
     };
     use shprd_core::ask::{Ask, AskKind, AskQueue};
 
@@ -723,6 +771,29 @@ mod tests {
         assert_eq!(made.kind, AskKind::Permission);
         assert_eq!(made.text, "Run the tests");
         assert_eq!(made.options, vec!["Allow", "Deny"]);
+    }
+
+    #[test]
+    fn a_dangerous_rm_is_denied_at_once_with_the_rewrite() {
+        let bash = |command: &str| Payload {
+            tool: "Bash".to_string(),
+            input: json!({ "command": command }),
+        };
+        let denial = dangerous_rm_denial(&bash("D=/private/tmp/x; rm -f $D/*.rc")).expect("denied");
+        let decision = &denial["hookSpecificOutput"]["decision"];
+        assert_eq!(decision["behavior"], "deny");
+        let message = decision["message"].as_str().unwrap();
+        assert!(message.contains("${D:?}") && message.contains("literal path"));
+        assert!(dangerous_rm_denial(&bash("rm -rf \"${D}\"/a")).is_some());
+        // Guarded, literal and unrelated commands still go to a card.
+        assert!(dangerous_rm_denial(&bash("rm -f \"${D:?}\"/*.rc")).is_none());
+        assert!(dangerous_rm_denial(&bash("rm -f /private/tmp/x/a.rc")).is_none());
+        assert!(dangerous_rm_denial(&bash("echo $D")).is_none());
+        let other = Payload {
+            tool: "Edit".to_string(),
+            input: json!({ "command": "rm $D" }),
+        };
+        assert!(dangerous_rm_denial(&other).is_none());
     }
 
     #[test]
