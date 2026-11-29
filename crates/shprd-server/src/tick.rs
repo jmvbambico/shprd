@@ -534,7 +534,7 @@ impl Worker {
             local: self.local,
             settled_findings: self.settled_findings(&state),
             protected: self.protected_tasks(&state),
-            moved: self.moved_tasks(&state, &live),
+            moved: self.moved_tasks(&state),
         };
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
@@ -1397,8 +1397,8 @@ impl Worker {
     /// exited), so the landing must wait for its next hand-in.
     ///
     /// Only a task that could land is read, so a pass runs git for the few tasks
-    /// at the gate. A tip git cannot read counts as moved while its pane is live.
-    fn moved_tasks(&self, state: &RunState, live: &BTreeSet<String>) -> BTreeSet<String> {
+    /// at the gate. A tip git cannot read counts as moved (the land is held).
+    fn moved_tasks(&self, state: &RunState) -> BTreeSet<String> {
         state
             .tasks
             .values()
@@ -1418,13 +1418,39 @@ impl Worker {
                 };
                 match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
                     Ok(head) => !shprd_core::tick::same_commit(&head, reported),
-                    // A pane still open whose tip cannot be read waits; a worker
-                    // that is gone has nothing left to write.
-                    Err(_) => live.contains(&task.id),
+                    // Fail closed: a tip that cannot be read may be a commit made
+                    // after the review (by a worker that has since exited), so
+                    // the land waits until it reads and matches the reviewed
+                    // commit. The coordinator hears of it once.
+                    Err(err) => {
+                        self.tell_unreadable_tip(state, &task.id, &err.to_string());
+                        true
+                    }
                 }
             })
             .map(|task| task.id.clone())
             .collect()
+    }
+
+    /// Tells the coordinator, once per task for this process, that a land is
+    /// held because the task's branch tip cannot be read.
+    fn tell_unreadable_tip(&self, state: &RunState, task: &str, reason: &str) {
+        static TOLD: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+            std::sync::OnceLock::new();
+        let told = TOLD.get_or_init(Default::default);
+        let first = told
+            .lock()
+            .map(|mut set| set.insert(format!("{}:{task}", self.repo.display())))
+            .unwrap_or(false);
+        tracing::warn!(task, reason, "branch tip unreadable; the land is held");
+        if first {
+            self.tell_coordinator(
+                state,
+                &format!(
+                    "{task} is held from landing: its worktree's branch tip cannot be read ({reason}). It lands once the tip reads and matches the reviewed commit."
+                ),
+            );
+        }
     }
 
     /// The tasks ready to land whose real diff touches a protected path they did
