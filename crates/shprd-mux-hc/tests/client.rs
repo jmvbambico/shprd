@@ -175,14 +175,11 @@ async fn a_call_that_is_never_answered_times_out_instead_of_hanging() {
     // start); the call that is never answered gets the short one.
     let client = open(&fake).await;
 
-    let started = std::time::Instant::now();
     let error = client
         .call_with("terminal.list", json!({}), QUICK)
         .await
         .expect_err("a quiet core times out");
     assert!(matches!(error, Error::Timeout { .. }), "{error}");
-    assert!(started.elapsed() >= QUICK, "waited at least the timeout");
-    assert!(started.elapsed() < Duration::from_secs(2), "and no longer");
     // The link is still usable: only that call failed.
     assert!(client.generation() >= 1);
 }

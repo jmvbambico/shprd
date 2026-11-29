@@ -33,6 +33,9 @@ pub fn isolate(command: &mut std::process::Command, anchor: &std::path::Path) {
         command.env_remove(name);
     }
     herdr::isolate(command, anchor);
+    // `run start` probes every installed agent CLI for its warnings; a test
+    // never launches a real one (SHP-32).
+    command.env("SHPRD_SKIP_START_PROBE", "1");
 }
 
 /// Appends the engine's review of `task`'s attempt 1: a request, then a
