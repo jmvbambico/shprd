@@ -190,7 +190,11 @@ pub fn start_warnings(home: Option<&Path>) -> Vec<String> {
     let specs = data(&mut scratch, &facts);
     let roles = config_section(&mut scratch, &facts);
     let clean = worker_env(&facts);
-    let detections = detect_every(&facts, &specs, &roles);
+    let detections = if probe_skipped(&facts) {
+        Vec::new()
+    } else {
+        detect_every(&facts, &specs, &roles)
+    };
     let mut report = Report::default();
     preflight_section(&mut report, &facts, &specs, &detections, &clean);
     if let Some(reviewer) = roles.reviewer.as_deref() {
@@ -201,6 +205,15 @@ pub fn start_warnings(home: Option<&Path>) -> Vec<String> {
             .add(Level::Warn, "reviewer not set, so no cross-vendor review");
     }
     warnings_of(&report)
+}
+
+/// Whether `run start` skips probing the installed agent CLIs.
+///
+/// Only a debug build honours `SHPRD_SKIP_START_PROBE=1` (the test support sets
+/// it), so a test never launches a real `opencode`, `kilo` or `pi`; a release
+/// build always probes.
+fn probe_skipped(facts: &Facts) -> bool {
+    cfg!(debug_assertions) && marked(&facts.current, "SHPRD_SKIP_START_PROBE")
 }
 
 /// The text of every warning line on the page.
