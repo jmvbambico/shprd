@@ -513,13 +513,17 @@ export function taskTabOf(taskId) {
   return remembered && tabs.some((tab) => tab?.id === remembered) ? remembered : null;
 }
 
-/** The task whose tab is the shown one, or null: the row or node to draw selected. */
-export function activeTaskId() {
+/**
+ * The task whose tab is the shown one, or null: the row or node to draw selected. A tab counts
+ * only when its name is a task on the board (`tasks`, the board's list): an ordinary tab such as
+ * "Assistant" is never a task tab. With no board loaded nothing is selected.
+ */
+export function activeTaskId(tasks = null) {
   const space = (spaces() ?? []).find((entry) => entry?.active);
   const tab = (space?.tabs ?? []).find((entry) => entry?.active);
-  if (!tab || isCoordinatorTab(tab)) return null;
+  if (!tab || isCoordinatorTab(tab) || !Array.isArray(tasks)) return null;
   const name = String(tab.name ?? "").trim();
-  return name !== "" && !name.includes("·") ? name : null;
+  return name !== "" && tasks.some((task) => task?.id === name) ? name : null;
 }
 
 /**
@@ -554,7 +558,8 @@ export function openTaskChat(p, { card = false } = {}) {
     name: task,
     ...(target ? { space: target } : {}),
     mod: TASK_CHAT_MOD,
-    props: JSON.stringify({ space: task }),
+    // An object: `run` stores a string as given, and the chat reads `props().space`.
+    props: { space: task },
     focus: true,
   });
   const tab = typeof made?.tab === "string" ? made.tab : typeof made === "string" ? made : null;

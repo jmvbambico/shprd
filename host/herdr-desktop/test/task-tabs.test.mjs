@@ -54,7 +54,7 @@ test("a click opens the task's chat as one tab in its repo space, titled with th
   assert.equal(made.length, 1);
   assert.equal(made[0].args.name, "T1", "its title is the task id");
   assert.equal(made[0].args.mod, "shprd-chat");
-  assert.deepEqual(JSON.parse(made[0].args.props), { space: "T1" }, "fixed to the task, not the following thread");
+  assert.deepEqual(made[0].args.props, { space: "T1" }, "an object (run stores a string as given, and the chat would read no space)");
   assert.equal(made[0].args.focus, true);
   assert.equal(herdr.shared("shprd.chat.composer").space, "T1", "the composer takes the keyboard");
   assert.equal(herdr.shared("shprd.chat.focus"), null, "no card unless an ask waits");
@@ -92,7 +92,11 @@ test("an ended task's tab closes when it is not shown, and once the person leave
 
   herdr.RUNS.length = 0;
   showTab("T1", "tab-t", { active: true });
-  assert.equal(activeTaskId(), "T1");
+  assert.equal(activeTaskId(STATE.tasks), "T1");
+  assert.equal(activeTaskId(null), null, "no board loaded: nothing is selected");
+  // An ordinary tab named like no task is never a task tab.
+  herdr.setSpaces([{ id: "sp1", active: true, tabs: [{ id: "tab-a", name: "Assistant", active: true }] }]);
+  assert.equal(activeTaskId(STATE.tasks), null);
   assert.deepEqual(sweepTaskTabs(landed), [], "the shown tab stays");
   showTab("T1", "tab-t", { active: false });
   assert.deepEqual(sweepTaskTabs(landed), ["T1"], "closed once left");

@@ -22,26 +22,28 @@ import { isLive, look } from "./board.js";
 import { roleRename, roleTitle, waitLabel } from "./tokens.js";
 
 
-/** How long a finished agent stays in the Agents pane: 30 minutes. A coordinator stays as long as its space. */
-export const FINISHED_KEEP_MS = 30 * 60 * 1000;
-
 /** The task states the sidebar tree shows: the ones a person can act on or watch right now. */
 const TREE_STATES = new Set(["working", "needs_you", "ready", "merging"]);
 
 /** The tree's sort: needs you first, then working, then the rest (Q5). */
 const TREE_RANK = { needs_you: 0, working: 1, merging: 1, ready: 2 };
 
-/** Whether `agent` still belongs in the Agents pane at `now`: not a finished one older than 30 minutes. */
-export function agentKept(agent, now = Date.now()) {
-  if (agent?.state !== "done" || agent?.role === "coordinator") return true;
-  const ended = Number.isFinite(agent?.ended_ms) ? agent.ended_ms : agent?.since_ms;
-  if (!Number.isFinite(ended)) return true;
-  return now - ended < FINISHED_KEEP_MS;
+/**
+ * Whether `agent` belongs in the Agents pane: only a live one. A worker or reviewer that
+ * finished (its pane exited) or whose task landed or was dropped is gone from the list;
+ * a coordinator stays as long as its space has it. `tasks` is the board's list, when known.
+ */
+export function agentKept(agent, _now = Date.now(), tasks = null) {
+  if (agent?.role === "coordinator") return true;
+  if (agent?.state === "done") return false;
+  const task = agent?.task && Array.isArray(tasks) ? tasks.find((entry) => entry.id === agent.task) : null;
+  if (!task) return true;
+  return !["integrated", "dropped", "landed", "done", "cancelled"].some((word) => task.status === word || task.derived?.status === word);
 }
 
-/** The live agents that are still shown at `now`. */
+/** The live agents that are still shown. */
 export function liveAgents(state, now = Date.now()) {
-  return (state?.live_agents ?? []).filter((agent) => agentKept(agent, now));
+  return (state?.live_agents ?? []).filter((agent) => agentKept(agent, now, state?.tasks));
 }
 
 /** The words a role is shown as. */
@@ -175,9 +177,9 @@ function taskOf(state, agent) {
   return (state?.tasks ?? []).find((task) => task.id === agent?.task) ?? null;
 }
 
-/** The live agents of one task, in the order the service gave them. */
-export function agentsOfTask(state, taskId, now = Date.now()) {
-  return liveAgents(state, now).filter((agent) => agent.task === taskId);
+/** Every agent the service lists for one task, finished ones too (the thread and Accept read them), in its order. */
+export function agentsOfTask(state, taskId, _now = Date.now()) {
+  return (state?.live_agents ?? []).filter((agent) => agent.task === taskId);
 }
 
 /**

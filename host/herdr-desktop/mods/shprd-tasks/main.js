@@ -850,7 +850,7 @@ export default class Tasks extends View {
       .rounded(RADIUS.control)
       .cursor_pointer()
       .hover((style) => style.bg(t.hover))
-      .when(activeTaskId() === row.id, (el) => el.bg(t.selected ?? t.raised))
+      .when(activeTaskId(this.state?.tasks) === row.id, (el) => el.bg(t.selected ?? t.raised))
       .on_click(() => this.openChat((this.state?.tasks ?? []).find((entry) => entry.id === row.id) ?? { id: row.id, title: row.title }))
       .text_size(TEXT.label)
       .child(div().flex_none().font_family(MONO).text_color(t.border).whitespace_nowrap().child(`  ${row.guide}`))
@@ -1276,7 +1276,7 @@ export default class Tasks extends View {
         el.id(`tasks-row-${task.id}-lit`).border_1().border_color(t.selected ?? t.ring ?? t.foreground),
       )
       .hover((style) => style.bg(t.hover))
-      .when(activeTaskId() === task.id, (el) => el.bg(t.selected ?? t.raised))
+      .when(activeTaskId(this.state?.tasks) === task.id, (el) => el.bg(t.selected ?? t.raised))
       .on_click(() => this.openChat(task))
       .child(
         v_flex()

@@ -448,7 +448,7 @@ export default class Spaces extends View {
    * title, and for a working task a dim second line with its agent and progress.
    */
   taskRow(t, colors, task) {
-    const picked = activeTaskId() === task.id;
+    const picked = activeTaskId(this.state?.tasks) === task.id;
     const guide = (text) => div().h(text.h).flex().items_center().child(text.s);
     return h_flex()
       .id(`task-${task.id}`)
