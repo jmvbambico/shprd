@@ -589,6 +589,9 @@ impl Worker {
         // And the news last, from the log as the steps left it, so a task this
         // pass started is news on this pass rather than the next one.
         report.news = self.news_pass(&ladder.retries);
+        // The release pull request reaches the board only clean and green: a
+        // conflict is synced or told, a red check is told, both once.
+        self.release_pass(&state);
         self.record_failures(&report);
         self.record(&pass::LastPass::of(
             &report,
@@ -929,6 +932,134 @@ impl Worker {
                 self.tell_coordinator(state, &line);
             }
         }
+    }
+
+    /// Acts on a release pull request the board is holding back.
+    ///
+    /// Conflicts get a sync of the target into the release branch through the
+    /// reviewed path when the strategy is `merge`, and news otherwise; failing
+    /// checks get news naming the failing jobs. Neither raises a card, and
+    /// nothing is forced or pushed to the target. A line is told once per state:
+    /// what was told last is kept beside the log, and a clean pass forgets it.
+    fn release_pass(&self, state: &RunState) {
+        use crate::release::{self, Verdict};
+        use shprd_core::settings::SyncStrategy;
+
+        if self.local || crate::snapshot::integration_pr(state).is_none() {
+            return;
+        }
+        let Some(run) = state.run.as_ref() else {
+            return;
+        };
+        let memory = self.state_dir.join("release-news");
+        let settings = release::settings(Some(&self.home), &self.repo);
+        let Ok(Some(pr)) = self.forge().find_open(&run.integration_branch) else {
+            return;
+        };
+        let Ok(verdict) = release::judge(self.forge(), pr.number, &settings) else {
+            return;
+        };
+        let target = if settings.target.is_empty() {
+            run.base_branch.clone()
+        } else {
+            settings.target.clone()
+        };
+        match &verdict {
+            Verdict::Ready { .. } => {
+                let _ = std::fs::remove_file(&memory);
+                return;
+            }
+            Verdict::Pending => return,
+            Verdict::Conflicts if settings.sync == SyncStrategy::Merge => {
+                if self.sync_release(state, &target) {
+                    return;
+                }
+            }
+            Verdict::Conflicts | Verdict::Failing(_) => {}
+        }
+        let Some((key, line)) =
+            release::news(&verdict, &run.integration_branch, &target, settings.sync)
+        else {
+            return;
+        };
+        if std::fs::read_to_string(&memory).is_ok_and(|told| told == key) {
+            return;
+        }
+        let line = shprd_views::news::run_wide_line(
+            &line,
+            "it is not the person's until it is clean and green",
+        );
+        let Some(desk) = &self.news else {
+            return;
+        };
+        let Some(pane) = desk.coordinator.pane(state) else {
+            return;
+        };
+        match desk.coordinator.tell(&pane, &line) {
+            Ok(()) => {
+                let _ = std::fs::create_dir_all(&self.state_dir);
+                let _ = std::fs::write(&memory, key);
+            }
+            Err(reason) => {
+                tracing::warn!(%reason, "release news could not be told to the coordinator");
+            }
+        }
+    }
+
+    /// Merges `target` into the release branch and pushes the branch (never
+    /// forced, never the target). True when the branch moved, so the forge is
+    /// asked again; false when there was nothing to merge, it conflicted, or
+    /// the worktree was busy, and the coordinator must be told instead.
+    fn sync_release(&self, state: &RunState, target: &str) -> bool {
+        use shprd_git::sync::{self, SyncOutcome};
+
+        let Some(run) = state.run.as_ref() else {
+            return false;
+        };
+        let Some(repo_name) = self
+            .repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return false;
+        };
+        let Ok(Some(_lock)) = integrate::try_lock_run(&self.home, &repo_name, &run.run_id) else {
+            return false;
+        };
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let Ok(worktree) = integrate::open_integration_branch(
+            &self.repo,
+            &layout,
+            &repo_name,
+            &run.run_id,
+            &run.integration_branch,
+            target,
+        ) else {
+            return false;
+        };
+        let moved = match sync::sync_base(&worktree, target) {
+            Ok(SyncOutcome::Merged { base_sha, int_sha }) => {
+                let pushed = Git::new(&worktree.path)
+                    .run(&[
+                        "push",
+                        sync::REMOTE,
+                        &format!("HEAD:refs/heads/{}", run.integration_branch),
+                    ])
+                    .is_ok();
+                if self
+                    .commit(EventKind::BaseSynced { base_sha, int_sha })
+                    .is_err()
+                {
+                    tracing::warn!("could not record the release sync");
+                }
+                pushed
+            }
+            Ok(SyncOutcome::UpToDate { .. }) | Err(_) => false,
+        };
+        if let Err(err) = integrate::release_integration(&worktree) {
+            tracing::warn!(%err, "could not detach the integration worktree");
+        }
+        moved
     }
 
     /// Tells the coordinator one line of news about the run itself, when a news

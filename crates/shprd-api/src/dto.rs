@@ -833,6 +833,11 @@ pub struct IntegrationPrDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub url: Option<String>,
+    /// The head commit the pull request was checked clean and green at, when the
+    /// forge said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head: Option<String>,
 }
 
 /// One space of the sidebar's tree: a repository.
