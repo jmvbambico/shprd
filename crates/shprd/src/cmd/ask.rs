@@ -676,7 +676,7 @@ fn has_dangerous_rm(command: &str) -> bool {
     let mut cur = String::new();
     let mut dollar = false;
     let mut quote: Option<char> = None;
-    let mut flush = |cur: &mut String, dollar: &mut bool, tokens: &mut Vec<(String, bool)>| {
+    let flush = |cur: &mut String, dollar: &mut bool, tokens: &mut Vec<(String, bool)>| {
         if !cur.is_empty() {
             tokens.push((std::mem::take(cur), *dollar));
         }
