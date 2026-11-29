@@ -218,8 +218,7 @@ fn cleanup_runs_first_and_the_start_follows_when_it_frees_enough() {
         ],
     );
     let probe = past.clone();
-    let reader: FreeSpace =
-        Arc::new(move |_| Some(if probe.exists() { 1 * GIB } else { 100 * GIB }));
+    let reader: FreeSpace = Arc::new(move |_| Some(if probe.exists() { GIB } else { 100 * GIB }));
     let worker = fixture.worker(reader);
     worker.tick().expect("the pass ran");
     assert!(
