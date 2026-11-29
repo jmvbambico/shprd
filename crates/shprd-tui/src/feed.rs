@@ -170,8 +170,15 @@ fn run(shared: &Shared, dir: &std::path::Path, repo: Option<String>, tx: &Sender
         match follow(shared, &client, tx) {
             Ok(Outcome::Stopped) => return,
             // The service ended the socket by itself, or the session cap came
-            // up: neither is news, and the next socket is opened at once.
-            Ok(Outcome::Reconnect) => continue,
+            // up: neither is news, and the board is refetched by the next
+            // socket. The same short wait applies, so a peer that closes at
+            // once cannot spin this loop.
+            Ok(Outcome::Reconnect) => {
+                if !pause(shared) {
+                    return;
+                }
+                continue;
+            }
             Err(reason) => {
                 send(tx, FeedEvent::Gone { reason });
                 if !pause(shared) {
@@ -198,7 +205,6 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
     // was not looking: the first thing every socket does is read it back.
     let opened = Instant::now();
     let mut pinged = opened;
-    let mut said_hello = false;
     // The board as it is at this connect: a reconnect must not leave the screen
     // on a picture from before the outage.
     match client.state() {
@@ -216,7 +222,13 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
                 Err(err) => return Err(err.to_string()),
             }
         }
-        socket.read(tx, &mut said_hello)?;
+        match socket.read(tx)? {
+            Step::Message | Step::Quiet => {}
+            // The service ended the socket itself — its session bound, or a
+            // clean stop — and said so with a frame. That is not an outage: the
+            // next socket is opened at once and the screen is told nothing.
+            Step::Closed => return Ok(Outcome::Reconnect),
+        }
         if opened.elapsed() >= SESSION {
             return Ok(Outcome::Reconnect);
         }
@@ -224,12 +236,17 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
             socket.ping()?;
             pinged = Instant::now();
         }
-        if !said_hello {
-            // A socket that never said hello is not one this service opened:
-            // wait for it rather than fetching a board it may not serve.
-            thread::sleep(POLL);
-        }
     }
+}
+
+/// What one read from the socket found.
+enum Step {
+    /// A message arrived and was handed to the screen.
+    Message,
+    /// Nothing arrived in a poll; the socket is quiet, not broken.
+    Quiet,
+    /// The service sent a close frame: this socket is over by design.
+    Closed,
 }
 
 /// One connected socket.
@@ -277,27 +294,24 @@ impl Socket {
     /// Reads at most one message, handing it to the screen.
     ///
     /// A read that times out is not a failure: the socket is simply quiet. A
-    /// close, or any other error, ends this socket and is the worker's cue to
-    /// reconnect.
-    fn read(&mut self, tx: &Sender<FeedEvent>, said_hello: &mut bool) -> Result<(), String> {
+    /// frame that says the service is closing is the service's own bound, and is
+    /// reported as such; anything else is an outage the screen is told about.
+    fn read(&mut self, tx: &Sender<FeedEvent>) -> Result<Step, String> {
         let message = match self.ws.read() {
             Ok(message) => message,
             Err(tungstenite::Error::Io(err))
                 if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
-                return Ok(());
+                return Ok(Step::Quiet);
             }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                return Err("the service closed the socket".to_owned());
+                return Ok(Step::Closed);
             }
             Err(err) => return Err(err.to_string()),
         };
         match message {
             Message::Text(text) => match serde_json::from_str::<WsMessage>(&text) {
-                Ok(WsMessage::Hello { seq, .. }) => {
-                    *said_hello = true;
-                    send(tx, FeedEvent::Hello { seq });
-                }
+                Ok(WsMessage::Hello { seq, .. }) => send(tx, FeedEvent::Hello { seq }),
                 Ok(WsMessage::Change { change }) => {
                     send(tx, FeedEvent::Change(Box::new(change)));
                 }
@@ -309,16 +323,10 @@ impl Socket {
             // The library answers a ping by itself; the frame is only proof the
             // service is still there.
             Message::Ping(_) | Message::Pong(_) => send(tx, FeedEvent::Heard),
-            Message::Close(frame) => {
-                let reason = frame
-                    .map(|frame| frame.reason.to_string())
-                    .filter(|reason| !reason.is_empty())
-                    .unwrap_or_else(|| "the service closed the socket".to_owned());
-                return Err(reason);
-            }
+            Message::Close(_) => return Ok(Step::Closed),
             Message::Binary(_) | Message::Frame(_) => {}
         }
-        Ok(())
+        Ok(Step::Message)
     }
 
     /// Tells the service this end is still there.

@@ -37,6 +37,8 @@ struct Fake {
     board: Arc<Mutex<SnapshotDto>>,
     /// Set to ask the socket to push one change notice.
     push: Arc<AtomicBool>,
+    /// Set to end every open socket with a close frame.
+    close: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     threads: Vec<thread::JoinHandle<()>>,
 }
@@ -52,17 +54,20 @@ impl Fake {
         write_discovery(state, port);
         let board = Arc::new(Mutex::new(board));
         let push = Arc::new(AtomicBool::new(false));
+        let close = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let threads = vec![{
             let board = Arc::clone(&board);
             let push = Arc::clone(&push);
+            let close = Arc::clone(&close);
             let stop = Arc::clone(&stop);
-            thread::spawn(move || serve(&listener, &board, &push, &stop))
+            thread::spawn(move || serve(&listener, &board, &push, &close, &stop))
         }];
         Self {
             port,
             board,
             push,
+            close,
             stop,
             threads,
         }
@@ -81,6 +86,12 @@ impl Fake {
     /// Asks the socket to push one change notice.
     fn push_change(&self) {
         self.push.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends every open socket with a close frame, as the service's session
+    /// bound does.
+    fn close_sockets(&self) {
+        self.close.store(true, Ordering::Relaxed);
     }
 }
 
@@ -109,6 +120,7 @@ fn serve(
     listener: &TcpListener,
     board: &Arc<Mutex<SnapshotDto>>,
     push: &Arc<AtomicBool>,
+    close: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -116,9 +128,10 @@ fn serve(
             Ok((stream, _)) => {
                 let board = Arc::clone(board);
                 let push = Arc::clone(push);
+                let close = Arc::clone(close);
                 let stop = Arc::clone(stop);
                 thread::spawn(move || {
-                    let _ = answer(stream, &board, &push, &stop);
+                    let _ = answer(stream, &board, &push, &close, &stop);
                 });
             }
             Err(_) => thread::sleep(Duration::from_millis(10)),
@@ -131,13 +144,14 @@ fn answer(
     mut stream: TcpStream,
     board: &Arc<Mutex<SnapshotDto>>,
     push: &Arc<AtomicBool>,
+    close: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let head = read_head(&stream)?;
     let first = head.lines().next().unwrap_or_default().to_owned();
     if first.contains("/api/ws") {
-        return socket(stream, board, push, stop);
+        return socket(stream, board, push, close, stop);
     }
     // Every other route is drained, so the client's write never blocks.
     let mut sink = [0u8; 512];
@@ -189,6 +203,7 @@ fn socket(
     stream: TcpStream,
     board: &Arc<Mutex<SnapshotDto>>,
     push: &Arc<AtomicBool>,
+    close: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
@@ -210,6 +225,10 @@ fn socket(
         return Ok(());
     }
     while !stop.load(Ordering::Relaxed) {
+        if close.load(Ordering::Relaxed) {
+            let _ = ws.close(None);
+            return Ok(());
+        }
         if push.swap(false, Ordering::Relaxed) {
             let seq = board.lock().expect("the board lock").seq;
             let change = WsMessage::Change {
@@ -334,6 +353,52 @@ fn the_board_arrives_a_change_refetches_and_a_lost_service_says_so() {
         model.view().link.is_live() && model.view().seq == 40
     });
     assert!(again.port > 0);
+    drop(feed);
+}
+
+#[test]
+fn a_clean_close_is_not_an_outage() {
+    let state = tempfile::tempdir().expect("a state dir");
+    let fake = Fake::start(state.path(), board());
+    let mut model = ViewModel::new();
+    let feed = Feed::spawn(state.path().to_path_buf(), None);
+    feed.refresh();
+    wait(&mut model, &feed, "the first board", |model| {
+        model.view().link.is_live()
+    });
+    // The service's own session bound: a close frame, then another socket. The
+    // frame itself is not news (the worker reconnects without saying anything),
+    // so what this proves is that the board is live again after the close, and
+    // that the client reconnects either way.
+    fake.close_sockets();
+    let mut reopened = 0;
+    let deadline = Instant::now() + GIVE_UP;
+    while Instant::now() < deadline {
+        while let Some(event) = feed.try_recv() {
+            match event {
+                FeedEvent::Hello { seq } => {
+                    reopened += 1;
+                    model.hello(seq, now());
+                }
+                FeedEvent::Heard => model.heard(now()),
+                FeedEvent::Change(change) => {
+                    model.change(*change, now());
+                }
+                FeedEvent::Snapshot(snapshot) => model.snapshot(*snapshot, now()),
+                FeedEvent::Gone { reason } => model.away(reason, now()),
+            }
+        }
+        model.tick(now());
+        if reopened >= 2 && model.view().link.is_live() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        reopened >= 2,
+        "the client opened another socket after the close"
+    );
+    assert!(model.view().link.is_live(), "the reconnect left it live");
     drop(feed);
 }
 
