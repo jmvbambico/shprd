@@ -22,7 +22,7 @@ use shprd_core::tick::PrFacts;
 use shprd_git::forge::{FakeForge, Forge, ForgeError, Pr, PrStatus};
 use shprd_server::Worker;
 use shprd_server::hub::Hub;
-use shprd_server::tick::{self, FactsSource, FallbackSource, SharedForge, StepReport};
+use shprd_server::tick::{self, FactsSource, FallbackSource, SharedForge};
 use shprd_watch::fallback::{AgentFacts, Handover, Role};
 use shprd_watch::records::{Cut, ErrorKind};
 use tempfile::TempDir;
@@ -372,6 +372,25 @@ fn ready(seq: u64, commit: &str) -> Vec<Event> {
     ready_task(seq, "A", commit, "/wt/A", "shprd/r1/A", 1)
 }
 
+/// A real git worktree with one commit: `(guard, path, sha)`. A reviewed task
+/// whose tip cannot be read is held from landing, so a test that lands one needs
+/// a worktree the pass can read.
+fn real_tip() -> (TempDir, String, String) {
+    let dir = TempDir::new().expect("temp dir");
+    git_in(dir.path(), &["init", "-b", "main"]);
+    std::fs::write(dir.path().join("a.txt"), "a\n").expect("write");
+    git_in(dir.path(), &["add", "a.txt"]);
+    git_in(dir.path(), &["commit", "-m", "work"]);
+    let sha = git_in(dir.path(), &["rev-parse", "HEAD"]);
+    let path = dir.path().display().to_string();
+    (dir, path, sha.trim().to_string())
+}
+
+/// Like `ready`, with the attempt's worktree and commit read from `tip`.
+fn ready_at(seq: u64, tip: &(TempDir, String, String)) -> Vec<Event> {
+    ready_task(seq, "A", &tip.2, &tip.1, "shprd/r1/A", 1)
+}
+
 /// The config a pass runs under: `merge`, four slots.
 fn config(merge: shprd_core::config::MergePolicy) -> Config {
     Config {
@@ -392,6 +411,31 @@ fn recording_start(calls: Arc<Mutex<Vec<String>>>) -> shprd_server::Starter {
             .push(task.to_string());
         Ok(format!("started {task}"))
     })
+}
+
+#[test]
+fn a_reviewed_task_whose_worktree_cannot_be_read_is_not_landed_even_with_no_live_pane() {
+    // The worker may have committed after the review and exited; with the tip
+    // unreadable and no pane, the land must still wait (fail closed).
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        !report.steps.iter().any(|step| step.action == "land"),
+        "{:?}",
+        report.steps
+    );
+    assert_eq!(
+        fixture.state().tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Passed)
+    );
 }
 
 #[test]
@@ -1279,7 +1323,8 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
     // A pass planned the landing from a log that is about to move: another
     // process (a hand-run `shprd tick`) holds the task's land lock and lands it.
     let mut log = vec![started()];
-    log.extend(ready(2, "abc123"));
+    let tip = real_tip();
+    log.extend(ready_at(2, &tip));
     let fixture = Fixture::new(log);
     let forge = Arc::new(SharedFake::new(vec![]));
     let worker = fixture.worker(
@@ -1307,7 +1352,7 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
             EventKind::TaskLanded {
                 task: String::from("A"),
                 base: String::from("main"),
-                head: String::from("abc123"),
+                head: tip.2.clone(),
                 number: Some(1),
                 outcome: shprd_core::event::LandOutcome::Merged,
             },
@@ -1438,54 +1483,6 @@ fn a_merge_the_forge_made_is_recorded_and_never_repeated() {
     // to mark.
     let again = worker.tick().expect("the second pass ran");
     assert!(again.steps.is_empty(), "{:?}", again.steps);
-}
-
-#[test]
-fn a_landing_goes_through_the_forge_and_the_ledger() {
-    let mut log = vec![started()];
-    log.extend(ready(2, "abc123"));
-    let fixture = Fixture::new(log);
-    // The task's attempt worktree is `/wt/A`, which does not exist; the landing
-    // therefore fails at the git read, and is recorded as a failed step rather
-    // than ending the pass. What it must not do is merge anything.
-    let forge = Arc::new(SharedFake::new(vec![(
-        Pr {
-            number: 1,
-            url: String::from("https://example.invalid/pull/1"),
-            head: String::from("shprd/r1/A"),
-        },
-        PrStatus {
-            approved: false,
-            checks_passed: Some(true),
-            merged: false,
-            head_sha: String::from("abc123"),
-        },
-    )]));
-    let facts = Arc::new(Scripted::default());
-    let worker = fixture.worker(
-        facts,
-        forge.clone(),
-        config(shprd_core::config::MergePolicy::Auto),
-        recording_start(Arc::new(Mutex::new(Vec::new()))),
-    );
-    let report = worker.tick().expect("the pass ran");
-    assert_eq!(report.steps.len(), 1, "{:?}", report.steps);
-    let step: &StepReport = &report.steps[0];
-    assert_eq!(step.action, "land");
-    assert!(
-        !step.ok,
-        "a worktree that is not there is a failure: {step:?}"
-    );
-    assert!(
-        forge.calls().iter().all(|call| !call.starts_with("merge ")),
-        "nothing merged: {:?}",
-        forge.calls()
-    );
-    assert_eq!(
-        fixture.state().tasks.get("A").map(|task| task.status),
-        Some(shprd_core::state::TaskStatus::Passed),
-        "a failed landing writes nothing"
-    );
 }
 
 #[test]
@@ -2560,7 +2557,8 @@ fn the_merge_policy_is_read_from_the_settings_on_every_pass() {
     // the brief prints, and a change to it must apply on the next pass of the
     // running service, not on its next restart.
     let mut log = vec![started()];
-    log.extend(ready(2, "abc123"));
+    let tip = real_tip();
+    log.extend(ready_at(2, &tip));
     let fixture = Fixture::new(log);
     let forge = Arc::new(SharedFake::new(vec![(
         Pr {
@@ -2572,33 +2570,34 @@ fn the_merge_policy_is_read_from_the_settings_on_every_pass() {
             approved: false,
             checks_passed: Some(true),
             merged: false,
-            head_sha: String::from("abc123"),
+            head_sha: tip.2.clone(),
         },
     )]));
-    // The file layers say `ask`; the settings are the person's newer answer.
+    // The file layers say `auto`; the settings are the person's newer answer.
     let worker = Fixture::worker(
         &fixture,
         Arc::new(Scripted::default()),
         forge,
-        config(shprd_core::config::MergePolicy::Ask),
+        config(shprd_core::config::MergePolicy::Auto),
         recording_start(Arc::new(Mutex::new(Vec::new()))),
     );
-    fixture.settings("version = 1\n\n[tasks]\nmerge = \"auto\"\n");
-
-    let auto = worker.tick().expect("the pass ran");
-    assert_eq!(auto.steps.len(), 1, "{auto:?}");
-    assert_eq!(
-        auto.steps[0].action, "land",
-        "the setting, not the file layer, decides: {auto:?}"
-    );
-
-    // The very next pass of the same worker under `ask` asks instead.
     fixture.settings("version = 1\n\n[tasks]\nmerge = \"ask\"\n");
-    let ask = worker.tick().expect("the second pass ran");
+
+    let ask = worker.tick().expect("the pass ran");
     assert_eq!(ask.steps.len(), 1, "{ask:?}");
     assert_eq!(
         ask.steps[0].action, "needs_you",
-        "a settings change applies without a restart: {ask:?}"
+        "the setting, not the file layer, decides: {ask:?}"
+    );
+
+    // The very next pass of the same worker under `auto` lands instead: a
+    // landing leaves the task integrated, so the change runs this way round.
+    fixture.settings("version = 1\n\n[tasks]\nmerge = \"auto\"\n");
+    let auto = worker.tick().expect("the second pass ran");
+    assert_eq!(auto.steps.len(), 1, "{auto:?}");
+    assert_eq!(
+        auto.steps[0].action, "land",
+        "a settings change applies without a restart: {auto:?}"
     );
 }
 
@@ -3366,39 +3365,6 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
             .any(|step| step.action == "send_back" && step.task == "A"),
         "A is sent back: {next:?}"
     );
-}
-
-#[test]
-fn a_landing_that_fails_for_a_machine_reason_records_its_real_cause() {
-    // The worktree is not there, so reading the branch tip fails: the person's
-    // line names that step, and the pass's record keeps the git command, its
-    // exit code and stderr on the lines after.
-    let mut log = vec![started()];
-    log.extend(ready(2, "abc123"));
-    let fixture = Fixture::new(log);
-    let forge = forge_with(&[("A", 1, "abc123")]);
-    let worker = fixture.worker(
-        Arc::new(Scripted::default()),
-        forge,
-        config(shprd_core::config::MergePolicy::Auto),
-        recording_start(Arc::new(Mutex::new(Vec::new()))),
-    );
-    let report = worker.tick().expect("the pass ran");
-    let step = &report.steps[0];
-    assert!(!step.ok, "{step:?}");
-    let mut lines = step.detail.lines();
-    let plain = lines.next().unwrap_or_default();
-    assert_eq!(
-        plain,
-        "Couldn't merge A: it hit a problem on this machine while reading the branch tip, and the details are in the shprd log"
-    );
-    let cause: Vec<&str> = lines.collect();
-    assert!(
-        cause.iter().any(|line| line.contains("git")),
-        "the cause names the command: {cause:?}"
-    );
-    let last = shprd_server::pass::LastPass::of(&report, &fixture.repo, 0);
-    assert!(last.failed[0].error.contains("reading the branch tip"));
 }
 
 #[test]
