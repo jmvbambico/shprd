@@ -668,20 +668,67 @@ const DANGEROUS_RM_MESSAGE: &str = "Denied: this rm deletes a path built from a 
 Rewrite it with a literal path (rm -f /private/tmp/claude-501/<task>/x.rc) or guard the variable \
 (rm -f \"${D:?}\"/*.rc), then run it again.";
 
-/// Whether a shell command runs `rm` on an argument with an unguarded `$VAR`.
+/// Whether a shell command runs `rm` (as the command word, not as an argument
+/// or inside a quoted string) on an argument with an unguarded `$VAR`.
 fn has_dangerous_rm(command: &str) -> bool {
-    let spaced = command
-        .replace(';', " ; ")
-        .replace('&', " & ")
-        .replace('|', " | ")
-        .replace('\n', " ; ");
+    // (text, has an unquoted-or-double-quoted `$`)
+    let mut tokens: Vec<(String, bool)> = Vec::new();
+    let mut cur = String::new();
+    let mut dollar = false;
+    let mut quote: Option<char> = None;
+    let mut flush = |cur: &mut String, dollar: &mut bool, tokens: &mut Vec<(String, bool)>| {
+        if !cur.is_empty() {
+            tokens.push((std::mem::take(cur), *dollar));
+        }
+        *dollar = false;
+    };
+    for c in command.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    if c == '$' && q == '"' {
+                        dollar = true;
+                    }
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                ';' | '&' | '|' | '\n' | '(' | ')' | '{' | '}' => {
+                    flush(&mut cur, &mut dollar, &mut tokens);
+                    tokens.push((";".to_string(), false));
+                }
+                c if c.is_whitespace() => flush(&mut cur, &mut dollar, &mut tokens),
+                _ => {
+                    if c == '$' {
+                        dollar = true;
+                    }
+                    cur.push(c);
+                }
+            },
+        }
+    }
+    flush(&mut cur, &mut dollar, &mut tokens);
+
+    let mut at_start = true;
     let mut in_rm = false;
-    for token in spaced.split_whitespace() {
-        match token {
-            ";" | "&" | "|" => in_rm = false,
-            "rm" | "/bin/rm" => in_rm = true,
-            _ if in_rm && token.contains('$') && !token.contains(":?") => return true,
-            _ => {}
+    for (text, has_dollar) in &tokens {
+        if text == ";" {
+            at_start = true;
+            in_rm = false;
+        } else if at_start {
+            let assignment = text.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            });
+            if assignment || matches!(text.as_str(), "sudo" | "command" | "time") {
+                continue;
+            }
+            at_start = false;
+            in_rm = matches!(text.as_str(), "rm" | "/bin/rm");
+        } else if in_rm && *has_dollar && !text.contains(":?") {
+            return true;
         }
     }
     false
@@ -789,6 +836,10 @@ mod tests {
         assert!(dangerous_rm_denial(&bash("rm -f \"${D:?}\"/*.rc")).is_none());
         assert!(dangerous_rm_denial(&bash("rm -f /private/tmp/x/a.rc")).is_none());
         assert!(dangerous_rm_denial(&bash("echo $D")).is_none());
+        assert!(dangerous_rm_denial(&bash("echo rm $D")).is_none());
+        assert!(dangerous_rm_denial(&bash("printf 'rm %s' $D")).is_none());
+        assert!(dangerous_rm_denial(&bash("echo \"a; rm $D\"")).is_none());
+        assert!(dangerous_rm_denial(&bash("cd x && rm -f $D/a")).is_some());
         let other = Payload {
             tool: "Edit".to_string(),
             input: json!({ "command": "rm $D" }),
