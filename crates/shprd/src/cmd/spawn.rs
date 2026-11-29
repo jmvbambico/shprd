@@ -358,6 +358,9 @@ pub fn spawn(
     // flight is refused here, before anything is removed.
     // Without a worktree there is nothing of an earlier attempt's to remove: it
     // worked in the repository itself, which a retry must never delete.
+    // The host is asked first: a window that does not answer must leave no
+    // archive, no removed worktree and no half-made attempt behind.
+    let space = agent_space(mux, env)?;
     let replaced = if uses_worktrees(env) {
         replace_previous(mux, env, &state, task, attempt)?
     } else {
@@ -407,7 +410,6 @@ pub fn spawn(
     // with headless agents makes no tab and no space for the task at all. A host
     // that refuses (tuios without the `admin` grant, say) refuses here, before
     // the worktree exists.
-    let space = agent_space(mux, env)?;
     let carried = replaced
         .as_ref()
         .and_then(|earlier| earlier.carried.as_deref());
@@ -1674,7 +1676,18 @@ fn replace_previous(
             task.status
         )));
     }
-    let ref_name = archive::archive_ref_for_attempt(&env.run, &task.id, previous);
+    // A ref an earlier, half-finished restart already wrote is kept, and the new
+    // point goes under a suffix of its own, so a restart never fails for it.
+    let ref_name = if branch_exists {
+        archive::free_attempt_ref(
+            &env.ctx.root,
+            &branch,
+            &archive::archive_ref_for_attempt(&env.run, &task.id, previous),
+        )
+        .map_err(|err| plain_failure(&task.id, "the old attempt's work could not be saved", &err))?
+    } else {
+        archive::archive_ref_for_attempt(&env.run, &task.id, previous)
+    };
     let task_id = Some(task.id.clone());
     // What the new attempt starts from: the branch's last commit, when the
     // attempt made commits of its own that have not landed.
@@ -1761,7 +1774,7 @@ fn replace_previous(
             )
         });
     if branch_exists {
-        archive::archive_to(&env.ctx.root, &branch, &ref_name).map_err(|err| {
+        archive::archive_attempt(&env.ctx.root, &branch, &ref_name).map_err(|err| {
             plain_failure(&task.id, "the old attempt's work could not be saved", &err)
         })?;
         for event in ref_events {
@@ -1943,7 +1956,7 @@ fn plain_failure(task: &str, what: &str, detail: &dyn std::fmt::Display) -> CliE
     CliError::other(anyhow!(
         "Could not start a new attempt of {task}: {what}. \
          Nothing was lost, and the old attempt's commits are kept. \
-         Try Retry again, and if it keeps failing, ask your Assistant to look at it."
+         Try Retry again, and if it keeps failing, check the log shprd printed."
     ))
 }
 
@@ -6392,6 +6405,53 @@ project_dirs = []
                 _ => None,
             })
             .collect()
+    }
+
+    /// A restart that failed after archiving leaves its archive ref behind; the
+    /// next restart keeps it, archives under a suffix and succeeds.
+    #[test]
+    fn a_retry_after_a_half_finished_restart_still_succeeds() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let tip = commit_in(&first.worktree, "retry.txt", "attempt one\n");
+        std::fs::write(first.worktree.join("retry.txt"), "unsaved\n")
+            .unwrap_or_else(|err| panic!("{err}"));
+        fail_review(&ctx, 1);
+        // What the failed restart left: the ref, at a commit the branch lacks.
+        let stray = git_out(
+            scratch.root(),
+            &[
+                "commit-tree",
+                "-m",
+                "stray",
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            ],
+        );
+        git_out(
+            scratch.root(),
+            &["update-ref", "refs/shprd/archive/t1/T1-a1", &stray],
+        );
+
+        let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        let replaced = second
+            .replaced
+            .unwrap_or_else(|| panic!("the retry must name its ref"));
+        assert_eq!(replaced.ref_name, "refs/shprd/archive/t1/T1-a1-2");
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["rev-parse", "refs/shprd/archive/t1/T1-a1"]
+            ),
+            stray
+        );
+        assert_eq!(
+            git_out(scratch.root(), &["rev-parse", &replaced.ref_name]),
+            tip
+        );
     }
 
     /// A failed review sends the attempt back, and the retry has to take over

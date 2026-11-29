@@ -261,3 +261,46 @@ fn restore_falls_back_to_a_legacy_plain_archive() {
     assert_eq!(branch, "shprd/r1/T1");
     assert_eq!(repo.git(&["rev-parse", "shprd/r1/T1"]), legacy);
 }
+
+#[test]
+fn a_retry_keeps_an_unrelated_ref_and_archives_under_a_suffix() {
+    let repo = Repo::new();
+    repo.git(&["branch", "shprd/r1/T1", "main"]);
+    let ref_name = attempt_ref(1);
+    // An earlier half-finished restart left the ref at a commit the branch no
+    // longer descends from.
+    let base = repo.head_sha();
+    let stray = repo.commit_empty("stray");
+    repo.git(&["update-ref", &ref_name, &stray]);
+    repo.git(&["reset", "--hard", &base]);
+    let tip = repo.commit_empty("other");
+    repo.git(&["branch", "-f", "shprd/r1/T1", &tip]);
+
+    let chosen = archive::free_attempt_ref(&repo.path, "shprd/r1/T1", &ref_name)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(chosen, format!("{ref_name}-2"));
+    archive::archive_attempt(&repo.path, "shprd/r1/T1", &chosen)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(repo.git(&["rev-parse", &ref_name]), stray, "kept");
+    assert_eq!(repo.git(&["rev-parse", &chosen]), tip);
+    // Asking again lands on the same suffixed ref.
+    let again = archive::free_attempt_ref(&repo.path, "shprd/r1/T1", &ref_name)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(again, chosen);
+}
+
+#[test]
+fn a_retry_moves_a_ref_that_holds_an_ancestor() {
+    let repo = Repo::new();
+    repo.git(&["branch", "shprd/r1/T1", "main"]);
+    let ref_name = attempt_ref(1);
+    archive::archive_to(&repo.path, "shprd/r1/T1", &ref_name).unwrap_or_else(|err| panic!("{err}"));
+    let tip = repo.commit_empty("later");
+    repo.git(&["branch", "-f", "shprd/r1/T1", &tip]);
+    let chosen = archive::free_attempt_ref(&repo.path, "shprd/r1/T1", &ref_name)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(chosen, ref_name);
+    archive::archive_attempt(&repo.path, "shprd/r1/T1", &chosen)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(repo.git(&["rev-parse", &ref_name]), tip);
+}
