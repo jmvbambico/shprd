@@ -228,9 +228,10 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
   (Cloudflare, ngrok, tunnl.gg, Tailscale) with a password login, and the
   engine's guarantees (ledger, engine-recorded review, integration gate).
 - **Herdr desktop first, then the terminal hosts.** Herdr desktop gets a
-  layout plus thin JS mods. herdr TUI gets a plugin; tuios is planned for a
-  milestone after M12 (the person's decision, 2026-11-28). rex is planned
-  later.
+  layout plus thin JS mods. Among the multiplexer hosts the order is herdr TUI
+  (M12, now), then rex, then tuios last (the maintainer's decision,
+  2026-11-29, replacing the 2026-11-28 note that put tuios right after M12).
+  rex's milestone still waits on rex's public plugin/block API.
 - **One Rust service, many thin UIs.** `shprd serve` holds all logic. The
   desktop mods, the TypeScript web app and the terminal panels are clients; the
   mods hold no logic because Herdr desktop only loads JavaScript mods.
@@ -238,7 +239,7 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
 
 ```
 M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr desktop ─┬─► M11 web + remote ─┐
-                                                                              └─► M12 herdr TUI ────┴─► M13 release ─► (later) rex
+                                                                              └─► M12 herdr TUI ────┴─► M13 release ─► (later) rex ─► (last) tuios
 ```
 
 ### Workspace changes
@@ -531,7 +532,8 @@ Known gaps:
 
 ## M12 · herdr TUI
 
-Herdr TUI only. tuios moves to a later milestone by the person's decision.
+Herdr TUI only. rex is the next multiplexer milestone after this one, and tuios
+comes last (the maintainer's decision, 2026-11-29).
 
 `plugin/herdr-plugin.toml` (actions, panes, events); `shprd-tui` panels that
 mirror the desktop mods as closely as a terminal allows: Tasks+Graph, chat,
@@ -549,10 +551,13 @@ stream.
 Release binaries with the web app embedded, Homebrew tap, install docs per
 host, a clean-machine run on each host, `THIRD_PARTY_NOTICES.md` audit.
 
-### Later: rex
+### Later: rex, then tuios last
 
-A Lua action that opens `shprd-tui` in a block, once rex is public; native
-blocks when rex publishes its block-plugin API.
+rex is the next multiplexer milestone after the herdr TUI (M12) and still waits
+on rex's public plugin/block API: a Lua action that opens `shprd-tui` in a
+block, once rex is public; native blocks when rex publishes its block-plugin
+API. tuios is the last multiplexer milestone, after rex (the maintainer's
+decision, 2026-11-29). M13 (v0.1.0) stays right after M12.
 
 ---
 
