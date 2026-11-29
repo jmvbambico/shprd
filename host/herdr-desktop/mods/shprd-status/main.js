@@ -163,8 +163,8 @@ export default class Status extends View {
   }
 
   /**
-   * The service's one chip: `shprd · up`, or red `shprd · down` (or the reason it
-   * is down). A chat line that could not be sent says so here in red while the
+   * The service's one chip: `shprd · up`, or red `shprd · down` (the reason it is
+   * down is on the board panes and in `shprd status`). A chat line that could not be sent says so here in red while the
    * service is up. Clicking opens shprd's settings; the footer mod is what finds
    * and starts the service.
    */
@@ -172,7 +172,7 @@ export default class Status extends View {
     const problem = shared(SEND_PROBLEM);
     const stuck =
       live && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(activeFolder() ?? "") ? String(problem.text).slice(0, 140) : null;
-    const word = stuck ?? (live ? "shprd · up" : this.failure ?? "shprd · down");
+    const word = stuck ?? (live ? "shprd · up" : "shprd · down");
     return h_flex()
       .id("status-service")
       .flex_none()
