@@ -142,6 +142,14 @@ pub struct Facts {
     /// waits for the person's Accept, as under `ask`. Nothing is refused.
     #[serde(default)]
     pub protected: BTreeSet<String>,
+    /// The live tasks whose branch tip is not the commit their hand-in named: the
+    /// worker committed again after reporting.
+    ///
+    /// Only a task the planner could land is looked at. A worker pane that is
+    /// merely busy (a background shell left running) is not in this set, so it
+    /// does not hold a landing; one that wrote more is.
+    #[serde(default)]
+    pub moved: BTreeSet<String>,
 }
 
 impl Facts {
@@ -396,7 +404,15 @@ fn step_for(
     let nothing_to_merge = task.nothing_to_merge.is_some();
     // Not while its agent has taken the work up again: a landing judges the
     // commit the branch is at, and an agent that is writing produces another.
-    let busy = facts.is_live(&task.id) || matches!(phase, Phase::Working | Phase::Merging);
+    // A task that passed review at the commit it handed in is finished: a pane
+    // that still shows busy (background shells, a monitor) has nothing left to do
+    // and must not hold the land. Only a worker that took the work up again — a
+    // new commit (`moved`) or a new report, which leaves `Passed` — does.
+    let finished = task.status == TaskStatus::Passed
+        && !facts.moved.contains(&task.id)
+        && rules::ready_to_land(task).is_ok();
+    let busy = matches!(phase, Phase::Merging)
+        || (!finished && (facts.is_live(&task.id) || matches!(phase, Phase::Working)));
     // A task already landed is never landed again, whatever its approvals or
     // overrides: `ready_to_land` accepts an accepted failure at any status.
     let landed = matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped);
@@ -1627,12 +1643,38 @@ mod tests {
     }
 
     #[test]
-    fn a_task_whose_agent_took_the_work_up_again_is_not_landed() {
+    fn a_task_whose_agent_committed_after_the_review_is_not_landed() {
         let state = folded(&ready_log("A"));
         let mut facts = Facts::default();
         facts.live.insert("A".to_string());
+        facts.moved.insert("A".to_string());
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
         assert!(steps.is_empty(), "its agent is working again: {steps:?}");
+    }
+
+    #[test]
+    fn a_passed_task_lands_while_its_worker_pane_is_merely_busy() {
+        // Background shells left running after the hand-in keep the pane busy;
+        // the commit is the reviewed one, so nothing is being written.
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.live.insert("A".to_string());
+        let mut phases = phases(&state);
+        phases.insert("A".to_string(), Phase::Working);
+        let steps = plan(&Input {
+            state: &state,
+            phases: &phases,
+            facts: &facts,
+            config: &config(MergePolicy::Auto, 4),
+            review: false,
+        });
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Auto,
+            }]
+        );
     }
 
     #[test]

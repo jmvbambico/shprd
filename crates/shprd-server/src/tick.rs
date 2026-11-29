@@ -527,12 +527,14 @@ impl Worker {
         // runs gets it on the next pass, exactly as the roles and the fallbacks
         // already do.
         let (config, interval) = self.pass_config();
+        let live = self.facts.live(&state);
         let facts = Facts {
             prs: self.state_prs(&state),
-            live: self.facts.live(&state),
+            live: live.clone(),
             local: self.local,
             settled_findings: self.settled_findings(&state),
             protected: self.protected_tasks(&state),
+            moved: self.moved_tasks(&state, &live),
         };
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
@@ -1385,6 +1387,42 @@ impl Worker {
                 let path =
                     shprd_core::review::findings_path(&reviews, &run.run_id, &task.id, attempt);
                 shprd_core::review::settled_mtime(&path).is_some()
+            })
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
+    /// The live tasks ready to land whose branch tip is not the commit their
+    /// hand-in named: the worker wrote again after reporting, so the landing must
+    /// wait for its next hand-in.
+    ///
+    /// Only a live task that could land is read, so a pass runs git for the few
+    /// panes still open at the gate. A tip git cannot read counts as moved: the
+    /// safe answer is to wait.
+    fn moved_tasks(&self, state: &RunState, live: &BTreeSet<String>) -> BTreeSet<String> {
+        state
+            .tasks
+            .values()
+            .filter(|task| {
+                live.contains(&task.id)
+                    && task.status == TaskStatus::Passed
+                    && shprd_core::rules::ready_to_land(task).is_ok()
+            })
+            .filter(|task| {
+                let Some(attempt) = task.latest_attempt() else {
+                    return true;
+                };
+                let Some(reported) = attempt
+                    .report
+                    .as_ref()
+                    .and_then(|report| report.commit.as_deref())
+                else {
+                    return false;
+                };
+                match Git::new(&PathBuf::from(&attempt.worktree)).head_sha() {
+                    Ok(head) => !shprd_core::tick::same_commit(&head, reported),
+                    Err(_) => true,
+                }
             })
             .map(|task| task.id.clone())
             .collect()
