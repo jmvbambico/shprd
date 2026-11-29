@@ -30,6 +30,10 @@ use crate::panes::map_status;
 /// waits for something to happen.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How often a live stream re-reads the pane list, to subscribe to panes that
+/// were created after the stream started.
+const PANE_REFRESH: Duration = Duration::from_secs(1);
+
 /// How long a write to the event socket may take.
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -198,7 +202,8 @@ impl HerdrMux {
     /// the caller should poll instead.
     fn stream_events(&self, timeout: Duration) -> Option<Vec<MuxEvent>> {
         let path = self.socket_path().ok()?;
-        let panes: Vec<String> = self.snapshot().ok()?.panes.into_keys().collect();
+        let baseline = self.snapshot().ok()?;
+        let panes: Vec<String> = baseline.panes.keys().cloned().collect();
         let mut stream = UnixStream::connect(path).ok()?;
         stream.set_write_timeout(Some(STREAM_IO_TIMEOUT)).ok()?;
         stream
@@ -211,9 +216,11 @@ impl HerdrMux {
         let mut line = String::new();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            // After the first event, only drain what already arrived.
+            // After the first event, only drain what already arrived; before
+            // it, wake now and then to look for panes the stream has no
+            // subscription for.
             let wait = if events.is_empty() {
-                remaining
+                remaining.min(PANE_REFRESH)
             } else {
                 remaining.min(Duration::from_millis(20))
             };
@@ -234,7 +241,28 @@ impl HerdrMux {
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                 {
-                    break;
+                    if !events.is_empty() || !acknowledged {
+                        break;
+                    }
+                    // A pane created after the subscription has no status
+                    // subscription: report it like the poll path does and
+                    // end the wait, so the next wait subscribes to it too.
+                    if let Ok(current) = self.snapshot() {
+                        let fresh: Vec<MuxEvent> = current
+                            .changes_from(&baseline)
+                            .into_iter()
+                            .filter(|event| match event {
+                                MuxEvent::AgentState { pane, .. } => {
+                                    !baseline.panes.contains_key(pane.as_str())
+                                }
+                                _ => false,
+                            })
+                            .collect();
+                        if !fresh.is_empty() {
+                            events = fresh;
+                            break;
+                        }
+                    }
                 }
                 Err(_) => break,
             }
@@ -402,7 +430,8 @@ mod tests {
                 for line in lines {
                     let _ = writeln!(stream, "{line}");
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                // Hold the stream open like herdr does.
+                std::thread::sleep(Duration::from_secs(4));
             }
         });
         let mux = HerdrMux::with_bin(&bin).with_environment(&socket, dir.path());
@@ -452,6 +481,33 @@ mod tests {
         assert!(events.is_empty());
         assert!(fake.seen_request.try_recv().is_err());
         assert!(fake.mux.seen().is_some(), "the poll path took a baseline");
+    }
+
+    #[test]
+    fn a_pane_created_during_a_wait_is_reported_so_it_gets_subscribed() {
+        let fake = fake(&[ACK]);
+        fake.mux.set_detected_for_test(detected(true));
+        let fixture = fake.dir.path().join("snapshot.json");
+        let mut value: Value = serde_json::from_str(SNAPSHOT).unwrap();
+        let panes = value["result"]["snapshot"]["panes"].as_array_mut().unwrap();
+        let mut added = panes[0].clone();
+        added["pane_id"] = Value::String("w9:p9".into());
+        added["agent_status"] = Value::String("working".into());
+        panes.push(added);
+        let changed = value.to_string();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2000));
+            std::fs::write(fixture, changed).unwrap();
+        });
+        let events = fake.mux.poll_events(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            events,
+            vec![MuxEvent::AgentState {
+                pane: PaneId::new("w9:p9"),
+                state: AgentState::Working,
+            }]
+        );
     }
 
     #[test]
