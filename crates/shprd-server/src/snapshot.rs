@@ -180,8 +180,8 @@ pub(crate) fn settle_integration_pr(
     forge: &dyn shprd_git::forge::Forge,
 ) {
     type Key = (std::path::PathBuf, String, String);
-    static CACHE: std::sync::Mutex<Vec<(Key, std::time::Instant, PrVerdict, Option<String>)>> =
-        std::sync::Mutex::new(Vec::new());
+    type Entry = (Key, std::time::Instant, PrVerdict, Option<String>);
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
     let Some(pr) = snapshot.integration_pr.as_mut() else {
         return;
     };
