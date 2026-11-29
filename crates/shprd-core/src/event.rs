@@ -714,6 +714,14 @@ pub enum EventKind {
         /// was lost. Defaulted so a log written before it existed still folds.
         #[serde(default)]
         reason: Option<String>,
+        /// The model the new agent runs on, `None` when it has none configured.
+        ///
+        /// The attempt takes this in place of the outgoing agent's model, so a
+        /// later vendor check reads the agent that wrote the commits, not the
+        /// one that handed over. Defaulted so a log written before it existed
+        /// still folds.
+        #[serde(default)]
+        to_model: Option<String>,
     },
     /// Something needs a human decision.
     Escalated {
@@ -1243,6 +1251,7 @@ mod tests {
                 reset_at_ms: Some(1_700_000_000_000),
             },
             EventKind::HandedOff {
+                to_model: None,
                 task: "M1.1".to_string(),
                 from_agent: "claude".to_string(),
                 to_agent: "codex".to_string(),

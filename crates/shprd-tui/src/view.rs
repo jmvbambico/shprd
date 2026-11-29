@@ -190,6 +190,9 @@ pub struct View {
     pub needs: Vec<NeedDto>,
     /// Every ask still waiting, oldest first.
     pub asks: Vec<AskDto>,
+    /// The protected paths each task waiting on Accept changed without
+    /// declaring them, by task id (`GET /api/tasks/{id}/changes`).
+    pub protected: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// The mutable side of the fold: the view, and what it has already fetched.
@@ -230,6 +233,26 @@ impl ViewModel {
         self.view.needs = snapshot.needs.clone();
         self.view.asks = snapshot.asks.clone();
         self.fold_rows(&snapshot);
+        // A flag belongs to a task still waiting on Accept; the feed re-reads it
+        // after every snapshot.
+        let view = &mut self.view;
+        let groups = &view.groups;
+        view.protected.retain(|id, _| {
+            groups.iter().flat_map(|group| &group.tasks).any(|task| {
+                &task.id == id && task.for_you && task.status == DerivedStatusDto::Ready
+            })
+        });
+    }
+
+    /// Folds one task's changes in: the protected paths its Accept will flag.
+    pub fn changes(&mut self, changes: &shprd_api::dto::TaskChangesDto) {
+        if changes.protected.is_empty() {
+            self.view.protected.remove(&changes.task);
+        } else {
+            self.view
+                .protected
+                .insert(changes.task.clone(), changes.protected.clone());
+        }
     }
 
     /// Folds the socket's hello in: the log's sequence where the service is now.
@@ -662,6 +685,7 @@ mod tests {
             branch: "integration/m12".to_owned(),
             landed: 3,
             url: None,
+            head: None,
         });
         model.snapshot(snapshot, at(1_000));
         let counts = model.view().counts;

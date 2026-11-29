@@ -991,7 +991,12 @@ impl RunState {
                 info.dry_until_ms = None;
                 info.dry_reason = None;
             }
-            EventKind::HandedOff { task, to_agent, .. } => {
+            EventKind::HandedOff {
+                task,
+                to_agent,
+                to_model,
+                ..
+            } => {
                 if let Some(entry) = self.tasks.get_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
@@ -1001,6 +1006,7 @@ impl RunState {
                         current.stopped = false;
                         entry.status = TaskStatus::Working;
                     }
+                    current.model = to_model.clone();
                 }
             }
             EventKind::Nudged {

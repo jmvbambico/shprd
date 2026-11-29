@@ -2627,6 +2627,7 @@ project_dirs = []
         })
         .unwrap_or_else(|err| panic!("{err}"));
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -2764,6 +2765,7 @@ project_dirs = []
         })
         .unwrap_or_else(|err| panic!("{err}"));
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -2935,6 +2937,7 @@ project_dirs = []
 
         // A human carries the hand-off out by hand: same attempt, new worker.
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -3035,6 +3038,7 @@ project_dirs = []
         })
         .unwrap_or_else(|err| panic!("{err}"));
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -3079,6 +3083,7 @@ project_dirs = []
             dealt(
                 seq,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "T1".to_string(),
                     from_agent: "sh".to_string(),
                     to_agent: "pi".to_string(),
@@ -3189,6 +3194,7 @@ project_dirs = []
             dealt(
                 seq,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "T1".to_string(),
                     from_agent: "sh".to_string(),
                     to_agent: "sh".to_string(),
@@ -3261,6 +3267,7 @@ project_dirs = []
             dealt(
                 seq,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "T1".to_string(),
                     from_agent: "sh".to_string(),
                     to_agent: "sh".to_string(),

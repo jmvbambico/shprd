@@ -875,6 +875,7 @@ mod tests {
     #[test]
     fn only_a_recorded_exit_confirms_a_stop() {
         let exit = EventKind::HandedOff {
+            to_model: None,
             task: String::from("A"),
             from_agent: String::from("claude"),
             to_agent: String::from("claude"),

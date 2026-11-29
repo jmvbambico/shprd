@@ -267,6 +267,7 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                                 <span className="task-row-says">
                                   {group.integration.landed} {group.integration.landed === 1 ? "task" : "tasks"} landed on{" "}
                                   {group.integration.branch}
+                                  {group.integration.head ? ` · checked at ${group.integration.head.slice(0, 7)}` : ""}
                                 </span>
                               </span>
                             </span>

@@ -428,6 +428,7 @@ pub fn handoff(
         to_agent: to.agent.clone(),
         checkpoint: "<pending>".to_string(),
         reason: Some(req.reason.clone()),
+        to_model: to.model.clone(),
     };
     match &reopen {
         None => env.ctx.check(&handed_off)?,
@@ -629,6 +630,7 @@ pub fn handoff(
         to_agent: to.agent.clone(),
         checkpoint: checkpoint.clone(),
         reason: Some(req.reason.clone()),
+        to_model: to.model.clone(),
     };
     if let Some(reopen) = reopen
         && let Err(err) = env.ctx.commit(reopen)

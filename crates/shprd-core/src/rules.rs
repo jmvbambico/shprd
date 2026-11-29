@@ -3657,6 +3657,7 @@ mod tests {
             ev(
                 4,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "a".to_string(),
                     from_agent: "agent-1".to_string(),
                     to_agent: "agent-2".to_string(),
@@ -4563,6 +4564,7 @@ mod tests {
                 note: None,
             },
             EventKind::HandedOff {
+                to_model: None,
                 task: "a".to_string(),
                 from_agent: "agent-1".to_string(),
                 to_agent: "agent-2".to_string(),

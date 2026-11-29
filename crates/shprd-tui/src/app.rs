@@ -134,7 +134,7 @@ mod tests {
         };
         app.view.now_ms = 3_000;
         let text = dump(&app);
-        for title in ["Tasks", "Chat", "Asks", "Settings"] {
+        for title in ["Tasks", "Chat", "Needs you", "Settings"] {
             assert!(text.contains(title), "{title} missing");
         }
         assert!(text.contains("service away"), "{text}");
@@ -198,6 +198,63 @@ mod tests {
             text.contains("the count badge overflows its row at ten"),
             "{text}"
         );
+    }
+
+    fn needs_you_text(snapshot: SnapshotDto, protected: Option<&str>) -> String {
+        let mut model = crate::view::ViewModel::new();
+        model.snapshot(snapshot, 1_000);
+        if let Some(path) = protected {
+            model.changes(&shprd_api::dto::TaskChangesDto {
+                task: "T2".into(),
+                base: "integration/m1".into(),
+                branch: "shprd/T2".into(),
+                merge_base: "abc".into(),
+                commit_count: 1,
+                commits: vec![],
+                files: vec![],
+                added: 1,
+                deleted: 0,
+                protected: vec![path.into()],
+            });
+        }
+        let mut app = App::new();
+        app.view = model.view().clone();
+        app.select(2);
+        dump(&app)
+    }
+
+    #[test]
+    fn needs_you_lists_asks_and_accept_and_flags_a_protected_path() {
+        let text = needs_you_text(board(), Some("AGENTS.md"));
+        for part in [
+            "Needs you",
+            "permission: May I run cargo test?",
+            "allow / deny",
+            "Accept: Tab strip",
+            "Touches protected paths: AGENTS.md",
+        ] {
+            assert!(text.contains(part), "{part} missing from:\n{text}");
+        }
+        let plain = needs_you_text(board(), None);
+        assert!(plain.contains("Accept: Tab strip"), "{plain}");
+        assert!(!plain.contains("protected"), "{plain}");
+    }
+
+    #[test]
+    fn needs_you_leaves_out_what_is_not_the_persons() {
+        let mut snapshot = board();
+        for task in &mut snapshot.tasks {
+            task.derived.for_you = false;
+        }
+        for need in &mut snapshot.needs {
+            need.for_you = false;
+        }
+        snapshot.asks.clear();
+        let text = needs_you_text(snapshot, Some("AGENTS.md"));
+        assert!(text.contains("nothing is waiting for you"), "{text}");
+        assert!(!text.contains("Accept"), "{text}");
+        assert!(!text.contains("count badge"), "{text}");
+        assert!(!text.contains("protected"), "{text}");
     }
 
     #[test]

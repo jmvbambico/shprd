@@ -68,6 +68,7 @@ fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
                 }
             }
             FeedEvent::Snapshot(snapshot) => model.snapshot(*snapshot, now_ms()),
+            FeedEvent::Changes(changes) => model.changes(&changes),
             FeedEvent::Gone { reason } => model.away(reason, now_ms()),
         }
     }
