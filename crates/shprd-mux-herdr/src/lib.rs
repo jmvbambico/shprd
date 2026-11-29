@@ -31,11 +31,12 @@
 //! takes an argv and this adapter quotes it element by element before handing it
 //! to the pane, so a branch name or a title is never re-parsed as shell syntax.
 //!
-//! Events come from [`shprd_mux::Host::subscribe`], which polls
-//! `herdr api snapshot` and diffs it: herdr 0.9.5 exposes `events.subscribe` and
-//! `events.wait` on the socket but nothing on the CLI, so events produced while
-//! nobody was polling are lost and [`shprd_mux::Capabilities::resumable_events`]
-//! is `false`.
+//! Events come from [`shprd_mux::Host::subscribe`]: herdr's socket
+//! `events.subscribe` when the connect probe saw it, otherwise (or when the
+//! socket is missing) a poll of `herdr api snapshot` diffed between calls.
+//! Events produced between two waits are lost either way, so
+//! [`shprd_mux::Capabilities::resumable_events`] is `false`. Agent output stays
+//! on `pane.read` polling.
 //!
 //! # Spaces, and tuios
 //!
