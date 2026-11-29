@@ -239,6 +239,15 @@ fn repo_with_a_run() -> (TempDir, TempDir, TempDir) {
     let repo = TempDir::new().expect("repo dir");
     let state = TempDir::new().expect("state dir");
     let home = TempDir::new().expect("home dir");
+    // The disk floor reads the real disk; a floor of 0 never holds, so no
+    // test here depends on how much space the host has left.
+    let config = home.path().join(".config").join("shprd");
+    fs::create_dir_all(&config).expect("the settings dir");
+    fs::write(
+        config.join("settings.toml"),
+        "version = 1\n\n[tasks]\nmin_free_gb = 0\n",
+    )
+    .expect("write the settings");
     let mut start = Command::new(BIN);
     isolate(&mut start, state.path());
     let started = start
