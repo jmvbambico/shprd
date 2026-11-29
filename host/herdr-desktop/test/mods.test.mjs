@@ -881,7 +881,12 @@ test("the card shows the task the panel picked", () => {
   const head = acceptHead(boardTask("T2"));
   assert.equal(head.id, "T2");
   assert.equal(head.word, "needs you");
-  assert.equal(head.tone, "red", "the engine wants the person, so the header says so");
+  assert.equal(head.tone, "amber", "the engine wants the person, so the header says so in the waiting colour");
+  // The tone is the one status table's, so a failed task waiting on a decision
+  // reads amber here too rather than a red of its own.
+  assert.equal(acceptHead({ ...boardTask("T2"), status: "failed" }).tone, "amber");
+  assert.equal(acceptHead(boardTask("T5")).tone, "amber", "working is amber in the one table too");
+  assert.equal(acceptHead(boardTask("T1")).tone, "dim", "a done task's glyph is dim, its colour token green");
   assert.match(head.question, /^Accept T2\?$/);
 });
 

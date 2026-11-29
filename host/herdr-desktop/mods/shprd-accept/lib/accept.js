@@ -24,6 +24,7 @@
 // every mod folder that uses it. Edit the source, never a copy.
 
 import { attempt, cut, rowActions, taskById } from "./board.js";
+import { STATUS } from "./tokens.js";
 import { agentsOfTask } from "./tree.js";
 
 /** How much of an agent's summary a card shows before the rest folds away. */
@@ -355,7 +356,8 @@ export function whereNow(task) {
  * The card's header: the task's reference, its title and the word for it.
  *
  * It is the same shape as a board row so the drill-in reads as the row grown
- * bigger; the caller draws the glyph.
+ * bigger; the caller draws the glyph. The tone comes from the one status table
+ * in `tokens.js`, so the head cannot draw a word in a colour of its own.
  */
 export function head(task) {
   if (!task) return { id: null, title: "", word: "", tone: "dim", question: WORDS.title };
@@ -364,7 +366,7 @@ export function head(task) {
     id: task.id,
     title: task.title ?? "",
     word: task.pending?.label ?? (derived.status ?? "").replace(/_/g, " "),
-    tone: derived.status === "ready" ? "green" : derived.status === "needs_you" ? "red" : "dim",
+    tone: STATUS[derived.status]?.tone ?? "dim",
     question: WORDS.question(task.id),
   };
 }
