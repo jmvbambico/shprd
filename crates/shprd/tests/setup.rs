@@ -1,4 +1,5 @@
 //! `shprd setup` against a private HOME and a fake `herdr`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
