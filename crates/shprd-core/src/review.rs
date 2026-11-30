@@ -192,6 +192,13 @@ pub fn findings_path(reviews: &Path, run: &str, task: &str, attempt: u32) -> Pat
     packet_dir(reviews, run, task, attempt).join("findings.json")
 }
 
+/// How long an unreadable findings file may stand before it is escalated.
+///
+/// The watchdog asks the reviewer once to rewrite the file; this is the time it
+/// is given. The service's own pass, which cannot message the reviewer, waits
+/// the same time, so neither escalates a file the reviewer is still fixing.
+pub const REWRITE_GRACE: Duration = Duration::from_secs(180);
+
 /// What a human is asked to do about a reviewer's unreadable findings file.
 pub const INVALID_FINDINGS_ACTION: &str = "read the packet and decide the review by hand";
 

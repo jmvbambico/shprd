@@ -2407,6 +2407,19 @@ impl Worker {
         let findings = match shprd_core::review::parse_findings(&bytes, &path) {
             Ok(findings) => findings,
             Err(err) => {
+                // The watchdog asks the reviewer to rewrite the file; this pass
+                // cannot, so it waits out the same grace before it escalates.
+                let age = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok());
+                if age.is_some_and(|age| age < shprd_core::review::REWRITE_GRACE) {
+                    return Ok(StepReport::done(
+                        &step,
+                        format!("{task}: waiting for the reviewer to rewrite its findings"),
+                        None,
+                    ));
+                }
                 let seq = self.escalate_invalid_findings(state, task, &err.to_string())?;
                 return Ok(StepReport::done(
                     &step,
@@ -2503,9 +2516,10 @@ impl Worker {
         reason: &str,
     ) -> Result<Option<u64>, String> {
         let marker = shprd_core::review::invalid_findings_prefix(task);
-        let already = state.escalations.iter().any(|escalation| {
-            escalation.task.as_deref() == Some(task) && escalation.body.starts_with(&marker)
-        });
+        let already = state
+            .tasks
+            .get(task)
+            .is_some_and(|found| shprd_core::tick::invalid_findings_escalated(state, found));
         if already {
             return Ok(None);
         }

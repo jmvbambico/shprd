@@ -725,15 +725,25 @@ pub fn awaiting_verdict(task: &Task) -> Option<u32> {
     (!attempt.reviews.is_empty() && !decided).then_some(attempt.n)
 }
 
-/// Whether an unreadable findings file for this task was already escalated.
+/// Whether an unreadable findings file for this task's current review was
+/// already escalated.
 ///
 /// The escalation is the record that a person has been told; the recovery is
 /// theirs — they read the packet, or run `shprd agent review-verdict` once the
-/// reviewer has rewritten a valid file.
-fn invalid_findings_escalated(state: &RunState, task: &Task) -> bool {
+/// reviewer has rewritten a valid file. Only an escalation recorded after the
+/// latest review request counts: `review --again` starts a new review, and its
+/// findings must be read even though an earlier review of the same attempt was
+/// escalated.
+pub fn invalid_findings_escalated(state: &RunState, task: &Task) -> bool {
     let marker = crate::review::invalid_findings_prefix(&task.id);
+    let since = task
+        .latest_attempt()
+        .and_then(|attempt| attempt.reviews.last())
+        .map_or(0, |request| request.seq);
     state.escalations.iter().any(|escalation| {
-        escalation.task.as_deref() == Some(task.id.as_str()) && escalation.body.starts_with(&marker)
+        escalation.seq > since
+            && escalation.task.as_deref() == Some(task.id.as_str())
+            && escalation.body.starts_with(&marker)
     })
 }
 
