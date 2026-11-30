@@ -8519,6 +8519,59 @@ off = ["--no-fast"]
         }
     }
 
+    /// A task sent back for a failed CI check hands the new worker the check's
+    /// name, its run link and the failing log lines, whole.
+    #[test]
+    fn a_new_attempts_brief_carries_the_failed_ci_check_and_its_log() {
+        let skills = Vec::new();
+        let mut plan = task_sent_back();
+        let log: String = (0..40)
+            .map(|n| format!("test line {n} FAILED: boom\n"))
+            .collect();
+        plan.attempts[0].gates[0] = GateResult {
+            gate: shprd_core::rules::CI_FAILED_GATE.to_string(),
+            passed: false,
+            findings: vec![shprd_git::land::ci_finding(
+                "test (macos)",
+                Some("https://github.com/o/r/actions/runs/9"),
+                &log,
+            )],
+            source: None,
+            seq: 7,
+        };
+        let text = render_brief(&BriefInput {
+            task: &plan,
+            run: "m4",
+            attempt: 2,
+            agent: "claude",
+            model: None,
+            branch: "shprd/m4/M4.4",
+            worktree: "/wt/m4/M4.4",
+            skills: &skills,
+            gates: &[],
+            archive: None,
+            prompt: None,
+            ask: AskRoute::Hook,
+            proof: true,
+            settings: None,
+            role: None,
+            warnings: &[],
+            program_line: None,
+        });
+        for needle in [
+            "gate `ci` failed",
+            "CI check `test (macos)` failed",
+            "https://github.com/o/r/actions/runs/9",
+            "test line 0 FAILED: boom",
+            "test line 39 FAILED: boom",
+        ] {
+            assert!(
+                text.contains(needle),
+                "brief is missing {needle:?}:\n{text}"
+            );
+        }
+    }
+
     /// A first attempt has nothing to answer, and a passing gate sends nothing
     /// back: the section appears only after a failed gate.
     #[test]
