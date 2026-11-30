@@ -68,7 +68,7 @@ impl Fake {
         let script = self.dir.path().join("fake_hc.py");
         std::fs::write(&script, include_str!("fake_hc.py")).expect("writes the fake");
         let text = format!(
-            "#!/bin/sh\nFAKE_HC_DIR='{}' exec python3 '{}' \"$@\"\n",
+            "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\nFAKE_HC_DIR='{}' exec python3 '{}' \"$@\"\n",
             self.dir.path().display(),
             script.display()
         );
@@ -82,6 +82,7 @@ impl Fake {
             permissions.set_mode(0o755);
             std::fs::set_permissions(&wrapper, permissions).expect("makes it executable");
         }
+        warm(&wrapper);
         wrapper.to_string_lossy().into_owned()
     }
 
@@ -132,6 +133,37 @@ impl Fake {
     /// One path inside the fake's folder.
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
+    }
+}
+
+/// Runs a freshly written script until the kernel lets it start.
+///
+/// On Linux, `execve` of a file that some process still holds open for writing
+/// fails with `ETXTBSY` ("text file busy"). The tests write a script and spawn
+/// it at once while other test threads fork, and a forked child holds the
+/// script's write descriptor until it execs. The host reads that spawn failure
+/// as "no window" or "no core", so a test failed now and then. The script
+/// answers `--warm` with nothing and writes no log, so waiting here changes no
+/// behaviour the tests read back.
+pub fn warm(script: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match std::process::Command::new(script)
+            .arg("--warm")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(_) => return,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!(
+                "the fake script {} never started: {error}",
+                script.display()
+            ),
+        }
     }
 }
 
