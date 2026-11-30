@@ -229,8 +229,31 @@ export function newestFirst(a, b) {
 /** Done rows a group shows before "Show N more" (Shepherdr `DONE_SHOWN`). */
 export const DONE_SHOWN = 5;
 
-/** The words a filter chip may name, besides "all". */
-export const FILTER_PRIMARY = ["needs_you", "working", "ready"];
+/** The filter row, in order: `all`, then the five buckets every task falls under exactly one of. */
+export const FILTERS = [
+  { key: "all", word: "All" },
+  { key: "decision", word: "Needs decision" },
+  { key: "working", word: "Working" },
+  { key: "merging", word: "Merging" },
+  { key: "queued", word: "Queued" },
+  { key: "done", word: "Done" },
+];
+
+/**
+ * The filter bucket one task falls under:
+ * - needs_you (including a failure waiting on the coordinator) and ready -> `decision`,
+ *   except a ready task the engine is landing now (a pending "Merging…") -> `merging`;
+ * - working -> `working`; merging -> `merging`;
+ * - queued, scheduled, to do (and any word this build does not know) -> `queued`;
+ * - done -> `done`.
+ */
+export function taskBucket(task) {
+  const word = task?.derived?.status;
+  if (word === "ready") return /^merg/i.test(task?.pending?.label ?? "") ? "merging" : "decision";
+  if (word === "needs_you") return "decision";
+  if (word === "working" || word === "merging" || word === "done") return word;
+  return "queued";
+}
 
 /**
  * Whether every word of `query` is somewhere in one of `fields`.
@@ -268,17 +291,17 @@ export function etaMinutes(task) {
 }
 
 /**
- * The filter row's chips over the live tasks: `{key, word, count}` for each word
- * a task is in, split into the chips drawn (Needs you, Working, Ready, when they
- * have rows) and the ones that go under "More".
+ * The filter row's chips over the live tasks: `{key, word, count}` for All and
+ * the five buckets (see [`taskBucket`]), always all six; `count` is 0 for All.
  */
 export function filterChips(state) {
-  const rows = statusCounts(state);
-  const chip = (r) => ({ key: r.status, word: r.word, count: r.count });
-  return {
-    primary: FILTER_PRIMARY.map((k) => rows.find((r) => r.status === k)).filter(Boolean).map(chip),
-    more: rows.filter((r) => !FILTER_PRIMARY.includes(r.status)).map(chip),
-  };
+  const tally = new Map();
+  for (const task of state?.tasks ?? []) {
+    if (!isLive(task)) continue;
+    const key = taskBucket(task);
+    tally.set(key, (tally.get(key) ?? 0) + 1);
+  }
+  return FILTERS.map((f) => ({ key: f.key, word: f.word, count: f.key === "all" ? 0 : (tally.get(f.key) ?? 0) }));
 }
 
 /** The ways the Tasks list can be grouped (the header's Group by menu). */
@@ -306,7 +329,7 @@ export function groupMode(value) {
  *   Old leftovers (see [`staleIds`]) leave every grouping for one folded "Older"
  *   group at the bottom (`stale: true`, `ids`: what a "Clear old tasks" drops),
  *   open with `olderOpen`; inside a word the newest task is on top.
- * - a status word: that word's tasks, flat, under no heading.
+ * - a filter key (see [`FILTERS`]): that bucket's tasks, flat, under no heading.
  * - a query: every finding, Done included, all shown, headings not folding.
  *
  * `shut` is the set of folded heading keys. A group is
@@ -352,9 +375,10 @@ export function listView(
       ...extra,
     };
   };
-  if (filter !== "all" && STATUS[filter]) {
-    const tasks = live.filter((t) => word(t) === filter);
-    return { groups: tasks.length === 0 ? [] : [make(`flat-${filter}`, STATUS[filter].word, tasks, { flat: true })], doneLine: null };
+  const chip = FILTERS.find((f) => f.key === filter);
+  if (filter !== "all" && chip) {
+    const tasks = byRank(live.filter((t) => taskBucket(t) === filter));
+    return { groups: tasks.length === 0 ? [] : [make(`flat-${filter}`, chip.word, tasks, { flat: true })], doneLine: null };
   }
   const groups = [];
   // Old leftovers (stale open tasks and what waits on them) leave the groups and

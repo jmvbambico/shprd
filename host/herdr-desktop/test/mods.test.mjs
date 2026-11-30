@@ -68,6 +68,7 @@ import {
   counts,
   etaMinutes,
   filterChips,
+  taskBucket,
   found,
   lastFailure,
   listView,
@@ -1326,14 +1327,22 @@ test("a search finds Done tasks too, all shown", () => {
 });
 
 test("a status filter is that word's tasks, flat; the chips count what is there", () => {
-  const view = listView(STATE, { filter: "ready" });
+  const view = listView(STATE, { filter: "decision" });
   assert.equal(view.groups.length, 1);
   assert.equal(view.groups[0].flat, true);
-  assert.deepEqual(view.groups[0].tasks.map((t) => t.id), ["T2"]);
+  assert.deepEqual(view.groups[0].tasks.map((t) => t.id).sort(), ["T2", "T3"]);
   const chips = filterChips(STATE);
-  assert.deepEqual(chips.primary.map((c) => c.key), ["needs_you", "working", "ready"]);
-  assert.equal(chips.more.some((c) => c.key === "done"), true);
-  assert.equal(chips.primary.find((c) => c.key === "ready").count, 1);
+  assert.deepEqual(chips.map((c) => c.word), ["All", "Needs decision", "Working", "Merging", "Queued", "Done"]);
+  const live = STATE.tasks.filter((t) => t.derived.status !== undefined);
+  assert.equal(chips.slice(1).reduce((n, c) => n + c.count, 0) >= 1, true);
+  for (const c of chips.slice(1)) {
+    assert.equal(listView(STATE, { filter: c.key }).groups.flatMap((g) => g.tasks).length, c.count, c.key);
+  }
+  assert.equal(taskBucket({ derived: { status: "ready" } }), "decision");
+  assert.equal(taskBucket({ derived: { status: "ready" }, pending: { label: "Merging…" } }), "merging");
+  assert.equal(taskBucket({ derived: { status: "needs_you" } }), "decision");
+  for (const w of ["to_do", "scheduled", "queued"]) assert.equal(taskBucket({ derived: { status: w } }), "queued");
+  assert.ok(live.length > 0);
 });
 
 test("minutes left show only when the service reports them", () => {

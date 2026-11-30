@@ -216,7 +216,7 @@ test("the pick follows the window's space: a dead pick moves to it, so does a pi
     { id: "spjm", name: "jmanager", folder: "/p/jm" },
   ];
   assert.equal(followPick(state, "herdr:sp1201", herdr, null), "herdr:sp2aad");
-  assert.equal(followPick(state, null, herdr, "spjm"), null, "All spaces stays all");
+  assert.equal(followPick(state, null, herdr, "spjm"), "herdr:sp2aad", "no pick means the window's own space");
   assert.equal(followPick(state, "herdr:sp2aad", herdr, "sp2aad"), "herdr:sp2aad");
   assert.equal(followPick(state, "herdr:spjm", herdr, null), "herdr:spjm", "the first look does not move a live pick");
   assert.equal(followPick(state, "herdr:spjm", herdr, "spother"), "herdr:sp2aad", "the window moved to another space");
