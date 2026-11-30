@@ -248,6 +248,10 @@ impl Forge for SharedFake {
         self.with(|forge| forge.failure_log(number, check))
     }
 
+    fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        self.with(|forge| forge.failure_link(number, check))
+    }
+
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
         self.with(|forge| forge.close(number, comment))
     }
