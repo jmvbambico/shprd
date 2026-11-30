@@ -2407,6 +2407,19 @@ impl Worker {
         let findings = match shprd_core::review::parse_findings(&bytes, &path) {
             Ok(findings) => findings,
             Err(err) => {
+                // The watchdog asks the reviewer to rewrite the file; this pass
+                // cannot, so it waits out the same grace before it escalates.
+                // The grace runs from when this service first saw the bad
+                // file, not from its mtime: an old file would otherwise be
+                // escalated before the watchdog ever asked.
+                let age = bad_findings_age(&path);
+                if age < shprd_core::review::REWRITE_GRACE {
+                    return Ok(StepReport::done(
+                        &step,
+                        format!("{task}: waiting for the reviewer to rewrite its findings"),
+                        None,
+                    ));
+                }
                 let seq = self.escalate_invalid_findings(state, task, &err.to_string())?;
                 return Ok(StepReport::done(
                     &step,
@@ -2503,9 +2516,10 @@ impl Worker {
         reason: &str,
     ) -> Result<Option<u64>, String> {
         let marker = shprd_core::review::invalid_findings_prefix(task);
-        let already = state.escalations.iter().any(|escalation| {
-            escalation.task.as_deref() == Some(task) && escalation.body.starts_with(&marker)
-        });
+        let already = state
+            .tasks
+            .get(task)
+            .is_some_and(|found| shprd_core::tick::invalid_findings_escalated(state, found));
         if already {
             return Ok(None);
         }
@@ -3734,5 +3748,43 @@ mod diverged_tests {
         state.dismissed_needs.insert(5);
         state.retired_needs.insert(5);
         assert_eq!(diverged_events("main", &kept(), &state).len(), 1);
+    }
+}
+
+/// First sighting of each unreadable findings file, by path and mtime.
+type BadSeen = std::sync::Mutex<BTreeMap<PathBuf, (std::time::SystemTime, std::time::Instant)>>;
+
+fn bad_seen() -> &'static BadSeen {
+    static SEEN: std::sync::OnceLock<BadSeen> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// How long this service has seen `path` unreadable at its current mtime.
+///
+/// A rewritten file (new mtime) starts the wait again.
+fn bad_findings_age(path: &Path) -> std::time::Duration {
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let Ok(mut seen) = bad_seen().lock() else {
+        return std::time::Duration::ZERO;
+    };
+    let entry = seen
+        .entry(path.to_path_buf())
+        .or_insert_with(|| (modified, std::time::Instant::now()));
+    if entry.0 != modified {
+        *entry = (modified, std::time::Instant::now());
+    }
+    entry.1.elapsed()
+}
+
+/// Pretends the service first saw `path`'s bad findings `by` ago (tests only).
+#[doc(hidden)]
+pub fn backdate_bad_findings(path: &Path, by: std::time::Duration) {
+    if let Ok(mut seen) = bad_seen().lock()
+        && let Some(entry) = seen.get_mut(path)
+        && let Some(earlier) = entry.1.checked_sub(by)
+    {
+        entry.1 = earlier;
     }
 }

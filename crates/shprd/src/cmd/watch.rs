@@ -259,6 +259,12 @@ pub struct Watcher {
     /// A reviewer's bad file is one escalation, not one per tick: the mark is
     /// cleared by a rewrite, which is the reviewer's second chance.
     rejected: BTreeMap<PathBuf, SystemTime>,
+    /// Per review request: the mtime of the unreadable `findings.json` the
+    /// reviewer was asked to rewrite.
+    ///
+    /// The reviewer is asked once. A file rewritten and still unreadable, or one
+    /// left untouched past [`shprd_core::review::REWRITE_GRACE`], is escalated.
+    rewrite_asked: BTreeMap<(PathBuf, u64), SystemTime>,
     /// Per reviewer tab: the last lines its pane showed.
     ///
     /// A pane that is gone cannot be read, so the output a crash card quotes is
@@ -284,6 +290,7 @@ impl Watcher {
             cooldowns: BTreeMap::new(),
             policy,
             rejected: BTreeMap::new(),
+            rewrite_asked: BTreeMap::new(),
             reviewer_tails: BTreeMap::new(),
             orchestrator_blocked_since: None,
             orchestrator_escalated: false,
@@ -366,14 +373,38 @@ impl Watcher {
                 // body begins with the marker the service's own pass compares, so
                 // `watch` and `serve` cannot each escalate the same file.
                 let marker = shprd_core::review::invalid_findings_prefix(&task.id);
-                if state.escalations.iter().any(|escalation| {
-                    escalation.task.as_deref() == Some(task.id.as_str())
-                        && escalation.body.starts_with(&marker)
-                }) {
+                if shprd_core::tick::invalid_findings_escalated(state, task) {
                     continue;
                 }
                 if self.rejected.get(&path) == Some(&modified) {
                     continue;
+                }
+                // The reviewer gets one chance to fix its own file before a
+                // person is told: it is still open and knows what it wrote.
+                let request = task
+                    .latest_attempt()
+                    .and_then(|found| found.reviews.last())
+                    .map_or(0, |request| request.seq);
+                let key = (path.clone(), request);
+                match self.rewrite_asked.get(&key) {
+                    None => {
+                        if ask_rewrite(mux, env, (&task.id, attempt), &err.to_string()) {
+                            self.rewrite_asked.insert(key, modified);
+                            lines.push(format!(
+                                "asked {}'s reviewer to rewrite findings.json",
+                                task.id
+                            ));
+                            continue;
+                        }
+                    }
+                    Some(asked) => {
+                        let waited = modified
+                            .elapsed()
+                            .is_ok_and(|age| age >= shprd_core::review::REWRITE_GRACE);
+                        if *asked == modified && !waited {
+                            continue;
+                        }
+                    }
                 }
                 self.rejected.insert(path, modified);
                 env.ctx.commit(EventKind::Escalated {
@@ -1199,6 +1230,32 @@ fn reviews_dir(env: &SpawnEnv<'_>) -> Option<PathBuf> {
 /// same file and must trust it at the same age.
 pub(crate) fn settled_mtime(path: &Path) -> Option<SystemTime> {
     shprd_core::review::settled_mtime(path)
+}
+
+/// Tells a reviewer its `findings.json` could not be read and asks it to write
+/// the file again, returning whether the message reached its pane.
+fn ask_rewrite(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    (task, attempt): (&str, u32),
+    err: &str,
+) -> bool {
+    let record = review::tab_record_path(&env.briefs_dir, &env.run, task, attempt);
+    let Some(tab) = std::fs::read_to_string(record)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|tab| !tab.is_empty())
+    else {
+        return false;
+    };
+    let Ok(Some(pane)) = pane_for(mux, env, &tab) else {
+        return false;
+    };
+    let text = format!(
+        "Your findings.json could not be read ({}). Rewrite it as one valid JSON array of findings, with nothing before or after the array, then stop.",
+        err.replace('\n', " ")
+    );
+    mux.write(&pane, &text, true).is_ok()
 }
 
 /// The attempt of `task` a review is still owed for, if there is one.
@@ -3560,6 +3617,120 @@ project_dirs = []
         assert!(
             !lines.iter().any(|line| line.contains("review p")),
             "a review this pass did not decide is not reported as its own: {lines:?}"
+        );
+    }
+
+    /// The reviewer's tab, recorded the way `shprd agent review` records it.
+    fn reviewer_tab(scratch: &Scratch, env: &SpawnEnv<'_>) -> (FakeMux, PaneId) {
+        let mux = mux_with_workspace(scratch);
+        let space = mux
+            .find_space(&spawn::repo_space_name(&scratch.repo_name()))
+            .unwrap_or_else(|err| panic!("{err}"))
+            .unwrap_or_else(|| panic!("no space"));
+        let tab = mux.with_pane(&space.id, "reviewer");
+        let record = review::tab_record_path(&env.briefs_dir, &env.run, "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap_or(&env.briefs_dir))
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(&record, tab.id.as_str()).unwrap_or_else(|err| panic!("{err}"));
+        (mux, tab.root_pane)
+    }
+
+    /// A malformed file is first sent back to the reviewer; the rewrite it
+    /// answers with is read and its verdict recorded, with no escalation.
+    #[test]
+    fn malformed_then_valid_findings_record_a_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["codex"]);
+        awaiting_review_task(&ctx);
+        let (mux, pane) = reviewer_tab(&scratch, &env);
+        write_findings(&env, &scratch, "[] trailing", Duration::from_secs(10));
+
+        let mut watcher = Watcher::new(Policy::default());
+        let before = events(&ctx).len();
+        let lines = watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            !appended(&events(&ctx)[before..], is_escalation),
+            "the reviewer is asked first: {lines:?}"
+        );
+        let sent = prompts(&mux);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].0, pane);
+        assert!(sent[0].1.contains("Rewrite"), "{}", sent[0].1);
+
+        // Still waiting, so nothing more is said.
+        watcher
+            .tick(&mux, &env, 1_700_000_010_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(prompts(&mux).len(), 1, "asked once");
+        assert!(!appended(&events(&ctx)[before..], is_escalation));
+
+        write_findings(&env, &scratch, "[]", Duration::from_secs(10));
+        let lines = watcher
+            .tick(&mux, &env, 1_700_000_020_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            appended(&events(&ctx)[before..], |kind| matches!(
+                kind,
+                EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE
+            )),
+            "no verdict: {lines:?}"
+        );
+    }
+
+    /// A reviewer that rewrites the file and still gets it wrong is escalated.
+    #[test]
+    fn a_rewrite_that_is_still_malformed_is_escalated() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["codex"]);
+        awaiting_review_task(&ctx);
+        let (mux, _) = reviewer_tab(&scratch, &env);
+        write_findings(&env, &scratch, "nope", Duration::from_secs(20));
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let before = events(&ctx).len();
+        write_findings(&env, &scratch, "still nope", Duration::from_secs(10));
+        watcher
+            .tick(&mux, &env, 1_700_000_010_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(appended(&events(&ctx)[before..], is_escalation));
+    }
+
+    /// An attempt whose first review was escalated for unreadable findings is
+    /// reviewed again, and the new review's valid findings are recorded.
+    #[test]
+    fn an_escalated_attempt_reviewed_again_gets_its_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["codex"]);
+        awaiting_review_task(&ctx);
+        write_findings(&env, &scratch, "not json", Duration::from_secs(10));
+        let mut watcher = Watcher::new(Policy::default());
+        let (first, _) = tick_events(&mut watcher, &ctx, &env, 1_700_000_000_000);
+        assert!(first.iter().any(|l| l.contains("invalid")), "{first:?}");
+
+        // `review --again`: a second request, and the file removed then rewritten.
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "codex".to_string(),
+            degraded: false,
+            note: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        write_findings(&env, &scratch, "[]", Duration::from_secs(10));
+        let (lines, fresh) = tick_events(&mut watcher, &ctx, &env, 1_700_000_100_000);
+        assert!(
+            appended(&fresh, |kind| matches!(
+                kind,
+                EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE
+            )),
+            "the second review was never read: {lines:?}"
         );
     }
 
