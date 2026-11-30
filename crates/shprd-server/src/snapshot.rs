@@ -245,10 +245,16 @@ pub(crate) fn settle_integration_pr(
         let head = head_now(&pr.branch);
         let verdict = match judge_integration_pr(repo, &pr.base, &pr.branch, release, forge) {
             // A forge that cannot answer (a spent rate limit, a network blip)
-            // must not take a shown card away; with no earlier answer it holds.
+            // must take a card away or keep it from showing: git already says
+            // the branch has something to merge, so with no earlier answer the
+            // card shows without a URL (checking), and the next look asks the
+            // forge again (no head is kept, so nothing is served from cache).
             PrVerdict::Unknown => match &last_open {
                 Some((open, _)) => open.clone(),
-                None => PrVerdict::Held,
+                None => PrVerdict::Open {
+                    url: None,
+                    head: None,
+                },
             },
             verdict => verdict,
         };
@@ -1746,6 +1752,51 @@ mod tests {
             Some("aaa111"),
             "a forge that cannot answer does not take a shown card away"
         );
+    }
+
+    #[test]
+    fn a_forge_that_cannot_answer_on_the_first_look_still_shows_the_card() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let run = |args: &[&str]| git.run(args).expect("git");
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+        ];
+        run(&["init", "-q", "-b", "main"]);
+        run(&[&commit[..], &["a"]].concat());
+        run(&["checkout", "-q", "-b", "integration/m12"]);
+        run(&[&commit[..], &["b"]].concat());
+        // Down from the very first question: a restart under a spent rate limit.
+        let forge = FlakyForge(
+            MovingForge(std::cell::RefCell::new("aaa111".into()), true.into()),
+            true.into(),
+        );
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+            base: "main".into(),
+            branch: "integration/m12".into(),
+            landed: 1,
+            url: None,
+            head: None,
+        });
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        assert!(
+            snap.integration_pr.is_some(),
+            "no forge answer yet is not a held card"
+        );
+        // The forge comes back: the next look judges it for real.
+        forge.1.set(false);
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        let pr = snap.integration_pr.expect("still shown");
+        assert_eq!(pr.head.as_deref(), Some("aaa111"));
     }
 
     #[test]
