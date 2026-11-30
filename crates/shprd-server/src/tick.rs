@@ -173,6 +173,16 @@ impl FactsSource for LiveFacts {
                     return Some(PrFacts::default());
                 };
                 let status = forge.status(number).ok()?;
+                // Only a pull request the forge says is closed and unmerged is
+                // no pull request for the task: the landing opens a fresh one
+                // for the current head, and an approval is never tied to the
+                // closed one. Anything else (open, or the forge cannot say)
+                // keeps its number, head and checks as before.
+                let closed =
+                    !status.merged && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
+                if closed {
+                    return Some(PrFacts::default());
+                }
                 Some(PrFacts {
                     open: !status.merged,
                     merged: status.merged,
@@ -1517,7 +1527,7 @@ impl Worker {
                     && shprd_core::rules::ready_to_land(task).is_ok()
             })
             .filter(|task| {
-                !shprd_git::changed::protected_for_task(&self.repo, state, task).is_empty()
+                !shprd_git::changed::protected_hold_for_task(&self.repo, state, task).is_empty()
             })
             .map(|task| task.id.clone())
             .collect()

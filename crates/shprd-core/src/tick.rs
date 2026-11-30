@@ -135,8 +135,8 @@ pub struct Facts {
     /// this fact: reading and judging the file is the executor's work.
     #[serde(default)]
     pub settled_findings: BTreeSet<String>,
-    /// The tasks whose real diff touches a protected path they did not declare
-    /// ([`crate::gate::protected_undeclared`]).
+    /// The tasks whose real diff touches a protected path, declared in scope or
+    /// not (`shprd_git::changed::protected_hold_for_task`).
     ///
     /// Such a task never lands by itself: under an automatic merge policy it
     /// waits for the person's Accept, as under `ask`. Nothing is refused.
@@ -480,14 +480,10 @@ fn step_for(
     // overrides: `ready_to_land` accepts an accepted failure at any status.
     let landed = matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped);
     if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
-        let policy = input.config.land.policy_for(landing_target);
-        // A task that touched a protected path it did not declare is the
-        // person's to accept, whatever the merge policy says.
-        let policy = if facts.protected.contains(&task.id) {
-            MergePolicy::Ask
-        } else {
-            policy
-        };
+        let policy = effective_policy(
+            input.config.land.policy_for(landing_target),
+            facts.protected.contains(&task.id),
+        );
         let land = Step::Land {
             task: task.id.clone(),
             policy,
@@ -755,6 +751,28 @@ fn deps_landed(state: &RunState, task: &Task) -> bool {
             .get(dep)
             .is_some_and(|found| found.status == TaskStatus::Integrated)
     })
+}
+
+/// The merge policy the land step applies to one task.
+///
+/// A task that touched a protected path is the person's to accept, whatever the
+/// merge policy says. This is the one place that rule lives: the tick's land
+/// step and the board's "will the engine land this by itself" both read it.
+pub fn effective_policy(configured: MergePolicy, protected: bool) -> MergePolicy {
+    if protected {
+        MergePolicy::Ask
+    } else {
+        configured
+    }
+}
+
+/// Whether the land step holds `task` for the person's Accept right now: the
+/// policy asks and no approval names the commit the landing would push.
+///
+/// The board's snapshot reads this, so a task the land step holds is For you
+/// with an Accept, and one an approval released reads as the engine's.
+pub fn awaits_person(policy: MergePolicy, task: &Task, pr: Option<&PrFacts>) -> bool {
+    policy == MergePolicy::Ask && !approval_matches(task, pr)
 }
 
 /// Whether a human's approval was given for the head the landing would push.
@@ -1588,6 +1606,51 @@ mod tests {
                 .iter()
                 .any(|step| matches!(step, Step::Verdict { .. })),
             "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_protected_checks_task_is_held_then_lands_once_approved() {
+        // SHP-35's case: merge = checks, a protected path, no approval. The
+        // land step holds it (so the board must say For you); an approval of
+        // its head makes the very same step land it.
+        let mut facts = Facts {
+            local: true,
+            ..Facts::default()
+        };
+        facts.protected.insert("A".to_string());
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut log = ready_log("A");
+        let held = plan_for(&folded(&log), &facts, &cfg);
+        assert!(
+            matches!(held.as_slice(), [Step::NeedsYou { task, .. }] if task == "A"),
+            "{held:?}"
+        );
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        let policy = effective_policy(MergePolicy::Checks, true);
+        assert!(awaits_person(policy, task, None), "the board reads this");
+
+        log.push(Event {
+            seq: 8,
+            at_ms: 8_000,
+            actor: Actor::Human,
+            kind: EventKind::TaskApproved {
+                task: "A".to_string(),
+                number: 0,
+                head_sha: "A-commit".to_string(),
+            },
+        });
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        assert!(!awaits_person(policy, task, None));
+        let landed = plan_for(&state, &facts, &cfg);
+        assert_eq!(
+            landed,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Ask,
+            }]
         );
     }
 

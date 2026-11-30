@@ -277,7 +277,7 @@ pub(crate) fn land_waits(
     } else {
         &run.base_branch
     };
-    let policy = config.land.policy_for(target);
+    let configured = config.land.policy_for(target);
     let mut waits = LandWaits::default();
     for task in state.tasks.values().filter(|task| {
         !matches!(
@@ -285,9 +285,12 @@ pub(crate) fn land_waits(
             shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
         ) && shprd_core::rules::ready_to_land(task).is_ok()
     }) {
-        let asks = policy == shprd_core::config::MergePolicy::Ask
-            || !shprd_git::changed::protected_for_task(repo, state, task).is_empty();
-        if asks {
+        // The very decision the tick's land step makes.
+        let policy = shprd_core::tick::effective_policy(
+            configured,
+            !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty(),
+        );
+        if shprd_core::tick::awaits_person(policy, task, None) {
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
