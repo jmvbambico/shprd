@@ -3457,6 +3457,21 @@ fn checks_fixture(
     (TempDir, String, String),
     TempDir,
 ) {
+    checks_fixture_on(checks, "main")
+}
+
+/// [`checks_fixture`] for a run whose base branch is `base` (its integration
+/// branch is `integration/m8` either way).
+fn checks_fixture_on(
+    checks: Option<bool>,
+    base: &str,
+) -> (
+    Fixture,
+    Arc<SharedFake>,
+    Worker,
+    (TempDir, String, String),
+    TempDir,
+) {
     let mut tip = real_tip();
     let remote = TempDir::new().expect("remote dir");
     git_in(remote.path(), &["init", "--bare", "-b", "main"]);
@@ -3470,13 +3485,25 @@ fn checks_fixture(
         ],
     );
     git_in(tip.0.path(), &["push", "origin", "main"]);
+    if base != "main" {
+        git_in(tip.0.path(), &["branch", base]);
+        git_in(tip.0.path(), &["push", "origin", base]);
+    }
     // The task's branch carries a commit of its own beyond the base.
     git_in(tip.0.path(), &["checkout", "-b", "shprd/r1/A"]);
     std::fs::write(tip.0.path().join("b.txt"), "b\n").expect("write");
     git_in(tip.0.path(), &["add", "b.txt"]);
     git_in(tip.0.path(), &["commit", "-m", "task work"]);
     tip.2 = git_in(tip.0.path(), &["rev-parse", "HEAD"]);
-    let mut log = vec![started()];
+    let mut log = vec![ev(
+        1,
+        EventKind::RunStarted {
+            run_id: String::from("r1"),
+            repo: String::from("/repo"),
+            base_branch: base.to_owned(),
+            integration_branch: String::from("integration/m8"),
+        },
+    )];
     log.extend(ready_at(2, &tip));
     let fixture = Fixture::new(log);
     let forge = Arc::new(SharedFake::new(vec![(
@@ -3537,6 +3564,24 @@ fn checks_policy_with_green_checks_lands() {
     assert_eq!(
         fixture.state().tasks.get("A").map(|task| task.status),
         Some(shprd_core::state::TaskStatus::Integrated)
+    );
+}
+
+/// `tasks.release_target` names only the release pull request's target: a task
+/// lands under the policy of the run's own base, so a green task into an
+/// unprotected base lands even when the release goes to `main`.
+#[test]
+fn a_release_target_of_main_never_holds_a_task_landing_on_the_integration_branch() {
+    let (fixture, forge, worker, _tip, _remote) = checks_fixture_on(Some(true), "integration/m8");
+    fixture.settings("version = 1\n\n[tasks]\nmerge = \"checks\"\nrelease_target = \"main\"\n");
+    let report = worker.tick().expect("the pass ran");
+    let land = report.steps.iter().find(|s| s.action == "land");
+    assert!(land.is_some_and(|s| s.ok), "{:?}", report.steps);
+    assert!(
+        forge.calls().iter().any(|c| c.starts_with("merge 1")),
+        "{:?} {:?}",
+        forge.calls(),
+        report.steps
     );
 }
 
