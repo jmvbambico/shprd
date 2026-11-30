@@ -3915,11 +3915,19 @@ fn a_recorded_open_pull_request_the_forge_closed_gets_a_fresh_one_with_the_appro
     drop(guard);
 }
 
-/// SHP-63: a forge that cannot say which pull request is newest still shows a
-/// recorded, unmerged pull request nobody has open as closed.
+/// SHP-63: a forge that cannot say which pull request is newest has not said
+/// the recorded one is closed, so the record is kept.
 #[test]
-fn a_recorded_pull_request_nothing_has_open_is_closed_even_when_the_newest_look_is_empty() {
+fn a_recorded_pull_request_is_kept_when_the_newest_look_is_empty() {
     let facts = live_pr_facts(false, false, None);
+    assert_eq!(facts.number, Some(7));
+}
+
+/// The forge's positive word that the newest pull request is closed records
+/// the recorded one as no pull request.
+#[test]
+fn a_recorded_pull_request_the_newest_look_calls_closed_reads_as_none() {
+    let facts = live_pr_facts(false, false, Some(false));
     assert_eq!(facts, PrFacts::default());
 }
 
