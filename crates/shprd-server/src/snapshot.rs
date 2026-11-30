@@ -119,6 +119,9 @@ pub(crate) enum PrVerdict {
     },
     /// Open, but conflicting or not green: not the person's yet.
     Held,
+    /// The forge could not be asked (rate limit, network): neither shown nor
+    /// ruled out, so the last answer it gave stands.
+    Unknown,
 }
 
 /// Whether `branch` carries anything `base` lacks, by git alone; `None` when
@@ -153,20 +156,24 @@ pub(crate) fn judge_integration_pr(
             // along so a new head is checked again.
             let url = Some(look.url);
             // Fail closed: a lookup that cannot establish clean and green holds.
-            let Ok(Some(pr)) = forge.find_open(branch) else {
-                return PrVerdict::Held;
+            let pr = match forge.find_open(branch) {
+                Ok(Some(pr)) => pr,
+                Ok(None) => return PrVerdict::Held,
+                Err(_) => return PrVerdict::Unknown,
             };
             match crate::release::judge(forge, pr.number, release) {
                 Ok(crate::release::Verdict::Ready { head }) => PrVerdict::Open {
                     url,
                     head: Some(head),
                 },
-                Ok(_) | Err(_) => PrVerdict::Held,
+                Ok(_) => PrVerdict::Held,
+                Err(_) => PrVerdict::Unknown,
             }
         }
         Ok(Some(_)) => PrVerdict::Gone,
         // Fail closed: no forge word is no proof of clean and green.
-        Ok(None) | Err(_) => PrVerdict::Held,
+        Ok(None) => PrVerdict::Held,
+        Err(_) => PrVerdict::Unknown,
     }
 }
 
@@ -215,15 +222,48 @@ pub(crate) fn settle_integration_pr(
             .find(|(k, at, _, _)| *k == key && at.elapsed() < PR_LOOK_TTL)
             .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
     });
+    // The last Open answer, however old: what stands while the forge is down.
+    let last_open = CACHE.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|(k, _, v, _)| *k == key && matches!(v, PrVerdict::Open { .. }))
+            .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
+    });
     let cached = cached.and_then(|(verdict, head)| {
         if verdict == PrVerdict::Gone {
             return Some(verdict);
         }
-        (head.is_some() && head_now(&pr.branch) == head).then_some(verdict)
+        head.as_ref()?;
+        match head_now(&pr.branch) {
+            now if now == head => Some(verdict),
+            // The forge could not say what the head is: not a new head.
+            None => Some(verdict),
+            Some(_) => None,
+        }
     });
     let verdict = cached.unwrap_or_else(|| {
         let head = head_now(&pr.branch);
-        let verdict = judge_integration_pr(repo, &pr.base, &pr.branch, release, forge);
+        let verdict = match judge_integration_pr(repo, &pr.base, &pr.branch, release, forge) {
+            // A forge that cannot answer (a spent rate limit, a network blip)
+            // must take a card away or keep it from showing: git already says
+            // the branch has something to merge, so with no earlier answer the
+            // card shows without a URL (checking), and the next look asks the
+            // forge again (no head is kept, so nothing is served from cache).
+            PrVerdict::Unknown => match &last_open {
+                Some((open, _)) => open.clone(),
+                None => PrVerdict::Open {
+                    url: None,
+                    head: None,
+                },
+            },
+            verdict => verdict,
+        };
+        let head = if matches!(verdict, PrVerdict::Open { .. }) && head.is_none() {
+            // Keep the head it was checked at, so the next look re-asks.
+            last_open.and_then(|(_, h)| h)
+        } else {
+            head
+        };
         if let Ok(mut cache) = CACHE.lock() {
             cache.retain(|(k, _, _, _)| *k != key);
             cache.push((key, std::time::Instant::now(), verdict.clone(), head));
@@ -231,7 +271,7 @@ pub(crate) fn settle_integration_pr(
         verdict
     });
     match verdict {
-        PrVerdict::Gone | PrVerdict::Held => snapshot.integration_pr = None,
+        PrVerdict::Gone | PrVerdict::Held | PrVerdict::Unknown => snapshot.integration_pr = None,
         PrVerdict::Open { url, head } => {
             pr.url = url;
             pr.head = head;
@@ -1593,6 +1633,170 @@ mod tests {
             Some("bbb222"),
             "a new head is checked again, not served from the cache"
         );
+    }
+
+    /// A forge that answers like `MovingForge` until it is taken down, then
+    /// fails every question the way a spent rate limit does.
+    struct FlakyForge(MovingForge, std::cell::Cell<bool>);
+
+    impl FlakyForge {
+        fn err<T>(&self) -> Result<T, shprd_git::forge::ForgeError> {
+            Err(shprd_git::forge::ForgeError::Failed {
+                args: vec!["pr".into()],
+                code: Some(1),
+                stderr: "GraphQL: API rate limit already exceeded".into(),
+            })
+        }
+    }
+
+    impl shprd_git::forge::Forge for FlakyForge {
+        fn find_open(
+            &self,
+            head: &str,
+        ) -> Result<Option<shprd_git::forge::Pr>, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.find_open(head)
+            }
+        }
+        fn newest(
+            &self,
+            head: &str,
+        ) -> Result<Option<shprd_git::forge::PrLook>, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.newest(head)
+            }
+        }
+        fn create(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<shprd_git::forge::Pr, shprd_git::forge::ForgeError> {
+            unreachable!()
+        }
+        fn edit_body(
+            &self,
+            _: u64,
+            _: &std::path::Path,
+        ) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn status(
+            &self,
+            n: u64,
+        ) -> Result<shprd_git::forge::PrStatus, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.status(n)
+            }
+        }
+        fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn mergeable(&self, n: u64) -> Result<Option<bool>, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.mergeable(n)
+            }
+        }
+    }
+
+    #[test]
+    fn a_shown_card_survives_the_forge_failing_for_a_while() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let run = |args: &[&str]| git.run(args).expect("git");
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+        ];
+        run(&["init", "-q", "-b", "main"]);
+        run(&[&commit[..], &["a"]].concat());
+        run(&["checkout", "-q", "-b", "integration/m12"]);
+        run(&[&commit[..], &["b"]].concat());
+        let forge = FlakyForge(
+            MovingForge(std::cell::RefCell::new("aaa111".into()), true.into()),
+            false.into(),
+        );
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let shown = |snap: &mut crate::dto::SnapshotDto| {
+            snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+                base: "main".into(),
+                branch: "integration/m12".into(),
+                landed: 1,
+                url: None,
+                head: None,
+            });
+            crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
+            snap.integration_pr.as_ref().and_then(|p| p.head.clone())
+        };
+        assert_eq!(shown(&mut snap).as_deref(), Some("aaa111"));
+        // The forge's GraphQL budget is spent: every question fails.
+        forge.1.set(true);
+        assert_eq!(
+            shown(&mut snap).as_deref(),
+            Some("aaa111"),
+            "a forge that cannot answer does not take a shown card away"
+        );
+    }
+
+    #[test]
+    fn a_forge_that_cannot_answer_on_the_first_look_still_shows_the_card() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let run = |args: &[&str]| git.run(args).expect("git");
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+        ];
+        run(&["init", "-q", "-b", "main"]);
+        run(&[&commit[..], &["a"]].concat());
+        run(&["checkout", "-q", "-b", "integration/m12"]);
+        run(&[&commit[..], &["b"]].concat());
+        // Down from the very first question: a restart under a spent rate limit.
+        let forge = FlakyForge(
+            MovingForge(std::cell::RefCell::new("aaa111".into()), true.into()),
+            true.into(),
+        );
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+            base: "main".into(),
+            branch: "integration/m12".into(),
+            landed: 1,
+            url: None,
+            head: None,
+        });
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        assert!(
+            snap.integration_pr.is_some(),
+            "no forge answer yet is not a held card"
+        );
+        // The forge comes back: the next look judges it for real.
+        forge.1.set(false);
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        let pr = snap.integration_pr.expect("still shown");
+        assert_eq!(pr.head.as_deref(), Some("aaa111"));
     }
 
     #[test]
