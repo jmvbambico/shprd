@@ -565,6 +565,7 @@ impl Worker {
         let quiet = self.quiet_failures(&state);
         let landing = steps.iter().any(|step| matches!(step, Step::Land { .. }));
         self.clear_scope_waits(&state);
+        self.clear_disk_cards(&state);
         let planned: BTreeSet<String> = steps.iter().map(|step| step.task().to_string()).collect();
         for step in steps {
             let result = self.run_step(&config, &state, &step, &quiet);
@@ -654,6 +655,50 @@ impl Worker {
                     let _ = start_queue::dequeue(&self.state_dir, &task);
                     report.steps.push(StepReport::failed(&step, reason));
                 }
+            }
+        }
+    }
+
+    /// Closes a disk-floor card whose condition has cleared: free space is back
+    /// above the floor (or the floor is off), so the card is no longer a need.
+    ///
+    /// Run on every pass, not only when a start is attempted, so a card does not
+    /// outlive the shortage when nothing is waiting to start. A disk that cannot
+    /// be read leaves the card as it is.
+    fn clear_disk_cards(&self, state: &RunState) {
+        use shprd_core::settings::Loaded;
+
+        let open: Vec<u64> = state
+            .escalations
+            .iter()
+            .filter(|escalation| {
+                escalation.task.is_none()
+                    && !escalation.by_agent
+                    && crate::disk::is_card(&escalation.body)
+                    && !state.dismissed_needs.contains(&escalation.seq)
+            })
+            .map(|escalation| escalation.seq)
+            .collect();
+        if open.is_empty() {
+            return;
+        }
+        let Some(read) = self.free_space.as_ref() else {
+            return;
+        };
+        let Ok(loaded) = Loaded::read(&self.home, Some(&self.repo)) else {
+            return;
+        };
+        let floor_gb = loaded.resolve(None).tasks().min_free_gb;
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let cleared = floor_gb == 0
+            || read(&layout.root)
+                .is_some_and(|free| free >= u64::from(floor_gb) * crate::disk::GIB);
+        if !cleared {
+            return;
+        }
+        for need in open {
+            if let Err(err) = self.commit(EventKind::NeedDismissed { need }) {
+                tracing::warn!(%err, "could not close a cleared disk card");
             }
         }
     }

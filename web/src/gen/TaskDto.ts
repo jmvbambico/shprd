@@ -91,6 +91,13 @@ accepted_failure: boolean,
  */
 accept_blocked?: string, 
 /**
+ * True when the engine's land step waits for this task's Accept (the merge
+ * policy asks, or its diff touches a protected path it did not declare):
+ * exactly the tasks a board shows under For you, each with a working
+ * Accept button.
+ */
+awaits_accept: boolean, 
+/**
  * When the task was added, ms since the Unix epoch.
  *
  * A board shows the newest work first and folds a run's old leftovers out

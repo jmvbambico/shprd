@@ -234,19 +234,29 @@ pub(crate) fn settle_integration_pr(
     }
 }
 
-/// The tasks the engine will land by itself, once they are Ready: the merge
-/// policy that applies to where they land is `auto` and their real diff touches
-/// no protected path they did not declare.
+/// Who a Ready task's land step waits on, as the engine's tick reads it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct LandWaits {
+    /// Tasks the engine lands by itself (`auto`, or `checks` once the forge
+    /// agrees): a merge under way, never the person's.
+    pub engine: std::collections::BTreeSet<String>,
+    /// Tasks whose land step waits for the person's Accept: the policy asks, or
+    /// the real diff touches a protected path the task did not declare.
+    pub person: std::collections::BTreeSet<String>,
+}
+
+/// Sorts the tasks at the land gate into the engine's and the person's.
 ///
 /// It reads what a tick reads (the settings, then the repository's config; a
 /// repository with no remote lands on its integration branch, any other on its
-/// base), so the board and the engine agree about whose turn it is. Only Ready
-/// tasks are asked about, so git runs for the few at the gate.
-pub(crate) fn auto_landing(
+/// base, the protected list outranking the merge policy), so the board and the
+/// engine agree about whose turn it is. Only tasks that pass `ready_to_land` are
+/// asked about, so git runs for the few at the gate.
+pub(crate) fn land_waits(
     repo: &std::path::Path,
     home: Option<&std::path::Path>,
     state: &RunState,
-) -> std::collections::BTreeSet<String> {
+) -> LandWaits {
     let Some(run) = state.run.as_ref() else {
         return Default::default();
     };
@@ -267,36 +277,44 @@ pub(crate) fn auto_landing(
     } else {
         &run.base_branch
     };
-    if config.land.policy_for(target) != shprd_core::config::MergePolicy::Auto {
-        return Default::default();
+    let policy = config.land.policy_for(target);
+    let mut waits = LandWaits::default();
+    for task in state.tasks.values().filter(|task| {
+        !matches!(
+            task.status,
+            shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
+        ) && shprd_core::rules::ready_to_land(task).is_ok()
+    }) {
+        let asks = policy == shprd_core::config::MergePolicy::Ask
+            || !shprd_git::changed::protected_for_task(repo, state, task).is_empty();
+        if asks {
+            waits.person.insert(task.id.clone());
+        } else {
+            waits.engine.insert(task.id.clone());
+        }
     }
-    state
-        .tasks
-        .values()
-        .filter(|task| {
-            !matches!(
-                task.status,
-                shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
-            )
-        })
-        .filter(|task| shprd_core::rules::ready_to_land(task).is_ok())
-        .filter(|task| shprd_git::changed::protected_for_task(repo, state, task).is_empty())
-        .map(|task| task.id.clone())
-        .collect()
+    waits
 }
 
-/// Reads the tasks the engine lands by itself as Landing.
+/// Reads each Ready task as the engine's land step does.
 ///
-/// `ids` are the tasks whose merge policy is automatic and that touch no
-/// protected path: a Ready one is a merge under way, never the person's. A task
-/// that is not Ready (still working, or needing something) is left as it reads.
-pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, ids: &std::collections::BTreeSet<String>) {
+/// A Ready task the engine lands by itself is Landing (a merge under way), never
+/// the person's. One that waits for the person's Accept is For you and carries
+/// `awaits_accept`, so every board offers its Accept button. A task that is not
+/// Ready (still working, or needing something) is left as it reads.
+pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
     for task in &mut snapshot.tasks {
-        if task.derived.status == DerivedStatusDto::Ready && ids.contains(&task.id) {
+        if task.derived.status != DerivedStatusDto::Ready {
+            continue;
+        }
+        if waits.engine.contains(&task.id) {
             task.derived.status = DerivedStatusDto::Merging;
             task.derived.need = None;
             task.derived.reason = Some(shprd_views::derived::LANDING.to_string());
             task.derived.for_you = false;
+        } else if waits.person.contains(&task.id) {
+            task.derived.for_you = true;
+            task.awaits_accept = true;
         }
     }
 }
@@ -435,6 +453,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
             .filter(|word| !word.is_empty()),
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
+        awaits_accept: false,
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
     }
@@ -532,7 +551,7 @@ fn report(report: &shprd_core::state::Report) -> ReportDto {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{PrVerdict, RunState, judge_integration_pr, snapshot};
+    use super::{LandWaits, PrVerdict, RunState, judge_integration_pr, snapshot};
     use crate::dto::{DerivedStatusDto, NeedKindDto, TaskStatusDto};
     use shprd_core::ask::AskKind;
     use shprd_core::event::{Actor, Event, EventKind};
@@ -1709,12 +1728,18 @@ mod tests {
     fn a_ready_task_the_engine_lands_reads_landing_and_not_for_you() {
         let mut snap = snapshot(&run_with_a_task(), NOW);
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
-        let mut ids = std::collections::BTreeSet::new();
-        // Not in the set (protected, or the policy asks): it stays Ready, the person's.
-        crate::snapshot::apply_landing(&mut snap, &ids);
+        let mut waits = LandWaits::default();
+        // Waiting on the person (protected, or the policy asks): Ready, For you,
+        // and it carries the Accept.
+        waits.person.insert("T1".to_string());
+        crate::snapshot::apply_landing(&mut snap, &waits);
         assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::Ready);
-        ids.insert("T1".to_string());
-        crate::snapshot::apply_landing(&mut snap, &ids);
+        assert!(snap.tasks[0].derived.for_you && snap.tasks[0].awaits_accept);
+        let mut waits = LandWaits::default();
+        waits.engine.insert("T1".to_string());
+        snap.tasks[0].awaits_accept = false;
+        crate::snapshot::apply_landing(&mut snap, &waits);
+        assert!(!snap.tasks[0].awaits_accept);
         assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::Merging);
         assert_eq!(
             snap.tasks[0].derived.reason.as_deref(),
@@ -1792,8 +1817,9 @@ mod tests {
             .asks
             .insert(("T7".to_string(), "ask-1".to_string()), ask);
         let mut snap = snapshot(&state, NOW);
-        let mut landing = std::collections::BTreeSet::new();
-        landing.insert("T6".to_string());
+        let mut landing = LandWaits::default();
+        landing.engine.insert("T6".to_string());
+        landing.person.insert("T5".to_string());
         crate::snapshot::apply_landing(&mut snap, &landing);
         let for_you: Vec<(&str, bool)> = snap
             .tasks

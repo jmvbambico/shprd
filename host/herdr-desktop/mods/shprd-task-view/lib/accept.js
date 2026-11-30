@@ -325,7 +325,7 @@ export function verbs(task, policy, changes = null) {
   const reviewed = word === "ready" || task?.accepted_failure === true || (status === "passed" && (word == null || word === "needs_you"));
   // A task that touched a protected path it did not declare waits for the
   // person's Accept whatever the merge policy (`protected` in its changes).
-  const waits = asksFirst(policy) || protectedLine(changes) !== null;
+  const waits = task?.awaits_accept === true || asksFirst(policy) || protectedLine(changes) !== null;
   const accept = reviewed && waits;
   // Landing would refuse this task now (no review, a failing check, a failed
   // gate): Accept stays on the card but disabled, with the reason, because an

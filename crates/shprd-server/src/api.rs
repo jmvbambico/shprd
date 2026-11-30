@@ -843,7 +843,7 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     // A Ready task the engine lands by itself is Landing, never the person's.
     let landing = {
         let (repo, home) = (state.repo.clone(), state.home.clone());
-        blocking(move || crate::snapshot::auto_landing(&repo, home.as_deref(), &folded)).await?
+        blocking(move || crate::snapshot::land_waits(&repo, home.as_deref(), &folded)).await?
     };
     crate::snapshot::apply_landing(&mut snapshot, &landing);
     // A failed task whose retry already waits for a slot reads Queued.

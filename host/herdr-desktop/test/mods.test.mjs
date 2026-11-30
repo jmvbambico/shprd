@@ -1105,6 +1105,13 @@ test("a failed task a person accepted offers Accept", () => {
   assert.equal(verbs(accepted, "checks").accept, false);
 });
 
+test("a task the engine waits on the person for offers Accept under any merge policy", () => {
+  const ready = { ...boardTask("T2"), status: "passed", derived: { status: "ready", for_you: true } };
+  assert.equal(verbs(ready, "checks").accept, false, "it lands by itself");
+  assert.equal(verbs({ ...ready, awaits_accept: true }, "checks").accept, true);
+  assert.equal(verbs({ ...ready, awaits_accept: true }, "auto").accept, true);
+});
+
 test("Accept is offered disabled, with the reason, where landing would refuse", () => {
   const why = "T2 was handed in but no review was requested";
   const blocked = { ...boardTask("T2"), accept_blocked: why };
