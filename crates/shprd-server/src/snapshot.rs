@@ -195,6 +195,11 @@ pub(crate) fn settle_integration_pr(
     let Some(pr) = snapshot.integration_pr.as_mut() else {
         return;
     };
+    // The release setting names where the card's pull request goes; a run based
+    // on its integration branch would otherwise compare the branch with itself.
+    if !release.target.is_empty() {
+        pr.base = release.target.clone();
+    }
     let key: Key = (repo.to_path_buf(), pr.base.clone(), pr.branch.clone());
     // The head the forge shows now; a cached answer holds only for that head.
     // The target branch's head counts too: when it moves, mergeability
@@ -1588,6 +1593,52 @@ mod tests {
             Some("bbb222"),
             "a new head is checked again, not served from the cache"
         );
+    }
+
+    #[test]
+    fn the_card_targets_the_release_target_when_the_run_is_based_on_its_integration_branch() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = |m: &str| {
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+                .into_iter()
+                .chain(["--allow-empty", "-m", m])
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let run = |args: Vec<String>| {
+            git.run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                .expect("git")
+        };
+        run(vec!["init".into(), "-q".into(), "-b".into(), "main".into()]);
+        run(commit("a"));
+        run(["checkout", "-q", "-b", "integration/m12"]
+            .map(String::from)
+            .to_vec());
+        run(commit("b"));
+        let forge = MovingForge(std::cell::RefCell::new("aaa111".into()), true.into());
+        let mut release = release();
+        release.target = "main".into();
+        // The run's base is its integration branch, as on purpose in a milestone.
+        let mut state = run_with_a_task();
+        if let Some(r) = state.run.as_mut() {
+            r.base_branch = "integration/m12".into();
+            r.integration_branch = "integration/m12".into();
+        }
+        let mut snap = snapshot(&state, NOW);
+        snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+            base: "integration/m12".into(),
+            branch: "integration/m12".into(),
+            landed: 1,
+            url: None,
+            head: None,
+        });
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        let pr = snap.integration_pr.expect("the release card shows");
+        assert_eq!(pr.base, "main");
+        assert_eq!(pr.branch, "integration/m12");
+        assert_eq!(pr.url.as_deref(), Some("https://forge/pr/7"));
+        assert_eq!(pr.head.as_deref(), Some("aaa111"));
     }
 
     #[test]
