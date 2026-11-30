@@ -2545,16 +2545,10 @@ fn an_unreadable_findings_file_is_escalated_once_and_left_to_a_person() {
     assert!(escalations(&fixture).is_empty(), "no card inside the grace");
     let reviews = fixture.home.join(".shprd").join("reviews");
     let path = shprd_core::review::findings_path(&reviews, "r1", "A", 1);
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .expect("open the findings")
-        .set_modified(
-            std::time::SystemTime::now()
-                - shprd_core::review::REWRITE_GRACE
-                - Duration::from_secs(5),
-        )
-        .expect("age the findings past the grace");
+    shprd_server::tick::backdate_bad_findings(
+        &path,
+        shprd_core::review::REWRITE_GRACE + Duration::from_secs(5),
+    );
 
     let first = worker.tick().expect("the pass ran");
     assert_eq!(first.steps.len(), 1, "{first:?}");
