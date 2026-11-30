@@ -480,14 +480,10 @@ fn step_for(
     // overrides: `ready_to_land` accepts an accepted failure at any status.
     let landed = matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped);
     if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
-        let policy = input.config.land.policy_for(landing_target);
-        // A task that touched a protected path it did not declare is the
-        // person's to accept, whatever the merge policy says.
-        let policy = if facts.protected.contains(&task.id) {
-            MergePolicy::Ask
-        } else {
-            policy
-        };
+        let policy = effective_policy(
+            input.config.land.policy_for(landing_target),
+            facts.protected.contains(&task.id),
+        );
         let land = Step::Land {
             task: task.id.clone(),
             policy,
@@ -755,6 +751,28 @@ fn deps_landed(state: &RunState, task: &Task) -> bool {
             .get(dep)
             .is_some_and(|found| found.status == TaskStatus::Integrated)
     })
+}
+
+/// The merge policy the land step applies to one task.
+///
+/// A task that touched a protected path is the person's to accept, whatever the
+/// merge policy says. This is the one place that rule lives: the tick's land
+/// step and the board's "will the engine land this by itself" both read it.
+pub fn effective_policy(configured: MergePolicy, protected: bool) -> MergePolicy {
+    if protected {
+        MergePolicy::Ask
+    } else {
+        configured
+    }
+}
+
+/// Whether the land step holds `task` for the person's Accept right now: the
+/// policy asks and no approval names the commit the landing would push.
+///
+/// The board's snapshot reads this, so a task the land step holds is For you
+/// with an Accept, and one an approval released reads as the engine's.
+pub fn awaits_person(policy: MergePolicy, task: &Task, pr: Option<&PrFacts>) -> bool {
+    policy == MergePolicy::Ask && !approval_matches(task, pr)
 }
 
 /// Whether a human's approval was given for the head the landing would push.

@@ -59,6 +59,21 @@ pub fn protected_for_task(
         .unwrap_or_default()
 }
 
+/// The protected paths `task`'s latest attempt changes, declared or not.
+///
+/// A declared path is not flagged as a surprise ([`protected_for_task`]), but it
+/// is still the person's to accept: this is what the land step's hold reads.
+pub fn protected_hold_for_task(
+    repo: &Path,
+    state: &shprd_core::state::RunState,
+    task: &shprd_core::state::Task,
+) -> Vec<String> {
+    let (Some(run), Some(attempt)) = (state.run.as_ref(), task.latest_attempt()) else {
+        return Vec::new();
+    };
+    protected_touches(repo, &run.integration_branch, &attempt.branch, &[]).unwrap_or_default()
+}
+
 /// The protected paths the run's integration branch changes against its base
 /// branch that no task of the run declared: the one line the milestone pull
 /// request carries. Best effort: a branch git cannot read flags nothing.
