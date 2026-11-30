@@ -175,6 +175,11 @@ export default class Tasks extends View {
         else if (command === "group-you" || command === "group-space" || command === "group-status") {
           this.setGroup(command.slice("group-".length));
         } else if (command === "filter-all") this.pick("all");
+        else if (command.startsWith("filter:")) {
+          // `run("shprd-tasks.filter:working")`: a script's way to choose a filter chip
+          // when a live check has no pointer for it (same `pick` as a click).
+          this.pick(command.slice("filter:".length));
+        }
         else if (command === "focus") {
           this.handle.focus();
           cx.notify();
