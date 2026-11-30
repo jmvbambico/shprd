@@ -178,8 +178,13 @@ impl FactsSource for LiveFacts {
                 // for the current head, and an approval is never tied to the
                 // closed one. Anything else (open, or the forge cannot say)
                 // keeps its number, head and checks as before.
-                let closed =
-                    !status.merged && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
+                //
+                // `find_open` just said nothing is open for the branch, so a
+                // recorded pull request that is not merged is closed. The
+                // newest look only guards a forge that lags: it keeps the
+                // record when it says the newest pull request is open.
+                let lagging = matches!(forge.newest(branch), Ok(Some(look)) if look.open);
+                let closed = !status.merged && !lagging;
                 if closed {
                     return Some(PrFacts::default());
                 }
