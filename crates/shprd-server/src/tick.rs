@@ -178,6 +178,12 @@ impl FactsSource for LiveFacts {
                 // for the current head, and an approval is never tied to the
                 // closed one. Anything else (open, or the forge cannot say)
                 // keeps its number, head and checks as before.
+                //
+                // `find_open` said nothing is open for the branch. The pull
+                // request is recorded as closed only on the forge's positive
+                // word: the newest pull request for the branch is closed. When
+                // the newest look errors or finds nothing, the forge has not
+                // said it is closed, so the record is kept as it was.
                 let closed =
                     !status.merged && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
                 if closed {

@@ -3783,3 +3783,158 @@ fn a_merged_pull_request_is_recorded_as_landed() {
     assert!(facts.merged && !facts.open);
     assert_eq!(facts.number, Some(7));
 }
+
+/// A repository whose task branch is two commits ahead of the copy on its
+/// remote: `(guard, repo path, remote tip, local tip)`. The remote holds `main`,
+/// the integration branch and the first commit of the task branch.
+fn repo_ahead_of_remote() -> (TempDir, PathBuf, String, String) {
+    let temp = TempDir::new().expect("temp dir");
+    let remote = temp.path().join("remote.git");
+    let repo = temp.path().join("work");
+    std::fs::create_dir_all(&remote).expect("mkdir remote");
+    git_in(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "a\n").expect("write");
+    git_in(&repo, &["add", "a.txt"]);
+    git_in(&repo, &["commit", "-q", "-m", "base"]);
+    git_in(&repo, &["branch", "integration/m8"]);
+    git_in(
+        &repo,
+        &["remote", "add", "origin", &remote.display().to_string()],
+    );
+    git_in(&repo, &["checkout", "-q", "-b", "shprd/r1/A"]);
+    std::fs::write(repo.join("a.txt"), "one\n").expect("write");
+    git_in(&repo, &["commit", "-q", "-am", "first"]);
+    let remote_tip = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    git_in(
+        &repo,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "main",
+            "integration/m8",
+            "shprd/r1/A",
+        ],
+    );
+    std::fs::write(repo.join("a.txt"), "two\n").expect("write");
+    git_in(&repo, &["commit", "-q", "-am", "second"]);
+    let local_tip = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    (temp, repo, remote_tip, local_tip)
+}
+
+/// SHP-63: the log says pull request 313 is open, the forge closed it, and the
+/// branch is ahead of the remote. The landing pushes the branch, opens a fresh
+/// pull request for the current head, and the person's approval carries over.
+#[test]
+fn a_recorded_open_pull_request_the_forge_closed_gets_a_fresh_one_with_the_approval_kept() {
+    let (guard, work, remote_tip, local_tip) = repo_ahead_of_remote();
+    let mut log = vec![started()];
+    log.extend(ready_task(
+        2,
+        "A",
+        &local_tip,
+        &work.display().to_string(),
+        "shprd/r1/A",
+        313,
+    ));
+    log.push(Event {
+        actor: Actor::Human,
+        ..ev(
+            20,
+            EventKind::TaskApproved {
+                task: "A".to_string(),
+                number: 313,
+                head_sha: local_tip.clone(),
+            },
+        )
+    });
+    let fixture = Fixture::new(log);
+    let forge = Arc::new(SharedFake::new(Vec::new()));
+    forge.with(|f| {
+        // #313 is closed unmerged, at the commit the remote still holds.
+        f.set_status(
+            313,
+            PrStatus {
+                approved: true,
+                checks_passed: Some(false),
+                merged: false,
+                head_sha: remote_tip.clone(),
+            },
+        );
+        f.set_newest(PrLook {
+            url: String::from("https://example.invalid/pull/313"),
+            open: false,
+        });
+        // The fresh pull request is number 1 in the fake.
+        f.set_status(
+            1,
+            PrStatus {
+                approved: false,
+                checks_passed: Some(true),
+                merged: false,
+                head_sha: local_tip.clone(),
+            },
+        );
+    });
+    let shared: SharedForge = forge.clone();
+    let facts: Arc<dyn FactsSource> = Arc::new(shprd_server::LiveFacts::new(
+        shared.clone(),
+        Arc::new(|_state| BTreeSet::new()),
+    ));
+    let worker = fixture.worker(
+        facts,
+        shared,
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    // The log lives in the fixture's repo; the task's worktree is `work`.
+    let report = worker.tick().expect("the pass ran");
+    let actions: Vec<String> = report.steps.iter().map(|s| s.action.clone()).collect();
+    assert!(
+        actions.iter().any(|a| a == "land"),
+        "the land step ran on the closed record: {actions:?}"
+    );
+    let calls = forge.calls();
+    assert!(
+        calls.iter().any(|c| c.starts_with("create ")),
+        "a fresh pull request was opened: {calls:?}"
+    );
+    // The branch was pushed before the pull request was opened.
+    let there = git_in(&work, &["ls-remote", "origin", "refs/heads/shprd/r1/A"]);
+    assert!(
+        there.starts_with(&local_tip),
+        "the remote branch is at the local head {local_tip}: {there}"
+    );
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    let pr = task.pr.as_ref().expect("a pull request is recorded");
+    assert_eq!(pr.number, 1, "the record names the fresh pull request");
+    assert_eq!(task.approved_head.as_deref(), Some(local_tip.as_str()));
+    drop(guard);
+}
+
+/// SHP-63: a forge that cannot say which pull request is newest has not said
+/// the recorded one is closed, so the record is kept.
+#[test]
+fn a_recorded_pull_request_is_kept_when_the_newest_look_is_empty() {
+    let facts = live_pr_facts(false, false, None);
+    assert_eq!(facts.number, Some(7));
+}
+
+/// The forge's positive word that the newest pull request is closed records
+/// the recorded one as no pull request.
+#[test]
+fn a_recorded_pull_request_the_newest_look_calls_closed_reads_as_none() {
+    let facts = live_pr_facts(false, false, Some(false));
+    assert_eq!(facts, PrFacts::default());
+}
+
+/// A forge that lags and still calls the newest pull request open keeps the
+/// recorded one.
+#[test]
+fn a_recorded_pull_request_the_newest_look_calls_open_is_kept() {
+    let facts = live_pr_facts(false, false, Some(true));
+    assert_eq!(facts.number, Some(7));
+}
