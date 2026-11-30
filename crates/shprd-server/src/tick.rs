@@ -173,19 +173,19 @@ impl FactsSource for LiveFacts {
                     return Some(PrFacts::default());
                 };
                 let status = forge.status(number).ok()?;
-                if !status.merged {
-                    // `find_open` (open pull requests only) found none for the
-                    // branch, so this unmerged one is closed (CI or a person
-                    // closed it): it is no pull request for the task. A pull
-                    // request that is open never reaches here; the arm above
-                    // reports it with its number, head and checks. An approval
-                    // is never tied to a closed one; the landing opens a fresh
-                    // one for the current head.
+                // Only a pull request the forge says is closed and unmerged is
+                // no pull request for the task: the landing opens a fresh one
+                // for the current head, and an approval is never tied to the
+                // closed one. Anything else (open, or the forge cannot say)
+                // keeps its number, head and checks as before.
+                let closed = !status.merged
+                    && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
+                if closed {
                     return Some(PrFacts::default());
                 }
                 Some(PrFacts {
-                    open: false,
-                    merged: true,
+                    open: !status.merged,
+                    merged: status.merged,
                     checks: status.checks_passed,
                     head: Some(status.head_sha),
                     number: Some(number),

@@ -19,7 +19,7 @@ use shprd_core::event::{Actor, CheckReport, Event, EventKind, ReportStatus, Revi
 use shprd_core::log::{Clock, EventLog, SystemClock};
 use shprd_core::state::RunState;
 use shprd_core::tick::PrFacts;
-use shprd_git::forge::{FakeForge, Forge, ForgeError, Pr, PrStatus};
+use shprd_git::forge::{FakeForge, Forge, ForgeError, Pr, PrLook, PrStatus};
 use shprd_server::Worker;
 use shprd_server::hub::Hub;
 use shprd_server::tick::{self, FactsSource, FallbackSource, SharedForge};
@@ -210,6 +210,10 @@ impl SharedFake {
 }
 
 impl Forge for SharedFake {
+    fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
+        self.with(|forge| forge.newest(head))
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         self.with(|forge| forge.find_open(head))
     }
@@ -3710,4 +3714,72 @@ fn a_protected_path_declared_in_scope_is_held_for_accept_then_lands_once_approve
         landed.iter().any(|action| action == "land"),
         "the land step proceeds once approved: {landed:?}"
     );
+}
+
+/// Facts for task A, whose log knows pull request 7, from a forge where
+/// `open` says whether it is found open and `look`/`merged` script the rest.
+fn live_pr_facts(open: bool, merged: bool, look: Option<bool>) -> PrFacts {
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    log.push(ev(
+        50,
+        EventKind::TaskPrOpened {
+            task: String::from("A"),
+            number: 7,
+            url: String::from("https://example.invalid/pull/7"),
+            head: String::from("shprd/r1/A"),
+        },
+    ));
+    let fixture = Fixture::new(log);
+    let pr = Pr {
+        number: 7,
+        url: String::from("https://example.invalid/pull/7"),
+        head: String::from("shprd/r1/A"),
+    };
+    let status = PrStatus {
+        approved: false,
+        checks_passed: Some(true),
+        merged,
+        head_sha: String::from("abc123"),
+    };
+    let forge = SharedFake::new(Vec::new());
+    forge.with(|f| {
+        f.set_status(7, status);
+        if open {
+            f.add_open(pr);
+        }
+        if let Some(open) = look {
+            f.set_newest(PrLook {
+                url: String::from("https://example.invalid/pull/7"),
+                open,
+            });
+        }
+    });
+    let shared: SharedForge = Arc::new(forge);
+    let facts = shprd_server::LiveFacts::new(shared, Arc::new(|_state| BTreeSet::new()));
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    facts.pr(task, &state).expect("the forge answered")
+}
+
+#[test]
+fn an_open_pull_request_keeps_its_number_head_and_checks() {
+    let facts = live_pr_facts(true, false, Some(true));
+    assert!(facts.open && !facts.merged);
+    assert_eq!(facts.number, Some(7));
+    assert_eq!(facts.head.as_deref(), Some("abc123"));
+    assert_eq!(facts.checks, Some(true));
+}
+
+#[test]
+fn a_closed_unmerged_pull_request_is_no_pull_request_so_a_fresh_one_opens() {
+    let facts = live_pr_facts(false, false, Some(false));
+    assert_eq!(facts, PrFacts::default());
+}
+
+#[test]
+fn a_merged_pull_request_is_recorded_as_landed() {
+    let facts = live_pr_facts(false, true, Some(false));
+    assert!(facts.merged && !facts.open);
+    assert_eq!(facts.number, Some(7));
 }
