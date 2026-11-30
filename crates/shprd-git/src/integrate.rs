@@ -674,23 +674,27 @@ mod land_lock_tests {
         let other = open_lock(land_lock_path(home, "repo", "T2")).expect("open");
         assert!(other.try_lock().is_ok());
 
-        // A second lander blocks in `lock_land` while the first holds the lock,
-        // and gets it once the first lets go. Ordering is explicit: the lander
-        // signals just before it blocks, and `try_lock` (never a sleep) shows
-        // it has not won while `first` is held.
-        let (about_to_lock, started) = std::sync::mpsc::channel();
+        // A second lander cannot take the lock while the first holds it, and
+        // gets it once the first lets go. Ordering is explicit, never timed:
+        // the lander itself proves the lock is held (`try_lock` would block),
+        // and only then signals; the parent releases `first` only after that
+        // signal, so the lander's check always ran while `first` was held.
+        // Its `lock_land` may run before or after the release; either way it
+        // returns only once the lock is free.
+        let (held_seen, seen) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let lander = scope.spawn(|| {
-                about_to_lock.send(()).expect("signal");
+                let probe = open_lock(land_lock_path(home, "repo", "T1")).expect("open");
+                assert!(matches!(
+                    probe.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                held_seen.send(()).expect("signal");
                 lock_land(home, "repo", "T1").expect("the second lock")
             });
-            started.recv().expect("the lander started");
-            assert!(matches!(
-                held.try_lock(),
-                Err(std::fs::TryLockError::WouldBlock)
-            ));
+            seen.recv().expect("the lander saw the lock held");
             drop(first);
-            // The blocked lander now acquires; join returns only once it has.
+            // The lander acquires once `first` is gone; join returns only then.
             let second = lander.join().expect("the lander finished");
             assert!(matches!(
                 held.try_lock(),
