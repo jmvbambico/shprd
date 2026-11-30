@@ -434,6 +434,7 @@ impl<F: Forge> Forge for CachingForge<F> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
