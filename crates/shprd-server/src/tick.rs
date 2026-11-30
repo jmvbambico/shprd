@@ -173,9 +173,15 @@ impl FactsSource for LiveFacts {
                     return Some(PrFacts::default());
                 };
                 let status = forge.status(number).ok()?;
+                if !status.merged {
+                    // Closed unmerged (CI or a person closed it): it is no
+                    // pull request for the task. An approval is never tied to
+                    // it; the landing opens a fresh one for the current head.
+                    return Some(PrFacts::default());
+                }
                 Some(PrFacts {
-                    open: !status.merged,
-                    merged: status.merged,
+                    open: false,
+                    merged: true,
                     checks: status.checks_passed,
                     head: Some(status.head_sha),
                     number: Some(number),
