@@ -184,8 +184,8 @@ impl FactsSource for LiveFacts {
                 // word: the newest pull request for the branch is closed. When
                 // the newest look errors or finds nothing, the forge has not
                 // said it is closed, so the record is kept as it was.
-                let closed = !status.merged
-                    && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
+                let closed =
+                    !status.merged && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
                 if closed {
                     return Some(PrFacts::default());
                 }
