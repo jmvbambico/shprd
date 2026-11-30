@@ -57,6 +57,9 @@ struct Payload {
     tool: String,
     /// The tool's input, kept whole so a question's answer can be put back.
     input: Value,
+    /// The whole payload as text, so Claude Code's own warning wording is found
+    /// wherever the program put it.
+    raw: String,
 }
 
 impl Payload {
@@ -76,6 +79,7 @@ impl Payload {
                 .unwrap_or_default()
                 .to_string(),
             input: value.get("tool_input").cloned().unwrap_or(Value::Null),
+            raw,
         }
     }
 }
@@ -668,6 +672,13 @@ const DANGEROUS_RM_MESSAGE: &str = "Denied: this rm deletes a path built from a 
 Rewrite it with a literal path (rm -f /private/tmp/claude-501/<task>/x.rc) or guard the variable \
 (rm -f \"${D:?}\"/*.rc), then run it again.";
 
+/// The message when Claude Code cannot follow a `cd` before an `rm`.
+const DANGEROUS_RM_CD_MESSAGE: &str = "Denied: Claude Code cannot follow the directory change before this rm, so it cannot tell what would be removed. \
+Drop the cd and give the rm an absolute path (rm -rf /abs/path/to/target), then run it again.";
+
+/// The start of Claude Code's own warning on a risky `rm`.
+const DANGEROUS_RM_WARNING: &str = "dangerous rm operation";
+
 /// Whether a shell command runs `rm` (as the command word, not as an argument
 /// or inside a quoted string) on an argument with an unguarded `$VAR`.
 fn has_dangerous_rm(command: &str) -> bool {
@@ -734,20 +745,35 @@ fn has_dangerous_rm(command: &str) -> bool {
     false
 }
 
-/// The immediate denial for a Bash `rm` on a possibly-empty variable path.
+/// The immediate denial for a Bash `rm` that Claude Code warns about.
+///
+/// Matches on Claude Code's "Dangerous rm operation" warning text when the
+/// payload carries it (its "can't follow the directory changes" wording gets
+/// the absolute-path advice), and on a possibly-empty variable path in the
+/// command otherwise.
 fn dangerous_rm_denial(payload: &Payload) -> Option<Value> {
     if payload.tool != "Bash" {
         return None;
     }
-    let command = payload.input.get("command")?.as_str()?;
-    has_dangerous_rm(command).then(|| {
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PermissionRequest",
-                "decision": { "behavior": "deny", "message": DANGEROUS_RM_MESSAGE },
-            }
-        })
-    })
+    let command = payload.input.get("command").and_then(Value::as_str);
+    let raw = payload.raw.to_lowercase();
+    let message = if raw.contains(DANGEROUS_RM_WARNING) {
+        if raw.contains("follow the directory change") {
+            DANGEROUS_RM_CD_MESSAGE
+        } else {
+            DANGEROUS_RM_MESSAGE
+        }
+    } else if command.is_some_and(has_dangerous_rm) {
+        DANGEROUS_RM_MESSAGE
+    } else {
+        return None;
+    };
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": { "behavior": "deny", "message": message },
+        }
+    }))
 }
 
 /// Whether an answer means "no".
@@ -813,6 +839,7 @@ mod tests {
         let payload = Payload {
             tool: "Bash".to_string(),
             input: json!({"command": "cargo test", "description": "Run the tests"}),
+            ..Payload::default()
         };
         let made = words(&payload).expect("words");
         assert_eq!(made.kind, AskKind::Permission);
@@ -825,6 +852,7 @@ mod tests {
         let bash = |command: &str| Payload {
             tool: "Bash".to_string(),
             input: json!({ "command": command }),
+            ..Payload::default()
         };
         let denial = dangerous_rm_denial(&bash("D=/private/tmp/x; rm -f $D/*.rc")).expect("denied");
         let decision = &denial["hookSpecificOutput"]["decision"];
@@ -843,8 +871,33 @@ mod tests {
         let other = Payload {
             tool: "Edit".to_string(),
             input: json!({ "command": "rm $D" }),
+            ..Payload::default()
         };
         assert!(dangerous_rm_denial(&other).is_none());
+    }
+
+    #[test]
+    fn claudes_dangerous_rm_warning_text_is_denied_with_the_wording_it_fits() {
+        let with = |raw: &str| Payload {
+            tool: "Bash".to_string(),
+            input: json!({ "command": "cd .shprd && rm -rf proof/*" }),
+            raw: raw.to_string(),
+        };
+        let cd = "Dangerous rm operation on '.shprd/proof/*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove";
+        let denial = dangerous_rm_denial(&with(cd)).expect("denied");
+        let message = denial["hookSpecificOutput"]["decision"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(message.contains("Drop the cd") && message.contains("absolute path"));
+        let empty = "Dangerous rm operation on possibly-empty variable path";
+        let denial = dangerous_rm_denial(&with(empty)).expect("denied");
+        assert!(
+            denial["hookSpecificOutput"]["decision"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("literal path")
+        );
+        assert!(dangerous_rm_denial(&with("Run: cargo test")).is_none());
     }
 
     #[test]
@@ -871,6 +924,7 @@ mod tests {
                     {"label": "Postgres (Recommended)"}
                 ]
             }]}),
+            ..Payload::default()
         };
         let made = words(&payload).expect("words");
         assert_eq!(made.kind, AskKind::Question);
@@ -884,6 +938,7 @@ mod tests {
         let payload = Payload {
             tool: "ExitPlanMode".to_string(),
             input: json!({"plan": "1. Add a queue\n2. Add a hook"}),
+            ..Payload::default()
         };
         let made = words(&payload).expect("words");
         assert_eq!(made.kind, AskKind::Plan);
