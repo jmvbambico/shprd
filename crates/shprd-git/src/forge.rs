@@ -112,6 +112,18 @@ pub trait Forge {
         Ok(None)
     }
 
+    /// When the forge's rate limit resets, in seconds since the Unix epoch, for
+    /// a forge that can say. `None` when it does not know.
+    fn rate_limit_reset(&self) -> Option<u64> {
+        None
+    }
+
+    /// A line the forge wants the coordinator to hear, handed out once (a
+    /// spent rate limit, say). `None` when there is nothing new to say.
+    fn take_notice(&self) -> Option<String> {
+        None
+    }
+
     /// Opens a pull request from `head` into `base`, with `title` and the body
     /// read from `body_file`.
     ///
@@ -381,6 +393,16 @@ impl GhForge {
     fn checks(&self, number: u64) -> Result<(Option<bool>, Vec<String>), ForgeError> {
         let args = vec!["pr".to_string(), "checks".to_string(), number.to_string()];
         let output = self.exec(&args)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_rate_limited(&stderr) {
+            // A spent rate limit exits 1 like a failing check, with no rows:
+            // read as a verdict it would fail every check on the board.
+            return Err(ForgeError::Failed {
+                args,
+                code: output.status.code(),
+                stderr: stderr.trim().to_string(),
+            });
+        }
         let failed = Self::failed_rows(&String::from_utf8_lossy(&output.stdout));
         let verdict = match output.status.code() {
             Some(0) => Some(true),
@@ -602,6 +624,18 @@ impl Forge for GhForge {
         Ok(self.checks(number)?.1)
     }
 
+    fn rate_limit_reset(&self) -> Option<u64> {
+        // `gh api rate_limit` is free: it never counts against the limit.
+        let args = ["api", "rate_limit", "--jq"]
+            .map(String::from)
+            .into_iter()
+            .chain([String::from(
+                "[.resources[] | select(.remaining == 0) | .reset] | max // empty",
+            )])
+            .collect::<Vec<_>>();
+        self.run(&args).ok()?.trim().parse().ok()
+    }
+
     fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
         let Some(run_id) = self
             .check_link(number, check)?
@@ -632,6 +666,11 @@ impl Forge for GhForge {
         ];
         self.run(&args).map(|_| ())
     }
+}
+
+/// Whether a forge client's complaint says GitHub's API rate limit is spent.
+pub fn is_rate_limited(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("rate limit")
 }
 
 /// A forge that records what it was asked and answers from a script.

@@ -856,7 +856,11 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
         let repo = state.repo.clone();
         let release = crate::release::settings(state.home.as_deref(), &repo);
         snapshot = blocking(move || {
-            let forge = shprd_git::forge::GhForge::new(&repo);
+            // The tick's own cache: the card and the land step share answers.
+            let forge = shprd_git::forge_cache::CachingForge::new(
+                shprd_git::forge::GhForge::new(&repo),
+                shprd_git::forge_cache::shared_cache(&repo),
+            );
             crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &release, &forge);
             snapshot
         })
