@@ -1610,6 +1610,51 @@ mod tests {
     }
 
     #[test]
+    fn a_protected_checks_task_is_held_then_lands_once_approved() {
+        // SHP-35's case: merge = checks, a protected path, no approval. The
+        // land step holds it (so the board must say For you); an approval of
+        // its head makes the very same step land it.
+        let mut facts = Facts {
+            local: true,
+            ..Facts::default()
+        };
+        facts.protected.insert("A".to_string());
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut log = ready_log("A");
+        let held = plan_for(&folded(&log), &facts, &cfg);
+        assert!(
+            matches!(held.as_slice(), [Step::NeedsYou { task, .. }] if task == "A"),
+            "{held:?}"
+        );
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        let policy = effective_policy(MergePolicy::Checks, true);
+        assert!(awaits_person(policy, task, None), "the board reads this");
+
+        log.push(Event {
+            seq: 8,
+            at_ms: 8_000,
+            actor: Actor::Human,
+            kind: EventKind::TaskApproved {
+                task: "A".to_string(),
+                number: 0,
+                head_sha: "A-commit".to_string(),
+            },
+        });
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        assert!(!awaits_person(policy, task, None));
+        let landed = plan_for(&state, &facts, &cfg);
+        assert_eq!(
+            landed,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Ask,
+            }]
+        );
+    }
+
+    #[test]
     fn an_approved_ask_lands_itself() {
         let mut log = ready_log("A");
         log.push(ev(
