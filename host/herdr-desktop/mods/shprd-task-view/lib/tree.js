@@ -126,7 +126,7 @@ export function livePick(pickedId, herdrSpaces = []) {
 /**
  * What `spaces.picked` should be now, so the panes follow the window's own space.
  *
- * - none picked ("All spaces") stays none;
+ * - none picked becomes the window's own space (there is no "All spaces");
  * - a pick whose Herdr space was closed moves to the space the window shows;
  * - when the window's space changes (`previousActive` was another), a pick that
  *   does not stand for the new one follows it.
@@ -134,10 +134,11 @@ export function livePick(pickedId, herdrSpaces = []) {
  * Returns the id to share, the same as `pickedId` when nothing changes.
  */
 export function followPick(state, pickedId, herdrSpaces = [], previousActive = null) {
-  if (pickedId === null || pickedId === undefined) return null;
   const list = Array.isArray(herdrSpaces) ? herdrSpaces : [];
   const active = list.find((space) => space?.active) ?? null;
   const mine = active ? `herdr:${active.id}` : null;
+  // The Tasks pane always shows one space: none picked means the window's own.
+  if (pickedId === null || pickedId === undefined) return mine;
   if (livePick(pickedId, list) === null) return mine;
   if (active && previousActive !== null && previousActive !== active.id) {
     const same = resolveSpace(state, pickedId, list) === resolveSpace(state, mine, list);

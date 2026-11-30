@@ -48,7 +48,7 @@ import {
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
-import { followPick, graphRows, herdrSpaceOf, pickedName, scopeToSpace, spacesOf } from "./lib/tree.js";
+import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
 import { followChanges } from "./lib/watch.js";
 
@@ -111,7 +111,7 @@ export default class Tasks extends View {
     this.searching = false;
     // Group by (For you / Space / Status), remembered.
     this.groupBy = groupMode(this.load("groupby", "you"));
-    this.chips = { primary: [], more: [] };
+    this.chips = [];
     // PROTOTYPE (SHPR-18): one panel, two views of the same board.
     this.view = this.load("view", "tasks") === "graph" ? "graph" : "tasks";
     // The search field: "Filter tasks", filters as you type. Esc clears it; F gets
@@ -172,10 +172,14 @@ export default class Tasks extends View {
         } else if (command === "graph") this.show("graph");
         else if (command === "tasks") this.show("tasks");
         else if (command === "group") this.popup("group");
-        else if (command === "more") this.popup("more");
         else if (command === "group-you" || command === "group-space" || command === "group-status") {
           this.setGroup(command.slice("group-".length));
         } else if (command === "filter-all") this.pick("all");
+        else if (command.startsWith("filter:")) {
+          // `run("shprd-tasks.filter:working")`: a script's way to choose a filter chip
+          // when a live check has no pointer for it (same `pick` as a click).
+          this.pick(command.slice("filter:".length));
+        }
         else if (command === "focus") {
           this.handle.focus();
           cx.notify();
@@ -413,7 +417,6 @@ export default class Tasks extends View {
     this.lastChoice = req.at;
     if (Date.now() - req.at > 10_000) return;
     if (req.menu === "group") this.setGroup(req.key);
-    else if (req.menu === "more") this.pick(req.key);
     else if (req.menu === "view") this.show(req.key);
   }
 
@@ -424,10 +427,10 @@ export default class Tasks extends View {
     this.cx.notify();
   }
 
-  /** Opens one of the panel's popups (Group by, More) over the header. */
+  /** Opens one of the panel's popups (Group by) over the header. */
   popup(menu) {
-    const items = menu === "more" ? this.chips.more : GROUP_MODES;
-    const current = menu === "more" ? this.filter : this.groupBy;
+    const items = GROUP_MODES;
+    const current = this.groupBy;
     const rows = tasksMenu({ menu, items, current });
     if (rows.length === 0) return;
     openOverlay({
@@ -590,11 +593,6 @@ export default class Tasks extends View {
       );
   }
 
-  /** Whether there is more than one space to choose between. */
-  hasSpaces() {
-    return (this.state?.spaces ?? []).length > 1 || this.picked() !== null;
-  }
-
   /**
    * A fresh `tasks.focus` request (the Needs you badge or pill, `openNeeds` in
    * `lib/panel.js`): shows the list with every status, unfolds the groups and
@@ -696,13 +694,15 @@ export default class Tasks extends View {
     const colors = tone(t);
     // The picked space (`spaces.picked`) narrows the list and the Graph; the
     // "All spaces" chip puts every space back.
-    const board = scopeToSpace(this.state, this.picked(), spaces());
+    const list = spaces() ?? [];
+    const own = list.find((space) => space?.active);
+    const board = scopeToSpace(this.state, this.picked() ?? (own?.id ? `herdr:${own.id}` : null), list);
     const tally = counts(board);
     const query = this.query.value() ?? "";
     const chips = filterChips(board);
     this.chips = chips;
     // A chip kept for a word nobody is in any more would show an empty list: fall back.
-    const known = [...chips.primary, ...chips.more].some((c) => c.key === this.filter);
+    const known = chips.some((c) => c.key === this.filter);
     const filter = known ? this.filter : "all";
     const view = listView(board, {
       query,
@@ -909,14 +909,11 @@ export default class Tasks extends View {
   }
 
   /**
-   * The filter row: "All statuses", the chips that have rows (Needs you, Working,
-   * Ready) and "More ⌄" for the rest, each with its count. A chip stays while
-   * searching, so a search can be narrowed by status.
-   *
-   * More opens as a popup (the menu mod's), as Shepherdr's does.
+   * The filter row: All, Needs decision, Working, Merging, Queued, Done, each
+   * with its count. The Tasks pane shows only the space being viewed, so there
+   * is no space chip. A chip stays while searching, so a search can be narrowed.
    */
   filterRow(t, chips, filter) {
-    const pickedMore = chips.more.find((c) => c.key === filter) ?? null;
     return v_flex()
       .flex_none()
       .child(
@@ -927,36 +924,8 @@ export default class Tasks extends View {
           .pt(6)
           .gap(2)
           .overflow_hidden()
-          .when(this.hasSpaces(), (el) => {
-            // The picked space is a chip of its own (its name); "All spaces" puts
-            // every space back (Q1).
-            const picked = this.picked();
-            return el
-              .when(picked !== null, (e) => e.child(this.chip(t, "picked", pickedName(this.state, picked, spaces()), 0, true, () => {})))
-              .child(
-                this.chip(t, "space", "All spaces", 0, picked === null, () => {
-                  setShared("spaces.picked", null);
-                  this.cx.notify();
-                }),
-              );
-          })
-          .child(this.chip(t, "all", "All statuses", 0, filter === "all", () => this.pick("all")))
           .children(
-            chips.primary.map((c) =>
-              this.chip(t, c.key, c.word, c.count, filter === c.key, () => this.pick(c.key)),
-            ),
-          )
-          .when(chips.more.length > 0, (el) =>
-            el.child(
-              this.chip(
-                t,
-                "more",
-                pickedMore ? pickedMore.word : "More ⌄",
-                pickedMore ? pickedMore.count : 0,
-                pickedMore !== null,
-                () => this.popup("more"),
-              ),
-            ),
+            chips.map((c) => this.chip(t, c.key, c.word, c.count, filter === c.key, () => this.pick(c.key))),
           ),
       );
   }
