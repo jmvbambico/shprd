@@ -233,9 +233,7 @@ pub(crate) fn settle_integration_pr(
         if verdict == PrVerdict::Gone {
             return Some(verdict);
         }
-        if head.is_none() {
-            return None;
-        }
+        head.as_ref()?;
         match head_now(&pr.branch) {
             now if now == head => Some(verdict),
             // The forge could not say what the head is: not a new head.
