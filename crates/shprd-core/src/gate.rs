@@ -141,6 +141,40 @@ pub fn provenance(task: &Task, attempt: u32, bytes: &[u8]) -> Option<ReviewSourc
 pub const ROUNDS_SPENT_OPTIONS: [&str; 3] =
     ["retry with another round", "take it as it is", "drop it"];
 
+/// What every ask id of a dropped-dependency card begins with.
+pub const DEP_DROPPED_ASK_PREFIX: &str = "dep-dropped-";
+
+/// The choices a dropped-dependency card offers.
+pub const DEP_DROPPED_OPTIONS: [&str; 2] = ["start anyway", "drop it"];
+
+/// The choice that lets a task start although its dependency was dropped.
+pub const START_ANYWAY_CHOICE: &str = DEP_DROPPED_OPTIONS[0];
+
+/// The id of the card a dependent raises because `dep` was dropped.
+///
+/// It names the dependency, so one dropped dependency has one card per
+/// dependent.
+pub fn dep_dropped_ask(dep: &str) -> String {
+    format!("{DEP_DROPPED_ASK_PREFIX}{dep}")
+}
+
+/// The words of the card a dependent raises when `dep` was dropped.
+pub fn dep_dropped_body(task: &str, dep: &str) -> String {
+    format!(
+        "{task}: its dependency {dep} was dropped, so it cannot land first; answer the card `{}`: start anyway, or drop it",
+        dep_dropped_ask(dep),
+    )
+}
+
+/// Whether the person answered `start anyway` on the card for `dep` of `task`.
+pub fn dep_start_anyway(state: &RunState, task: &str, dep: &str) -> bool {
+    state
+        .asks
+        .get(&(task.to_string(), dep_dropped_ask(dep)))
+        .and_then(|ask| ask.answer.as_ref())
+        .is_some_and(|answer| answer.text.trim().to_ascii_lowercase().starts_with("start"))
+}
+
 /// The choice that spends one more review round.
 pub const RETRY_CHOICE: &str = ROUNDS_SPENT_OPTIONS[0];
 
@@ -367,6 +401,21 @@ pub fn high_risk_globs_from_yaml(text: &str) -> Vec<String> {
 /// of the person's: the engine spends the round it grants. `None` for any other
 /// ask, any other answer, or a task the run no longer holds open.
 pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<EventKind> {
+    // A dropped dependency's card: `drop it` drops the dependent, and
+    // `start anyway` is read by the spawn rule from the answer itself.
+    if ask.starts_with(DEP_DROPPED_ASK_PREFIX) {
+        return answer
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("drop")
+            .then(|| EventKind::TaskDropped {
+                task: task.id.clone(),
+                reason: format!(
+                    "the person answered `{}` on the card `{ask}`",
+                    answer.trim()
+                ),
+            });
+    }
     let stuck = ask.starts_with(crate::review::STUCK_ASK_PREFIX);
     if !ask.starts_with(ROUNDS_SPENT_ASK_PREFIX) && !stuck {
         return None;
