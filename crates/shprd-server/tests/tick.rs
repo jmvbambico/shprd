@@ -3588,3 +3588,126 @@ fn checks_policy_with_a_failed_check_sends_the_task_back_naming_the_check() {
         next.steps
     );
 }
+
+/// SHP-35's case through a real pass: a task that passed review, declared a
+/// protected path (`AGENTS.md`) in its scope and really changed it, under
+/// `merge = checks`. Its pull request was closed unmerged earlier.
+#[test]
+fn a_protected_path_declared_in_scope_is_held_for_accept_then_lands_once_approved() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("AGENTS.md"), "rules\n").expect("write");
+    git_in(&repo, &["add", "AGENTS.md"]);
+    git_in(&repo, &["commit", "-q", "-m", "base"]);
+    git_in(&repo, &["branch", "integration/m8"]);
+    git_in(&repo, &["checkout", "-q", "-b", "shprd/r1/A"]);
+    std::fs::write(repo.join("AGENTS.md"), "new rules\n").expect("write");
+    git_in(&repo, &["commit", "-q", "-am", "work"]);
+    let sha = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    git_in(&repo, &["checkout", "-q", "main"]);
+    let worktree = temp.path().join("wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &worktree.display().to_string(),
+            "shprd/r1/A",
+        ],
+    );
+
+    let mut log = vec![started()];
+    log.extend(ready_task(
+        2,
+        "A",
+        &sha,
+        &worktree.display().to_string(),
+        "shprd/r1/A",
+        313,
+    ));
+    // Declared in scope: the task asked for AGENTS.md, so it is no surprise,
+    // but it is still the person's to accept.
+    if let Some(Event {
+        kind: EventKind::TaskAdded { scope, .. },
+        ..
+    }) = log
+        .iter_mut()
+        .find(|e| matches!(e.kind, EventKind::TaskAdded { .. }))
+    {
+        scope.push("AGENTS.md".to_string());
+    }
+    let fixture = Fixture::new(log);
+    // The worker runs in the fixture's own repo: put the git history there.
+    let fixture = {
+        let target = fixture.repo.clone();
+        let status = std::process::Command::new("cp")
+            .arg("-R")
+            .arg(repo.join(".git"))
+            .arg(target.join(".git"))
+            .status()
+            .expect("cp");
+        assert!(status.success());
+        git_in(&target, &["checkout", "-q", "-f", "main"]);
+        fixture
+    };
+    // Its earlier pull request is closed unmerged: no pull request for it.
+    let mut scripted = Scripted::default();
+    scripted.prs.insert("A".to_string(), PrFacts::default());
+    let facts: Arc<dyn FactsSource> = Arc::new(scripted);
+    let steps = |fixture: &Fixture| {
+        let worker = fixture.worker(
+            facts.clone(),
+            Arc::new(SharedFake::new(vec![])),
+            config(shprd_core::config::MergePolicy::Checks),
+            recording_start(Arc::new(Mutex::new(Vec::new()))),
+        );
+        worker
+            .tick()
+            .expect("the pass ran")
+            .steps
+            .into_iter()
+            .map(|step| step.action)
+            .collect::<Vec<_>>()
+    };
+    let held = steps(&fixture);
+    eprintln!(
+        "HELD {held:?} {:?}",
+        fixture
+            .state()
+            .tasks
+            .get("A")
+            .map(|t| (t.status, t.approved_head.clone()))
+    );
+    assert!(
+        held == ["needs_you"],
+        "held for Accept, not landed: {held:?}"
+    );
+    // The person's Accept records an approval of the head.
+    let mut log = EventLog::open(&fixture.repo.join(".shprd").join("events.jsonl")).expect("log");
+    log.append(
+        Actor::Human,
+        EventKind::TaskApproved {
+            task: "A".to_string(),
+            number: 313,
+            head_sha: sha,
+        },
+        &SystemClock,
+    )
+    .expect("approve");
+    let landed = steps(&fixture);
+    eprintln!(
+        "LANDED {landed:?} {:?}",
+        fixture
+            .state()
+            .tasks
+            .get("A")
+            .map(|t| (t.status, t.approved_head.clone()))
+    );
+    assert!(
+        landed.iter().any(|action| action == "land"),
+        "the land step proceeds once approved: {landed:?}"
+    );
+}
