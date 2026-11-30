@@ -13,15 +13,18 @@ design. Read [docs/plan.md](docs/plan.md) for what's being built now.
 |---|---|---|---|---|
 | format | `cargo fmt --all --check` | yes | yes | yes |
 | lint | `cargo clippy --workspace --all-targets -- -D warnings` | yes | yes | yes |
-| unit tests | `cargo test --workspace` | yes | yes | yes |
+| unit tests | workers: `cargo test -p <crate>` for each crate changed, plus crates that depend on it when a public API changed; full: `cargo test --workspace` | yes (changed crates only) | yes (full) | yes (full, on each task PR) |
 | integration tests | `cargo test --workspace --features it -- --test-threads=1` | **no** | yes | no |
 | desktop mods | `host/herdr-desktop/bin/check` (`--no-app` where `herdr-app` is not installed) | yes, when the task touches `host/herdr-desktop` | yes | **no** (CI does not run it yet) |
 | web app | `cd web && npm ci && npx tsc --noEmit && npm run build && npm test` | yes, when the task touches `web/` or a DTO | yes | yes (the `web` job) |
 | generated types | `cargo run -p shprd-server --example export-ts`, then `git diff --exit-code web/src/gen` | yes, when a DTO in `shprd-server` or `shprd-remote` changed | yes | yes (the `web` job) |
 
 - `cargo test --workspace` stops at the first failing crate: use `--no-fail-fast`; `shprd-mux-hc` host tests can flake under load, rerun them alone.
-- Workers run the first three gates in their own worktree before reporting
-  done, and say which ones they ran.
+- Workers run the format and lint gates, and `cargo test -p <crate>` for each
+  crate they changed (plus crates that depend on it when a public API changed),
+  in their own worktree before reporting done, and say which ones they ran.
+  Workers do not run `cargo test --workspace`: CI runs it on each task PR
+  (`tasks.merge = checks`) and it runs once per batch on the integration branch.
 - The integration tests run only on the integration branch, once per batch,
   and never in two places at once.
 - A DTO change is not done until `web/src/gen` is regenerated and committed:
