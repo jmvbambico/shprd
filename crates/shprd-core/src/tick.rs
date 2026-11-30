@@ -135,8 +135,8 @@ pub struct Facts {
     /// this fact: reading and judging the file is the executor's work.
     #[serde(default)]
     pub settled_findings: BTreeSet<String>,
-    /// The tasks whose real diff touches a protected path they did not declare
-    /// ([`crate::gate::protected_undeclared`]).
+    /// The tasks whose real diff touches a protected path, declared in scope or
+    /// not (`shprd_git::changed::protected_hold_for_task`).
     ///
     /// Such a task never lands by itself: under an automatic merge policy it
     /// waits for the person's Accept, as under `ask`. Nothing is refused.
