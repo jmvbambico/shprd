@@ -178,8 +178,8 @@ impl FactsSource for LiveFacts {
                 // for the current head, and an approval is never tied to the
                 // closed one. Anything else (open, or the forge cannot say)
                 // keeps its number, head and checks as before.
-                let closed = !status.merged
-                    && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
+                let closed =
+                    !status.merged && matches!(forge.newest(branch), Ok(Some(look)) if !look.open);
                 if closed {
                     return Some(PrFacts::default());
                 }
