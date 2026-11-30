@@ -819,7 +819,7 @@ test("a row offers the one verb the engine has for its state", () => {
   // T2 is passed, so its act opens the Accept card rather than posting a verb.
   // It needs the person too, so it can also be dropped from its row.
   assert.deepEqual(rowActions(boardTask("T2")), [
-    { id: "review", label: "Review", action: null },
+    { id: "review", label: "Accept", action: null },
     { id: "drop", label: "Drop", action: null },
   ]);
   // T3 failed its review: the send-back is a spawn, which is what a retry is.

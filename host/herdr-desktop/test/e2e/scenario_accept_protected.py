@@ -6,7 +6,7 @@
 ONE private Herdr window (scenario.py's isolation: private HC/XDG/SHPRD dirs, a copy of the app home, torn
 down by recorded pid). The fixture is `fixture.py`'s recipe with one task, T1, whose branch changes AGENTS.md
 (a protected path T1 did not declare) under `merge = "auto"`: the engine must wait for the person. The Tasks
-pane is shot (T1 under For you with its Review pill), Review is clicked, the card's Accept is clicked, and the
+pane is shot (T1 under For you with its Accept pill), the row Accept is clicked, the card's Accept is clicked, and the
 pane is shot again once T1 is merging or done. No agent starts and no model is called.
 """
 import argparse
@@ -131,19 +131,19 @@ def main():
             return sent
 
         p = sc.shot(e, out, "1-for-you-with-accept")
-        px, size = row_action(p, "T1", "Review")
+        px, size = row_action(p, "T1", "Accept")
         if not px:  # OCR misreads the pill: it is the word just left of the row's "Reopen" pill
             ws, size = rc.words(p)
             reopen = [w for w in ws if w[4] == "Reopen" and w[0] > 0.59 * size[0]]
-            assert len(reopen) == 1, "no Reopen pill to find the Review pill by"
+            assert len(reopen) == 1, "no Reopen pill to find the Accept pill by"
             r = reopen[0]
             left = [w for w in ws if abs(w[1] - r[1]) < 20 and w[0] < r[0] and r[0] - w[0] < 300]
-            assert left, "no Review pill left of Reopen"
+            assert left, "no Accept pill left of Reopen"
             w = max(left, key=lambda q: q[0])
             px = (w[0] + w[2] / 2, w[1] + w[3] / 2)
         apx = None
         for attempt in range(3):  # the first click may only focus the window
-            click(px, size, f"T1 Review (try {attempt + 1})")
+            click(px, size, f"T1 row Accept (try {attempt + 1})")
             time.sleep(3)
             p = sc.shot(e, out, "2-accept-card")
             apx, size = dialog_accept(p)
