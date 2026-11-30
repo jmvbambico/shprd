@@ -615,6 +615,12 @@ impl Worker {
         // The release pull request reaches the board only clean and green: a
         // conflict is synced or told, a red check is told, both once.
         self.release_pass(&state);
+        // A spent rate limit is told once, with the reset time, whichever of the
+        // pass or the board's snapshot first ran into it.
+        if let Some(line) = self.forge().take_notice() {
+            tracing::warn!(%line, "the forge is rate limited");
+            self.tell_coordinator(&state, &line);
+        }
         self.record_failures(&report);
         self.record(&pass::LastPass::of(
             &report,

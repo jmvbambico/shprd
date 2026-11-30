@@ -6,6 +6,7 @@
 pub mod archive;
 pub mod changed;
 pub mod forge;
+pub mod forge_cache;
 pub mod gate;
 pub mod git;
 pub mod integrate;
