@@ -1517,7 +1517,7 @@ impl Worker {
                     && shprd_core::rules::ready_to_land(task).is_ok()
             })
             .filter(|task| {
-                !shprd_git::changed::protected_for_task(&self.repo, state, task).is_empty()
+                !shprd_git::changed::protected_hold_for_task(&self.repo, state, task).is_empty()
             })
             .map(|task| task.id.clone())
             .collect()
