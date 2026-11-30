@@ -485,7 +485,7 @@ fn step_for(
     // that still shows busy (background shells, a monitor) has nothing left to do
     // and must not hold the land. Only a worker that took the work up again — a
     // new commit (`moved`) or a new report, which leaves `Passed` — does.
-    let finished = task.status == TaskStatus::Passed
+    let finished = (task.status == TaskStatus::Passed || rules::accepted_after_failure(task))
         && !facts.moved.contains(&task.id)
         && rules::ready_to_land(task).is_ok();
     let busy = matches!(phase, Phase::Merging)
@@ -601,6 +601,11 @@ fn after_failed_review(
 ) -> Option<Step> {
     let state = input.state;
     if task.status != TaskStatus::Failed {
+        return None;
+    }
+    // A person who took the failure as it is has answered it: the next step is
+    // the land path (pull request, then CI), never another attempt or a card.
+    if rules::accepted_after_failure(task) {
         return None;
     }
     // A task a person stopped is the person's to pick up again: the stop is the
@@ -2224,6 +2229,47 @@ mod tests {
         for policy in [MergePolicy::Ask, MergePolicy::Auto, MergePolicy::Checks] {
             let steps = plan_for(&after, &Facts::default(), &config(policy, 4));
             assert!(steps.is_empty(), "A has landed ({policy:?}): {steps:?}");
+        }
+    }
+
+    #[test]
+    fn an_overridden_failed_review_opens_its_pr_under_checks_and_never_spawns() {
+        let mut log = two_failed_rounds_log("A");
+        log.push(Event {
+            seq: 11,
+            at_ms: 11_000,
+            actor: Actor::Human,
+            kind: EventKind::Override {
+                task: "A".to_string(),
+                rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: String::from("take it as it is"),
+            },
+        });
+        let state = folded(&log);
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts::default();
+        facts.prs.insert("A".to_string(), PrFacts::default());
+        let steps = plan_for(&state, &facts, &cfg);
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+        // The forge unknown, or a worker still idle in its pane: still no spawn.
+        for facts in [Facts::default(), {
+            let mut f = Facts::default();
+            f.live.insert("A".to_string());
+            f
+        }] {
+            let steps = plan_for(&state, &facts, &cfg);
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| matches!(s, Step::SendBack { .. } | Step::Start { .. })),
+                "no new attempt after an override: {steps:?}"
+            );
         }
     }
 
