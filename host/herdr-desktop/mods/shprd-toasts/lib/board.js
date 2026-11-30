@@ -695,7 +695,7 @@ export function rowActions(task, state = null) {
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
     // A task that waits on the person's approval reads Accept: the button opens the same
     // accept card, which is where Accept lands it. Other ready rows keep Review.
-    const label = word === "needs_you" ? "Accept" : "Review";
+    const label = word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
     return [{ id: "review", label, action: null }, ...(word === "needs_you" ? drop : [])];
   }
   if (handedIn) return [];

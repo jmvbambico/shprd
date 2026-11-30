@@ -838,6 +838,13 @@ test("a row offers the one verb the engine has for its state", () => {
   assert.deepEqual(rowActions(null), []);
 });
 
+test("a ready task waiting on the person's approval reads Accept, other ready rows Review", () => {
+  const ready = { id: "T9", status: "passed", derived: { status: "ready" } };
+  assert.equal(rowActions(ready)[0].label, "Review");
+  assert.equal(rowActions({ ...ready, derived: { status: "ready", for_you: true } })[0].label, "Accept");
+  assert.equal(rowActions({ ...ready, awaits_accept: true })[0].label, "Accept");
+});
+
 test("a task that may start is the one the rules would accept a start for", () => {
   const startable = { ...boardTask("T6"), status: "queued", derived: { status: "to_do" } };
   assert.deepEqual(rowActions(startable), [{ id: "start", label: "Start", action: "task.start" }]);
