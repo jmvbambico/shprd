@@ -1405,6 +1405,12 @@ async fn a_ready_task_the_land_step_holds_is_for_you_until_approved_then_merging
     assert_eq!(task["derived"]["status"], json!("ready"), "{task}");
     assert_eq!(task["derived"]["for_you"], json!(true), "{task}");
     assert_eq!(task["awaits_accept"], json!(true), "{task}");
+    // The Accept the board offers is taken, not refused as "lands on its own":
+    // the accept action and the land hold agree.
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     // The approval event the Accept records for this head.
     append(
         &fixture,
