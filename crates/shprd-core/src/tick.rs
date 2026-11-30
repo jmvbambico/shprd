@@ -217,6 +217,19 @@ pub enum Step {
         /// What needs deciding, in one line.
         body: String,
     },
+    /// Ask a person about a queued task whose dependency was dropped.
+    ///
+    /// A dropped dependency never lands, so the dependent would wait for ever.
+    /// The executor raises one card per dependent and dependency, with the
+    /// choices `start anyway` and `drop it`.
+    DepDropped {
+        /// The dependent task.
+        task: String,
+        /// The dropped dependency.
+        dep: String,
+        /// What the card says.
+        body: String,
+    },
     /// Send a task whose review failed back for another attempt.
     ///
     /// The attempt is started by the same spawn path a person's
@@ -256,6 +269,7 @@ impl Step {
             | Self::Land { task, .. }
             | Self::MarkLanded { task, .. }
             | Self::NeedsYou { task, .. }
+            | Self::DepDropped { task, .. }
             | Self::SendBack { task, .. }
             | Self::Escalate { task, .. } => task,
         }
@@ -271,6 +285,7 @@ impl Step {
             Self::Land { .. } => "land",
             Self::MarkLanded { .. } => "mark_landed",
             Self::NeedsYou { .. } => "needs_you",
+            Self::DepDropped { .. } => "dep_dropped",
             Self::SendBack { .. } => "send_back",
             Self::Escalate { .. } => "escalate",
         }
@@ -534,10 +549,29 @@ fn step_for(
     // A queued task whose dependencies have all landed is the `--after` wait
     // releasing, and the concurrency cap is what keeps one repository from
     // running every task of the plan at once.
-    if task.status != TaskStatus::Queued
-        || !matches!(phase, Phase::ToDo | Phase::Queued)
-        || !deps_landed(state, task)
-    {
+    if task.status != TaskStatus::Queued || !matches!(phase, Phase::ToDo | Phase::Queued) {
+        return None;
+    }
+    // A dropped dependency never lands: one card per dependency asks the person
+    // what to do, instead of the task waiting for ever without a word.
+    for dep in &task.deps {
+        let dropped = state
+            .tasks
+            .get(dep)
+            .is_some_and(|found| found.status == TaskStatus::Dropped);
+        if dropped
+            && !state
+                .asks
+                .contains_key(&(task.id.clone(), gate::dep_dropped_ask(dep)))
+        {
+            return Some(Step::DepDropped {
+                task: task.id.clone(),
+                dep: dep.clone(),
+                body: gate::dep_dropped_body(&task.id, dep),
+            });
+        }
+    }
+    if !deps_landed(state, task) {
         return None;
     }
     // Declared paths are a hint, not a lock: two tasks that name the same file
@@ -746,10 +780,11 @@ pub fn invalid_findings_escalated(state: &RunState, task: &Task) -> bool {
 /// Whether every task `task` waits for has landed.
 fn deps_landed(state: &RunState, task: &Task) -> bool {
     task.deps.iter().all(|dep| {
-        state
-            .tasks
-            .get(dep)
-            .is_some_and(|found| found.status == TaskStatus::Integrated)
+        state.tasks.get(dep).is_some_and(|found| {
+            found.status == TaskStatus::Integrated
+                || (found.status == TaskStatus::Dropped
+                    && gate::dep_start_anyway(state, &task.id, dep))
+        })
     })
 }
 
@@ -2549,5 +2584,98 @@ mod tests {
         let second = plan_for(&state, &facts, &config);
         assert_eq!(first, second);
         assert_eq!(first.len(), 2, "the cap holds: {first:?}");
+    }
+
+    /// A log where `B` depends on `A` and `A` was dropped.
+    fn dropped_dependency_log() -> Vec<Event> {
+        vec![
+            started(1),
+            added(2, "A", &[]),
+            added(3, "B", &["A"]),
+            ev(
+                4,
+                EventKind::TaskDropped {
+                    task: String::from("A"),
+                    reason: String::from("re-landed as another task"),
+                },
+            ),
+        ]
+    }
+
+    fn dep_card(seq: u64) -> Event {
+        ev(
+            seq,
+            EventKind::AskRaised {
+                task: String::from("B"),
+                ask: gate::dep_dropped_ask("A"),
+                ask_kind: crate::ask::AskKind::Question,
+                text: gate::dep_dropped_body("B", "A"),
+                options: Vec::new(),
+                created_at_ms: seq * 1000,
+                expires_at_ms: None,
+            },
+        )
+    }
+
+    fn dep_answer(seq: u64, answer: &str) -> Event {
+        ev(
+            seq,
+            EventKind::AskAnswered {
+                task: String::from("B"),
+                ask: gate::dep_dropped_ask("A"),
+                answer: answer.to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_dropped_dependency_raises_one_card_and_start_anyway_starts_the_dependent() {
+        let mut log = dropped_dependency_log();
+        let state = folded(&log);
+        let cfg = config(MergePolicy::Auto, 4);
+        let steps = plan_for(&state, &Facts::default(), &cfg);
+        assert_eq!(
+            steps,
+            vec![Step::DepDropped {
+                task: String::from("B"),
+                dep: String::from("A"),
+                body: gate::dep_dropped_body("B", "A"),
+            }]
+        );
+        // Raised once: with the card in the log the next pass plans nothing.
+        log.push(dep_card(5));
+        let state = folded(&log);
+        assert!(plan_for(&state, &Facts::default(), &cfg).is_empty());
+        // `start anyway` releases the dependent, in the plan and in the rules.
+        log.push(dep_answer(6, "start anyway"));
+        let state = folded(&log);
+        assert_eq!(
+            plan_for(&state, &Facts::default(), &cfg),
+            vec![Step::Start {
+                task: String::from("B")
+            }]
+        );
+        let mut with_spawn = log;
+        with_spawn.push(spawned(7, "B", 1));
+        assert!(RunState::fold(&with_spawn).is_ok());
+    }
+
+    #[test]
+    fn a_dropped_dependency_still_blocks_a_spawn_until_the_card_is_answered() {
+        let mut log = dropped_dependency_log();
+        log.push(spawned(5, "B", 1));
+        assert!(RunState::fold(&log).is_err());
+    }
+
+    #[test]
+    fn a_drop_answer_drops_the_dependent() {
+        let mut log = dropped_dependency_log();
+        log.push(dep_card(5));
+        let state = folded(&log);
+        let task = state.tasks.get("B").expect("B");
+        let kind = gate::rounds_spent_followup(task, &gate::dep_dropped_ask("A"), "drop it");
+        assert!(matches!(kind, Some(EventKind::TaskDropped { .. })));
+        let none = gate::rounds_spent_followup(task, &gate::dep_dropped_ask("A"), "start anyway");
+        assert!(none.is_none());
     }
 }

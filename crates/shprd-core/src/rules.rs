@@ -1382,7 +1382,11 @@ fn check_spawned(
     }
     for dep in &found.deps {
         let needed = task_in(state, dep)?;
-        if needed.status != TaskStatus::Integrated {
+        // A dropped dependency never lands: the person's `start anyway` on its
+        // card is what releases the dependent.
+        let released =
+            needed.status == TaskStatus::Dropped && crate::gate::dep_start_anyway(state, task, dep);
+        if needed.status != TaskStatus::Integrated && !released {
             return Err(RuleError::UnmetDependency {
                 task: task.to_string(),
                 dep: dep.clone(),

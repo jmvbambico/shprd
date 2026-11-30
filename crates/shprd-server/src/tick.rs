@@ -1966,6 +1966,7 @@ impl Worker {
                 number,
             } => self.mark_landed(state, task, *outcome, head.as_deref(), *number),
             Step::NeedsYou { task, body } => self.needs_you(task, body),
+            Step::DepDropped { task, dep, body } => self.dep_dropped_card(step, task, dep, body),
             Step::SendBack { task, attempt } => self.send_back(state, task, *attempt),
             Step::Escalate {
                 task,
@@ -2160,6 +2161,29 @@ impl Worker {
             }
         }
         Ok(StepReport::done(&step, body.to_string(), last))
+    }
+
+    /// Raises the card of a task whose dependency was dropped, once.
+    ///
+    /// Its id names the dependency, so a second pass finds the ask in the log
+    /// and plans nothing; `start anyway` is read by the spawn rule.
+    fn dep_dropped_card(
+        &self,
+        step: &Step,
+        task: &str,
+        dep: &str,
+        body: &str,
+    ) -> Result<StepReport, String> {
+        let options: Vec<String> = shprd_core::gate::DEP_DROPPED_OPTIONS
+            .iter()
+            .map(|choice| (*choice).to_string())
+            .collect();
+        let id = shprd_core::gate::dep_dropped_ask(dep);
+        let seq = self.raise_card(task, &id, body, options)?;
+        if let Some(seq) = seq {
+            self.notify(Some(seq));
+        }
+        Ok(StepReport::done(step, body.to_string(), seq))
     }
 
     /// Writes the answerable card for a review that spent its rounds.
