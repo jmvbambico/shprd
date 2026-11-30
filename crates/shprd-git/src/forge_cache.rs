@@ -245,7 +245,9 @@ impl<F: Forge> CachingForge<F> {
         if let Err(ForgeError::Failed { stderr, .. }) = &result
             && is_rate_limited(stderr)
         {
+            // The mutation never took effect: keep every cached answer.
             self.enter_backoff(now);
+            return result;
         }
         self.forget(number);
         result
@@ -587,6 +589,20 @@ mod tests {
         forge.merge(7, "aaa").unwrap();
         forge.status(7).unwrap();
         assert_eq!(inner.count(), 3);
+    }
+
+    #[test]
+    fn a_rate_limited_mutation_keeps_cached_lookups() {
+        let inner = Counting::new();
+        let (forge, _) = clocked(&inner, 1_000_000);
+        let found = forge.find_open("x").unwrap();
+        forge.status(7).unwrap();
+        *inner.limited.lock().unwrap() = true;
+        assert!(forge.merge(7, "aaa").is_err());
+        let before = inner.count();
+        assert_eq!(forge.find_open("x").unwrap(), found);
+        assert!(forge.status(7).is_ok());
+        assert_eq!(inner.count(), before, "answers came from memory");
     }
 
     #[test]
