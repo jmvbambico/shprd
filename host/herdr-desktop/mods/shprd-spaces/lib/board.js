@@ -652,6 +652,8 @@ function cardActions(task, state) {
   const card = newestDecision(state, task.id);
   const primary = CARD_ACTS[(card?.actions ?? [])[0]];
   if (!primary) return null;
+  // The card's Review, on a task waiting on the person, is the Accept button.
+  if (primary.id === "review") return [{ ...primary, label: "Accept" }, drop];
   return primary.id === "drop" ? [drop] : [{ ...primary }, drop];
 }
 
@@ -691,7 +693,10 @@ export function rowActions(task, state = null) {
     return [{ id: "retry_review", label: "Retry review", action: "task.review_again" }, ...drop];
   }
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
-    return [{ id: "review", label: "Review", action: null }, ...(word === "needs_you" ? drop : [])];
+    // A task that waits on the person's approval reads Accept: the button opens the same
+    // accept card, which is where Accept lands it. Other ready rows keep Review.
+    const label = word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
+    return [{ id: "review", label, action: null }, ...(word === "needs_you" ? drop : [])];
   }
   if (handedIn) return [];
   if (status === "queued" && (word === "to_do" || word === "scheduled")) {
