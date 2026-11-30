@@ -411,11 +411,18 @@ pub fn conflict_finding(base: &str, files: &[String]) -> shprd_core::event::Find
 
 /// The finding a failed CI check becomes: its name, and the tail of its log so
 /// the next attempt sees what broke without opening the forge.
-pub fn ci_finding(check: &str, log_tail: &str) -> shprd_core::event::Finding {
+pub fn ci_finding(
+    check: &str,
+    run_url: Option<&str>,
+    log_tail: &str,
+) -> shprd_core::event::Finding {
     let tail = log_tail.trim();
+    let run = run_url
+        .map(|url| format!(" (run: {url})"))
+        .unwrap_or_default();
     shprd_core::event::Finding {
         severity: shprd_core::event::Severity::Major,
-        title: format!("CI check `{check}` failed on the pull request"),
+        title: format!("CI check `{check}` failed on the pull request{run}"),
         location: None,
         detail: if tail.is_empty() {
             format!(

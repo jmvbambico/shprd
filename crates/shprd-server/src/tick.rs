@@ -2884,19 +2884,20 @@ impl Worker {
         let names = forge
             .failing_checks(number)
             .map_err(|err| format!("could not read pull request {number}'s checks: {err}"))?;
-        if names.is_empty() {
-            return Err(format!(
-                "pull request {number}'s checks failed but the forge named none, so {} stays put",
-                task.id
-            ));
-        }
-        let findings = names
+        let mut findings: Vec<_> = names
             .iter()
             .map(|name| {
+                let url = forge.failure_link(number, name).unwrap_or_default();
                 let tail = forge.failure_log(number, name).unwrap_or_default();
-                land::ci_finding(name, &tail)
+                land::ci_finding(name, url.as_deref(), &tail)
             })
             .collect();
+        // A forge that says the checks failed but names none still sends the
+        // task back: a stalled task nobody was told about is the worse outcome.
+        if findings.is_empty() {
+            findings.push(land::ci_finding("(unnamed)", None, ""));
+        }
+        let checks = names.join(", ");
         let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
         let failed = self.commit(EventKind::GateFailed {
             task: task.id.clone(),
@@ -2906,6 +2907,16 @@ impl Worker {
             source: None,
         })?;
         self.notify(Some(failed));
+        // The coordinator is told once: a note in the ledger, not a question.
+        let told = self.commit(EventKind::Escalated {
+            task: Some(task.id.clone()),
+            body: format!(
+                "{} pull request {number}'s CI check failed ({checks}); it is being redone with the failing log in the new attempt's brief",
+                task.id
+            ),
+            default_action: String::from("redo the task with the failing check's log"),
+        })?;
+        self.notify(Some(told));
         // Best effort: the new attempt opens its own pull request.
         let _ = forge.close(
             number,

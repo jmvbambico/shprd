@@ -186,6 +186,17 @@ pub trait Forge {
         Ok(String::new())
     }
 
+    /// The link to the run of pull request `number`'s failed check `check`.
+    /// `None` when the forge does not say.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        let _ = (number, check);
+        Ok(None)
+    }
+
     /// Closes pull request `number` unmerged, leaving `comment` on it.
     ///
     /// A forge that cannot close one does nothing: the stale pull request is
@@ -248,7 +259,7 @@ impl GhForge {
     }
 
     /// How many trailing log lines a failed check's finding carries.
-    const LOG_TAIL_LINES: usize = 20;
+    const LOG_TAIL_LINES: usize = 40;
 
     /// The run id in a check's link (`.../actions/runs/<id>/job/<id>`), if any.
     fn run_id_from_link(link: &str) -> Option<String> {
@@ -380,6 +391,23 @@ impl GhForge {
         Ok((verdict, failed))
     }
 
+    /// The link of the check named `check` on pull request `number`.
+    fn check_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "checks".to_string(),
+            number.to_string(),
+            "--json".to_string(),
+            "name,link".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value: Value = self.parse(&text, "pr checks")?;
+        Ok(value.as_array().into_iter().flatten().find_map(|row| {
+            (row.get("name")?.as_str()? == check)
+                .then(|| row.get("link")?.as_str().map(str::to_string))?
+        }))
+    }
+
     /// The names in the rows of `gh pr checks` output whose state is a failure.
     fn failed_rows(stdout: &str) -> Vec<String> {
         stdout
@@ -388,7 +416,18 @@ impl GhForge {
                 let mut cells = line.split('\t');
                 let name = cells.next()?.trim();
                 let state = cells.next()?.trim();
-                (!name.is_empty() && state.eq_ignore_ascii_case("fail")).then(|| name.to_string())
+                (!name.is_empty()
+                    && [
+                        "fail",
+                        "failure",
+                        "cancel",
+                        "cancelled",
+                        "error",
+                        "timed_out",
+                    ]
+                    .iter()
+                    .any(|bad| state.eq_ignore_ascii_case(bad)))
+                .then(|| name.to_string())
             })
             .collect()
     }
@@ -564,20 +603,10 @@ impl Forge for GhForge {
     }
 
     fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
-        let args = vec![
-            "pr".to_string(),
-            "checks".to_string(),
-            number.to_string(),
-            "--json".to_string(),
-            "name,link".to_string(),
-        ];
-        let text = self.run(&args)?;
-        let value: Value = self.parse(&text, "pr checks")?;
-        let run_id = value.as_array().into_iter().flatten().find_map(|row| {
-            (row.get("name")?.as_str()? == check)
-                .then(|| Self::run_id_from_link(row.get("link")?.as_str()?))?
-        });
-        let Some(run_id) = run_id else {
+        let Some(run_id) = self
+            .check_link(number, check)?
+            .and_then(|link| Self::run_id_from_link(&link))
+        else {
             return Ok(String::new());
         };
         let args = vec![
@@ -587,6 +616,10 @@ impl Forge for GhForge {
             "--log-failed".to_string(),
         ];
         Ok(Self::tail_lines(&self.run(&args)?, Self::LOG_TAIL_LINES))
+    }
+
+    fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        self.check_link(number, check)
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
@@ -941,6 +974,18 @@ impl Forge for FakeForge {
             .and_then(|rows| rows.iter().find(|(name, _)| name == check))
             .map(|(_, log)| log.clone())
             .unwrap_or_default())
+    }
+
+    fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        self.record(format!("failure_link {number} {check}"));
+        // The fake's run link is derived from the pull request and the check.
+        Ok(self
+            .state
+            .borrow()
+            .failing
+            .get(&number)
+            .is_some_and(|rows| rows.iter().any(|(name, _)| name == check))
+            .then(|| format!("https://example.invalid/actions/runs/{number}")))
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {

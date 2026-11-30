@@ -432,6 +432,9 @@ pub struct BriefInput<'a> {
 /// verbose finding cannot push the rest of the brief out of view.
 const DETAIL_LIMIT: usize = 300;
 
+/// How much of a failed CI check's log tail a brief keeps.
+const CI_DETAIL_LIMIT: usize = 6000;
+
 /// Renders the brief an agent reads before its first turn.
 ///
 /// It is the role's prompt when the role has one, then only what the agent
@@ -559,7 +562,7 @@ fn task_sections(input: &BriefInput<'_>, asks: &[AskRecord]) -> String {
         out.push_str("## Why the previous attempt was sent back\n\n");
         out.push_str(&format!("gate `{}` failed:\n\n", gate.gate));
         for finding in &gate.findings {
-            out.push_str(&finding_line(finding));
+            out.push_str(&finding_line(finding, gate.gate == "ci"));
         }
         out.push_str("Fix these first; keep what already works.\n");
     }
@@ -828,8 +831,10 @@ fn previous_failure(task: &Task, attempt: u32) -> Option<&GateResult> {
 }
 
 /// One finding as the brief lists it: `- <severity>: <title> (<where>) — <why>`.
-fn finding_line(finding: &Finding) -> String {
-    let detail: String = finding.detail.chars().take(DETAIL_LIMIT).collect();
+fn finding_line(finding: &Finding, long: bool) -> String {
+    // A CI finding carries a log tail the worker needs whole.
+    let limit = if long { CI_DETAIL_LIMIT } else { DETAIL_LIMIT };
+    let detail: String = finding.detail.chars().take(limit).collect();
     let detail = if detail.len() < finding.detail.len() {
         format!("{detail}…")
     } else {

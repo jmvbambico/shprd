@@ -3540,6 +3540,21 @@ fn checks_policy_with_a_failed_check_sends_the_task_back_naming_the_check() {
     assert_eq!(gate.findings.len(), 1);
     assert!(gate.findings[0].title.contains("test (ubuntu)"));
     assert!(gate.findings[0].detail.contains("panicked: boom"));
+    assert_eq!(gate.gate, shprd_core::rules::CI_FAILED_GATE);
+    assert!(
+        gate.findings[0]
+            .title
+            .contains("https://example.invalid/actions/runs/1"),
+        "the finding names the run's link: {}",
+        gate.findings[0].title
+    );
+    // The coordinator is told once, in the ledger.
+    let news: Vec<_> = state
+        .escalations
+        .iter()
+        .filter(|note| note.task.as_deref() == Some("A") && note.body.contains("test (ubuntu)"))
+        .collect();
+    assert_eq!(news.len(), 1, "{:?}", state.escalations);
 
     // The next pass sends the task back at once: a new attempt is started.
     let calls = Arc::new(Mutex::new(Vec::new()));
