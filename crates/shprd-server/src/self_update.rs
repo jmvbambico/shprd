@@ -175,6 +175,34 @@ fn open_lock(path: &Path) -> Option<fs::File> {
         .ok()
 }
 
+/// A held file lock that is released by an explicit unlock, not only by closing
+/// the file. A lock belongs to the open file description, so a process another
+/// thread forks while the file is open holds a copy of it until its exec; closing
+/// ours would then leave the lock held and the next pass would read it as busy.
+struct Held(fs::File);
+
+impl Held {
+    /// Takes the lock without waiting; `None` when someone else holds it.
+    fn try_take(file: fs::File) -> Option<Self> {
+        file.try_lock().ok()?;
+        Some(Self(file))
+    }
+
+    /// Takes the lock, waiting for its holder.
+    fn take(file: fs::File) -> Result<Self, String> {
+        file.lock().map_err(|err| err.to_string())?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Err(why) = self.0.unlock() {
+            tracing::warn!(%why, "a self-update lock could not be released");
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     use shprd_core::log::{Clock, SystemClock};
     SystemClock.now_ms()
@@ -290,9 +318,9 @@ impl<S: Steps> Pipeline<'_, S> {
                 "the lock could not be opened",
             ))];
         };
-        if mine.try_lock().is_err() {
+        let Some(mine) = Held::try_take(mine) else {
             return vec![Outcome::Busy];
-        }
+        };
         // Then the machine's: another repository's update is one binary being
         // swapped, so this one waits its turn rather than being dropped.
         let Some(machine) = open_lock(&self.dirs.lock()) else {
@@ -300,9 +328,10 @@ impl<S: Steps> Pipeline<'_, S> {
                 "the lock could not be opened",
             ))];
         };
-        if let Err(err) = machine.lock() {
-            return vec![Outcome::Unknown(err.to_string())];
-        }
+        let machine = match Held::take(machine) {
+            Ok(held) => held,
+            Err(err) => return vec![Outcome::Unknown(err)],
+        };
         let mut outcomes = Vec::new();
         for _ in 0..MAX_PASSES {
             let seen = read_request(self.dirs, self.repo);
@@ -313,7 +342,7 @@ impl<S: Steps> Pipeline<'_, S> {
                 break;
             }
         }
-        // Dropping the files releases the locks.
+        // Dropping the guards unlocks, then closes, the files.
         drop(machine);
         drop(mine);
         outcomes
@@ -786,6 +815,20 @@ mod tests {
             Installed::read(&dirs).0.get("/repo-b").map(String::as_str),
             Some("h1")
         );
+    }
+
+    #[test]
+    fn a_lock_is_released_even_while_a_copy_of_its_file_lives_on() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("lock");
+        let held = Held::try_take(open_lock(&path).unwrap()).expect("the first take");
+        // What a child forked at the wrong moment holds: another handle on the
+        // same open file description.
+        let copy = held.0.try_clone().unwrap();
+        drop(held);
+        let again = Held::try_take(open_lock(&path).unwrap());
+        assert!(again.is_some(), "the lock was still held after its drop");
+        drop(copy);
     }
 
     #[test]
