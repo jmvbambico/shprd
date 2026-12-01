@@ -130,6 +130,9 @@ pub struct GateRequest<'a> {
     /// The client's address, which is what a rate limit is keyed on: the
     /// socket's peer, or over the active tunnel the address its edge reported.
     pub peer: IpAddr,
+    /// Whether the caller is local (loopback peer and name, no tunnel
+    /// forwarding headers). Only a local caller may use the bearer token.
+    pub local: bool,
 }
 
 impl<'a> GateRequest<'a> {
@@ -144,6 +147,7 @@ impl<'a> GateRequest<'a> {
             write_header: false,
             upgrade: false,
             peer,
+            local: true,
         }
     }
 
@@ -278,7 +282,7 @@ impl Gateway {
         // time, and an absent one is not "the empty token".
         let door = match (&self.token, request.bearer) {
             (Some(expected), Some(presented))
-                if crate::secret_eq(expected.as_bytes(), presented.as_bytes()) =>
+                if request.local && crate::secret_eq(expected.as_bytes(), presented.as_bytes()) =>
             {
                 Door::Token
             }
@@ -670,6 +674,14 @@ mod tests {
         let mut tunnel = fixture.read();
         tunnel.host = Some(TUNNEL);
         assert_eq!(decide(&fixture, &tunnel), Err(GateError::Unauthorized));
+    }
+
+    #[test]
+    fn the_token_is_refused_from_a_caller_that_is_not_local() {
+        let fixture = Fixture::new();
+        let mut read = fixture.with_token(fixture.read());
+        read.local = false;
+        assert_eq!(decide(&fixture, &read), Err(GateError::Unauthorized));
     }
 
     #[test]

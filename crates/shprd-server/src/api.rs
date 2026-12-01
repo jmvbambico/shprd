@@ -1039,9 +1039,13 @@ async fn chat_page(
 /// it reaches a terminal rather than the ledger.
 async fn chat_send(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ChatSendReply>, ApiReject> {
-    let answer = blocking(move || chat::send(&state, &body)).await?;
+    // `attachments[].path` names a file on this machine: only the local token
+    // door may use it (a session has no business copying the service's files).
+    let paths_ok = matches!(door, shprd_remote::Door::Token);
+    let answer = blocking(move || chat::send(&state, &body, paths_ok)).await?;
     Ok(Json(answer?))
 }
 
@@ -1242,8 +1246,10 @@ async fn settings(State(state): State<AppState>) -> Result<Json<SettingsDto>, Ap
 /// `PUT /api/settings`: write one key, and answer the settings as they now are.
 async fn put_settings(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<SettingsWriteDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
     answer.map(Json)
 }
@@ -1251,7 +1257,11 @@ async fn put_settings(
 /// `POST /api/coordinator/restart`: end the coordinator and start it again from
 /// its role, in the same tab. It is how a new program or model reaches a
 /// coordinator that is already running.
-async fn restart_coordinator(State(state): State<AppState>) -> Result<StatusCode, ApiReject> {
+async fn restart_coordinator(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+) -> Result<StatusCode, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let agents = state.agents.clone();
     blocking(move || agents.restart_coordinator()).await??;
     Ok(StatusCode::NO_CONTENT)
@@ -1266,8 +1276,10 @@ async fn restart_coordinator(State(state): State<AppState>) -> Result<StatusCode
 /// over, and a service without one refuses rather than pretending.
 async fn open_agent(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<AgentTabDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let agents = state.agents.clone();
     let opened = blocking(move || agents.open(&body)).await?;
     Ok(Json(AgentTabDto::from(opened?)))
@@ -1325,9 +1337,11 @@ async fn read_prompt(
 /// `PUT /api/prompts/:id`: store the person's words over the file.
 async fn put_prompt(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<PromptDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || prompts_api::write(&state, &id, &body)).await?;
     answer.map(Json)
 }
@@ -1339,8 +1353,10 @@ async fn put_prompt(
 /// the words this build ships rather than with anything a client sent.
 async fn reset_prompt(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<PromptDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || prompts_api::reset(&state, &id)).await?;
     answer.map(Json)
 }

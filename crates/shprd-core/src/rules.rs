@@ -129,6 +129,39 @@ pub enum RuleError {
         /// Who tried.
         actor: Actor,
     },
+    /// A task or run id has characters that are not safe in a path.
+    #[error(
+        "{what} id {id:?} is not allowed: use letters, digits, '.', '_' and '-', no leading dot"
+    )]
+    BadId {
+        /// What the id names ("task" or "run").
+        what: &'static str,
+        /// The id.
+        id: String,
+    },
+    /// A fact only the engine, the orchestrator or a human may record was
+    /// recorded by an agent.
+    #[error("{actor:?} cannot record {kind}: only a human, the orchestrator or the engine can")]
+    ActorNotAllowed {
+        /// Who tried.
+        actor: Actor,
+        /// What they tried to record.
+        kind: &'static str,
+    },
+    /// The task already landed; a second landing is refused.
+    #[error("task {task:?} has already landed")]
+    AlreadyLanded {
+        /// The task.
+        task: String,
+    },
+    /// The attempt already ended on a failed landing gate.
+    #[error("task {task:?} attempt {attempt} already failed the landing gate")]
+    LandingGateAlreadyFailed {
+        /// The task.
+        task: String,
+        /// The attempt.
+        attempt: u32,
+    },
     /// A base sync was recorded by something the run does not let run one.
     #[error("{actor:?} cannot sync the base: only a human, the orchestrator or the engine can")]
     SyncNotAllowed {
@@ -780,7 +813,10 @@ fn check_with(
     now_ms: u64,
     provenance: Provenance,
 ) -> Result<(), RuleError> {
-    if let EventKind::RunStarted { .. } = kind {
+    if let EventKind::RunStarted { run_id, .. } = kind {
+        if provenance == Provenance::Required {
+            check_id("run", run_id)?;
+        }
         return match state.run {
             None => Ok(()),
             Some(_) => Err(RuleError::RunAlreadyStarted),
@@ -801,7 +837,12 @@ fn check_with(
             acceptance,
             deps,
             ..
-        } => check_task_added(state, task, title, paths, acceptance, deps),
+        } => {
+            if provenance == Provenance::Required {
+                check_id("task", task)?;
+            }
+            check_task_added(state, task, title, paths, acceptance, deps)
+        }
         EventKind::Spawned {
             task,
             attempt,
@@ -839,6 +880,12 @@ fn check_with(
             ..
         } => {
             check_gate(state, task, *attempt, provenance)?;
+            if gate == LANDING_CONFLICT_GATE && provenance == Provenance::Required {
+                check_trusted_actor(actor, "a landing gate result")?;
+                if matches!(kind, EventKind::GateFailed { .. }) {
+                    check_landing_gate_once(state, task, *attempt)?;
+                }
+            }
             check_verdict(provenance, state, actor, task, *attempt, gate, source)
         }
         EventKind::ReviewRequested { task, attempt, .. } => {
@@ -873,7 +920,12 @@ fn check_with(
             check_review_skipped(state, actor, task, *attempt, provenance)
         }
         EventKind::ScopeWidened { task, .. } => check_scope_widened(state, task, provenance),
-        EventKind::Dry { .. } => Ok(()),
+        EventKind::Dry { .. } => {
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "an agent as dry")?;
+            }
+            Ok(())
+        }
         EventKind::Available { agent, .. } => check_available(state, actor, agent, provenance),
         EventKind::HandedOff { task, to_agent, .. } => {
             check_handed_off(state, task, to_agent, now_ms, provenance)
@@ -935,7 +987,12 @@ fn check_with(
             _ => Err(RuleError::UnknownPullRequest { number: *number }),
         },
         EventKind::Approved { number, head_sha } => check_approved(state, actor, *number, head_sha),
-        EventKind::TaskPrOpened { task, .. } => check_not_dropped(state, task, provenance),
+        EventKind::TaskPrOpened { task, .. } => {
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a task's pull request")?;
+            }
+            check_not_dropped(state, task, provenance)
+        }
         EventKind::TaskApproved {
             task,
             number,
@@ -943,7 +1000,24 @@ fn check_with(
         } => check_task_approved(state, actor, task, *number, head_sha),
         // Landing is a fact git and the forge reported: nothing here can judge
         // it, and the task it names must be one the run still holds.
-        EventKind::TaskLanded { task, .. } => check_not_dropped(state, task, provenance),
+        EventKind::TaskLanded { task, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a landing")?;
+                if state
+                    .tasks
+                    .get(task)
+                    .is_some_and(|entry| entry.pr.as_ref().is_some_and(|pr| pr.merged))
+                    || state
+                        .tasks
+                        .get(task)
+                        .is_some_and(|entry| entry.nothing_to_merge.is_some())
+                {
+                    return Err(RuleError::AlreadyLanded { task: task.clone() });
+                }
+            }
+            Ok(())
+        }
         EventKind::OrchestratorLaunched { .. } => Ok(()),
         EventKind::WatchLaunched { .. } => Ok(()),
         // A delivery record moves nothing: it is the watchdog's own bookmark,
@@ -955,6 +1029,54 @@ fn check_with(
         EventKind::RunFinished { abandoned } => {
             check_run_finished(state, actor, abandoned, provenance)
         }
+    }
+}
+
+/// Refuses an id that could leave its folder or hide: only `[A-Za-z0-9._-]`,
+/// not empty, no leading dot.
+fn check_id(what: &'static str, id: &str) -> Result<(), RuleError> {
+    let ok = !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(RuleError::BadId {
+            what,
+            id: id.to_string(),
+        })
+    }
+}
+
+/// Refuses a fact an agent may not write for itself.
+fn check_trusted_actor(actor: &Actor, kind: &'static str) -> Result<(), RuleError> {
+    if matches!(actor, Actor::Engine | Actor::Orchestrator | Actor::Human) {
+        Ok(())
+    } else {
+        Err(RuleError::ActorNotAllowed {
+            actor: actor.clone(),
+            kind,
+        })
+    }
+}
+
+/// An attempt that already ended on a failed landing gate takes no second one.
+fn check_landing_gate_once(state: &RunState, task: &str, attempt: u32) -> Result<(), RuleError> {
+    let ended_on_it = state
+        .tasks
+        .get(task)
+        .and_then(|found| found.attempts.iter().find(|current| current.n == attempt))
+        .and_then(|current| current.gates.last())
+        .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed);
+    if ended_on_it {
+        Err(RuleError::LandingGateAlreadyFailed {
+            task: task.to_string(),
+            attempt,
+        })
+    } else {
+        Ok(())
     }
 }
 
@@ -2691,6 +2813,36 @@ mod tests {
             Some(run) => assert_eq!(run.integration_branch, "integration/m1"),
             None => panic!("run missing"),
         }
+    }
+
+    #[test]
+    fn a_new_task_id_must_be_a_safe_path_component() {
+        for bad in ["../../x", "M1/6", ".hidden", "", "a b"] {
+            let err = refused_append(&[started(1), added(2, bad, &["src"], &[])]);
+            assert!(matches!(err, RuleError::BadId { .. }), "{bad:?}: {err:?}");
+        }
+        let state = folded(&[started(1)]);
+        let ok = added(2, "SHP-9.1_a", &["src"], &[]);
+        assert!(state.check_as(&ok.actor, &ok.kind, ok.at_ms).is_ok());
+    }
+
+    #[test]
+    fn an_agent_cannot_record_its_own_task_as_landed() {
+        let mut landed = ev(
+            3,
+            EventKind::TaskLanded {
+                task: "a".to_string(),
+                number: None,
+                base: "main".to_string(),
+                head: "abc".to_string(),
+                outcome: crate::event::LandOutcome::NothingToMerge,
+            },
+        );
+        landed.actor = Actor::Agent {
+            id: "claude/a".to_string(),
+        };
+        let err = refused_append(&[started(1), added(2, "a", &["src"], &[]), landed]);
+        assert!(matches!(err, RuleError::ActorNotAllowed { .. }), "{err:?}");
     }
 
     #[test]

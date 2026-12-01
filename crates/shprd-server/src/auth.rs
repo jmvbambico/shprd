@@ -123,7 +123,13 @@ pub(crate) async fn require(
 
 /// What one request looks like to the gate.
 fn gate_request(request: &Request) -> GateRequest<'_> {
+    let peer = request
+        .extensions()
+        .get::<Peer>()
+        .map(|peer| peer.0)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     GateRequest {
+        local: is_local_caller(peer, request.headers()),
         host: host_of(request.headers()),
         method: request.method().as_str(),
         origin: header_str(request.headers(), header::ORIGIN),
@@ -131,11 +137,7 @@ fn gate_request(request: &Request) -> GateRequest<'_> {
         cookies: header_str(request.headers(), header::COOKIE),
         write_header: carries_write_header(request),
         upgrade: is_socket_upgrade(request.headers()),
-        peer: request
-            .extensions()
-            .get::<Peer>()
-            .map(|peer| peer.0)
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        peer,
     }
 }
 

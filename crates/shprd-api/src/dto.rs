@@ -1359,7 +1359,10 @@ impl Action {
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,
-            Self::TaskDrop { .. } | Self::TaskDropMany { .. } | Self::TaskAccept { .. }
+            Self::TaskDrop { .. }
+                | Self::TaskDropMany { .. }
+                | Self::TaskAccept { .. }
+                | Self::TaskOverride { .. }
         )
     }
 

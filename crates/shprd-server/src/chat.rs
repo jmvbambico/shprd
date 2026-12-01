@@ -494,7 +494,11 @@ fn watch_transcript(state: &AppState, transcript: &Transcript) {
 }
 
 /// `POST /api/chat`: type one turn into a space's agent, as the person.
-pub(crate) fn send(state: &AppState, body: &[u8]) -> Result<ChatSendReply, ApiReject> {
+pub(crate) fn send(
+    state: &AppState,
+    body: &[u8],
+    paths_ok: bool,
+) -> Result<ChatSendReply, ApiReject> {
     let request: ChatSendDto = serde_json::from_slice(body).map_err(|err| {
         ApiReject::bad_request(format!(
             "the body is not a chat message: {err}; send {{\"space\": \"coordinator\", \"text\": \"…\"}}"
@@ -502,6 +506,14 @@ pub(crate) fn send(state: &AppState, body: &[u8]) -> Result<ChatSendReply, ApiRe
     })?;
     let text = request.text.trim();
     let attachments = request.attachments.unwrap_or_default();
+    if !attachments.is_empty() && !paths_ok {
+        return Err(ApiReject::new(
+            axum::http::StatusCode::FORBIDDEN,
+            crate::dto::ErrorCode::Refused,
+            "attachments name files on this machine, and only a local caller may send them. \
+             Nothing was sent",
+        ));
+    }
     if text.is_empty() && attachments.is_empty() {
         return Err(ApiReject::bad_request(
             "a chat message needs some words or a file: `text` was empty, so nothing was typed",
