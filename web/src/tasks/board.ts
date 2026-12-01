@@ -13,25 +13,20 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
+import { STATUS_TABLE, type StatusGlyph, type StatusTone } from "../gen/statusTable";
 import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, ReviewDto, SnapshotDto, TaskDto } from "../gen";
 
 /** The tone a status is drawn in. */
-export type Tone = "dim" | "amber" | "red" | "green" | "sky";
+export type Tone = StatusTone | "red";
 
 /** The shape of the glyph that sits beside a task's word. */
-export type Glyph = "ring" | "calendar" | "clock" | "pie" | "dot" | "tick" | "spin";
+export type Glyph = StatusGlyph;
 
-/** The eight words, each with its tone and glyph. */
-export const STATUS: Record<DerivedStatusDto, { word: string; tone: Tone; glyph: Glyph }> = {
-  to_do: { word: "To do", tone: "dim", glyph: "ring" },
-  scheduled: { word: "Scheduled", tone: "dim", glyph: "calendar" },
-  queued: { word: "Queued", tone: "dim", glyph: "clock" },
-  working: { word: "Working", tone: "sky", glyph: "pie" },
-  needs_you: { word: "Needs you", tone: "amber", glyph: "dot" },
-  ready: { word: "Ready", tone: "green", glyph: "tick" },
-  merging: { word: "Merging", tone: "green", glyph: "spin" },
-  done: { word: "Done", tone: "green", glyph: "tick" },
-};
+/**
+ * The eight words, each with its tone and glyph: the one table generated from
+ * `shprd-views` (`gen/statusTable.ts`), the same the desktop reads.
+ */
+export const STATUS: Record<DerivedStatusDto, { word: string; tone: Tone; glyph: Glyph }> = STATUS_TABLE;
 
 /** The eight, in the order a list groups them. */
 export const STATUS_ORDER: DerivedStatusDto[] = [

@@ -379,7 +379,7 @@ test("a pill says the host's state when it has one, else the task's own word", (
   const working = tabRows(space, [{ tab: rows[1].id, status: "working" }], STATE);
   assert.equal(working[1].from, "host");
   assert.equal(working[1].word, "Working");
-  assert.equal(working[1].tone, "amber");
+  assert.equal(working[1].tone, "sky");
   assert.equal(working[0].word, "Ready", "the worker's own tab is unchanged");
 
   // A blocked agent needs the person, and the pill says so.

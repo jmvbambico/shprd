@@ -1975,8 +1975,8 @@ textarea.input {
   font-weight: 600;
 }
 
-.count-badge[data-tone="red"] {
-  background: var(--h-red);
+.count-badge[data-tone="amber"] {
+  background: var(--h-amber);
 }
 
 .count-badge[data-tone="green"] {
@@ -2806,13 +2806,9 @@ textarea.input {
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
-  border: 1px solid var(--h-red);
+  border: 1px solid var(--h-amber);
   border-radius: var(--radius-card);
   background: var(--h-raised);
-}
-
-.ask-card[data-from="escalation"] {
-  border-color: var(--h-amber);
 }
 
 .ask-card-head {
@@ -2822,13 +2818,9 @@ textarea.input {
 }
 
 .ask-card-kind {
-  color: var(--h-red);
+  color: var(--h-amber);
   font-size: var(--text-id);
   font-weight: 600;
-}
-
-.ask-card[data-from="escalation"] .ask-card-kind {
-  color: var(--h-amber);
 }
 
 .ask-card-text {

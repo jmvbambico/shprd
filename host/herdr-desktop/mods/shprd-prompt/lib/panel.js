@@ -154,13 +154,13 @@ export function countsBadge(t, need, ready, line, colors) {
     .font_medium();
   if (need > 0 && ready > 0) {
     return badge
-      .child(part(need, colors.red).w(need > 9 ? 19 : 15).rounded_l(8))
+      .child(part(need, colors.amber).w(need > 9 ? 19 : 15).rounded_l(8))
       .child(div().w(1).h(16).bg(line ?? t.chrome))
       .child(part(ready, colors.green).w(ready > 9 ? 19 : 15).rounded_r(8));
   }
   const n = need > 0 ? need : ready;
   return badge.child(
-    part(n, need > 0 ? colors.red : colors.green)
+    part(n, need > 0 ? colors.amber : colors.green)
       .min_w(16)
       .px(n > 9 ? 4 : 0)
       .rounded(8),

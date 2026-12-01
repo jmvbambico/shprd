@@ -255,7 +255,7 @@ export default class Status extends View {
             // Takes you to the oldest waiting item: its task's chat, or the
             // coordinator's for a decision of the whole run.
             .on_click(() => this.goToNeed())
-            .child(badge(t, countBadge(need), colors.red, colors.on))
+            .child(badge(t, countBadge(need), colors.amber, colors.on))
             .child(div().child("Needs you")),
         ),
       )

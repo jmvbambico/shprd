@@ -82,12 +82,12 @@ function rowBadge(t, counts, colors, line) {
   const ready = Math.max(0, Math.floor(counts.ready ?? 0));
   if (need > 0 && ready > 0) {
     return shape
-      .child(part(need, colors.red).w(need > 9 ? 19 : 15).rounded_l(8))
+      .child(part(need, colors.amber).w(need > 9 ? 19 : 15).rounded_l(8))
       .child(div().w(1).h(16).bg(line))
       .child(part(ready, colors.green).w(ready > 9 ? 19 : 15).rounded_r(8));
   }
   const only = need || ready;
-  return shape.child(part(only, need ? colors.red : colors.green).min_w(16).px(only > 9 ? 4 : 0).rounded(8));
+  return shape.child(part(only, need ? colors.amber : colors.green).min_w(16).px(only > 9 ? 4 : 0).rounded(8));
 }
 
 export default class Spaces extends View {
