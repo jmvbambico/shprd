@@ -291,7 +291,6 @@ pub fn parse_report(bytes: &[u8], path: &Path) -> Result<ReviewReport, FindingsE
     // The object form must carry `findings`: `{}` is a reviewer that wrote
     // nothing, not one that found nothing.
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct StrictReport {
         findings: Vec<Finding>,
         #[serde(default)]

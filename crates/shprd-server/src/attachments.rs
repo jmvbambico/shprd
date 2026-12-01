@@ -291,8 +291,6 @@ fn sweep_uploads(uploads: &Path) -> Result<(), ApiReject> {
     Ok(())
 }
 
-/// Removes the copies of a message that was not sent (the host refused it), so a retry does not
-/// leave the first try's files behind. Each copy sits alone in its message's folder.
 /// Removes the attachment folders in `cwd` that are old enough to sweep.
 ///
 /// Only shprd's own `<cwd>/.shprd/attachments/` is read, and only a folder named
@@ -336,7 +334,8 @@ pub fn sweep(cwd: &Path, now: SystemTime) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Removes the copies a refused send left, so a retry does not duplicate them.
+/// Removes the copies of a message that was not sent (the host refused it), so a retry does not
+/// leave the first try's files behind. Each copy sits alone in its message's folder.
 pub fn discard(stored: &[PathBuf]) {
     for folder in stored.iter().filter_map(|path| path.parent()) {
         // Only a message's own folder under the attachments folder is ever removed.

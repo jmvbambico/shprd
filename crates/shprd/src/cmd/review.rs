@@ -412,7 +412,23 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
                 let into = packet.join(&relative);
                 // An image is copied downscaled: a full-window screenshot is
                 // megabytes and a reader only needs to recognise what it shows.
-                if write_smaller(&real, &into).is_ok() {
+                // A copy still over the limit is made again at half the side.
+                let mut side = PROOF_IMAGE_SIDE;
+                let mut written = false;
+                loop {
+                    if write_smaller(&real, &into, side).is_err() {
+                        break;
+                    }
+                    written = true;
+                    let heavy = std::fs::metadata(&into)
+                        .map(|meta| meta.len() > shprd_core::event::PROOF_COPY_MAX_BYTES)
+                        .unwrap_or(false);
+                    if !heavy || side <= 400 {
+                        break;
+                    }
+                    side /= 2;
+                }
+                if written {
                     return Some(relative);
                 }
                 std::fs::copy(&real, &into).ok()?;
@@ -429,14 +445,14 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
 /// than [`PROOF_IMAGE_SIDE`]: a small screenshot is copied as it is. A file that
 /// will not decode — an SVG, a truncated PNG — is an error here and the caller
 /// falls back to a plain copy.
-fn write_smaller(from: &Path, into: &Path) -> Result<(), image::ImageError> {
+fn write_smaller(from: &Path, into: &Path, side: u32) -> Result<(), image::ImageError> {
     let image = image::open(from)?;
     let (width, height) = (image.width(), image.height());
     let longest = width.max(height);
-    let copy = if longest <= PROOF_IMAGE_SIDE {
+    let copy = if longest <= side {
         image
     } else {
-        let scale = f64::from(PROOF_IMAGE_SIDE) / f64::from(longest);
+        let scale = f64::from(side) / f64::from(longest);
         let to = (
             (f64::from(width) * scale).round().max(1.0) as u32,
             (f64::from(height) * scale).round().max(1.0) as u32,

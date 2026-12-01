@@ -122,6 +122,10 @@ pub fn client_address(
 /// address is otherwise as it came, so a test's own reading is unchanged.
 pub fn rate_limit_key(ip: IpAddr) -> IpAddr {
     match ip {
+        // An IPv4-mapped address is an IPv4 visitor: key it as that address.
+        IpAddr::V6(full) if full.to_ipv4_mapped().is_some() => {
+            IpAddr::V4(full.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED))
+        }
         IpAddr::V6(full) if full.segments()[0..4] != [0, 0, 0, 0] => {
             let [a, b, c, d, ..] = full.segments();
             IpAddr::V6(std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
