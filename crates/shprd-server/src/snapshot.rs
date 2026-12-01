@@ -317,10 +317,29 @@ pub(crate) fn land_waits(
     };
     // The facts the last tick pass planned from: the same `local`, protected
     // list and pull-request heads, so the board cannot disagree with the land
-    // step. Before the first pass there are none, and nothing is asked.
-    let Some(facts) = last_facts(state) else {
-        return Default::default();
-    };
+    // step.
+    let facts = last_facts(state).unwrap_or_else(|| {
+        // No pass has run yet in this process: read the same inputs once from
+        // the repository, as a pass would.
+        let local = shprd_git::git::Git::new(repo)
+            .run(&["remote"])
+            .map(|remotes| remotes.trim().is_empty())
+            .unwrap_or(true);
+        let protected = state
+            .tasks
+            .values()
+            .filter(|task| shprd_core::rules::ready_to_land(task).is_ok())
+            .filter(|task| {
+                !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty()
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        shprd_core::tick::Facts {
+            local,
+            protected,
+            ..Default::default()
+        }
+    });
     let mut waits = LandWaits::default();
     for task in state.tasks.values().filter(|task| {
         !matches!(
