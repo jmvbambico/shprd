@@ -748,11 +748,11 @@ struct FoldFailure {
 /// for an empty set.
 async fn health_repos(
     State(registry): State<Arc<Registry>>,
-    Extension(auth::Peer(peer)): Extension<auth::Peer>,
+    Extension(peer): Extension<auth::Peer>,
     Query(params): Query<HashMap<String, String>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiReject> {
-    if !auth::is_local_caller(peer, &headers) {
+    if !auth::is_local_caller(peer.address, &headers) {
         return Err(ApiReject::not_found("not found"));
     }
     let counted = registry.counted();

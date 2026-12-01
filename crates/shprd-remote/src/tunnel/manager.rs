@@ -13,9 +13,11 @@
 //! * **the allowlist follows the tunnel** — the endpoint's host is added to the
 //!   `Host` allowlist when the tunnel comes up and removed when it goes down,
 //!   however it goes down;
-//! * **a storm stops it** — a supervisor stops the tunnel when the sign-in
-//!   limits that mean "someone is guessing" trip ([`StormSignal`]), and when the
-//!   tunnel's own process dies;
+//! * **a storm pauses it** — a supervisor stops serving when the sign-in limits
+//!   that mean "someone is guessing" trip ([`StormSignal`]), and resumes when the
+//!   block the person was given ends; only the tunnel's own process dying ends
+//!   the tunnel. Tearing the tunnel down on a guesser's word would be a lever an
+//!   anonymous visitor pulls to lock the owner out;
 //! * **its record is truthful** — `web.json` says on only while a tunnel is.
 
 use std::net::SocketAddr;
@@ -36,6 +38,14 @@ use crate::password::PasswordStore;
 
 /// How often the supervisor looks at the tunnel and the storm signal.
 const POLL: Duration = Duration::from_secs(1);
+
+/// How long a storm pauses the tunnel: one account-or-global block, which is
+/// the longest the limiter gives before a guesser is refused anyway.
+const PAUSED_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// What `web.json` says while a storm pauses the tunnel.
+const PAUSED_STORM: &str =
+    "sign-ins paused after a burst of wrong passwords; the tunnel resumes on its own";
 
 /// What `web up` asks for.
 #[derive(Debug, Clone)]
@@ -75,6 +85,8 @@ struct Inner {
     clock: Arc<dyn Clock + Send + Sync>,
     factory: Arc<dyn TunnelFactory>,
     poll: Duration,
+    /// How long a storm pauses serving (see [`supervise`]).
+    pause: Duration,
     slot: Mutex<Slot>,
     view: RwLock<View>,
 }
@@ -112,6 +124,19 @@ impl TunnelManager {
         factory: Arc<dyn TunnelFactory>,
         poll: Duration,
     ) -> Self {
+        Self::with_poll_and_pause(state_dir, gateway, clock, factory, poll, PAUSED_FOR)
+    }
+
+    /// [`TunnelManager::with_poll`] with another storm pause as well, so a test
+    /// does not wait a quarter of an hour for the tunnel to answer again.
+    pub fn with_poll_and_pause(
+        state_dir: &std::path::Path,
+        gateway: &crate::Gateway,
+        clock: Arc<dyn Clock + Send + Sync>,
+        factory: Arc<dyn TunnelFactory>,
+        poll: Duration,
+        pause: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state_dir: state_dir.to_path_buf(),
@@ -121,6 +146,7 @@ impl TunnelManager {
                 clock,
                 factory,
                 poll,
+                pause,
                 slot: Mutex::new(Slot {
                     tunnel: None,
                     host: None,
@@ -334,6 +360,36 @@ impl Inner {
         }
     }
 
+    /// Writes the record while the tunnel stays up but stops answering sign-ins.
+    fn record_paused(&self, why: Option<String>) {
+        let mut file = self.view().file.clone();
+        file.why = why;
+        if let Err(err) = file.write(&self.state_dir) {
+            tracing::warn!(%err, "could not write web.json");
+        }
+        self.view_mut().file = file;
+    }
+
+    /// Writes the serving record again, once a pause is over.
+    fn record_serving(&self, slot: &Slot) {
+        let mut file = self.view().file.clone();
+        file.why = None;
+        // The tunnel is still in the slot; only a shutdown takes it away.
+        if slot.tunnel.is_none() {
+            file.on = false;
+        }
+        if let Err(err) = file.write(&self.state_dir) {
+            tracing::warn!(%err, "could not write web.json");
+        }
+        self.view_mut().file = file;
+    }
+
+    /// Sleeps `length`, answering false when the tunnel it watches is gone.
+    async fn wait_out(&self, length: Duration) -> bool {
+        tokio::time::sleep(length).await;
+        self.view().file.on
+    }
+
     /// Writes the off record, with `why`, and clears the view.
     fn record_off(&self, why: Option<String>) {
         let file = WebFile {
@@ -380,8 +436,15 @@ impl Inner {
     }
 }
 
-/// Watches one tunnel until it ends, and ends it when it must.
-async fn supervise(inner: Arc<Inner>, generation: u64, baseline: u64) {
+/// Watches one tunnel until it ends, and pauses serving while it must.
+///
+/// A storm is a burst of wrong passwords, which is a reason to stop answering
+/// the password: tearing the tunnel down would hand any anonymous visitor the
+/// lever the finding names (S36), because a visitor who guessed wrongly could
+/// end the owner's tunnel and, with no way back in, lock them out. The tunnel
+/// therefore stays up, says so in `web.json`, and resumes on its own once the
+/// longest block the limiter gives is over.
+async fn supervise(inner: Arc<Inner>, generation: u64, mut baseline: u64) {
     loop {
         tokio::time::sleep(inner.poll).await;
         let mut slot = inner.slot.lock().await;
@@ -389,15 +452,14 @@ async fn supervise(inner: Arc<Inner>, generation: u64, baseline: u64) {
             return;
         }
         if inner.storm.count() > baseline {
-            tracing::warn!("a burst of failed sign-ins: stopping the tunnel");
-            let _ = inner
-                .end(
-                    &mut slot,
-                    Some("stopped after a burst of failed sign-ins".to_owned()),
-                    true,
-                )
-                .await;
-            return;
+            tracing::warn!("a burst of failed sign-ins: pausing the tunnel");
+            inner.record_paused(Some(PAUSED_STORM.to_owned()));
+            if !inner.wait_out(inner.pause).await {
+                return;
+            }
+            tracing::warn!("the pause is over: the tunnel answers again");
+            inner.record_serving(&slot);
+            baseline = inner.storm.count();
         }
         let Some(tunnel) = slot.tunnel.as_mut() else {
             return;
@@ -543,6 +605,34 @@ mod tests {
 
     fn rig() -> Rig {
         rig_with(false)
+    }
+
+    /// A rig whose storm pause is `pause`, so a test does not wait a quarter of
+    /// an hour for the tunnel to answer again.
+    fn rig_pausing(pause: Duration) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(SystemClock);
+        let gateway = crate::Gateway::new(dir.path(), clock.clone());
+        let log = Arc::new(Log::default());
+        *log.host.lock().unwrap() = "first-name.trycloudflare.com".to_owned();
+        let factory = Arc::new(FakeFactory {
+            log: log.clone(),
+            claims_public: false,
+        });
+        let manager = TunnelManager::with_poll_and_pause(
+            dir.path(),
+            &gateway,
+            clock,
+            factory,
+            Duration::from_millis(20),
+            pause,
+        );
+        Rig {
+            dir,
+            gateway,
+            manager,
+            log,
+        }
     }
 
     fn set_password(rig: &Rig) {
@@ -747,9 +837,12 @@ mod tests {
         assert!(!WebFile::read(rig.dir.path()).on);
     }
 
+    /// A storm is a reason to stop answering the password, never to hand an
+    /// anonymous visitor the owner's tunnel: the tunnel stays up, says it is
+    /// paused, and answers again once the pause is over.
     #[tokio::test]
-    async fn a_storm_of_failed_sign_ins_stops_the_tunnel_and_closes_the_host() {
-        let rig = rig();
+    async fn a_storm_of_failed_sign_ins_pauses_the_tunnel_and_it_resumes() {
+        let rig = rig_pausing(Duration::from_millis(60));
         set_password(&rig);
         rig.manager
             .start(request(Provider::CloudflaredQuick), local())
@@ -757,18 +850,33 @@ mod tests {
             .unwrap();
         // The global login limit trips: the same signal the real limiter sets.
         rig.gateway.storm().trip();
-        until(|| !rig.manager.file().on).await;
-        assert!(rig.gateway.hosts().list().is_empty());
+        until(|| rig.manager.file().why.is_some()).await;
         let file = WebFile::read(rig.dir.path());
-        assert!(!file.on);
-        assert!(file.why.unwrap_or_default().contains("failed sign-ins"));
-        assert_eq!(rig.log.stopped.load(Ordering::SeqCst), 1);
-        // And a new tunnel can be started afterwards.
-        rig.manager
-            .start(request(Provider::CloudflaredQuick), local())
-            .await
-            .unwrap();
+        assert!(file.on, "the tunnel is not torn down: {file:?}");
+        assert!(
+            file.why
+                .as_deref()
+                .unwrap_or_default()
+                .contains("burst of wrong passwords"),
+            "{file:?}"
+        );
+        assert_eq!(
+            rig.gateway.hosts().list(),
+            ["first-name.trycloudflare.com"],
+            "the host stays allowed while it is paused"
+        );
+        assert_eq!(
+            rig.log.stopped.load(Ordering::SeqCst),
+            0,
+            "nothing stopped the tunnel"
+        );
+        // The pause ends by itself and the record says serving again.
+        until(|| rig.manager.file().why.is_none()).await;
+        let file = WebFile::read(rig.dir.path());
+        assert!(file.on && file.why.is_none(), "{file:?}");
+        assert!(rig.manager.edge().is_some(), "the gate keeps the edge");
         rig.manager.stop(None).await.unwrap();
+        assert_eq!(rig.log.stopped.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -782,14 +890,15 @@ mod tests {
         // Thirty attempts from thirty addresses, then the thirty-first.
         for n in 0..crate::limits::LOGIN_GLOBAL {
             let ip = std::net::IpAddr::from([10, 0, 1, u8::try_from(n).unwrap()]);
-            rig.gateway.limits().login(ip).unwrap();
+            rig.gateway.limits().login(ip, false).unwrap();
         }
         rig.gateway
             .limits()
-            .login(std::net::IpAddr::from([10, 0, 2, 1]))
+            .login(std::net::IpAddr::from([10, 0, 2, 1]), false)
             .unwrap_err();
-        until(|| !rig.manager.file().on).await;
-        assert!(rig.gateway.hosts().list().is_empty());
+        until(|| rig.manager.file().why.is_some()).await;
+        assert!(rig.manager.file().on, "paused, not stopped");
+        assert_eq!(rig.gateway.hosts().list(), ["first-name.trycloudflare.com"]);
     }
 
     #[tokio::test]

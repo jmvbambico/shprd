@@ -139,6 +139,8 @@ struct Buckets {
     writes: HashMap<String, Vec<u64>>,
     /// Requests that carried no valid credential, per address.
     anonymous: HashMap<IpAddr, Vec<u64>>,
+    /// When the counters were last swept, so the sweep is not per request.
+    swept_at: u64,
 }
 
 /// A count of how often the sign-in limits that mean "someone is guessing" have
@@ -214,7 +216,7 @@ impl RateLimiter {
     /// [`RateLimiter::login_succeeded`] takes it back when the password was
     /// right. A wrong password is counted a second time, against the account,
     /// by [`RateLimiter::failure`].
-    pub fn login(&self, ip: IpAddr) -> Result<LoginTicket, Retry> {
+    pub fn login(&self, ip: IpAddr, local: bool) -> Result<LoginTicket, Retry> {
         let now = self.now();
         let mut buckets = self.lock();
         // The attempt's own stamp: the time, nudged forward when another attempt
@@ -232,7 +234,12 @@ impl RateLimiter {
             });
         }
 
-        if now < buckets.account_locked_until {
+        // The person's own loopback is exempt from the account lock and from the
+        // shared rows: the local CLI never asks this limiter anything, and the
+        // desktop's own sign-in must not be refused because a visitor guessed
+        // wrongly over the tunnel. The block on its own address still applies,
+        // so a local guesser is stopped like any other.
+        if !local && now < buckets.account_locked_until {
             return Err(Retry {
                 after_ms: buckets.account_locked_until - now,
             });
@@ -261,12 +268,13 @@ impl RateLimiter {
         // cannot push stamps ahead of the clock.
         buckets.last_stamp = stamp;
 
-        // Everywhere, in the last hour.
+        // Everywhere, in the last hour. A local attempt is not counted there:
+        // it is the owner at their own machine, not a distributed guess.
         let hour = HOUR.as_millis() as u64;
         buckets
             .login_all
             .retain(|at| now.saturating_sub(*at) < hour);
-        if buckets.login_all.len() as u32 >= LOGIN_GLOBAL {
+        if !local && buckets.login_all.len() as u32 >= LOGIN_GLOBAL {
             // A refused attempt is not one this address made against the
             // per-address limit.
             if let Some(recent) = buckets.login_ip.get_mut(&ip)
@@ -282,7 +290,9 @@ impl RateLimiter {
                 .unwrap_or(hour);
             return Err(Retry { after_ms: after });
         }
-        buckets.login_all.push(stamp);
+        if !local {
+            buckets.login_all.push(stamp);
+        }
 
         self.sweep(&mut buckets, now);
         Ok(LoginTicket(stamp))
@@ -351,26 +361,30 @@ impl RateLimiter {
     pub fn write(&self, session: &str) -> Result<(), Retry> {
         let now = self.now();
         let mut buckets = self.lock();
-        take(
+        let outcome = take(
             &mut buckets.writes,
             session.to_string(),
             WRITES_PER_MINUTE,
             MINUTE,
             now,
-        )
+        );
+        self.sweep(&mut buckets, now);
+        outcome
     }
 
     /// Counts one request that carried no valid credential, or refuses it.
     pub fn anonymous(&self, ip: IpAddr) -> Result<(), Retry> {
         let now = self.now();
         let mut buckets = self.lock();
-        take(
+        let outcome = take(
             &mut buckets.anonymous,
             ip,
             ANONYMOUS_PER_MINUTE,
             MINUTE,
             now,
-        )
+        );
+        self.sweep(&mut buckets, now);
+        outcome
     }
 
     /// Whether `ip` is inside a login block right now.
@@ -387,7 +401,17 @@ impl RateLimiter {
     /// Drops keys that can no longer be refused anything, so a long-lived
     /// service does not remember every address that ever knocked.
     fn sweep(&self, buckets: &mut Buckets, now: u64) {
+        // `now` is the clock in epoch milliseconds, not a duration: it is never
+        // below `MINUTE`, so this is not a `now < MINUTE` reading.
         const STALE: u64 = 6 * 60 * 60 * 1000;
+        // Every counter, not only the ones a login happens to touch: the
+        // anonymous, session and write tables are filled by requests that never
+        // sign in, so a sweep they can never trigger is one they grow past.
+        // The whole sweep is cheap and runs at most once a minute.
+        if now.saturating_sub(buckets.swept_at) < MINUTE.as_millis() as u64 {
+            return;
+        }
+        buckets.swept_at = now;
         if buckets.login_ip.len() > 1024 {
             buckets
                 .login_ip
@@ -495,24 +519,32 @@ mod tests {
     fn five_login_attempts_a_quarter_of_an_hour_and_then_a_block() {
         let (clock, limits) = limiter();
         for _ in 0..LOGIN_PER_IP {
-            limits.login(ip(1)).expect("inside the limit");
+            limits.login(ip(1), false).expect("inside the limit");
         }
-        let refused = limits.login(ip(1)).expect_err("the sixth is refused");
+        let refused = limits
+            .login(ip(1), false)
+            .expect_err("the sixth is refused");
         assert_eq!(refused.after_secs(), 15 * 60);
         assert!(limits.blocked(ip(1)).is_some());
-        assert!(limits.login(ip(2)).is_ok(), "another address is unaffected");
+        assert!(
+            limits.login(ip(2), false).is_ok(),
+            "another address is unaffected"
+        );
 
         // Inside the block, the answer is a retry and the wait counts down; the
         // block is not extended by trying.
         clock.advance(Duration::from_secs(60));
         assert_eq!(
-            limits.login(ip(1)).expect_err("still blocked").after_secs(),
+            limits
+                .login(ip(1), false)
+                .expect_err("still blocked")
+                .after_secs(),
             14 * 60
         );
 
         // Once it ends, the window is empty and attempts work again.
         clock.advance(Duration::from_secs(15 * 60));
-        limits.login(ip(1)).expect("the block ended");
+        limits.login(ip(1), false).expect("the block ended");
     }
 
     #[test]
@@ -521,9 +553,9 @@ mod tests {
         let mut waits = Vec::new();
         for _ in 0..3 {
             for _ in 0..LOGIN_PER_IP {
-                let _ = limits.login(ip(1));
+                let _ = limits.login(ip(1), false);
             }
-            let refused = limits.login(ip(1)).expect_err("blocked");
+            let refused = limits.login(ip(1), false).expect_err("blocked");
             waits.push(refused.after_secs());
             clock.advance(Duration::from_secs(refused.after_secs()));
         }
@@ -534,11 +566,11 @@ mod tests {
     fn the_window_rolls_so_an_old_attempt_stops_counting() {
         let (clock, limits) = limiter();
         for _ in 0..LOGIN_PER_IP {
-            limits.login(ip(1)).expect("inside the limit");
+            limits.login(ip(1), false).expect("inside the limit");
         }
         clock.advance(LOGIN_WINDOW);
         clock.advance(Duration::from_secs(1));
-        limits.login(ip(1)).expect("the window rolled over");
+        limits.login(ip(1), false).expect("the window rolled over");
     }
 
     #[test]
@@ -548,15 +580,15 @@ mod tests {
             // A fresh address for each, so no per-address block can be what
             // refuses the next one.
             limits
-                .login(ip(u8::try_from(n).expect("small")))
+                .login(ip(u8::try_from(n).expect("small")), false)
                 .expect("inside");
         }
         let refused = limits
-            .login(ip(200))
+            .login(ip(200), false)
             .expect_err("one more than the ceiling");
         assert!(refused.after_secs() > 0);
         clock.advance(Duration::from_secs(60 * 60 + 1));
-        limits.login(ip(200)).expect("the hour is over");
+        limits.login(ip(200), false).expect("the hour is over");
     }
 
     #[test]
@@ -564,19 +596,21 @@ mod tests {
         let (clock, limits) = limiter();
         for n in 0..(LOGIN_ACCOUNT - 1) {
             limits
-                .login(ip(u8::try_from(n).expect("small")))
+                .login(ip(u8::try_from(n).expect("small")), false)
                 .expect("inside");
             limits.failure().expect("a wrong password");
         }
         let locking = limits.failure().expect_err("the last locks the account");
         assert_eq!(locking.after_secs(), 15 * 60);
         // A brand-new address is refused, because the account is what is locked.
-        let refused = limits.login(ip(99)).expect_err("the account is locked");
+        let refused = limits
+            .login(ip(99), false)
+            .expect_err("the account is locked");
         assert_eq!(refused.after_secs(), 15 * 60);
         clock.advance(Duration::from_secs(10 * 60));
-        assert!(limits.login(ip(99)).is_err(), "still locked");
+        assert!(limits.login(ip(99), false).is_err(), "still locked");
         clock.advance(Duration::from_secs(6 * 60));
-        limits.login(ip(99)).expect("the lock ended");
+        limits.login(ip(99), false).expect("the lock ended");
     }
 
     #[test]
@@ -585,13 +619,15 @@ mod tests {
         for n in 0..20 {
             // Two addresses, each under its own limit, and no failures.
             let address = ip(n % 2);
-            if limits.login(address).is_err() {
+            if limits.login(address, false).is_err() {
                 clock.advance(Duration::from_secs(16 * 60));
-                limits.login(address).expect("after the block");
+                limits.login(address, false).expect("after the block");
             }
         }
         // The account is not locked: nothing was guessed wrong.
-        limits.login(ip(50)).expect("a fresh address still gets in");
+        limits
+            .login(ip(50), false)
+            .expect("a fresh address still gets in");
     }
 
     #[test]
@@ -635,6 +671,33 @@ mod tests {
         limits.anonymous(ip(1)).expect("the minute rolled");
     }
 
+    /// The person's own loopback is not a guess: the account lock and the
+    /// shared rows must never refuse the desktop its own sign-in, or an
+    /// anonymous visitor locks the owner out of their own machine.
+    #[test]
+    fn the_persons_own_loopback_is_exempt_from_the_shared_rows() {
+        let (_clock, limits) = limiter();
+        // The account is locked and the global row is spent by a guesser.
+        for _ in 0..LOGIN_ACCOUNT {
+            let _ = limits.failure();
+        }
+        for n in 0..LOGIN_GLOBAL {
+            limits
+                .login(ip(u8::try_from(n % 250 + 1).expect("small")), false)
+                .ok();
+        }
+        // A visitor over the tunnel is still refused.
+        assert!(limits.login(ip(7), false).is_err());
+        // The owner at the machine is let in.
+        assert!(limits.login(ip(9), true).is_ok());
+        // A local attempt is not counted against the shared row either.
+        let buckets = limits.lock();
+        let before = buckets.login_all.len();
+        drop(buckets);
+        assert!(limits.login(ip(10), true).is_ok());
+        assert_eq!(limits.lock().login_all.len(), before);
+    }
+
     #[test]
     fn a_retry_after_is_whole_seconds_rounded_up_and_never_zero() {
         assert_eq!(Retry { after_ms: 1 }.after_secs(), 1);
@@ -652,7 +715,7 @@ mod tests {
             let _ = limits.anonymous(IpAddr::V4(Ipv4Addr::new(10, 1, third, last)));
         }
         clock.advance(Duration::from_secs(7 * 60 * 60));
-        limits.login(ip(1)).expect("the sweep runs");
+        limits.login(ip(1), false).expect("the sweep runs");
         let buckets = limits.lock();
         assert!(
             buckets.anonymous.is_empty(),
@@ -666,19 +729,19 @@ mod tests {
         let storm = limits.storm();
         // One address blocked on its own is not a storm.
         for _ in 0..=LOGIN_PER_IP {
-            let _ = limits.login(ip(1));
+            let _ = limits.login(ip(1), false);
         }
         assert_eq!(storm.count(), 0, "a per-address block is not a storm");
 
         clock.advance(Duration::from_secs(60 * 60 * 7));
         for n in 0..LOGIN_GLOBAL {
             limits
-                .login(ip(u8::try_from(n + 10).expect("small")))
+                .login(ip(u8::try_from(n + 10).expect("small")), false)
                 .expect("inside");
         }
         assert_eq!(storm.count(), 0);
         limits
-            .login(ip(250))
+            .login(ip(250), false)
             .expect_err("one more than the ceiling");
         assert_eq!(storm.count(), 1, "the global limit tripped it");
 
@@ -706,26 +769,34 @@ mod tests {
         let (_, limits) = limiter();
         // Far more right logins than any limit, from one address: never refused.
         for _ in 0..(LOGIN_GLOBAL * 2) {
-            let ticket = limits.login(ip(1)).expect("a right login is never refused");
+            let ticket = limits
+                .login(ip(1), false)
+                .expect("a right login is never refused");
             limits.login_succeeded(ip(1), ticket);
         }
         // Four wrong passwords, then the owner gets in: the success took back
         // only its own attempt, so exactly one more is allowed.
         for _ in 0..(LOGIN_PER_IP - 1) {
-            limits.login(ip(2)).expect("inside");
+            limits.login(ip(2), false).expect("inside");
         }
-        let ticket = limits.login(ip(2)).expect("the fifth is allowed");
+        let ticket = limits.login(ip(2), false).expect("the fifth is allowed");
         limits.login_succeeded(ip(2), ticket);
-        limits.login(ip(2)).expect("the success was not counted");
-        limits.login(ip(2)).expect_err("but the four failures were");
+        limits
+            .login(ip(2), false)
+            .expect("the success was not counted");
+        limits
+            .login(ip(2), false)
+            .expect_err("but the four failures were");
     }
 
     #[test]
     fn a_success_hands_back_only_its_own_attempt_from_the_global_count() {
         let (clock, limits) = limiter();
-        let mine = limits.login(ip(1)).expect("inside");
+        let mine = limits.login(ip(1), false).expect("inside");
         clock.advance(Duration::from_secs(1));
-        limits.login(ip(2)).expect("another guess, still in flight");
+        limits
+            .login(ip(2), false)
+            .expect("another guess, still in flight");
         limits.login_succeeded(ip(1), mine);
         assert_eq!(limits.lock().login_all.len(), 1, "the other attempt stays");
     }
@@ -733,8 +804,8 @@ mod tests {
     #[test]
     fn two_attempts_in_one_millisecond_have_their_own_tickets() {
         let (_, limits) = limiter();
-        let first = limits.login(ip(1)).expect("inside");
-        limits.login(ip(1)).expect("the same millisecond");
+        let first = limits.login(ip(1), false).expect("inside");
+        limits.login(ip(1), false).expect("the same millisecond");
         limits.login_succeeded(ip(1), first);
         assert_eq!(limits.lock().login_all.len(), 1);
         assert_eq!(limits.lock().login_ip[&ip(1)].len(), 1);
@@ -746,7 +817,7 @@ mod tests {
         // Wrong passwords from one address, as fast as it is allowed, for a day.
         for _ in 0..96 {
             for _ in 0..(LOGIN_PER_IP * 2) {
-                if limits.login(ip(1)).is_ok() {
+                if limits.login(ip(1), false).is_ok() {
                     let _ = limits.failure();
                 }
             }
@@ -755,7 +826,7 @@ mod tests {
         let locked_until = limits.lock().account_locked_until;
         assert_eq!(locked_until, 0, "one address never locked the account");
         limits
-            .login(ip(2))
+            .login(ip(2), false)
             .expect("the owner's own address is fine");
     }
 }

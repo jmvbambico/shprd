@@ -62,7 +62,7 @@ pub(crate) fn reject(err: GateError) -> ApiReject {
 /// cache keeps the reply.
 pub(crate) async fn login(
     State(state): State<AppState>,
-    Extension(auth::Peer(peer)): Extension<auth::Peer>,
+    Extension(peer): Extension<auth::Peer>,
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
@@ -71,7 +71,14 @@ pub(crate) async fn login(
     let current = cookie::session_id(auth::header_str(&headers, header::COOKIE));
     match state
         .remote
-        .login(peer, &body.password, body.remember, user_agent, current)
+        .login(
+            peer.address,
+            peer.local,
+            &body.password,
+            body.remember,
+            user_agent,
+            current,
+        )
         .await
     {
         Ok(outcome) => {

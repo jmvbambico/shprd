@@ -111,7 +111,23 @@ pub fn client_address(
         Some(ClientHeader::CfConnectingIp) => cf_connecting_ip.and_then(parse_address),
         None => None,
     };
-    found.unwrap_or(peer)
+    found.map(rate_limit_key).unwrap_or(peer)
+}
+
+/// The bucket an address is counted in.
+///
+/// An IPv6 visitor is commonly handed a whole /64 by their provider, so keying
+/// on the full address lets one /64 walk around every per-address limit. The
+/// first eight bytes (the /64 prefix) are what the limit is keyed on; the
+/// address is otherwise as it came, so a test's own reading is unchanged.
+pub fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(full) if full.segments()[0..4] != [0, 0, 0, 0] => {
+            let [a, b, c, d, ..] = full.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        other => other,
+    }
 }
 
 /// The last address in an `X-Forwarded-For` list.
@@ -202,14 +218,16 @@ mod tests {
             None,
         );
         assert_eq!(got, "203.0.113.9".parse::<IpAddr>().unwrap());
+        // An IPv6 visitor is keyed on its /64: their provider hands out a whole
+        // one, and the full address would let it walk around the limit.
         let v6 = client_address(
             Some(&ngrok),
             loopback(),
             Some(TUNNEL_HOST),
-            Some("2001:db8::7"),
+            Some("2001:db8:1:2::7"),
             None,
         );
-        assert_eq!(v6, "2001:db8::7".parse::<IpAddr>().unwrap());
+        assert_eq!(v6, "2001:db8:1:2::".parse::<IpAddr>().unwrap());
     }
 
     #[test]
