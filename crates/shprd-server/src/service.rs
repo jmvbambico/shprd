@@ -859,7 +859,13 @@ impl Service {
                 .router()
                 .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown({
+            let registry = std::sync::Arc::clone(&registry);
+            async move {
+                shutdown.await;
+                registry.close_polls();
+            }
+        })
         .await;
         registry.stop_all().await;
         // The tunnel dies with the service: stopped here, so a Tailscale mapping

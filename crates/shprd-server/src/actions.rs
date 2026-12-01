@@ -1020,6 +1020,45 @@ fn read_error(err: ReadError) -> ApiReject {
     ApiReject::internal(err.to_string())
 }
 
+/// Records answers that were written to the queue but never logged.
+///
+/// Answering writes the answer file and then appends `AskAnswered`; a service
+/// killed between the two leaves a hook that got its answer and a card that stays
+/// open. Run when a repository's service starts: each answer file whose ask the
+/// log still shows open gets its event. Returns how many were recorded.
+pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
+    let queue = shprd_core::ask::AskQueue::for_repo(repo);
+    let Ok(asks) = queue.all() else {
+        return 0;
+    };
+    let mut recorded = 0;
+    for ask in asks {
+        let Ok(Some(answer)) = queue.answer_of(&ask.task, &ask.id) else {
+            continue;
+        };
+        let Ok((state, _)) = ledger::load(repo) else {
+            return recorded;
+        };
+        let logged = state
+            .asks
+            .get(&(ask.task.clone(), ask.id.clone()))
+            .is_none_or(|record| record.answer.is_some());
+        if logged {
+            continue;
+        }
+        let kind = EventKind::AskAnswered {
+            task: ask.task.clone(),
+            ask: ask.id.clone(),
+            answer: answer.text,
+        };
+        if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Human, kind) {
+            tracing::info!(task = %ask.task, ask = %ask.id, seq = event.seq, "recorded an answer the log was missing");
+            recorded += 1;
+        }
+    }
+    recorded
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

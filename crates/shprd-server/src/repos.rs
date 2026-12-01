@@ -149,6 +149,15 @@ impl Slot {
             return;
         };
         if tasks.is_empty() {
+            // An answer written just before a kill is logged now, so its card
+            // closes instead of waiting to expire.
+            let root = self.root.clone();
+            let hub = self.state.hub.clone();
+            tokio::task::spawn_blocking(move || {
+                if crate::actions::reconcile_answers(&root) > 0 {
+                    hub.poke();
+                }
+            });
             tasks.push(tokio::spawn(crate::service::watch_log(
                 self.root.clone(),
                 self.state.hub.clone(),
@@ -178,10 +187,18 @@ impl Slot {
         if self.preparing.swap(true, Ordering::SeqCst) {
             return;
         }
+        // The flag is cleared by a guard, so a step that panics does not leave
+        // the repository never prepared again.
+        struct Clear(Arc<AtomicBool>);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         let flag = Arc::clone(&self.preparing);
         let run = move || {
+            let _clear = Clear(flag);
             step();
-            flag.store(false, Ordering::SeqCst);
         };
         if wait {
             run();
@@ -578,6 +595,17 @@ impl Registry {
         let only = slots.len() == 1;
         for slot in slots {
             slot.start(if only { first.clone() } else { None });
+        }
+    }
+
+    /// Tells every long poll and socket the service is stopping, so they end
+    /// and the graceful shutdown does not wait for their full timeouts.
+    pub(crate) fn close_polls(&self) {
+        self.base.hub.close();
+        if let Ok(slots) = self.slots.read() {
+            for slot in slots.values() {
+                slot.state.hub.close();
+            }
         }
     }
 

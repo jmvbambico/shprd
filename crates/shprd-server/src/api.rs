@@ -1119,7 +1119,9 @@ async fn changes(
         }
 
         let now = Instant::now();
-        if now >= deadline {
+        // A service that is shutting down answers the poll now: the client asks
+        // again and finds the new service.
+        if now >= deadline || state.hub.is_closing() {
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
         let remaining = (deadline - now).min(TICK);
@@ -1426,6 +1428,10 @@ async fn pump(mut socket: WebSocket, state: AppState) {
         // outlives the session limit. Both answers are a clean `1001`, so a
         // client sees a close and reconnects rather than a dead connection.
         let now = Instant::now();
+        if state.hub.is_closing() {
+            close(&mut socket, "shprd is restarting; reconnect").await;
+            return;
+        }
         if now.duration_since(opened) >= limits.session {
             close(&mut socket, "the session limit was reached; reconnect").await;
             return;
