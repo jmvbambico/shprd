@@ -1,0 +1,125 @@
+{
+ "seq": 6,
+ "run": {
+  "id": "m99",
+  "repo": "/work/repo",
+  "base_branch": "main",
+  "integration_branch": "integration/m99"
+ },
+ "last_tick": {
+  "at_ms": 1796135687230,
+  "steps": 2,
+  "failed": [
+   {
+    "task": "SHP-1",
+    "step": "start",
+    "error": "no installed worker CLI: pass --agent, or set one with `shprd set workers` (configured: none)"
+   },
+   {
+    "task": "SHP-3",
+    "step": "start",
+    "error": "no installed worker CLI: pass --agent, or set one with `shprd set workers` (configured: none)"
+   }
+  ]
+ },
+ "tasks": [
+  {
+   "id": "SHP-1",
+   "title": "shprd test one",
+   "status": "queued",
+   "derived": {
+    "status": "to_do",
+    "for_you": false
+   },
+   "scope": [],
+   "acceptance": [
+    "a"
+   ],
+   "tags": [],
+   "skills": [],
+   "deps": [],
+   "last_status": {
+    "message": "Waiting: no installed worker CLI: pass --agent, or set one with `shprd set workers` (configured: none)",
+    "seq": 5
+   },
+   "attempts": [],
+   "space": "sp-repo",
+   "accepted_failure": false,
+   "accept_blocked": "task \"SHP-1\" is Queued and cannot be integrated",
+   "awaits_accept": false,
+   "added_at_ms": 1796135663328,
+   "touched_at_ms": 1796135663328
+  },
+  {
+   "id": "SHP-2",
+   "title": "shprd test two",
+   "status": "queued",
+   "derived": {
+    "status": "queued",
+    "reason": "after SHP-1",
+    "for_you": false
+   },
+   "scope": [],
+   "acceptance": [
+    "b"
+   ],
+   "tags": [],
+   "skills": [],
+   "deps": [
+    "SHP-1"
+   ],
+   "attempts": [],
+   "space": "sp-repo",
+   "accepted_failure": false,
+   "accept_blocked": "task \"SHP-2\" is Queued and cannot be integrated",
+   "awaits_accept": false,
+   "added_at_ms": 1796135663388,
+   "touched_at_ms": 1796135663388
+  },
+  {
+   "id": "SHP-3",
+   "title": "shprd test three",
+   "status": "queued",
+   "derived": {
+    "status": "to_do",
+    "for_you": false
+   },
+   "scope": [],
+   "acceptance": [
+    "c"
+   ],
+   "tags": [],
+   "skills": [],
+   "deps": [],
+   "last_status": {
+    "message": "Waiting: no installed worker CLI: pass --agent, or set one with `shprd set workers` (configured: none)",
+    "seq": 6
+   },
+   "attempts": [],
+   "space": "sp-repo",
+   "accepted_failure": false,
+   "accept_blocked": "task \"SHP-3\" is Queued and cannot be integrated",
+   "awaits_accept": false,
+   "added_at_ms": 1796135663458,
+   "touched_at_ms": 1796135663458
+  }
+ ],
+ "agents": [],
+ "needs": [],
+ "asks": [],
+ "finished": false,
+ "spaces": [
+  {
+   "id": "sp-repo",
+   "name": "repo",
+   "folder": "/work/repo",
+   "branch": "main"
+  }
+ ],
+ "live_agents": [],
+ "role_titles": {
+  "coordinator": "Orchestrator",
+  "reviewer": "Reviewer",
+  "worker": "Worker"
+ }
+}

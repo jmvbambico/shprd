@@ -7,7 +7,7 @@
 //
 // - Source: <https://github.com/eliasstravik/shepherdr>
 // - Paths: `mods/workspace-status-chat/main.js` (the shown space at the left, the
-//   red needs-you count, the palette key built from `keys()`), `core/tasks.js`
+//   amber needs-you count, the palette key built from `keys()`), `core/tasks.js`
 //   (`STATUS`, the words a count is named by)
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
@@ -219,7 +219,7 @@ export default class Status extends View {
     const need = counts(this.state).needs;
     const branch = spaces().find((space) => space.active)?.branch || this.branch;
     // Shepherdr's bar (`mods/workspace-status-chat/main.js:37-44`): the machine,
-    // the shown space's branch, the red badge and "Needs you", then the key hint.
+    // the shown space's branch, the amber badge and "Needs you", then the key hint.
     // shprd adds the run beside the machine and the service's state when it is
     // down; the failure line stays.
     return h_flex()
