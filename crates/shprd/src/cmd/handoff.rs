@@ -881,7 +881,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m5".to_string(),
             })
@@ -907,7 +907,7 @@ project_dirs = []
             SpawnEnv {
                 ctx,
                 layout: Layout::default_for_home(self.home.path()),
-                briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                briefs_dir: Layout::from_settings(self.home.path(), self.root()).briefs_dir(),
                 prompts_dir: shprd_core::prompts::prompts_dir(&self.home.path().join(".config")),
                 home: self.home.path().to_path_buf(),
                 settings: shprd_core::settings::Loaded::default(),

@@ -58,6 +58,11 @@ fn write(path: &Path, body: &str) {
 }
 
 impl Fixture {
+    /// The folder this repository's review packets live under, keyed as the
+    /// binary keys it.
+    fn reviews(&self) -> PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root).reviews_root()
+    }
     /// A repository on `main` with a seed commit, and an empty bare origin.
     fn new() -> Fixture {
         let temp = match TempDir::new() {
@@ -349,12 +354,7 @@ impl Fixture {
             "lint",
         ]);
         // The reviewer writes its packet; the engine decides from it.
-        let packet = self
-            .home
-            .join(".shprd")
-            .join("reviews")
-            .join("r1")
-            .join(format!("{id}-a1"));
+        let packet = self.reviews().join("r1").join(format!("{id}-a1"));
         if let Err(err) = std::fs::create_dir_all(&packet) {
             panic!("mkdir {}: {err}", packet.display());
         }
@@ -467,10 +467,12 @@ impl Fixture {
     /// keeps that name honest, and a verb that stopped taking the lock would
     /// fail the waiting test below rather than pass it.
     fn lock_path(&self) -> PathBuf {
-        self.home
-            .join(".shprd")
-            .join("locks")
-            .join("repo-r1-int.lock")
+        shprd_git::integrate::lock_path_for(&self.layout(), "repo", "r1")
+    }
+
+    /// The layout the run's records are keyed by.
+    fn layout(&self) -> shprd_git::worktree::Layout {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root)
     }
 
     /// Takes the run's integration lock, as a verb writing the worktree would.
@@ -623,12 +625,7 @@ impl Fixture {
             "--gate",
             "lint",
         ]);
-        let packet = self
-            .home
-            .join(".shprd")
-            .join("reviews")
-            .join("r1")
-            .join(format!("{id}-a1"));
+        let packet = self.reviews().join("r1").join(format!("{id}-a1"));
         if let Err(err) = std::fs::create_dir_all(&packet) {
             panic!("mkdir {}: {err}", packet.display());
         }

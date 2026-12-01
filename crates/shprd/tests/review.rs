@@ -232,7 +232,9 @@ fn review_refuses_a_reviewer_from_the_authors_vendor() {
     assert!(stderr.contains("--degraded"), "{stderr}");
     // A refused review writes no packet.
     assert!(
-        !scratch.home.path().join(".shprd").join("reviews").exists(),
+        !shprd_git::worktree::Layout::from_settings(scratch.home.path(), scratch.root())
+            .reviews_root()
+            .exists(),
         "a refused review must write nothing"
     );
 }

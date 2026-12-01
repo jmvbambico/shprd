@@ -968,7 +968,8 @@ impl Worker {
         } else {
             BTreeSet::from([run.run_id])
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         for dir in clean::expire_review_packets(
             &reviews,
             std::time::SystemTime::now(),
@@ -1484,7 +1485,8 @@ impl Worker {
         let Some(run) = state.run.as_ref() else {
             return BTreeSet::new();
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         state
             .tasks
             .values()
@@ -1506,7 +1508,8 @@ impl Worker {
         let Some(run) = state.run.as_ref() else {
             return BTreeSet::new();
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         state
             .tasks
             .values()
@@ -2510,7 +2513,8 @@ impl Worker {
             .run
             .as_ref()
             .ok_or_else(|| String::from("the run has not started"))?;
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         let path = shprd_core::review::findings_path(&reviews, &run.run_id, task, attempt);
         let bytes =
             std::fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
@@ -2618,7 +2622,7 @@ impl Worker {
         let run = state.run.as_ref()?;
         let attempt = tick::awaiting_verdict(state.tasks.get(task)?)?;
         let path = shprd_core::review::findings_path(
-            &self.home.join(".shprd").join("reviews"),
+            &Layout::from_settings(&self.home, &self.repo).reviews_root(),
             &run.run_id,
             task,
             attempt,
@@ -2778,7 +2782,8 @@ impl Worker {
             })?;
         // One land of a task at a time across processes: a hand-run `shprd tick`
         // or `shprd land` waits here, then finds the task landed.
-        let _land = integrate::lock_land(&self.home, &repo_name, task)
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let _land = integrate::lock_land_in(&layout, &repo_name, task)
             .map_err(|err| LandFail::at(task, "taking the land lock", err))?;
         // What the pass planned from is older than whatever landed while this
         // one waited, so the log is read again under the lock.

@@ -100,9 +100,13 @@ impl ReviewEnv<'_> {
         if let Ok(state) = spawn.ctx.state() {
             reviewer.dry = dry_programs(&state, now_ms);
         }
+        // Keyed on the repository as well as the run: one service serves
+        // several, and two of them can both hold a run whose reviewer writes
+        // findings into the same packet name.
+        let layout = shprd_git::worktree::Layout::from_settings(&home, &ctx.root);
         Ok(ReviewEnv {
             spawn,
-            reviews_dir: real_dir(&home).join(".shprd").join("reviews"),
+            reviews_dir: real_dir(&layout.reviews_root()),
             reviewer,
             brief_retry_wait: BRIEF_RETRY_WAIT,
         })
@@ -2375,7 +2379,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m4".to_string(),
             })
@@ -2469,8 +2473,8 @@ project_dirs = []
             ReviewEnv {
                 spawn: SpawnEnv {
                     ctx,
-                    layout: Layout::default_for_home(self.home.path()),
-                    briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                    layout: Layout::from_settings(self.home.path(), &ctx.root),
+                    briefs_dir: Layout::from_settings(self.home.path(), &ctx.root).briefs_dir(),
                     prompts_dir: shprd_core::prompts::prompts_dir(
                         &self.home.path().join(".config"),
                     ),
@@ -2492,7 +2496,7 @@ project_dirs = []
                     ready_wait: Duration::ZERO,
                     transcript_roots,
                 },
-                reviews_dir: self.home.path().join(".shprd").join("reviews"),
+                reviews_dir: Layout::from_settings(self.home.path(), &ctx.root).reviews_root(),
                 reviewer: reviewer_role(reviewer),
                 // No wait before the retry either, so the two delivery tests run
                 // through the same path without sleeping.
@@ -3308,11 +3312,10 @@ project_dirs = []
         assert_eq!(cwd, real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1)));
         assert_eq!(
             cwd,
-            real_dir(scratch.home.path())
-                .join(".shprd")
-                .join("reviews")
+            real_dir(&env.spawn.layout.reviews_root())
                 .join("t1")
-                .join("T1-a1")
+                .join("T1-a1"),
+            "the packet is keyed on the repository as well as the run"
         );
         assert_ne!(
             cwd,

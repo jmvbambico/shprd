@@ -60,7 +60,7 @@ pub fn gate_verb(ctx: &Ctx, args: &FullGateArgs, home: Option<&Path>) -> Result<
         .ok_or_else(|| CliError::other(anyhow!("{} has no directory name", ctx.root.display())))?;
     // Held for the whole gate: a merge or a cherry-pick in flight would change
     // the tree under the commands, and the head the verdict is pinned to.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run.run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let worktree = integrate::open_integration(
         &ctx.root,
         &layout,

@@ -38,6 +38,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The folder this repository's review packets live under.
+    fn reviews(&self) -> std::path::PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.repo).reviews_root()
+    }
+
     /// A repository holding `events` as its run log, with the run's branches
     /// seeded in git (all at one commit).
     ///
@@ -2105,8 +2110,7 @@ fn write_findings(fixture: &Fixture, task: &str, body: &str) {
 
 /// [`write_findings`] for one named attempt.
 fn write_findings_for_attempt(fixture: &Fixture, task: &str, attempt: u32, body: &str) {
-    let reviews = fixture.home.join(".shprd").join("reviews");
-    let path = shprd_core::review::findings_path(&reviews, "r1", task, attempt);
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", task, attempt);
     std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
     std::fs::write(&path, body).expect("write the findings");
     let file = std::fs::File::options()
@@ -2571,8 +2575,7 @@ fn an_unreadable_findings_file_is_escalated_once_and_left_to_a_person() {
     let waiting = worker.tick().expect("the pass ran");
     assert!(waiting.steps.iter().all(|step| step.ok), "{waiting:?}");
     assert!(escalations(&fixture).is_empty(), "no card inside the grace");
-    let reviews = fixture.home.join(".shprd").join("reviews");
-    let path = shprd_core::review::findings_path(&reviews, "r1", "A", 1);
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
     shprd_server::tick::backdate_bad_findings(
         &path,
         shprd_core::review::REWRITE_GRACE + Duration::from_secs(5),

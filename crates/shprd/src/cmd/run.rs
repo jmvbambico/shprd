@@ -864,9 +864,12 @@ mod tests {
             Ok(ctx)
         }
 
-        /// Where the run's tab records belong.
+        /// Where the run's tab records belong: keyed on the repository, as the
+        /// spawn that wrote them keys them.
         fn briefs(&self) -> std::path::PathBuf {
-            self.home.path().join(".shprd").join("briefs").join(RUN)
+            shprd_git::worktree::Layout::from_settings(self.home.path(), self.repo.path())
+                .briefs_dir()
+                .join(RUN)
         }
 
         /// Writes a tab record, the way a spawn leaves one beside the brief.

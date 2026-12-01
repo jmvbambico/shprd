@@ -1258,13 +1258,22 @@ fn recorded_tab(env: &SpawnEnv<'_>, task: &str, attempt: u32) -> Option<String> 
 }
 
 /// The home directory the environment's briefs sit under.
+///
+/// The briefs are keyed on the repository (`<home>/.shprd/briefs/<repo key>`),
+/// so the home is not a fixed number of parents up: it is the state
+/// directory's parent, which the layout knows.
 fn home_of<'a>(env: &'a SpawnEnv<'_>) -> Option<&'a Path> {
-    env.briefs_dir.parent()?.parent()
+    Some(env.home.as_path())
 }
 
-/// The directory review packets live under, `<home>/.shprd/reviews`.
+/// The directory review packets live under, keyed on the repository as well as
+/// the run: `<home>/.shprd/reviews/<repo key>`.
+///
+/// It is derived from the environment's layout, which already carries the
+/// repository key its briefs do, so one service's several repositories never
+/// read one another's findings.
 fn reviews_dir(env: &SpawnEnv<'_>) -> Option<PathBuf> {
-    Some(home_of(env)?.join(".shprd").join("reviews"))
+    Some(env.layout.reviews_root())
 }
 
 /// The mtime of `path`, when the file is old enough for the watchdog to read.
@@ -1967,7 +1976,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m5".to_string(),
             })
@@ -1992,8 +2001,8 @@ project_dirs = []
             let transcript_roots = shprd_agents::transcript::Roots::for_launch(&base_env);
             SpawnEnv {
                 ctx,
-                layout: Layout::default_for_home(self.home.path()),
-                briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                layout: Layout::from_settings(self.home.path(), &ctx.root),
+                briefs_dir: Layout::from_settings(self.home.path(), &ctx.root).briefs_dir(),
                 prompts_dir: shprd_core::prompts::prompts_dir(&self.home.path().join(".config")),
                 home: self.home.path().to_path_buf(),
                 settings: shprd_core::settings::Loaded::default(),
@@ -2182,8 +2191,13 @@ project_dirs = []
     }
 
     /// Writes `T1`'s `findings.json`, optionally aged past the settle window.
-    fn write_findings(env: &SpawnEnv<'_>, scratch: &Scratch, text: &str, age: Duration) -> PathBuf {
-        let dir = scratch.home.path().join(".shprd").join("reviews");
+    fn write_findings(
+        env: &SpawnEnv<'_>,
+        _scratch: &Scratch,
+        text: &str,
+        age: Duration,
+    ) -> PathBuf {
+        let dir = env.layout.reviews_root();
         let path = review::findings_path(&dir, &env.run, "T1", 1);
         std::fs::create_dir_all(path.parent().unwrap_or(&dir))
             .unwrap_or_else(|err| panic!("{err}"));

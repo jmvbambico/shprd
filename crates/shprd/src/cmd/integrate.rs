@@ -54,7 +54,7 @@ pub fn verb(
     let home = resolve_home(home)?;
     let layout = Layout::from_settings(&home, &ctx.root);
     let repo_name = repo_name(ctx)?;
-    let _lock = lock_run(&home, &repo_name, &run.run_id)?;
+    let _lock = crate::cmd::run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let worktree = integrate::open_integration(
         &ctx.root,
         &layout,
@@ -130,7 +130,8 @@ fn close_worker_tab(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>, task: &str) 
     let Some(run) = state.run.as_ref().map(|run| run.run_id.clone()) else {
         return;
     };
-    let briefs = home.join(".shprd").join("briefs");
+    let layout = shprd_git::worktree::Layout::from_settings(&home, &ctx.root);
+    let briefs = layout.briefs_dir();
     if let Err(err) = spawn::stop_task_agents(mux, &briefs, &run, task) {
         eprintln!("warning: {err}");
     }
@@ -298,9 +299,10 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        /// The briefs directory the run records its tabs under.
+        /// The briefs directory the run records its tabs under, keyed on the
+        /// repository as the verb's own lookup is.
         fn briefs(&self) -> PathBuf {
-            self.home.path().join(".shprd").join("briefs")
+            shprd_git::worktree::Layout::from_settings(self.home.path(), self.root()).briefs_dir()
         }
 
         /// A run with `T1` spawned on the task branch, unreported.
@@ -308,7 +310,7 @@ mod tests {
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "shprd/t1/int".to_string(),
             })

@@ -125,7 +125,7 @@ fn approve_run(ctx: &Ctx, args: &ApproveArgs, home: Option<&Path>) -> Result<(),
     let repo_name = land::repo_name(ctx)?;
     // Held from the head read to the recorded approval: the head is what the
     // approval is about, so it must not move between the two.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     let worktree =
         integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base_branch)
             .map_err(|err| {

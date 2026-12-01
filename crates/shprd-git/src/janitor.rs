@@ -850,34 +850,40 @@ pub fn review_packets_due(state: &RunState) -> bool {
     state.finished
 }
 
-/// The folder holding a run's review packets: `<home>/.shprd/reviews/<run>`.
+/// The folder holding a run's review packets:
+/// `<home>/.shprd/reviews/[<repo key>/]<run>`.
 ///
 /// The layout's root is always `<home>/.shprd/wt`, so its parent is the shprd
-/// state directory the `reviews` folder sits beside. A run id that is not a
-/// plain identifier has no folder: it must never name a path.
+/// state directory the `reviews` folder sits beside. The repository is part of
+/// the key when the layout names one: one service serves several repositories,
+/// and two of them can both hold a run `r1` whose reviewer wrote findings. A run
+/// id that is not a plain identifier has no folder: it must never name a path.
 pub fn review_packets_dir(layout: &Layout, run: &str) -> Option<PathBuf> {
     if !worktree::valid_id(run) {
         return None;
     }
-    Some(layout.root.parent()?.join("reviews").join(run))
+    let reviews = layout.root.parent()?.join("reviews");
+    Some(match layout.repo_key() {
+        Some(key) => reviews.join(key).join(run),
+        None => reviews.join(run),
+    })
 }
 
-/// Where a run's review packets are archived: `<home>/.shprd/archive/reviews/<run>`.
+/// Where a run's review packets are archived:
+/// `<home>/.shprd/archive/reviews/[<repo key>/]<run>`.
 ///
 /// It sits beside the worktree root rather than inside it, so the archive is
-/// not mistaken for a worktree the janitor may remove.
+/// not mistaken for a worktree the janitor may remove, and it carries the same
+/// repository key as the folder it archives.
 pub fn review_archive_dir(layout: &Layout, run: &str) -> Option<PathBuf> {
     if !worktree::valid_id(run) {
         return None;
     }
-    Some(
-        layout
-            .root
-            .parent()?
-            .join("archive")
-            .join("reviews")
-            .join(run),
-    )
+    let archive = layout.root.parent()?.join("archive").join("reviews");
+    Some(match layout.repo_key() {
+        Some(key) => archive.join(key).join(run),
+        None => archive.join(run),
+    })
 }
 
 /// True for the branches a run is cut from, which shprd deletes nowhere.

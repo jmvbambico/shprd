@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::ctx::CliError;
+use crate::ctx::{CliError, resolve_layout};
 
 /// One run's exclusive integration lock, released when it is dropped.
 ///
@@ -53,6 +53,44 @@ pub fn lock_run(home: &Path, repo_name: &str, run: &str) -> Result<RunLock, CliE
     Ok(RunLock { _held: held })
 }
 
+/// Takes the run's integration lock for `repo`, which is part of its name.
+///
+/// Two repositories one service serves can share a name and a run id, and would
+/// then wait on one lock over two different worktrees. The lock's folder carries
+/// the repository key a brief and a review packet carry too.
+///
+/// # Errors
+///
+/// Fails when the lock file cannot be opened or locked.
+pub fn lock_run_in(
+    home: &Path,
+    repo: &Path,
+    repo_name: &str,
+    run: &str,
+) -> Result<RunLock, CliError> {
+    let layout = resolve_layout(Some(home), repo)?;
+    let path = shprd_git::integrate::lock_path_for(&layout, repo_name, run);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating {}", dir.display()))
+            .map_err(CliError::other)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))
+        .map_err(CliError::other)?;
+    shprd_git::integrate::lock_within(&file, shprd_git::integrate::LOCK_WAIT)
+        .with_context(|| format!("locking {}", path.display()))
+        .map_err(CliError::other)?;
+    Ok(RunLock {
+        _held: shprd_git::integrate::RunLock::from_locked(file),
+    })
+}
+
 /// Takes the run's start lock, blocking until it is free.
 ///
 /// Two start passes (the service's own and a coordinator's `shprd tick`) can
@@ -62,6 +100,20 @@ pub fn lock_run(home: &Path, repo_name: &str, run: &str) -> Result<RunLock, CliE
 /// lock: a start can take a while and must not hold up an integrate.
 pub fn lock_start(home: &Path, repo_name: &str, run: &str) -> Result<RunLock, CliError> {
     take(start_lock_path(home, repo_name, run))
+}
+
+/// Takes the run's start lock for `repo`, which is part of its name.
+///
+/// Keyed on the repository as the integration lock is ([`lock_run_in`]), so two
+/// repositories one service serves never wait on one another's start.
+pub fn lock_start_in(
+    home: &Path,
+    repo: &Path,
+    repo_name: &str,
+    run: &str,
+) -> Result<RunLock, CliError> {
+    let layout = resolve_layout(Some(home), repo)?;
+    take(shprd_git::integrate::locks_dir(&layout).join(format!("{repo_name}-{run}-start.lock")))
 }
 
 /// Opens `path` and takes an exclusive advisory lock on it.

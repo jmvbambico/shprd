@@ -77,7 +77,7 @@ pub fn drop_task(
     // into a task the run has decided against — its branch may be archived and
     // its worktree gone by the time it commits — so a close that genuinely
     // fails refuses the drop, and nothing is written.
-    stop_task_tabs(mux, home, &run.run_id, &args.task)?;
+    stop_task_tabs(mux, ctx, home, &run.run_id, &args.task)?;
     let event = ctx.commit(kind)?;
     crate::cmd::emit(ctx, &event)?;
     if !ctx.json {
@@ -116,6 +116,7 @@ fn dropped_phrase(task: &str, status: &str, task_record: &shprd_core::state::Tas
 /// that cannot check must not go ahead and leave the agent behind.
 fn stop_task_tabs(
     mux: &dyn Host,
+    ctx: &Ctx,
     home: Option<&Path>,
     run: &str,
     task: &str,
@@ -125,7 +126,9 @@ fn stop_task_tabs(
             "the home directory could not be resolved, so the tabs recorded for task {task} cannot be checked: pass --home or set SHPRD_HOME, then run `shprd drop` again"
         )))
     })?;
-    let briefs = home.join(".shprd").join("briefs");
+    let layout = crate::ctx::resolve_layout(Some(&home), &ctx.root)
+        .unwrap_or_else(|_| shprd_git::worktree::Layout::default_for_home(&home));
+    let briefs = layout.briefs_dir();
     spawn::stop_task_agents(mux, &briefs, run, task).map_err(|err| {
         CliError::Invalid(
             anyhow!(err).context(format!(
@@ -267,7 +270,10 @@ mod tests {
 
         /// Writes one tab record under `name`, as a spawn or a review leaves it.
         fn record(&self, name: &str, tab: &shprd_mux::TabId) -> Result<()> {
-            let dir = self.home.path().join(".shprd").join("briefs").join(RUN);
+            // Keyed on the repository, as the drop itself now looks.
+            let dir = shprd_git::worktree::Layout::from_settings(self.home.path(), &self.ctx.root)
+                .briefs_dir()
+                .join(RUN);
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join(name), tab.as_str())?;
             Ok(())
