@@ -274,9 +274,7 @@ pub fn classify(text: &str) -> ErrorKind {
         ErrorKind::Quota
     } else if code(&["401", "403"]) {
         ErrorKind::Auth
-    } else if hit(RATE_LIMIT) {
-        ErrorKind::RateLimit
-    } else if code(&["429"]) {
+    } else if hit(RATE_LIMIT) || code(&["429"]) {
         ErrorKind::RateLimit
     } else if hit(OVERLOADED) || has_5xx(&normalised) {
         ErrorKind::Overloaded
