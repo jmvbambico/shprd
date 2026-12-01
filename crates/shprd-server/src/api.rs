@@ -834,7 +834,57 @@ async fn health(
 /// The last pass's outcome comes from the state directory beside the snapshot,
 /// so a step that failed is visible on the board as well as in the service's own
 /// output: `shprd status` reads the same file.
-async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<SnapshotDto>, ApiReject> {
+async fn snapshot_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<StateQuery>,
+) -> Result<Response, ApiReject> {
+    let snapshot = cached_snapshot(&state).await?;
+    let version = snapshot_version(&snapshot);
+    let known = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .to_string()
+        })
+        .or(query.since);
+    let tag = format!("\"{version}\"");
+    let mut response = if known.as_deref() == Some(version.as_str()) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(snapshot).into_response()
+    };
+    if let Ok(value) = tag.parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, value);
+    }
+    Ok(response)
+}
+
+/// The `?since=<version>` of `GET /api/state`: the version the caller already holds.
+#[derive(Deserialize)]
+struct StateQuery {
+    since: Option<String>,
+}
+
+/// A version of a board: a hash of its JSON, so anything the board shows (log,
+/// host rows, role titles) moves it and nothing else does.
+fn snapshot_version(snapshot: &SnapshotDto) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_vec(snapshot)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// The board from the cache, built when the log's stamp has moved.
+async fn cached_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     // One build serves every panel: the board is rebuilt when the log's stamp
     // moves, or after [`SNAPSHOT_TTL`] for what moves without a log write (the
     // host's agents, branch tips, the last pass). Concurrent requests wait for
@@ -856,20 +906,20 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     };
     let stamp = stamp_of(state.repo.clone()).await?.ok();
     if let Some(snapshot) = stamp.as_ref().and_then(fresh) {
-        return with_titles(&state, snapshot).await;
+        return with_titles(state, snapshot).await;
     }
     let _building = BUILD.lock().await;
     // Whoever built while this request waited has already answered it.
     let stamp = stamp_of(state.repo.clone()).await?.ok();
     if let Some(snapshot) = stamp.as_ref().and_then(fresh) {
-        return with_titles(&state, snapshot).await;
+        return with_titles(state, snapshot).await;
     }
     let snapshot = build_snapshot(&state).await?;
     if let (Some(stamp), Ok(mut cache)) = (stamp, CACHE.lock()) {
         cache.retain(|(k, _)| *k != key);
         cache.push((key, (stamp, Instant::now(), snapshot.clone())));
     }
-    with_titles(&state, snapshot).await
+    with_titles(state, snapshot).await
 }
 
 /// Puts the role titles on a board. They are read per request, not cached: a
@@ -877,10 +927,10 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
 async fn with_titles(
     state: &AppState,
     mut snapshot: SnapshotDto,
-) -> Result<Json<SnapshotDto>, ApiReject> {
+) -> Result<SnapshotDto, ApiReject> {
     let state = state.clone();
     snapshot.role_titles = blocking(move || settings_api::role_titles(&state)).await?;
-    Ok(Json(snapshot))
+    Ok(snapshot)
 }
 
 /// How long a built board is served when the log has not changed.
