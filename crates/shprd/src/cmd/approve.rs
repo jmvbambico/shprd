@@ -84,6 +84,16 @@ fn approve_task(ctx: &Ctx, args: &ApproveArgs, task_id: &str) -> Result<(), CliE
             attempt.branch, attempt.worktree
         )))
     })?;
+    if let Some(reviewed) = shprd_core::tick::landing_head(task, None)
+        && !shprd_core::tick::same_commit(reviewed, &head)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "not approved: {task_id}'s branch is at {} but its hand-in and review named {}; \
+             commits after a review were never reviewed, so it has to be handed in again",
+            land::short(&head),
+            land::short(reviewed)
+        )));
+    }
     let question = format!("approve {label} at {}? [y/N] ", land::short(&head));
     if !confirm::answered(args.yes, "shprd approve", &question)? {
         return Err(CliError::Invalid(anyhow!(

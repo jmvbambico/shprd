@@ -491,7 +491,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
             seq: status.seq,
         }),
         attempts: task.attempts.iter().map(attempt).collect(),
-        pr: task.pr.as_ref().map(task_pr),
+        pr: task.pr.as_ref().map(|pr| task_pr(task, pr)),
         space: None,
         phase: task
             .tags
@@ -519,7 +519,7 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
 }
 
 /// One task's pull request, as its card draws it.
-fn task_pr(pr: &shprd_core::state::PrInfo) -> TaskPrDto {
+fn task_pr(task: &shprd_core::state::Task, pr: &shprd_core::state::PrInfo) -> TaskPrDto {
     TaskPrDto {
         number: pr.number,
         url: pr.url.clone(),
@@ -529,7 +529,13 @@ fn task_pr(pr: &shprd_core::state::PrInfo) -> TaskPrDto {
         } else {
             PrStateDto::Open
         },
-        approved: pr.approved_head.is_some(),
+        // Approved only at the commit the landing reads (`landing_head`), as the
+        // planner and the land sort decide it: an approval of any other commit
+        // is not one for what would land.
+        approved: pr.approved_head.as_deref().is_some_and(|approved| {
+            shprd_core::tick::landing_head(task, None)
+                .is_some_and(|head| shprd_core::tick::same_commit(head, approved))
+        }),
     }
 }
 

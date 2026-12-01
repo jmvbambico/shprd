@@ -523,6 +523,7 @@ fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     let proofs = proof_paths(ctx, args)?;
     if matches!(args.status, crate::cli::StatusArg::Completed) {
         refuse_forbidden_commits(ctx, args)?;
+        refuse_commit_not_head(ctx, args)?;
     }
     let kind = EventKind::Reported {
         task: args.task.clone(),
@@ -580,6 +581,36 @@ fn label_pre_existing(
             check
         })
         .collect()
+}
+
+/// Refuses a completed hand-in whose `--commit` is not the branch's `HEAD`.
+///
+/// The review, the approval and the landing all judge the commit a hand-in
+/// names; one that is not the tip leaves the task held for good. Best effort:
+/// a worktree git cannot read leaves the judging to the later steps.
+fn refuse_commit_not_head(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
+    let Some(commit) = args.commit.as_deref() else {
+        return Ok(());
+    };
+    let Ok(state) = ctx.state() else {
+        return Ok(());
+    };
+    let Some(attempt) = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+    else {
+        return Ok(());
+    };
+    let Ok(head) = shprd_git::git::Git::new(&attempt.worktree).head_sha() else {
+        return Ok(());
+    };
+    if shprd_core::tick::same_commit(commit, &head) {
+        return Ok(());
+    }
+    Err(CliError::Invalid(anyhow!(
+        "refusing --commit {commit}: the branch is at {head}; commit your work and pass the HEAD commit, or omit --commit"
+    )))
 }
 
 /// Refuses a completed hand-in whose branch commits a path no task may commit
