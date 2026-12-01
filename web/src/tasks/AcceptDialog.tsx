@@ -25,6 +25,7 @@ import {
   WORDS,
   changeCounts,
   changeRows,
+  protectedLine,
   checks,
   proofs,
   commitRows,
@@ -280,6 +281,11 @@ export function AcceptDialog({
                         ))}
                         {commits.rest > 0 ? <li className="dim">{WORDS.moreLine(commits.rest)}</li> : null}
                       </ul>
+                    ) : null}
+                    {protectedLine(changes) !== null ? (
+                      <p className="accept-protected" role="note">
+                        {protectedLine(changes)}
+                      </p>
                     ) : null}
                     <ul className="accept-files">
                       {listed.rows.map((row) => (

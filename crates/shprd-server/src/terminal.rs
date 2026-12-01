@@ -231,6 +231,7 @@ pub(crate) struct TerminalQuery {
 /// body: no host, a full house, a space with no pane.
 pub(crate) async fn socket(
     State(state): State<AppState>,
+    axum::Extension(door): axum::Extension<shprd_remote::Door>,
     Query(query): Query<TerminalQuery>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -286,7 +287,7 @@ pub(crate) async fn socket(
     };
     upgrade
         .max_message_size(MAX_INPUT + 1024)
-        .on_upgrade(move |socket| pump(socket, state, host, space, pane, place))
+        .on_upgrade(move |socket| pump(socket, state, host, space, pane, place, door))
 }
 
 /// What a message did to the socket's life.
@@ -303,6 +304,7 @@ async fn pump(
     space: String,
     pane: String,
     _place: Place,
+    door: shprd_remote::Door,
 ) {
     let limits = state.ws;
     let hello = TerminalServerMsg::Hello {
@@ -330,7 +332,7 @@ async fn pump(
                         close(&mut socket, 1013, "too many messages; slow down and reconnect").await;
                         return;
                     }
-                    match client_message(&mut socket, &host, &pane, &mut input_open, &text).await {
+                    match client_message(&mut socket, &host, &pane, &mut input_open, &text, &state, &door).await {
                         Next::Go => {}
                         Next::Close(code, reason) => {
                             close(&mut socket, code, reason).await;
@@ -446,6 +448,8 @@ async fn client_message(
     pane: &str,
     input_open: &mut bool,
     text: &str,
+    state: &AppState,
+    door: &shprd_remote::Door,
 ) -> Next {
     let Ok(message) = serde_json::from_str::<TerminalClientMsg>(text) else {
         return notice(socket, "that message is not part of the terminal protocol").await;
@@ -456,6 +460,15 @@ async fn client_message(
             Next::Go
         }
         TerminalClientMsg::InputOpen => {
+            // Typing into an agent's terminal is shell-equivalent: a session
+            // needs a password entered in the last five minutes, like a drop.
+            if state.remote.require_fresh(door).is_err() {
+                return notice(
+                    socket,
+                    "typing needs a password entered in the last five minutes: sign in again",
+                )
+                .await;
+            }
             *input_open = true;
             let _ = send(socket, &TerminalServerMsg::InputReady).await;
             Next::Go

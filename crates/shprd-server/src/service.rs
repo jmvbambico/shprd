@@ -442,6 +442,24 @@ fn create_private_dir(dir: &Path) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// Replaces the bearer token in `dir` with a fresh one and answers it.
+///
+/// A running service reads the token file for each bearer it checks, so the old
+/// token stops working at once; the CLI and the mods read the file per call.
+///
+/// # Errors
+///
+/// [`ServerError`] when randomness or the file is unavailable.
+pub fn rotate_token(dir: &Path) -> Result<String, ServerError> {
+    create_private_dir(dir)?;
+    let token = random_hex(32)?;
+    let temp = dir.join("token.new");
+    write_private(&temp, token.as_bytes())?;
+    let path = dir.join("token");
+    fs::rename(&temp, &path).map_err(|err| ServerError::io(&path, err))?;
+    Ok(token)
+}
+
 /// Writes `bytes` to `path`, creating it private and truncating it.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ServerError> {
     let mut options = OpenOptions::new();

@@ -22,7 +22,7 @@ const STATE = {
     { id: "shop", name: "shop", folder: "/work/shop" },
     { id: "api", name: "api", folder: "/work/api" },
   ],
-  tasks: [{ id: "T1", space: "api", status: "running", derived: { status: "working" }, attempts: [{ n: 1, agent: "claude", reviews: [] }] }],
+  tasks: [{ id: "T1", space: "api", status: "working", derived: { status: "working" }, attempts: [{ n: 1, agent: "claude", reviews: [] }] }],
 };
 const tabsOf = () => herdr.RUNS.filter((r) => r.name === "tab.new");
 
@@ -86,7 +86,7 @@ test("closing the tab leaves the worker alone, and a new click reopens it", () =
 
 test("an ended task's tab closes when it is not shown, and once the person leaves it when it is", () => {
   showTab("T1", "tab-t", { active: false });
-  const landed = { tasks: [{ id: "T1", status: "merged", derived: { status: "done" } }] };
+  const landed = { tasks: [{ id: "T1", status: "integrated", derived: { status: "done" } }] };
   assert.deepEqual(sweepTaskTabs(landed), ["T1"]);
   assert.deepEqual(herdr.RUNS, [{ name: "tab.close", args: { id: "tab-t" } }]);
 
@@ -182,8 +182,8 @@ test("a restart with a stale focus key opens no tab and clears the key", () => {
 test("a request naming a landed, dropped or unknown task is ignored and cleared, a live fresh one stays", () => {
   const now = 1_000_000;
   const tasks = [
-    { id: "T1", status: "running", derived: { status: "working" } },
-    { id: "T2", status: "merged", derived: { status: "done" } },
+    { id: "T1", status: "working", derived: { status: "working" } },
+    { id: "T2", status: "integrated", derived: { status: "done" } },
     { id: "T3", status: "dropped" },
   ];
   const at = now - 1000;
@@ -197,7 +197,7 @@ test("a landed task's restored tab is closed at startup, even when it is the sho
   spaces[0].tabs[0].active = false;
   herdr.setSpaces(spaces);
   herdr.setPanes([{ pane: "p", mod: "shprd-chat", tab: "tab-t34", props: { space: "T34" } }]);
-  const landed = { tasks: [{ id: "T34", status: "merged", derived: { status: "done" } }] };
+  const landed = { tasks: [{ id: "T34", status: "integrated", derived: { status: "done" } }] };
   assert.deepEqual(sweepTaskTabs(landed), [], "a later sweep keeps the shown tab");
   assert.deepEqual(sweepTaskTabs(landed, { startup: true }), ["T34"]);
   assert.deepEqual(herdr.RUNS, [{ name: "tab.select", args: { id: "tab-main" } }, { name: "tab.close", args: { id: "tab-t34" } }]);

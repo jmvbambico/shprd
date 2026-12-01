@@ -1359,7 +1359,11 @@ impl Action {
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,
-            Self::TaskDrop { .. } | Self::TaskDropMany { .. } | Self::TaskAccept { .. }
+            Self::TaskDrop { .. }
+                | Self::TaskDropMany { .. }
+                | Self::TaskAccept { .. }
+                | Self::TaskOverride { .. }
+                | Self::TaskStart { .. }
         )
     }
 
@@ -2017,8 +2021,16 @@ pub struct ChatSendDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "ChatAttachmentDto.ts")]
 pub struct ChatAttachmentDto {
-    /// The file's absolute path on the machine the service runs on.
+    /// The file's absolute path on the machine the service runs on. Only the
+    /// local token door may name a path; a session sends `upload` instead.
+    #[serde(default)]
+    #[ts(optional = nullable)]
     pub path: String,
+    /// The id `POST /api/chat/upload` answered for bytes this caller sent: the
+    /// way a web session attaches a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upload: Option<String>,
     /// The name to give the copy, when not the file's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

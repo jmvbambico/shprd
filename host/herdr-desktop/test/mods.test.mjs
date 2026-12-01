@@ -308,7 +308,7 @@ test("task looks are the tokens' words", () => {
   assert.deepEqual(taskLook(task("T1")), {
     status: "working",
     word: "Working",
-    tone: "amber",
+    tone: "sky",
     color: "working",
     glyph: "pie",
     pct: 62,
@@ -893,8 +893,8 @@ test("the card shows the task the panel picked", () => {
   // The tone is the one status table's, so a failed task waiting on a decision
   // reads amber here too rather than a red of its own.
   assert.equal(acceptHead({ ...boardTask("T2"), status: "failed" }).tone, "amber");
-  assert.equal(acceptHead(boardTask("T5")).tone, "amber", "working is amber in the one table too");
-  assert.equal(acceptHead(boardTask("T1")).tone, "dim", "a done task's glyph is dim, its colour token green");
+  assert.equal(acceptHead(boardTask("T5")).tone, "sky", "working is sky blue in the one table");
+  assert.equal(acceptHead(boardTask("T1")).tone, "green", "a done task is green in the one table");
   assert.match(head.question, /^Accept T2\?$/);
 });
 
@@ -1451,8 +1451,8 @@ test("There is no pinned group: a row has no star and listView takes no pins (SH
   assert.deepEqual(GROUP_MODES.map((m) => m.key), ["you", "space", "status"]);
 });
 
-test("Done is a grey tick, and only Ready is green", () => {
-  assert.deepEqual([statusWord("done").glyph, statusWord("done").tone], ["tick", "dim"]);
+test("Done and Ready are green ticks", () => {
+  assert.deepEqual([statusWord("done").glyph, statusWord("done").tone], ["tick", "green"]);
   assert.deepEqual([statusWord("ready").glyph, statusWord("ready").tone], ["tick", "green"]);
 });
 

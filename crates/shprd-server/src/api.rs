@@ -279,6 +279,7 @@ impl Shared {
         // record finds a service that can already answer it.
         let gateway = shprd_remote::Gateway::new(state_dir, Arc::new(SystemClock))
             .with_token(files.token())
+            .with_token_file(files.token_path())
             .with_hosts(paths.allowed_hosts.clone());
         // A session that has expired is not found whatever happens, so this is
         // tidying: the file a start leaves behind never holds dead rows.
@@ -748,6 +749,12 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/asks", get(asks))
         .route("/api/asks/answer", post(answer))
         .route("/api/chat", get(chat_page).post(chat_send))
+        .route(
+            "/api/chat/upload",
+            post(chat_upload).layer(DefaultBodyLimit::max(
+                crate::attachments::MAX_BYTES as usize + 1024,
+            )),
+        )
         .route("/api/chat/stop", post(chat_stop))
         .route("/api/chat/answer", post(chat_answer))
         .route("/api/terminal", get(crate::terminal::socket))
@@ -1039,10 +1046,37 @@ async fn chat_page(
 /// it reaches a terminal rather than the ledger.
 async fn chat_send(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ChatSendReply>, ApiReject> {
-    let answer = blocking(move || chat::send(&state, &body)).await?;
+    // `attachments[].path` names a file on this machine: only the local token
+    // door may use it (a session has no business copying the service's files).
+    let paths_ok = matches!(door, shprd_remote::Door::Token);
+    let answer = blocking(move || chat::send(&state, &body, paths_ok)).await?;
     Ok(Json(answer?))
+}
+
+/// The query `POST /api/chat/upload` takes.
+#[derive(Debug, serde::Deserialize)]
+struct UploadQuery {
+    /// The file's own name, for the copy the agent will open.
+    name: Option<String>,
+}
+
+/// `POST /api/chat/upload?name=…`: keep the body's bytes for the next chat
+/// message, and answer the id that message names in `attachments[].upload`.
+///
+/// It is how a session attaches a file: the bytes come over the wire, so the
+/// service never opens a path a session named.
+async fn chat_upload(
+    State(state): State<AppState>,
+    Query(query): Query<UploadQuery>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiReject> {
+    let uploads = crate::attachments::uploads_dir(&state.state_dir);
+    let name = query.name.unwrap_or_default();
+    let id = blocking(move || crate::attachments::stage(&uploads, &name, &body)).await??;
+    Ok(Json(serde_json::json!({ "upload": id })))
 }
 
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on.
@@ -1155,6 +1189,7 @@ fn malformed_action(kind: &str, detail: &str) -> String {
 async fn action(
     State(state): State<AppState>,
     Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Json<ActionReply>, ApiReject> {
     let value: Value = serde_json::from_slice(&body)
@@ -1180,6 +1215,31 @@ async fn action(
     // local, and the researched design says so (M7d §4.4 rule 6).
     if action.is_destructive() {
         state.remote.require_fresh(&door).map_err(login::reject)?;
+    }
+
+    // The bearer token is readable by any process of the person's user, agents
+    // included, so on its own it must not land or override a task as the
+    // person (S34). Accept and override over the
+    // token door also carry the web password (and are refused when none is set), in `X-Shprd-Password`: a second factor the
+    // agents do not hold. Sessions already proved it through the fresh rule.
+    if matches!(
+        action,
+        Action::TaskAccept { .. } | Action::TaskOverride { .. }
+    ) && matches!(door, shprd_remote::Door::Token)
+    {
+        // Fail closed: with no password set there is no second factor, so the
+        // bearer alone is refused, and so is an unreadable password file.
+        let set = state.remote.password().is_set().unwrap_or(false);
+        let given = headers
+            .get("x-shprd-password")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let ok = set
+            && !given.is_empty()
+            && state.remote.password().verify(given).await.unwrap_or(false);
+        if !ok {
+            return Err(ApiReject::reauth());
+        }
     }
 
     // The context borrows the service, and the work runs on a blocking thread,
@@ -1244,8 +1304,10 @@ async fn settings(State(state): State<AppState>) -> Result<Json<SettingsDto>, Ap
 /// `PUT /api/settings`: write one key, and answer the settings as they now are.
 async fn put_settings(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<SettingsWriteDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
     answer.map(Json)
 }
@@ -1253,7 +1315,11 @@ async fn put_settings(
 /// `POST /api/coordinator/restart`: end the coordinator and start it again from
 /// its role, in the same tab. It is how a new program or model reaches a
 /// coordinator that is already running.
-async fn restart_coordinator(State(state): State<AppState>) -> Result<StatusCode, ApiReject> {
+async fn restart_coordinator(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+) -> Result<StatusCode, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let agents = state.agents.clone();
     blocking(move || agents.restart_coordinator()).await??;
     Ok(StatusCode::NO_CONTENT)
@@ -1268,8 +1334,10 @@ async fn restart_coordinator(State(state): State<AppState>) -> Result<StatusCode
 /// over, and a service without one refuses rather than pretending.
 async fn open_agent(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<AgentTabDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let agents = state.agents.clone();
     let opened = blocking(move || agents.open(&body)).await?;
     Ok(Json(AgentTabDto::from(opened?)))
@@ -1327,9 +1395,11 @@ async fn read_prompt(
 /// `PUT /api/prompts/:id`: store the person's words over the file.
 async fn put_prompt(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<PromptDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || prompts_api::write(&state, &id, &body)).await?;
     answer.map(Json)
 }
@@ -1341,8 +1411,10 @@ async fn put_prompt(
 /// the words this build ships rather than with anything a client sent.
 async fn reset_prompt(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<PromptDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || prompts_api::reset(&state, &id)).await?;
     answer.map(Json)
 }

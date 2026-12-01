@@ -143,10 +143,10 @@ describe("parseRunDocument", () => {
 describe("taskTone", () => {
   it("names every state the projection writes", () => {
     expect(taskTone("queued")).toEqual({ word: "Queued", tone: "neutral" });
-    expect(taskTone("working")).toEqual({ word: "Working", tone: "amber" });
+    expect(taskTone("working")).toEqual({ word: "Working", tone: "sky" });
     expect(taskTone("review")).toEqual({ word: "Review", tone: "green" });
     expect(taskTone("blocked")).toEqual({ word: "Blocked", tone: "red" });
-    expect(taskTone("done")).toEqual({ word: "Done", tone: "neutral" });
+    expect(taskTone("done")).toEqual({ word: "Done", tone: "green" });
   });
 
   it("falls back to the word itself for one it does not know", () => {
