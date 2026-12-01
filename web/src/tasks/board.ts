@@ -16,7 +16,7 @@
 import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, ReviewDto, SnapshotDto, TaskDto } from "../gen";
 
 /** The tone a status is drawn in. */
-export type Tone = "dim" | "amber" | "red" | "green";
+export type Tone = "dim" | "amber" | "red" | "green" | "sky";
 
 /** The shape of the glyph that sits beside a task's word. */
 export type Glyph = "ring" | "calendar" | "clock" | "pie" | "dot" | "tick" | "spin";
@@ -26,11 +26,11 @@ export const STATUS: Record<DerivedStatusDto, { word: string; tone: Tone; glyph:
   to_do: { word: "To do", tone: "dim", glyph: "ring" },
   scheduled: { word: "Scheduled", tone: "dim", glyph: "calendar" },
   queued: { word: "Queued", tone: "dim", glyph: "clock" },
-  working: { word: "Working", tone: "amber", glyph: "pie" },
-  needs_you: { word: "Needs you", tone: "red", glyph: "dot" },
+  working: { word: "Working", tone: "sky", glyph: "pie" },
+  needs_you: { word: "Needs you", tone: "amber", glyph: "dot" },
   ready: { word: "Ready", tone: "green", glyph: "tick" },
   merging: { word: "Merging", tone: "green", glyph: "spin" },
-  done: { word: "Done", tone: "dim", glyph: "tick" },
+  done: { word: "Done", tone: "green", glyph: "tick" },
 };
 
 /** The eight, in the order a list groups them. */

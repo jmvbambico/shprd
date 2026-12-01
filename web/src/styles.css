@@ -37,6 +37,7 @@
   --h-red: #ff6369;
   --h-green: #3dd68c;
   --h-amber: #f5b544;
+  --h-sky: #5fd7ff;
   --h-on-status: #000000;
 
   /* The avatar marks, unchanged light and dark. */
@@ -528,6 +529,10 @@ input {
 
 .tone-green {
   color: var(--h-green);
+}
+
+.tone-sky {
+  color: var(--h-sky);
 }
 
 .tone-red {
@@ -1993,6 +1998,10 @@ textarea.input {
 
 .glyph[data-tone="amber"] {
   color: var(--h-amber);
+}
+
+.glyph[data-tone="sky"] {
+  color: var(--h-sky);
 }
 
 @media (prefers-reduced-motion: no-preference) {
