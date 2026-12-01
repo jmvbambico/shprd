@@ -1,7 +1,11 @@
 // The board's rules: grouping, the filter row, the search, a row's one act and
 // the add-task form's reading — the same rules the Herdr panel follows.
 
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
+
+import type { TaskDto } from "../gen";
 
 import {
   counts,
@@ -13,6 +17,8 @@ import {
   rowActions,
   secondLine,
   taskById,
+  isMine,
+  rowVerb,
 } from "./board";
 import { attemptWithReport, snapshot, task } from "./fixtures";
 
@@ -253,4 +259,16 @@ describe("SHP-114 board odds and ends", () => {
     expect(listView(state, { query: "pull request" }).groups.some((g) => g.integration)).toBe(true);
     expect(listView(state, { query: "T1" }).groups.some((g) => g.integration)).toBe(false);
   });
+});
+
+describe("one isMine and rowVerb, shared with the desktop", () => {
+  const rows = JSON.parse(
+    readFileSync(new URL("../../../host/herdr-desktop/test/fixtures/row-rules.json", import.meta.url), "utf8"),
+  ) as { why: string; task: TaskDto; mine: boolean; verb: string }[];
+  for (const row of rows) {
+    it(row.why, () => {
+      expect(isMine(row.task)).toBe(row.mine);
+      expect(rowVerb(row.task)).toBe(row.verb);
+    });
+  }
 });

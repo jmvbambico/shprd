@@ -96,3 +96,13 @@ describe("visible", () => {
     expect(clip("x".repeat(300)).length).toBe(140);
   });
 });
+
+describe("who a need toast is for", () => {
+  it("tells no one about a coordinator-settled card or a run-wide one", () => {
+    const state = snapshot([
+      task("T9", "needs_you", { derived: { status: "needs_you", for_you: false, reason: "ops" } }),
+    ]);
+    expect(newsItems([{ seq: 1, at_ms: 1, kind: "escalated", task: "T9" }], state)).toEqual([]);
+    expect(newsItems([{ seq: 2, at_ms: 1, kind: "escalated" }], state)).toEqual([]);
+  });
+});

@@ -13,7 +13,7 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import type { AnswerAsk, AskDto, AskKindDto, AskListDto, SnapshotDto } from "../gen";
+import type { Action, AnswerAsk, AskDto, AskKindDto, AskListDto, SnapshotDto } from "../gen";
 
 /** The words a card's heading carries for the kind it is. */
 export const KIND: Record<AskKindDto | "escalation", string> = {
@@ -24,16 +24,73 @@ export const KIND: Record<AskKindDto | "escalation", string> = {
   escalation: "Needs a decision",
 };
 
+/** One button a need's card offers: a service action the page posts through `POST /api/action`. */
+export interface CardButton {
+  id: string;
+  label: string;
+  /** The action it posts; null for a button the web has no action for (it is not drawn). */
+  payload: Action | null;
+  /** Whether pressing it asks first (dropping a task). */
+  confirm: boolean;
+}
+
+/** The words a button of each service action id wears (the desktop's `ACTION_LABEL`). */
+export const ACTION_LABEL: Record<string, string> = {
+  review: "Review",
+  retry: "Send back",
+  retry_review: "Retry review",
+  resend_brief: "Resend brief",
+  drop: "Drop task\u2026",
+  ask_assistant: "Ask the assistant",
+  reply: "Reply",
+  dismiss: "Dismiss",
+  reopen: "Reopen",
+  override: "Override",
+  sync: "Sync",
+  readmit: "Readmit",
+};
+
+/** The service action a button of this id sends for `need`, or null when it is a thing only the desktop does. */
+export function payloadOf(id: string, need: { task?: string; seq: number }): Action | null {
+  const task = need.task;
+  switch (id) {
+    case "retry":
+      return task ? { kind: "task.retry", task } : null;
+    case "retry_review":
+      return task ? { kind: "task.review_again", task } : null;
+    case "resend_brief":
+      return task ? { kind: "task.resend_brief", task } : null;
+    case "drop":
+      return task ? { kind: "task.drop", task, reason: "dropped from its card" } : null;
+    case "reopen":
+      return task ? { kind: "task.reopen", task } : null;
+    case "override":
+      return task ? { kind: "task.override", task, reason: "overridden from its card" } : null;
+    case "sync":
+      return { kind: "run.sync" };
+    case "dismiss":
+      return { kind: "need.dismiss", seq: need.seq };
+    default:
+      return null;
+  }
+}
+
 /** One card. */
 export interface Card {
   id: string;
+  /** Cards with one key are one question: they are drawn as one card. */
+  key: string;
   from: "ask" | "escalation";
   task: string | null;
   ask: string | null;
   kind: AskKindDto | "escalation";
+  /** True for a card that only tells (`kind: "notice"`). */
+  notice: boolean;
   title: string;
   text: string;
   options: { label: string; answer: string }[];
+  /** The service's buttons for an escalation, each a posted action. */
+  buttons: CardButton[];
   freeText: boolean;
   verb: string | null;
   default_action: string | null;
@@ -77,13 +134,16 @@ export function expiry(expiresAt: number | null | undefined, now = Date.now()): 
 function fromAsk(ask: AskDto): Card {
   return {
     id: `ask:${ask.task}:${ask.id}`,
+    key: `ask:${ask.task}:${ask.id}`,
     from: "ask",
     task: ask.task,
     ask: ask.id,
     kind: ask.kind,
+    notice: false,
     title: KIND[ask.kind] ?? KIND.question,
     text: ask.text,
     options: ask.options.map((option) => ({ label: option, answer: option })),
+    buttons: [],
     freeText: freeText(ask.kind, ask.options),
     verb: null,
     default_action: null,
@@ -94,17 +154,32 @@ function fromAsk(ask: AskDto): Card {
 }
 
 function fromNeed(need: SnapshotDto["needs"][number]): Card {
+  const notice = need.kind === "notice";
+  // A service that sends buttons is believed; an old one gets the command words.
+  const classified = Array.isArray(need.actions) && need.actions.length > 0;
+  const buttons: CardButton[] = classified
+    ? need.actions.map((id) => ({
+        id,
+        label: ACTION_LABEL[id] ?? id,
+        payload: payloadOf(id, need),
+        confirm: id === "drop",
+      }))
+    : [];
   return {
     id: `need:${need.seq}`,
+    key: need.key ? need.key : `need:${need.seq}`,
     from: "escalation",
     task: need.task ?? null,
     ask: null,
     kind: "escalation",
-    title: need.kind === "notice" ? "Notice" : need.for_you === false ? "The coordinator is handling this" : KIND.escalation,
+    notice,
+    title: notice ? "Notice" : KIND.escalation,
     text: need.body,
     options: [],
+    buttons,
     freeText: false,
-    verb: verbOf(need.body),
+    // A card with buttons of its own does not also print the command it would have named.
+    verb: classified ? null : verbOf(need.body),
     default_action: need.default_action ?? null,
     at: null,
     expires: null,
@@ -112,27 +187,53 @@ function fromNeed(need: SnapshotDto["needs"][number]): Card {
   };
 }
 
+/** One card out of two that share a key: their buttons are the union, their words each once. */
+function merge(first: Card, next: Card): Card {
+  const buttons = [...first.buttons];
+  for (const button of next.buttons) {
+    if (!buttons.some((have) => have.label === button.label)) {
+      buttons.push(button);
+    }
+  }
+  const text = next.text === "" || first.text.includes(next.text) ? first.text : `${first.text}\n\n${next.text}`;
+  const notice = first.notice && next.notice;
+  return {
+    ...first,
+    buttons,
+    text,
+    notice,
+    title: notice ? "Notice" : KIND.escalation,
+    verb: first.verb ?? next.verb,
+    default_action: first.default_action ?? next.default_action,
+    seq: first.seq ?? next.seq,
+  };
+}
+
 /**
  * Every card, asks that can be answered now first (oldest first), then the
  * escalations. An escalation that names an open ask is the same decision as
- * that ask, and the ask is the half that can still be answered.
+ * that ask, and the ask is the half that can still be answered. A need the
+ * coordinator settles itself (`for_you: false`) is told to it, not drawn as a
+ * decision; cards that share a key are one card, with the union of their buttons.
  */
 export function cards(state: SnapshotDto | null, asks: AskListDto | null): Card[] {
   const open = (asks?.asks ?? []).map(fromAsk);
   const ids = new Set(open.map((card) => card.ask));
   const needs = (state?.needs ?? [])
+    .filter((need) => need.for_you !== false)
     .filter((need) => !quoted(need.body).some((part) => ids.has(part)))
     .map(fromNeed);
-  // Needs that share a `key` are one card: the newest stands.
-  const keyed = new Map<string, Card>();
-  const keys = (state?.needs ?? []).filter((need) => !quoted(need.body).some((part) => ids.has(part)));
-  keys.forEach((need, index) => {
-    const card = needs[index];
-    if (card) {
-      keyed.set(need.key || `seq:${need.seq}`, card);
+  const out: Card[] = [];
+  for (const card of [...open, ...needs]) {
+    const at = out.findIndex((have) => have.key === card.key);
+    const have = out[at];
+    if (have) {
+      out[at] = merge(have, card);
+    } else {
+      out.push(card);
     }
-  });
-  return [...open, ...keyed.values()];
+  }
+  return out;
 }
 
 /** The body `POST /api/asks/answer` takes, or null when the card cannot be answered or the answer is blank. */
@@ -147,6 +248,11 @@ export function answerBody(card: Card, answer: string): AnswerAsk | null {
 /** What a card says under its words: an escalation's default action, or an ask's expiry. */
 export function footer(card: Card, now = Date.now()): string {
   return card.from === "escalation" ? (card.default_action ?? "") : expiry(card.expires, now);
+}
+
+/** The run-wide cards (no task): they belong in the coordinator's chat. */
+export function forCoordinator(list: Card[]): Card[] {
+  return list.filter((card) => card.task === null);
 }
 
 /** The cards that belong in one task's timeline. */

@@ -147,6 +147,16 @@ export function isLive(task: TaskDto | null | undefined): boolean {
   return task?.status !== "dropped";
 }
 
+/**
+ * Whether a task's need is the person's: theirs unless the service says the
+ * coordinator settles it itself (`for_you: false`). A payload without the field is
+ * an old service's: mine. The one rule the badge, For you, the side panel and the
+ * toasts share (the desktop's `forYou`).
+ */
+export function isMine(task: TaskDto | null | undefined): boolean {
+  return task?.derived?.for_you !== false;
+}
+
 /** The counts a badge shows, over the live tasks. */
 export function counts(state: SnapshotDto | null): { needs: number; ready: number; total: number } {
   const tally = { needs: 0, ready: 0, total: 0 };
@@ -157,7 +167,7 @@ export function counts(state: SnapshotDto | null): { needs: number; ready: numbe
     tally.total += 1;
     if (task.derived.status === "needs_you") {
       // A card the coordinator settles itself shows on the row but is not the person's.
-      if (task.derived.for_you) {
+      if (isMine(task)) {
         tally.needs += 1;
       }
     } else if (task.derived.status === "ready") {
@@ -346,7 +356,7 @@ export function listView(
     };
   }
   const groups: Group[] = [];
-  const mine = (t: TaskDto): boolean => t.derived.for_you !== false;
+  const mine = isMine;
   // Old leftovers leave the groups for one folded "Older" group at the bottom; a
   // search still finds them in place.
   const old = searching ? new Set<string>() : staleIds(state, now);
