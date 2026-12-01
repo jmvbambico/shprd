@@ -1336,8 +1336,16 @@ impl Worker {
     /// is the same answerable card a stuck review raises, so `review again` and
     /// `drop it` mean what they always do.
     fn report_switch(&self, outcome: shprd_core::review::ReviewSwitch) {
-        let shprd_core::review::ReviewSwitch::NoneLeft { task, attempt, why } = outcome else {
-            return;
+        let (task, attempt, why, ended) = match outcome {
+            shprd_core::review::ReviewSwitch::NoneLeft { task, attempt, why } => {
+                (task, attempt, why, None)
+            }
+            shprd_core::review::ReviewSwitch::Ended {
+                task,
+                attempt,
+                reviewer,
+            } => (task, attempt, String::new(), Some(reviewer)),
+            shprd_core::review::ReviewSwitch::Switched { .. } => return,
         };
         let Ok((state, _)) = ledger::load(&self.repo) else {
             return;
@@ -1364,9 +1372,25 @@ impl Worker {
         {
             return;
         }
-        let text = shprd_core::review::none_left_body(&task, attempt, &why);
+        let (text, options) = match &ended {
+            Some(reviewer) => {
+                // A second end on the same attempt is a loop that cannot
+                // succeed: the card no longer offers the same reviewer again.
+                let repeat = own
+                    .iter()
+                    .any(|ask| ask.text.contains(shprd_core::review::ENDED_PHRASE));
+                (
+                    shprd_core::review::ended_body(&task, attempt, reviewer, repeat),
+                    shprd_core::review::ended_options(repeat),
+                )
+            }
+            None => (
+                shprd_core::review::none_left_body(&task, attempt, &why),
+                shprd_core::review::stuck_options(),
+            ),
+        };
         let id = shprd_core::review::stuck_ask(attempt, own.len() + 1);
-        if let Err(err) = self.raise_card(&task, &id, &text, shprd_core::review::stuck_options()) {
+        if let Err(err) = self.raise_card(&task, &id, &text, options) {
             tracing::warn!(%task, %err, "the card for a review with no reviewer left could not be recorded");
         }
     }

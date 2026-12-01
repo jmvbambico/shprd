@@ -62,6 +62,16 @@ pub enum ReviewSwitch {
         /// The reviewers that are out of quota, in plain words.
         why: String,
     },
+    /// A reviewer's process ended, or went idle, with no verdict and none that
+    /// could be read from its record.
+    Ended {
+        /// The task under review.
+        task: String,
+        /// The attempt being reviewed.
+        attempt: u32,
+        /// The reviewer that ended.
+        reviewer: String,
+    },
 }
 
 /// A review note as a card's one short line: the dates and the "instead" go,
@@ -77,6 +87,75 @@ pub fn short_note(note: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// What a card says when a reviewer's process ended with no verdict: the
+/// phrase a later pass compares to tell this card from a stuck one.
+pub const ENDED_PHRASE: &str = "the reviewer finished without a verdict";
+
+/// What the card says when a reviewer ended (or went idle) with no
+/// `findings.json` and none could be read from its record.
+///
+/// `repeat` is true when an earlier review of this attempt ended the same way:
+/// another try with the same reviewer would end the same way too, so the card
+/// says to change the reviewer instead of offering the loop again.
+pub fn ended_body(task: &str, attempt: u32, reviewer: &str, repeat: bool) -> String {
+    let label = crate::event::attempt_label(task, attempt);
+    if repeat {
+        format!(
+            "{task}: {ENDED_PHRASE} again on {label} ({reviewer}); reviewing again with the \
+             same reviewer would end the same way. Choose another reviewer in Settings, then \
+             review again from the board; or drop the task"
+        )
+    } else {
+        format!("{task}: {ENDED_PHRASE} on {label} ({reviewer}) and left no findings")
+    }
+}
+
+/// The choices an ended review's card offers: `review again` only the first
+/// time, because the same reviewer would end the same way.
+pub fn ended_options(repeat: bool) -> Vec<String> {
+    if repeat {
+        vec![STUCK_DROP_CHOICE.to_string()]
+    } else {
+        stuck_options()
+    }
+}
+
+/// The verdict JSON in a reviewer's last message: the last fenced block that
+/// reads as findings, else the whole text when it reads as findings.
+///
+/// A pi reviewer in read-only mode has no tool that writes `findings.json`, so
+/// it says its verdict in its last message instead; the engine takes it from
+/// there. Text that holds no readable findings gives `None`.
+pub fn extract_verdict_json(text: &str) -> Option<String> {
+    let readable = |candidate: &str| {
+        let candidate = candidate.trim();
+        (!candidate.is_empty() && parse_findings(candidate.as_bytes(), Path::new("")).is_ok())
+            .then(|| candidate.to_owned())
+    };
+    let mut blocks = Vec::new();
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        match open.as_mut() {
+            Some(block) if trimmed.starts_with("```") => {
+                blocks.push(std::mem::take(block));
+                open = None;
+            }
+            Some(block) => {
+                block.push_str(line);
+                block.push('\n');
+            }
+            None if trimmed.starts_with("```") => open = Some(String::new()),
+            None => {}
+        }
+    }
+    blocks
+        .iter()
+        .rev()
+        .find_map(|block| readable(block))
+        .or_else(|| readable(text))
 }
 
 /// What the person's card says when no reviewer is left.
@@ -559,8 +638,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        FINDINGS_SETTLE, RemarkAnswer, RemarkRef, findings_path, packet_dir, parse_remark_ask,
-        parse_report, read_findings, remark_ask, remark_title, report_schema, settled_mtime,
+        ENDED_PHRASE, FINDINGS_SETTLE, REVIEW_AGAIN_CHOICE, RemarkAnswer, RemarkRef,
+        STUCK_DROP_CHOICE, ended_body, ended_options, extract_verdict_json, findings_path,
+        packet_dir, parse_remark_ask, parse_report, read_findings, remark_ask, remark_title,
+        report_schema, settled_mtime,
     };
 
     #[test]
@@ -701,5 +782,38 @@ mod tests {
             read_findings(&broken).is_err(),
             "invalid findings are an error"
         );
+    }
+
+    #[test]
+    fn the_verdict_is_the_last_readable_fenced_block_of_a_message() {
+        let text = "Done.\n```json\n[{\"severity\":\"minor\",\"title\":\"old\",\"detail\":\"x\"}]\n```\n\
+                    Final:\n```json\n[{\"severity\":\"major\",\"title\":\"new\",\"detail\":\"y\"}]\n```\n";
+        let json = extract_verdict_json(text).expect("a verdict");
+        assert!(json.contains("\"new\""), "{json}");
+        // A trailing block that is not findings does not hide the earlier one.
+        let text = format!("{text}\n```sh\ncargo test\n```\n");
+        assert!(
+            extract_verdict_json(&text)
+                .expect("a verdict")
+                .contains("new")
+        );
+        // An empty array is a real verdict: nothing found.
+        assert_eq!(
+            extract_verdict_json("```json\n[]\n```").as_deref(),
+            Some("[]")
+        );
+        assert_eq!(extract_verdict_json("[]").as_deref(), Some("[]"));
+        assert!(extract_verdict_json("I read the diff and it looks fine").is_none());
+    }
+
+    #[test]
+    fn an_ended_review_says_so_and_stops_offering_the_same_loop() {
+        let first = ended_body("T1", 1, "pi", false);
+        assert!(first.contains(ENDED_PHRASE), "{first}");
+        assert!(!first.contains("30"), "{first}");
+        assert!(ended_options(false).contains(&REVIEW_AGAIN_CHOICE.to_string()));
+        let again = ended_body("T1", 1, "pi", true);
+        assert!(again.contains("another reviewer"), "{again}");
+        assert_eq!(ended_options(true), vec![STUCK_DROP_CHOICE.to_string()]);
     }
 }
