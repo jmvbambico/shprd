@@ -2065,7 +2065,7 @@ impl Worker {
             }
             Step::Start { task } => self.start_task(task),
             Step::Review { task } => self.review_task(state, task),
-            Step::SkipReview { task } => self.skip_review(state, task),
+            Step::SkipReview { task } => self.skip_review(config, state, task),
             Step::Verdict { task } => self.verdict_task(config, state, task),
             Step::Land { task, policy } => match self.land_task(state, task, *policy) {
                 Ok(report) => Ok(report),
@@ -2511,7 +2511,12 @@ impl Worker {
     /// Recorded as a `ReviewSkipped` event, so the log says the pass had no
     /// review behind it; the rules refuse it for anything but a clean hand-in
     /// that no review was requested for.
-    fn skip_review(&self, state: &RunState, task: &str) -> Result<StepReport, String> {
+    fn skip_review(
+        &self,
+        config: &Config,
+        state: &RunState,
+        task: &str,
+    ) -> Result<StepReport, String> {
         let step = Step::SkipReview {
             task: task.to_string(),
         };
@@ -2521,9 +2526,18 @@ impl Worker {
             .and_then(|found| found.latest_attempt())
             .ok_or_else(|| format!("task {task:?} has no attempt to pass"))?
             .n;
+        // What turned review off is written on the event, so the log says why.
+        let settings = if config.review.rounds == 0 {
+            "tasks.review_rounds = 0".to_string()
+        } else if self.review.is_none() {
+            "no reviewer configured (no installed worker CLI for the reviewer role)".to_string()
+        } else {
+            "the reviewer role cannot review (settings: reviewer)".to_string()
+        };
         let seq = self.commit(EventKind::ReviewSkipped {
             task: task.to_string(),
             attempt,
+            settings: settings.clone(),
         })?;
         self.notify(Some(seq));
         Ok(StepReport::done(
