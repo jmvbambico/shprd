@@ -174,9 +174,12 @@ impl Fixture {
                 &path.display().to_string(),
             ],
         );
-        // Untracked proof and build output: the very thing that made a removal
-        // refuse before.
-        std::fs::write(path.join("proof.txt"), "untracked").expect("write");
+        // Ignored build output: spent, so it never holds a removal back. (An
+        // untracked file that is not ignored is work, and is kept: see
+        // `a_dropped_task_with_an_untracked_file_is_kept`.)
+        let exclude = self.repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&exclude, "target/\n").expect("exclude");
         std::fs::create_dir_all(path.join("target/debug")).expect("mkdir");
         std::fs::write(path.join("target/debug/out"), "bin").expect("write");
         self.append(
@@ -407,6 +410,22 @@ fn a_dropped_task_is_cleaned_too() {
 }
 
 #[test]
+fn a_dropped_task_with_an_untracked_file_is_kept() {
+    let fixture = Fixture::new();
+    let (path, branch) = fixture.task("T1");
+    std::fs::write(path.join("notes.txt"), "mine").expect("write");
+    fixture.drop_task("T1");
+    for _ in 0..3 {
+        fixture.pass();
+    }
+    assert!(
+        path.join("notes.txt").exists(),
+        "the untracked file survives"
+    );
+    assert!(fixture.branch_exists(&branch));
+}
+
+#[test]
 fn a_working_task_and_one_with_an_open_card_are_never_touched() {
     let fixture = Fixture::new();
     let (working, working_branch) = fixture.task("T1");
@@ -463,9 +482,15 @@ fn a_failed_removal_is_retried_and_then_carded_once() {
     assert_eq!(fixture.cards().len(), 1, "it is not raised again");
     assert!(path.exists(), "still there, and still tried");
 
-    // Once the path is free the retry succeeds.
+    // Git deletes its admin folder before it fails, so what is left is a folder
+    // with a dangling `.git`: git cannot say whether it holds untracked work, so
+    // even once the path is writable again the janitor keeps it, and the card
+    // stands for the person to clear by hand.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    fixture.passes_until("the retry removes it", |_| !path.exists());
+    let before = fixture.failed_passes();
+    fixture.passes_until("another failure", |f| f.failed_passes() > before);
+    assert!(path.exists(), "an uninspectable folder is kept");
+    assert_eq!(fixture.cards().len(), 1, "and it is still one card");
 }
 
 #[test]

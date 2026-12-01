@@ -1670,7 +1670,24 @@ fn replace_previous(
         )
     })?;
     if !branch_exists && !path.exists() {
-        return Ok(None);
+        // A retry whose launch failed discards the branch and worktree it
+        // made. The work of the attempts before it is still under an archive
+        // ref, and the next try must start from it rather than from the base.
+        let Some(ref_name) = archive::newest_attempt_ref(&env.ctx.root, &env.run, &task.id)
+            .map_err(|err| plain_failure(&task.id, "the archived work could not be found", &err))?
+        else {
+            return Ok(None);
+        };
+        let carried = Git::new(&env.ctx.root)
+            .rev_parse(&ref_name)
+            .ok()
+            .and_then(|sha| carried_sha(env, &sha).ok().flatten());
+        return Ok(Some(Replaced {
+            attempt: previous,
+            ref_name,
+            carried,
+            reused: None,
+        }));
     }
     if !replaceable(task.status) {
         return Err(CliError::Invalid(anyhow!(
@@ -1781,6 +1798,12 @@ fn replace_previous(
         archive::archive_attempt(&env.ctx.root, &branch, &ref_name).map_err(|err| {
             plain_failure(&task.id, "the old attempt's work could not be saved", &err)
         })?;
+        // The archive holds commits only. A tracked edit that was never
+        // committed lives nowhere else and the worktree is about to be
+        // removed, so it is snapshotted onto the archive ref first; a snapshot
+        // that fails stops the retry with the worktree untouched.
+        snapshot_dirty_tree(env, &path, &branch, &ref_name)
+            .map_err(|err| plain_failure(&task.id, "uncommitted work could not be saved", &err))?;
         for event in ref_events {
             env.ctx.commit(event)?;
         }
@@ -1862,6 +1885,51 @@ fn replace_previous(
     }))
 }
 
+/// Moves `ref_name` forward to a commit holding the uncommitted tracked edits of
+/// the worktree at `path`, when it has any.
+///
+/// The commit is `git stash create`'s: it has the branch tip as a parent, so
+/// the archive ref still reaches every commit, and `shprd restore` brings back
+/// the edited files as the branch's tip.
+fn snapshot_dirty_tree(
+    env: &SpawnEnv<'_>,
+    path: &Path,
+    branch: &str,
+    ref_name: &str,
+) -> Result<(), shprd_git::git::GitError> {
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let tree = Git::new(path);
+    if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
+        return Ok(());
+    }
+    let dirty = tree.run(&["status", "--porcelain", "--untracked-files=all"])?;
+    if dirty.trim().is_empty() {
+        return Ok(());
+    }
+    // `stash create` skips untracked files, so stage them (intent-to-add is not
+    // enough: they must be in the index) before snapshotting, then unstage.
+    tree.run(&["add", "-A"])?;
+    let snapshot = tree.run(&[
+        "-c",
+        "user.name=shprd",
+        "-c",
+        "user.email=shprd@localhost",
+        "stash",
+        "create",
+        "shprd: uncommitted work of a replaced attempt",
+    ]);
+    let _ = tree.run(&["reset", "--quiet"]);
+    let snapshot = snapshot?;
+    let snapshot = snapshot.trim();
+    if snapshot.is_empty() {
+        return Ok(());
+    }
+    Git::new(&env.ctx.root).run(&["update-ref", ref_name, snapshot])?;
+    Ok(())
+}
+
 /// Brings the previous attempt's worktree up to date with the integration
 /// branch so the next attempt can work in it, or says it cannot.
 ///
@@ -1918,8 +1986,14 @@ fn carried_head(
     env: &SpawnEnv<'_>,
     branch: &str,
 ) -> Result<Option<String>, shprd_git::git::GitError> {
+    let head = Git::new(&env.ctx.root).rev_parse(branch)?;
+    carried_sha(env, &head)
+}
+
+/// `head` when it holds commits the base does not, else `None`.
+fn carried_sha(env: &SpawnEnv<'_>, head: &str) -> Result<Option<String>, shprd_git::git::GitError> {
     let git = Git::new(&env.ctx.root);
-    let head = git.rev_parse(branch)?;
+    let head = head.to_string();
     let base = base_for_new_work(env);
     // Exit 1 is git's answer "not an ancestor", which is the attempt having
     // commits of its own; any other failure is a failure, not an answer.
@@ -6500,8 +6574,12 @@ project_dirs = []
             stray
         );
         assert_eq!(
-            git_out(scratch.root(), &["rev-parse", &replaced.ref_name]),
-            tip
+            git_out(
+                scratch.root(),
+                &["rev-parse", &format!("{}^1", replaced.ref_name)]
+            ),
+            tip,
+            "the ref holds the tip and, on top of it, the unsaved edit"
         );
     }
 
@@ -6522,6 +6600,9 @@ project_dirs = []
         // from being reused, so this is the replace path.
         std::fs::write(first.worktree.join("retry.txt"), "unsaved\n")
             .unwrap_or_else(|err| panic!("{err}"));
+        // A brand-new untracked file is uncommitted work too.
+        std::fs::write(first.worktree.join("fresh.txt"), "untracked\n")
+            .unwrap_or_else(|err| panic!("{err}"));
         fail_review(&ctx, 1);
 
         let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
@@ -6533,6 +6614,14 @@ project_dirs = []
             .unwrap_or_else(|| panic!("the retry must name the ref it archived"));
         assert_eq!(replaced.attempt, 1);
         assert!(replaced.reused.is_none());
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["show", "refs/shprd/archive/t1/T1-a1:fresh.txt"]
+            ),
+            "untracked",
+            "an untracked file must survive the retry"
+        );
         assert_eq!(replaced.ref_name, "refs/shprd/archive/t1/T1-a1");
         assert_eq!(
             replaced.line("janitor-reviews"),
@@ -6542,9 +6631,17 @@ project_dirs = []
         assert_eq!(
             git_out(
                 scratch.root(),
-                &["rev-parse", "--verify", "refs/shprd/archive/t1/T1-a1"]
+                &["rev-parse", "--verify", "refs/shprd/archive/t1/T1-a1^1"]
             ),
             tip
+        );
+        // The ref also holds the unsaved edit, as a snapshot on top of the tip.
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["show", "refs/shprd/archive/t1/T1-a1:retry.txt"]
+            ),
+            "unsaved"
         );
         // The retry continues from the replaced attempt's last commit: its work is
         // in the new worktree and its branch, and the archive ref keeps it too.
@@ -6639,6 +6736,13 @@ project_dirs = []
         let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         let tip = commit_in(&first.worktree, "retry.txt", "attempt one\n");
         // A build the new attempt should not have to repeat.
+        // Build output is git-ignored in a real repository.
+        let exclude = git_out(scratch.root(), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = scratch.root().join(exclude);
+        if let Some(dir) = exclude.parent() {
+            std::fs::create_dir_all(dir).unwrap_or_default();
+        }
+        std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
         // Work lands on the integration branch after the task was cut.
@@ -6698,6 +6802,13 @@ project_dirs = []
         let mux = host(&scratch);
         let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         commit_in(&first.worktree, "retry.txt", "attempt one\n");
+        // Build output is git-ignored in a real repository.
+        let exclude = git_out(scratch.root(), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = scratch.root().join(exclude);
+        if let Some(dir) = exclude.parent() {
+            std::fs::create_dir_all(dir).unwrap_or_default();
+        }
+        std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
         report_completed(&ctx, 1);

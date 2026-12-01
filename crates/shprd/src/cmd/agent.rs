@@ -523,6 +523,7 @@ fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     let proofs = proof_paths(ctx, args)?;
     if matches!(args.status, crate::cli::StatusArg::Completed) {
         refuse_forbidden_commits(ctx, args)?;
+        refuse_uncommitted_hand_in(ctx, args)?;
     }
     let kind = EventKind::Reported {
         task: args.task.clone(),
@@ -618,6 +619,41 @@ fn refuse_forbidden_commits(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError
                 },
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuses a completed hand-in whose worktree still holds a tracked change that
+/// was never committed.
+///
+/// Uncommitted work exists nowhere else: it would be reviewed as an empty diff
+/// and settle as "nothing to merge", and the cleanup that follows would delete
+/// the only copy. A branch with no commit at all is still accepted: "nothing
+/// to change" is a real outcome the landing records as such. Best effort,
+/// like [`refuse_forbidden_commits`]: a worktree or branch git cannot read
+/// leaves the judging to the rules.
+fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
+    let Ok(state) = ctx.state() else {
+        return Ok(());
+    };
+    let Some(attempt) = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+    else {
+        return Ok(());
+    };
+    let tree = Path::new(&attempt.worktree);
+    if tree.is_dir()
+        && let Ok(dirty) =
+            shprd_git::git::Git::new(tree).run(&["status", "--porcelain", "--untracked-files=no"])
+        && !dirty.trim().is_empty()
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {} is not handed in: its worktree has uncommitted changes to tracked \
+             files. Commit them, then report again",
+            args.task
+        )));
     }
     Ok(())
 }
