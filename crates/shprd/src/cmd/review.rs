@@ -2251,6 +2251,23 @@ pub fn switch_exhausted(
         if findings.exists() {
             continue;
         }
+        // A review that already has its stuck card is still waited on: its
+        // verdict is collected from the reviewer's record whatever its pane
+        // says, and the gate it records closes the card.
+        if shprd_core::review::stuck_card_open(&state, &task)
+            && let Some(program) = env
+                .spawn
+                .programs
+                .iter()
+                .find(|program| program.spec.id == reviewer)
+        {
+            let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+            if let Some(text) = last_reviewer_text(&env, &program.spec, &dir)
+                && collect_verdict(&env, &task, attempt, &text)
+            {
+                continue;
+            }
+        }
         let Ok(tab) = std::fs::read_to_string(tab_record_path(
             &env.spawn.briefs_dir,
             &env.spawn.run,

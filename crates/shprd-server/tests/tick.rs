@@ -3020,6 +3020,43 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
 }
 
 #[test]
+fn a_verdict_after_the_stuck_card_is_recorded_and_closes_the_card() {
+    let fixture = reviewer_out();
+    let worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    let later = SystemClock.now_ms() + shprd_core::review::STUCK_AFTER_MS + 1;
+    worker.watch_reviews(later);
+    let state = fixture.state();
+    assert!(shprd_core::review::stuck_card_open(&state, "A"));
+    // The reviewer finishes after the card: the gate is recorded.
+    let request = state.tasks["A"].latest_attempt().unwrap().reviews[0].clone();
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: String::from("A"),
+            attempt: 1,
+            gate: String::from("review"),
+            findings: Vec::new(),
+            source: Some(ReviewSource {
+                reviewer: request.reviewer.clone(),
+                findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                request_seq: request.seq,
+            }),
+        },
+    );
+    let state = fixture.state();
+    assert!(!shprd_core::review::stuck_card_open(&state, "A"));
+    let ask = state.asks.values().next().expect("the card");
+    assert_eq!(
+        ask.answer.as_ref().map(|a| a.text.as_str()),
+        Some("reviewed")
+    );
+}
+
+#[test]
 fn a_review_with_no_reviewer_left_is_one_plain_card_asked_again_once_answered() {
     let fixture = reviewer_out();
     let mut worker = reviewing(
