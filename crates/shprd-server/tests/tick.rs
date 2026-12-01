@@ -1654,8 +1654,16 @@ fn a_failing_step_does_not_stop_the_loop() {
     ));
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {
-        let stop = async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        // Stop once a second attempt is seen, with a generous ceiling: a pass
+        // reads git, so a loaded CI machine can take far longer than 200 ms.
+        let watched = Arc::clone(&attempts);
+        let stop = async move {
+            for _ in 0..600 {
+                if watched.load(Ordering::SeqCst) > 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         };
         tick::run(worker, Duration::from_millis(10), None, stop).await;
     });
