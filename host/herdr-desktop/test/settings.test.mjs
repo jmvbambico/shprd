@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 
 import * as herdr from "herdr";
 
-import { Client, ServiceError, reason } from "../mods/lib/client.js";
+import { Client, ServiceError, pendingDeadlines, reason } from "../mods/lib/client.js";
 import {
   BUILTIN,
   CHANGED_HERE,
@@ -1284,6 +1284,17 @@ function realClient(fetch_, wait = (ms) => new Promise((resolve) => setTimeout(r
   );
 }
 
+/**
+ * Lets the client's shared deadline clock go idle. A real client here sleeps in
+ * real time (up to one 500 ms tick after its last deadline); bun runs every test
+ * file in one process, so a sleep left running would skew the clock-bound tests
+ * of another file.
+ */
+async function settleClock() {
+  while (pendingDeadlines() > 0) await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+}
+
 /** A `fetch` answer carrying `body` as JSON. */
 function answer(body, status = 200) {
   return { ok: status < 400, status, text: async () => JSON.stringify(body) };
@@ -1309,6 +1320,7 @@ test("D32: the client calls a refused connection on a write no answer, not a ref
     () => no.putSetting("tasks.max_running", 3),
     (err) => err instanceof ServiceError && err.code === "refused",
   );
+  await settleClock();
 });
 
 test("D32: a service that goes away mid-switch leaves the rest queued, and undoes nothing", async () => {
@@ -1346,6 +1358,7 @@ test("D32: a service that goes away mid-switch leaves the rest queued, and undoe
   await view.pump();
   assert.deepEqual(sent, ["roles.worker.agent", "roles.worker.model", "roles.worker.effort"]);
   assert.deepEqual(view.queue, []);
+  await settleClock();
 });
 
 test("D30: removing a role clears every key a layer holds for it, then the order", () => {
