@@ -49,6 +49,7 @@ import {
 } from "./lib/menu.js";
 import { menuRow, openAddTask, openNewSpace, openSettings } from "./lib/panel.js";
 import { parseTabName } from "./lib/tabstrip.js";
+import { selectionWrites } from "./lib/settings.js";
 import { RADIUS, TEXT } from "./lib/tokens.js";
 
 /**
@@ -270,7 +271,21 @@ export default class Menu extends View {
         return;
       }
       this.client = next.client;
-      await this.client.putSetting("roles.coordinator.agent", program, true);
+      // One builder for every role write: a new program is never left with the
+      // old one's model, effort or access mode (`selectionWrites`).
+      const settings = await this.client.settings().catch(() => null);
+      const value = (key) => (settings?.values ?? []).find((item) => item?.key === key)?.value ?? null;
+      const before = {
+        agent: value("roles.coordinator.agent"),
+        model: value("roles.coordinator.model"),
+        effort: value("roles.coordinator.effort"),
+        fast: value("roles.coordinator.fast") === true,
+        perm: value("roles.coordinator.perm"),
+      };
+      const after = { agent: program, model: null, effort: null, fast: false, perm: null };
+      for (const write of selectionWrites("coordinator", before, after)) {
+        await this.client.putSetting(write.key, write.value, true);
+      }
       this.current = program;
       this.failure = null;
       this.notice = "Saved. The coordinator runs it the next time it starts.";

@@ -35,10 +35,10 @@ mods_for() {
     accept.js) echo "shprd-accept shprd-toasts shprd-task-view" ;;
     taskpr.js) echo "shprd-task-pr" ;;
     taskview.js) echo "shprd-task-view" ;;
-    tabstrip.js) echo "shprd-tabs shprd-menu shprd-new-menu shprd-pane shprd-tasks" ;;
+    tabstrip.js) echo "shprd-tabs shprd-prompt shprd-menu shprd-new-menu shprd-pane shprd-tasks" ;;
     toasts.js) echo "shprd-toasts" ;;
-    settings.js) echo "shprd-settings shprd-models shprd-chat" ;;
-    menu.js) echo "shprd-menu shprd-new-menu shprd-pane shprd-tabs shprd-tasks" ;;
+    settings.js) echo "shprd-settings shprd-models shprd-chat shprd-menu" ;;
+    menu.js) echo "shprd-menu shprd-prompt shprd-new-menu shprd-pane shprd-tabs shprd-tasks" ;;
     jump.js) echo "shprd-jump" ;;
     keybinds.js) echo "shprd-keybinds" ;;
     asks.js) echo "shprd-chat shprd-status" ;;

@@ -573,6 +573,24 @@ export function withRole(document, id) {
   return [...order, wanted];
 }
 
+/**
+ * The writes that take a role the person made out of the settings: every key the
+ * document shows for it from a layer a write can clear, in that layer, then the
+ * order. A role exists while a layer names one of its fields, so only the order
+ * written would leave it standing and it would come straight back.
+ */
+export function removeRoleWrites(document, id) {
+  const writes = [];
+  for (const row of document?.values ?? []) {
+    const found = roleOf(row.key);
+    if (!found || found.id !== id) continue;
+    if (row.source === "you") writes.push({ key: row.key, value: null, for_repo: false });
+    else if (row.source === "repo_entry") writes.push({ key: row.key, value: null, for_repo: true });
+  }
+  writes.push({ key: "roles.order", value: withoutRole(document, id) });
+  return writes;
+}
+
 /** The order `roles.order` would have without `id`. */
 export function withoutRole(document, id) {
   return roleIds(document).filter((role) => role !== id);
@@ -1130,12 +1148,14 @@ export const TITLE_MAX = 24;
  * built-in one".
  */
 export function cleanTitle(text) {
-  return String(text ?? "")
+  const words = String(text ?? "")
     .split(/\s+/)
     .filter(Boolean)
     .join(" ")
-    .slice(0, TITLE_MAX)
     .trimEnd();
+  // Cut by code point: a cut in the middle of an emoji's pair of units is a name
+  // the service refuses, and it would be refused again on every read.
+  return Array.from(words).slice(0, TITLE_MAX).join("").trimEnd();
 }
 
 /**
