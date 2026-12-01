@@ -506,14 +506,6 @@ pub(crate) fn send(
     })?;
     let text = request.text.trim();
     let attachments = request.attachments.unwrap_or_default();
-    if !attachments.is_empty() && !paths_ok {
-        return Err(ApiReject::new(
-            axum::http::StatusCode::FORBIDDEN,
-            crate::dto::ErrorCode::Refused,
-            "attachments name files on this machine, and only a local caller may send them. \
-             Nothing was sent",
-        ));
-    }
     if text.is_empty() && attachments.is_empty() {
         return Err(ApiReject::bad_request(
             "a chat message needs some words or a file: `text` was empty, so nothing was typed",
@@ -538,7 +530,12 @@ pub(crate) fn send(
     let resolved = began.elapsed();
     // Files go where the agent reads without asking (its own working
     // directory), and the message names the copies.
-    let stored = attachments::store(&place.cwd, &attachments)?;
+    let stored = attachments::store(
+        &place.cwd,
+        &attachments::uploads_dir(&state.state_dir),
+        paths_ok,
+        &attachments,
+    )?;
     let message = attachments::compose(text, &stored);
     let stored_at = began.elapsed();
     // Delivery (which may hold a draft for seconds) runs off the request: the

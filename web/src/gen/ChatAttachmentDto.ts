@@ -5,9 +5,15 @@
  */
 export type ChatAttachmentDto = { 
 /**
- * The file's absolute path on the machine the service runs on.
+ * The file's absolute path on the machine the service runs on. Only the
+ * local token door may name a path; a session sends `upload` instead.
  */
 path: string, 
+/**
+ * The id `POST /api/chat/upload` answered for bytes this caller sent: the
+ * way a web session attaches a file.
+ */
+upload?: string, 
 /**
  * The name to give the copy, when not the file's own.
  */

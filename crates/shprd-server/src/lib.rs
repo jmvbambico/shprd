@@ -107,7 +107,8 @@ pub use pass::{FailedStep, LastPass};
 pub use repos::{Prepare, REPO_HEADER, Registry, RepoFactory, RepoInfo, RepoParts};
 pub use service::{
     AfterWrite, Config, PassNotice, Service, ServiceFiles, ServiceInfo, ServiceRecord, TickConfig,
-    VERSION, repo_dir_in, repo_state_dir, serve, shutdown_signal, state_dir, state_home,
+    VERSION, repo_dir_in, repo_state_dir, rotate_token, serve, shutdown_signal, state_dir,
+    state_home,
 };
 pub use shprd_remote::AllowedHosts;
 pub use snapshot::NO_RUN_HINT;

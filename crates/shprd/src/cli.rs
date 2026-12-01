@@ -313,6 +313,12 @@ pub enum WebCommand {
         #[command(subcommand)]
         cmd: PasswordCommand,
     },
+    /// The loopback bearer token: rotate it when it may have leaked.
+    Token {
+        /// Which token verb.
+        #[command(subcommand)]
+        cmd: TokenCommand,
+    },
     /// List the browser sessions, or end one or all of them.
     Sessions(SessionsArgs),
     /// Put the web app on a tunnel, so a phone or another machine can reach it.
@@ -369,6 +375,14 @@ pub enum PasswordCommand {
     /// Nothing can sign in through the web afterwards — the loopback token is
     /// the way back in — and every session ends.
     Clear,
+}
+
+/// The `shprd web token` verbs.
+#[derive(Debug, Subcommand)]
+pub enum TokenCommand {
+    /// Replace the token with a fresh one. The old token stops working at once,
+    /// in the running service too; this machine's CLI reads the new one itself.
+    Rotate,
 }
 
 /// Arguments for `shprd web sessions`.

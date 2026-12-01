@@ -279,6 +279,7 @@ impl Shared {
         // record finds a service that can already answer it.
         let gateway = shprd_remote::Gateway::new(state_dir, Arc::new(SystemClock))
             .with_token(files.token())
+            .with_token_file(files.token_path())
             .with_hosts(paths.allowed_hosts.clone());
         // A session that has expired is not found whatever happens, so this is
         // tidying: the file a start leaves behind never holds dead rows.
@@ -748,6 +749,12 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/asks", get(asks))
         .route("/api/asks/answer", post(answer))
         .route("/api/chat", get(chat_page).post(chat_send))
+        .route(
+            "/api/chat/upload",
+            post(chat_upload).layer(DefaultBodyLimit::max(
+                crate::attachments::MAX_BYTES as usize + 1024,
+            )),
+        )
         .route("/api/chat/stop", post(chat_stop))
         .route("/api/chat/answer", post(chat_answer))
         .route("/api/terminal", get(crate::terminal::socket))
@@ -1047,6 +1054,29 @@ async fn chat_send(
     let paths_ok = matches!(door, shprd_remote::Door::Token);
     let answer = blocking(move || chat::send(&state, &body, paths_ok)).await?;
     Ok(Json(answer?))
+}
+
+/// The query `POST /api/chat/upload` takes.
+#[derive(Debug, serde::Deserialize)]
+struct UploadQuery {
+    /// The file's own name, for the copy the agent will open.
+    name: Option<String>,
+}
+
+/// `POST /api/chat/upload?name=…`: keep the body's bytes for the next chat
+/// message, and answer the id that message names in `attachments[].upload`.
+///
+/// It is how a session attaches a file: the bytes come over the wire, so the
+/// service never opens a path a session named.
+async fn chat_upload(
+    State(state): State<AppState>,
+    Query(query): Query<UploadQuery>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiReject> {
+    let uploads = crate::attachments::uploads_dir(&state.state_dir);
+    let name = query.name.unwrap_or_default();
+    let id = blocking(move || crate::attachments::stage(&uploads, &name, &body)).await??;
+    Ok(Json(serde_json::json!({ "upload": id })))
 }
 
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on.

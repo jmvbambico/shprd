@@ -814,9 +814,9 @@ fn check_with(
     provenance: Provenance,
 ) -> Result<(), RuleError> {
     if let EventKind::RunStarted { run_id, .. } = kind {
-        if provenance == Provenance::Required {
-            check_id("run", run_id)?;
-        }
+        // An unsafe run id is refused however the event is checked: a run id
+        // names folders, so it is never read back as history either.
+        check_id("run", run_id)?;
         return match state.run {
             None => Ok(()),
             Some(_) => Err(RuleError::RunAlreadyStarted),
@@ -880,10 +880,17 @@ fn check_with(
             ..
         } => {
             check_gate(state, task, *attempt, provenance)?;
-            if gate == LANDING_CONFLICT_GATE && provenance == Provenance::Required {
-                check_trusted_actor(actor, "a landing gate result")?;
-                if matches!(kind, EventKind::GateFailed { .. }) {
-                    check_landing_gate_once(state, task, *attempt)?;
+            if provenance == Provenance::Required {
+                let failed = matches!(kind, EventKind::GateFailed { .. });
+                if gate == LANDING_CONFLICT_GATE {
+                    check_trusted_actor(actor, "a landing gate result")?;
+                    if failed {
+                        check_landing_gate_once(state, task, *attempt)?;
+                    }
+                } else if failed && gate != REVIEW_GATE {
+                    // A failed gate spends an attempt or sends the task back:
+                    // an agent must not write one for itself or another.
+                    check_trusted_actor(actor, "a failed gate")?;
                 }
             }
             check_verdict(provenance, state, actor, task, *attempt, gate, source)
@@ -953,10 +960,15 @@ fn check_with(
             }
             Ok(())
         }
-        EventKind::Escalated { task, .. } => match task {
-            Some(task) => task_in(state, task).map(|_| ()),
-            None => Ok(()),
-        },
+        EventKind::Escalated { task, .. } => {
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "an escalation")?;
+            }
+            match task {
+                Some(task) => task_in(state, task).map(|_| ()),
+                None => Ok(()),
+            }
+        }
         EventKind::NeedDismissed { need } => {
             if !matches!(actor, Actor::Human | Actor::Engine) {
                 return Err(RuleError::DismissNotHuman {
@@ -977,7 +989,12 @@ fn check_with(
             kind,
             name,
             task,
-        } => check_resource(state, *action, *kind, name, task.as_deref()),
+        } => {
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a resource")?;
+            }
+            check_resource(state, *action, *kind, name, task.as_deref())
+        }
         EventKind::FullGate { .. } => Ok(()),
         // An open pull request may be re-recorded at any time: the run's
         // branch is pushed once, but its body is refreshed on every `land`.
@@ -2843,6 +2860,52 @@ mod tests {
         };
         let err = refused_append(&[started(1), added(2, "a", &["src"], &[]), landed]);
         assert!(matches!(err, RuleError::ActorNotAllowed { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_agent_cannot_record_a_resource_an_escalation_or_a_failed_gate() {
+        let agent = Actor::Agent {
+            id: "claude/a".to_string(),
+        };
+        let kinds = [
+            EventKind::Resource {
+                action: crate::event::ResourceAction::Created,
+                kind: crate::event::ResourceKind::Worktree,
+                name: "w".to_string(),
+                task: None,
+            },
+            EventKind::Escalated {
+                task: None,
+                body: "b".to_string(),
+                default_action: "d".to_string(),
+            },
+            EventKind::Dry {
+                agent: "claude/b".to_string(),
+                reason: "limit".to_string(),
+                reset_at_ms: None,
+            },
+        ];
+        for kind in kinds {
+            let mut event = ev(3, kind);
+            event.actor = agent.clone();
+            let err = refused_append(&[started(1), added(2, "a", &["src"], &[]), event]);
+            assert!(matches!(err, RuleError::ActorNotAllowed { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_id_that_is_not_a_safe_path_component_is_refused() {
+        let state = RunState::default();
+        let bad = EventKind::RunStarted {
+            run_id: "../x".to_string(),
+            repo: "/repo".to_string(),
+            base_branch: "main".to_string(),
+            integration_branch: "integration/m1".to_string(),
+        };
+        assert!(matches!(
+            state.check_as(&Actor::Human, &bad, 1),
+            Err(RuleError::BadId { .. })
+        ));
     }
 
     #[test]

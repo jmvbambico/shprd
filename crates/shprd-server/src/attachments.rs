@@ -57,7 +57,12 @@ pub fn safe_name(name: &str) -> String {
 ///
 /// A refusal names the file and why, and nothing is left behind: the message's
 /// folder is removed when any file fails.
-pub fn store(cwd: &Path, items: &[ChatAttachmentDto]) -> Result<Vec<PathBuf>, ApiReject> {
+pub fn store(
+    cwd: &Path,
+    uploads: &Path,
+    paths_ok: bool,
+    items: &[ChatAttachmentDto],
+) -> Result<Vec<PathBuf>, ApiReject> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -103,8 +108,14 @@ pub fn store(cwd: &Path, items: &[ChatAttachmentDto]) -> Result<Vec<PathBuf>, Ap
     })?;
     let mut stored = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        match copy_one(&folder, index, item) {
-            Ok(path) => stored.push(path),
+        match copy_one(&folder, uploads, paths_ok, index, item) {
+            Ok(path) => {
+                if let Some(id) = item.upload.as_deref() {
+                    // An upload is consumed: it was staged for this message.
+                    let _ = fs::remove_file(uploads.join(id));
+                }
+                stored.push(path);
+            }
             Err(reject) => {
                 let _ = fs::remove_dir_all(&folder);
                 return Err(reject);
@@ -116,8 +127,33 @@ pub fn store(cwd: &Path, items: &[ChatAttachmentDto]) -> Result<Vec<PathBuf>, Ap
 
 /// One file copied into the message's folder; `index` keeps two files of one
 /// name apart.
-fn copy_one(folder: &Path, index: usize, item: &ChatAttachmentDto) -> Result<PathBuf, ApiReject> {
-    let source = Path::new(&item.path);
+fn copy_one(
+    folder: &Path,
+    uploads: &Path,
+    paths_ok: bool,
+    index: usize,
+    item: &ChatAttachmentDto,
+) -> Result<PathBuf, ApiReject> {
+    let staged;
+    let source: &Path = if let Some(id) = item.upload.as_deref() {
+        if !valid_upload_id(id) {
+            return Err(ApiReject::bad_request(format!(
+                "upload {id:?} is not an id this service gave. Nothing was sent"
+            )));
+        }
+        staged = uploads.join(id);
+        &staged
+    } else {
+        if !paths_ok {
+            return Err(ApiReject::new(
+                axum::http::StatusCode::FORBIDDEN,
+                crate::dto::ErrorCode::Refused,
+                "attachments by path name files on this machine, and only a local caller may \
+                 send them: upload the bytes instead. Nothing was sent",
+            ));
+        }
+        Path::new(&item.path)
+    };
     if !source.is_absolute() {
         return Err(ApiReject::bad_request(format!(
             "attachment {:?} is not an absolute path. Nothing was sent",
@@ -158,6 +194,54 @@ fn copy_one(folder: &Path, index: usize, item: &ChatAttachmentDto) -> Result<Pat
         ))
     })?;
     Ok(target)
+}
+
+/// The folder, under the service's state directory, that uploaded bytes wait in
+/// until a message consumes them.
+pub fn uploads_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("uploads")
+}
+
+/// Whether `id` is a name [`stage`] could have made: safe characters only, so
+/// it can never leave the uploads folder.
+pub fn valid_upload_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Keeps `bytes` in the uploads folder under a fresh id and answers the id.
+///
+/// The id is what a chat message names in `attachments[].upload`.
+pub fn stage(uploads: &Path, name: &str, bytes: &[u8]) -> Result<String, ApiReject> {
+    if bytes.is_empty() {
+        return Err(ApiReject::bad_request("the upload was empty"));
+    }
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(ApiReject::bad_request(format!(
+            "the upload is {} MB; the most is {} MB",
+            bytes.len() / (1024 * 1024),
+            MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    fs::create_dir_all(uploads).map_err(|err| {
+        ApiReject::internal(format!("could not make {}: {err}", uploads.display()))
+    })?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let id = format!(
+        "{stamp}-{}-{}",
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        safe_name(name)
+    );
+    let path = uploads.join(&id);
+    fs::write(&path, bytes)
+        .map_err(|err| ApiReject::internal(format!("could not keep the upload: {err}")))?;
+    Ok(id)
 }
 
 /// Removes the copies of a message that was not sent (the host refused it), so a retry does not
@@ -204,6 +288,7 @@ mod tests {
     fn item(path: &Path, name: Option<&str>) -> ChatAttachmentDto {
         ChatAttachmentDto {
             path: path.display().to_string(),
+            upload: None,
             name: name.map(str::to_owned),
         }
     }
@@ -225,7 +310,13 @@ mod tests {
         let b = src.path().join("pic.png");
         fs::write(&a, "hello").unwrap();
         fs::write(&b, [0x89, b'P', b'N', b'G']).unwrap();
-        let stored = store(cwd.path(), &[item(&a, None), item(&b, Some("shot.png"))]).unwrap();
+        let stored = store(
+            cwd.path(),
+            cwd.path(),
+            true,
+            &[item(&a, None), item(&b, Some("shot.png"))],
+        )
+        .unwrap();
         assert_eq!(stored.len(), 2);
         for path in &stored {
             assert!(path.starts_with(cwd.path().join(DIR)), "{path:?}");
@@ -243,18 +334,25 @@ mod tests {
         let good = src.path().join("ok.txt");
         fs::write(&good, "x").unwrap();
         let missing = src.path().join("gone.txt");
-        let err = store(cwd.path(), &[item(&good, None), item(&missing, None)]).unwrap_err();
+        let err = store(
+            cwd.path(),
+            cwd.path(),
+            true,
+            &[item(&good, None), item(&missing, None)],
+        )
+        .unwrap_err();
         let said = format!("{err:?}");
         assert!(said.contains("gone.txt"), "{said}");
         let left = fs::read_dir(cwd.path().join(DIR)).map_or(0, Iterator::count);
         assert_eq!(left, 0, "the message's folder was removed");
         let relative = ChatAttachmentDto {
             path: "rel/x.txt".into(),
+            upload: None,
             name: None,
         };
-        assert!(store(cwd.path(), &[relative]).is_err());
+        assert!(store(cwd.path(), cwd.path(), true, &[relative]).is_err());
         assert!(
-            store(cwd.path(), &[item(src.path(), None)]).is_err(),
+            store(cwd.path(), cwd.path(), true, &[item(src.path(), None)]).is_err(),
             "a folder"
         );
     }
