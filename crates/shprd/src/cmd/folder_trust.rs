@@ -235,6 +235,12 @@ pub(crate) fn claude_config_file(base_env: &BTreeMap<String, String>) -> Option<
 /// and a file that is missing is created while one that is not a JSON object is
 /// left alone (an error, and claude's own dialog stays the way).
 fn trust_claude_projects(config: &Path, folders: &[PathBuf]) -> io::Result<bool> {
+    // Claude rewrites this file on its own, so a read, an edit and a rename are
+    // not one step unless a lock makes them one: a session's write between the
+    // read and the rename is lost, and the shared temp name made two spawns
+    // overwrite each other. The lock is a sidecar beside the file, so it is
+    // never written over claude's own document.
+    let _lock = lock_beside(config);
     let mut document = read_document(config)?;
     if !add_trust(&mut document, folders) {
         return Ok(false);
@@ -249,6 +255,35 @@ fn trust_claude_projects(config: &Path, folders: &[PathBuf]) -> io::Result<bool>
     text.push('\n');
     write_replacing(config, text.as_bytes())?;
     Ok(true)
+}
+
+/// Takes an exclusive advisory lock on `<config>.lock`, if it can.
+///
+/// The lock file is the sidecar's, never the document's: writing a lock into
+/// `~/.claude.json` would make it unreadable to claude itself. A lock that
+/// cannot be taken still writes, because a folder that cannot be trusted
+/// leaves every claude session in that space on a dialog.
+fn lock_beside(config: &Path) -> Option<std::fs::File> {
+    let mut name = config.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let lock = config.parent().unwrap_or_else(|| Path::new(".")).join(name);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// The config document: an empty object when the file is not there.
@@ -310,16 +345,23 @@ fn add_trust(document: &mut serde_json::Value, folders: &[PathBuf]) -> bool {
 fn write_replacing(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
+    // The process id is not enough: two spawns on two threads of one service
+    // share it, and one rename would take the other's temp file.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = dir.join(format!(
-        ".{}.shprd-{}",
+        ".{}.shprd-{}-{}",
         target
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default(),
-        std::process::id()
+        std::process::id(),
+        unique
     ));
     let result = (|| {
-        let mut file = std::fs::File::create(&temp)?;
+        // Created private to its owner, never world-readable even for the
+        // moment before the mode is set.
+        let mut file = private_create(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         match std::fs::metadata(target) {
@@ -332,6 +374,25 @@ fn write_replacing(target: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+/// Creates `path` with the owner-only mode, so it never exists readable by
+/// anyone else, not even for an instant.
+#[cfg(unix)]
+fn private_create(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Creates `path`, where there is no owner-only mode to ask for.
+#[cfg(not(unix))]
+fn private_create(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::create(path)
 }
 
 /// Makes a file this module created private to its owner.
@@ -365,6 +426,41 @@ mod tests {
     fn read(path: &Path) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(path).expect("the file is there"))
             .expect("the file is JSON")
+    }
+
+    /// Two spawns at once must not lose one another's write, and the document
+    /// itself is never a lock file claude would trip over.
+    #[test]
+    fn two_trust_writes_at_once_lose_nothing() {
+        let home = TempDir::new().expect("temp home");
+        let config = home.path().join(".claude.json");
+        let one = home.path().join("one");
+        let two = home.path().join("two");
+        std::fs::create_dir(&one).expect("folder");
+        std::fs::create_dir(&two).expect("folder");
+        let handles: Vec<_> = [one.clone(), two.clone()]
+            .into_iter()
+            .map(|folder| {
+                let env = env_with(&[("HOME", home.path())]);
+                std::thread::spawn(move || {
+                    let mut argv = vec!["claude".to_string()];
+                    trust_folder("claude", &folder, &env, &mut argv).expect("trust")
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("the spawn finishes");
+        }
+        let doc = read(&config);
+        for folder in [&one, &two] {
+            let key = folder.display().to_string();
+            assert_eq!(
+                doc["projects"][&key]["hasTrustDialogAccepted"], true,
+                "{key} was lost: {doc}"
+            );
+        }
+        // The document is claude's, and only claude's: a lock lives beside it.
+        assert!(!read(&config).get("lock").is_some());
     }
 
     #[test]
