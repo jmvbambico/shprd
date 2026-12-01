@@ -288,6 +288,17 @@ describe("the terminal socket", () => {
     expect(FakeSocket.last?.url).not.toContain("token");
   });
 
+  it("keeps the repository in the address once one is named", () => {
+    vi.stubGlobal("location", { search: "?repo=r-1" });
+    try {
+      const client = new ApiClient({ base: "https://shprd.example.test", WebSocket: FakeCtor });
+      client.terminal("T-1", {});
+      expect(FakeSocket.last?.url).toBe("wss://shprd.example.test/api/terminal?space=T-1&repo=r-1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("delivers messages and the close code, and ignores what it does not understand", () => {
     const client = new ApiClient({ base: "http://127.0.0.1:7787", WebSocket: FakeCtor });
     const messages: string[] = [];
