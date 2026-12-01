@@ -225,15 +225,28 @@ pub fn card_at(state: &RunState, escalation: &Escalation, now_ms: u64) -> Option
     // one new needs-you card per pass.
     // An unchanged failure is the card already drawn (the earliest with those
     // words), never a new one; a changed error replaces it in place.
-    if let Some(family) = repeated_failure_family(&escalation.body)
-        && state.escalations.iter().any(|other| {
-            other.task == escalation.task
-                && repeated_failure_family(&other.body) == Some(family)
-                && ((other.seq > escalation.seq && other.body != escalation.body)
-                    || (other.seq < escalation.seq && other.body == escalation.body))
-        })
-    {
-        return None;
+    if let Some(family) = repeated_failure_family(&escalation.body) {
+        let same_family = |other: &&shprd_core::state::Escalation| {
+            other.task == escalation.task && repeated_failure_family(&other.body) == Some(family)
+        };
+        // A later card with other words replaces this one; an identical
+        // immediate predecessor is the card already drawn. Judging each card by
+        // its neighbours keeps the newest of an alternating X, Y, X drawn.
+        let replaced = state
+            .escalations
+            .iter()
+            .filter(same_family)
+            .any(|other| other.seq > escalation.seq && other.body != escalation.body);
+        let repeat = state
+            .escalations
+            .iter()
+            .filter(same_family)
+            .filter(|other| other.seq < escalation.seq)
+            .max_by_key(|other| other.seq)
+            .is_some_and(|prev| prev.body == escalation.body);
+        if replaced || repeat {
+            return None;
+        }
     }
     // An engine card that names no attempt is about the attempt that was latest when it was
     // raised: an attempt spawned after it (a redo, a send-back) is what it was waiting for.

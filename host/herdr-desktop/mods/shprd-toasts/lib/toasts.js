@@ -87,9 +87,13 @@ export function eventId(seq) {
   return `ev:${seq}`;
 }
 
-/** The id of the "a pass failed" toast. */
-export function passId(at) {
-  return `tick:${at}`;
+/**
+ * The id of the "a pass failed" toast: the step, the task and the error, never
+ * the pass's time. A land that conflicts on every pass is one standing error and
+ * one toast; a changed error is a new one.
+ */
+export function passId(first) {
+  return `tick:${first?.step ?? ""}|${first?.task ?? ""}|${first?.error ?? ""}`;
 }
 
 /**
@@ -240,7 +244,7 @@ export function passItem(state) {
   // stays in its log.
   if (first.step === "start" && first.task) {
     return {
-      id: passId(tick.at_ms),
+      id: passId(first),
       level: "error",
       title: "A task could not start",
       body: clip(
@@ -250,7 +254,7 @@ export function passItem(state) {
     };
   }
   return {
-    id: passId(tick.at_ms),
+    id: passId(first),
     level: "error",
     title: "The last pass failed",
     body: clip(`${failureText(first, where)}${others > 0 ? ` (+${others})` : ""}`),

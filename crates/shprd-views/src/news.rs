@@ -541,8 +541,12 @@ impl News {
             // question rather than a fact.
             let mut deferred = false;
             let mut stop_track: Option<(u64, u64)> = None;
-            if prev.status != reading.status
-                && let Some(event) = event_of(prev, reading)
+            // The change is keyed on the status and, while it stays Needs you,
+            // on what is needed: a task that moves from a question to a stop
+            // is news although the word did not change.
+            let changed = prev.status != reading.status
+                || (reading.status == DerivedStatus::NeedsYou && prev.need != reading.need);
+            if changed && let Some(event) = event_of(prev, reading)
             {
                 if says_stopped(reading) && event == NewsEvent::Failed {
                     let key = stop_key(reading);
@@ -600,8 +604,21 @@ impl News {
                 && prev.stop_seen.is_none_or(|n| Some(n) == reading.attempt)
                 && reading.status == DerivedStatus::Working
             {
-                // A stop that was told and then the task went on working.
+                // A stop that was told and then the task went on working: the
+                // alarm is retracted with a line of its own. A stop still
+                // waiting in the outbox was never told, so it is only dropped.
                 self.stops_contradicted = self.stops_contradicted.saturating_add(1);
+                let waiting = self.outbox.iter().any(|item| {
+                    item.task == *task
+                        && matches!(item.holds, Holds::Stopped(_) | Holds::StopQuestion { .. })
+                });
+                if !waiting {
+                    lines.push((
+                        NewsEvent::WorkingAgain,
+                        line(task, reading, NewsEvent::WorkingAgain, None),
+                        Holds::Status(reading.status),
+                    ));
+                }
             }
             if let Some(stall) = &stall
                 && prev.stall.as_deref() != Some(stall.id.as_str())
@@ -841,7 +858,15 @@ fn event_of(prev: &Seen, now: &Reading) -> Option<NewsEvent> {
         // verdict's own mark (see `observe()`): the status change it caused is
         // not a second line, and must not replace that one with a hold on a
         // status the worker is about to leave.
-        DerivedStatus::NeedsYou if now.review_failed.is_some() => None,
+        // A task that lost its agent after that is a stop all the same: only a
+        // review's own failure is left to its line.
+        DerivedStatus::NeedsYou
+            if now.review_failed.is_some()
+                && now.failed.is_none()
+                && !matches!(now.need, Some(Need::Stopped | Need::Provider)) =>
+        {
+            None
+        }
         DerivedStatus::NeedsYou => {
             // An agent that stopped, could not start, or whose provider kept
             // failing is a failure rather than a question (`news.py:141-144`).

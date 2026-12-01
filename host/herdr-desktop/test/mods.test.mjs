@@ -575,9 +575,20 @@ test("a batch of events nobody acts on says nothing", () => {
   assert.deepEqual(newsItems(quiet, STATE), []);
 });
 
-test("a failed pass is a toast, filed under the pass's own time", () => {
+test("a standing failure is one toast across passes; a changed error is another", () => {
+  const first = passItem(STATE);
+  const later = passItem({ ...STATE, last_tick: { ...STATE.last_tick, at_ms: STATE.last_tick.at_ms + 5000 } });
+  assert.equal(later.id, first.id);
+  const changed = passItem({
+    ...STATE,
+    last_tick: { ...STATE.last_tick, failed: [{ ...STATE.last_tick.failed[0], error: "another error" }] },
+  });
+  assert.notEqual(changed.id, first.id);
+});
+
+test("a failed pass is a toast, filed under its step, task and error", () => {
   const item = passItem(STATE);
-  assert.equal(item.id, `tick:${STATE.last_tick.at_ms}`);
+  assert.match(item.id, /^tick:/);
   assert.equal(item.level, "error");
   assert.equal(item.title, "The last pass failed");
   assert.match(item.body, /^land on T2: could not run git/);
