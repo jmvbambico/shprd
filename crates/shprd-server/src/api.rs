@@ -862,10 +862,18 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     if snapshot.integration_pr.is_some() {
         let repo = state.repo.clone();
         let release = crate::release::settings(state.home.as_deref(), &repo);
+        // The account the repository is pinned to, as the tick pins it: asked as
+        // whichever account is active, a repository it cannot see looks empty.
+        let gh_user = state
+            .home
+            .as_deref()
+            .and_then(|home| shprd_core::settings::Loaded::read(home, Some(&repo)).ok())
+            .map(|loaded| loaded.resolve(None).tasks().gh_user)
+            .unwrap_or_default();
         snapshot = blocking(move || {
             // The tick's own cache: the card and the land step share answers.
             let forge = shprd_git::forge_cache::CachingForge::new(
-                shprd_git::forge::GhForge::new(&repo),
+                shprd_git::forge::GhForge::new(&repo).with_user(&gh_user),
                 shprd_git::forge_cache::shared_cache(&repo),
             );
             crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &release, &forge);
