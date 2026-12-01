@@ -15,7 +15,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { props, shared, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { VIEW_WORDS, artifactSections, streamLines } from "./lib/taskview.js";
 import { threadAgent } from "./lib/accept.js";
@@ -46,6 +46,11 @@ export default class TaskView extends View {
   }
 
   /** The task the panel picked, from the one shared selection. */
+  /** The pane's surface, with the quiet "Reconnecting…" line under the header while a read is held (D23). */
+  surf(t, kids) {
+    return surface(t, this.holding ? [kids[0], note(t, this.holding), ...kids.slice(1)] : kids);
+  }
+
   selected() {
     return taskById(this.state, shared("tasks.thread")?.task ?? null);
   }
@@ -60,9 +65,10 @@ export default class TaskView extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        this.failure = downNotice();
-        forgetAll(this);
+        if (!onNoService(this)) {
+          this.failure = downNotice();
+          forgetAll(this);
+        }
         cx.notify();
         return;
       }
@@ -72,8 +78,8 @@ export default class TaskView extends View {
       this.failure = null;
       if (this.kind === "stream") await this.readScreen();
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -128,10 +134,10 @@ export default class TaskView extends View {
         .child(div().text_size(TEXT.label).text_color(t.dim).child("read-only")),
     );
     if (!task || !agent) {
-      return surface(t, [header, note(t, this.failure ?? VIEW_WORDS.noAgent), div().flex_1()]);
+      return this.surf(t, [header, note(t, this.failure ?? VIEW_WORDS.noAgent), div().flex_1()]);
     }
     const lines = this.screenFor === agent.id ? (this.screen ?? []) : [];
-    return surface(t, [
+    return this.surf(t, [
       header,
       note(t, VIEW_WORDS.streamFallback),
       v_flex()
@@ -165,11 +171,11 @@ export default class TaskView extends View {
         .child(div().text_size(TEXT.body).font_medium().text_color(t.foreground).child(VIEW_WORDS.artifactsTitle))
         .when(task, (el) => el.child(div().text_size(TEXT.label).text_color(t.dim).child(task.id))),
     );
-    if (!task) return surface(t, [header, note(t, this.failure ?? "No task is open."), div().flex_1()]);
+    if (!task) return this.surf(t, [header, note(t, this.failure ?? "No task is open."), div().flex_1()]);
     const sections = artifactSections(task);
-    if (sections.length === 0) return surface(t, [header, note(t, VIEW_WORDS.noArtifacts), div().flex_1()]);
+    if (sections.length === 0) return this.surf(t, [header, note(t, VIEW_WORDS.noArtifacts), div().flex_1()]);
     const paint = { green: colors.green, red: colors.red, dim: t.muted };
-    return surface(t, [
+    return this.surf(t, [
       header,
       v_flex()
         .id("task-artifacts")

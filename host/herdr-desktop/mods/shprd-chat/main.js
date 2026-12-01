@@ -32,7 +32,7 @@ import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, terminals, theme } from "herdr";
 
-import { RepoCache, SEND_PROBLEM, activeFolder, attach, downNotice, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, SEND_PROBLEM, activeFolder, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
 import { harnessIcons, iconFile, openThread, popupAt, press as clickPress } from "./lib/panel.js";
@@ -350,8 +350,8 @@ export default class Chat extends View {
     let outcome = await Promise.race([read, gave]);
     if (outcome === "early") outcome = await read;
     if (outcome === "late") {
+      // The client stays: `attach` swaps it when `service.json` names a new service (D2).
       this.gen += 1;
-      this.client = null;
       this.failure = downNotice();
       cx.notify();
     }
@@ -370,6 +370,7 @@ export default class Chat extends View {
         cx.notify();
         return;
       }
+      this.failure = null;
       if (next.restarted) {
         // The same service shown for another repository keeps every conversation;
         // a service that restarted wrote none of the cursors held.
@@ -407,10 +408,8 @@ export default class Chat extends View {
       if (space === this.space && slot === this.slot) this.loaded?.add(slot);
     } catch (err) {
       if (stale()) return;
-      // A restarted service answers with another id: forget the client so the
-      // next look finds the new port instead of dialling a dead one.
-      this.client = null;
-      this.failure = reason(err);
+      // A slow read keeps the client; a restarted service is noticed by `attach` (D2).
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -762,9 +761,15 @@ export default class Chat extends View {
 
   /** Presses Escape in the agent's pane: what every program takes as "stop". */
   async stop() {
-    if (!this.client || this.stopping) return;
+    if (this.stopping) return;
     this.stopping = true;
     this.cx.notify();
+    if (!(this.client || (await ensureClient(this)))) {
+      this.stopping = false;
+      this.refusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     try {
       await this.client.call("POST", "/api/chat/stop", { body: { space: this.space ?? COORDINATOR } });
     } catch (err) {
@@ -816,7 +821,7 @@ export default class Chat extends View {
   async send() {
     const body = outgoing(this.space, this.input.value(), this.files ?? []);
     if (body === null) return;
-    if (!this.client) {
+    if (!(this.client || (await ensureClient(this)))) {
       this.refusal = downNotice();
       this.cx.notify();
       return;
@@ -965,9 +970,15 @@ export default class Chat extends View {
   /** Answers one card; the service takes it exactly once. */
   async answer(card, text, button = null) {
     const body = answerBody(card, text, button?.ask ?? null);
-    if (!body || !this.client || this.answering !== null) return;
+    if (!body || this.answering !== null) return;
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button ?? { busy: "Sending\u2026", chose: String(text).trim() }, "busy");
     // The task resumes at once when that was its last question; a refusal puts it back.
     const remaining = (this.asks?.asks ?? []).filter((ask) => ask.task === body.task).length;
@@ -1001,10 +1012,16 @@ export default class Chat extends View {
    * the reason under it.
    */
   async answerTerminal(card, { option = null, text = null }, button = null) {
-    if (!this.client || this.answering !== null) return;
+    if (this.answering !== null) return;
     if (option === null && String(text ?? "").trim() === "") return;
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     const said = option === null ? String(text).trim() : (button?.label ?? String(option));
     this.mark(card, button ?? { busy: "Answering\u2026", chose: said }, "busy");
     try {
@@ -1042,9 +1059,15 @@ export default class Chat extends View {
   /** Runs one service action a card's button names. */
   async act(card, button = null) {
     const payload = button?.payload ?? card.action;
-    if (!payload || !this.client || this.answering !== null) return;
+    if (!payload || this.answering !== null) return;
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button ?? { busy: "Running\u2026", chose: card.actionLabel ?? "Run" }, "busy");
     try {
       await this.client.action(payload);
@@ -1060,9 +1083,15 @@ export default class Chat extends View {
   /** Hands a card to the coordinator in words, so it can say what to do. */
   async askAssistant(card, button) {
     const body = outgoing(COORDINATOR, `Help me decide: ${card.text}`);
-    if (!body || !this.client || this.answering !== null) return;
+    if (!body || this.answering !== null) return;
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button, "busy");
     try {
       await this.client.call("POST", "/api/chat", { body });
@@ -1079,10 +1108,16 @@ export default class Chat extends View {
     if (card.from === "terminal") return this.answerTerminal(card, { text });
     if ((card.asks ?? []).length > 0 || card.ask) return this.answer(card, text);
     const body = outgoing(card.task || COORDINATOR, text);
-    if (!body || !this.client || this.answering !== null) return;
+    if (!body || this.answering !== null) return;
     const button = { busy: "Replying\u2026", chose: `Reply: ${String(text).trim()}` };
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button, "busy");
     try {
       await this.client.call("POST", "/api/chat", { body });

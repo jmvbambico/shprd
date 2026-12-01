@@ -22,7 +22,7 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { keys, run, shared, spaces, theme, window } from "herdr";
 
-import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { counts, lastFailure, runShort, since } from "./lib/board.js";
 import { needTask } from "./lib/asks.js";
 import { badge, countBadge, icon, openNeeds, openSettings } from "./lib/panel.js";
@@ -92,10 +92,13 @@ export default class Status extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        this.service = null;
-        forgetAll(this);
-        this.failure = downNotice();
+        // A service being replaced is not "down" for the first minute: the bar keeps its
+        // last word and the board it read (D23).
+        if (!onNoService(this)) {
+          this.service = null;
+          forgetAll(this);
+          this.failure = downNotice();
+        }
         cx.notify();
         return;
       }
@@ -105,11 +108,8 @@ export default class Status extends View {
       remember(this, this.client, await this.client.state());
       this.failure = null;
     } catch (err) {
-      // A service that restarted or went away: forget the client so the next
-      // look finds the new one instead of dialling a dead port.
-      this.client = null;
-      this.service = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      if (!onReadError(this, err)) this.service = null;
     }
     cx.notify();
   }
@@ -188,12 +188,12 @@ export default class Status extends View {
     const problem = shared(SEND_PROBLEM);
     const stuck =
       live && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(activeFolder() ?? "") ? String(problem.text).slice(0, 140) : null;
-    const bad = Boolean(stuck) || !live;
-    // Not up: say what the footer, which owns the service, says (reconnecting,
-    // starting, failed), so the two never disagree during a restart.
-    const phase = live ? null : shared(SERVICE_STATUS)?.phase;
-    const down = phase === "reconnecting" || phase === "starting" || phase === "failed" ? phase : "down";
-    const word = stuck ?? (live ? "shprd · up" : `shprd · ${down}`);
+    // The footer owns the service's state (`service.status`): a service it is bringing back is
+    // reconnecting, not down (D23).
+    const reconnecting = !live && ["reconnecting", "starting"].includes(shared(SERVICE_STATUS)?.phase);
+    const bad = Boolean(stuck) || (!live && !reconnecting);
+    const hue = reconnecting && !stuck ? t.dim : bad ? colors.red : colors.green;
+    const word = stuck ?? (live ? "shprd · up" : reconnecting ? "shprd · reconnecting" : "shprd · down");
     return h_flex()
       .id("status-service")
       .flex_none()
@@ -206,8 +206,8 @@ export default class Status extends View {
       .hover((style) => style.bg(t.hover))
       .on_click(() => openSettings())
       // The plug the sidebar's old footer row wore, coloured with the state.
-      .child(icon("plug", 14, bad ? colors.red : colors.green))
-      .child(div().text_color(bad ? colors.red : colors.green).child(word));
+      .child(icon("plug", 14, hue))
+      .child(div().text_color(hue).child(word));
   }
 
   render() {
