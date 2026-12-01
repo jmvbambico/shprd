@@ -724,6 +724,7 @@ mod tests {
             reviewer: "claude".into(),
             degraded: false,
             note: None,
+            head: None,
             seq: 3,
         });
         let mut state = RunState::default();
