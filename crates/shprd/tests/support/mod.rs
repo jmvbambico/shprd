@@ -100,6 +100,7 @@ fn append_review(root: &std::path::Path, task: &str, failed_gate: Option<&str>) 
         reviewer: "c1".to_string(),
         degraded: false,
         note: None,
+        head: None,
     }];
     if let Some(gate) = failed_gate {
         kinds.push(EventKind::GateFailed {
