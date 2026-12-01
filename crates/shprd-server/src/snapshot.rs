@@ -549,7 +549,7 @@ fn last_facts(state: &RunState) -> Option<shprd_core::tick::Facts> {
 }
 
 /// The forge head the last tick pass read for `task`, when it read one.
-fn forge_head(state: &RunState, task: &shprd_core::state::Task) -> Option<String> {
+pub(crate) fn forge_head(state: &RunState, task: &shprd_core::state::Task) -> Option<String> {
     last_facts(state)?.prs.get(&task.id)?.head.clone()
 }
 
