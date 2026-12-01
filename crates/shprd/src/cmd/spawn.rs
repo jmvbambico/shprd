@@ -1986,10 +1986,7 @@ fn carried_head(
 }
 
 /// `head` when it holds commits the base does not, else `None`.
-fn carried_sha(
-    env: &SpawnEnv<'_>,
-    head: &str,
-) -> Result<Option<String>, shprd_git::git::GitError> {
+fn carried_sha(env: &SpawnEnv<'_>, head: &str) -> Result<Option<String>, shprd_git::git::GitError> {
     let git = Git::new(&env.ctx.root);
     let head = head.to_string();
     let base = base_for_new_work(env);
@@ -6572,8 +6569,12 @@ project_dirs = []
             stray
         );
         assert_eq!(
-            git_out(scratch.root(), &["rev-parse", &replaced.ref_name]),
-            tip
+            git_out(
+                scratch.root(),
+                &["rev-parse", &format!("{}^1", replaced.ref_name)]
+            ),
+            tip,
+            "the ref holds the tip and, on top of it, the unsaved edit"
         );
     }
 
@@ -6614,9 +6615,17 @@ project_dirs = []
         assert_eq!(
             git_out(
                 scratch.root(),
-                &["rev-parse", "--verify", "refs/shprd/archive/t1/T1-a1"]
+                &["rev-parse", "--verify", "refs/shprd/archive/t1/T1-a1^1"]
             ),
             tip
+        );
+        // The ref also holds the unsaved edit, as a snapshot on top of the tip.
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["show", "refs/shprd/archive/t1/T1-a1:retry.txt"]
+            ),
+            "unsaved"
         );
         // The retry continues from the replaced attempt's last commit: its work is
         // in the new worktree and its branch, and the archive ref keeps it too.

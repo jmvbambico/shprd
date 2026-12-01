@@ -813,7 +813,10 @@ fn a_worktree_with_a_tracked_edit_is_kept_unless_the_task_landed_with_a_merge() 
             .is_err_and(|e| e.contains("uncommitted")),
         "{outcomes:?}"
     );
-    assert!(outcomes[1].result.is_err(), "its branch stays: {outcomes:?}");
+    assert!(
+        outcomes[1].result.is_err(),
+        "its branch stays: {outcomes:?}"
+    );
     assert!(outcomes[2].result.is_ok(), "{outcomes:?}");
     assert!(kept.path.join("tracked.txt").exists());
     assert!(!spent.path.exists());

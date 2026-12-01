@@ -648,11 +648,8 @@ fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliErr
     };
     let tree = Path::new(&attempt.worktree);
     if tree.is_dir()
-        && let Ok(dirty) = shprd_git::git::Git::new(tree).run(&[
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ])
+        && let Ok(dirty) =
+            shprd_git::git::Git::new(tree).run(&["status", "--porcelain", "--untracked-files=no"])
         && !dirty.trim().is_empty()
     {
         return Err(CliError::Invalid(anyhow!(
