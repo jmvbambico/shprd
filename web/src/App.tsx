@@ -11,7 +11,7 @@ import { Login } from "./screens/Login";
 import { Shell } from "./screens/Shell";
 
 /** What the page is doing. */
-type Phase = "checking" | "signed-in" | "signed-out";
+type Phase = "checking" | "signed-in" | "signed-out" | "unreachable";
 
 /** The root component. */
 export function App({ client }: { client?: ApiClient }) {
@@ -24,20 +24,31 @@ export function App({ client }: { client?: ApiClient }) {
   // out too, which is the fail-closed direction.
   useEffect(() => {
     let live = true;
-    api
-      .session()
-      .then((session) => {
-        if (live) {
-          setPhase(session === null ? "signed-out" : "signed-in");
-        }
-      })
-      .catch(() => {
-        if (live) {
-          setPhase("signed-out");
-        }
-      });
+    let retry: ReturnType<typeof setTimeout> | null = null;
+    const check = () => {
+      api
+        .session()
+        .then((session) => {
+          if (live) {
+            setPhase(session === null ? "signed-out" : "signed-in");
+          }
+        })
+        .catch(() => {
+          // `session()` already turns a 401 or a 404 into "signed out". Anything
+          // else (the service restarting, a network drop) is not an answer: say
+          // so and ask again, instead of showing the password prompt.
+          if (live) {
+            setPhase("unreachable");
+            retry = setTimeout(check, 3000);
+          }
+        });
+    };
+    check();
     return () => {
       live = false;
+      if (retry !== null) {
+        clearTimeout(retry);
+      }
     };
   }, [api]);
 
@@ -52,11 +63,13 @@ export function App({ client }: { client?: ApiClient }) {
 
   useEffect(() => api.onReauth(() => setReauth(true)), [api]);
 
-  if (phase === "checking") {
+  if (phase === "checking" || phase === "unreachable") {
     return (
       <main className="boot" aria-busy="true">
         <span className="brand-mark" aria-hidden="true" />
-        <p className="boot-word">Connecting to shprd…</p>
+        <p className="boot-word" role="status">
+          {phase === "unreachable" ? "Can't reach shprd, retrying…" : "Connecting to shprd…"}
+        </p>
       </main>
     );
   }

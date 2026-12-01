@@ -183,6 +183,14 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
       ) : null}
 
       <div className="tasks-body">
+        {board.stale && board.state !== null ? (
+          <p className="tasks-stale" role="status">
+            Can't reach shprd, retrying…
+            {board.updatedAt !== null
+              ? ` Showing the board as of ${new Date(board.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}.`
+              : ""}
+          </p>
+        ) : null}
         {actionError !== null ? (
           <p className="tasks-wrong" role="alert">
             {actionError}

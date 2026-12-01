@@ -81,7 +81,12 @@ export function TerminalView({ client, space, screenFactory = xtermScreen }: Ter
         }
         drawn?.show(text);
       },
-      status: setStatus,
+      status: (next) => {
+        setStatus(next);
+        // A status change is news: an old notice ("Not connected…") must not
+        // hide it.
+        setNotice(null);
+      },
       notice: setNotice,
     });
     let drawn: Screen | null = screenFactory(el, (data) => live.type(data));
