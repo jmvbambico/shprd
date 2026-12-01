@@ -435,6 +435,9 @@ export interface RowAct {
 
 /** The word on a review button, on a row and in the thread head alike (the desktop's `rowVerb`). */
 export function rowVerb(task: TaskDto): "Accept" | "Review" {
+  // The service decides it once (`row_action`); an older service sent none.
+  if (task.row_action === "accept") return "Accept";
+  if (task.row_action === "review") return "Review";
   return task.derived.status === "needs_you" || task.derived.for_you === true || task.awaits_accept === true
     ? "Accept"
     : "Review";

@@ -232,6 +232,16 @@ describe("SHP-105: verbs follow the derived word", () => {
   });
 });
 
+describe("SHP-113: the service's row_action decides the verb", () => {
+  it("reads row_action when sent and derives it only for an older service", () => {
+    const row = (row_action: unknown) =>
+      ({ id: "T1", status: "passed", derived: { status: "ready", for_you: false }, awaits_accept: false, row_action }) as never;
+    expect(rowVerb(row("accept"))).toBe("Accept");
+    expect(rowVerb(row("review"))).toBe("Review");
+    expect(rowVerb(row(undefined))).toBe("Review");
+  });
+});
+
 describe("SHP-114 board odds and ends", () => {
   it("a done row says its report's summary, else Done, never the agent's old line", () => {
     const withReport = task("D1", "done", { attempts: [attemptWithReport()] });

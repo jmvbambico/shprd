@@ -98,6 +98,9 @@ export function isLive(task) {
  * "Accept" when the task waits on the person, else "Review".
  */
 export function rowVerb(task) {
+  // The service decides it once (`row_action`); an older service sent none, so read its fields as that one did.
+  if (task?.row_action === "accept") return "Accept";
+  if (task?.row_action === "review") return "Review";
   const word = task?.derived?.status;
   return word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
 }
