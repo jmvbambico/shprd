@@ -613,7 +613,7 @@ export default class Accept extends View {
     // Until the merge policy answered (or failed) the footer does not know whether
     // Accept is a decision, so it draws no Accept rather than one that is withdrawn.
     const asked = verbs(task, this.policy, this.changes);
-    const wired = this.headCopy || this.policyRead ? asked : { ...asked, accept: false, acceptBlocked: null, note: null };
+    const wired = this.policyRead ? asked : { ...asked, accept: false, acceptBlocked: null, note: null };
     const said = words(task);
     const settled = Boolean(task) && (task.status === "integrated" || task.status === "dropped");
     // The question is only a question where there is something to accept: a task

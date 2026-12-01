@@ -112,6 +112,12 @@ export function commitRows(changes: TaskChangesDto | null): {
   return { rows, rest: Math.max(0, total - rows.length) };
 }
 
+/** The one line for protected paths the task touched undeclared (the desktop's `protectedLine`), or null. */
+export function protectedLine(changes: TaskChangesDto | null): string | null {
+  const paths = (changes?.protected ?? []).filter(Boolean);
+  return paths.length === 0 ? null : `Touches protected paths: ${paths.join(", ")}`;
+}
+
 /** The changed files, biggest first, at most [`FILES_SHOWN`], and how many were folded away. */
 export function changeRows(changes: TaskChangesDto | null): {
   rows: { path: string; stat: string; binary: boolean }[];
