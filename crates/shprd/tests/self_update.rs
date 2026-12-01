@@ -447,7 +447,14 @@ impl World {
             .arg(self.root.join("home"))
             .arg("--app-home")
             .arg(&self.app_home)
-            .args(["--health-timeout-secs", "8", "--no-news", "--"])
+            .args([
+                "--health-timeout-secs",
+                "8",
+                "--no-news",
+                "--quiet-secs",
+                "0",
+                "--",
+            ])
             .arg(self.root.join("build.sh"))
             .env("FAKE_LOG", &self.log)
             .env("FAKE_STATE", &self.state)
@@ -767,7 +774,13 @@ fn a_failed_update_card_clears_once_a_later_update_succeeds() {
         state.escalations
     );
     assert_eq!(open_cards(&world.repo).len(), 1, "one card for the failure");
-    // A later update succeeds: the card leaves.
+    // The same head is not tried again: the failure is remembered.
+    let same = world.helper("ok", "v2");
+    assert!(same.status.success(), "{same:?}");
+    assert!(!world.binary_text().contains("VERSION=v2"));
+    // A later landing that touches shprd's code is tried, and succeeds: the
+    // card leaves.
+    land_more(&world, "crates/z.rs");
     let ok = world.helper("ok", "v2");
     assert!(ok.status.success(), "{ok:?}");
     assert!(world.binary_text().contains("VERSION=v2"));
@@ -787,14 +800,20 @@ fn a_failure_after_a_success_stays_open() {
     let world = World::new("crates/x.rs", "v2");
     world.start_run();
     world.helper("fail", "v2");
+    land_more(&world, "crates/z.rs");
     world.helper("ok", "v2");
     assert!(open_cards(&world.repo).is_empty());
     // A new landing whose build fails raises a card newer than the success.
-    fs::write(world.repo.join("crates/y.rs"), "fn y() {}\n").unwrap();
-    git(&world.repo, &["add", "."]);
-    git(&world.repo, &["commit", "-qm", "later landing"]);
+    land_more(&world, "crates/y.rs");
     world.helper("fail", "v3");
     assert_eq!(open_cards(&world.repo).len(), 1, "the new failure is open");
+}
+
+/// A later landing on the integration branch that touches `path`.
+fn land_more(world: &World, path: &str) {
+    fs::write(world.repo.join(path), "fn more() {}\n").unwrap();
+    git(&world.repo, &["add", "."]);
+    git(&world.repo, &["commit", "-qm", "later landing"]);
 }
 
 fn ctx_state(repo: &Path) -> shprd_core::state::RunState {

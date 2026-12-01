@@ -664,6 +664,11 @@ impl Machine<'_> {
 }
 
 impl Steps for Machine<'_> {
+    fn pause(&self, ms: u64) {
+        let ms = self.args.quiet_secs.map_or(ms, |cap| ms.min(cap * 1000));
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
     fn head(&self) -> Result<String, String> {
         let git = self.repo_git();
         let base = self.args.base.as_str();
@@ -876,6 +881,7 @@ mod tests {
             app_home: None,
             health_timeout_secs: 1,
             no_news: true,
+            quiet_secs: Some(0),
             build: Vec::new(),
         }
     }
