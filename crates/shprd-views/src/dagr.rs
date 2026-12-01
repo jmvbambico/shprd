@@ -388,14 +388,7 @@ fn attempt_value(
         let end = time_ms(times, &task.id, attempt.n, |times| times.end)
             // A superseded attempt ends when its replacement spawned: nothing
             // else will ever happen to it, and it did not report.
-            .or_else(|| {
-                times
-                    .keys()
-                    .filter(|(id, n)| *id == task.id.as_str() && *n > attempt.n)
-                    .filter_map(|key| times.get(key).and_then(|times| times.start))
-                    .min()
-            })
-            .or_else(|| superseded_at)
+            .or(superseded_at)
             .or_else(|| {
                 latest
                     .then(|| dropped.get(task.id.as_str()))
@@ -1080,7 +1073,7 @@ mod tests {
     fn a_superseded_attempt_that_never_reported_does_not_blank_the_run() {
         // The state is the whole log; the events the projection is handed stop
         // before the stop that settled the first attempt, as an excerpt does.
-        let mut events = vec![
+        let events = vec![
             event(
                 1,
                 T0,

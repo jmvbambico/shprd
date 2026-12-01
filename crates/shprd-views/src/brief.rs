@@ -208,24 +208,10 @@ fn dry_lines(state: &RunState) -> Vec<String> {
         .collect()
 }
 
-/// The seq of the event that resolved `escalation`, when the log holds one.
-///
-/// A land failure or a "ready to land" notice is resolved by the task's landing
-/// (or its being integrated or dropped); a review kickoff that was not delivered
-/// by the review's gate result, or by the review being requested again; a
-/// dismissed card by its dismissal.
-///
-/// Kept for the caller that has one escalation in hand; the board's brief builds
-/// the index once ([`resolver_index`]).
-#[cfg(test)]
-fn resolved_by(escalation: &Escalation, events: &[Event]) -> Option<u64> {
-    resolved_in(escalation, &resolver_index(events))
-}
-
 /// The log's settling events, indexed by what they settle: an escalation's own
 /// seq, a review request's task, and a gate result's task and gate.
 ///
-/// [`resolved_by`] finds the first event after an escalation that settles it; the
+/// [`resolved_in`] finds the first event after an escalation that settles it; the
 /// index holds the same events in log order, so the first match it finds is the
 /// same one.
 struct ResolverIndex<'a> {
@@ -275,16 +261,14 @@ fn resolver_index(events: &[Event]) -> ResolverIndex<'_> {
     index
 }
 
-/// [`resolved_by`] over an index: the seq of the event that resolved it.
+/// The seq of the event an index holds that resolved `escalation`.
 fn resolved_in(escalation: &Escalation, index: &ResolverIndex<'_>) -> Option<u64> {
     let after = escalation.seq;
     let task = escalation.task.as_deref();
     if let Some(seq) = index.dismissed.get(&after).filter(|seq| **seq > after) {
         return Some(*seq);
     }
-    let Some(task) = task else {
-        return None;
-    };
+    let task = task?;
     let kickoff = cards_not_delivered(&escalation.body);
     let mut settling: Vec<u64> = index
         .task_events

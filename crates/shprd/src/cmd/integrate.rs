@@ -15,7 +15,6 @@ use shprd_git::worktree::Layout;
 use shprd_mux::Host;
 
 use crate::cli::IntegrateArgs;
-use crate::cmd::run_lock::lock_run;
 use crate::cmd::{emit, spawn};
 use crate::ctx::{CliError, Ctx, resolve_home};
 

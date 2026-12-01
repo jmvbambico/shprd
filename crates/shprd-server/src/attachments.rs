@@ -336,6 +336,7 @@ pub fn sweep(cwd: &Path, now: SystemTime) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Removes the copies a refused send left, so a retry does not duplicate them.
 pub fn discard(stored: &[PathBuf]) {
     for folder in stored.iter().filter_map(|path| path.parent()) {
         // Only a message's own folder under the attachments folder is ever removed.

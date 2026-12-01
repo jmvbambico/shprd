@@ -73,10 +73,11 @@ pub(crate) async fn peer(
         header_str(headers, HeaderName::from_static("x-forwarded-for")),
         header_str(headers, HeaderName::from_static("cf-connecting-ip")),
     );
-    // A direct loopback request is the person's own client (the desktop, a
-    // verb). Over a tunnel every peer is loopback as well, but its headers say
-    // so, and the person's own loopback must not share the visitors' bucket.
-    let local = socket.is_loopback() && address.is_loopback() && !tunnelled(headers);
+    // The person's own client is the one `is_local_caller` names: a loopback
+    // address, a loopback name, and no tunnel header. Over a tunnel every peer
+    // is loopback too, but its headers say so, and the person's own loopback
+    // must not share the visitors' bucket (S36).
+    let local = is_local_caller(address, headers);
     request.extensions_mut().insert(Peer { address, local });
     next.run(request).await
 }
@@ -90,14 +91,6 @@ const TUNNEL_HEADERS: [&str; 5] = [
     "cf-ray",
 ];
 
-/// Whether `headers` carry anything a tunnel's edge adds: a request that does
-/// came from the internet, whatever its socket address says.
-pub(crate) fn tunnelled(headers: &HeaderMap) -> bool {
-    TUNNEL_HEADERS
-        .iter()
-        .any(|name| headers.contains_key(HeaderName::from_static(name)))
-}
-
 /// Whether the request is a local caller: its client address (the recorded
 /// [`Peer`]) is loopback, it is addressed to a loopback name, and it carries
 /// none of the headers a tunnel's edge adds. A tunnel's visitors are addressed
@@ -107,7 +100,9 @@ pub(crate) fn tunnelled(headers: &HeaderMap) -> bool {
 pub(crate) fn is_local_caller(peer: IpAddr, headers: &HeaderMap) -> bool {
     peer.is_loopback()
         && shprd_remote::hosts::is_loopback_request(host_of(headers))
-        && !tunnelled(headers)
+        && !TUNNEL_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(HeaderName::from_static(name)))
 }
 
 /// Refuses a request addressed to a name this service does not answer to.
@@ -143,11 +138,18 @@ pub(crate) async fn require(
 
 /// What one request looks like to the gate.
 fn gate_request(request: &Request) -> GateRequest<'_> {
-    let (peer, local) = request
+    // A router driven without a socket (every test) has no [`Peer`]: it is
+    // loopback, and what it names decides, exactly as the recorded address does.
+    let peer = request
         .extensions()
         .get::<Peer>()
-        .map(|peer| (peer.address, peer.local))
-        .unwrap_or((IpAddr::V4(Ipv4Addr::LOCALHOST), true));
+        .map(|peer| peer.address)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let local = request
+        .extensions()
+        .get::<Peer>()
+        .map(|peer| peer.local)
+        .unwrap_or_else(|| is_local_caller(peer, request.headers()));
     GateRequest {
         local,
         host: host_of(request.headers()),

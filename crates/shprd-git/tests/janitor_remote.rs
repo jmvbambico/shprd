@@ -268,7 +268,7 @@ fn a_merged_task_branch_is_deleted_from_origin_too() {
     let task_branch = layout.branch_name(RUN, "T1");
     let mut events = run_ledger(&layout, &worktree, true);
     let task = events.first().map(|_| ()).map(|()| "T1");
-    let mut extra = vec![
+    let extra = vec![
         EventKind::TaskAdded {
             task: task.unwrap_or_default().to_string(),
             title: "a task".to_string(),
