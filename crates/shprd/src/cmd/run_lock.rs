@@ -79,7 +79,7 @@ fn take(path: PathBuf) -> Result<RunLock, CliError> {
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))
         .map_err(CliError::other)?;
-    file.lock()
+    shprd_git::integrate::lock_within(&file, shprd_git::integrate::LOCK_WAIT)
         .with_context(|| format!("locking {}", path.display()))
         .map_err(CliError::other)?;
     // The start lock is the CLI's own: no verb outside this binary reads it, so

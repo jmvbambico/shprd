@@ -9,9 +9,9 @@
 use serde_json::Value;
 use shprd_mux::{MuxError, Result};
 use std::io;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::HerdrMux;
 
@@ -62,9 +62,67 @@ fn retry_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 /// [`Command::output`], retrying the spawn while the kernel reports `ETXTBSY`.
-fn output_retrying_busy(command: &mut Command) -> io::Result<std::process::Output> {
-    retry_busy(|| command.output())
+///
+/// The child is waited for with a deadline, so a herdr server that has stopped
+/// answering fails one call (`TimedOut`) instead of blocking the caller for
+/// ever. On expiry the child is killed and reaped.
+fn output_retrying_busy(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    use std::io::Read as _;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = retry_busy(|| command.spawn())?;
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (send, receive) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buffer);
+            }
+            let _ = send.send(buffer);
+        });
+        receive
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<_>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<_>));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let grace = Duration::from_millis(500);
+    Ok(std::process::Output {
+        status,
+        stdout: out.recv_timeout(grace).unwrap_or_default(),
+        stderr: err.recv_timeout(grace).unwrap_or_default(),
+    })
 }
+
+/// How long one herdr call may run before it is killed.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The longer deadline for `pane wait-output`, which waits by design.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Whether `error` is the kernel refusing to execute a file that is open for
 /// writing.
@@ -252,8 +310,17 @@ impl HerdrMux {
     /// Run `herdr` with `args` and capture both streams.
     fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
         let mut command = self.command(args);
-        let output = output_retrying_busy(&mut command).map_err(|error| {
-            Failure::new(format!("could not start {}: {error}", self.bin.display()))
+        let deadline = if args.contains(&"wait-output") {
+            WAIT_TIMEOUT
+        } else {
+            CALL_TIMEOUT
+        };
+        let output = output_retrying_busy(&mut command, deadline).map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                Failure::new(format!("{} did not answer: {error}", self.bin.display()))
+            } else {
+                Failure::new(format!("could not start {}: {error}", self.bin.display()))
+            }
         })?;
         Ok(Answer {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

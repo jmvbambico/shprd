@@ -236,13 +236,15 @@ pub fn run_with_timeout(
     // pipe's buffer (codex's model catalog is a quarter of a megabyte) would
     // otherwise block the child on its own write and read as a timeout.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (sender, receiver) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.read_to_end(&mut bytes);
             }
-            bytes
-        })
+            let _ = sender.send(bytes);
+        });
+        receiver
     };
     let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
     let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
@@ -270,10 +272,15 @@ pub fn run_with_timeout(
     };
     Ok(Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        // A descendant that outlived the probe may still hold the pipe: wait a
+        // short while for what was written, then go on without waiting for EOF.
+        stdout: out.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
+        stderr: err.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
     })
 }
+
+/// How long a probe waits for its pipes to close after the child has exited.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// Kills a probe that timed out or failed, and every process it started, then
 /// reaps it.

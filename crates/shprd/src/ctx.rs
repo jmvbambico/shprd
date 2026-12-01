@@ -303,7 +303,7 @@ pub fn serve_names_a_repo(explicit: Option<&Path>) -> bool {
         .arg("-C")
         .arg(folder)
         .args(["rev-parse", "--show-toplevel"]);
-    shprd_core::spawn::output(&mut command)
+    shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .ok()
         .is_some_and(|output| output.status.success())
 }
@@ -316,7 +316,7 @@ pub fn serve_root_of(folder: &Path) -> PathBuf {
         .arg("-C")
         .arg(folder)
         .args(["rev-parse", "--show-toplevel"]);
-    let top = shprd_core::spawn::output(&mut command)
+    let top = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -388,7 +388,7 @@ fn git_common_dir(checkout: &Path) -> Result<PathBuf, CliError> {
         .arg("-C")
         .arg(checkout)
         .args(["rev-parse", "--git-common-dir"]);
-    let output = shprd_core::spawn::output(&mut command)
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .context("running `git rev-parse --git-common-dir`")
         .map_err(CliError::other)?;
     if !output.status.success() {
@@ -419,7 +419,7 @@ fn git_common_dir(checkout: &Path) -> Result<PathBuf, CliError> {
 fn git_top_level() -> Result<PathBuf, CliError> {
     let mut command = std::process::Command::new("git");
     command.args(["rev-parse", "--show-toplevel"]);
-    let output = shprd_core::spawn::output(&mut command)
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .context("running `git rev-parse --show-toplevel`")
         .map_err(CliError::other)?;
     if !output.status.success() {

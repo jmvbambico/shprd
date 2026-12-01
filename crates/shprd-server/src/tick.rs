@@ -517,6 +517,36 @@ pub struct Worker {
     pub free_space: Option<crate::disk::FreeSpace>,
 }
 
+/// How long an idle repository waits between two network realigns.
+///
+/// Realigning runs a `git fetch`, so doing it on every 15 s pass is up to 240
+/// network calls an hour per repository for a branch that only a landing or a
+/// sync moves.
+const REALIGN_EVERY: Duration = Duration::from_secs(300);
+
+/// Whether `repo` is due a realign now; `reset` marks it due for the next call.
+fn realign_due(repo: &Path, reset: bool) -> bool {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static LAST: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+    let Ok(mut last) = LAST.lock() else {
+        return true;
+    };
+    if reset {
+        last.remove(repo);
+        return false;
+    }
+    let now = Instant::now();
+    match last.get(repo) {
+        Some(at) if now.duration_since(*at) < REALIGN_EVERY => false,
+        _ => {
+            last.insert(repo.to_path_buf(), now);
+            true
+        }
+    }
+}
+
 impl Worker {
     /// Runs one pass and records what it did.
     ///
@@ -592,9 +622,15 @@ impl Worker {
         self.start_queued(&config, &planned, &mut report);
         // With no land pending, the `_int` worktree must not hold the integration
         // branch: a base sync takes it back and nothing else lets it go.
-        if !landing {
+        if landing {
+            // A landing may move the branch: the next idle pass realigns at
+            // once rather than waiting out the interval.
+            realign_due(&self.repo, true);
+        } else {
             self.release_idle_integration(&state);
-            self.realign_integration(&state);
+            if realign_due(&self.repo, false) {
+                self.realign_integration(&state);
+            }
         }
         // Finished tasks give their worktrees back after the steps, so a task
         // this pass just landed has its windows closed now and is cleaned on the

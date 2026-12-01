@@ -2743,15 +2743,24 @@ pub(crate) fn task_pane(
 /// one it is holding. A host that cannot be asked answers fewer handles, which
 /// every caller reads as "not there" (the safe direction).
 pub(crate) fn all_handles(mux: &dyn Host) -> Vec<shprd_mux::Tab> {
-    let mut handles: Vec<shprd_mux::Tab> = mux
-        .list_spaces()
-        .map(|spaces| {
-            spaces
-                .iter()
-                .flat_map(|space| mux.list_tabs(&space.id).unwrap_or_default())
-                .collect()
-        })
-        .unwrap_or_default();
+    // A circuit breaker: the first host error ends the lookup. A host that is
+    // slow enough to time out would otherwise cost one timeout per space and
+    // one more for the agent list, so a pass could spend minutes on one dead
+    // core. What was read so far is answered, which every caller reads as "not
+    // there" for the rest (the safe direction).
+    let mut handles: Vec<shprd_mux::Tab> = Vec::new();
+    let spaces = match mux.list_spaces() {
+        Ok(spaces) => spaces,
+        // A host with headless agents only has no spaces to list.
+        Err(shprd_mux::MuxError::Unsupported(_)) => Vec::new(),
+        Err(_) => return handles,
+    };
+    for space in &spaces {
+        match mux.list_tabs(&space.id) {
+            Ok(tabs) => handles.extend(tabs),
+            Err(_) => return handles,
+        }
+    }
     handles.extend(
         mux.list_agents()
             .unwrap_or_default()
