@@ -1349,13 +1349,14 @@ test("D32: a service that goes away mid-switch leaves the rest queued, and undoe
     "the rest of the switch waits for the service, in order",
   );
   assert.ok(view.queue.every((write) => !write.undo), "nothing is put back against a dead client");
-  // The service is back: the next pump sends the rest, and only the rest.
+  // The service is back: the read that gets an answer (refresh -> retryWrites)
+  // sends the rest, and only the rest.
   up = true;
   view.client = realClient(async (url, init) => {
     sent.push(JSON.parse(init.body).key);
     return answer({ outcome: "stored", settings: SETTINGS });
   });
-  await view.pump();
+  await view.retryWrites();
   assert.deepEqual(sent, ["roles.worker.agent", "roles.worker.model", "roles.worker.effort"]);
   assert.deepEqual(view.queue, []);
   await settleClock();
