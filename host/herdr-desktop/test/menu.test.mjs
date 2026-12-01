@@ -255,3 +255,33 @@ test("Switch agent lists the installed programs with Back first and the current 
   assert.equal(switchAgentMenu({ loading: true }).at(-1).note, NEW_WORDS.loading);
   assert.equal(switchAgentMenu({ roster: null }).at(-1).note, NEW_WORDS.failed);
 });
+
+test("D33/D34: Restart keeps the menu up until the service answers; a pick is the row that was drawn", async () => {
+  const herdr = await import("herdr");
+  const { default: Menu } = await import("../mods/shprd-menu/main.js");
+  herdr.reset();
+  herdr.setProps({ overlay: "ov-menu", tab: "tab", target: { id: "tb1" } });
+  herdr.setSpaces([{ id: "sp1", active: true, tabs: [{ id: "tb1", name: "claude·T1", active: true }] }]);
+  herdr.setPanes([{ tab: "tb1", program: { agent: "claude" } }]);
+  const cx = {
+    sleep: () => new Promise(() => {}),
+    notify: () => {},
+    focus_handle: () => ({ focus: () => {} }),
+    timer: { after: () => ({ cancel: () => {} }), every: () => ({ cancel: () => {} }) },
+  };
+  const menu = new Menu();
+  menu.init({}, cx);
+  const retried = [];
+  menu.restart = async (task) => retried.push(task);
+  menu.render();
+  const at = menu.drawn.findIndex((row) => row.id === "restart");
+  assert.ok(at >= 0, "an agent's tab offers Restart");
+  // The live rows change after the menu was drawn (the agent stopped reporting, so
+  // Restart drops out and every row below it moves up): the pick is still the
+  // row the person saw, not whatever now sits at that index.
+  herdr.setPanes([]);
+  assert.notEqual(menu.rows()[at]?.id, "restart");
+  menu.choose(at);
+  assert.deepEqual(retried, ["T1"]);
+  assert.deepEqual(herdr.CLOSED, [], "the popup stays up, so a refusal under the rows can be read");
+});

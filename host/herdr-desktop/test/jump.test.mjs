@@ -124,3 +124,17 @@ test("typing filters the rows by group, name or keys", () => {
   assert.ok(!keyFound("tab", "Spaces", row));
   assert.equal(KEYBINDS.none, "No keys match.");
 });
+
+test("D34: one stroke written two ways is one key: the shown layout's replaces the global one", () => {
+  const list = [
+    { section: "global", keys: "shift-ctrl-b", action: "layout.toggle:sidebar" },
+    { section: "layout:shprd", keys: "ctrl-shift-b", action: "layout.toggle:panel" },
+  ];
+  const rows = grouped(list, { layout: "shprd" }).flatMap((g) => g.rows);
+  assert.equal(rows.length, 1, JSON.stringify(rows));
+  assert.deepEqual(rows[0].keys, ["Ctrl+Shift+B"]);
+  // A binding with no keys or no action is drawn, never thrown on.
+  assert.doesNotThrow(() => grouped([{ section: "global", keys: "", action: "" }], { layout: "shprd" }));
+  assert.doesNotThrow(() => keyText(undefined));
+  assert.equal(typeof nameOf(undefined), "string");
+});

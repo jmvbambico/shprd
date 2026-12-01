@@ -1248,6 +1248,9 @@ mod tests {
         let answered = snapshot(&state, NOW);
         assert!(answered.needs.is_empty(), "{:?}", answered.needs);
         assert!(answered.asks.is_empty(), "{:?}", answered.asks);
+        // `GET /api/asks` lists through the same function (S7), so it drops the
+        // card too and the two endpoints cannot disagree.
+        assert!(super::open_asks(&state, NOW).is_empty());
     }
 
     #[test]

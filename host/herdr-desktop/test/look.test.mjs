@@ -172,3 +172,21 @@ test("no mod calls another mod's command (AGENTS.md: it may not be the shown chi
     assert.doesNotMatch(code, /\brun\(\s*["'`]shprd-/, `${name}/main.js calls a shprd mod's command`);
   }
 });
+
+test("D8: the news cursor is kept across a lost service and a switch of repository", () => {
+  const view = new Toasts();
+  view.cursors = new Map();
+  view.dir = null;
+  view.since = null;
+  view.switchRepo("/state/a");
+  view.since = 40; // read up to 40 in repository a
+  view.forget(); // the service restarted: the board goes, the cursor stays
+  assert.equal(view.since, 40, "a restart keeps the cursor, so news written meanwhile is told");
+  view.switchRepo("/state/b");
+  assert.equal(view.since, null, "a repository never read starts at its own board");
+  view.since = 7;
+  view.switchRepo("/state/a");
+  assert.equal(view.since, 40, "back in a, the news since 40 is asked for again");
+  view.switchRepo("/state/b");
+  assert.equal(view.since, 7);
+});
