@@ -357,6 +357,17 @@ fn check_role(role: &ResolvedRole, table: &Table, problems: &mut Problems) {
     // A reviewer's fallback is one program (or `program/model`) as a picker
     // names it; a worker's old list is read as lines above.
     for fallback in &role.fallback.value {
+        // A `program/model` fallback is checked whole, as a pick is: a model
+        // the program cannot take fails here, not when the fallback is needed.
+        if fallback.contains('/')
+            && let Err(error) = AgentRef::parse(fallback, &table.specs)
+        {
+            problems.push(format!(
+                "role `{}` falls back to `{fallback}`: {error}",
+                role.id
+            ));
+            continue;
+        }
         let fallback = fallback.split('/').next().unwrap_or(fallback);
         if !table.specs.iter().any(|spec| spec.id == *fallback) {
             problems.push(format!(

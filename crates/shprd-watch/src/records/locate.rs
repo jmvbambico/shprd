@@ -129,7 +129,27 @@ fn each_file(dir: &Path, f: &mut impl FnMut(&Path)) {
 }
 
 /// The working directory a codex rollout's first `session_meta` line names.
+///
+/// The first line of a rollout never changes, so a read one is remembered by
+/// path: a pass over hundreds of rollouts opens only the ones it has not seen.
 fn codex_cwd(path: &Path) -> Option<PathBuf> {
+    static KNOWN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+    > = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Ok(map) = known.lock()
+        && let Some(cwd) = map.get(path)
+    {
+        return Some(cwd.clone());
+    }
+    let cwd = read_codex_cwd(path)?;
+    if let Ok(mut map) = known.lock() {
+        map.insert(path.to_path_buf(), cwd.clone());
+    }
+    Some(cwd)
+}
+
+fn read_codex_cwd(path: &Path) -> Option<PathBuf> {
     let file = std::fs::File::open(path).ok()?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
