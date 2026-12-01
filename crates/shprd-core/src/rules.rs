@@ -1967,6 +1967,21 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
             reviewer: request.reviewer.clone(),
         });
     }
+    // The review is of the commit the hand-in named when it was requested; a
+    // hand-in naming another commit now has not been reviewed.
+    if let (Some(reviewed), Some(handed)) = (
+        request.head.as_deref(),
+        attempt
+            .report
+            .as_ref()
+            .and_then(|report| report.commit.as_deref()),
+    ) && !crate::tick::same_commit(reviewed, handed)
+    {
+        return Err(RuleError::ReviewNotPassed {
+            task: task.id.clone(),
+            attempt: attempt.n,
+        });
+    }
     let verdict = attempt
         .gates
         .iter()

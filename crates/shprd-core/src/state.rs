@@ -459,6 +459,10 @@ pub struct ReviewRequest {
     /// Why this reviewer and not the first choice, when the engine moved the
     /// review on (out of quota); shown on the task's card.
     pub note: Option<String>,
+    /// The commit the attempt's hand-in named when the review was requested:
+    /// the commit the reviewer was asked about, so a landing can tell a review
+    /// of this work from a review of an older head.
+    pub head: Option<String>,
     /// The `seq` of the event that recorded this request.
     ///
     /// A restart records a second request for the same attempt, so the two are
@@ -894,10 +898,15 @@ impl RunState {
                 if let Some(entry) = self.tasks.get_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
+                    let head = current
+                        .report
+                        .as_ref()
+                        .and_then(|report| report.commit.clone());
                     current.reviews.push(ReviewRequest {
                         reviewer: reviewer.clone(),
                         degraded: *degraded,
                         note: note.clone(),
+                        head,
                         seq: event.seq,
                     });
                 }

@@ -586,25 +586,36 @@ fn label_pre_existing(
 /// Refuses a completed hand-in whose `--commit` is not the branch's `HEAD`.
 ///
 /// The review, the approval and the landing all judge the commit a hand-in
-/// names; one that is not the tip leaves the task held for good. Best effort:
-/// a worktree git cannot read leaves the judging to the later steps.
+/// names; one that is not the tip leaves the task held for good. It fails
+/// closed: a state, an attempt or a worktree this cannot read refuses the
+/// hand-in rather than letting an unchecked commit through.
 fn refuse_commit_not_head(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     let Some(commit) = args.commit.as_deref() else {
         return Ok(());
     };
-    let Ok(state) = ctx.state() else {
-        return Ok(());
-    };
-    let Some(attempt) = state
+    let state = ctx.state().map_err(|err| {
+        CliError::Invalid(anyhow!(
+            "cannot check --commit {commit} against the branch: the run state is unreadable ({err})"
+        ))
+    })?;
+    let attempt = state
         .tasks
         .get(&args.task)
         .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
-    else {
-        return Ok(());
-    };
-    let Ok(head) = shprd_git::git::Git::new(&attempt.worktree).head_sha() else {
-        return Ok(());
-    };
+        .ok_or_else(|| {
+            CliError::Invalid(anyhow!(
+                "cannot check --commit {commit}: {} attempt {} is not on record",
+                args.task,
+                args.attempt
+            ))
+        })?;
+    let head = shprd_git::git::Git::new(&attempt.worktree)
+        .head_sha()
+        .map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "cannot check --commit {commit}: the worktree's HEAD is unreadable ({err}); omit --commit if there is nothing to name"
+            ))
+        })?;
     if shprd_core::tick::same_commit(commit, &head) {
         return Ok(());
     }

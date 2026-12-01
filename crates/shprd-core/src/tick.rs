@@ -330,19 +330,14 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
     if state.finished {
         return Vec::new();
     }
-    let Some(run) = state.run.as_ref() else {
+    if state.run.is_none() {
         return Vec::new();
-    };
+    }
     // The branch a landing actually writes: a repository with no forge lands
     // inside the run's integration worktree, so that is the branch the policy
     // and the protected list are asked about. Asking about the base branch
     // instead would judge every local landing by `main` and turn `auto` into
     // `ask` for a branch nobody protects.
-    let target = if input.facts.local {
-        run.integration_branch.clone()
-    } else {
-        run.base_branch.clone()
-    };
     let max_running = input.config.tick.max_running.max(1);
     let mut running = running_count(state, input.facts, input.phases);
     let mut steps = Vec::new();
@@ -353,7 +348,7 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
             .get(id)
             .copied()
             .unwrap_or_else(|| Phase::of(task.status));
-        if let Some(step) = step_for(input, task, phase, &target, &mut running, max_running) {
+        if let Some(step) = step_for(input, task, phase, &mut running, max_running) {
             steps.push(step);
         }
     }
@@ -430,7 +425,6 @@ fn step_for(
     input: &Input<'_>,
     task: &Task,
     phase: Phase,
-    landing_target: &str,
     running: &mut u32,
     max_running: u32,
 ) -> Option<Step> {
@@ -520,10 +514,7 @@ fn step_for(
         });
     }
     if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
-        let policy = effective_policy(
-            input.config.land.policy_for(landing_target),
-            facts.protected.contains(&task.id),
-        );
+        let policy = land_policy(input.config, state, facts, task);
         let land = Step::Land {
             task: task.id.clone(),
             policy,
@@ -853,6 +844,48 @@ pub fn effective_policy(configured: MergePolicy, protected: bool) -> MergePolicy
     } else {
         configured
     }
+}
+
+/// The merge policy the land step applies to `task`, from the pass's [`Facts`].
+///
+/// The branch a landing writes is the run's integration branch when the
+/// repository has no forge (`facts.local`) and the base branch otherwise; the
+/// configured policy is asked about that branch, and a protected task is `ask`.
+/// The planner and the board's snapshot both call this with the same facts, so
+/// they cannot judge a task by different branches or protected lists.
+pub fn land_policy(
+    config: &crate::config::Config,
+    state: &RunState,
+    facts: &Facts,
+    task: &Task,
+) -> MergePolicy {
+    let target = state.run.as_ref().map(|run| {
+        if facts.local {
+            run.integration_branch.as_str()
+        } else {
+            run.base_branch.as_str()
+        }
+    });
+    let configured = match target {
+        Some(target) => config.land.policy_for(target),
+        None => config.land.policy_for(""),
+    };
+    effective_policy(configured, facts.protected.contains(&task.id))
+}
+
+/// Whether the land step holds `task` for the person's Accept, decided from the
+/// pass's facts: the one decision the planner and the board share.
+pub fn awaits_person_from(
+    config: &crate::config::Config,
+    state: &RunState,
+    facts: &Facts,
+    task: &Task,
+) -> bool {
+    awaits_person(
+        land_policy(config, state, facts, task),
+        task,
+        facts.prs.get(&task.id),
+    )
 }
 
 /// Whether the land step holds `task` for the person's Accept right now: the

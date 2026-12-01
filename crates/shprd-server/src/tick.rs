@@ -591,6 +591,9 @@ impl Worker {
         // is what makes a task read "Needs you" rather than "Working".
         let ladder = self.ladder_plan(&state);
         let phases = self.phases(&state, &facts, &ladder.retries);
+        if let Some(run) = state.run.as_ref() {
+            crate::snapshot::remember_facts(&run.run_id, &facts);
+        }
         let steps = tick::plan(&Input {
             state: &state,
             phases: &phases,
@@ -1744,7 +1747,6 @@ impl Worker {
         if self.local {
             return prs;
         }
-        let run_id = state.run.as_ref().map(|run| run.run_id.clone());
         for (id, task) in &state.tasks {
             if task.latest_attempt().is_none() {
                 continue;
@@ -1752,9 +1754,6 @@ impl Worker {
             if let Some(facts) = self.facts.pr(task, state) {
                 prs.insert(id.clone(), facts);
             }
-        }
-        if let Some(run_id) = run_id {
-            crate::snapshot::remember_forge_heads(&run_id, &prs);
         }
         prs
     }
