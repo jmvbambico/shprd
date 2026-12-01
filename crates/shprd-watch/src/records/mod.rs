@@ -471,12 +471,21 @@ pub(crate) fn each_json_line(
     path: &Path,
     mut f: impl FnMut(&serde_json::Value),
 ) -> Result<(), ReadError> {
-    let bytes = std::fs::read(path).map_err(|source| ReadError::Io {
+    use std::io::{BufRead, BufReader};
+    let io = |source| ReadError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    for line in bytes.split(|b| *b == b'\n') {
-        let Ok(text) = std::str::from_utf8(line) else {
+    };
+    // Streamed one line at a time: the whole record is never held in memory,
+    // so a 50 MB session costs a line's buffer, not 50 MB.
+    let mut reader = BufReader::with_capacity(64 * 1024, std::fs::File::open(path).map_err(io)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
         if text.trim().is_empty() {

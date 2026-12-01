@@ -67,7 +67,9 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
         .prepare(
             "SELECT m.id, m.data, m.time_created FROM message m \
              JOIN session s ON m.session_id = s.id \
-             WHERE s.directory = ?1 ORDER BY m.time_created, m.id",
+             WHERE s.id = (SELECT id FROM session WHERE directory = ?1 \
+                           ORDER BY time_updated DESC LIMIT 1) \
+             ORDER BY m.time_created, m.id",
         )
         .map_err(|e| ReadError::storage(db, e))?;
     let rows = messages
@@ -150,7 +152,9 @@ pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadErr
         .prepare(
             "SELECT m.id, m.data FROM message m \
              JOIN session s ON m.session_id = s.id \
-             WHERE s.directory = ?1 ORDER BY m.time_created, m.id",
+             WHERE s.id = (SELECT id FROM session WHERE directory = ?1 \
+                           ORDER BY time_updated DESC LIMIT 1) \
+             ORDER BY m.time_created, m.id",
         )
         .map_err(|e| ReadError::storage(db, e))?;
     let rows = messages
@@ -182,7 +186,7 @@ pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadErr
 /// The words of one message's parts, or empty when the table or row is absent.
 fn part_text(connection: &Connection, message_id: &str) -> String {
     let Ok(mut parts) =
-        connection.prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY id")
+        connection.prepare_cached("SELECT data FROM part WHERE message_id = ?1 ORDER BY id")
     else {
         return String::new();
     };
@@ -203,15 +207,29 @@ fn part_text(connection: &Connection, message_id: &str) -> String {
 
 /// Open `db` read-only, refusing to create or migrate anything.
 fn open_read_only(db: &Path) -> Result<Connection, ReadError> {
-    let uri = format!("file:{}?mode=ro&immutable=0", db.display());
-    Connection::open_with_flags(
+    // `%`, `?` and `#` in a path would end or garble the URI: escape them.
+    let escaped = db
+        .display()
+        .to_string()
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let uri = format!("file:{escaped}?mode=ro&immutable=0");
+    let io = |source: rusqlite::Error| ReadError::Io {
+        path: db.to_path_buf(),
+        source: std::io::Error::other(source),
+    };
+    let connection = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
-    .map_err(|source| ReadError::Io {
-        path: db.to_path_buf(),
-        source: std::io::Error::other(source),
-    })
+    .map_err(io)?;
+    // A writer holding the lock for a moment is waited out, not read as "no
+    // record".
+    connection
+        .busy_timeout(std::time::Duration::from_millis(250))
+        .map_err(io)?;
+    Ok(connection)
 }
 
 /// Fold one message row into `scan`: its activity time and any error it holds.

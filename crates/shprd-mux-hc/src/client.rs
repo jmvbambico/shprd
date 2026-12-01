@@ -928,14 +928,19 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
         // The child's stderr is its own log. Draining it keeps a chatty core
         // from blocking on a full pipe, and the tail goes to the log at debug.
         tokio::spawn(async move {
-            let mut sink = Vec::new();
-            let _ = stderr.read_to_end(&mut sink).await;
-            if !sink.is_empty() {
-                tracing::debug!(
-                    target: "shprd_mux_hc",
-                    "hc connect: {}",
-                    String::from_utf8_lossy(&sink)
-                );
+            // Line by line as it comes: a chatty core never grows one buffer
+            // for the life of the connection, and its words are logged when
+            // said, not only when it exits.
+            use tokio::io::AsyncBufReadExt as _;
+            let mut lines = tokio::io::BufReader::new(&mut stderr).split(b'\n');
+            while let Ok(Some(line)) = lines.next_segment().await {
+                if !line.is_empty() {
+                    tracing::debug!(
+                        target: "shprd_mux_hc",
+                        "hc connect: {}",
+                        String::from_utf8_lossy(&line[..line.len().min(4096)])
+                    );
+                }
             }
         });
     }
@@ -1167,7 +1172,18 @@ async fn read_loop(
                     // length, the event stream included, or the core stops
                     // sending on a long-lived connection (M7ef §2.6).
                     if let Ok(credit) = wire::credit_frame(stream, payload.len()) {
-                        let _ = outgoing.try_send(credit);
+                        // A full queue must not drop the credit (that wedges
+                        // the stream for good), nor block this reader (the
+                        // credit is what lets the core send again): queue it
+                        // from a task.
+                        if let Err(mpsc::error::TrySendError::Full(credit)) =
+                            outgoing.try_send(credit)
+                        {
+                            let outgoing = outgoing.clone();
+                            tokio::spawn(async move {
+                                let _ = outgoing.send(credit).await;
+                            });
+                        }
                     }
                 }
                 Incoming::Credit { .. } | Incoming::Close { .. } | Incoming::Other { .. } => {}
@@ -1226,9 +1242,19 @@ fn split_events(shared: &Arc<Shared>, buffer: &Mutex<Vec<u8>>, chunk: &[u8]) {
         return;
     };
     buffer.extend_from_slice(chunk);
-    while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
-        let line: Vec<u8> = buffer.drain(..=end).collect();
-        handle_line(shared, &line[..line.len() - 1]);
+    // One pass over the buffer, one drain at the end: a burst of lines is not
+    // rescanned and shifted once per line.
+    let mut start = 0;
+    while let Some(offset) = buffer[start..].iter().position(|byte| *byte == b'\n') {
+        let end = start + offset;
+        handle_line(shared, &buffer[start..end]);
+        start = end + 1;
+    }
+    buffer.drain(..start);
+    // A stream with no newline in a whole frame's worth is not events: drop it
+    // rather than grow without a bound.
+    if buffer.len() > crate::wire::MAX_FRAME {
+        buffer.clear();
     }
 }
 

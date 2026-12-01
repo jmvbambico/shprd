@@ -624,7 +624,19 @@ fn detect_all_with(
             .collect();
         handles
             .into_iter()
-            .filter_map(|handle| handle.join().ok())
+            .zip(specs)
+            .map(|(handle, spec)| {
+                // A probe that panicked stays on the roster, saying so, rather
+                // than vanishing from it without a word.
+                handle.join().unwrap_or_else(|_| Detection {
+                    id: spec.id.clone(),
+                    name: spec.name.clone(),
+                    vendor: spec.vendor,
+                    binary: None,
+                    version: None,
+                    signin: SignIn::Unknown("the detection probe crashed".to_owned()),
+                })
+            })
             .collect()
     })
 }

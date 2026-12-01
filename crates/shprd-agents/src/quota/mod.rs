@@ -284,9 +284,19 @@ pub(crate) fn iso_to_ms(s: &str) -> Option<u64> {
         Some(i) => {
             let off = &rest[i..];
             let sign = if off.starts_with('-') { -1 } else { 1 };
-            let mut it = off.trim_start_matches(&['Z', '+', '-'][..]).split(':');
-            let oh: i64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let om: i64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let digits = off.trim_start_matches(&['Z', '+', '-'][..]);
+            // `+0530` has no colon: its first two digits are the hours.
+            let (oh, om): (i64, i64) = match digits.split_once(':') {
+                Some((h, m)) => (h.parse().ok()?, m.parse().ok()?),
+                None if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) => {
+                    (digits[..2].parse().ok()?, digits[2..].parse().ok()?)
+                }
+                None if digits.is_empty() => (0, 0),
+                None => (digits.parse().ok()?, 0),
+            };
+            if oh > 23 || om > 59 {
+                return None;
+            }
             (&rest[..i], sign * (oh * 60 + om))
         }
         None => (rest, 0),
@@ -298,9 +308,16 @@ pub(crate) fn iso_to_ms(s: &str) -> Option<u64> {
     if !(sec.is_finite() && sec >= 0.0) {
         return None;
     }
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || sec >= 61.0 {
+        return None;
+    }
     let millis = h * 3_600_000 + mi * 60_000 + (sec * 1000.0).round() as u64;
-    let days = days_from_civil(y, mo, da);
-    let total = days * 86_400_000 + i64::try_from(millis).ok()? - offset_min * 60_000;
+    // Checked: a parsed year can be anything.
+    let days = days_from_civil(y.clamp(-9999, 99_999), mo, da);
+    let total = days
+        .checked_mul(86_400_000)?
+        .checked_add(i64::try_from(millis).ok()?)?
+        .checked_sub(offset_min * 60_000)?;
     if total < 0 {
         return None;
     }
@@ -327,6 +344,12 @@ pub(crate) fn state_from_windows(windows: &[Window]) -> QuotaState {
 #[must_use]
 pub fn probe(agent: &str, ctx: &ProbeContext) -> QuotaReport {
     let store = cache::Cache::new(&ctx.home);
+    // `claude-code` is the same quota as `claude` and the probe's reports are
+    // stored under `claude`: look it up there, or it never hits.
+    let agent = match agent.trim().to_ascii_lowercase().as_str() {
+        "claude-code" => "claude",
+        _ => agent,
+    };
     if let Some(fresh) = store.fresh(agent, ctx.now_ms) {
         return fresh;
     }

@@ -213,6 +213,12 @@ const PLACE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long [`Host::spawn`] waits between two attempts to name its tab.
 const PLACE_POLL: Duration = Duration::from_millis(100);
 
+/// The wait before try number `attempt` (from 0): 100, 200, 400, then 800 ms, so
+/// a window slow to draw is asked a handful of times, not every 100 ms.
+fn place_wait(attempt: u32) -> Duration {
+    PLACE_POLL * (1 << attempt.min(3))
+}
+
 /// How many times a compare-and-set write is retried after a `conflict`.
 const DOC_RETRIES: usize = 5;
 
@@ -990,6 +996,7 @@ impl HcHost {
             return;
         }
         let started = std::time::Instant::now();
+        let mut attempt = 0u32;
         loop {
             if self
                 .inner
@@ -1003,7 +1010,8 @@ impl HcHost {
                 tracing::debug!(label, title, "the window never showed the spawned tab");
                 return;
             }
-            std::thread::sleep(PLACE_POLL);
+            std::thread::sleep(place_wait(attempt));
+            attempt += 1;
         }
     }
 
@@ -1248,6 +1256,7 @@ impl Host for HcHost {
         }
         // The window draws a placed terminal a moment after it starts.
         let started = std::time::Instant::now();
+        let mut attempt = 0u32;
         let target = loop {
             self.refresh_layout()?;
             if let Some(target) = self.pane_of(pane.as_str()) {
@@ -1256,7 +1265,8 @@ impl Host for HcHost {
             if started.elapsed() >= PLACE_TIMEOUT {
                 return Err(MuxError::not_found("pane", pane.as_str()));
             }
-            std::thread::sleep(PLACE_POLL);
+            std::thread::sleep(place_wait(attempt));
+            attempt += 1;
         };
         let props = json!({"space": chat_space, "terminal": pane.as_str()}).to_string();
         let made = self.window_call(
@@ -1500,6 +1510,7 @@ impl Host for HcHost {
         // The window's layout is written after the pane exists, so the new
         // pane's terminal is read back rather than guessed.
         let started = std::time::Instant::now();
+        let mut attempt = 0u32;
         loop {
             self.refresh_layout()?;
             if let Some(address) = terminal_of_pane(&self.layout(), &made) {
@@ -1508,7 +1519,8 @@ impl Host for HcHost {
             if started.elapsed() >= PLACE_TIMEOUT {
                 return Ok(PaneId::new(made));
             }
-            std::thread::sleep(PLACE_POLL);
+            std::thread::sleep(place_wait(attempt));
+            attempt += 1;
         }
     }
 
