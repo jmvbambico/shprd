@@ -18,7 +18,7 @@
 // Shared: the source is `mods/lib/board.js`; `bin/sync-shared` copies it into
 // every mod folder as `lib/board.js`. Edit the source, never a copy.
 
-import { NEED, STATUS, STATUS_ORDER, statusColor, status as statusOf } from "./tokens.js";
+import { NEED, STATUS, STATUS_ORDER, isOver, statusColor, status as statusOf } from "./tokens.js";
 
 /** How many characters a row's second line may hold (Shepherdr `LINE_MAX`). */
 export const LINE_MAX = 40;
@@ -82,9 +82,20 @@ export function handedInLine(task) {
   return (latest?.reviews ?? []).length > 0 && !reviewed ? "In review" : "Running its gates";
 }
 
+export { isOver };
+
 /** Whether a task still wants drawing: a dropped task is history, not work. */
 export function isLive(task) {
   return task?.status !== "dropped";
+}
+
+/**
+ * The word on a task's review button, on its row and in its thread head alike:
+ * "Accept" when the task waits on the person, else "Review".
+ */
+export function rowVerb(task) {
+  const word = task?.derived?.status;
+  return word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
 }
 
 /**
@@ -719,7 +730,7 @@ export function rowActions(task, state = null) {
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
     // A task that waits on the person's approval reads Accept: the button opens the same
     // accept card, which is where Accept lands it. Other ready rows keep Review.
-    const label = word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
+    const label = rowVerb(task);
     return [{ id: "review", label, action: null }, ...(word === "needs_you" ? drop : [])];
   }
   if (handedIn) return [];

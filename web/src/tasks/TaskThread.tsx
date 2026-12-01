@@ -16,7 +16,7 @@ import { useEffect, useState } from "react";
 import type { ApiClient } from "../api/client";
 import type { TaskChangesDto } from "../gen";
 import { PR_WORDS, canReview, openUrl, prSize, reportLine, taskPr, threadViews, type ThreadView } from "./accept";
-import { look, progressOf, ref, taskById } from "./board";
+import { look, progressOf, ref, rowVerb, taskById } from "./board";
 import { ChatView } from "../agent/ChatView";
 import { cards, forTask } from "./asks";
 import { Glyph } from "./Glyph";
@@ -66,7 +66,7 @@ export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThre
           <span className="grow" />
           {task && canReview(task) ? (
             <button type="button" className="primary-button" onClick={() => onReview(task.id)}>
-              Review
+              {rowVerb(task)}
             </button>
           ) : null}
         </div>
