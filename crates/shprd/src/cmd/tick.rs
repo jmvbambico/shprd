@@ -207,14 +207,12 @@ pub(crate) fn worker_with_hub(
     let fallback: Option<shprd_server::FallbackSourceArc> = if record_only() {
         None
     } else {
-        ctx.state()
-            .ok()
-            .and_then(|state| state.run.map(|run| run.run_id))
-            .map(|run| {
-                std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(
-                    &repo, home, &run,
-                )) as shprd_server::FallbackSourceArc
-            })
+        // The run is read on each call, not now, so a run that starts after the
+        // service does gets its own ladder and briefs directory.
+        Some(
+            std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(&repo, home))
+                as shprd_server::FallbackSourceArc,
+        )
     };
     // The news' delivery: the coordinator's pane, through the host adapter. A
     // record-only pass has no tabs to type into, so it is not wired there.

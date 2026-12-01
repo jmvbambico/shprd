@@ -329,11 +329,33 @@ pub fn create(
 /// nothing and its worker would see shprd's own state as an untracked change.
 /// Being idempotent, it is safe to call on every pass.
 pub fn ensure_state_excluded(worktree: &Path) -> Result<(), WorktreeError> {
-    let git = Git::new(worktree);
-    let listed = git.run(&["rev-parse", "--git-path", "info/exclude"])?;
-    // git may print the path relative to the worktree or absolute; joining
-    // keeps both readings.
-    let path = worktree.join(listed.trim());
+    // The exclude file's place is fixed for a worktree's life, so git is asked
+    // once, not on every pass.
+    static PATHS: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+    let known = PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(dir, _)| dir == worktree)
+        .map(|(_, path)| path.clone())
+        // A worktree made anew at the same place may keep its admin files elsewhere.
+        .filter(|path| path.parent().is_some_and(Path::is_dir));
+    let path = match known {
+        Some(path) => path,
+        None => {
+            let git = Git::new(worktree);
+            let listed = git.run(&["rev-parse", "--git-path", "info/exclude"])?;
+            // git may print the path relative to the worktree or absolute;
+            // joining keeps both readings.
+            let path = worktree.join(listed.trim());
+            let mut paths = PATHS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            paths.retain(|(dir, _)| dir != worktree);
+            paths.push((worktree.to_path_buf(), path.clone()));
+            path
+        }
+    };
     let current = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
