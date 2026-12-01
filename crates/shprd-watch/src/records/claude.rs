@@ -211,7 +211,7 @@ fn parse_reset(text: &str, at_ms: u64) -> Option<u64> {
     let day: u32 = tokens.get(1)?.trim_end_matches(',').parse().ok()?;
     let ms = zoned_ms(zone, year, month, day, hour, minute)?;
     // The text has no year: a January reset read from a December record is next year's.
-    if ms + 180 * 86_400_000 < at_ms {
+    if ms + 86_400_000 < at_ms {
         return zoned_ms(zone, year + 1, month, day, hour, minute);
     }
     Some(ms)
@@ -410,9 +410,10 @@ mod tests {
         let at = 1_793_082_600_000;
         let text = "You've hit your weekly limit · resets Oct 27 at 12pm (Asia/Saigon)";
         assert_eq!(parse_reset(text, at), Some(1_793_077_200_000));
+        // A date a week before the record has no year in the text: next year's.
         assert_eq!(
             parse_reset("resets Oct 20 at 6pm (Asia/Saigon)", at),
-            Some(1_792_494_000_000)
+            Some(1_824_030_000_000)
         );
         assert_eq!(parse_reset("resets someday at 9:15am (UTC)", at), None);
         // Clock only: the next 1:30am in Saigon after the record (06:30 UTC = 13:30 there).
@@ -424,6 +425,12 @@ mod tests {
         let dec = 1_798_545_600_000; // 2026-12-29T12:00Z
         assert_eq!(
             parse_reset("resets Jan 2 at 9am (UTC)", dec),
+            Some(1_798_880_400_000)
+        );
+        // March record, January reset (under 180 days back): still next year.
+        let mar = 1_773_576_000_000; // 2026-03-15T12:00Z
+        assert_eq!(
+            parse_reset("resets Jan 2 at 9am (UTC)", mar),
             Some(1_798_880_400_000)
         );
         assert_eq!(parse_reset("resets İ 2 at 9am (UTC)", dec), None);
