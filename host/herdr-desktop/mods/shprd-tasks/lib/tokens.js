@@ -127,6 +127,17 @@ export function tone(settings) {
  * Agents, Spaces) so they cannot drift: done and landed green, working sky blue,
  * failed red, waiting amber. Queued and to do have none and stay grey.
  */
+/**
+ * Whether a task is over: the service's words are `integrated` and `dropped`
+ * (`status`), and the derived words `done` and `dropped` say the same. The one
+ * rule every pane asks; `landed` and `cancelled` are older names kept so a
+ * snapshot from an older service still reads right.
+ */
+export function isOver(task) {
+  const over = ["integrated", "dropped", "landed", "done", "cancelled"];
+  return over.includes(task?.status) || over.includes(task?.derived?.status);
+}
+
 export function statusColors(settings) {
   return {
     done: green(settings),

@@ -233,3 +233,26 @@ test("a served space whose Herdr space was closed binds to the same folder's new
   assert.equal(rebindSpaces(served.spaces, []).at(0).herdr_id, "sp1201", "no Herdr list, nothing to bind to");
   assert.equal(rebindSpaces(served.spaces, [{ id: "sp1201", folder: "/p/other" }]).at(0).herdr_id, "sp1201", "a live space is left alone");
 });
+
+test("SHP-105: a bare-id task tab shows its task's state (D5)", async () => {
+  const { tabState } = await import("../mods/lib/tabstrip.js");
+  const state = { tasks: [{ id: "SHP-12", status: "passed", derived: { status: "needs_you" } }] };
+  const got = tabState({ id: "t1", name: "SHP-12" }, [], state);
+  assert.equal(got.status, "needs_you");
+  assert.equal(got.from, "shprd");
+});
+
+test("SHP-105: one isOver rule, and one verb for row and head (D49, D48)", async () => {
+  const { isOver } = await import("../mods/lib/tokens.js");
+  const { rowVerb } = await import("../mods/lib/board.js");
+  assert.equal(isOver({ status: "integrated" }), true);
+  assert.equal(isOver({ status: "passed", derived: { status: "done" } }), true);
+  assert.equal(isOver({ status: "working" }), false);
+  assert.equal(rowVerb({ derived: { status: "needs_you" } }), "Accept");
+  assert.equal(rowVerb({ derived: { status: "ready" } }), "Review");
+});
+
+test("SHP-105: a served pick in the herdr form highlights the served row (D6)", () => {
+  const state = { spaces: [{ id: "sp-1", herdr_id: "h1", folder: "/r" }] };
+  assert.equal(resolveSpace(state, "herdr:h1", [{ id: "h1", active: true, folder: "/r" }]), "sp-1");
+});

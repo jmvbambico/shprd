@@ -28,7 +28,7 @@
 // every mod folder that imports it. Edit the source, never a copy.
 
 import { forYou, newestDecision } from "./board.js";
-import { desktopWords, roleRename, waitLabel } from "./tokens.js";
+import { desktopWords, isOver, roleRename, waitLabel } from "./tokens.js";
 
 /** How many toasts are on screen at once (`core/toasts.js:11`). */
 export const SHOWN = 3;
@@ -102,7 +102,7 @@ export function passId(at) {
  */
 function finished(state, taskId) {
   const task = (state?.tasks ?? []).find((entry) => entry?.id === taskId);
-  return task?.status === "integrated" || task?.status === "dropped";
+  return isOver(task);
 }
 
 /**
