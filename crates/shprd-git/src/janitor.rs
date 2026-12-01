@@ -739,9 +739,18 @@ pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
 /// True when the worktree at `path` has an uncommitted change to a tracked file.
 /// A folder that is gone has none.
 fn tracked_dirty(path: &Path) -> Result<bool, String> {
-    // No `.git` entry: a removal that stopped half-way, or a folder git never
+    // No usable `.git`: a removal that stopped half-way (the gitfile is left
+    // pointing at an admin folder git already deleted), or a folder git never
     // owned. Git cannot say what it holds, and nothing tracked is left to lose.
-    if !path.join(".git").exists() {
+    let dot_git = path.join(".git");
+    let usable = match std::fs::read_to_string(&dot_git) {
+        Ok(text) => text
+            .trim()
+            .strip_prefix("gitdir:")
+            .is_some_and(|dir| Path::new(dir.trim()).exists()),
+        Err(_) => dot_git.is_dir(),
+    };
+    if !usable {
         return Ok(false);
     }
     Git::new(path)
