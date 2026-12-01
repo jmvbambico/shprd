@@ -352,6 +352,7 @@ impl Fixture {
                 reviewer: "c1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         };
         let line = match serde_json::to_string(&event) {
