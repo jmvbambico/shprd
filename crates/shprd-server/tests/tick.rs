@@ -3114,6 +3114,7 @@ fn a_reviewer_that_ended_without_a_verdict_is_a_card_at_once_and_not_a_loop() {
             reviewer: String::from("pi"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     worker.watch_reviews(now);
