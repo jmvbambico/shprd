@@ -2224,8 +2224,7 @@ pub fn switch_exhausted(
     ctx: &Ctx,
     home: &Path,
 ) -> Vec<shprd_core::review::ReviewSwitch> {
-    use shprd_core::review::ReviewSwitch;
-    let mut out = Vec::new();
+    let out = Vec::new();
     let Ok(state) = ctx.state() else {
         return out;
     };
@@ -2245,6 +2244,22 @@ pub fn switch_exhausted(
     let Ok(env) = ReviewEnv::build(ctx, Some(home)) else {
         return out;
     };
+    switch_exhausted_in(mux, ctx, home, &env, &state, waiting, now_ms)
+}
+
+/// The body of [`switch_exhausted`] over an already built environment and the
+/// reviews it found waiting.
+fn switch_exhausted_in(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    home: &Path,
+    env: &ReviewEnv<'_>,
+    state: &shprd_core::state::RunState,
+    waiting: Vec<(String, u32, String)>,
+    now_ms: u64,
+) -> Vec<shprd_core::review::ReviewSwitch> {
+    use shprd_core::review::ReviewSwitch;
+    let mut out = Vec::new();
     for (task, attempt, reviewer) in waiting {
         // A verdict on its way is not a reviewer to move.
         let findings = findings_path(&env.reviews_dir, &env.spawn.run, &task, attempt);
@@ -5053,6 +5068,108 @@ project_dirs = []
             marker.contains("the engine wrote findings.json"),
             "{marker}"
         );
+    }
+
+    /// A task with a pi review requested, optionally with its stuck card raised.
+    fn pi_review_waiting(scratch: &Scratch, ctx: &Ctx, stuck: bool) {
+        scratch.reported(ctx);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "pi".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        if stuck {
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: shprd_core::review::stuck_ask(1, 1),
+                ask_kind: shprd_core::ask::AskKind::Question,
+                text: "not finished after 30 minutes".to_string(),
+                options: shprd_core::review::stuck_options(),
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+
+    const FENCED_CLEAN: &str = "Done.\n```json\n[]\n```";
+
+    #[test]
+    fn a_verdict_said_after_the_stuck_card_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        let state = ctx.state().unwrap();
+        assert!(shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        let out = switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_stuck_review_with_no_verdict_yet_collects_nothing() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, "still reading the diff");
+        let state = ctx.state().unwrap();
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn a_verdict_said_while_the_review_is_merely_pending_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, false);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        // The reviewer's tab is recorded, and the host no longer has it.
+        let record = tab_record_path(&env.spawn.briefs_dir, "t1", "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        write_file(&record, "gone-tab\n").unwrap();
+        let state = ctx.state().unwrap();
+        assert!(!shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
     }
 
     #[test]
