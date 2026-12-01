@@ -7,4 +7,4 @@
  * the service derives it from the fold and hands it to the client beside the
  * stored [`TaskStatusDto`], so a card and the CLI's `status` never disagree.
  */
-export type DerivedStatusDto = "to_do" | "scheduled" | "queued" | "working" | "needs_you" | "ready" | "merging" | "done";
+export type DerivedStatusDto = "to_do" | "scheduled" | "queued" | "working" | "needs_you" | "ready" | "merging" | "done" | "unknown";

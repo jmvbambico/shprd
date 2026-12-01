@@ -109,9 +109,39 @@ impl Panel for Chat {
 
 /// What waits on the person and only on them: answer asks, decision cards and
 /// Accept, with the protected-path flag where Accept would land it.
-pub struct NeedsYou;
+pub struct NeedsYou {
+    scroll: std::cell::Cell<u16>,
+}
+
+impl NeedsYou {
+    /// The panel, at its top.
+    pub fn new() -> Self {
+        Self {
+            scroll: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Default for NeedsYou {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Panel for NeedsYou {
+    fn key(&mut self, key: KeyEvent, _view: &View) -> Keyed {
+        use crossterm::event::KeyCode;
+        let at = self.scroll.get();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.scroll.set(at.saturating_add(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll.set(at.saturating_sub(1)),
+            KeyCode::PageDown => self.scroll.set(at.saturating_add(10)),
+            KeyCode::PageUp => self.scroll.set(at.saturating_sub(10)),
+            _ => return Keyed::default(),
+        }
+        Keyed::handled()
+    }
+
     fn title(&self) -> &'static str {
         "Needs you"
     }
@@ -186,10 +216,18 @@ impl Panel for NeedsYou {
                 dim,
             )));
         }
+        let block = Block::default().borders(Borders::ALL).title("Needs you");
+        // The scroll stops where the last row meets the bottom edge.
+        let wide = usize::from(block.inner(area).width).max(1);
+        let total: usize = lines.iter().map(|l| l.width().div_ceil(wide).max(1)).sum();
+        let room = usize::from(block.inner(area).height);
+        let max = u16::try_from(total.saturating_sub(room)).unwrap_or(u16::MAX);
+        self.scroll.set(self.scroll.get().min(max));
         frame.render_widget(
             Paragraph::new(lines)
-                .block(Block::default().borders(Borders::ALL).title("Needs you"))
-                .wrap(Wrap { trim: true }),
+                .block(block)
+                .wrap(Wrap { trim: true })
+                .scroll((self.scroll.get(), 0)),
             area,
         );
     }
@@ -201,6 +239,7 @@ fn kind(kind: AskKindDto) -> &'static str {
         AskKindDto::Question => "question",
         AskKindDto::Permission => "permission",
         AskKindDto::Plan => "plan",
+        AskKindDto::Unknown => "request",
     }
 }
 
@@ -224,7 +263,7 @@ pub fn registry() -> Vec<Box<dyn Panel>> {
     vec![
         Box::new(crate::tasks::TasksPanel::new()),
         Box::new(Chat),
-        Box::new(NeedsYou),
+        Box::new(NeedsYou::new()),
         Box::new(Settings),
     ]
 }

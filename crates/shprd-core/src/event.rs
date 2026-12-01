@@ -666,6 +666,12 @@ pub enum EventKind {
         /// instead". Empty for an ordinary review.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The commit the reviewer's diff ends at: the branch was resolved to
+        /// this commit once and the packet's diff was taken up to it, so a
+        /// landing can tell a review of this work from one of an older head.
+        /// Absent on requests recorded before it was kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
     },
     /// Review is off for this repository, so a hand-in that passed its own
     /// checks passes on them alone.
@@ -756,6 +762,15 @@ pub enum EventKind {
         rule: String,
         /// Why it was overridden.
         reason: String,
+        /// The attempt whose failure the person was asked about, when the
+        /// override answers a card that names one (`review-out-<n>`): it then
+        /// accepts that attempt's failure and no later one's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        /// The failed gate the person was asked about, when known: the override
+        /// accepts that gate's failure and no other's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<String>,
     },
     /// A resource was created, archived or removed.
     Resource {
@@ -828,6 +843,15 @@ pub enum EventKind {
         url: String,
         /// The branch the pull request proposes to merge.
         head: String,
+    },
+    /// A task's pull request was closed on the forge without merging (its CI
+    /// failed, or it clashed with what landed), so the task has no open pull
+    /// request: the next landing opens a fresh one for the current head.
+    TaskPrClosed {
+        /// The task.
+        task: TaskId,
+        /// The forge's number for the closed pull request.
+        number: u64,
     },
     /// A human approved a task's pull request in shprd itself.
     ///
@@ -1040,6 +1064,7 @@ impl EventKind {
             | Self::HandedOff { task, .. }
             | Self::Override { task, .. }
             | Self::TaskPrOpened { task, .. }
+            | Self::TaskPrClosed { task, .. }
             | Self::TaskApproved { task, .. }
             | Self::TaskLanded { task, .. }
             | Self::Nudged { task, .. }
@@ -1250,6 +1275,7 @@ mod tests {
                 reviewer: "codex".to_string(),
                 degraded: true,
                 note: None,
+                head: None,
             },
             EventKind::Dry {
                 agent: "codex".to_string(),
@@ -1274,6 +1300,8 @@ mod tests {
                 task: "M1.1".to_string(),
                 rule: "no_main_push".to_string(),
                 reason: "release branch".to_string(),
+                attempt: None,
+                gate: None,
             },
             EventKind::Resource {
                 action: ResourceAction::Created,

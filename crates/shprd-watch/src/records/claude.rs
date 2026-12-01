@@ -13,8 +13,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify, each_json_line, parse_rfc3339_ms,
-    truncate, utc_year, zoned_ms,
+    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify, cut_incremental, each_json_line,
+    parse_rfc3339_ms, truncate, utc_year, zoned_ms,
 };
 
 /// Scan one Claude session record for errors and usage.
@@ -65,16 +65,14 @@ pub fn scan_claude(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
 /// shprd's carry-on) starts the count again. Sidechain lines are the agent's
 /// own helpers, not its conversation, so they are ignored.
 pub fn cut_claude(path: &Path) -> Result<Option<Cut>, ReadError> {
-    let mut cut: Option<Cut> = None;
-    let mut tries = 0u32;
-    each_json_line(path, |line| {
+    cut_incremental(path, |line, cut, tries| {
         if line.get("isSidechain").and_then(|v| v.as_bool()) == Some(true) {
             return;
         }
         match line.get("type").and_then(|v| v.as_str()) {
             Some("assistant") => {
                 if line.get("isApiErrorMessage").and_then(|v| v.as_bool()) == Some(true) {
-                    tries = tries.saturating_add(1);
+                    *tries = tries.saturating_add(1);
                     let error = text_of(line.get("error"));
                     let api_error = text_of(line.get("apiError"));
                     let text = message_text(line);
@@ -93,34 +91,30 @@ pub fn cut_claude(path: &Path) -> Result<Option<Cut>, ReadError> {
                                 .map(|at| format!("claude-{at}"))
                         })
                         .unwrap_or_else(|| format!("claude-{at}"));
-                    cut = Some(Cut {
+                    *cut = Some(Cut {
                         id,
                         kind: classify(&format!("{error} {api_error} {text}")),
                         message: truncated_message(&text, &error, &api_error),
                         at_ms: at,
                         resets_at_ms: parse_reset(&text, at),
-                        tries,
+                        tries: *tries,
                     });
                 } else {
-                    cut = None;
+                    *cut = None;
                 }
             }
             Some("user") => {
                 let Some(words) = user_text(line) else {
                     return;
                 };
-                cut = None;
+                *cut = None;
                 if !words.contains(NUDGE_MARK) {
-                    tries = 0;
+                    *tries = 0;
                 }
             }
             _ => {}
         }
-    })?;
-    if let Some(cut) = &mut cut {
-        cut.tries = cut.tries.max(1);
-    }
-    Ok(cut)
+    })
 }
 
 /// What a person wrote in a `user` line, or `None` when it is a tool result.

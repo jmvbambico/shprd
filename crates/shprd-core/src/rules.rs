@@ -14,7 +14,10 @@ use crate::event::{
 };
 use crate::gate::REVIEW_GATE;
 use crate::scope::{self, ScopeError};
-use crate::state::{AgentInfo, ResourceStatus, ReviewRequest, RunState, Task, TaskStatus};
+use crate::state::{
+    AgentInfo, GateResult, OverrideRecord, ResourceStatus, ReviewRequest, RunState, Task,
+    TaskStatus,
+};
 
 /// Why an event was refused.
 #[derive(Debug, Error)]
@@ -319,6 +322,31 @@ pub enum RuleError {
     /// The attempt's newest review gate did not pass.
     #[error("task {task:?} attempt {attempt} has no passed review gate")]
     ReviewNotPassed {
+        /// The task.
+        task: TaskId,
+        /// The attempt that was reviewed.
+        attempt: u32,
+    },
+    /// The task's branch is not at the commit its review saw: commits made
+    /// after the review were never reviewed.
+    #[error(
+        "task {task:?} has commits after its review: it was reviewed at {} and its branch is at {}; it has to be handed in and reviewed again",
+        crate::tick::short(reviewed),
+        crate::tick::short(head)
+    )]
+    MovedAfterReview {
+        /// The task.
+        task: TaskId,
+        /// The commit the review saw.
+        reviewed: String,
+        /// The commit the landing would push.
+        head: String,
+    },
+    /// The review on record does not say which commit it saw.
+    #[error(
+        "task {task:?} attempt {attempt}'s review does not name the commit it saw; review it again"
+    )]
+    ReviewedHeadUnknown {
         /// The task.
         task: TaskId,
         /// The attempt that was reviewed.
@@ -981,9 +1009,9 @@ fn check_with(
                 Err(RuleError::UnknownNeed { seq: *need })
             }
         }
-        EventKind::Override { task, rule, reason } => {
-            check_override(state, actor, task, rule, reason, provenance)
-        }
+        EventKind::Override {
+            task, rule, reason, ..
+        } => check_override(state, actor, task, rule, reason, provenance),
         EventKind::Resource {
             action,
             kind,
@@ -1010,6 +1038,9 @@ fn check_with(
             }
             check_not_dropped(state, task, provenance)
         }
+        // Closing is a fact the forge already holds: it is recorded even for a
+        // task a person has since dropped.
+        EventKind::TaskPrClosed { .. } => Ok(()),
         EventKind::TaskApproved {
             task,
             number,
@@ -1978,15 +2009,32 @@ fn check_review_requested(
 /// land. A failed task is `Failed` rather than `Passed`, so the acceptance is
 /// also what lets a landing look at the work at all.
 pub fn accepted_after_failure(task: &Task) -> bool {
-    let Some(failed) = task
-        .latest_attempt()
-        .and_then(|attempt| attempt.gates.iter().rfind(|gate| !gate.passed))
-    else {
+    let Some(attempt) = task.latest_attempt() else {
+        return false;
+    };
+    let Some(failed) = attempt.gates.iter().rfind(|gate| !gate.passed) else {
         return false;
     };
     task.overrides
         .iter()
-        .any(|record| record.rule == INTEGRATE_AFTER_FAILED_GATE && record.seq > failed.seq)
+        .any(|record| override_answers(record, attempt.n, failed))
+}
+
+/// Whether `record` accepts the failure of gate `failed` on attempt `attempt`.
+///
+/// It is an `integrate_after_failed_gate` override recorded after that failure
+/// (a failure after the decision was never decided on), and, where it names the
+/// attempt and the gate the person was asked about (a `review-out-<n>` card's
+/// answer does), those are this attempt and this gate: a card about an earlier
+/// attempt answered after a later attempt failed accepts nothing.
+fn override_answers(record: &OverrideRecord, attempt: u32, failed: &GateResult) -> bool {
+    record.rule == INTEGRATE_AFTER_FAILED_GATE
+        && record.seq > failed.seq
+        && record.attempt.is_none_or(|n| n == attempt)
+        && record
+            .gate
+            .as_deref()
+            .is_none_or(|gate| gate == failed.gate)
 }
 
 /// Rules for integrating a passed task: a failed gate needs a later override.
@@ -1999,18 +2047,16 @@ fn check_integrated(state: &RunState, task: &str, provenance: Provenance) -> Res
             found: found.status,
         });
     }
-    let failed = match found.attempts.last() {
-        Some(current) => current.gates.iter().rfind(|gate| !gate.passed),
-        None => None,
+    let Some(current) = found.attempts.last() else {
+        return Ok(());
     };
-    let failed = match failed {
-        Some(gate) => gate,
-        None => return Ok(()),
+    let Some(failed) = current.gates.iter().rfind(|gate| !gate.passed) else {
+        return Ok(());
     };
     let overridden = found
         .overrides
         .iter()
-        .any(|record| record.rule == INTEGRATE_AFTER_FAILED_GATE && record.seq > failed.seq);
+        .any(|record| override_answers(record, current.n, failed));
     if overridden {
         Ok(())
     } else {
@@ -2131,6 +2177,85 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
             attempt: attempt.n,
         }),
     }
+}
+
+/// The commit `task`'s latest attempt was judged at.
+///
+/// That is the commit the latest review request's diff ended at
+/// ([`ReviewRequest::head`]); with no review requested (review is off) it is
+/// the commit the hand-in named, since its checks are what passed it.
+pub fn reviewed_head(task: &Task) -> Option<&str> {
+    let attempt = task.latest_attempt()?;
+    match attempt.reviews.last() {
+        Some(request) => request.head.as_deref(),
+        None => attempt
+            .report
+            .as_ref()
+            .and_then(|report| report.commit.as_deref()),
+    }
+}
+
+/// Whether `task` may land at `head`: the one decision behind "approved and may
+/// land".
+///
+/// `head` is the commit the landing would push, which is the task branch's tip:
+/// a landing reads the worktree's `HEAD`, force-pushes it to the task branch and
+/// merges only once the pull request's head equals it (`shprd_git::land::land`).
+/// A pull request still at an older head (one left open from an earlier
+/// attempt, or a push that has not happened yet) is overwritten by that push,
+/// so the forge's head is never what lands and is not asked here; that is what
+/// keeps this decision free of a forge read that may be unknown (after a
+/// restart, or with the forge down).
+///
+/// It is [`ready_to_land`] plus the pin that makes the review mean something:
+/// the commit the reviewer's diff ended at ([`reviewed_head`]) must be `head`.
+/// Commits made after the review were never reviewed, whether the task passed
+/// or a person accepted its failure. The planner, the board, the land step,
+/// Accept and the `approve` and `land` verbs all ask this, each with the tip it
+/// read.
+pub fn may_land(task: &Task, head: &str) -> Result<(), RuleError> {
+    ready_to_land(task)?;
+    let Some(attempt) = task.latest_attempt() else {
+        return Err(RuleError::NoAttempt {
+            task: task.id.clone(),
+        });
+    };
+    match reviewed_head(task) {
+        Some(reviewed) if crate::tick::same_commit(reviewed, head) => Ok(()),
+        Some(reviewed) => Err(RuleError::MovedAfterReview {
+            task: task.id.clone(),
+            reviewed: reviewed.to_string(),
+            head: head.to_string(),
+        }),
+        // Review is off and the hand-in named no commit: nothing was judged at a
+        // commit, so there is nothing for the tip to differ from.
+        None if attempt.reviews.is_empty() => Ok(()),
+        // A review recorded before its head was kept, of a hand-in that named
+        // no commit: what it saw cannot be told, so it does not count.
+        None => Err(RuleError::ReviewedHeadUnknown {
+            task: task.id.clone(),
+            attempt: attempt.n,
+        }),
+    }
+}
+
+/// Whether [`may_land`] refuses `task` at `tip` because the tip is not the
+/// commit its review saw (or the review does not say which commit it saw),
+/// rather than for a reason that has nothing to do with the tip.
+pub fn moved_after_review(task: &Task, tip: &str) -> bool {
+    matches!(
+        may_land(task, tip),
+        Err(RuleError::MovedAfterReview { .. } | RuleError::ReviewedHeadUnknown { .. })
+    )
+}
+
+/// Whether a person's approval of `task` names `head`, the commit a landing
+/// would push: an approval of an older head says nothing about the commits
+/// on top of it.
+pub fn approved_at(task: &Task, head: &str) -> bool {
+    task.approved_head
+        .as_deref()
+        .is_some_and(|approved| crate::tick::same_commit(approved, head))
 }
 
 /// Rules for handing a working task to another agent.
@@ -2518,6 +2643,8 @@ mod tests {
                 task: id.to_string(),
                 rule: rule.to_string(),
                 reason: "shipping anyway".to_string(),
+                attempt: None,
+                gate: None,
             },
         );
         event.actor = Actor::Human;
@@ -3490,6 +3617,7 @@ mod tests {
                 reviewer: reviewer.to_string(),
                 degraded,
                 note: None,
+                head: None,
             },
         )
     }
@@ -3692,6 +3820,8 @@ mod tests {
             task: task.to_string(),
             rule: rule.to_string(),
             reason: "shipping anyway".to_string(),
+            attempt: None,
+            gate: None,
         }
     }
 
@@ -3742,6 +3872,8 @@ mod tests {
             task: "a".to_string(),
             rule: "accept_outside_scope".to_string(),
             reason: "paths=src/b/y.rs; why".to_string(),
+            attempt: None,
+            gate: None,
         };
         assert!(matches!(
             check_as(&passed_task(), &Actor::Human, &kind, 6_000),
@@ -4801,6 +4933,7 @@ mod tests {
                 reviewer: "agent-2".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
             EventKind::HandedOff {
                 to_model: None,
@@ -5098,6 +5231,8 @@ mod tests {
                 task: "a".to_string(),
                 rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: "the reviewer was wrong about the batch".to_string(),
+                attempt: None,
+                gate: None,
             },
         ));
         let state = folded(&log);
@@ -5114,6 +5249,8 @@ mod tests {
                 task: "a".to_string(),
                 rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: "an older word".to_string(),
+                attempt: None,
+                gate: None,
             },
         ));
         early.push(ev(
