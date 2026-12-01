@@ -5,6 +5,8 @@
 //! nothing else. `GET /api/state` folds the log with the same [`RunState::fold`]
 //! the CLI uses and hands the result here.
 
+use std::collections::BTreeMap;
+
 use shprd_core::state::RunState;
 use shprd_views::status;
 
@@ -286,8 +288,17 @@ pub(crate) struct LandWaits {
     /// agrees): a merge under way, never the person's.
     pub engine: std::collections::BTreeSet<String>,
     /// Tasks whose land step waits for the person's Accept: the policy asks, or
-    /// the real diff touches a protected path the task did not declare.
+    /// the real diff touches a protected path the task did not declare, or its
+    /// branch has commits after its review.
     pub person: std::collections::BTreeSet<String>,
+    /// Tasks that must not land at their branch tip (it is past the commit the
+    /// review saw, or unreadable), with the reason: the planner holds them and
+    /// raises a card, so they are the person's, but an Accept would be refused.
+    pub held: BTreeMap<String, String>,
+    /// Tasks whose approval names their branch tip and may land there
+    /// ([`shprd_core::tick::approval_matches`]): what the task card's
+    /// `approved` flag says.
+    pub approved: std::collections::BTreeSet<String>,
 }
 
 /// Sorts the tasks at the land gate into the engine's and the person's.
@@ -302,9 +313,9 @@ pub(crate) fn land_waits(
     home: Option<&std::path::Path>,
     state: &RunState,
 ) -> LandWaits {
-    let Some(run) = state.run.as_ref() else {
+    if state.run.is_none() {
         return Default::default();
-    };
+    }
     let global = home.map(|home| home.join(".config").join("shprd").join("config.toml"));
     let repo_file = repo.join(".shprd").join("config.toml");
     let base = shprd_core::config::load(global.as_deref(), Some(&repo_file))
@@ -313,16 +324,32 @@ pub(crate) fn land_waits(
         Some(home) => crate::tick::pass_config(home, repo, &base).0,
         None => base,
     };
-    let local = shprd_git::git::Git::new(repo)
-        .run(&["remote"])
-        .map(|remotes| remotes.trim().is_empty())
-        .unwrap_or(true);
-    let target = if local {
-        &run.integration_branch
-    } else {
-        &run.base_branch
-    };
-    let configured = config.land.policy_for(target);
+    // The facts the last tick pass planned from: the same `local`, protected
+    // list and branch tips, so the board cannot disagree with the land step.
+    let facts = last_facts(state).unwrap_or_else(|| {
+        // No pass has run yet in this process (a restart): read the same inputs
+        // once from the repository, as a pass would (the worker decides `local`
+        // with this same function). Nothing is remembered from before the
+        // restart, and no tip is assumed.
+        let local = shprd_git::land::lands_locally(&shprd_git::git::Git::new(repo));
+        let protected = state
+            .tasks
+            .values()
+            .filter(|task| shprd_core::rules::ready_to_land(task).is_ok())
+            .filter(|task| {
+                !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty()
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        let tips = crate::tick::read_tips(state);
+        shprd_core::tick::Facts {
+            local,
+            protected,
+            tips: tips.tips,
+            moved: tips.moved,
+            ..Default::default()
+        }
+    });
     let mut waits = LandWaits::default();
     for task in state.tasks.values().filter(|task| {
         !matches!(
@@ -330,12 +357,25 @@ pub(crate) fn land_waits(
             shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
         ) && shprd_core::rules::ready_to_land(task).is_ok()
     }) {
-        // The very decision the tick's land step makes.
-        let policy = shprd_core::tick::effective_policy(
-            configured,
-            !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty(),
-        );
-        if shprd_core::tick::awaits_person(policy, task, None) {
+        if shprd_core::tick::approval_matches(task, facts.tip(&task.id)) {
+            waits.approved.insert(task.id.clone());
+        }
+        // A task whose tip is past its review never lands by itself: the planner
+        // holds it and raises its card, so it is the person's, never Landing,
+        // and the reason is what its Accept would be refused with.
+        if facts.held_at_tip(task) {
+            let reason = facts
+                .tip(&task.id)
+                .and_then(|tip| shprd_core::rules::may_land(task, tip).err())
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}'s branch tip cannot be read, so it does not land until it reads and matches the reviewed commit",
+                        task.id
+                    )
+                });
+            waits.held.insert(task.id.clone(), reason);
+        } else if shprd_core::tick::awaits_person_from(&config, state, &facts, task) {
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
@@ -352,7 +392,24 @@ pub(crate) fn land_waits(
 /// Ready (still working, or needing something) is left as it reads.
 pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
     for task in &mut snapshot.tasks {
+        // The card's `approved` is the land step's own reading of the approval,
+        // at the tip the land sort just read.
+        if let Some(pr) = task.pr.as_mut()
+            && (waits.person.contains(&task.id)
+                || waits.engine.contains(&task.id)
+                || waits.held.contains_key(&task.id))
+        {
+            pr.approved = waits.approved.contains(&task.id);
+        }
         if task.derived.status != DerivedStatusDto::Ready {
+            continue;
+        }
+        if let Some(reason) = waits.held.get(&task.id) {
+            // The person's to act on (send it back or drop it), with no Accept
+            // to press: the reason says why.
+            task.derived.for_you = true;
+            task.awaits_accept = false;
+            task.accept_blocked = Some(reason.clone());
             continue;
         }
         if waits.engine.contains(&task.id) {
@@ -491,7 +548,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
             seq: status.seq,
         }),
         attempts: task.attempts.iter().map(attempt).collect(),
-        pr: task.pr.as_ref().map(task_pr),
+        pr: task.pr.as_ref().map(|pr| task_pr(state, task, pr)),
         space: None,
         phase: task
             .tags
@@ -518,8 +575,44 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
         .map(|err| err.to_string())
 }
 
+/// The facts the last tick pass planned from, by repository and run.
+///
+/// It is empty after a restart until the first pass; nothing that decides a
+/// landing reads it (Accept and the land step read the tip themselves), and
+/// the board falls back to reading the repository.
+static LAST_FACTS: std::sync::Mutex<BTreeMap<(String, String), shprd_core::tick::Facts>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The key a run's facts are kept under: its repository and its id, so two
+/// repositories with a run of the same name do not read each other's.
+fn facts_key(run: &shprd_core::state::RunInfo) -> (String, String) {
+    (run.repo.clone(), run.run_id.clone())
+}
+
+/// Remembers the facts a tick pass of `state`'s run planned from, so the board
+/// decides approval and who lands from the same inputs the planner used.
+pub(crate) fn remember_facts(state: &RunState, facts: &shprd_core::tick::Facts) {
+    let Some(run) = state.run.as_ref() else {
+        return;
+    };
+    if let Ok(mut all) = LAST_FACTS.lock() {
+        all.insert(facts_key(run), facts.clone());
+    }
+}
+
+/// The facts the last tick pass of `state`'s run planned from, if there was one.
+fn last_facts(state: &RunState) -> Option<shprd_core::tick::Facts> {
+    let run = state.run.as_ref()?;
+    LAST_FACTS.lock().ok()?.get(&facts_key(run)).cloned()
+}
+
 /// One task's pull request, as its card draws it.
-fn task_pr(pr: &shprd_core::state::PrInfo) -> TaskPrDto {
+fn task_pr(
+    state: &RunState,
+    task: &shprd_core::state::Task,
+    pr: &shprd_core::state::PrInfo,
+) -> TaskPrDto {
+    let tip = last_facts(state).and_then(|facts| facts.tip(&task.id).map(str::to_string));
     TaskPrDto {
         number: pr.number,
         url: pr.url.clone(),
@@ -529,7 +622,16 @@ fn task_pr(pr: &shprd_core::state::PrInfo) -> TaskPrDto {
         } else {
             PrStateDto::Open
         },
-        approved: pr.approved_head.is_some(),
+        // Approved only at the tip a landing pushes, and only where that tip
+        // may land, as the planner decides it. Before a pass has read the tip
+        // this reads not approved; the board's land sort reads the tip itself
+        // and sets it again ([`apply_landing`]).
+        // A merged pull request keeps the approval it landed with.
+        approved: if pr.merged {
+            pr.approved_head.is_some()
+        } else {
+            shprd_core::tick::approval_matches(task, tip.as_deref())
+        },
     }
 }
 
@@ -648,6 +750,47 @@ mod tests {
         RunState::fold(&task_events()).expect("the fixture log folds")
     }
 
+    /// [`run_with_a_task`] after attempt 1 handed in commit `abc1234`.
+    fn run_with_a_reported_commit() -> RunState {
+        let mut events = task_events();
+        for (seq, kind) in [
+            (
+                3,
+                EventKind::Spawned {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/wt".to_string(),
+                    branch: "b".to_string(),
+                },
+            ),
+            (
+                4,
+                EventKind::Reported {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    status: shprd_core::event::ReportStatus::Completed,
+                    summary: "done".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: Some("abc1234".to_string()),
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+        ] {
+            events.push(Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            });
+        }
+        RunState::fold(&events).expect("the fixture log folds")
+    }
+
     /// The events behind [`run_with_a_task`].
     fn task_events() -> Vec<Event> {
         vec![
@@ -740,6 +883,8 @@ mod tests {
                 task: "T1".to_string(),
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: "take it as it is".to_string(),
+                attempt: None,
+                gate: None,
             },
         });
         let run = RunState::fold(&events).expect("folds");
@@ -832,7 +977,7 @@ mod tests {
         // The task PR card reads this and nothing else: a number, a state and a
         // link. A task that landed locally has none, and the board must be able
         // to tell that apart from "a pull request nobody opened yet".
-        let mut state = run_with_a_task();
+        let mut state = run_with_a_reported_commit();
         let pr = shprd_core::state::PrInfo {
             number: 12,
             url: "https://example.invalid/pr/12".to_string(),
@@ -867,6 +1012,102 @@ mod tests {
         state.tasks.get_mut("T1").expect("the fixture's task").pr = None;
         let local = snapshot(&state, NOW);
         assert!(local.tasks[0].pr.is_none());
+    }
+
+    /// [`run_with_a_reported_commit`] with passing checks and an independent
+    /// review whose diff ended at `abc1234`: ready to land there.
+    fn run_ready_at_abc1234(run_id: &str) -> RunState {
+        let mut state = run_with_a_reported_commit();
+        let mut events = Vec::new();
+        for (seq, kind) in [
+            (
+                5,
+                EventKind::ReviewRequested {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    reviewer: "codex".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: Some("abc1234".to_string()),
+                },
+            ),
+            (
+                6,
+                EventKind::GatePassed {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    gate: shprd_core::gate::REVIEW_GATE.to_string(),
+                    findings: Vec::new(),
+                    source: Some(shprd_core::event::ReviewSource {
+                        reviewer: "codex".to_string(),
+                        findings_sha256: "0".repeat(64),
+                        request_seq: 5,
+                    }),
+                },
+            ),
+        ] {
+            events.push(Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            });
+        }
+        state
+            .tasks
+            .get_mut("T1")
+            .and_then(|task| task.attempts.last_mut())
+            .and_then(|attempt| attempt.report.as_mut())
+            .expect("a report")
+            .checks
+            .push(shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            ));
+        for event in &events {
+            state.apply(event).expect("the review folds");
+        }
+        state.run.as_mut().expect("run").run_id = run_id.to_string();
+        state.tasks.get_mut("T1").expect("task").approved_head = Some("abc1234".to_string());
+        state.tasks.get_mut("T1").expect("task").pr = Some(shprd_core::state::PrInfo {
+            number: 12,
+            url: "https://example.invalid/pr/12".to_string(),
+            head: "shprd/r1/T1".to_string(),
+            approved_head: Some("abc1234".to_string()),
+            merged: false,
+        });
+        state
+    }
+
+    #[test]
+    fn the_card_is_approved_only_at_the_tip_the_last_pass_read() {
+        let state = run_ready_at_abc1234("r-tip-test");
+        assert!(shprd_core::rules::ready_to_land(&state.tasks["T1"]).is_ok());
+        // A restart: no pass has read the tip, so nothing reads as approved.
+        let card = snapshot(&state, NOW);
+        assert!(!card.tasks[0].pr.as_ref().expect("pr").approved);
+        // The tip moved past the reviewed and approved commit: not approved,
+        // whatever head the pull request shows.
+        let mut facts = shprd_core::tick::Facts::default();
+        facts.tips.insert("T1".to_string(), "fff9999".to_string());
+        facts.prs.insert(
+            "T1".to_string(),
+            shprd_core::tick::PrFacts {
+                head: Some("abc1234".to_string()),
+                ..Default::default()
+            },
+        );
+        super::remember_facts(&state, &facts);
+        let card = snapshot(&state, NOW);
+        assert!(
+            !card.tasks[0].pr.as_ref().expect("pr").approved,
+            "the tip moved past the approved commit"
+        );
+        // At the reviewed, approved tip it is approved.
+        facts.tips.insert("T1".to_string(), "abc1234".to_string());
+        super::remember_facts(&state, &facts);
+        let card = snapshot(&state, NOW);
+        assert!(card.tasks[0].pr.as_ref().expect("pr").approved);
     }
 
     #[test]

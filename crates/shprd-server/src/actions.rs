@@ -130,6 +130,8 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
                 task,
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason,
+                attempt: None,
+                gate: None,
             };
             commit(ctx, kind)
         }
@@ -446,6 +448,15 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     }
     let number = found.pr.as_ref().map(|pr| pr.number).unwrap_or(0);
     let head = head_of(ctx.repo, found)?;
+    // What a person approves is what a reviewer saw, at the commit a landing
+    // pushes: the branch tip read just now, never a forge head remembered from
+    // an earlier pass, so a restart leaves nothing to fall back on. The one rule
+    // the planner, the land step and the CLI verbs ask.
+    if let Err(refusal) = shprd_core::rules::may_land(found, &head) {
+        return Err(ApiReject::refused(format!(
+            "{task} cannot be accepted: {refusal}"
+        )));
+    }
     let kind = EventKind::TaskApproved {
         task: task.to_string(),
         number,
@@ -756,6 +767,8 @@ fn proposal_of(
             task: task.to_string(),
             rule: subject.to_string(),
             reason,
+            attempt: None,
+            gate: None,
         },
         "readmit" => EventKind::Available {
             agent: subject.to_string(),

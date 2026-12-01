@@ -532,15 +532,31 @@ pub fn findings_schema() -> Value {
 /// The task's declared scope is a hint, not a limit: a diff that leaves it is
 /// reviewed like any other, and the reviewer judges whether each change serves
 /// the task.
-fn diff_against_merge_base(repo: &Path, base: &str, branch: &str) -> Result<String, CliError> {
+///
+/// It returns the diff and the commit it ends at: the branch is resolved to
+/// one commit first and the diff is taken up to that commit, so the head a
+/// review request records is exactly what the reviewer was shown, even if the
+/// branch moves while the packet is written.
+fn diff_against_merge_base(
+    repo: &Path,
+    base: &str,
+    branch: &str,
+) -> Result<(String, String), CliError> {
     let git = Git::new(repo);
+    let head = git
+        .rev_parse(&format!("{branch}^{{commit}}"))
+        .map_err(|err| CliError::other(anyhow!(err).context(format!("resolving {branch}"))))?;
+    // The merge base is found by the branch's name: its reflog is how a branch
+    // already merged somewhere finds where it was cut.
     let merge_base = shprd_git::sync::attempt_base(&git, base, branch, true).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("finding where {branch} forked from {base}")))
     })?;
-    git.run(&["diff", &format!("{merge_base}..{branch}")])
+    let diff = git
+        .run(&["diff", &format!("{merge_base}..{head}")])
         .map_err(|err| {
             CliError::other(anyhow!(err).context(format!("diffing {branch} against {base}")))
-        })
+        })?;
+    Ok((diff, head))
 }
 
 /// Writes the packet a reviewer reads, and returns its folder.
@@ -549,11 +565,15 @@ fn diff_against_merge_base(repo: &Path, base: &str, branch: &str) -> Result<Stri
 /// packet describes what the run recorded rather than whatever a checkout
 /// happens to hold. Every file is overwritten, so re-running a review on one
 /// attempt refreshes the packet instead of appending to it.
-fn write_packet(env: &ReviewEnv<'_>, task: &Task, attempt: &Attempt) -> Result<PathBuf, CliError> {
+fn write_packet(
+    env: &ReviewEnv<'_>,
+    task: &Task,
+    attempt: &Attempt,
+) -> Result<(PathBuf, String), CliError> {
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
     // read it leaves nothing behind.
-    let diff =
+    let (diff, head) =
         diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
     std::fs::create_dir_all(&dir).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("creating {}", dir.display())))
@@ -591,7 +611,7 @@ fn write_packet(env: &ReviewEnv<'_>, task: &Task, attempt: &Attempt) -> Result<P
         }),
     )?;
     write_file(&dir.join("findings.schema.json"), &schema_text()?)?;
-    Ok(dir)
+    Ok((dir, head))
 }
 
 /// The findings schema, rendered as the file's text.
@@ -1699,7 +1719,7 @@ pub fn review(
         )?;
         clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
     }
-    let dir = write_packet(env, task, attempt)?;
+    let (dir, head) = write_packet(env, task, attempt)?;
     let brief_path = brief_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n);
     let brief = ReviewBrief {
         task,
@@ -1721,6 +1741,7 @@ pub fn review(
         reviewer: reviewer.agent.clone(),
         degraded: reviewer.degraded,
         note: reviewer.card_note.clone(),
+        head: Some(head),
     })?;
     let (_, tab) = open_reviewer(mux, env, &task.id, &reviewer, &dir, &brief, &brief_path)?;
     Ok(ReviewReport {
@@ -4583,9 +4604,11 @@ project_dirs = []
         commit_file(&repo, "own.txt");
         git_ok(&repo, &["branch", "-f", "integration/m11", &seed]);
 
-        let diff = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
+        let (diff, head) = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
         assert!(diff.contains("own.txt"), "{diff}");
         assert!(!diff.contains("landed.txt"), "{diff}");
+        // The head the review request records is the commit the diff ends at.
+        assert_eq!(head, git_ok(&repo, &["rev-parse", "task"]));
     }
 
     #[test]
@@ -4601,7 +4624,7 @@ project_dirs = []
         git_ok(&repo, &["checkout", "-b", "task"]);
         // A task that declared some other folder changes a file outside it.
         commit_file(&repo, "elsewhere.txt");
-        let diff = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
+        let (diff, _) = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
         assert!(diff.contains("elsewhere.txt"), "{diff}");
     }
 }

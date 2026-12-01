@@ -6575,6 +6575,7 @@ project_dirs = []
                 reviewer: reviewer.clone(),
                 degraded: false,
                 note: None,
+                head: None,
             })
             .unwrap_or_else(|err| panic!("{err}"));
         engine
