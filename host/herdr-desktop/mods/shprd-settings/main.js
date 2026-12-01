@@ -49,7 +49,7 @@ import {
   restartNotice,
   roleSelection,
   selectionLabel,
-  selectionWrites,
+  roleWrites,
   cleanTitle,
   needsCoordinatorRestart,
   sessionRows,
@@ -830,8 +830,7 @@ export default class Settings extends View {
     }
     if (kind === "role" && reply.field === "selection") {
       const before = roleSelection(this.settings, id);
-      const writes = selectionWrites(id, before, reply.value ?? before);
-      if (writes.length > 0) this.applyBatch(writes);
+      this.applySelection(id, before, reply.value ?? before);
       return;
     }
     // One of the worker's program lines was chosen: the whole list is written.
@@ -1903,7 +1902,18 @@ export default class Settings extends View {
   useOtherCli(role, program) {
     const before = roleSelection(this.settings, role.id);
     const after = { agent: program, model: null, effort: null, fast: false, perm: null };
-    this.applyBatch(selectionWrites(role.id, before, after));
+    this.applySelection(role.id, before, after);
+  }
+
+  /** One role choice in the shown scope; a pair this scope cannot hold is said, not stored. */
+  applySelection(roleId, before, after) {
+    const { writes, blocked } = roleWrites(this.settings, roleId, before, after, forRepo(this.scope));
+    if (blocked) {
+      this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
+      this.cx.notify();
+      return;
+    }
+    if (writes.length > 0) this.applyBatch(writes);
   }
 
   /** The one row that makes a new role. */

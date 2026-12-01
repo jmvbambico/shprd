@@ -3,7 +3,7 @@
 // opens it again to close it; ↑ ↓ move, Enter goes, Esc closes, a click goes.
 //
 // What it lists and what a pick does is `lib/jump.js`'s (pure, tested); this
-// mod reads the board once as it opens, draws the rows and runs the pick:
+// mod reads the board as it opens and again every few seconds while it stays open, draws the rows and runs the pick:
 //
 // - a space: Herdr's `space.select`;
 // - a task: its tab, as every other click on a task opens it (`openTaskChat`);
@@ -34,6 +34,8 @@ import { JUMP, JUMP_WORDS, jumpItems, jumpRows, jumpTarget, rowHeight } from "./
 import { openTaskChat, statusGlyph } from "./lib/panel.js";
 import { RADIUS, TEXT, status as statusOf, tone } from "./lib/tokens.js";
 
+/** How often the open popup reads the board again. */
+const REFRESH_MS = 3000;
 const SEARCH_ICON = "mods/shprd-jump/icons/search.svg";
 /** The list's tallest height: the popup less the 48 px box. */
 const LIST_MAX = JUMP.height - 48 - 8;
@@ -58,6 +60,7 @@ export default class Jump extends View {
     });
     this.input.on("submit", (_event, cx) => this.go(this.current, cx));
     this.scroll = VirtualListScrollHandle.new();
+    this.closed = false;
     this.input.focus();
     cx.timer.after(0, () => this.input.focus());
     cx.timer.after(600, () => this.input.focus());
@@ -66,11 +69,16 @@ export default class Jump extends View {
 
   /** Releases the field and the list's handle when the popup goes away. */
   close() {
+    this.closed = true;
     this.input.release();
     this.scroll.release();
   }
 
-  /** Reads the board once, as the popup opens; a service that is down is said. */
+  /**
+   * Reads the board as the popup opens and again every few seconds while it is
+   * open, so a task that moved after the popup came up is not listed stale; a
+   * service that is down is said.
+   */
   async read() {
     try {
       const next = await attach(this.client, { wait: (ms) => this.cx?.sleep?.(ms) });
@@ -85,6 +93,7 @@ export default class Jump extends View {
     }
     this.loading = false;
     this.cx?.notify?.();
+    if (!this.closed) this.cx?.timer?.after?.(REFRESH_MS, () => this.read());
   }
 
   /** Runs a row's pick; the popup closes unless the pick only unfolds a group. */

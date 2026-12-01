@@ -37,6 +37,7 @@ import {
   encodeLine,
   selectionLabel,
   selectionWrites,
+  roleWrites,
   newLine,
   defaultModel,
   withLine,
@@ -617,4 +618,27 @@ test("a program that needs a provider is added with a model of a vendor the othe
   const doc = withRows([["roles.worker.agent", "claude"], ["roles.worker.model", null]]);
   assert.equal(newLine(doc, roster, "reviewer").agent, "pi");
   assert.equal(newLine(doc, roster, "reviewer").model, "Command Code/deepseek/deepseek-v4.1-flash");
+});
+
+test("in this repo's scope a switch that would keep an inherited model is not written", () => {
+  const document = {
+    values: [
+      { key: "roles.worker.agent", value: "claude", source: "you" },
+      { key: "roles.worker.model", value: "opus", source: "you" },
+    ],
+  };
+  const before = { agent: "claude", model: "opus", effort: null, fast: false, perm: null };
+  const after = { agent: "pi", model: null, effort: null, fast: false, perm: null };
+  const repo = roleWrites(document, "worker", before, after, true);
+  assert.deepEqual(repo.writes, []);
+  assert.match(repo.blocked, /model it inherits from Everywhere/);
+  // Everywhere clears it where it lives, so the switch goes through.
+  const you = roleWrites(document, "worker", before, after, false);
+  assert.equal(you.blocked, null);
+  assert.ok(you.writes.some((w) => w.key === "roles.worker.agent"));
+  // The repo's own value is its to clear; a new model chosen replaces the inherited one.
+  const own = { values: [{ key: "roles.worker.model", value: "opus", source: "repo_entry" }] };
+  assert.equal(roleWrites(own, "worker", before, after, true).blocked, null);
+  const picked = { ...after, model: "glm" };
+  assert.equal(roleWrites(document, "worker", before, picked, true).blocked, null);
 });

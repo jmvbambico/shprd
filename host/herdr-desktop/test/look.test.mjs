@@ -117,3 +117,28 @@ test("toasts are one card: no frame or background each, a divider between them",
     record(false);
   }
 });
+
+test("absorb does not bring back a dismissed pass toast while the error stands, and shows a changed one", () => {
+  const view = new Toasts();
+  view.items = [];
+  view.dismissed = new Set();
+  const state = (error, at) => ({
+    seq: 1,
+    tasks: [],
+    last_tick: { at_ms: at, steps: 1, failed: [{ step: "land", task: "T1", error }] },
+  });
+  view.absorb([], state("conflict", 1000));
+  assert.equal(view.items.length, 1);
+  const id = view.items[0].id;
+  view.dismissed.add(id);
+  for (const at of [2000, 3000, 4000]) view.absorb([], state("conflict", at));
+  assert.equal(view.items.length, 1, "later passes with the same error add nothing");
+  assert.equal(view.items[0].id, id);
+  assert.equal(visibleCount(view), 0, "the dismissed toast stays gone");
+  view.absorb([], state("forge down", 5000));
+  assert.equal(view.items.length, 2, "a changed error is a new toast");
+});
+
+function visibleCount(view) {
+  return view.items.filter((item) => !view.dismissed.has(item.id)).length;
+}

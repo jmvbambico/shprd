@@ -49,7 +49,7 @@ import {
 } from "./lib/menu.js";
 import { menuRow, openAddTask, openNewSpace, openSettings } from "./lib/panel.js";
 import { parseTabName } from "./lib/tabstrip.js";
-import { selectionWrites } from "./lib/settings.js";
+import { roleWrites } from "./lib/settings.js";
 import { RADIUS, TEXT } from "./lib/tokens.js";
 
 /**
@@ -283,7 +283,13 @@ export default class Menu extends View {
         perm: value("roles.coordinator.perm"),
       };
       const after = { agent: program, model: null, effort: null, fast: false, perm: null };
-      for (const write of selectionWrites("coordinator", before, after)) {
+      const plan = roleWrites(settings, "coordinator", before, after, true);
+      if (plan.blocked) {
+        this.failure = plan.blocked;
+        this.cx?.notify?.();
+        return;
+      }
+      for (const write of plan.writes) {
         await this.client.putSetting(write.key, write.value, true);
       }
       this.current = program;

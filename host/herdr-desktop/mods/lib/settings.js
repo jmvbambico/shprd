@@ -1375,6 +1375,38 @@ export function selectionWrites(roleId, before, after) {
 }
 
 /**
+ * The role writes for one choice in one scope, and the reason they cannot all
+ * take effect there.
+ *
+ * In "This repo" scope a cleared model, level, speed or access mode only removes
+ * the repo's own override: a value inherited from "Everywhere" stays, and the
+ * service would refuse the pair (or store a mismatch) with the new program. When
+ * the program changes and such an inherited value would survive, nothing is sent
+ * and `blocked` says which, so the row can say it instead of storing half a switch.
+ *
+ * @returns {{ writes: object[], blocked: string|null }}
+ */
+export function roleWrites(document, roleId, before, after, repo) {
+  const writes = selectionWrites(roleId, before, after);
+  if (!repo || (after.agent ?? null) === (before.agent ?? null)) return { writes, blocked: null };
+  const rows = document?.values ?? [];
+  const inherited = [];
+  for (const field of ["model", "effort", "fast", "perm"]) {
+    const clears = writes.some((w) => w.key === `roles.${roleId}.${field}` && (w.value === null || w.value === false));
+    const kept = writes.some(
+      (w) => w.key === `roles.${roleId}.${field}` && w.value !== null && w.value !== false,
+    );
+    const row = rows.find((entry) => entry.key === `roles.${roleId}.${field}`);
+    if (clears && !kept && row?.source === "you" && row.value !== null && row.value !== false) inherited.push(field);
+  }
+  if (inherited.length === 0) return { writes, blocked: null };
+  return {
+    writes: [],
+    blocked: `This repo would keep the ${inherited.join(", ")} it inherits from Everywhere, which the new program may not accept. Switch to “Everywhere” to change the program.`,
+  };
+}
+
+/**
  * What a write put back would be to leave a scope's layer as it was: the value the
  * layer itself held, or `null` (take the key out) when the value came from another
  * layer or nothing set it. Used to undo the writes of a choice whose later write
