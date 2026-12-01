@@ -4975,8 +4975,9 @@ project_dirs = []
     }
 
     /// SHP-115: a repository's own worker beats the person's global one on
-    /// every start: a first spawn, an engine retry after a failed review and a
-    /// spawn by the orchestrator.
+    /// every start: a first spawn and engine retries after a failed review. The
+    /// orchestrator's CLI spawn (no `$SHPRD_REPO`, cwd at the root) is covered by
+    /// `tests/spawn_repo_worker.rs`.
     #[test]
     fn the_repos_worker_is_used_by_every_start_not_the_global_one() {
         let scratch = Scratch::new();
@@ -5013,7 +5014,7 @@ project_dirs = []
             ("sh", Some("repo-model"))
         );
 
-        // The orchestrator's own spawn of another retry.
+        // A second retry after another failed review.
         fail_review(&ctx, 2);
         let third = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(third.attempt, 3);
