@@ -508,12 +508,11 @@ impl<F: Forge> Forge for CachingForge<F> {
 
     fn invalidate(&self, head: &str) {
         let mut memory = self.cache.lock();
+        // A push moves the tip, not the branch's pull request: the lookups stay.
         let number = memory
             .find
             .get(head)
             .and_then(|e| e.value.as_ref().map(|pr| pr.number));
-        memory.find.remove(head);
-        memory.newest.remove(head);
         match number {
             Some(number) => {
                 memory.status.remove(&number);
@@ -681,6 +680,9 @@ mod tests {
             before + 1,
             "the pushed branch is asked again"
         );
+        let after = inner.count();
+        forge.find_open("a").unwrap();
+        assert_eq!(inner.count(), after, "a push keeps the branch lookup");
     }
 
     #[test]

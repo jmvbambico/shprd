@@ -262,10 +262,10 @@ pub(crate) fn settle_integration_pr(
     let verdict = cached.unwrap_or_else(|| {
         let head = head_now(&pr.branch);
         let judged = judge_integration_pr(repo, &pr.base, &pr.branch, release, forge);
-        // A stand-in is kept for a short while only when there is a definite
-        // verdict to stand on; with none, the next look asks the forge again.
-        let fallback = judged == PrVerdict::Unknown && last_definite.is_some();
+        // A stand-in is kept for a short while, so a forge that is down is not
+        // asked again by every request.
         let unknown = judged == PrVerdict::Unknown;
+        let fallback = unknown;
         let verdict = match judged {
             // A forge that cannot answer (a spent rate limit, a network blip,
             // the wrong account) must not turn a held pull request into a card:
@@ -2071,11 +2071,12 @@ mod tests {
             snap.integration_pr.is_some(),
             "no forge answer yet is not a held card"
         );
-        // The forge comes back: the next look judges it for real.
+        // The forge comes back, but the stand-in is kept for a short while:
+        // a forge that is down is not asked again by every request.
         forge.1.set(false);
         crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
         let pr = snap.integration_pr.expect("still shown");
-        assert_eq!(pr.head.as_deref(), Some("aaa111"));
+        assert_eq!(pr.head, None, "served from the short-lived stand-in");
     }
 
     #[test]

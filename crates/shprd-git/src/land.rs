@@ -1020,14 +1020,12 @@ fn base_revision(git: &Git, base: &str) -> String {
 fn push(git: &Git, branch: &str) -> Result<bool, GitError> {
     let head = git.head_sha()?;
     let remote = remote_of(git).unwrap_or_else(|| DEFAULT_REMOTE.to_string());
+    // The tracking ref our own last push (or fetch) left: no network round
+    // trip. A branch moved by another writer is caught by the lease below
+    // whenever the tip differs.
     let there = git
-        .run(&["ls-remote", &remote, &format!("refs/heads/{branch}")])
-        .ok()
-        .and_then(|out| {
-            out.split_whitespace()
-                .next()
-                .map(|sha| sha == head.as_str())
-        })
+        .rev_parse(&format!("refs/remotes/{remote}/{branch}"))
+        .map(|sha| sha == head)
         .unwrap_or(false);
     if there {
         return Ok(false);
