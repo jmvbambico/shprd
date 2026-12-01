@@ -344,7 +344,8 @@ fn proof_section(copies: &[(String, Option<String>)]) -> String {
         match copy {
             Some(copy) => out.push_str(&format!("- `{named}` is at `{copy}`\n")),
             None => out.push_str(&format!(
-                "- `{named}` could not be copied into the packet: it is missing, outside the worktree or too large\n"
+                "- `{named}` could not be copied into the packet: {}`{named}`\n",
+                "it is missing, outside the worktree, not a proof type or too large: "
             )),
         }
     }
@@ -352,7 +353,15 @@ fn proof_section(copies: &[(String, Option<String>)]) -> String {
 }
 
 /// The most a single proof file may weigh to be copied into a packet.
-const PROOF_COPY_LIMIT: u64 = 2 * 1024 * 1024;
+///
+/// A full-window retina screenshot is commonly 3 to 8 MB: the hand-in accepts
+/// one up to [`shprd_core::event::PROOF_MAX_BYTES`], and a picture is copied
+/// downscaled so the reviewer still reads it.
+const PROOF_COPY_LIMIT: u64 = shprd_core::event::PROOF_MAX_BYTES;
+
+/// The longest side a proof image is downscaled to, in pixels: a window at
+/// retina resolution reads at this size, and the copy stays a few hundred KB.
+const PROOF_IMAGE_SIDE: u32 = 1600;
 
 /// Copies the proof files an attempt named from its worktree into
 /// `<packet>/proof/`, and returns where each one went.
@@ -387,16 +396,66 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
                     .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
                     .unwrap_or(false)
             })
+            .filter(|real| {
+                // The hand-in refuses these, but a log may hold an older one: a
+                // proof the reader cannot open is not copied at all.
+                shprd_core::event::is_proof_file(&real.display().to_string())
+            })
             .and_then(|real| {
                 let name = real.file_name()?.to_string_lossy().into_owned();
                 std::fs::create_dir_all(&target).ok()?;
                 let relative = format!("proof/{index}-{name}");
-                std::fs::copy(&real, packet.join(&relative)).ok()?;
+                let into = packet.join(&relative);
+                // An image is copied downscaled: a full-window screenshot is
+                // megabytes and a reader only needs to recognise what it shows.
+                if write_smaller(&real, &into).is_ok() {
+                    return Some(relative);
+                }
+                std::fs::copy(&real, &into).ok()?;
                 Some(relative)
             });
         out.push((named.clone(), copied));
     }
     out
+}
+
+/// Writes a downscaled copy of the image at `from` to `into`.
+///
+/// Only when `from` really is an image this build can decode and it is larger
+/// than [`PROOF_IMAGE_SIDE`]: a small screenshot is copied as it is. A file that
+/// will not decode — an SVG, a truncated PNG — is an error here and the caller
+/// falls back to a plain copy.
+fn write_smaller(from: &Path, into: &Path) -> Result<(), image::ImageError> {
+    let image = image::open(from)?;
+    let (width, height) = (image.width(), image.height());
+    let longest = width.max(height);
+    let copy = if longest <= PROOF_IMAGE_SIDE {
+        image
+    } else {
+        let scale = f64::from(PROOF_IMAGE_SIDE) / f64::from(longest);
+        let to = (
+            (f64::from(width) * scale).round().max(1.0) as u32,
+            (f64::from(height) * scale).round().max(1.0) as u32,
+        );
+        image::DynamicImage::ImageRgba8(image::imageops::resize(
+            &image,
+            to.0,
+            to.1,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    };
+    // A format the reviewer's own viewer opens: the extension the worker named
+    // decides it, and anything else is a PNG.
+    let name = into
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match name.as_str() {
+        "jpg" | "jpeg" => copy.save_with_format(into, image::ImageFormat::Jpeg),
+        "gif" | "webp" | "bmp" => copy.save_with_format(into, image::ImageFormat::Png),
+        _ => copy.save_with_format(into, image::ImageFormat::Png),
+    }
 }
 
 /// Whether an ask is a scope card an older build raised (a refused hand-in or a
@@ -2065,6 +2124,51 @@ mod tests {
         let text = proof_section(&copies);
         assert!(text.contains(&format!("`.shprd/proof/run.txt` is at `{first}`")));
         assert!(text.contains("`.shprd/proof/missing.txt` could not be copied"));
+    }
+
+    /// A full-window retina screenshot is commonly 3 to 8 MB: it was dropped
+    /// with a message that did not say why, so the reviewer went without the one
+    /// artifact a UI task owes. A picture is now copied downscaled instead.
+    #[test]
+    fn a_large_image_proof_is_copied_downscaled() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir_all(tree.join(".shprd/proof")).unwrap();
+        // A screenshot-sized picture, which weighs megabytes as a PNG.
+        let mut pixels = image::RgbaImage::new(4000, 2500);
+        for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x % 256) as u8, (y % 256) as u8, 200, 255]);
+        }
+        let shot = tree.join(".shprd/proof/window.png");
+        image::DynamicImage::ImageRgba8(pixels)
+            .save_with_format(&shot, image::ImageFormat::Png)
+            .unwrap();
+        let packet = dir.path().join("packet");
+        std::fs::create_dir(&packet).unwrap();
+        let copies = copy_proofs(&tree, &[".shprd/proof/window.png".to_string()], &packet);
+        let copy = copies[0].1.clone().expect("the screenshot is copied");
+        let copied = image::open(packet.join(&copy)).expect("the copy is a picture");
+        assert_eq!(
+            (copied.width(), copied.height()),
+            (PROOF_IMAGE_SIDE, 1000),
+            "the copy is downscaled, not dropped"
+        );
+        assert!(
+            std::fs::metadata(packet.join(&copy)).unwrap().len() < 2 * 1024 * 1024,
+            "the copy is small enough to send"
+        );
+    }
+
+    /// A secret is never a proof: the hand-in refuses one, and a packet never
+    /// copies one to a reviewer.
+    #[test]
+    fn a_proof_that_is_not_a_picture_or_text_is_refused() {
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/.env"));
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/key.pem"));
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/out.bin"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/shot.png"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/tests.txt"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/diff.diff"));
     }
 
     #[test]

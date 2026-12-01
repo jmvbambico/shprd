@@ -207,6 +207,98 @@ pub const CHECK_OUTPUT_LINES: usize = 20;
 /// every command, so the tail is capped by characters as well as by lines.
 pub const CHECK_OUTPUT_TAIL_CHARS: usize = 2000;
 
+/// The most a proof image may weigh and still be handed in, in bytes.
+///
+/// A retina screenshot of a whole window is commonly 3 to 8 MB, so a limit of
+/// 2 MiB refused the very artifact a UI task owes its reviewer. The hand-in now
+/// refuses an image over this before the review copies it, with the reason; a
+/// proof that is not an image at all is refused too, because a packet cannot
+/// show a binary or a credential to a reader.
+pub const PROOF_MAX_BYTES: u64 = 24 * 1024 * 1024;
+
+/// The largest a downscaled copy of a proof image may weigh, in bytes.
+pub const PROOF_COPY_MAX_BYTES: u64 = 6 * 1024 * 1024;
+
+/// Whether `path` looks like something that holds a secret (see
+/// [`crate::scope::forbidden`] and the key files a whole-folder commit refuses).
+fn looks_secret(path: &str) -> bool {
+    // `.dagr/` and `.shprd/` are shprd's own state; `.env` is the one part of
+    // that list a proof must never be.
+    if path == ".dagr" || path.starts_with(".dagr/") {
+        return true;
+    }
+    if crate::scope::forbidden(path).is_some() && path != ".shprd/config.toml" {
+        let under_state = path == ".shprd" || path.starts_with(".shprd/");
+        if !under_state || path.rsplit('/').next() == Some(".env") {
+            return true;
+        }
+        if path
+            .rsplit('/')
+            .any(|part| part == ".env" || part.starts_with(".env."))
+        {
+            return path.split('/').any(|part| part.starts_with(".env"));
+        }
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "id_rsa" | ".netrc" | ".pgpass" | "credentials" | "credentials.json" | ".npmrc"
+    ) || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.contains("service-account")
+}
+
+/// The extensions a proof may carry: a picture, or text a reader can read.
+pub const PROOF_EXTENSIONS: [&str; 12] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "txt", "log", "md", "diff", "json",
+];
+
+/// Whether `path` names something a review packet can carry as proof.
+///
+/// A proof is what a person looks at to believe the work: an image, or a text
+/// file. Anything else — a database, a key, a `.env` — is refused by the
+/// hand-in, because copying it would send a secret to a reviewer.
+pub fn is_proof_file(path: &str) -> bool {
+    // `.shprd/proof/` is where proof belongs, so shprd's own state is not
+    // refused here; an environment file or a key is, wherever it sits.
+    if looks_secret(path) {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((_, ext)) => PROOF_EXTENSIONS.contains(&ext),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn a_proof_is_a_picture_or_a_text_file_and_never_a_credential() {
+        for path in [
+            ".shprd/proof/shot.png",
+            ".shprd/proof/tests.txt",
+            ".shprd/proof/diff.diff",
+            ".shprd/proof/trace.json",
+            ".shprd/proof/window.JPG",
+        ] {
+            assert!(is_proof_file(path), "{path}");
+        }
+        for path in [
+            ".shprd/proof/.env",
+            ".shprd/proof/key.pem",
+            ".shprd/proof/out.bin",
+            ".shprd/proof/deploy/service-account.json",
+            ".shprd/proof/no-extension",
+        ] {
+            assert!(!is_proof_file(path), "{path}");
+        }
+    }
+}
+
 /// The last few lines of `text`, capped for the log.
 ///
 /// At most [`CHECK_OUTPUT_LINES`] lines and [`CHECK_OUTPUT_TAIL_CHARS`]
