@@ -214,6 +214,7 @@ mod tests {
         assert!(matches!(refused, Err(CliError::Invalid(_))));
         let allowed = check_with(
             &home.join("repo"),
+            None,
             &home,
             Some(&own),
             &state,
@@ -223,13 +224,26 @@ mod tests {
         );
         assert!(allowed.is_ok());
         // A named repository outside the home is the person's choice...
-        assert!(check_with(&real, Some(&real), &home, &state, None, "serve", 1).is_ok());
+        assert!(
+            check_with(
+                &real,
+                Some(&real),
+                &home,
+                Some(&own),
+                &state,
+                None,
+                "serve",
+                1
+            )
+            .is_ok()
+        );
         // ...unless naming it led to a different root (a worktree's main repo).
         assert!(
             check_with(
                 &real,
                 Some(&home.join("repo")),
                 &home,
+                Some(&own),
                 &state,
                 None,
                 "serve",
@@ -258,6 +272,7 @@ mod tests {
         assert!(
             check_with(
                 &repo,
+                None,
                 own,
                 Some(own),
                 &state,
@@ -275,6 +290,7 @@ mod tests {
         assert!(
             check_with(
                 &repo,
+                None,
                 own,
                 Some(own),
                 &other_state,
