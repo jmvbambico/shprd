@@ -2395,6 +2395,15 @@ textarea.input {
   font-size: var(--text-label);
 }
 
+.tasks-stale {
+  margin: 4px 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-card);
+  color: var(--h-amber);
+  font-size: var(--text-label);
+}
+
 .tasks-group {
   padding-top: 6px;
 }

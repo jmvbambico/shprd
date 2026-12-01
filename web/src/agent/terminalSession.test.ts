@@ -164,10 +164,24 @@ describe("TerminalSession", () => {
     expect(h.notices).toEqual([]);
   });
 
-  it("waits longer after a 1013 and gives up after three refused handshakes", () => {
+  it("keeps retrying through an outage when the terminal was live before", () => {
     const h = harness();
     h.session.start();
     h.hello(h.sockets[0]!);
+    h.sockets[0]!.handlers.close?.(1006);
+    for (let i = 0; i < 6; i += 1) {
+      vi.advanceTimersByTime(20_000);
+      h.sockets.at(-1)!.handlers.close?.(1006);
+    }
+    expect(h.statuses.at(-1)).toBe("reconnecting");
+    const count = h.sockets.length;
+    vi.advanceTimersByTime(20_000);
+    expect(h.sockets.length).toBe(count + 1);
+  });
+
+  it("waits longer after a 1013 and gives up after three refused handshakes", () => {
+    const h = harness();
+    h.session.start();
     h.sockets[0]!.handlers.close?.(1013);
     vi.advanceTimersByTime(5000);
     expect(h.sockets).toHaveLength(1);
