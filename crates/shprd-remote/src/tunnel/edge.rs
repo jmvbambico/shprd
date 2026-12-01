@@ -166,6 +166,14 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv4_mapped_address_is_keyed_by_its_ipv4_address() {
+        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        let other: IpAddr = "::ffff:203.0.113.8".parse().unwrap();
+        assert_eq!(rate_limit_key(mapped), "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert_ne!(rate_limit_key(mapped), rate_limit_key(other));
+    }
+
+    #[test]
     fn login_is_believed_only_from_tailscale_serve_on_its_own_host() {
         let ts = edge(Provider::Tailscale);
         let host = Some("studio.tail1234.ts.net");

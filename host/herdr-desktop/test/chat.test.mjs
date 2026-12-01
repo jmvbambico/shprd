@@ -431,6 +431,7 @@ test("the space a chat shows is the thread's task, a pane's own, or the coordina
   assert.equal(spaceOf({ props: { thread: true }, thread: { task: "T4" } }), "T4");
   assert.equal(spaceOf({ props: { thread: true }, thread: null }), null);
   assert.equal(spaceOf({ props: { space: "T2" } }), "T2");
+  assert.equal(spaceOf({ props: {}, lost: true }), null);
   assert.equal(spaceOf({ props: {} }), COORDINATOR);
 });
 

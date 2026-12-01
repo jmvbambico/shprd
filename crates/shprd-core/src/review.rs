@@ -601,7 +601,13 @@ mod tests {
                 .is_empty(),
             "a decision never reaches the verdict"
         );
-        assert!(parse_report(br#"{"findings":[],"other":1}"#, path).is_err());
+        // An extra key a vendor adds is not a refusal: only `findings` is required.
+        assert!(
+            parse_report(br#"{"findings":[],"schema_version":2}"#, path)
+                .expect("an extra key still parses")
+                .findings
+                .is_empty()
+        );
     }
 
     #[test]

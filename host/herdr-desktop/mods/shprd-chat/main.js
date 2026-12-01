@@ -78,6 +78,7 @@ import {
   spaceOf,
   status,
   taskOfTab,
+  looksLikeTask,
   timeline,
   toolLine,
   toolsSummary,
@@ -319,7 +320,20 @@ export default class Chat extends View {
       props: { ...props(), space: this.fixed, thread: this.thread },
       thread: shared("tasks.thread"),
       named: this.namedTask(),
+      lost: this.lostTab(),
     });
+  }
+
+  /**
+   * Whether this pane's tab is a task's by name but no task of the board can be found for it,
+   * so it must say so rather than show the coordinator's chat (D9).
+   */
+  lostTab() {
+    if (this.thread || this.fixed) return false;
+    const active = (spaces() ?? []).find((space) => space?.active);
+    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    if (!tab || /(^|\/)shprd-coordinator(-|$)/.test(String(tab.id))) return false;
+    return looksLikeTask(tab.name) && !this.namedTask();
   }
 
   /** The task this pane's own tab is named for, when it is one's tab. */
@@ -1426,7 +1440,7 @@ export default class Chat extends View {
       .gap(6)
       .items_center()
       .child(div().text_size(TEXT.body).font_medium().text_color(t.foreground).child(WORDS.emptyTitle))
-      .child(div().text_size(TEXT.label).text_color(t.muted).child(said ?? emptyWords(this.space)))
+      .child(div().text_size(TEXT.label).text_color(t.muted).child(said ?? emptyWords(this.space, this.space === null && this.lostTab())))
       .when(said === SEND_REFUSED, (el) => el.child(this.button(t, "Show terminal", () => this.showTerminal(), false)));
   }
 
