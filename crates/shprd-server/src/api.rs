@@ -839,8 +839,7 @@ async fn snapshot_handler(
     headers: HeaderMap,
     Query(query): Query<StateQuery>,
 ) -> Result<Response, ApiReject> {
-    let snapshot = cached_snapshot(&state).await?;
-    let version = snapshot_version(&snapshot);
+    let board = cached_board(&state).await?;
     let known = headers
         .get(axum::http::header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -852,13 +851,21 @@ async fn snapshot_handler(
                 .to_string()
         })
         .or(query.since);
-    let tag = format!("\"{version}\"");
-    let mut response = if known.as_deref() == Some(version.as_str()) {
+    // A caller that holds this version gets no body: nothing is cloned or
+    // serialized for it, the cache answered with the version it was built with.
+    let mut response = if known.as_deref() == Some(&*board.version) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        Json(snapshot).into_response()
+        (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )],
+            board.body.clone(),
+        )
+            .into_response()
     };
-    if let Ok(value) = tag.parse() {
+    if let Ok(value) = format!("\"{}\"", board.version).parse() {
         response
             .headers_mut()
             .insert(axum::http::header::ETAG, value);
@@ -872,65 +879,100 @@ struct StateQuery {
     since: Option<String>,
 }
 
-/// A version of a board: a hash of its JSON, so anything the board shows (log,
-/// host rows, role titles) moves it and nothing else does.
-fn snapshot_version(snapshot: &SnapshotDto) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_vec(snapshot)
-        .unwrap_or_default()
-        .hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+/// One built board, ready to serve: its JSON and its version, both made once
+/// at build time.
+#[derive(Debug)]
+struct Board {
+    /// The stamps the board was built under ([`board_key`]).
+    key: BoardKey,
+    /// When it was built.
+    built: Instant,
+    /// The board's JSON, role titles included.
+    body: Bytes,
+    /// A hash of [`Board::body`]: anything the board shows moves it, and
+    /// nothing else does.
+    version: Box<str>,
 }
 
-/// The board from the cache, built when the log's stamp has moved.
-async fn cached_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
-    // One build serves every panel: the board is rebuilt when the log's stamp
-    // moves, or after [`SNAPSHOT_TTL`] for what moves without a log write (the
-    // host's agents, branch tips, the last pass). Concurrent requests wait for
-    // the one build instead of each running their own.
-    type Slot = (Option<Stamp>, Instant, SnapshotDto);
-    static CACHE: std::sync::Mutex<Vec<(PathBuf, Slot)>> = std::sync::Mutex::new(Vec::new());
+/// What a built board depends on that a `stat` can see: the log's stamp, and
+/// the settings files' stamps (the role titles and the land rules read them).
+type BoardKey = (Option<Stamp>, (u64, Vec<Option<Stamp>>));
+
+/// The stamps a board is cached under, `None` when the log cannot be `stat`ed.
+fn board_key(state: &AppState) -> Option<BoardKey> {
+    let log = ledger::stamp(&state.repo).ok()?;
+    Some((log, settings_api::files_key(state)))
+}
+
+/// How many boards this process has built, for the cache's tests.
+static BOARD_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The board from the cache, built when a stamp it depends on has moved.
+async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
+    // One build serves every panel: the board is rebuilt when the log's or the
+    // settings' stamps move, or after [`SNAPSHOT_TTL`] for what moves without a
+    // file write (the host's agents, branch tips, the last pass). Concurrent
+    // requests wait for the one build instead of each running their own. A hit
+    // costs a few `stat`s and a reference count: no fold, no settings read, no
+    // clone and no serialization.
+    static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>> =
+        std::sync::Mutex::new(Vec::new());
     static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let key = state.repo.clone();
-    let stamp_of = |repo: PathBuf| blocking(move || ledger::stamp(&repo));
-    let fresh = |stamp: &Option<Stamp>| {
+    let fresh = |key: &BoardKey| {
         CACHE.lock().ok().and_then(|cache| {
             cache
                 .iter()
-                .find(|(k, (at, when, _))| {
-                    *k == key && at == stamp && when.elapsed() < SNAPSHOT_TTL
+                .find(|(repo, board)| {
+                    *repo == state.repo
+                        && board.key == *key
+                        && board.built.elapsed() < SNAPSHOT_TTL
                 })
-                .map(|(_, (_, _, snapshot))| snapshot.clone())
+                .map(|(_, board)| board.clone())
         })
     };
-    let stamp = stamp_of(state.repo.clone()).await?.ok();
-    if let Some(snapshot) = stamp.as_ref().and_then(fresh) {
-        return with_titles(state, snapshot).await;
+    let key_of = || {
+        let state = state.clone();
+        blocking(move || board_key(&state))
+    };
+    let key = key_of().await?;
+    if let Some(board) = key.as_ref().and_then(fresh) {
+        return Ok(board);
     }
     let _building = BUILD.lock().await;
-    // Whoever built while this request waited has already answered it.
-    let stamp = stamp_of(state.repo.clone()).await?.ok();
-    if let Some(snapshot) = stamp.as_ref().and_then(fresh) {
-        return with_titles(state, snapshot).await;
+    // Whoever built while this request waited has already answered it. The key
+    // is read before the build, so a write during it files the board under the
+    // older key and the next request rebuilds.
+    let key = key_of().await?;
+    if let Some(board) = key.as_ref().and_then(fresh) {
+        return Ok(board);
     }
-    let snapshot = build_snapshot(state).await?;
-    if let (Some(stamp), Ok(mut cache)) = (stamp, CACHE.lock()) {
-        cache.retain(|(k, _)| *k != key);
-        cache.push((key, (stamp, Instant::now(), snapshot.clone())));
+    let mut snapshot = build_snapshot(state).await?;
+    let titles_state = state.clone();
+    snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
+    let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
+    BOARD_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let board = Arc::new(Board {
+        version: content_version(&body).into(),
+        body: Bytes::from(body),
+        built: Instant::now(),
+        key: key.clone().unwrap_or_default(),
+    });
+    if key.is_some()
+        && let Ok(mut cache) = CACHE.lock()
+    {
+        cache.retain(|(repo, _)| *repo != state.repo);
+        cache.push((state.repo.clone(), board.clone()));
     }
-    with_titles(state, snapshot).await
+    Ok(board)
 }
 
-/// Puts the role titles on a board. They are read per request, not cached: a
-/// rename in Settings is not a log event, so no stamp would move for it.
-async fn with_titles(
-    state: &AppState,
-    mut snapshot: SnapshotDto,
-) -> Result<SnapshotDto, ApiReject> {
-    let state = state.clone();
-    snapshot.role_titles = blocking(move || settings_api::role_titles(&state)).await?;
-    Ok(snapshot)
+/// A version for `body`: a fixed-key hash, so a rebuild that changed nothing
+/// (and a restart of the same build) still answers `304`.
+fn content_version(body: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// How long a built board is served when the log has not changed.
@@ -1578,8 +1620,12 @@ async fn pump(mut socket: WebSocket, state: AppState) {
     let opened = Instant::now();
     let mut heard = opened;
     let mut ping_at = opened + limits.ping;
-    // The stamp of the log the last read saw; `None` until one has been read.
-    let mut read_stamp: Option<Option<Stamp>> = None;
+    // The log's stamp and the watermark of the last read that left nothing
+    // behind; `None` until one has. A read is skipped only while both are
+    // unchanged: the client sends no message that moves `since` today (a
+    // `ClientMessage` is only a ping), and keying on it keeps a future one
+    // from being deferred until the next append.
+    let mut read_at: Option<(Option<Stamp>, u64)> = None;
     loop {
         let tick = tokio::time::sleep(TICK);
         tokio::select! {
@@ -1636,7 +1682,7 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             Ok(Ok(stamp)) => stamp,
             Ok(Err(_)) | Err(_) => continue,
         };
-        if read_stamp == Some(current) {
+        if read_at == Some((current, since)) {
             continue;
         }
         let repo = state.repo.clone();
@@ -1646,10 +1692,10 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             // next tick tries again.
             Ok(Err(_)) | Err(_) => continue,
         };
-        if events.len() < ledger::MAX_CHANGE_EVENTS {
-            read_stamp = Some(current);
-        }
+        // A full page may have more behind it: read again next tick.
+        let drained = events.len() < ledger::MAX_CHANGE_EVENTS;
         if events.is_empty() {
+            read_at = drained.then_some((current, since));
             continue;
         }
         let seq = events.last().map(|event| event.seq).unwrap_or(since);
@@ -1666,6 +1712,7 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             return;
         }
         since = seq;
+        read_at = drained.then_some((current, since));
     }
 }
 
@@ -1721,5 +1768,68 @@ mod malformed_action_tests {
         );
         let other = malformed_action("task.add", "invalid type: string, expected a sequence");
         assert!(other.contains("is malformed"), "{other}");
+    }
+}
+
+#[cfg(test)]
+mod board_cache_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use shprd_core::event::{Actor, EventKind};
+    use shprd_core::log::{EventLog, SystemClock};
+
+    use super::{App, BOARD_BUILDS, cached_board};
+
+    /// A service over a fresh run, with its own home for the settings.
+    fn app() -> (App, tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+        let repo = tempfile::tempdir().expect("repo");
+        let state = tempfile::tempdir().expect("state");
+        let home = tempfile::tempdir().expect("home");
+        let mut log = EventLog::open(&repo.path().join(".shprd").join("events.jsonl")).unwrap();
+        log.append(
+            Actor::Human,
+            EventKind::RunStarted {
+                run_id: "r1".to_string(),
+                repo: repo.path().display().to_string(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m8".to_string(),
+            },
+            &SystemClock,
+        )
+        .unwrap();
+        let app = App::prepare(repo.path(), 18_080, &Actor::Human, state.path(), None)
+            .expect("prepare")
+            .with_home(home.path().to_path_buf());
+        (app, repo, state, home)
+    }
+
+    #[tokio::test]
+    async fn a_hit_reuses_the_built_board_and_a_settings_change_rebuilds_it() {
+        let (app, _repo, _state, home) = app();
+        let first = cached_board(&app.state).await.unwrap();
+        let builds = BOARD_BUILDS.load(Ordering::Relaxed);
+        let again = cached_board(&app.state).await.unwrap();
+        // The same board, version and body: nothing was built for the hit.
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(BOARD_BUILDS.load(Ordering::Relaxed), builds);
+
+        // A rename in the person's settings file is seen without a log write.
+        let file = shprd_core::settings::user_file(home.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "version = 1\n\n[roles.worker]\ntitle = \"Dev\"\n").unwrap();
+        let renamed = cached_board(&app.state).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &renamed));
+        assert_ne!(renamed.version, first.version);
+        let body: serde_json::Value = serde_json::from_slice(&renamed.body).unwrap();
+        assert_eq!(body["role_titles"]["worker"], "Dev");
+        let before: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+        assert_ne!(before["role_titles"]["worker"], "Dev");
+
+        // And is cached in its turn.
+        let hit = cached_board(&app.state).await.unwrap();
+        assert!(Arc::ptr_eq(&renamed, &hit));
     }
 }
