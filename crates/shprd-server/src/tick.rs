@@ -2935,6 +2935,23 @@ impl Worker {
                     self.repo.display()
                 )
             })?;
+        // The integration worktree is the run lock's to guard: a hand-run
+        // `shprd sync`, `gate`, `land` or `approve` holds it while it merges
+        // there, and a second merge at the same time can rewind the first.
+        // Waiting would hold the pass, so a busy lock ends this attempt and the
+        // next pass lands the task.
+        let _run_lock = match integrate::try_lock_run(&self.home, &repo_name, &run.run_id) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Ok(StepReport::failed(
+                    step,
+                    waiting_message(
+                        "another command is working in the integration worktree; landing is retried next pass",
+                    ),
+                ));
+            }
+            Err(err) => return Err(LandFail::at(&task.id, "taking the run lock", err)),
+        };
         let layout = Layout::from_settings(&self.home, &self.repo);
         let worktree = integrate::open_integration_branch(
             &self.repo,
