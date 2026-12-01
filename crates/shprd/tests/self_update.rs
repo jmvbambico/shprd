@@ -501,6 +501,17 @@ impl World {
             .collect()
     }
 
+    /// Makes the last attempt old enough that the quiet period is over.
+    fn end_quiet_period(&self) {
+        let path = self.work.join("attempts.json");
+        let mut all: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for attempt in all.as_object_mut().unwrap().values_mut() {
+            attempt["at_ms"] = serde_json::json!(0);
+        }
+        fs::write(&path, all.to_string()).unwrap();
+    }
+
     fn installed(&self) -> serde_json::Value {
         serde_json::from_str(&fs::read_to_string(self.work.join("installed.json")).unwrap())
             .unwrap()
@@ -578,7 +589,7 @@ fn a_code_landing_builds_once_outside_the_repo_and_restarts_once() {
 }
 
 #[test]
-fn a_landing_during_a_build_causes_exactly_one_more_build() {
+fn a_landing_during_a_build_is_left_for_the_next_pass_after_the_quiet_period() {
     if !have_python() {
         return;
     }
@@ -588,15 +599,14 @@ fn a_landing_during_a_build_causes_exactly_one_more_build() {
     let builds = world.log_lines("build");
     assert_eq!(
         builds.len(),
-        2,
-        "one build, then one more for what landed: {builds:?}"
+        1,
+        "one build; what landed meanwhile waits out the quiet period: {builds:?}"
     );
     let newest = git(&world.repo, &["rev-parse", "HEAD"]);
     assert_ne!(newest, world.head_sha);
-    assert!(builds[1].contains(&format!("head={newest}")), "{builds:?}");
-    assert_eq!(
-        world.installed()[world.repo.display().to_string()],
-        newest.as_str()
+    assert!(
+        builds[0].contains(&format!("head={}", world.head_sha)),
+        "{builds:?}"
     );
 }
 
@@ -767,7 +777,13 @@ fn a_failed_update_card_clears_once_a_later_update_succeeds() {
         state.escalations
     );
     assert_eq!(open_cards(&world.repo).len(), 1, "one card for the failure");
-    // A later update succeeds: the card leaves.
+    // The same head is not tried again: the failure is remembered.
+    let same = world.helper("ok", "v2");
+    assert!(same.status.success(), "{same:?}");
+    assert!(!world.binary_text().contains("VERSION=v2"));
+    // A later landing that touches shprd's code is tried, and succeeds: the
+    // card leaves.
+    land_more(&world, "crates/z.rs");
     let ok = world.helper("ok", "v2");
     assert!(ok.status.success(), "{ok:?}");
     assert!(world.binary_text().contains("VERSION=v2"));
@@ -787,14 +803,22 @@ fn a_failure_after_a_success_stays_open() {
     let world = World::new("crates/x.rs", "v2");
     world.start_run();
     world.helper("fail", "v2");
+    land_more(&world, "crates/z.rs");
     world.helper("ok", "v2");
     assert!(open_cards(&world.repo).is_empty());
-    // A new landing whose build fails raises a card newer than the success.
-    fs::write(world.repo.join("crates/y.rs"), "fn y() {}\n").unwrap();
-    git(&world.repo, &["add", "."]);
-    git(&world.repo, &["commit", "-qm", "later landing"]);
+    // A new landing whose build fails raises a card newer than the success,
+    // once the quiet period after the success is over.
+    world.end_quiet_period();
+    land_more(&world, "crates/y.rs");
     world.helper("fail", "v3");
     assert_eq!(open_cards(&world.repo).len(), 1, "the new failure is open");
+}
+
+/// A later landing on the integration branch that touches `path`.
+fn land_more(world: &World, path: &str) {
+    fs::write(world.repo.join(path), "fn more() {}\n").unwrap();
+    git(&world.repo, &["add", "."]);
+    git(&world.repo, &["commit", "-qm", "later landing"]);
 }
 
 fn ctx_state(repo: &Path) -> shprd_core::state::RunState {

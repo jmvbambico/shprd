@@ -154,6 +154,16 @@ pub fn run(args: &SetupArgs, home: Option<&Path>, json: bool) -> Result<(), CliE
                 fs::create_dir_all(parent)
                     .map_err(|e| CliError::other(anyhow!("{}: {e}", parent.display())))?;
             }
+            // The file is rewritten in place, so the person's own is kept first.
+            if config.exists() {
+                let mut backup = config.clone().into_os_string();
+                backup.push(".shprd-bak");
+                let backup = PathBuf::from(backup);
+                if !backup.exists() {
+                    fs::copy(&config, &backup)
+                        .map_err(|e| CliError::other(anyhow!("{}: {e}", backup.display())))?;
+                }
+            }
             fs::write(&config, &merged)
                 .map_err(|e| CliError::other(anyhow!("{}: {e}", config.display())))?;
         }
