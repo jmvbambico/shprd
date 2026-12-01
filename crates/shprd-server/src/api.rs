@@ -835,6 +835,60 @@ async fn health(
 /// so a step that failed is visible on the board as well as in the service's own
 /// output: `shprd status` reads the same file.
 async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<SnapshotDto>, ApiReject> {
+    // One build serves every panel: the board is rebuilt when the log's stamp
+    // moves, or after [`SNAPSHOT_TTL`] for what moves without a log write (the
+    // host's agents, branch tips, the last pass). Concurrent requests wait for
+    // the one build instead of each running their own.
+    type Slot = (Option<Stamp>, Instant, SnapshotDto);
+    static CACHE: std::sync::Mutex<Vec<(PathBuf, Slot)>> = std::sync::Mutex::new(Vec::new());
+    static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let key = state.repo.clone();
+    let stamp_of = |repo: PathBuf| blocking(move || ledger::stamp(&repo));
+    let fresh = |stamp: &Option<Stamp>| {
+        CACHE.lock().ok().and_then(|cache| {
+            cache
+                .iter()
+                .find(|(k, (at, when, _))| {
+                    *k == key && at == stamp && when.elapsed() < SNAPSHOT_TTL
+                })
+                .map(|(_, (_, _, snapshot))| snapshot.clone())
+        })
+    };
+    let stamp = stamp_of(state.repo.clone()).await?.ok();
+    if let Some(snapshot) = stamp.as_ref().and_then(fresh) {
+        return with_titles(&state, snapshot).await;
+    }
+    let _building = BUILD.lock().await;
+    // Whoever built while this request waited has already answered it.
+    let stamp = stamp_of(state.repo.clone()).await?.ok();
+    if let Some(snapshot) = stamp.as_ref().and_then(fresh) {
+        return with_titles(&state, snapshot).await;
+    }
+    let snapshot = build_snapshot(&state).await?;
+    if let (Some(stamp), Ok(mut cache)) = (stamp, CACHE.lock()) {
+        cache.retain(|(k, _)| *k != key);
+        cache.push((key, (stamp, Instant::now(), snapshot.clone())));
+    }
+    with_titles(&state, snapshot).await
+}
+
+/// Puts the role titles on a board. They are read per request, not cached: a
+/// rename in Settings is not a log event, so no stamp would move for it.
+async fn with_titles(
+    state: &AppState,
+    mut snapshot: SnapshotDto,
+) -> Result<Json<SnapshotDto>, ApiReject> {
+    let state = state.clone();
+    snapshot.role_titles = blocking(move || settings_api::role_titles(&state)).await?;
+    Ok(Json(snapshot))
+}
+
+/// How long a built board is served when the log has not changed.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+
+/// Folds the log and gathers everything the board shows, once.
+async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
+    let state = state.clone();
     let repo = state.repo.clone();
     let dir = state.state_dir.clone();
     let loaded = blocking(move || {
@@ -885,9 +939,7 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     })
     .await?;
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
-    let titles_state = state.clone();
-    snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
-    Ok(Json(snapshot))
+    Ok(snapshot)
 }
 
 /// `GET /api/graph`: where the graph's program is, and the command that draws
@@ -1474,6 +1526,8 @@ async fn pump(mut socket: WebSocket, state: AppState) {
     let opened = Instant::now();
     let mut heard = opened;
     let mut ping_at = opened + limits.ping;
+    // The stamp of the log the last read saw; `None` until one has been read.
+    let mut read_stamp: Option<Option<Stamp>> = None;
     loop {
         let tick = tokio::time::sleep(TICK);
         tokio::select! {
@@ -1523,6 +1577,16 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             ping_at = now + limits.ping;
         }
 
+        // A `stat` first, as the long poll does: an unchanged log has nothing
+        // new, so the tick costs no read.
+        let repo = state.repo.clone();
+        let current = match blocking(move || ledger::stamp(&repo)).await {
+            Ok(Ok(stamp)) => stamp,
+            Ok(Err(_)) | Err(_) => continue,
+        };
+        if read_stamp == Some(current) {
+            continue;
+        }
         let repo = state.repo.clone();
         let events = match blocking(move || ledger::read_since(&repo, since)).await {
             Ok(Ok(events)) => events,
@@ -1530,6 +1594,9 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             // next tick tries again.
             Ok(Err(_)) | Err(_) => continue,
         };
+        if events.len() < ledger::MAX_CHANGE_EVENTS {
+            read_stamp = Some(current);
+        }
         if events.is_empty() {
             continue;
         }
