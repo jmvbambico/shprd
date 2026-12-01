@@ -1085,8 +1085,12 @@ fn check_landing_gate_once(state: &RunState, task: &str, attempt: u32) -> Result
         .tasks
         .get(task)
         .and_then(|found| found.attempts.iter().find(|current| current.n == attempt))
-        .and_then(|current| current.gates.last())
-        .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed);
+        .is_some_and(|current| {
+            current
+                .gates
+                .iter()
+                .any(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
+        });
     if ended_on_it {
         Err(RuleError::LandingGateAlreadyFailed {
             task: task.to_string(),

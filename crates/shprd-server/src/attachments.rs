@@ -109,18 +109,17 @@ pub fn store(
     let mut stored = Vec::new();
     for (index, item) in items.iter().enumerate() {
         match copy_one(&folder, uploads, paths_ok, index, item) {
-            Ok(path) => {
-                if let Some(id) = item.upload.as_deref() {
-                    // An upload is consumed: it was staged for this message.
-                    let _ = fs::remove_file(uploads.join(id));
-                }
-                stored.push(path);
-            }
+            Ok(path) => stored.push(path),
             Err(reject) => {
                 let _ = fs::remove_dir_all(&folder);
                 return Err(reject);
             }
         }
+    }
+    // Uploads are consumed only once every copy succeeded, so naming one id
+    // twice in a message works and a refused message keeps its uploads.
+    for id in items.iter().filter_map(|item| item.upload.as_deref()) {
+        let _ = fs::remove_file(uploads.join(id));
     }
     Ok(stored)
 }
@@ -230,6 +229,7 @@ pub fn stage(uploads: &Path, name: &str, bytes: &[u8]) -> Result<String, ApiReje
     fs::create_dir_all(uploads).map_err(|err| {
         ApiReject::internal(format!("could not make {}: {err}", uploads.display()))
     })?;
+    sweep_uploads(uploads)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
@@ -242,6 +242,40 @@ pub fn stage(uploads: &Path, name: &str, bytes: &[u8]) -> Result<String, ApiReje
     fs::write(&path, bytes)
         .map_err(|err| ApiReject::internal(format!("could not keep the upload: {err}")))?;
     Ok(id)
+}
+
+/// The most staged uploads kept at once, and how long one waits unclaimed.
+const MAX_STAGED: usize = 64;
+const STAGED_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Removes staged uploads nobody claimed within an hour, and refuses a new one
+/// while `MAX_STAGED` are waiting, so an unused route cannot fill the disk.
+fn sweep_uploads(uploads: &Path) -> Result<(), ApiReject> {
+    let Ok(entries) = fs::read_dir(uploads) else {
+        return Ok(());
+    };
+    let mut kept = 0usize;
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > STAGED_TTL);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        } else {
+            kept += 1;
+        }
+    }
+    if kept >= MAX_STAGED {
+        return Err(ApiReject::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            crate::dto::ErrorCode::Refused,
+            "too many uploads are waiting to be sent; send a message with them or wait",
+        ));
+    }
+    Ok(())
 }
 
 /// Removes the copies of a message that was not sent (the host refused it), so a retry does not
