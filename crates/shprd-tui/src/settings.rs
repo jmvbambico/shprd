@@ -584,7 +584,10 @@ mod tests {
         );
         // The repository target and a remove.
         press(&mut state, KeyCode::Char('s'));
-        assert!(press(&mut state, KeyCode::Char('d')).is_none(), "asks first");
+        assert!(
+            press(&mut state, KeyCode::Char('d')).is_none(),
+            "asks first"
+        );
         let put = press(&mut state, KeyCode::Char('d')).expect("a remove");
         assert_eq!(
             put,

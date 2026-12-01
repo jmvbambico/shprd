@@ -14,12 +14,12 @@ use std::thread::{self, JoinHandle};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use shprd_api::dto::{AnswerAsk, AskDto, ChatAnswerDto, ChatDto, ChatMessageDto, ChatQuestionDto};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::client::Client;
 use crate::view::{View, cut};

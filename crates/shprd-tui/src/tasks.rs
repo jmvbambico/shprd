@@ -516,7 +516,11 @@ impl Panel for TasksPanel {
         let wide = usize::from(body.width).max(1);
         let rows = |l: &Line<'_>| l.width().div_ceil(wide).max(1);
         let selected = lines.iter().position(|(_, on)| *on).unwrap_or(0);
-        let at = lines.iter().take(selected).map(|(l, _)| rows(l)).sum::<usize>();
+        let at = lines
+            .iter()
+            .take(selected)
+            .map(|(l, _)| rows(l))
+            .sum::<usize>();
         let height = usize::from(body.height).max(1);
         let offset = at.saturating_sub(height.saturating_sub(2));
         let lines: Vec<Line<'static>> = lines.into_iter().map(|(line, _)| line).collect();

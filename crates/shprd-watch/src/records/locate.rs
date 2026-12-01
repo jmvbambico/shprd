@@ -133,8 +133,9 @@ fn each_file(dir: &Path, f: &mut impl FnMut(&Path)) {
 /// The first line of a rollout never changes, so a read one is remembered by
 /// path: a pass over hundreds of rollouts opens only the ones it has not seen.
 fn codex_cwd(path: &Path) -> Option<PathBuf> {
-    static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>> =
-        std::sync::OnceLock::new();
+    static KNOWN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+    > = std::sync::OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);
     if let Ok(map) = known.lock()
         && let Some(cwd) = map.get(path)
