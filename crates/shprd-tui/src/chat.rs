@@ -7,13 +7,14 @@
 //! the drawing thread. Pure chat: no strips, no board; the Tasks panel owns
 //! those.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -30,6 +31,9 @@ pub const COORDINATOR: &str = "coordinator";
 pub const POLL_MS: u64 = 2_000;
 
 /// What a failed read is called, so only it frees the one read in flight.
+/// How many of the newest messages are wrapped and drawn.
+const HISTORY_CAP: usize = 300;
+
 const READING: &str = "reading the chat";
 
 /// How many lines a page key scrolls.
@@ -135,6 +139,22 @@ pub struct ChatState {
     want_older: bool,
     last_poll_ms: u64,
     max_scroll: Cell<usize>,
+    /// The line last handed to the worker, put back when the send failed.
+    last_sent: Option<String>,
+    /// The ask a `!` line was started against, fixed when the `!` was typed.
+    bang_ask: Option<String>,
+    wrapped: RefCell<Option<(WrapKey, Vec<Line<'static>>)>>,
+}
+
+/// What the wrapped conversation was built from; equal keys mean equal lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrapKey {
+    width: usize,
+    count: usize,
+    last_len: usize,
+    notice: Option<String>,
+    note: Option<String>,
+    loaded: bool,
 }
 
 impl Default for ChatState {
@@ -158,6 +178,9 @@ impl Default for ChatState {
             want_older: false,
             last_poll_ms: 0,
             max_scroll: Cell::new(0),
+            last_sent: None,
+            bang_ask: None,
+            wrapped: RefCell::new(None),
         }
     }
 }
@@ -239,10 +262,12 @@ impl ChatState {
     pub fn apply(&mut self, event: ChatEvent) {
         match event {
             ChatEvent::Page { kind, page } => {
-                self.in_flight = false;
+                // A late page for a space left behind says nothing about the
+                // fetch now in flight for this one.
                 if page.space != self.space {
                     return;
                 }
+                self.in_flight = false;
                 self.error = None;
                 self.program = page.program.clone().or(self.program.take());
                 self.note = page.note.clone();
@@ -285,6 +310,12 @@ impl ChatState {
             ChatEvent::Failed { what, reason } => {
                 if what == READING {
                     self.in_flight = false;
+                } else if what == "sending"
+                    && self.input.is_empty()
+                    && let Some(text) = self.last_sent.take()
+                {
+                    // The send did not go: the text comes back, not lost.
+                    self.input = text;
                 }
                 self.error = Some(format!("{what}: {reason}"));
             }
@@ -327,7 +358,15 @@ impl ChatState {
             }
             return Ok(Command::Answer(answer));
         }
-        if let Some(ask) = self.asks(view).first() {
+        let asks = self.asks(view);
+        let bound = match &self.bang_ask {
+            Some(id) => match asks.iter().find(|ask| &ask.id == id) {
+                Some(ask) => Some(*ask),
+                None => return Err("the ask you were answering is gone; retype".to_owned()),
+            },
+            None => asks.first().copied(),
+        };
+        if let Some(ask) = bound {
             let answer = match number {
                 Some(n) if (1..=ask.options.len()).contains(&n) => ask.options[n - 1].clone(),
                 _ => arg.to_owned(),
@@ -360,18 +399,32 @@ impl ChatState {
             }
             KeyCode::Char('n') if ctrl => self.step_space(view, true),
             KeyCode::Char('p') if ctrl => self.step_space(view, false),
-            KeyCode::Char(c) if !ctrl => self.input.push(c),
+            KeyCode::Char(c) if !ctrl => {
+                if self.input.is_empty() && c == '!' {
+                    self.bang_ask = self.asks(view).first().map(|ask| ask.id.clone());
+                }
+                self.input.push(c);
+            }
             KeyCode::Backspace => {
                 self.input.pop();
+                if self.input.is_empty() {
+                    self.bang_ask = None;
+                }
             }
-            KeyCode::Esc => self.input.clear(),
+            KeyCode::Esc => {
+                self.input.clear();
+                self.bang_ask = None;
+            }
             KeyCode::PageUp | KeyCode::Up => self.scroll_up(),
             KeyCode::PageDown | KeyCode::Down => {
                 self.scroll = self.scroll.saturating_sub(PAGE);
             }
             KeyCode::Enter => match self.command_for(view, &self.input) {
                 Ok(command) => {
+                    self.last_sent = matches!(command, Command::Send { .. })
+                        .then(|| std::mem::take(&mut self.input));
                     self.input.clear();
+                    self.bang_ask = None;
                     self.error = None;
                     self.scroll = 0;
                     self.sent();
@@ -382,6 +435,20 @@ impl ChatState {
             _ => {}
         }
         None
+    }
+
+    /// Takes pasted text into the line: breaks become spaces, so a paste is
+    /// one line the person reads and sends, never a line per Enter, and a `!`
+    /// in the middle of it answers nothing.
+    pub fn paste(&mut self, text: &str, view: &View) {
+        let flat: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        if self.input.is_empty() && flat.starts_with('!') {
+            self.bang_ask = self.asks(view).first().map(|ask| ask.id.clone());
+        }
+        self.input.push_str(&flat);
     }
 
     fn scroll_up(&mut self) {
@@ -395,6 +462,25 @@ impl ChatState {
     /// The conversation as wrapped lines for `width` columns.
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let width = width.max(12);
+        let key = WrapKey {
+            width,
+            count: self.messages.len(),
+            last_len: self.messages.last().map_or(0, |m| m.text.len()),
+            notice: self.notice.clone(),
+            note: self.note.clone(),
+            loaded: self.loaded,
+        };
+        if let Some((cached, lines)) = &*self.wrapped.borrow()
+            && *cached == key
+        {
+            return lines.clone();
+        }
+        let lines = self.build_lines(width);
+        *self.wrapped.borrow_mut() = Some((key, lines.clone()));
+        lines
+    }
+
+    fn build_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
         if let Some(note) = &self.notice {
             out.push(Line::from(Span::styled(
@@ -413,7 +499,9 @@ impl ChatState {
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        for message in &self.messages {
+        // Only the newest messages are wrapped: a long history costs no more.
+        let from = self.messages.len().saturating_sub(HISTORY_CAP);
+        for message in &self.messages[from..] {
             let (label, color) = if message.role == "user" {
                 ("you   ", Color::LightCyan)
             } else {
@@ -572,21 +660,33 @@ fn ask_kind(ask: &AskDto) -> &'static str {
 /// Word-wraps `text` to `width` columns, keeping its own line breaks.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(4);
+    let cols = |text: &str| UnicodeWidthStr::width(text);
     let mut out = Vec::new();
     for raw in text.lines() {
         let mut line = String::new();
         for word in raw.split_whitespace() {
             let mut word = word.to_owned();
-            while word.chars().count() > width {
+            while cols(&word) > width {
                 if !line.is_empty() {
                     out.push(std::mem::take(&mut line));
                 }
-                let head: String = word.chars().take(width).collect();
-                word = word.chars().skip(width).collect();
+                let mut head = String::new();
+                let mut used = 0;
+                let mut rest = word.chars().peekable();
+                while let Some(&c) = rest.peek() {
+                    let w = UnicodeWidthChar::width(c).unwrap_or(0);
+                    if used + w > width && !head.is_empty() {
+                        break;
+                    }
+                    used += w;
+                    head.push(c);
+                    rest.next();
+                }
+                word = rest.collect();
                 out.push(head);
             }
-            let used = line.chars().count();
-            if used > 0 && used + 1 + word.chars().count() > width {
+            let used = cols(&line);
+            if used > 0 && used + 1 + cols(&word) > width {
                 out.push(std::mem::take(&mut line));
             }
             if !line.is_empty() {

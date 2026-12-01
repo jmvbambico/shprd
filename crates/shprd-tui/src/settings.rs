@@ -143,6 +143,8 @@ pub struct SettingsState {
     pub error: Option<String>,
     /// A request is out: ask for no other.
     pub busy: bool,
+    /// The key a first `d` was pressed on: the second one removes it.
+    confirm_remove: Option<String>,
 }
 
 impl SettingsState {
@@ -209,6 +211,9 @@ impl SettingsState {
             return None;
         }
         let len = self.doc.as_ref().map_or(0, |doc| doc.values.len());
+        if !matches!(key.code, KeyCode::Char('d') | KeyCode::Delete) {
+            self.confirm_remove = None;
+        }
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.selected = (self.selected + 1).min(len.saturating_sub(1));
@@ -224,7 +229,16 @@ impl SettingsState {
                 self.editing = Some(String::new());
             }
             KeyCode::Char('d') | KeyCode::Delete if self.current().is_some() => {
-                return self.write(None);
+                let key_name = self.current().map(|row| row.key.clone());
+                if self.confirm_remove.take() == key_name {
+                    return self.write(None);
+                }
+                self.notice = Some(format!(
+                    "press d again to remove {}",
+                    key_name.as_deref().unwrap_or("")
+                ));
+                self.confirm_remove = key_name;
+                return None;
             }
             KeyCode::Char('R') if !self.busy => {
                 self.busy = true;
@@ -570,6 +584,7 @@ mod tests {
         );
         // The repository target and a remove.
         press(&mut state, KeyCode::Char('s'));
+        assert!(press(&mut state, KeyCode::Char('d')).is_none(), "asks first");
         let put = press(&mut state, KeyCode::Char('d')).expect("a remove");
         assert_eq!(
             put,

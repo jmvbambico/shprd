@@ -23,10 +23,11 @@
 //! thing the panels call *service away* — and the worker tries again a couple of
 //! seconds later, so a dead service never leaves a frozen board.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
@@ -229,9 +230,9 @@ impl Feed {
 impl Drop for Feed {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Not joined: the worker may be inside an HTTP call that holds for
+        // seconds, and quitting must not wait on it. It sees the flag and ends.
+        drop(self.worker.take());
     }
 }
 
@@ -285,27 +286,53 @@ enum Outcome {
     Reconnect,
 }
 
-/// Sends a snapshot, then the changes of every task waiting on the person's
-/// Accept, so the screen can flag a protected path. A failed read leaves the
-/// task unflagged rather than failing the board.
-fn send_snapshot(client: &Client, tx: &Sender<FeedEvent>, snapshot: SnapshotDto) {
-    let waiting: Vec<String> = snapshot
-        .tasks
-        .iter()
-        .filter(|task| task.derived.for_you && task.derived.status == DerivedStatusDto::Ready)
-        .map(|task| task.id.clone())
-        .collect();
+/// Sends a snapshot, then reads, off the socket thread, the changes of each
+/// task waiting on the person's Accept whose `touched_at_ms` moved since the
+/// last read, so the screen can flag a protected path. A failed read leaves the
+/// task unflagged (and is tried again next time) rather than failing the board.
+fn send_snapshot(
+    client: &Client,
+    tx: &Sender<FeedEvent>,
+    seen: &Arc<Mutex<HashMap<String, u64>>>,
+    snapshot: SnapshotDto,
+) {
+    let waiting: Vec<(String, u64)> = {
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting: Vec<(String, u64)> = snapshot
+            .tasks
+            .iter()
+            .filter(|task| task.derived.for_you && task.derived.status == DerivedStatusDto::Ready)
+            .map(|task| (task.id.clone(), task.touched_at_ms))
+            .collect();
+        seen.retain(|id, _| waiting.iter().any(|(w, _)| w == id));
+        waiting
+            .into_iter()
+            .filter(|(id, touched)| seen.get(id) != Some(touched))
+            .collect()
+    };
     send(tx, FeedEvent::Snapshot(Box::new(snapshot)));
-    for id in waiting {
-        if let Ok(changes) = client.changes(&id) {
-            send(tx, FeedEvent::Changes(Box::new(changes)));
-        }
+    if waiting.is_empty() {
+        return;
     }
+    let (client, tx, seen) = (client.clone(), tx.clone(), Arc::clone(seen));
+    let _ = thread::Builder::new()
+        .name("shprd-tui-changes".to_owned())
+        .spawn(move || {
+            for (id, touched) in waiting {
+                if let Ok(changes) = client.changes(&id) {
+                    seen.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id, touched);
+                    send(&tx, FeedEvent::Changes(Box::new(changes)));
+                }
+            }
+        });
 }
 
 /// Follows one socket until it goes, and answers what the screen asked.
 fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Outcome, String> {
     let mut socket = Socket::connect(&client.socket_url())?;
+    let seen = Arc::new(Mutex::new(HashMap::new()));
     // A socket is opened either because the screen asked for one or because the
     // last one went, and either way the board may have moved while this client
     // was not looking: the first thing every socket does is read it back.
@@ -314,7 +341,7 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
     // The board as it is at this connect: a reconnect must not leave the screen
     // on a picture from before the outage.
     match client.state() {
-        Ok(snapshot) => send_snapshot(client, tx, snapshot),
+        Ok(snapshot) => send_snapshot(client, tx, &seen, snapshot),
         Err(err) => return Err(err.to_string()),
     }
     loop {
@@ -328,7 +355,7 @@ fn follow(shared: &Shared, client: &Client, tx: &Sender<FeedEvent>) -> Result<Ou
         // The screen's own asks: `r`, and a notice past the board it has.
         if shared.refresh.swap(false, Ordering::Relaxed) {
             match client.state() {
-                Ok(snapshot) => send_snapshot(client, tx, snapshot),
+                Ok(snapshot) => send_snapshot(client, tx, &seen, snapshot),
                 Err(err) => return Err(err.to_string()),
             }
         }
@@ -390,14 +417,19 @@ impl Socket {
         // A read waits at most one poll, so the worker is never deaf to its own
         // stop or refresh flag; a write is bounded so a wedged peer cannot hold
         // the thread.
+        // The handshake gets the long timeout: a loaded machine can take over a
+        // poll to answer the upgrade. Only afterwards is the read made short.
         stream
-            .set_read_timeout(Some(POLL))
+            .set_read_timeout(Some(TIMEOUT))
             .map_err(|err| err.to_string())?;
         stream
             .set_write_timeout(Some(TIMEOUT))
             .map_err(|err| err.to_string())?;
         let (ws, _response) = tungstenite::client(url, stream)
             .map_err(|err| format!("the socket did not open: {err}"))?;
+        ws.get_ref()
+            .set_read_timeout(Some(POLL))
+            .map_err(|err| err.to_string())?;
         Ok(Self { ws })
     }
 

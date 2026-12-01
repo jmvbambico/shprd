@@ -175,13 +175,20 @@ pub fn graph_rows<'a>(view: &'a View, filter: &str) -> Vec<GraphRow<'a>> {
     }
     let mut out = Vec::new();
     for (name, tasks) in &phases {
-        let parent_of = |row: &TaskRow| -> Option<String> {
-            row.deps
-                .iter()
-                .rev()
-                .find(|dep| tasks.iter().any(|t| &t.id == *dep))
-                .cloned()
-        };
+        let in_phase: std::collections::HashSet<&str> =
+            tasks.iter().map(|t| t.id.as_str()).collect();
+        // Each task's parent, found once for the phase.
+        let parents: std::collections::HashMap<&str, String> = tasks
+            .iter()
+            .filter_map(|row| {
+                row.deps
+                    .iter()
+                    .rev()
+                    .find(|dep| in_phase.contains(dep.as_str()))
+                    .map(|dep| (row.id.as_str(), dep.clone()))
+            })
+            .collect();
+        let parent_of = |row: &TaskRow| -> Option<String> { parents.get(row.id.as_str()).cloned() };
         out.push(GraphRow::Phase {
             name: name.to_uppercase(),
             done: tasks
@@ -271,7 +278,11 @@ pub struct TasksPanel {
     editing: bool,
     selected: Option<String>,
     open: Option<String>,
-    confirm_drop: Option<String>,
+    /// A key awaiting its second press: the letter and the task it was on.
+    confirm: Option<(char, String)>,
+    /// The row first shown with no cursor of the person's: keys keep acting on
+    /// it when a refresh puts another task on top.
+    pinned: std::cell::RefCell<Option<String>>,
 }
 
 impl Default for TasksPanel {
@@ -289,7 +300,8 @@ impl TasksPanel {
             editing: false,
             selected: None,
             open: None,
-            confirm_drop: None,
+            confirm: None,
+            pinned: std::cell::RefCell::new(None),
         }
     }
 
@@ -326,7 +338,10 @@ impl TasksPanel {
         let ids = self.ids(view);
         match &self.selected {
             Some(id) if ids.contains(id) => Some(id.clone()),
-            _ => ids.first().cloned(),
+            _ => match &*self.pinned.borrow() {
+                Some(id) if ids.contains(id) => Some(id.clone()),
+                _ => ids.first().cloned(),
+            },
         }
     }
 
@@ -409,7 +424,7 @@ impl Panel for TasksPanel {
                     self.open = self.cursor(view);
                     Keyed::handled()
                 }
-                KeyCode::Esc if self.confirm_drop.take().is_some() => Keyed::note("drop cancelled"),
+                KeyCode::Esc if self.confirm.take().is_some() => Keyed::note("cancelled"),
                 KeyCode::Esc if self.open.is_some() => {
                     self.open = None;
                     Keyed::handled()
@@ -424,8 +439,8 @@ impl Panel for TasksPanel {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return Keyed::default();
         }
-        // Any key but the second `d` calls a drop off.
-        let confirming = self.confirm_drop.take();
+        // Any key but the second press of the same letter calls it off.
+        let confirming = self.confirm.take();
         match c {
             'j' => self.step(view, 1),
             'k' => self.step(view, -1),
@@ -437,11 +452,25 @@ impl Panel for TasksPanel {
                     Mode::Graph => Mode::List,
                 };
             }
-            'd' => {
+            letter => {
                 let Some(row) = self.target(view) else {
-                    return Keyed::handled();
+                    return Keyed::default();
                 };
-                if confirming.as_deref() == Some(row.id.as_str()) {
+                // Accept, stop and drop cannot be undone: the same key twice.
+                if matches!(letter, 'a' | 'x' | 'd') {
+                    let sure = confirming.as_ref() == Some(&(letter, row.id.clone()));
+                    if !sure {
+                        let id = row.id.clone();
+                        let word = match letter {
+                            'a' => "accept",
+                            'x' => "stop",
+                            _ => "drop",
+                        };
+                        self.confirm = Some((letter, id.clone()));
+                        return Keyed::note(format!("press {letter} again to {word} {id}"));
+                    }
+                }
+                if letter == 'd' {
                     let task = row.id.clone();
                     return Keyed::act(
                         format!("drop {task}"),
@@ -451,14 +480,6 @@ impl Panel for TasksPanel {
                         },
                     );
                 }
-                let id = row.id.clone();
-                self.confirm_drop = Some(id.clone());
-                return Keyed::note(format!("press d again to drop {id}"));
-            }
-            letter => {
-                let Some(row) = self.target(view) else {
-                    return Keyed::default();
-                };
                 return match action_for(letter, row) {
                     Some((what, action)) => Keyed::act(what, action),
                     None => Keyed::default(),
@@ -479,6 +500,10 @@ impl Panel for TasksPanel {
         ])
         .areas(inner);
         frame.render_widget(Paragraph::new(self.header(view)), head);
+        if self.selected.is_none() {
+            let pin = self.cursor(view);
+            *self.pinned.borrow_mut() = pin;
+        }
         let lines = match &self.open {
             Some(id) => self.detail(view, id),
             None => match self.mode {
@@ -486,7 +511,12 @@ impl Panel for TasksPanel {
                 Mode::Graph => self.graph(view, usize::from(body.width)),
             },
         };
-        let at = lines.iter().position(|(_, on)| *on).unwrap_or(0);
+        // The offset counts screen rows, not lines: a line that wraps is more
+        // than one, and the selected one must stay on screen.
+        let wide = usize::from(body.width).max(1);
+        let rows = |l: &Line<'_>| l.width().div_ceil(wide).max(1);
+        let selected = lines.iter().position(|(_, on)| *on).unwrap_or(0);
+        let at = lines.iter().take(selected).map(|(l, _)| rows(l)).sum::<usize>();
         let height = usize::from(body.height).max(1);
         let offset = at.saturating_sub(height.saturating_sub(2));
         let lines: Vec<Line<'static>> = lines.into_iter().map(|(line, _)| line).collect();
@@ -987,6 +1017,7 @@ mod tests {
             (what, serde_json::to_value(action).unwrap()["kind"].clone())
         };
         press(&mut panel, &v, KeyCode::Char('j'));
+        press(&mut panel, &v, KeyCode::Char('a'));
         let (what, k) = kind(press(&mut panel, &v, KeyCode::Char('a')));
         assert_eq!(
             (what.as_str(), k.as_str()),
@@ -997,7 +1028,10 @@ mod tests {
             "task.start"
         );
         assert_eq!(
-            kind(press(&mut panel, &v, KeyCode::Char('x'))).1,
+            {
+                press(&mut panel, &v, KeyCode::Char('x'));
+                kind(press(&mut panel, &v, KeyCode::Char('x'))).1
+            },
             "task.stop"
         );
         assert_eq!(

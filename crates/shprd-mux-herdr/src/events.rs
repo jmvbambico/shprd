@@ -28,11 +28,14 @@ use crate::panes::map_status;
 
 /// How long to wait between two snapshots while [`crate::HerdrMux::poll_events`]
 /// waits for something to happen.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often a live stream re-reads the pane list, to subscribe to panes that
 /// were created after the stream started.
-const PANE_REFRESH: Duration = Duration::from_secs(1);
+const PANE_REFRESH: Duration = Duration::from_secs(2);
+
+/// The longest line read from the event stream; a longer one is not an event.
+const MAX_LINE: u64 = 1 << 20;
 
 /// How long a write to the event socket may take.
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -203,6 +206,20 @@ impl HerdrMux {
     fn stream_events(&self, timeout: Duration) -> Option<Vec<MuxEvent>> {
         let path = self.socket_path().ok()?;
         let baseline = self.snapshot().ok()?;
+        // What changed between the last wait's snapshot and this one is not lost
+        // to the stream: it is reported now, as the poll path would.
+        let missed = {
+            let mut seen = self.seen();
+            let missed = seen
+                .as_ref()
+                .map(|previous| baseline.changes_from(previous))
+                .unwrap_or_default();
+            *seen = Some(baseline.clone());
+            missed
+        };
+        if !missed.is_empty() {
+            return Some(missed);
+        }
         let panes: Vec<String> = baseline.panes.keys().cloned().collect();
         let mut stream = UnixStream::connect(path).ok()?;
         stream.set_write_timeout(Some(STREAM_IO_TIMEOUT)).ok()?;
@@ -228,16 +245,30 @@ impl HerdrMux {
                 break;
             }
             reader.get_ref().set_read_timeout(Some(wait)).ok()?;
-            line.clear();
-            match reader.read_line(&mut line) {
+            // A line cut by a read timeout stays in `line` and is finished by
+            // the next read; only a whole line is parsed and cleared.
+            use std::io::Read as _;
+            match (&mut reader).take(MAX_LINE).read_line(&mut line) {
                 Ok(0) => break,
-                Ok(_) => match parse_stream_line(&line) {
-                    Ok(StreamLine::Acknowledged) => acknowledged = true,
-                    Ok(StreamLine::Event(event)) if acknowledged => events.push(event),
-                    Ok(_) => {}
-                    Err(_) if !acknowledged => return None,
-                    Err(_) => {}
-                },
+                Ok(_) if !line.ends_with('\n') && line.len() as u64 >= MAX_LINE => {
+                    // No newline in a megabyte: not an event stream.
+                    if !acknowledged {
+                        return None;
+                    }
+                    break;
+                }
+                Ok(_) if !line.ends_with('\n') => {}
+                Ok(_) => {
+                    let parsed = parse_stream_line(&line);
+                    line.clear();
+                    match parsed {
+                        Ok(StreamLine::Acknowledged) => acknowledged = true,
+                        Ok(StreamLine::Event(event)) if acknowledged => events.push(event),
+                        Ok(_) => {}
+                        Err(_) if !acknowledged => return None,
+                        Err(_) => {}
+                    }
+                }
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                 {
@@ -265,6 +296,13 @@ impl HerdrMux {
                     }
                 }
                 Err(_) => break,
+            }
+        }
+        if !events.is_empty() {
+            // What was just reported must not be reported again by the next
+            // wait's diff against the remembered snapshot.
+            if let Ok(now) = self.snapshot() {
+                *self.seen() = Some(now);
             }
         }
         (acknowledged || !events.is_empty()).then_some(events)
