@@ -15,6 +15,10 @@
 //!   asks nothing more until the reset, and serves the last answers it has, so
 //!   the board keeps its cards.
 //!
+//! The back-off is also written to `<repo>/.shprd/forge-backoff` (until when, and
+//! why), so a hand-run `shprd land` during a back-off reads it and asks nothing,
+//! the same as the service.
+//!
 //! Merging, closing and creating always reach the forge and drop what they make
 //! stale.
 
@@ -76,12 +80,44 @@ struct Memory {
 pub struct ForgeCache {
     /// The memory behind its lock.
     memory: Mutex<Memory>,
+    /// Where the back-off is kept for other processes, when there is a state dir.
+    backoff_file: Option<PathBuf>,
 }
 
 impl ForgeCache {
     /// An empty cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty cache whose back-off is shared through `file` with every other
+    /// process (the service and the CLI) that names the same file.
+    pub fn with_backoff_file(file: PathBuf) -> Self {
+        Self {
+            memory: Mutex::default(),
+            backoff_file: Some(file),
+        }
+    }
+
+    /// The back-off another process (or an earlier run of this one) recorded
+    /// that is still in force at `now`: `(until, why)`.
+    fn persisted_backoff(&self, now: u64) -> Option<(u64, String)> {
+        let text = std::fs::read_to_string(self.backoff_file.as_ref()?).ok()?;
+        let (until, why) = text.split_once('\n')?;
+        let until: u64 = until.trim().parse().ok()?;
+        (until > now).then(|| (until, why.trim().to_string()))
+    }
+
+    /// Records a back-off for the other processes. Best effort: a state dir
+    /// that cannot be written only costs the sharing.
+    fn persist_backoff(&self, until: u64, why: &str) {
+        let Some(file) = &self.backoff_file else {
+            return;
+        };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, format!("{until}\n{why}\n"));
     }
 
     /// The memory, whatever happened to the thread that last held it.
@@ -99,7 +135,11 @@ pub fn shared_cache(repo: &Path) -> Arc<ForgeCache> {
     let mut map = map
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(map.entry(repo.to_path_buf()).or_default())
+    Arc::clone(map.entry(repo.to_path_buf()).or_insert_with(|| {
+        Arc::new(ForgeCache::with_backoff_file(
+            repo.join(".shprd").join("forge-backoff"),
+        ))
+    }))
 }
 
 /// The wall clock, in epoch milliseconds.
@@ -148,8 +188,16 @@ impl<F: Forge> CachingForge<F> {
     }
 
     /// The back-off in force at `now`, if any.
+    ///
+    /// A back-off another process recorded counts, and is remembered here.
     fn backoff(&self, now: u64) -> Option<u64> {
-        self.cache.lock().backoff_until.filter(|until| *until > now)
+        let mut memory = self.cache.lock();
+        if let Some(until) = memory.backoff_until.filter(|until| *until > now) {
+            return Some(until);
+        }
+        let (until, _) = self.cache.persisted_backoff(now)?;
+        memory.backoff_until = Some(until);
+        Some(until)
     }
 
     /// Notes a rate-limit error: backs off until the reset and queues one notice.
@@ -162,9 +210,13 @@ impl<F: Forge> CachingForge<F> {
         let until = reset_ms
             .unwrap_or(now + FALLBACK_BACKOFF_MS)
             .min(now + MAX_BACKOFF_MS);
+        let already = self.backoff(now).is_some();
         let mut memory = self.cache.lock();
-        let already = memory.backoff_until.is_some_and(|prev| prev > now);
         memory.backoff_until = Some(until);
+        self.cache.persist_backoff(
+            until,
+            "GitHub's API rate limit is spent (shprd backs off until the reset)",
+        );
         if !already {
             memory.notice = Some(format!(
                 "GitHub's API rate limit is spent, so landings and the release card wait \
@@ -652,6 +704,49 @@ mod tests {
         *inner.limited.lock().unwrap() = false;
         time.store((1_000 + 1_800) * 1000 + 1, Ordering::SeqCst);
         assert!(forge.find_open("x").is_ok());
+    }
+
+    #[test]
+    fn a_back_off_is_shared_with_another_process_through_the_state_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join(".shprd").join("forge-backoff");
+        let inner = Arc::new(Counting {
+            reset: 1_000 + 1_800,
+            ..Arc::try_unwrap(Counting::new()).ok().unwrap()
+        });
+        *inner.limited.lock().unwrap() = true;
+        let time = Arc::new(AtomicU64::new(1_000_000));
+        let clock = |t: &Arc<AtomicU64>| {
+            let t = Arc::clone(t);
+            Arc::new(move || t.load(Ordering::SeqCst)) as Clock
+        };
+        // The service hits the limit and records the back-off.
+        let service = CachingForge::new(
+            Arc::clone(&inner),
+            Arc::new(ForgeCache::with_backoff_file(file.clone())),
+        )
+        .with_clock(clock(&time));
+        assert!(service.status(7).is_err());
+        assert_eq!(inner.count(), 1);
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            kept.starts_with("2800000\n") && kept.contains("rate limit"),
+            "{kept}"
+        );
+        // A hand-run CLI (its own, empty cache) asks nothing during the back-off.
+        let other = Counting::new();
+        let cli = CachingForge::new(
+            Arc::clone(&other),
+            Arc::new(ForgeCache::with_backoff_file(file.clone())),
+        )
+        .with_clock(clock(&time));
+        assert!(cli.status(7).is_err());
+        assert!(cli.merge(7, "aaa").is_err());
+        assert_eq!(other.count(), 0, "the CLI never reached GitHub");
+        // After the reset it asks again.
+        time.store(2_800_001, Ordering::SeqCst);
+        assert!(cli.status(7).is_ok());
+        assert_eq!(other.count(), 1);
     }
 
     /// Replays one minute of the live board — a tick every 15 s over 3 task pull

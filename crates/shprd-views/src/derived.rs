@@ -645,6 +645,22 @@ impl TaskSignal {
 
     /// [`Self::from_state`] read at `now_ms`: the time a clash notice is aged against.
     pub fn from_state_at(state: &RunState, id: &str, now_ms: u64) -> Option<Self> {
+        Self::from_state_indexed(
+            state,
+            &crate::cards::EscalationIndex::new(state),
+            id,
+            now_ms,
+        )
+    }
+
+    /// [`Self::from_state_at`] with the escalations already indexed: a caller that reads
+    /// every task builds the index once per fold and passes it here.
+    pub fn from_state_indexed(
+        state: &RunState,
+        index: &crate::cards::EscalationIndex<'_>,
+        id: &str,
+        now_ms: u64,
+    ) -> Option<Self> {
         let task = state.tasks.get(id)?;
         Some(Self {
             status: task.status,
@@ -667,11 +683,12 @@ impl TaskSignal {
                     expires_at_ms: ask.expires_at_ms,
                 })
                 .collect(),
-            cards: state
-                .escalations
+            cards: index
+                .of_task(id)
                 .iter()
-                .filter(|escalation| escalation.task.as_deref() == Some(id))
-                .filter_map(|escalation| crate::cards::card_at(state, escalation, now_ms))
+                .filter_map(|escalation| {
+                    crate::cards::card_at_indexed(state, index, escalation, now_ms)
+                })
                 .map(|card| CardFacts {
                     body: card.body,
                     kind: card.kind,
