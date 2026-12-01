@@ -368,10 +368,13 @@ export class ApiClient {
   }
 
   /** `GET /api/chat`: a space's conversation after `since`. */
-  chat(space: string, since = ""): Promise<ChatDto> {
+  chat(space: string, since = "", before = ""): Promise<ChatDto> {
     const query = new URLSearchParams({ space });
     if (since !== "") {
       query.set("since", since);
+    }
+    if (before !== "") {
+      query.set("before", before);
     }
     return this.#get<ChatDto>(`/api/chat?${query.toString()}`);
   }

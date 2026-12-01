@@ -43,6 +43,8 @@ export interface Chat {
   more: boolean;
   /** Where to ask for earlier history, from the first (newest) read. */
   older: string | null;
+  /** Earlier pages were loaded by hand: the list is no longer trimmed from the front. */
+  extended?: boolean;
   note: string | null;
   /** The question the agent's terminal waits on, when it has one. */
   question: ChatQuestionDto | null;
@@ -71,12 +73,31 @@ export function fold(chat: Chat | null, answer: ChatDto): Chat {
     space: answer.space,
     program: answer.program ?? held.program,
     session: answer.session ?? held.session,
-    messages: messages.length > KEEP ? messages.slice(messages.length - KEEP) : messages,
+    messages: messages.length > KEEP && !held.extended ? messages.slice(messages.length - KEEP) : messages,
     cursor: answer.cursor,
     more: answer.more,
+    extended: restarted ? false : held.extended,
     older: held.session === null || restarted || held.cursor === "" ? answer.older : held.older,
     note: answer.note,
     question: answer.question ?? null,
+  };
+}
+
+/**
+ * Folds an earlier page (read with `before`) in front of the messages held.
+ * The cursor stays where forward reads left it; `older` moves back to the
+ * page's own cursor (null at the start of the record). A page of another
+ * session is dropped.
+ */
+export function prepend(chat: Chat, answer: ChatDto): Chat {
+  if (chat.session !== null && answer.session !== null && chat.session !== answer.session) {
+    return chat;
+  }
+  return {
+    ...chat,
+    messages: answer.messages.map(normalize).concat(chat.messages),
+    older: answer.older,
+    extended: true,
   };
 }
 

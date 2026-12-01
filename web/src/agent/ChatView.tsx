@@ -45,7 +45,7 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 
 /** One space's chat. */
 export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator" }: ChatViewProps) {
-  const { loading, chat, failure, refusal, sending, send, retry } = useChat(client, space);
+  const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
   const [draft, setDraft] = useState("");
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
@@ -121,7 +121,13 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
             <p className="chat-empty-note">{emptyWords(space)}</p>
           </div>
         ) : (
-          rows.map((row) =>
+          <>
+            {chat.older !== null && chat.older !== "" ? (
+              <button type="button" className="chat-top" data-testid="chat-older" disabled={loadingOlder} onClick={() => void loadOlder()}>
+                {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
+              </button>
+            ) : null}
+          {rows.map((row) =>
             row.kind === "top" ? (
               <p key={row.key} className="chat-top">
                 {WORDS.top}
@@ -136,7 +142,8 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
                 onToggle={() => toggle(row.key)}
               />
             ),
-          )
+          )}
+          </>
         )}
       </div>
 

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
-import { empty, fold, outgoing, type Chat } from "./chatModel";
+import { empty, fold, outgoing, prepend, type Chat } from "./chatModel";
 
 /** How often the chat reads when nothing woke it, ms (the window's floor). */
 export const FLOOR_MS = 3000;
@@ -26,6 +26,10 @@ export interface ChatState {
   send: (text: string) => Promise<boolean>;
   /** Reads again now. */
   retry: () => void;
+  /** Loads the page of messages before the first one drawn. */
+  loadOlder: () => Promise<void>;
+  /** Whether an earlier page is being read. */
+  loadingOlder: boolean;
 }
 
 function wording(err: unknown): string {
@@ -42,6 +46,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
   const [failure, setFailure] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const held = useRef<Chat>(chat);
   const current = useRef(space);
   // The generation of the space whose read is in flight, or -1. A switch of
@@ -126,5 +131,28 @@ export function useChat(client: ApiClient, space: string): ChatState {
     [client, refresh],
   );
 
-  return { loading, chat, failure, refusal, sending, send, retry: () => void refresh() };
+  const loadOlder = useCallback(async () => {
+    const asked = current.current;
+    const before = held.current.older;
+    if (before === null || before === "") {
+      return;
+    }
+    setLoadingOlder(true);
+    try {
+      const answer = await client.chat(asked, held.current.cursor, before);
+      if (asked === current.current && held.current.older === before) {
+        held.current = prepend(held.current, answer);
+        setChat(held.current);
+        setFailure(null);
+      }
+    } catch (err) {
+      if (asked === current.current) {
+        setFailure(wording(err));
+      }
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [client]);
+
+  return { loading, chat, failure, refusal, sending, send, retry: () => void refresh(), loadOlder, loadingOlder };
 }

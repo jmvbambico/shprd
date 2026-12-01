@@ -127,3 +127,15 @@ describe("SHP-114 chat rows", () => {
     expect(fold(null, page({ question })).question).toEqual(question);
   });
 });
+
+import { normalize, prepend as prependEarlier } from "./chatModel";
+describe("prepend", () => {
+  it("puts an earlier page first and moves the older cursor", () => {
+    const held = { ...empty("coordinator"), session: "s", cursor: "c9", older: "o1", messages: [normalize({ role: "user", text: "later", tools: [], at_ms: 2 } as never)] };
+    const answer = { space: "coordinator", session: "s", messages: [{ role: "user", text: "earlier", tools: [], at_ms: 1 }], cursor: "c9", more: false, older: null, note: null, question: null, program: null } as never;
+    const next = prependEarlier(held, answer);
+    expect(next.messages.map((m) => m.text)).toEqual(["earlier", "later"]);
+    expect(next.older).toBeNull();
+    expect(next.cursor).toBe("c9");
+  });
+});
