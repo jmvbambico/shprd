@@ -421,7 +421,12 @@ export function agentRows(state, { grouped = false, now = Date.now(), icons = {}
  */
 export function graphRows(state, pickedId = null, herdrSpaces = []) {
   const list = spacesOf(state);
-  const spaceId = pickedId === null ? null : resolveSpace(state, pickedId, herdrSpaces);
+  // A pick that names no space of this board scopes the list to every task
+  // (`scopeToSpace`) and the graph to none: the two disagreed, and the same
+  // click showed every task in one pane and nothing in the other. Both treat
+  // such a pick as "no pick" (D16).
+  const named = pickedId === null ? null : resolveSpace(state, pickedId, herdrSpaces);
+  const spaceId = list.some((space) => space.id === named) || String(named ?? "").startsWith("herdr:") ? named : null;
   const tasks = (state?.tasks ?? [])
     .filter(isLive)
     .filter((task) => spaceId === null || (task.space ?? (list.length === 1 ? list[0].id : null)) === spaceId);

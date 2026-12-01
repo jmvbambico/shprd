@@ -77,7 +77,9 @@ export default class Status extends View {
    * repository's `.git/HEAD`, so a space Herdr did not detect still shows it.
    */
   async readBranch() {
-    const given = spaces().find((space) => space.active)?.branch;
+    // `spaces()` may answer nothing (no Herdr window yet): an unguarded `find`
+    // threw on every refresh, and the pane's own read never ran (D16).
+    const given = (spaces() ?? []).find((space) => space?.active)?.branch;
     if (given) {
       this.branch = given;
       return;

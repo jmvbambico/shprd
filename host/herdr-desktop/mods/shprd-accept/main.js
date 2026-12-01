@@ -89,6 +89,8 @@ export default class Accept extends View {
     if (!this.headCopy) this.handle.focus();
     this.viewing = null;
     this.focusedTerminal = null;
+    /** The `task:terminal` the head last focused, so the beat focuses once (D10). */
+    this.focusedFor = null;
     // The last board read per repository (see `RepoCache`): the head keeps drawing
     // the shared task's row across a switch of space instead of going blank.
     this.cache = new RepoCache();
@@ -125,6 +127,12 @@ export default class Accept extends View {
       // The shown view is Herdr's (`layout()`), not this mod's state, so a view picked
       // from outside (a row's click, a command) is noticed on a short beat: the head
       // repaints, and its render settles the Terminal view onto the task's agent.
+      //
+      // The beat is only for the pick and the task. `settle` used to focus the
+      // task's agent on every beat, which pulled the keyboard back to it twice a
+      // second for as long as the Terminal view was shown, even after the person
+      // clicked into another agent (D10): the focus now happens once when the
+      // view is entered, or when the task's own agent changes.
       cx.timer.every(500, (cx) => {
         this.settle();
         cx.notify();
@@ -402,7 +410,12 @@ export default class Accept extends View {
     const shown = this.shownChild();
     if (mustLeavePr(task, shown)) this.view(VIEW.chat.id, task);
     else if ((shown === VIEW.term.id || shown === VIEW.stream.id) && shown !== termChild) this.view(termChild, task);
-    else if (shown === VIEW.term.id) this.focusAgent(task, false);
+    // Focus once per entered view and per agent: the beat may not take the
+    // keyboard back from whoever the person clicked into (D10).
+    else if (shown === VIEW.term.id && this.focusedFor !== `${task.id}:${agent?.terminal ?? ""}`) {
+      this.focusedFor = `${task.id}:${agent?.terminal ?? ""}`;
+      this.focusAgent(task, true);
+    }
   }
 
   /** Focuses the task's agent in the window, once per terminal, so the block shows it. */

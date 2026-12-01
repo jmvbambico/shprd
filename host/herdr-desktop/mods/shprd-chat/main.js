@@ -30,7 +30,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, terminals, theme } from "herdr";
+import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, spaces, terminals, theme } from "herdr";
 
 import { RepoCache, SEND_PROBLEM, activeFolder, attach, downNotice, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
@@ -77,6 +77,7 @@ import {
   settleEchoes,
   spaceOf,
   status,
+  taskOfTab,
   timeline,
   toolLine,
   toolsSummary,
@@ -118,6 +119,9 @@ const QUESTION_WAITING = "A question is waiting above: answer it, and your messa
 
 /** How long a just-answered terminal question stays hidden while the record catches up. */
 const ANSWER_GRACE_MS = 6000;
+
+/** What an answered terminal question's card says once the record should have caught up but has not. */
+const ANSWER_WAITING = "Sent, waiting for the agent: this dialog is not answered twice.";
 
 /** How long the card the Needs you pill took the person to stays outlined. */
 const LIT_MS = 2500;
@@ -284,9 +288,31 @@ export default class Chat extends View {
     cx?.notify?.();
   }
 
-  /** The space to show now: the thread's task (it moves), a pane's own, or the coordinator's. */
+  /**
+   * The space to show now: the thread's task (it moves), a pane's own, the task
+   * its tab is named for, or else the coordinator's.
+   *
+   * The last two are what stops a task tab whose props the app lost (`panes()`
+   * lists a mod pane with no props at all, and `tab.new` stored them as a string
+   * once) from showing, and sending to, the coordinator's conversation while its
+   * title says `SHP-12` (D9).
+   */
   wanted() {
-    return spaceOf({ props: { ...props(), space: this.fixed, thread: this.thread }, thread: shared("tasks.thread") });
+    return spaceOf({
+      props: { ...props(), space: this.fixed, thread: this.thread },
+      thread: shared("tasks.thread"),
+      named: this.namedTask(),
+    });
+  }
+
+  /** The task this pane's own tab is named for, when it is one's tab. */
+  namedTask() {
+    if (this.thread) return null;
+    if (this.fixed && this.fixed !== COORDINATOR) return this.fixed;
+    const active = (spaces() ?? []).find((space) => space?.active);
+    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    const named = tab ? taskOfTab(tab.id, spaces(), terminals()) : null;
+    return named ?? null;
   }
 
   /** The composer's hint, by whose chat this is. */
@@ -1005,6 +1031,9 @@ export default class Chat extends View {
   async answerTerminal(card, { option = null, text = null }, button = null) {
     if (!this.client || this.answering !== null) return;
     if (option === null && String(text ?? "").trim() === "") return;
+    // A question already answered is answered once: the keys go to the terminal
+    // blindly, and a second press lands on whatever it shows by then (D12).
+    if (card.question && this.answeredQ === card.question) return;
     this.answering = card.id;
     this.answerRefusal = null;
     const said = option === null ? String(text).trim() : (button?.label ?? String(option));
@@ -1217,13 +1246,17 @@ export default class Chat extends View {
     else if (card.buttons[n - 1]) this.choose(card, card.buttons[n - 1]);
   }
 
-  /** Whether this terminal question was just answered and its record has not caught up yet (within the grace). */
+  /**
+   * Whether this terminal question was just answered and its card is still
+   * hidden while the record catches up.
+   *
+   * Only within the grace. After it the record still listing the same question
+   * is a slow program, not a press that did not take, so its card is drawn —
+   * disabled, by [`answeredQ`] — and never answered twice (D12).
+   */
   answered(id) {
     if (id !== this.answeredQ) return false;
-    if (Date.now() - this.answeredAt < ANSWER_GRACE_MS) return true;
-    // Still pending after the grace: the keys did not take, so the card comes back.
-    this.answeredQ = null;
-    return false;
+    return Date.now() - this.answeredAt < ANSWER_GRACE_MS;
   }
 
   /** Shows the agent's terminal: the thread's Terminal view, or this pane's terminal. */
@@ -1501,7 +1534,10 @@ export default class Chat extends View {
   card(t, colors, card_) {
     const tone_ = card_.notice ? t.muted : card_.from === "ask" || card_.from === "terminal" ? colors.red : colors.amber;
     const refused = this.answerRefusal?.card === card_.id;
-    const busy = this.answering === card_.id;
+    // A terminal question this pane already answered is shown, disabled, until
+    // the record catches up: a second press would type its keys blind (D12).
+    const sent = Boolean(card_.question) && this.answeredQ === card_.question;
+    const busy = this.answering === card_.id || sent;
     const pressed = this.held().get(card_.id) ?? null;
     const buttons = card_.buttons ?? [];
     const line = footer(card_);
@@ -1521,7 +1557,8 @@ export default class Chat extends View {
           .bg(lit ? t.selected ?? t.raised : t.raised)
           .child(div().text_size(TEXT.id).font_medium().text_color(tone_).child(card_.title))
           .child(div().text_size(TEXT.body).text_color(t.foreground).child(card_.text))
-          .when(card_.from === "terminal" && pressed === null && (card_.options ?? []).length > 0, (el) =>
+          .when(sent, (el) => el.child(div().text_size(TEXT.label).text_color(t.dim).child(ANSWER_WAITING)))
+          .when(!sent && card_.from === "terminal" && pressed === null && (card_.options ?? []).length > 0, (el) =>
             el.child(
               v_flex()
                 .gap(3)
@@ -1555,7 +1592,7 @@ export default class Chat extends View {
                 .child(pressed?.phase === "chose" ? `You chose: ${pressed.label}` : pressed?.busy ?? ""),
             ),
           )
-          .when(pressed === null && buttons.length > 0, (el) =>
+          .when(!sent && pressed === null && buttons.length > 0, (el) =>
             el.child(
               h_flex()
                 .gap(6)
@@ -1572,10 +1609,10 @@ export default class Chat extends View {
                 ),
             ),
           )
-          .when(pressed === null && card_.freeText, (el) =>
+          .when(!sent && pressed === null && card_.freeText, (el) =>
             el.child(this.typeRow(t, card_, busy)),
           )
-          .when(pressed === null && !card_.freeText && this.typing === card_.id, (el) =>
+          .when(!sent && pressed === null && !card_.freeText && this.typing === card_.id, (el) =>
             el.child(this.typeRow(t, card_, busy)),
           )
           .when(refused, (el) =>

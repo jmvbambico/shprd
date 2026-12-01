@@ -542,10 +542,21 @@ export function firstCard(rows) {
   return rows.findIndex((row) => row.kind === "card");
 }
 
-/** Which space a chat shows, from where it is mounted. */
-export function spaceOf({ props = {}, thread = null } = {}) {
+/**
+ * Which space a chat shows, from where it is mounted.
+ *
+ * A chat pane with no `space` prop is the coordinator's — unless the pane's tab
+ * is named for a task on the board, in which case it is that task's. The app
+ * lists a mod pane with no props at all, and `tab.new` has stored them as a
+ * string (see `mods/lib/panel.js:561`), so a task tab restored by the app went
+ * back to being the coordinator's: its title said `SHP-12` and its composer sent
+ * to the orchestrator. `named` is the task a caller found the tab to be, when it
+ * found one.
+ */
+export function spaceOf({ props = {}, thread = null, named = null } = {}) {
   if (props?.space) return String(props.space);
   if (props?.thread) return thread?.task ? String(thread.task) : null;
+  if (named) return String(named);
   return COORDINATOR;
 }
 
