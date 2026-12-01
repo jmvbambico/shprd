@@ -44,10 +44,36 @@ fn unix_now() -> u64 {
 /// How long one `hc` call of the restart may run before it is killed.
 const HC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the old service has to exit after it is asked to. A shutdown ends
-/// long polls at once but lets a pass in flight finish, and a landing may wait on
-/// a push or on `gh`, so this is well above the longest step.
-const STOP_WAIT: Duration = Duration::from_secs(120);
+/// How long the old service has to exit after it is asked to, once no pass is
+/// in flight. A shutdown ends long polls at once, so what is left is closing
+/// sockets and the tunnel.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest the helper waits for a pass in flight, before the signal and
+/// after it. A pass may be in a landing that waits on a push or on `gh`, and
+/// killing it there leaves a merge unrecorded; but a marker that never clears
+/// must not hold the helper for ever, so a marker older than this is stale.
+const PASS_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// Whether a service pass is running, by the marker files it keeps in the state
+/// directory. A marker older than [`PASS_WAIT`] is stale and does not count.
+fn pass_in_flight(state_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(shprd_server::tick::PASS_MARKER_PREFIX)
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age < PASS_WAIT)
+    })
+}
 
 /// Runs the pipeline for one repository and prints one line per pass.
 pub fn run(args: &SelfUpdateArgs) -> Result<(), CliError> {
@@ -606,9 +632,24 @@ impl Machine<'_> {
                 record.pid
             ));
         }
+        // Never signal a service in the middle of a pass: wait for the pass.
+        let pass_deadline = Instant::now() + PASS_WAIT;
+        while alive(record.pid)
+            && pass_in_flight(&self.args.state_dir)
+            && Instant::now() < pass_deadline
+        {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         signal("-TERM", record.pid);
-        let deadline = Instant::now() + STOP_WAIT;
-        while alive(record.pid) && Instant::now() < deadline {
+        // A pass that began just before the signal still finishes on its own, so
+        // the wait runs past `STOP_WAIT` while one is in flight, up to the bound.
+        let started = Instant::now();
+        while alive(record.pid) {
+            let waited = started.elapsed();
+            let over = waited >= STOP_WAIT && !pass_in_flight(&self.args.state_dir);
+            if over || waited >= PASS_WAIT + STOP_WAIT {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         if alive(record.pid) {
@@ -1034,5 +1075,27 @@ mod tests {
         assert!(err.contains("cargo/bin/cargo"), "{err}");
         assert!(err.contains("rustup which cargo"), "{err}");
         assert!(err.contains("1.99.1 toolchain folder"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod pass_marker_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_marker_file_means_a_pass_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        fs::write(dir.path().join("something-else"), "1").unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        let marker = dir
+            .path()
+            .join(format!("{}abc", shprd_server::tick::PASS_MARKER_PREFIX));
+        fs::write(&marker, "1").unwrap();
+        assert!(pass_in_flight(dir.path()));
+        fs::remove_file(&marker).unwrap();
+        assert!(!pass_in_flight(dir.path()));
     }
 }

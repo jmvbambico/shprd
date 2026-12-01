@@ -3721,6 +3721,36 @@ fn phase_of(status: DerivedStatus) -> Phase {
     }
 }
 
+/// What the name of a pass-in-flight marker file begins with. The service keeps
+/// one such file in its state directory while a pass runs, so the self-update
+/// helper does not stop the service in the middle of a landing.
+pub const PASS_MARKER_PREFIX: &str = "pass-in-flight-";
+
+/// The marker file for `repo`'s pass.
+fn pass_marker(state_dir: &Path, repo: &Path) -> PathBuf {
+    let name = crate::service::repo_dir_in(state_dir, repo)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    state_dir.join(format!("{PASS_MARKER_PREFIX}{name}"))
+}
+
+/// Holds a pass's marker file for as long as it lives, even through a panic.
+struct PassMarker(PathBuf);
+
+impl PassMarker {
+    fn set(path: PathBuf) -> Self {
+        let _ = std::fs::write(&path, std::process::id().to_string());
+        Self(path)
+    }
+}
+
+impl Drop for PassMarker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Runs one pass every `interval`, never two at once.
 ///
 /// The loop holds one [`tokio::sync::Mutex`] permit for a whole pass, so a tick
@@ -3741,14 +3771,19 @@ pub async fn run(
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) {
     let permit = Arc::new(tokio::sync::Mutex::new(()));
+    let marker = pass_marker(&worker.state_dir, &worker.repo);
+    // A marker left by a service that died mid-pass says nothing about this one.
+    let _ = std::fs::remove_file(&marker);
     let mut wait = interval;
     tokio::pin!(shutdown);
     loop {
         let running = Arc::clone(&worker);
         let held = Arc::clone(&permit);
+        let marker = marker.clone();
         // The pass blocks (a fold, an fsync, a push), so it runs off the reactor.
         let pass = tokio::task::spawn_blocking(move || {
             let _held = held.blocking_lock();
+            let _marker = PassMarker::set(marker);
             running.tick()
         });
         tokio::select! {
@@ -3956,5 +3991,36 @@ pub fn backdate_bad_findings(path: &Path, by: std::time::Duration) {
         && let Some(earlier) = entry.1.checked_sub(by)
     {
         entry.1 = earlier;
+    }
+}
+
+#[cfg(test)]
+mod pass_marker_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn the_marker_lives_while_a_pass_runs_and_goes_after_even_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = pass_marker(dir.path(), Path::new("/some/repo"));
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(PASS_MARKER_PREFIX)
+        );
+        {
+            let _held = PassMarker::set(path.clone());
+            assert!(path.exists());
+        }
+        assert!(!path.exists());
+        let again = path.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _held = PassMarker::set(again);
+            panic!("a pass that panics");
+        });
+        assert!(panicked.is_err());
+        assert!(!path.exists());
     }
 }

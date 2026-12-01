@@ -285,7 +285,19 @@ mod tests {
         let mut running = spawn(&prog, &[]).unwrap();
         let pid = running.child.id().unwrap();
         // `exec sleep` runs as `sleep` once the shell has exec'd.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..50 {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-o", "comm=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&ps.stdout)
+                .trim()
+                .ends_with("sleep")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         remember_child(dir.path(), pid, Path::new("sleep"));
         reap_leftover_child(dir.path());
         let status = tokio::time::timeout(Duration::from_secs(5), running.child.wait()).await;
