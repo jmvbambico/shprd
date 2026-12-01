@@ -710,6 +710,7 @@ fn removes_target_of_a_handed_in_task_and_reports_the_size() {
     let created = create_in(&repo, "cur", "T1");
     let target = created.path.join("target");
     std::fs::create_dir_all(target.join("debug")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("CACHEDIR.TAG"), b"").unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(target.join("debug/out"), vec![0u8; 2048]).unwrap_or_else(|e| panic!("{e}"));
 
     let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
@@ -738,6 +739,7 @@ fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target()
     let current = create_in(&repo, "cur", "T3");
     let target = current.path.join("target");
     std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("CACHEDIR.TAG"), b"").unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(target.join("out"), vec![0u8; 512]).unwrap_or_else(|e| panic!("{e}"));
 
     // The ledger holds the run and task but no worktree resource: found on disk.
@@ -760,4 +762,72 @@ fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target()
     }
     assert!(!flat.exists());
     assert!(!target.exists());
+}
+
+/// Makes a tracked file in `path` differ from its commit.
+fn dirty_tracked(path: &Path) {
+    std::fs::write(path.join("tracked.txt"), "committed\n").unwrap_or_else(|e| panic!("{e}"));
+    for args in [&["add", "tracked.txt"][..], &["commit", "-m", "track"][..]] {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(out.status.success(), "{out:?}");
+    }
+    std::fs::write(path.join("tracked.txt"), "edited, never committed\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_worktree_with_a_tracked_edit_is_kept_unless_the_task_landed_with_a_merge() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let kept = create_in(&repo, "r1", "T1");
+    dirty_tracked(&kept.path);
+    let spent = create_in(&repo, "r1", "T2");
+    dirty_tracked(&spent.path);
+
+    let actions = vec![
+        Action::RemoveWorktree {
+            task: "T1".into(),
+            path: kept.path.clone(),
+            spent: false,
+        },
+        Action::DeleteBranch {
+            task: "T1".into(),
+            branch: kept.branch.clone(),
+        },
+        Action::RemoveWorktree {
+            task: "T2".into(),
+            path: spent.path.clone(),
+            spent: true,
+        },
+    ];
+    let outcomes = janitor::execute(&repo.path, &layout, &actions);
+    assert!(
+        outcomes[0]
+            .result
+            .as_ref()
+            .is_err_and(|e| e.contains("uncommitted")),
+        "{outcomes:?}"
+    );
+    assert!(outcomes[1].result.is_err(), "its branch stays: {outcomes:?}");
+    assert!(outcomes[2].result.is_ok(), "{outcomes:?}");
+    assert!(kept.path.join("tracked.txt").exists());
+    assert!(!spent.path.exists());
+}
+
+#[test]
+fn a_build_folder_without_a_cache_tag_is_not_build_output() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let created = create_in(&repo, "cur", "T1");
+    let target = created.path.join("target");
+    std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("source.rs"), "fn main() {}").unwrap_or_else(|e| panic!("{e}"));
+    let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
+    let state = fold(&events);
+    assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
 }

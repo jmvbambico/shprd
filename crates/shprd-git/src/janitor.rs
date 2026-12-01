@@ -66,6 +66,12 @@ pub enum Action {
         task: TaskId,
         /// Where it lives.
         path: PathBuf,
+        /// True when nothing in the worktree can be needed again: the task
+        /// landed with a merge, or the worktree is the run's integration one.
+        /// Any other worktree keeps a tracked uncommitted change: the removal
+        /// is refused rather than forced, because the archive ref holds
+        /// commits only.
+        spent: bool,
     },
     /// Delete a local branch shprd created, after it was archived.
     DeleteBranch {
@@ -139,7 +145,7 @@ impl Action {
                 branch,
                 ref_name,
             } => format!("archive {task}: {branch} -> {ref_name}"),
-            Self::RemoveWorktree { task, path } => {
+            Self::RemoveWorktree { task, path, .. } => {
                 format!("remove worktree {task}: {}", path.display())
             }
             Self::DeleteBranch { task, branch } => format!("delete branch {task}: {branch}"),
@@ -199,7 +205,7 @@ impl Action {
                     task: recorded_task(task),
                 },
             ],
-            Self::RemoveWorktree { task, path } => vec![EventKind::Resource {
+            Self::RemoveWorktree { task, path, .. } => vec![EventKind::Resource {
                 action: ResourceAction::Removed,
                 kind: ResourceKind::Worktree,
                 name: path.display().to_string(),
@@ -356,9 +362,13 @@ pub fn plan(
             });
         }
         if let Some(path) = due.worktree {
+            let spent = record.is_some_and(|entry| {
+                entry.status == TaskStatus::Integrated && entry.nothing_to_merge.is_none()
+            });
             actions.push(Action::RemoveWorktree {
                 task: task.clone(),
                 path,
+                spent,
             });
         }
         for branch in due.branches {
@@ -391,7 +401,11 @@ pub fn plan(
             });
         }
         if let Some(path) = integration_worktree(state, layout, &run.run_id) {
-            actions.push(Action::RemoveWorktree { task: task(), path });
+            actions.push(Action::RemoveWorktree {
+                task: task(),
+                path,
+                spent: true,
+            });
         }
         if branch_live {
             actions.push(Action::DeleteBranch {
@@ -417,6 +431,7 @@ pub fn plan(
         actions.push(Action::RemoveWorktree {
             task: INTEGRATION_TASK.to_string(),
             path,
+            spent: true,
         });
     }
     // A merged pull request releases what it pushed. The ledger must hold the
@@ -481,21 +496,42 @@ struct DueResources {
 pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome> {
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(actions.len());
     let mut failed_archive: Vec<String> = Vec::new();
+    // Tasks whose archive failed keep their worktree; tasks whose worktree was
+    // kept keep their branches (a branch cannot go while it is checked out).
+    // The only copy of their work stays on disk.
+    let mut unarchived_tasks: Vec<TaskId> = Vec::new();
+    let mut kept_tasks: Vec<TaskId> = Vec::new();
     for action in actions {
         let result = match action {
             // The ref the plan named is the one written, so the archive and the
             // event it records can never disagree. A failed archive skips the
             // deletion that follows it.
             Action::ArchiveRef {
-                branch, ref_name, ..
-            } => archive::archive_to(repo, branch, ref_name)
-                .map(|_| action.events())
+                task,
+                branch,
+                ref_name,
+            } => archive::free_attempt_ref(repo, branch, ref_name)
+                .and_then(|free| archive::archive_attempt(repo, branch, &free))
+                .map(|done| {
+                    // The ref actually written is the one recorded, even when
+                    // the planned name held another commit and a later free one
+                    // was used.
+                    Action::ArchiveRef {
+                        task: task.clone(),
+                        branch: branch.clone(),
+                        ref_name: done.ref_name,
+                    }
+                    .events()
+                })
                 .map_err(|err| {
                     failed_archive.push(branch.clone());
+                    unarchived_tasks.push(task.clone());
                     err.to_string()
                 }),
-            Action::DeleteBranch { task: _, branch } => {
-                if failed_archive.contains(branch) {
+            Action::DeleteBranch { task, branch } => {
+                if kept_tasks.contains(task) && !failed_archive.contains(branch) {
+                    Err(format!("skipped: worktree of {task} was kept"))
+                } else if failed_archive.contains(branch) {
                     Err(format!("skipped: no archive ref for {branch}"))
                 } else if !layout.owns_branch(branch) {
                     Err(format!("branch {branch} is outside the shprd namespace"))
@@ -505,14 +541,34 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                         .map_err(|err| err.to_string())
                 }
             }
-            Action::RemoveWorktree { path, .. } => {
-                // Forced: only a landed or dropped task's worktree is planned, so
-                // what is left in it (an untracked proof file, a build's output)
-                // is spent, and its commits are already under an archive ref. A
-                // dirty tree used to refuse here and leave the worktree for ever.
-                worktree::remove_worktree_only(repo, layout, path, true)
-                    .map(|()| action.events())
-                    .map_err(|err| err.to_string())
+            Action::RemoveWorktree { task, path, spent } => {
+                if unarchived_tasks.contains(task) {
+                    outcomes.push(Outcome {
+                        action: action.clone(),
+                        result: Err(format!("{}: kept, its archive failed", path.display())),
+                    });
+                    continue;
+                }
+                // Untracked files and build output are spent, so the removal is
+                // forced past them. A tracked change is not: it exists nowhere
+                // else (the archive ref holds commits only), so a worktree that
+                // is not spent keeps it and the step reports why.
+                match tracked_dirty(path) {
+                    Ok(true) if !*spent => {
+                        kept_tasks.push(task.clone());
+                        Err(format!(
+                            "{}: kept, it has uncommitted changes to tracked files",
+                            path.display()
+                        ))
+                    }
+                    Err(err) if !*spent => {
+                        kept_tasks.push(task.clone());
+                        Err(err)
+                    }
+                    _ => worktree::remove_worktree_only(repo, layout, path, true)
+                        .map(|()| action.events())
+                        .map_err(|err| err.to_string()),
+                }
             }
             Action::DeleteRemoteBranch { branch } => {
                 if !layout.owns_branch(branch) || is_protected_branch(branch) {
@@ -540,6 +596,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
             Action::RemoveBuildOutput { path, .. } => {
                 if !worktree::inside_root(&layout.root, path)
                     || path.file_name().and_then(|part| part.to_str()) != Some("target")
+                    || !path.join("CACHEDIR.TAG").is_file()
                 {
                     Err(format!("{}: not a build output folder", path.display()))
                 } else {
@@ -653,7 +710,10 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
         }
         let target = path.join("target");
         let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir());
-        if is_dir {
+        // Only a build tool's own cache folder: cargo tags `target/` with
+        // CACHEDIR.TAG, so a tracked or hand-made `target` directory is not
+        // build output and is left alone.
+        if is_dir && target.join("CACHEDIR.TAG").is_file() {
             actions.push(Action::RemoveBuildOutput {
                 task,
                 bytes: dir_size(&target),
