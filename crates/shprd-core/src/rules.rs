@@ -307,7 +307,9 @@ pub enum RuleError {
         head: String,
     },
     /// The review on record does not say which commit it saw.
-    #[error("task {task:?} attempt {attempt}'s review does not name the commit it saw; review it again")]
+    #[error(
+        "task {task:?} attempt {attempt}'s review does not name the commit it saw; review it again"
+    )]
     ReviewedHeadUnknown {
         /// The task.
         task: TaskId,
@@ -959,6 +961,9 @@ fn check_with(
         },
         EventKind::Approved { number, head_sha } => check_approved(state, actor, *number, head_sha),
         EventKind::TaskPrOpened { task, .. } => check_not_dropped(state, task, provenance),
+        // Closing is a fact the forge already holds: it is recorded even for a
+        // task a person has since dropped.
+        EventKind::TaskPrClosed { .. } => Ok(()),
         EventKind::TaskApproved {
             task,
             number,

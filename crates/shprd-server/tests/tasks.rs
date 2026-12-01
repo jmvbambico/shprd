@@ -1242,7 +1242,7 @@ async fn a_drop_with_no_reason_is_refused() {
 
 #[tokio::test]
 async fn accepting_a_task_pins_the_head_its_branch_is_at() {
-    let fixture = with_a_task_branch();
+    let fixture = passed(with_a_task_branch());
     let reply = fixture
         .act(json!({"kind": "task.accept", "task": "T1"}))
         .await;
@@ -1274,6 +1274,63 @@ async fn accepting_a_task_pins_the_head_its_branch_is_at() {
     assert_eq!(
         approved.2, tip,
         "the approval names the commit it was given for"
+    );
+}
+
+/// SHP-93: Accept decides from the tip it reads and the log, never from a forge
+/// head remembered by an earlier pass. A fresh service (a restart: no pass has
+/// run, nothing is remembered) refuses a tip past the review and writes
+/// nothing, and takes the reviewed tip.
+#[tokio::test]
+async fn after_a_restart_accept_refuses_a_tip_past_its_review_and_writes_nothing() {
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
+    let root = fixture.repo.path().to_path_buf();
+    // The worker commits again after the review, then exits.
+    fs::write(root.join("new.txt"), "hello, unreviewed\n").expect("a later change");
+    git(&root, &["commit", "-q", "-am", "after the review"]);
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+    assert!(
+        reply.message().contains("commits after its review"),
+        "the refusal says why: {}",
+        reply.message()
+    );
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::TaskApproved { .. })),
+        "nothing was written"
+    );
+    // The board agrees: the task is the person's (held), and not approved.
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
+
+    // Back at the reviewed commit, the same fresh service takes the Accept.
+    git(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+/// A task whose review has not passed has nothing a reviewer saw to accept.
+#[tokio::test]
+async fn accepting_a_task_before_its_review_passed_is_refused() {
+    let fixture = with_a_task_branch().settings("[tasks]\nmerge = \"ask\"\n");
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::TaskApproved { .. })),
+        "nothing was written"
     );
 }
 
@@ -1318,8 +1375,8 @@ async fn accepting_is_refused_where_nothing_waits_for_an_acceptance() {
 
 #[tokio::test]
 async fn a_task_flagged_for_a_protected_path_is_accepted_under_auto_and_its_card_says_why() {
-    let fixture =
-        with_a_task_branch_also_changing(&["AGENTS.md"]).settings("[tasks]\nmerge = \"auto\"\n");
+    let fixture = passed(with_a_task_branch_also_changing(&["AGENTS.md"]))
+        .settings("[tasks]\nmerge = \"auto\"\n");
     let changes = fixture
         .send(Method::GET, "/api/tasks/T1/changes", None)
         .await;
@@ -1341,17 +1398,28 @@ async fn a_task_flagged_for_a_protected_path_is_accepted_under_auto_and_its_card
 /// Passes T1's independent review, so it is Ready to land: the state the land
 /// step reads.
 fn passed(fixture: Fixture) -> Fixture {
+    passed_id(fixture, "T1")
+}
+
+/// Passes task `id`'s independent review at its branch's tip, and checks that
+/// branch out in the repository (the attempt's worktree in these fixtures), so
+/// the tip a landing reads is the commit the review saw.
+fn passed_id(fixture: Fixture, id: &str) -> Fixture {
+    let branch = format!("shprd/r1/{id}");
+    git(fixture.repo.path(), &["checkout", "-q", &branch]);
+    let head = git_out(fixture.repo.path(), &["rev-parse", &branch]);
     let path = fixture.repo.path().join(".shprd").join("events.jsonl");
     let mut log = EventLog::open(&path).expect("the log opens");
     let request = log
         .append(
             Actor::Engine,
             EventKind::ReviewRequested {
-                task: "T1".to_string(),
+                task: id.to_string(),
                 attempt: 1,
                 reviewer: "codex".to_string(),
                 degraded: false,
                 note: None,
+                head: Some(head),
             },
             &SystemClock,
         )
@@ -1359,7 +1427,7 @@ fn passed(fixture: Fixture) -> Fixture {
     log.append(
         Actor::Engine,
         EventKind::GatePassed {
-            task: "T1".to_string(),
+            task: id.to_string(),
             attempt: 1,
             gate: shprd_core::gate::REVIEW_GATE.to_string(),
             findings: Vec::new(),
@@ -1455,7 +1523,7 @@ async fn a_ready_task_waits_for_the_person_where_the_policy_asks() {
 
 #[tokio::test]
 async fn accepting_is_allowed_where_the_policy_asks() {
-    let fixture = with_a_task_branch().settings("[tasks]\nmerge = \"ask\"\n");
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
     let reply = fixture
         .act(json!({"kind": "task.accept", "task": "T1"}))
         .await;
@@ -1596,6 +1664,7 @@ async fn a_hyphenated_id_survives_spawn_and_land() {
     assert_eq!(start.json()["task"]["id"], json!("SHP-12"));
     assert_eq!(calls(&started)[0].1, "SHP-12");
 
+    let fixture = passed_id(fixture, "SHP-12");
     let accept = fixture
         .act(json!({"kind": "task.accept", "task": "SHP-12"}))
         .await;

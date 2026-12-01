@@ -1841,6 +1841,7 @@ mod tests {
                 reviewer: "codex".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         };
         match asked.apply(&review) {

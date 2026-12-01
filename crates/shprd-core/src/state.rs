@@ -1225,6 +1225,19 @@ impl RunState {
                     });
                 }
             }
+            EventKind::TaskPrClosed { task, number } => {
+                // A closed pull request is no pull request for the task; an
+                // approval stays on the task (it names a commit, not a pull
+                // request) and is honoured only at that commit.
+                if let Some(entry) = self.tasks.get_mut(task)
+                    && entry
+                        .pr
+                        .as_ref()
+                        .is_some_and(|pr| pr.number == *number && !pr.merged)
+                {
+                    entry.pr = None;
+                }
+            }
             EventKind::TaskApproved {
                 task,
                 number,
@@ -2011,6 +2024,33 @@ mod tests {
                 actor: Actor::Orchestrator
             })
         ));
+    }
+
+    #[test]
+    fn a_closed_task_pull_request_is_no_longer_read_as_open() {
+        let opened = ev(
+            3,
+            EventKind::TaskPrOpened {
+                task: "a".to_string(),
+                number: 12,
+                url: "https://example.invalid/pull/12".to_string(),
+                head: "shprd/r1/a".to_string(),
+            },
+        );
+        let closed = |seq, number| {
+            ev(
+                seq,
+                EventKind::TaskPrClosed {
+                    task: "a".to_string(),
+                    number,
+                },
+            )
+        };
+        // Closing another number leaves this one as it was.
+        let state = fold_extra(vec![opened.clone(), closed(4, 99)]).expect("folds");
+        assert_eq!(state.tasks["a"].pr.as_ref().map(|pr| pr.number), Some(12));
+        let state = fold_extra(vec![opened, closed(4, 12)]).expect("folds");
+        assert!(state.tasks["a"].pr.is_none());
     }
 
     #[test]

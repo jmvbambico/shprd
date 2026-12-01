@@ -185,6 +185,7 @@ impl Fixture {
                 reviewer: "c1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         };
         let line = serde_json::to_string(&event).expect("serialize the request");

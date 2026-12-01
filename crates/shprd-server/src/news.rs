@@ -543,6 +543,7 @@ mod tests {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         }
     }
 

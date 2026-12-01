@@ -368,6 +368,7 @@ fn ready_task(
                 reviewer: String::from("codex"),
                 degraded: false,
                 note: None,
+                head: None,
             },
         ),
         ev(
@@ -947,6 +948,7 @@ fn a_review_that_fails_after_its_request_is_escalated_once() {
                 reviewer: String::from("codex"),
                 degraded: false,
                 note: None,
+                head: None,
             },
             &SystemClock,
         )
@@ -1174,6 +1176,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     write_findings_for_attempt(
@@ -1281,6 +1284,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     write_findings_for_attempt(&fixture, "A", 2, "[]");
@@ -2131,6 +2135,7 @@ fn handed_in_and_reviewed() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     Fixture::new(log)
@@ -2277,6 +2282,7 @@ fn two_spent_rounds() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     log.push(review_failed(6, "A", 1, 5));
@@ -2289,6 +2295,7 @@ fn two_spent_rounds() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     log.push(review_failed(10, "A", 2, 9));
@@ -2489,6 +2496,7 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
         &SystemClock,
     )
@@ -2943,6 +2951,7 @@ fn reviewer_out() -> Fixture {
             reviewer: String::from("opencode"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     Fixture::new(log)
@@ -2999,6 +3008,7 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
             reviewer: String::from("opencode"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     worker.watch_reviews(later + shprd_core::review::STUCK_AFTER_MS + 1);
