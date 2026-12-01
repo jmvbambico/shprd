@@ -159,6 +159,24 @@ impl Failure {
         }
     }
 
+    /// A failure we diagnosed ourselves, with a code of our own.
+    pub(crate) fn coded(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code.to_string()),
+            message: message.into(),
+        }
+    }
+
+    /// True when this is what `pane wait-output` leaves when its timeout ran
+    /// out with no match: a bare non-zero exit, or a code naming a timeout,
+    /// and not a herdr that failed to run or answered with another error.
+    pub(crate) fn is_wait_timeout(&self) -> bool {
+        match self.code.as_deref() {
+            None => true,
+            Some(code) => code.contains("timeout") || code.contains("timed_out"),
+        }
+    }
+
     /// `"code: message"`, truncated, ready for [`MuxError::Command`].
     pub(crate) fn detail(&self) -> String {
         let text = match &self.code {
@@ -173,6 +191,14 @@ impl Failure {
         self.code
             .as_deref()
             .is_some_and(|code| code.ends_with("not_found"))
+    }
+
+    /// True when herdr said the pane has no agent in it (not that the pane is
+    /// gone).
+    pub(crate) fn is_agent_not_found(&self) -> bool {
+        self.code
+            .as_deref()
+            .is_some_and(|code| code.ends_with("agent_not_found"))
     }
 
     /// True when the host allowed the verb and refused *this* caller it.
@@ -308,7 +334,7 @@ impl HerdrMux {
     }
 
     /// Run `herdr` with `args` and capture both streams.
-    fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
+    pub(crate) fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
         let mut command = self.command(args);
         let deadline = if args.contains(&"wait-output") {
             WAIT_TIMEOUT
@@ -317,9 +343,15 @@ impl HerdrMux {
         };
         let output = output_retrying_busy(&mut command, deadline).map_err(|error| {
             if error.kind() == io::ErrorKind::TimedOut {
-                Failure::new(format!("{} did not answer: {error}", self.bin.display()))
+                Failure::coded(
+                    "call_timed_out",
+                    format!("{} did not answer: {error}", self.bin.display()),
+                )
             } else {
-                Failure::new(format!("could not start {}: {error}", self.bin.display()))
+                Failure::coded(
+                    "could_not_start",
+                    format!("could not start {}: {error}", self.bin.display()),
+                )
             }
         })?;
         Ok(Answer {
@@ -410,6 +442,27 @@ impl HerdrMux {
             .map_err(|failure| failure.into_mux_error(context))?;
         match answer.object() {
             Ok(_) => Ok(answer.stdout),
+            Err(failure) => Err(failure.into_mux_error(context)),
+        }
+    }
+}
+
+impl HerdrMux {
+    /// [`HerdrMux::call_text`] for a verb that names an object: "herdr does not
+    /// know `id`" becomes [`MuxError::NotFound`], as the trait promises.
+    pub(crate) fn call_text_as(
+        &self,
+        what: &'static str,
+        id: &str,
+        context: &str,
+        args: &[&str],
+    ) -> Result<String> {
+        let answer = self
+            .answer(args)
+            .map_err(|failure| failure.into_mux_error(context))?;
+        match answer.object() {
+            Ok(_) => Ok(answer.stdout),
+            Err(failure) if failure.is_not_found() => Err(MuxError::not_found(what, id)),
             Err(failure) => Err(failure.into_mux_error(context)),
         }
     }

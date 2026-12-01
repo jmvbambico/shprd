@@ -310,7 +310,12 @@ export default class Tasks extends View {
     const list = spaces() ?? [];
     const now = list.find((space) => space?.active)?.id ?? null;
     const picked = this.picked();
-    const next = followPick(this.state, picked, list, this.lastActive ?? null);
+    // Resolve against the board of the folder now shown as well as the one drawn:
+    // a click on another repository's row writes that repository's id before the
+    // board is swapped in.
+    const shown = this.cache.get();
+    const both = { ...(this.state ?? {}), spaces: [...(this.state?.spaces ?? []), ...(shown?.spaces ?? [])] };
+    const next = followPick(both, picked, list, this.lastActive ?? null);
     if (next !== picked) setShared("spaces.picked", next);
     this.lastActive = now ?? this.lastActive ?? null;
   }

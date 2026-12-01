@@ -19,7 +19,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
-import { H, RADIUS, SPACE, TEXT, onStatus, red } from "./tokens.js";
+import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
 /**
  * A card: the panel's rounded, bordered background. Every panel in the layout is
@@ -592,7 +592,6 @@ function boardSpaceIds(state) {
 }
 
 /** The task states that end a task's tab: landed, dropped. A task gone from the board is cleared. */
-const ENDED = new Set(["landed", "done", "dropped", "cancelled"]);
 
 /**
  * The tabs of tasks that are over, to close: landed, dropped or cleared (gone from
@@ -605,7 +604,7 @@ export function endedTabs(tasks, tabs, activeTab, known = []) {
   return (tabs ?? []).filter(({ tab, task }) => {
     if (tab === activeTab) return false;
     const found = board.get(task);
-    if (found) return ENDED.has(found.status) || ENDED.has(found.derived?.status);
+    if (found) return isOver(found);
     return known.includes(task);
   });
 }
@@ -666,7 +665,7 @@ export function staleRequests(tasks, entries, now = Date.now()) {
       if (typeof want !== "object" || !Number.isFinite(want.at) || now - want.at > REQUEST_FRESH_MS) return true;
       if (!board || want.space === "coordinator" || !want.space) return false;
       const found = board.get(want.space);
-      return !found || ENDED.has(found.status) || ENDED.has(found.derived?.status);
+      return !found || isOver(found);
     })
     .map(([key]) => key);
 }
@@ -805,9 +804,9 @@ export function icon(name, size, color) {
 /**
  * The status glyph, in a fixed 14 px box so nothing moves when a state changes.
  *
- * Shepherdr's shapes (`lib/dot.js`, ported with its SVGs): an amber pie filling
- * with the progress (`shape.pct`, one picture per 5 %), a red dot with a faint
- * halo for *Needs you*, a green disc with a tick for *Ready* (grey for *Done*), a
+ * Shepherdr's shapes (`lib/dot.js`, ported with its SVGs): a sky-blue pie filling
+ * with the progress (`shape.pct`, one picture per 5 %), an amber dot with a faint
+ * halo for *Needs you*, a green disc with a tick for *Ready* and *Done*, a
  * green ring with a gap, turning, for *Merging*, and plain rings for what waits.
  * `shape` is a row's `{glyph, tone, pct}`, as `lib/spaces.js` and
  * `lib/tabstrip.js` build it, and `colors` is `tone(theme())`.

@@ -169,6 +169,7 @@ struct Call {
     cookie: Option<String>,
     origin: Option<String>,
     write_header: bool,
+    password: Option<String>,
     body: Option<Value>,
 }
 
@@ -182,6 +183,7 @@ impl Call {
             cookie: None,
             origin: None,
             write_header: false,
+            password: None,
             body: None,
         }
     }
@@ -220,6 +222,11 @@ impl Call {
         self
     }
 
+    fn with_password_header(mut self, password: &str) -> Self {
+        self.password = Some(password.to_string());
+        self
+    }
+
     fn with_write_header(mut self) -> Self {
         self.write_header = true;
         self
@@ -238,6 +245,9 @@ impl Call {
         }
         if self.write_header {
             builder = builder.header("x-shprd", "1");
+        }
+        if let Some(password) = &self.password {
+            builder = builder.header("x-shprd-password", password);
         }
         if let Some(origin) = &self.origin {
             builder = builder.header(header::ORIGIN, origin);
@@ -516,6 +526,58 @@ async fn the_loopback_token_still_opens_every_route_and_needs_no_session() {
 }
 
 #[tokio::test]
+async fn the_token_alone_cannot_accept_or_override_when_a_password_is_set() {
+    let fixture = Fixture::new().with_password();
+    for kind in ["task.accept", "task.override"] {
+        let body = json!({"kind": kind, "task": "T1", "reason": "x"});
+        let bare = fixture
+            .send(
+                Call::post("/api/action", body.clone())
+                    .with_token(&fixture.token)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            bare.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            bare.body
+        );
+        let wrong = fixture
+            .send(
+                Call::post("/api/action", body.clone())
+                    .with_token(&fixture.token)
+                    .with_password_header("not the password")
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            wrong.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            wrong.body
+        );
+        let right = fixture
+            .send(
+                Call::post("/api/action", body)
+                    .with_token(&fixture.token)
+                    .with_password_header(PASSWORD)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_ne!(
+            right.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            right.body
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_destructive_action_needs_the_password_again_after_five_minutes() {
     let fixture = Fixture::new().with_password();
     let id = fixture.login(PASSWORD).await;
@@ -567,11 +629,13 @@ async fn accepting_a_task_needs_the_password_again_like_dropping_does() {
     assert_eq!(stale.status, StatusCode::UNAUTHORIZED, "{:?}", stale.body);
     assert_eq!(stale.json()["code"], json!("reauth"), "{:?}", stale.body);
 
-    // The loopback token door (the desktop mods') is exempt, as for a drop.
+    // The loopback token door is exempt from freshness, as for a drop, but an
+    // accept also needs the password itself in a header (S34).
     let token = fixture
         .send(
             Call::post("/api/action", json!({"kind": "task.accept", "task": "T1"}))
                 .with_token(&fixture.token)
+                .with_password_header(PASSWORD)
                 .with_origin(ORIGIN)
                 .with_write_header(),
         )
@@ -736,4 +800,28 @@ async fn a_session_is_not_a_token_and_a_token_is_not_a_session() {
         .send(Call::get("/api/state").with_token("not-the-token"))
         .await;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_token_alone_cannot_accept_or_override_when_no_password_is_set() {
+    let fixture = Fixture::new();
+    for kind in ["task.accept", "task.override"] {
+        let reply = fixture
+            .send(
+                Call::post(
+                    "/api/action",
+                    json!({"kind": kind, "task": "T1", "reason": "x"}),
+                )
+                .with_token(&fixture.token)
+                .with_origin(ORIGIN)
+                .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            reply.body
+        );
+    }
 }

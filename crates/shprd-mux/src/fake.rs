@@ -139,6 +139,8 @@ struct Inner {
     /// When set, a coordinator spawned from now on has already ended with this
     /// code and left this on its screen: a program that dies as it starts.
     exit_at_start: Option<(Option<i32>, String)>,
+    /// The same for a worker's headless agent.
+    worker_exit_at_start: Option<(Option<i32>, String)>,
     /// Panes that run another product's agent.
     foreign: HashSet<PaneId>,
     foreign_tabs: Vec<TabId>,
@@ -185,6 +187,7 @@ impl Inner {
             read_failures: HashMap::new(),
             exits: HashMap::new(),
             exit_at_start: None,
+            worker_exit_at_start: None,
             foreign: HashSet::new(),
             foreign_tabs: Vec::new(),
             mod_tabs: Vec::new(),
@@ -477,6 +480,14 @@ impl FakeMux {
     pub fn exit_coordinators_at_start(&self, ended: Option<(Option<i32>, String)>) {
         if let Ok(mut inner) = self.lock() {
             inner.exit_at_start = ended;
+        }
+    }
+
+    /// From now on, a worker agent the host starts ends at once with `code`,
+    /// leaving `screen` behind (`None`: starts normally again).
+    pub fn exit_workers_at_start(&self, ended: Option<(Option<i32>, String)>) {
+        if let Ok(mut inner) = self.lock() {
+            inner.worker_exit_at_start = ended;
         }
     }
 
@@ -1037,6 +1048,12 @@ impl Host for FakeMux {
                 space: launch.space.clone(),
             },
         ));
+        if let Some((code, screen)) = inner.worker_exit_at_start.clone() {
+            inner.panes.insert(tab.root_pane.clone());
+            inner.exits.insert(tab.root_pane.clone(), code);
+            inner.states.insert(tab.root_pane.clone(), AgentState::Done);
+            inner.screens.insert(tab.root_pane.clone(), screen);
+        }
         Ok(tab)
     }
 

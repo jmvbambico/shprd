@@ -74,7 +74,7 @@ describe("TasksScreen with data", () => {
     render(<TasksScreen client={none()} board={board(state)} onOpen={onOpen} onReview={onReview} />);
     fireEvent.click(screen.getByText("Title of T3"));
     expect(onOpen).toHaveBeenCalledWith("T3");
-    fireEvent.click(screen.getByRole("button", { name: "Review T2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Accept T2" }));
     expect(onReview).toHaveBeenCalledWith("T2");
     expect(onOpen).toHaveBeenCalledTimes(1);
   });

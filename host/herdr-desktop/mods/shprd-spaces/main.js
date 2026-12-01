@@ -45,7 +45,7 @@ import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, 
 
 import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, toggleOpen } from "./lib/spaces.js";
-import { herdrSpaceOf, livePick, plainSpaces, spaceTree, subtitle } from "./lib/tree.js";
+import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
 import { followChanges } from "./lib/watch.js";
@@ -185,7 +185,9 @@ export default class Spaces extends View {
 
   /** The picked space's id, or null for "All spaces". */
   get selected() {
-    return livePick(shared("spaces.picked") ?? null, spaces());
+    const live = livePick(shared("spaces.picked") ?? null, spaces());
+    // The Tasks pane writes the `herdr:<id>` form; a served row's id is the service's.
+    return live === null ? null : resolveSpace(this.state ?? {}, live, spaces());
   }
 
   /**

@@ -242,7 +242,26 @@ impl Pick {
 /// The order is deliberate: every rule is checked and every decision is made
 /// before the first side effect, and the effects are undone in reverse if a
 /// later one fails.
+///
+/// Production callers take the start lock themselves, so the cap check and the
+/// spawn are one critical section ([`spawn_locked`]); this is the same spawn
+/// with the lock taken inside, for tests and one-off callers.
+#[cfg(test)]
 pub fn spawn(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    req: &SpawnRequest,
+) -> Result<SpawnReport, CliError> {
+    // One start at a time per run: a second `shprd agent spawn` (or the tick)
+    // waits here, then reads the log the first one wrote, so it adopts a live
+    // worker only once its attempt is recorded and the cap counts it.
+    let name = repo_name(&env.ctx.root)?;
+    let _lock = super::run_lock::lock_start(&env.home, &name, &env.run)?;
+    spawn_locked(mux, env, req)
+}
+
+/// [`spawn`] for a caller that already holds the run's start lock.
+pub(crate) fn spawn_locked(
     mux: &dyn Host,
     env: &SpawnEnv<'_>,
     req: &SpawnRequest,
@@ -452,6 +471,7 @@ pub fn spawn(
             brief: &brief,
             brief_path: &brief_path,
             worktree: &created,
+            tab_record: Some(&tab_path(&env.briefs_dir, &env.run, &task.id, attempt)),
         },
     );
     let (tab_id, tab, ready) = match opened {
@@ -608,7 +628,11 @@ fn adopt_live_worker(
     let record = tab_path(&env.briefs_dir, &env.run, &task.id, attempt);
     let recorded = std::fs::read_to_string(&record).ok();
     let title = worker_title(&pick.agent, &task.id);
-    let tabs = all_handles(mux);
+    let tabs = all_handles(mux).map_err(|err| {
+        CliError::other(
+            anyhow!(err).context("the host could not be asked for the task's tab; try again"),
+        )
+    })?;
     let found = tabs
         .iter()
         .find(|tab| match recorded.as_deref().map(str::trim) {
@@ -969,6 +993,10 @@ pub(crate) struct Launching<'a> {
     pub(crate) brief_path: &'a Path,
     /// The worktree the agent works in.
     pub(crate) worktree: &'a Worktree,
+    /// Where to record the tab the moment the agent starts, before the
+    /// readiness wait, so a start that dies in the wait leaves a record the next
+    /// start adopts. `None` leaves the record to the caller.
+    pub(crate) tab_record: Option<&'a Path>,
 }
 
 /// Starts the agent's CLI (headless where the host can, a tab of the
@@ -990,6 +1018,7 @@ pub(crate) fn open_agent(
         brief,
         brief_path,
         worktree,
+        tab_record,
     } = *launching;
     let title = worker_title(&pick.agent, task);
     // One call makes the tab and starts the program in it, so a launch that
@@ -1045,9 +1074,34 @@ pub(crate) fn open_agent(
             program: &pick.agent,
             parent: parent.as_ref(),
         })
-        .map_err(|err| CliError::other(anyhow!(err).context("starting the agent")))?;
+        .map_err(|err| {
+            // A launch the host answered too late (the client's timeout) can
+            // still have started the agent, and the failing spawn is about to
+            // delete its worktree: stop any agent already up under this title.
+            if launch_may_have_started(&err) {
+                close_leftover_launch(mux, env, task);
+            }
+            CliError::other(anyhow!(err).context("starting the agent"))
+        })?;
     // The tab exists from here on, so every failure closes it again: a tab left
-    // open points at a worktree the failing spawn is about to remove.
+    // open points at a worktree the failing spawn is about to remove. Its
+    // record is written first, before the readiness wait, so a start that dies
+    // in the wait still leaves the handle the next start adopts.
+    if let Some(record) = tab_record {
+        write_tab(record, &tab.id);
+    }
+    // A program that exits as it starts (a binary missing for a moment, a flag
+    // it refuses) is a failed launch, not a worker to wait on for a minute.
+    if let Some(reason) = exited_at_start(mux, &tab.root_pane, env.ready_wait) {
+        close_tab(mux, &tab.id);
+        if let Some(record) = tab_record {
+            let _ = std::fs::remove_file(record);
+        }
+        return Err(CliError::other(anyhow!(
+            "the worker's program `{}` exited as it started ({reason})",
+            pick.agent
+        )));
+    }
     match hand_over(
         mux,
         env,
@@ -1062,9 +1116,54 @@ pub(crate) fn open_agent(
         Ok(ready) => Ok((tab.id, title, ready)),
         Err(err) => {
             close_tab(mux, &tab.id);
+            if let Some(record) = tab_record {
+                let _ = std::fs::remove_file(record);
+            }
             Err(err)
         }
     }
+}
+
+/// True when `err` is a host that did not answer in time: the launch may have
+/// started the agent all the same (the hc client words it "did not answer").
+fn launch_may_have_started(err: &shprd_mux::MuxError) -> bool {
+    matches!(err, shprd_mux::MuxError::Command { detail, .. }
+        if detail.contains("did not answer") || detail.contains("timed out"))
+}
+
+/// Closes the worker agent of `task` a timed-out launch left up.
+///
+/// Only an agent for this task that no attempt's tab record names is closed: a
+/// handle an earlier attempt owns (a hand-off's outgoing worker) is left alone.
+/// A host that cannot be listed leaves nothing to close.
+fn close_leftover_launch(mux: &dyn Host, env: &SpawnEnv<'_>, task: &str) {
+    let Ok(agents) = mux.list_agents() else {
+        return;
+    };
+    let known = recorded_tab_ids(&env.briefs_dir, &env.run, task);
+    for agent in agents.iter().filter(|agent| {
+        agent.task.as_deref() == Some(task)
+            && agent.role == shprd_mux::AgentRole::Worker
+            && !known.iter().any(|id| id == agent.tab.id.as_str())
+    }) {
+        close_tab(mux, &agent.tab.id);
+    }
+}
+
+/// The tab ids the run's records name for `task`, any attempt, worker or reviewer.
+fn recorded_tab_ids(briefs: &Path, run: &str, task: &str) -> Vec<String> {
+    let prefix = format!("{task}-a");
+    let Ok(dir) = std::fs::read_dir(briefs.join(run)) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter(|file| {
+            let name = file.file_name().to_string_lossy().to_string();
+            name.starts_with(&prefix) && name.ends_with(".tab")
+        })
+        .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+        .map(|text| text.trim().to_string())
+        .collect()
 }
 
 /// Hands the agent that is already running in `tab` its brief.
@@ -1097,6 +1196,14 @@ fn hand_over(
     let Some(reason) = delivery.reason() else {
         return Ok(delivery.ready());
     };
+    // A pane that died during the wait is not a worker whose brief was lost: the
+    // spawn fails, so no attempt is recorded for a process that is not there.
+    if let Some(exit) = exited_at_start(mux, &tab.root_pane, Duration::ZERO) {
+        return Err(CliError::other(anyhow!(
+            "the worker's program `{}` exited before it took its brief ({exit})",
+            pick.agent
+        )));
+    }
     eprintln!(
         "warning: {what} not delivered to {title}: {reason}; resend with: shprd agent prompt --task {task} \"$(cat {})\"",
         brief_path.display()
@@ -1666,7 +1773,24 @@ fn replace_previous(
         )
     })?;
     if !branch_exists && !path.exists() {
-        return Ok(None);
+        // A retry whose launch failed discards the branch and worktree it
+        // made. The work of the attempts before it is still under an archive
+        // ref, and the next try must start from it rather than from the base.
+        let Some(ref_name) = archive::newest_attempt_ref(&env.ctx.root, &env.run, &task.id)
+            .map_err(|err| plain_failure(&task.id, "the archived work could not be found", &err))?
+        else {
+            return Ok(None);
+        };
+        let carried = Git::new(&env.ctx.root)
+            .rev_parse(&ref_name)
+            .ok()
+            .and_then(|sha| carried_sha(env, &sha).ok().flatten());
+        return Ok(Some(Replaced {
+            attempt: previous,
+            ref_name,
+            carried,
+            reused: None,
+        }));
     }
     if !replaceable(task.status) {
         return Err(CliError::Invalid(anyhow!(
@@ -1777,6 +1901,12 @@ fn replace_previous(
         archive::archive_attempt(&env.ctx.root, &branch, &ref_name).map_err(|err| {
             plain_failure(&task.id, "the old attempt's work could not be saved", &err)
         })?;
+        // The archive holds commits only. A tracked edit that was never
+        // committed lives nowhere else and the worktree is about to be
+        // removed, so it is snapshotted onto the archive ref first; a snapshot
+        // that fails stops the retry with the worktree untouched.
+        snapshot_dirty_tree(env, &path, &branch, &ref_name)
+            .map_err(|err| plain_failure(&task.id, "uncommitted work could not be saved", &err))?;
         for event in ref_events {
             env.ctx.commit(event)?;
         }
@@ -1858,6 +1988,51 @@ fn replace_previous(
     }))
 }
 
+/// Moves `ref_name` forward to a commit holding the uncommitted tracked edits of
+/// the worktree at `path`, when it has any.
+///
+/// The commit is `git stash create`'s: it has the branch tip as a parent, so
+/// the archive ref still reaches every commit, and `shprd restore` brings back
+/// the edited files as the branch's tip.
+fn snapshot_dirty_tree(
+    env: &SpawnEnv<'_>,
+    path: &Path,
+    branch: &str,
+    ref_name: &str,
+) -> Result<(), shprd_git::git::GitError> {
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let tree = Git::new(path);
+    if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
+        return Ok(());
+    }
+    let dirty = tree.run(&["status", "--porcelain", "--untracked-files=all"])?;
+    if dirty.trim().is_empty() {
+        return Ok(());
+    }
+    // `stash create` skips untracked files, so stage them (intent-to-add is not
+    // enough: they must be in the index) before snapshotting, then unstage.
+    tree.run(&["add", "-A"])?;
+    let snapshot = tree.run(&[
+        "-c",
+        "user.name=shprd",
+        "-c",
+        "user.email=shprd@localhost",
+        "stash",
+        "create",
+        "shprd: uncommitted work of a replaced attempt",
+    ]);
+    let _ = tree.run(&["reset", "--quiet"]);
+    let snapshot = snapshot?;
+    let snapshot = snapshot.trim();
+    if snapshot.is_empty() {
+        return Ok(());
+    }
+    Git::new(&env.ctx.root).run(&["update-ref", ref_name, snapshot])?;
+    Ok(())
+}
+
 /// Brings the previous attempt's worktree up to date with the integration
 /// branch so the next attempt can work in it, or says it cannot.
 ///
@@ -1914,8 +2089,14 @@ fn carried_head(
     env: &SpawnEnv<'_>,
     branch: &str,
 ) -> Result<Option<String>, shprd_git::git::GitError> {
+    let head = Git::new(&env.ctx.root).rev_parse(branch)?;
+    carried_sha(env, &head)
+}
+
+/// `head` when it holds commits the base does not, else `None`.
+fn carried_sha(env: &SpawnEnv<'_>, head: &str) -> Result<Option<String>, shprd_git::git::GitError> {
     let git = Git::new(&env.ctx.root);
-    let head = git.rev_parse(branch)?;
+    let head = head.to_string();
     let base = base_for_new_work(env);
     // Exit 1 is git's answer "not an ancestor", which is the attempt having
     // commits of its own; any other failure is a failure, not an answer.
@@ -2667,8 +2848,15 @@ pub fn real_mux() -> Box<dyn Host> {
 ///
 /// Only the tab the active run's log says this task's latest attempt opened is
 /// reachable, so a prompt can never land in another run's agent.
-pub fn prompt(mux: &dyn Host, repo: &Path, task: &str, text: &str) -> Result<(), CliError> {
-    let home = crate::ctx::resolve_home(None)?;
+pub fn prompt(
+    mux: &dyn Host,
+    repo: &Path,
+    home: Option<&Path>,
+    task: &str,
+    text: &str,
+) -> Result<(), CliError> {
+    // The global `--home` wins over the environment, as it does for every verb.
+    let home = crate::ctx::resolve_home(home)?;
     // Reading the log needs the root; the actor and the flags only matter to a
     // verb that writes.
     let ctx = Ctx::new(repo.to_path_buf(), Actor::Human, false, true);
@@ -2727,7 +2915,14 @@ pub(crate) fn task_pane(
     let wanted = std::fs::read_to_string(&record).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("reading {}", record.display())))
     })?;
-    all_handles(mux)
+    // A host that cannot be asked is not a host that has no such tab: the
+    // caller is told the host did not answer, not that the worker is gone.
+    let handles = all_handles(mux).map_err(|err| {
+        CliError::other(anyhow!(err).context(format!(
+            "the host could not be asked for task {task:?}'s tab; try again"
+        )))
+    })?;
+    handles
         .into_iter()
         .find(|tab| tab.id.as_str() == wanted.trim())
         .map(|tab| tab.root_pane)
@@ -2740,34 +2935,26 @@ pub(crate) fn task_pane(
 /// This is the one lookup the prompt, the chat, the watchdog, a hand-off and the
 /// live set share: a host with headless agents lists them by label, a host that
 /// keeps tabs lists the tabs of each space, and a caller never has to know which
-/// one it is holding. A host that cannot be asked answers fewer handles, which
-/// every caller reads as "not there" (the safe direction).
-pub(crate) fn all_handles(mux: &dyn Host) -> Vec<shprd_mux::Tab> {
-    // A circuit breaker: the first host error ends the lookup. A host that is
-    // slow enough to time out would otherwise cost one timeout per space and
-    // one more for the agent list, so a pass could spend minutes on one dead
-    // core. What was read so far is answered, which every caller reads as "not
-    // there" for the rest (the safe direction).
+/// one it is holding. A host that cannot be asked is an error, never "no
+/// tabs": the first host error ends the lookup and is returned, so a caller
+/// can say "could not ask" instead of "not there".
+pub(crate) fn all_handles(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, shprd_mux::MuxError> {
     let mut handles: Vec<shprd_mux::Tab> = Vec::new();
     let spaces = match mux.list_spaces() {
         Ok(spaces) => spaces,
         // A host with headless agents only has no spaces to list.
         Err(shprd_mux::MuxError::Unsupported(_)) => Vec::new(),
-        Err(_) => return handles,
+        Err(err) => return Err(err),
     };
     for space in &spaces {
-        match mux.list_tabs(&space.id) {
-            Ok(tabs) => handles.extend(tabs),
-            Err(_) => return handles,
-        }
+        handles.extend(mux.list_tabs(&space.id)?);
     }
-    handles.extend(
-        mux.list_agents()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|agent| agent.tab),
-    );
-    handles
+    match mux.list_agents() {
+        Ok(agents) => handles.extend(agents.into_iter().map(|agent| agent.tab)),
+        Err(shprd_mux::MuxError::Unsupported(_)) => {}
+        Err(err) => return Err(err),
+    }
+    Ok(handles)
 }
 
 /// The directory the coordinator records live under: `<home>/.shprd/coordinators`.
@@ -3191,15 +3378,29 @@ fn recorded_coordinator(
     if !record.agent || mux.is_foreign_agent(&record.pane) {
         return None;
     }
-    let pane = mux
-        .list_tabs(&space.id)
-        .ok()?
-        .into_iter()
-        .map(|tab| tab.root_pane)
-        .find(|pane| *pane == record.pane)?;
+    // A host that cannot answer is not a host that says the pane is gone: on an
+    // error the recorded pane is kept, so a hiccup at start never ends a
+    // running coordinator and its conversation.
+    let pane = match mux.list_tabs(&space.id) {
+        Ok(tabs) => tabs
+            .into_iter()
+            .map(|tab| tab.root_pane)
+            .find(|pane| *pane == record.pane)?,
+        Err(err) => {
+            tracing::warn!(%err, "the host could not list tabs; keeping the recorded coordinator");
+            return Some(FoundCoordinator {
+                pane: record.pane,
+                program: record.program.unwrap_or_default(),
+                started_ms: None,
+            });
+        }
+    };
     match mux.agent_state(&pane) {
-        Ok(AgentState::Done) | Err(_) => return None,
+        Ok(AgentState::Done) | Err(shprd_mux::MuxError::NotFound { .. }) => return None,
         Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(%err, "the host could not tell the coordinator's state; keeping it");
+        }
     }
     let started_ms = mux
         .list_coordinators()
@@ -4040,27 +4241,59 @@ pub(crate) fn write_tab_checked(path: &Path, tab: &shprd_mux::TabId) -> Result<(
 /// safe direction for the tick: a task it cannot see is a task it will not start
 /// a second attempt on.
 pub fn live_tasks(mux: &dyn Host, home: &Path, state: &RunState) -> BTreeSet<String> {
-    agent_states(mux, home, state).0
+    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(live, _, _)| live)
+}
+
+/// [`live_tasks`], but `None` when the host could not be asked at all, so a
+/// caller can tell "nothing is live" from "I could not look".
+pub fn live_tasks_checked(
+    mux: &dyn Host,
+    home: &Path,
+    state: &RunState,
+) -> Option<BTreeSet<String>> {
+    agent_states(mux, home, state).map(|(live, _, _)| live)
 }
 
 /// The tasks whose agent is there but idle: its process is up and it is not at
 /// work. A task whose agent ended its turn without handing in is one of these.
 pub fn idle_tasks(mux: &dyn Host, home: &Path, state: &RunState) -> BTreeSet<String> {
-    agent_states(mux, home, state).1
+    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(_, idle, _)| idle)
 }
 
-/// The live tasks and, among them, the idle ones, from one reading of the host.
-fn agent_states(
+/// The live tasks whose host state is neither plain working nor idle, as the
+/// status rules read it: `Some(Activity::Blocked)` for an agent waiting on a
+/// person's answer or a permission grant, `None` for one the host cannot report.
+/// Carried to the status rules unchanged, so a permission prompt reads "Needs
+/// you" without the hook path and an agent that never reports stops reading
+/// Working once its start grace is over.
+pub fn odd_states(
     mux: &dyn Host,
     home: &Path,
     state: &RunState,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+) -> BTreeMap<String, Option<shprd_views::derived::Activity>> {
+    agent_states(mux, home, state).map_or_else(BTreeMap::new, |(_, _, odd)| odd)
+}
+
+/// What one reading of the host says: the live tasks, the idle ones among them,
+/// and the ones whose state is blocked or unreported ([`odd_states`]).
+type AgentStates = (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeMap<String, Option<shprd_views::derived::Activity>>,
+);
+
+/// The live tasks and, among them, the idle ones, from one reading of the host.
+///
+/// `None` is a host that could not be asked: that is not "nothing is live", and
+/// the news pass skips its stall and stop rules on it.
+fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentStates> {
     let mut live = BTreeSet::new();
     let mut idle = BTreeSet::new();
+    let mut odd = BTreeMap::new();
     let Some(run) = state.run.as_ref() else {
-        return (live, idle);
+        return Some((live, idle, odd));
     };
-    let tabs = all_handles(mux);
+    let tabs = all_handles(mux).ok()?;
     let briefs = home.join(".shprd").join("briefs");
     for (id, task) in &state.tasks {
         // A task that cannot have an agent at work is not asked about: a long
@@ -4085,8 +4318,12 @@ fn agent_states(
         // either that, or a program this host cannot report — and the attempt's
         // spawn record is what tells the two apart.
         match mux.agent_state(&tab.root_pane) {
-            Ok(AgentState::Working | AgentState::Blocked) => {
+            Ok(AgentState::Working) => {
                 live.insert(id.clone());
+            }
+            Ok(AgentState::Blocked) => {
+                live.insert(id.clone());
+                odd.insert(id.clone(), Some(shprd_views::derived::Activity::Blocked));
             }
             Ok(AgentState::Idle) => {
                 live.insert(id.clone());
@@ -4094,11 +4331,12 @@ fn agent_states(
             }
             Ok(AgentState::Unknown) if unreadable_by_host(&briefs, &run.run_id, id) => {
                 live.insert(id.clone());
+                odd.insert(id.clone(), None);
             }
             _ => {}
         }
     }
-    (live, idle)
+    Some((live, idle, odd))
 }
 
 /// Whether this task's newest attempt is a program the host cannot report.
@@ -4601,12 +4839,16 @@ project_dirs = []
         let env = scratch.spawn_env(&ctx);
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
         assert!(state.tasks["T1"].attempts.is_empty());
-        let windows = all_handles(&mux).len();
+        let windows = all_handles(&mux).unwrap_or_default().len();
 
         let report = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
 
         assert_eq!(report.attempt, 1);
-        assert_eq!(all_handles(&mux).len(), windows, "a second window opened");
+        assert_eq!(
+            all_handles(&mux).unwrap_or_default().len(),
+            windows,
+            "a second window opened"
+        );
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(
             state.tasks["T1"].attempts.len(),
@@ -4656,6 +4898,7 @@ project_dirs = []
         let report = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         // The agent is headless: found by the host's own listing.
         let pane = all_handles(&mux)
+            .unwrap_or_default()
             .into_iter()
             .find(|tab| tab.title == report.tab)
             .map(|tab| tab.root_pane)
@@ -6153,7 +6396,7 @@ project_dirs = []
         let tab_id = std::fs::read_to_string(&recorded).unwrap_or_default();
         let space = agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = all_handles(&mux);
+        let tabs = all_handles(&mux).unwrap_or_default();
         assert!(
             tabs.iter().any(|tab| tab.id.as_str() == tab_id),
             "{tab_id:?} names no tab in the task's space {tabs:?}"
@@ -6458,8 +6701,12 @@ project_dirs = []
             stray
         );
         assert_eq!(
-            git_out(scratch.root(), &["rev-parse", &replaced.ref_name]),
-            tip
+            git_out(
+                scratch.root(),
+                &["rev-parse", &format!("{}^1", replaced.ref_name)]
+            ),
+            tip,
+            "the ref holds the tip and, on top of it, the unsaved edit"
         );
     }
 
@@ -6480,6 +6727,9 @@ project_dirs = []
         // from being reused, so this is the replace path.
         std::fs::write(first.worktree.join("retry.txt"), "unsaved\n")
             .unwrap_or_else(|err| panic!("{err}"));
+        // A brand-new untracked file is uncommitted work too.
+        std::fs::write(first.worktree.join("fresh.txt"), "untracked\n")
+            .unwrap_or_else(|err| panic!("{err}"));
         fail_review(&ctx, 1);
 
         let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
@@ -6491,6 +6741,14 @@ project_dirs = []
             .unwrap_or_else(|| panic!("the retry must name the ref it archived"));
         assert_eq!(replaced.attempt, 1);
         assert!(replaced.reused.is_none());
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["show", "refs/shprd/archive/t1/T1-a1:fresh.txt"]
+            ),
+            "untracked",
+            "an untracked file must survive the retry"
+        );
         assert_eq!(replaced.ref_name, "refs/shprd/archive/t1/T1-a1");
         assert_eq!(
             replaced.line("janitor-reviews"),
@@ -6500,9 +6758,17 @@ project_dirs = []
         assert_eq!(
             git_out(
                 scratch.root(),
-                &["rev-parse", "--verify", "refs/shprd/archive/t1/T1-a1"]
+                &["rev-parse", "--verify", "refs/shprd/archive/t1/T1-a1^1"]
             ),
             tip
+        );
+        // The ref also holds the unsaved edit, as a snapshot on top of the tip.
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["show", "refs/shprd/archive/t1/T1-a1:retry.txt"]
+            ),
+            "unsaved"
         );
         // The retry continues from the replaced attempt's last commit: its work is
         // in the new worktree and its branch, and the archive ref keeps it too.
@@ -6597,6 +6863,13 @@ project_dirs = []
         let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         let tip = commit_in(&first.worktree, "retry.txt", "attempt one\n");
         // A build the new attempt should not have to repeat.
+        // Build output is git-ignored in a real repository.
+        let exclude = git_out(scratch.root(), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = scratch.root().join(exclude);
+        if let Some(dir) = exclude.parent() {
+            std::fs::create_dir_all(dir).unwrap_or_default();
+        }
+        std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
         // Work lands on the integration branch after the task was cut.
@@ -6656,6 +6929,13 @@ project_dirs = []
         let mux = host(&scratch);
         let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         commit_in(&first.worktree, "retry.txt", "attempt one\n");
+        // Build output is git-ignored in a real repository.
+        let exclude = git_out(scratch.root(), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = scratch.root().join(exclude);
+        if let Some(dir) = exclude.parent() {
+            std::fs::create_dir_all(dir).unwrap_or_default();
+        }
+        std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
         report_completed(&ctx, 1);
@@ -7097,6 +7377,117 @@ project_dirs = []
     }
 
     #[test]
+    fn a_worker_that_exits_at_start_is_a_failed_spawn() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        mux.exit_workers_at_start(Some((Some(127), "sh: claude: not found".to_string())));
+
+        let failure = spawn(&mux, &env, &request());
+        let text = failure.map(|_| ()).map_err(|err| err.to_string());
+        assert!(
+            matches!(&text, Err(reason) if reason.contains("exited as it started")),
+            "{text:?}"
+        );
+        let worktree = env.layout.path(&env.repo_name, "t1", "T1");
+        assert!(
+            !worktree.exists(),
+            "worktree {} survived",
+            worktree.display()
+        );
+        assert!(
+            !tab_path(&env.briefs_dir, &env.run, "T1", 1).exists(),
+            "the tab record survived"
+        );
+        let leftover = mux.list_agents().unwrap_or_default();
+        assert!(
+            leftover.iter().all(|agent| !agent.live),
+            "the dead agent was not closed: {leftover:?}"
+        );
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = state.tasks.get("T1").unwrap_or_else(|| panic!("no task"));
+        assert!(task.attempts.is_empty(), "no attempt is recorded");
+        assert!(
+            state.resources.is_empty(),
+            "no resource is left: {:?}",
+            state.resources
+        );
+    }
+
+    #[test]
+    fn a_second_spawn_waits_for_the_start_lock() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let held = super::super::run_lock::lock_start(&env.home, &env.repo_name, &env.run)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mux = FakeMux::default().with_ready_agent();
+                let _ = spawn(&mux, &env, &request());
+                let _ = tx.send(());
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(500)).is_err(),
+                "the spawn did not wait for the start lock"
+            );
+            drop(held);
+            assert!(
+                rx.recv_timeout(Duration::from_secs(30)).is_ok(),
+                "the spawn never ran after the lock was released"
+            );
+        });
+    }
+
+    #[test]
+    fn only_a_timed_out_launch_closes_a_leftover_and_never_an_earlier_attempts_tab() {
+        assert!(launch_may_have_started(&shprd_mux::MuxError::command(
+            "spawn",
+            "herdr-core did not answer `agent.spawn` within 15s"
+        )));
+        assert!(!launch_may_have_started(&shprd_mux::MuxError::command(
+            "spawn",
+            "the host refused"
+        )));
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let space = mux
+            .create_space("s", scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let launch = |title: &'static str| shprd_mux::AgentLaunch {
+            space: &space.id,
+            title,
+            argv: &[],
+            env: &[],
+            cwd: scratch.root(),
+            role: shprd_mux::AgentRole::Worker,
+            task: Some("T1"),
+            program: "sh",
+            parent: None,
+        };
+        let earlier = mux
+            .spawn_agent(&launch("sh-T1"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let stray = mux
+            .spawn_agent(&launch("sh-T1"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        write_tab(&tab_path(&env.briefs_dir, &env.run, "T1", 1), &earlier.id);
+        close_leftover_launch(&mux, &env, "T1");
+        let left: Vec<String> = mux
+            .list_agents()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|agent| agent.tab.id.as_str().to_string())
+            .collect();
+        assert!(left.contains(&earlier.id.as_str().to_string()), "{left:?}");
+        assert!(!left.contains(&stray.id.as_str().to_string()), "{left:?}");
+    }
+
+    #[test]
     fn a_failed_tab_removes_the_worktree_and_records_nothing() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
@@ -7349,7 +7740,7 @@ project_dirs = []
         // refuses the program never leaves a tab behind.
         let space = agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = all_handles(&mux);
+        let tabs = all_handles(&mux).unwrap_or_default();
         assert!(tabs.is_empty(), "the tab it opened survived: {tabs:?}");
         assert!(
             !mux.calls()

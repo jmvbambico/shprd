@@ -36,3 +36,31 @@ describe("cards", () => {
     expect(verbOf("nothing here")).toBeNull();
   });
 });
+
+describe("need cards", () => {
+  const need = (seq: number, key: string, extra = {}) => ({
+    task: "T1",
+    body: `body ${seq}`,
+    default_action: "",
+    seq,
+    kind: "decision" as const,
+    actions: [],
+    key,
+    for_you: true,
+    ...extra,
+  });
+
+  it("merges needs that share a key and keeps the newest", () => {
+    const list = cards(snapshot([], { needs: [need(1, "k"), need(2, "k")] }), { asks: [] });
+    expect(list.map((c) => c.id)).toEqual(["need:2"]);
+  });
+
+  it("names a notice and a coordinator-owned need, and carries the seq to dismiss", () => {
+    const list = cards(
+      snapshot([], { needs: [need(3, "a", { kind: "notice" }), need(4, "b", { for_you: false })] }),
+      { asks: [] },
+    );
+    expect(list.map((c) => c.title)).toEqual(["Notice", "The coordinator is handling this"]);
+    expect(list.map((c) => c.seq)).toEqual([3, 4]);
+  });
+});

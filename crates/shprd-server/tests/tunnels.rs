@@ -383,6 +383,13 @@ async fn tailscale_runs_without_a_password_and_its_login_header_is_believed_only
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["on"], json!(true));
+    // A session minted at the terminal (the password is set after the start,
+    // as tailscale needs none to run).
+    PasswordStore::new(fixture.state.path())
+        .set_with_cost(PASSWORD, 8, 1, 1)
+        .unwrap();
+    let session = fixture.login().await;
+    let session = session.replace("shprd=", "__Host-shprd=");
 
     let with_login = |host: &str| {
         Request::builder()
@@ -393,8 +400,22 @@ async fn tailscale_runs_without_a_password_and_its_login_header_is_believed_only
             .body(Body::empty())
             .unwrap()
     };
-    // Through tailscale serve's own host: believed.
-    let (status, body, _) = fixture.send(with_login(TAILNET)).await;
+    // The bearer token is the loopback door only: over the tailnet's host it
+    // opens nothing.
+    let (status, _, _) = fixture.send(with_login(TAILNET)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A session through tailscale serve's own host: the header is believed.
+    let (status, body, _) = fixture
+        .send(
+            Request::builder()
+                .uri("/api/tunnels")
+                .header(header::HOST, TAILNET)
+                .header(header::COOKIE, &session)
+                .header("tailscale-user-login", "person@example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["tailnet_user"], json!("person@example.com"));
     // From loopback, the same header is just text.
@@ -405,9 +426,6 @@ async fn tailscale_runs_without_a_password_and_its_login_header_is_believed_only
         .await;
 
     // With a public tunnel up instead, it is never believed.
-    PasswordStore::new(fixture.state.path())
-        .set_with_cost(PASSWORD, 8, 1, 1)
-        .unwrap();
     fixture
         .send(fixture.token_post("/api/tunnels/start", json!({"provider": "cloudflared"})))
         .await;

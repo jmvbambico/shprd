@@ -494,7 +494,11 @@ fn watch_transcript(state: &AppState, transcript: &Transcript) {
 }
 
 /// `POST /api/chat`: type one turn into a space's agent, as the person.
-pub(crate) fn send(state: &AppState, body: &[u8]) -> Result<ChatSendReply, ApiReject> {
+pub(crate) fn send(
+    state: &AppState,
+    body: &[u8],
+    paths_ok: bool,
+) -> Result<ChatSendReply, ApiReject> {
     let request: ChatSendDto = serde_json::from_slice(body).map_err(|err| {
         ApiReject::bad_request(format!(
             "the body is not a chat message: {err}; send {{\"space\": \"coordinator\", \"text\": \"…\"}}"
@@ -526,7 +530,12 @@ pub(crate) fn send(state: &AppState, body: &[u8]) -> Result<ChatSendReply, ApiRe
     let resolved = began.elapsed();
     // Files go where the agent reads without asking (its own working
     // directory), and the message names the copies.
-    let stored = attachments::store(&place.cwd, &attachments)?;
+    let stored = attachments::store(
+        &place.cwd,
+        &attachments::uploads_dir(&state.state_dir),
+        paths_ok,
+        &attachments,
+    )?;
     let message = attachments::compose(text, &stored);
     let stored_at = began.elapsed();
     // Delivery (which may hold a draft for seconds) runs off the request: the

@@ -131,7 +131,7 @@ export function taskOf(state, id) {
 export function tabState(tab, panes, state) {
   const live = paneState(panes, tab?.id);
   if (live) return { status: live, ...LIVE[live], from: "host" };
-  const task = taskOf(state, parseTabName(tab?.name).task);
+  const task = taskOf(state, parseTabName(tab?.name).task ?? taskIdOfTab(tab, state));
   if (!task) return { status: "idle", ...LIVE.idle, from: "none" };
   const look = statusOf(task.derived?.status);
   return {
