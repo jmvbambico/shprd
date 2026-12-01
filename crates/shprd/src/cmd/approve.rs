@@ -84,15 +84,10 @@ fn approve_task(ctx: &Ctx, args: &ApproveArgs, task_id: &str) -> Result<(), CliE
             attempt.branch, attempt.worktree
         )))
     })?;
-    if let Some(reviewed) = shprd_core::tick::landing_head(task, None)
-        && !shprd_core::tick::same_commit(reviewed, &head)
-    {
-        return Err(CliError::Invalid(anyhow!(
-            "not approved: {task_id}'s branch is at {} but its hand-in and review named {}; \
-             commits after a review were never reviewed, so it has to be handed in again",
-            land::short(&head),
-            land::short(reviewed)
-        )));
+    // What a person approves is what a reviewer saw: the one rule every landing
+    // path asks, at the tip a landing would push.
+    if let Err(refusal) = shprd_core::rules::may_land(task, &head) {
+        return Err(CliError::Invalid(anyhow!("not approved: {refusal}")));
     }
     let question = format!("approve {label} at {}? [y/N] ", land::short(&head));
     if !confirm::answered(args.yes, "shprd approve", &question)? {

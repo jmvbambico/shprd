@@ -1867,7 +1867,11 @@ mod tests {
         });
         let state = folded(&log);
         // The approval names the branch tip, which the review saw.
-        let steps = plan_for(&state, &tipped("A", "A-commit"), &config(MergePolicy::Ask, 4));
+        let steps = plan_for(
+            &state,
+            &tipped("A", "A-commit"),
+            &config(MergePolicy::Ask, 4),
+        );
         assert_eq!(
             steps,
             vec![Step::Land {

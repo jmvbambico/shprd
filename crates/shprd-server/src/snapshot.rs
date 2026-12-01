@@ -288,8 +288,13 @@ pub(crate) struct LandWaits {
     /// agrees): a merge under way, never the person's.
     pub engine: std::collections::BTreeSet<String>,
     /// Tasks whose land step waits for the person's Accept: the policy asks, or
-    /// the real diff touches a protected path the task did not declare.
+    /// the real diff touches a protected path the task did not declare, or its
+    /// branch has commits after its review.
     pub person: std::collections::BTreeSet<String>,
+    /// Tasks whose approval names their branch tip and may land there
+    /// ([`shprd_core::tick::approval_matches`]): what the task card's
+    /// `approved` flag says.
+    pub approved: std::collections::BTreeSet<String>,
 }
 
 /// Sorts the tasks at the land gate into the engine's and the person's.
@@ -316,11 +321,11 @@ pub(crate) fn land_waits(
         None => base,
     };
     // The facts the last tick pass planned from: the same `local`, protected
-    // list and pull-request heads, so the board cannot disagree with the land
-    // step.
+    // list and branch tips, so the board cannot disagree with the land step.
     let facts = last_facts(state).unwrap_or_else(|| {
-        // No pass has run yet in this process: read the same inputs once from
-        // the repository, as a pass would.
+        // No pass has run yet in this process (a restart): read the same inputs
+        // once from the repository, as a pass would. Nothing is remembered from
+        // before the restart, and no tip is assumed.
         let local = shprd_git::git::Git::new(repo)
             .run(&["remote"])
             .map(|remotes| remotes.trim().is_empty())
@@ -334,9 +339,12 @@ pub(crate) fn land_waits(
             })
             .map(|task| task.id.clone())
             .collect();
+        let tips = crate::tick::read_tips(state);
         shprd_core::tick::Facts {
             local,
             protected,
+            tips: tips.tips,
+            moved: tips.moved,
             ..Default::default()
         }
     });
@@ -347,7 +355,14 @@ pub(crate) fn land_waits(
             shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
         ) && shprd_core::rules::ready_to_land(task).is_ok()
     }) {
-        if shprd_core::tick::awaits_person_from(&config, state, &facts, task) {
+        if shprd_core::tick::approval_matches(task, facts.tip(&task.id)) {
+            waits.approved.insert(task.id.clone());
+        }
+        // A task whose tip is past its review never lands by itself: the planner
+        // holds it and raises its card, so it is the person's, never Landing.
+        if facts.moved.contains(&task.id)
+            || shprd_core::tick::awaits_person_from(&config, state, &facts, task)
+        {
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
@@ -364,6 +379,13 @@ pub(crate) fn land_waits(
 /// Ready (still working, or needing something) is left as it reads.
 pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
     for task in &mut snapshot.tasks {
+        // The card's `approved` is the land step's own reading of the approval,
+        // at the tip the land sort just read.
+        if let Some(pr) = task.pr.as_mut()
+            && (waits.person.contains(&task.id) || waits.engine.contains(&task.id))
+        {
+            pr.approved = waits.approved.contains(&task.id);
+        }
         if task.derived.status != DerivedStatusDto::Ready {
             continue;
         }
@@ -530,27 +552,35 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
         .map(|err| err.to_string())
 }
 
-/// The facts the last tick pass planned from, per run.
-static LAST_FACTS: std::sync::Mutex<BTreeMap<String, shprd_core::tick::Facts>> =
+/// The facts the last tick pass planned from, by repository and run.
+///
+/// It is empty after a restart until the first pass; nothing that decides a
+/// landing reads it (Accept and the land step read the tip themselves), and
+/// the board falls back to reading the repository.
+static LAST_FACTS: std::sync::Mutex<BTreeMap<(String, String), shprd_core::tick::Facts>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-/// Remembers the facts a tick pass planned from, so the board decides approval
-/// and who lands from the same inputs the planner used.
-pub(crate) fn remember_facts(run_id: &str, facts: &shprd_core::tick::Facts) {
+/// The key a run's facts are kept under: its repository and its id, so two
+/// repositories with a run of the same name do not read each other's.
+fn facts_key(run: &shprd_core::state::RunInfo) -> (String, String) {
+    (run.repo.clone(), run.run_id.clone())
+}
+
+/// Remembers the facts a tick pass of `state`'s run planned from, so the board
+/// decides approval and who lands from the same inputs the planner used.
+pub(crate) fn remember_facts(state: &RunState, facts: &shprd_core::tick::Facts) {
+    let Some(run) = state.run.as_ref() else {
+        return;
+    };
     if let Ok(mut all) = LAST_FACTS.lock() {
-        all.insert(run_id.to_string(), facts.clone());
+        all.insert(facts_key(run), facts.clone());
     }
 }
 
 /// The facts the last tick pass of `state`'s run planned from, if there was one.
 fn last_facts(state: &RunState) -> Option<shprd_core::tick::Facts> {
     let run = state.run.as_ref()?;
-    LAST_FACTS.lock().ok()?.get(&run.run_id).cloned()
-}
-
-/// The forge head the last tick pass read for `task`, when it read one.
-pub(crate) fn forge_head(state: &RunState, task: &shprd_core::state::Task) -> Option<String> {
-    last_facts(state)?.prs.get(&task.id)?.head.clone()
+    LAST_FACTS.lock().ok()?.get(&facts_key(run)).cloned()
 }
 
 /// One task's pull request, as its card draws it.
@@ -559,7 +589,7 @@ fn task_pr(
     task: &shprd_core::state::Task,
     pr: &shprd_core::state::PrInfo,
 ) -> TaskPrDto {
-    let forge = forge_head(state, task);
+    let tip = last_facts(state).and_then(|facts| facts.tip(&task.id).map(str::to_string));
     TaskPrDto {
         number: pr.number,
         url: pr.url.clone(),
@@ -569,13 +599,16 @@ fn task_pr(
         } else {
             PrStateDto::Open
         },
-        // Approved only at the commit the landing reads (`landing_head`), as the
-        // planner and the land sort decide it: an approval of any other commit
-        // is not one for what would land.
-        approved: pr.approved_head.as_deref().is_some_and(|approved| {
-            shprd_core::tick::landing_head(task, forge.as_deref())
-                .is_some_and(|head| shprd_core::tick::same_commit(head, approved))
-        }),
+        // Approved only at the tip a landing pushes, and only where that tip
+        // may land, as the planner decides it. Before a pass has read the tip
+        // this reads not approved; the board's land sort reads the tip itself
+        // and sets it again ([`apply_landing`]).
+        // A merged pull request keeps the approval it landed with.
+        approved: if pr.merged {
+            pr.approved_head.is_some()
+        } else {
+            shprd_core::tick::approval_matches(task, tip.as_deref())
+        },
     }
 }
 
@@ -956,34 +989,98 @@ mod tests {
         assert!(local.tasks[0].pr.is_none());
     }
 
-    #[test]
-    fn the_card_is_approved_only_at_the_forge_head_the_planner_read() {
+    /// [`run_with_a_reported_commit`] with passing checks and an independent
+    /// review whose diff ended at `abc1234`: ready to land there.
+    fn run_ready_at_abc1234(run_id: &str) -> RunState {
         let mut state = run_with_a_reported_commit();
-        state.run.as_mut().expect("run").run_id = "r-forge-head-test".to_string();
-        let pr = shprd_core::state::PrInfo {
+        let mut events = Vec::new();
+        for (seq, kind) in [
+            (
+                5,
+                EventKind::ReviewRequested {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    reviewer: "codex".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: Some("abc1234".to_string()),
+                },
+            ),
+            (
+                6,
+                EventKind::GatePassed {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    gate: shprd_core::gate::REVIEW_GATE.to_string(),
+                    findings: Vec::new(),
+                    source: Some(shprd_core::event::ReviewSource {
+                        reviewer: "codex".to_string(),
+                        findings_sha256: "0".repeat(64),
+                        request_seq: 5,
+                    }),
+                },
+            ),
+        ] {
+            events.push(Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            });
+        }
+        state
+            .tasks
+            .get_mut("T1")
+            .and_then(|task| task.attempts.last_mut())
+            .and_then(|attempt| attempt.report.as_mut())
+            .expect("a report")
+            .checks
+            .push(shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            ));
+        for event in &events {
+            state.apply(event).expect("the review folds");
+        }
+        state.run.as_mut().expect("run").run_id = run_id.to_string();
+        state.tasks.get_mut("T1").expect("task").approved_head = Some("abc1234".to_string());
+        state.tasks.get_mut("T1").expect("task").pr = Some(shprd_core::state::PrInfo {
             number: 12,
             url: "https://example.invalid/pr/12".to_string(),
             head: "shprd/r1/T1".to_string(),
             approved_head: Some("abc1234".to_string()),
             merged: false,
-        };
-        state.tasks.get_mut("T1").expect("task").pr = Some(pr);
+        });
+        state
+    }
+
+    #[test]
+    fn the_card_is_approved_only_at_the_tip_the_last_pass_read() {
+        let state = run_ready_at_abc1234("r-tip-test");
+        assert!(shprd_core::rules::ready_to_land(&state.tasks["T1"]).is_ok());
+        // A restart: no pass has read the tip, so nothing reads as approved.
+        let card = snapshot(&state, NOW);
+        assert!(!card.tasks[0].pr.as_ref().expect("pr").approved);
+        // The tip moved past the reviewed and approved commit: not approved,
+        // whatever head the pull request shows.
         let mut facts = shprd_core::tick::Facts::default();
+        facts.tips.insert("T1".to_string(), "fff9999".to_string());
         facts.prs.insert(
             "T1".to_string(),
             shprd_core::tick::PrFacts {
-                head: Some("fff9999".to_string()),
+                head: Some("abc1234".to_string()),
                 ..Default::default()
             },
         );
-        super::remember_facts("r-forge-head-test", &facts);
+        super::remember_facts(&state, &facts);
         let card = snapshot(&state, NOW);
         assert!(
             !card.tasks[0].pr.as_ref().expect("pr").approved,
-            "the forge head moved past the approved commit"
+            "the tip moved past the approved commit"
         );
-        facts.prs.clear();
-        super::remember_facts("r-forge-head-test", &facts);
+        // At the reviewed, approved tip it is approved.
+        facts.tips.insert("T1".to_string(), "abc1234".to_string());
+        super::remember_facts(&state, &facts);
         let card = snapshot(&state, NOW);
         assert!(card.tasks[0].pr.as_ref().expect("pr").approved);
     }

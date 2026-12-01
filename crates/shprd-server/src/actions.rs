@@ -446,16 +446,13 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     }
     let number = found.pr.as_ref().map(|pr| pr.number).unwrap_or(0);
     let head = head_of(ctx.repo, found)?;
-    // What a person approves is what a reviewer saw: a tip that is not the
-    // reviewed commit holds commits nobody has looked at.
-    let forge = crate::snapshot::forge_head(&folded, found);
-    if let Some(reviewed) = shprd_core::tick::landing_head(found, forge.as_deref())
-        && !shprd_core::tick::same_commit(reviewed, &head)
-    {
+    // What a person approves is what a reviewer saw, at the commit a landing
+    // pushes: the branch tip read just now, never a forge head remembered from
+    // an earlier pass, so a restart leaves nothing to fall back on. The one rule
+    // the planner, the land step and the CLI verbs ask.
+    if let Err(refusal) = shprd_core::rules::may_land(found, &head) {
         return Err(ApiReject::refused(format!(
-            "{task}'s branch has commits after its review ({} reviewed, {} now): it has to be handed in again before it can be accepted",
-            &reviewed[..reviewed.len().min(7)],
-            &head[..head.len().min(7)]
+            "{task} cannot be accepted: {refusal}"
         )));
     }
     let kind = EventKind::TaskApproved {

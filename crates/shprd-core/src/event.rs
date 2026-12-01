@@ -830,6 +830,15 @@ pub enum EventKind {
         /// The branch the pull request proposes to merge.
         head: String,
     },
+    /// A task's pull request was closed on the forge without merging (its CI
+    /// failed, or it clashed with what landed), so the task has no open pull
+    /// request: the next landing opens a fresh one for the current head.
+    TaskPrClosed {
+        /// The task.
+        task: TaskId,
+        /// The forge's number for the closed pull request.
+        number: u64,
+    },
     /// A human approved a task's pull request in shprd itself.
     ///
     /// Like [`EventKind::Approved`], for the task's own pull request: the
@@ -1041,6 +1050,7 @@ impl EventKind {
             | Self::HandedOff { task, .. }
             | Self::Override { task, .. }
             | Self::TaskPrOpened { task, .. }
+            | Self::TaskPrClosed { task, .. }
             | Self::TaskApproved { task, .. }
             | Self::TaskLanded { task, .. }
             | Self::Nudged { task, .. }

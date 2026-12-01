@@ -204,20 +204,12 @@ fn land_task(
     // An approval counts only for the commit it named: a human who approved an
     // older head said nothing about the commits pushed since. A local landing
     // has no pull request, so the approval is read from the task itself.
-    let approved = task
-        .approved_head
-        .as_deref()
-        .is_some_and(|approved| shprd_core::tick::same_commit(approved, &head));
-    // The review judged the commit the hand-in named: commits made after it have
-    // not been reviewed, so they do not land by this verb either.
-    if let Some(reviewed) = shprd_core::tick::landing_head(task, None)
-        && !shprd_core::tick::same_commit(reviewed, &head)
-    {
+    let approved = rules::approved_at(task, &head);
+    // The review saw one commit: the tip this verb would push has to be it,
+    // the same rule the engine's land step asks.
+    if let Err(refusal) = rules::may_land(task, &head) {
         return Err(CliError::Invalid(anyhow!(
-            "task {task_id:?} has commits after its review: its branch is at {} but the hand-in named {}; \
-             send it back to its worker for a new hand-in",
-            short(&head),
-            short(reviewed)
+            "task {task_id:?} may not land yet: {refusal}"
         )));
     }
     // Whether the branch had work of its own, for the one case git cannot tell
@@ -266,7 +258,14 @@ fn land_task(
             if let Some(number) = pr {
                 // Best effort: a pull request that cannot be closed is left for
                 // a human, and the new attempt opens its own.
-                let _ = forge.close(number, &stale_pr_comment(task_id));
+                if forge.close(number, &stale_pr_comment(task_id)).is_ok() {
+                    // The log stops reading it as open; best effort, as the
+                    // close is.
+                    let _ = ctx.commit(EventKind::TaskPrClosed {
+                        task: task_id.to_string(),
+                        number,
+                    });
+                }
             }
             record_conflict(ctx, task, task_id, &base, &err)?;
             return Err(CliError::Invalid(anyhow!(conflict_message(task_id, &err))));
@@ -1156,6 +1155,7 @@ mod tests {
                 reviewer: reviewer.to_string(),
                 degraded,
                 note: None,
+                head: None,
             },
         )
     }
