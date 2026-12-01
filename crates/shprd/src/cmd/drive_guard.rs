@@ -75,6 +75,7 @@ pub fn check_claim(ctx: &Ctx, verb: &str) -> Result<(), CliError> {
 }
 
 /// [`check`] with every input a value, so a test names its own.
+#[allow(clippy::too_many_arguments)]
 pub fn check_with(
     root: &Path,
     explicit: Option<&Path>,
