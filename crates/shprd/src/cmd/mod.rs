@@ -112,6 +112,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     } else {
         resolve_root(cli.global.repo.as_deref())?
     };
+    drive_guard::set_explicit(cli.global.repo.as_deref());
     let actor = resolve_actor(cli.global.actor.as_deref())?;
     // The home is resolved once, here, and carried down: the dagr projection
     // that follows every write reads `graph.dagr` from it and looks in the

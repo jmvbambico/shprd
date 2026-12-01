@@ -465,6 +465,27 @@ fn step_for(
     // review is off by configuration; a review that is on and failed to start
     // never reaches here.
     if !input.review && awaiting_review(task) {
+        // A run that has reviews on record and now finds review off is more
+        // likely a stray engine reading other settings than a decision: it holds
+        // the task and says so on a card, once, instead of passing it silently.
+        if run_reviewed(state) {
+            let marker = review_off_prefix(&task.id);
+            if state.escalations.iter().any(|escalation| {
+                escalation.task.as_deref() == Some(task.id.as_str())
+                    && escalation.body.starts_with(&marker)
+            }) {
+                return None;
+            }
+            return Some(Step::NeedsYou {
+                task: task.id.clone(),
+                body: format!(
+                    "{marker}review is off in the settings this engine reads \
+                     (tasks.review_rounds = 0, or no reviewer), though this run reviewed \
+                     earlier hand-ins. Check which engine is driving the run; the task waits \
+                     for a review."
+                ),
+            });
+        }
         return Some(Step::SkipReview {
             task: task.id.clone(),
         });
@@ -738,6 +759,21 @@ fn is_running(id: &str, task: &Task, facts: &Facts, phases: &BTreeMap<String, Ph
 /// they exited zero, which is what `rules::ready_to_land` also demands. A request
 /// already in the log means a reviewer is out, so the pass leaves it alone; a
 /// verdict moves the task out of `Reported`, so it is not reviewable either.
+/// Whether any attempt in the run had a review requested.
+fn run_reviewed(state: &RunState) -> bool {
+    state.tasks.values().any(|task| {
+        task.attempts
+            .iter()
+            .any(|attempt| !attempt.reviews.is_empty())
+    })
+}
+
+/// The start of the card a task held for review-off carries; it is also the
+/// marker that keeps the card to one per task.
+pub fn review_off_prefix(task: &str) -> String {
+    format!("{task} is held, not reviewed: ")
+}
+
 fn awaiting_review(task: &Task) -> bool {
     if task.status != TaskStatus::Reported {
         return false;
@@ -2085,6 +2121,46 @@ mod tests {
             vec![Step::SkipReview {
                 task: "A".to_string()
             }]
+        );
+    }
+
+    /// A run that reviewed an earlier hand-in and now finds review off holds the
+    /// task and says so on a card, once, rather than passing it silently.
+    #[test]
+    fn review_off_in_a_run_with_reviews_on_record_raises_a_card_once() {
+        let log = vec![
+            started(1),
+            added(2, "A", &[]),
+            added(3, "B", &[]),
+            spawned(4, "A", 1),
+            reported(5, "A", 1),
+            review_requested(6, "A", 1),
+            spawned(7, "B", 1),
+            reported(8, "B", 1),
+        ];
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        let Some(Step::NeedsYou { task, body }) = steps
+            .iter()
+            .find(|step| matches!(step, Step::NeedsYou { .. }))
+        else {
+            panic!("a card: {steps:?}");
+        };
+        assert_eq!(task, "B");
+        assert!(body.starts_with(&review_off_prefix("B")), "{body}");
+        assert!(!steps.iter().any(|s| matches!(s, Step::SkipReview { .. })));
+        let mut told = log;
+        told.push(escalated(9, "B", body));
+        let steps = plan_for(
+            &folded(&told),
+            &Facts::default(),
+            &config(MergePolicy::Auto, 4),
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, Step::NeedsYou { .. } | Step::SkipReview { .. })),
+            "one card: {steps:?}"
         );
     }
 

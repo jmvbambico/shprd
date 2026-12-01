@@ -2566,25 +2566,6 @@ impl Worker {
             settings: settings.clone(),
         })?;
         self.notify(Some(seq));
-        // A run that had reviews on record and now skips one is a change a person
-        // should hear about, not a silent pass: this engine may be reading other
-        // settings than the run was started with.
-        let reviewed_before = state
-            .tasks
-            .values()
-            .any(|found| found.attempts.iter().any(|a| !a.reviews.is_empty()));
-        if reviewed_before {
-            let card = self.commit(EventKind::Escalated {
-                task: Some(task.to_string()),
-                body: format!(
-                    "{task} passed without a review: review is off here ({settings}), \
-                     though this run reviewed earlier hand-ins. If review should be on, \
-                     check which engine and settings are driving this run."
-                ),
-                default_action: "leave it passed, or reopen the task for a review".to_string(),
-            })?;
-            self.notify(Some(card));
-        }
         Ok(StepReport::done(
             &step,
             format!("{task}: review is off, passed on its checks"),
