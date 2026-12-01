@@ -26,7 +26,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
-import { RepoCache, attach, normalizeFolder, downNotice, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, ensureClient, normalizeFolder, downNotice, onNoService, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
 import {
   counts,
@@ -211,9 +211,12 @@ export default class Tasks extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        // No service: whatever was cached belonged to it, and an old board is not
-        // painted for a service that is gone.
+        // A service being replaced keeps its board on screen for a minute under one quiet
+        // line (D23); one that is gone for good has its boards thrown away.
+        if (onNoService(this)) {
+          cx.notify();
+          return;
+        }
         this.cache = new RepoCache();
         this.cache.label = "Tasks";
         this.state = null;
@@ -229,12 +232,13 @@ export default class Tasks extends View {
       // Kept under the repository it was read for; what is shown is whichever one
       // the window shows now, so a read that finished after a switch is not drawn.
       this.cache.set(folder, board);
+      this.readAt = Date.now();
+      this.holding = null;
       this.sync();
       this.failure = null;
       if (this.countsAt === 0) this.readCounts(cx);
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -480,7 +484,12 @@ export default class Tasks extends View {
    * status the engine's own pass would give it.
    */
   async verb(task, action, act = null) {
-    if (!this.client) return;
+    // A press while the pane has no client looks for the service first (D2).
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.actionError = null;
     // The row, the Graph, the status bar and the chat change at once (the
     // optimistic layer, `press`); the service's answer confirms it or rolls it back.
@@ -519,7 +528,12 @@ export default class Tasks extends View {
    * default one when the box is empty, so the confirm is a single press.
    */
   async submitClear() {
-    if (!this.client || this.clearBusy || this.clearing === null) return;
+    if (this.clearBusy || this.clearing === null) return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
     const text = String(this.clearReason?.value() ?? "").trim();
     const ids = this.clearing;
     // The confirm closes and the rows go at once; a refusal puts them back and says why.
@@ -659,7 +673,12 @@ export default class Tasks extends View {
 
   /** Sends the form to `POST /api/tasks`. */
   async submitAdd() {
-    if (!this.client || this.sending) return;
+    if (this.sending) return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.addError = downNotice();
+      this.cx.notify();
+      return;
+    }
     const body = newTask(
       {
         title: this.titleField?.value(),
@@ -754,6 +773,7 @@ export default class Tasks extends View {
       .py(6)
       .gap(2)
       .children([
+        ...(this.holding ? [note(t, this.holding)] : []),
         ...(this.actionError ?? errorLine(this.state) ? [this.wrong(t, this.actionError ?? errorLine(this.state))] : []),
         ...(this.adding ? [this.form(t, colors)] : []),
         ...(this.clearing !== null ? [this.clearForm(t, colors)] : []),
@@ -1329,7 +1349,7 @@ export default class Tasks extends View {
       else if (act.action === null) {
         this.busy.set(task.id, { id: act.id, label: "Opening…" });
         // The row says "Reviewing…" in every pane until the card is closed.
-        if (act.id === "review") startReview(task, this.client?.folder ?? null);
+        if (act.id === "review") startReview(task, this.client?.folder ?? activeFolder() ?? null);
         cx.notify();
         openAccept({ task: task.id, title: task.title, drop: act.id === "drop", snapshot: task });
         // The dialog is its own window; the pill is released once it has had time to appear.

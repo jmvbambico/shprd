@@ -210,6 +210,7 @@ impl World {
             reviewer: "codex".into(),
             degraded: false,
             note: None,
+            head: None,
         });
         world.append(EventKind::GatePassed {
             task: "T1".into(),

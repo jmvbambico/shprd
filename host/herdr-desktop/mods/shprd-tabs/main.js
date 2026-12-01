@@ -48,7 +48,7 @@ import {
   window,
 } from "herdr";
 
-import { attach, reason, singleFlight } from "./lib/client.js";
+import { attach, isMiss, reason, singleFlight } from "./lib/client.js";
 import {
   MENU,
   appMenu,
@@ -199,7 +199,7 @@ export default class Tabs extends View {
       // A restarted service answers with another id, so the next look finds the
       // new port rather than dialling a dead one; the pills keep working without
       // it, on the host's status alone.
-      this.client = null;
+      if (!isMiss(err)) this.client = null;
       void reason(err);
     }
     cx.notify();

@@ -532,6 +532,7 @@ fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     let proofs = proof_paths(ctx, args)?;
     if matches!(args.status, crate::cli::StatusArg::Completed) {
         refuse_forbidden_commits(ctx, args)?;
+        refuse_commit_not_head(ctx, args)?;
         refuse_uncommitted_hand_in(ctx, args)?;
     }
     let kind = EventKind::Reported {
@@ -590,6 +591,47 @@ fn label_pre_existing(
             check
         })
         .collect()
+}
+
+/// Refuses a completed hand-in whose `--commit` is not the branch's `HEAD`.
+///
+/// The review, the approval and the landing all judge the commit a hand-in
+/// names; one that is not the tip leaves the task held for good. It fails
+/// closed: a state, an attempt or a worktree this cannot read refuses the
+/// hand-in rather than letting an unchecked commit through.
+fn refuse_commit_not_head(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
+    let Some(commit) = args.commit.as_deref() else {
+        return Ok(());
+    };
+    let state = ctx.state().map_err(|err| {
+        CliError::Invalid(anyhow!(
+            "cannot check --commit {commit} against the branch: the run state is unreadable ({err})"
+        ))
+    })?;
+    let attempt = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+        .ok_or_else(|| {
+            CliError::Invalid(anyhow!(
+                "cannot check --commit {commit}: {} attempt {} is not on record",
+                args.task,
+                args.attempt
+            ))
+        })?;
+    let head = shprd_git::git::Git::new(&attempt.worktree)
+        .head_sha()
+        .map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "cannot check --commit {commit}: the worktree's HEAD is unreadable ({err}); omit --commit if there is nothing to name"
+            ))
+        })?;
+    if shprd_core::tick::same_commit(commit, &head) {
+        return Ok(());
+    }
+    Err(CliError::Invalid(anyhow!(
+        "refusing --commit {commit}: the branch is at {head}; commit your work and pass the HEAD commit, or omit --commit"
+    )))
 }
 
 /// Refuses a completed hand-in whose branch commits a path no task may commit

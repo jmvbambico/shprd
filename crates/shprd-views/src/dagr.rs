@@ -520,6 +520,7 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::PrMerged { .. } => "pr_merged",
         EventKind::Approved { .. } => "approved",
         EventKind::TaskPrOpened { .. } => "task_pr_opened",
+        EventKind::TaskPrClosed { .. } => "task_pr_closed",
         EventKind::TaskApproved { .. } => "task_approved",
         EventKind::TaskLanded { .. } => "task_landed",
         EventKind::OrchestratorLaunched { .. } => "orchestrator_launched",
@@ -549,6 +550,7 @@ fn event_task(kind: &EventKind) -> Option<&str> {
         | EventKind::Integrated { task, .. }
         | EventKind::ReviewRequested { task, .. }
         | EventKind::TaskPrOpened { task, .. }
+        | EventKind::TaskPrClosed { task, .. }
         | EventKind::TaskApproved { task, .. }
         | EventKind::TaskLanded { task, .. }
         | EventKind::Nudged { task, .. }

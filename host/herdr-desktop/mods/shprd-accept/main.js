@@ -30,7 +30,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, focused, layout, nextCommand, props, run, setShared, shared, terminals, theme } from "herdr";
 
-import { RepoCache, attach, downNotice, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, downNotice, ensureClient, onNoService, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import { finishReview, startReview } from "./lib/optimistic.js";
 import { actionBody, extraActions as more, rowVerb } from "./lib/board.js";
 import {
@@ -100,6 +100,8 @@ export default class Accept extends View {
     this.snapshot = props()?.snapshot ?? null;
     this.title = props()?.title ?? "";
     this.client = null;
+    // The folder this dialog's task belongs to, kept for when its client is gone (D15).
+    this.folder = activeFolder();
     this.failure = null;
     this.watching = false;
     this.policy = null;
@@ -180,16 +182,20 @@ export default class Accept extends View {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
         this.client = null;
-        this.failure = downNotice();
+        // A service being replaced keeps the card's task on screen (D23).
+        if (!onNoService(this)) this.failure = downNotice();
         cx.notify();
         return;
       }
       if (next.restarted) this.forget();
       this.client = next.client;
+      this.folder = this.client.folder ?? this.folder;
       this.follow();
       const board = await this.client.state();
       this.cache.set(this.client.folder ?? null, board);
       this.state = this.cache.get();
+      this.readAt = Date.now();
+      this.holding = null;
       this.failure = null;
       // Only the dialog needs the merge policy and the branch's changes: the head
       // would otherwise make a git read at the service for numbers it never draws.
@@ -198,8 +204,7 @@ export default class Accept extends View {
         await this.readChanges();
       }
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -289,8 +294,17 @@ export default class Accept extends View {
   /** Posts one verb and says what the engine answered. */
   async verb(action, extra = {}, act = null) {
     const task = this.selected();
-    if (!this.client || !task || this.busy) return;
+    if (!task || this.busy) return;
     this.busy = action;
+    this.error = null;
+    this.cx.notify();
+    // A press while the dialog has no client looks for the service first (D2).
+    if (!(this.client || (await ensureClient(this)))) {
+      this.busy = null;
+      this.error = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.error = null;
     // The button says what it is doing at once, and so does every other pane: the
     // row, the Graph, the status bar and the chat show the result before the
@@ -321,7 +335,7 @@ export default class Accept extends View {
 
   /** Opens the card on a task, its row saying "Reviewing…" meanwhile. */
   review(task) {
-    startReview(task, this.client?.folder ?? null);
+    startReview(task, this.client?.folder ?? this.folder ?? null);
     openAccept({ task: task.id, title: task.title, snapshot: task });
   }
 
@@ -365,7 +379,7 @@ export default class Accept extends View {
   close() {
     // A Review's "Reviewing…" ends with the card.
     const id = this.headCopy ? null : this.taskId;
-    if (id) finishReview(id, this.client?.folder ?? null);
+    if (id) finishReview(id, this.client?.folder ?? this.folder ?? null);
     closeOverlay(this.overlay);
   }
 
@@ -499,6 +513,9 @@ export default class Accept extends View {
               .child(div().flex_1())
               .when(this.failure !== null, (el) =>
                 el.child(div().text_size(TEXT.id).text_color(colors.red).child(this.failure)),
+              )
+              .when(this.failure === null && Boolean(this.holding), (el) =>
+                el.child(div().text_size(TEXT.id).text_color(t.dim).child(this.holding)),
               )
               .when(review !== null, (el) => el.child(review)),
           )
