@@ -63,6 +63,7 @@ pub fn protected_for_task(
 ///
 /// A declared path is not flagged as a surprise ([`protected_for_task`]), but it
 /// is still the person's to accept: this is what the land step's hold reads.
+/// When git cannot answer, the result is [`PROTECTED_UNKNOWN`], never empty.
 pub fn protected_hold_for_task(
     repo: &Path,
     state: &shprd_core::state::RunState,
@@ -71,8 +72,17 @@ pub fn protected_hold_for_task(
     let (Some(run), Some(attempt)) = (state.run.as_ref(), task.latest_attempt()) else {
         return Vec::new();
     };
-    protected_touches(repo, &run.integration_branch, &attempt.branch, &[]).unwrap_or_default()
+    // Fails closed: a git error (a killed call, a ref that does not resolve, a
+    // worktree being recreated) must never read as "touches nothing protected".
+    // The unknown mark is a non-empty answer, so every caller holds the task
+    // for the person and shows why.
+    protected_touches(repo, &run.integration_branch, &attempt.branch, &[])
+        .unwrap_or_else(|_| vec![PROTECTED_UNKNOWN.to_string()])
 }
+
+/// What [`protected_hold_for_task`] returns when git could not say what the
+/// branch changed: the task is held, and this line tells the person why.
+pub const PROTECTED_UNKNOWN: &str = "(unknown: git could not list what this branch changes)";
 
 /// The protected paths the run's integration branch changes against its base
 /// branch that no task of the run declared: the one line the milestone pull

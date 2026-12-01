@@ -238,7 +238,7 @@ fn failed(what: &str, why: &str) -> String {
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args);
-    let output = shprd_core::spawn::output(&mut command)
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .map_err(|why| format!("git could not be run ({why})"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

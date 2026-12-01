@@ -14,10 +14,11 @@
 //! once, and so is `ETXTBSY` once the retries are spent. This is the same
 //! treatment Go's `os/exec` and cargo give the race.
 
-use std::io;
+use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `ETXTBSY`, as the kernel reports it in [`io::Error::raw_os_error`].
 ///
@@ -107,6 +108,101 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
         .stderr(Stdio::piped());
     let spawned = child(command)?;
     spawned.wait_with_output()
+}
+
+/// The deadline for a local helper call (`git rev-parse`, `gh auth status`).
+pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often [`output_timeout`] looks at the child.
+const POLL: Duration = Duration::from_millis(20);
+
+/// How long [`output_timeout`] waits for the pipes to drain once the child is
+/// gone, so a descendant that kept a pipe open cannot hold the caller.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// A reader thread's answer: what it read.
+type Drained = mpsc::Receiver<Vec<u8>>;
+
+/// Reads `pipe` to the end on its own thread.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Drained {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        let _ = send.send(buffer);
+    });
+    receive
+}
+
+/// Kills `child` and, on unix, the process group it leads, then reaps it.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        for program in ["/bin/kill", "/usr/bin/kill"] {
+            if std::path::Path::new(program).is_file() {
+                let group = format!("-{}", child.id());
+                let mut command = Command::new(program);
+                command
+                    .args(["-KILL", "--", group.as_str()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = status(&mut command);
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// [`output`] with a deadline.
+///
+/// The child leads its own process group. When `timeout` passes, the whole
+/// group is killed and reaped, and the call returns an [`io::ErrorKind::TimedOut`]
+/// error, so a hung `git` or `gh` fails one step instead of stopping the
+/// caller for ever. The pipes are read on threads, so a child that prints more
+/// than a pipe holds cannot deadlock, and a descendant that outlives the child
+/// with a pipe open delays the return by at most half a second.
+pub fn output_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = child(command)?;
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                kill_tree(&mut child);
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            kill_tree(&mut child);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        thread::sleep(POLL);
+    };
+    Ok(Output {
+        status,
+        stdout: out.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
+        stderr: err.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -201,5 +297,25 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "out\n");
         assert_eq!(String::from_utf8_lossy(&output.stderr), "err\n");
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_deadline_is_killed() {
+        let started = Instant::now();
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let error = output_timeout(&mut command, Duration::from_millis(200))
+            .expect_err("a sleep that outlives the deadline must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_inside_its_deadline_returns_its_output() {
+        let mut command = Command::new("echo");
+        command.arg("hi");
+        let output = output_timeout(&mut command, Duration::from_secs(10)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hi");
     }
 }

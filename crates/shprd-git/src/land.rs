@@ -641,7 +641,8 @@ fn trial_conflicts(git: &Git, base: &str, head: &str) -> Option<Vec<String>> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null());
-    let output = shprd_core::spawn::output(&mut command).ok()?;
+    let output =
+        shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT).ok()?;
     if output.status.code() != Some(1) {
         return None;
     }
@@ -780,16 +781,14 @@ pub fn forge_expected_with(git: &Git, authed: impl Fn(&str) -> bool) -> bool {
 /// `gh auth status` answers from the local configuration, so it makes no
 /// network call; anything it cannot answer counts as "no forge".
 pub fn gh_authed(dir: &Path, host: &str) -> bool {
-    std::process::Command::new("gh")
+    let mut command = std::process::Command::new("gh");
+    command
         .args(["auth", "status", "--hostname", host])
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .env("LC_ALL", "C");
+    shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
+        .is_ok_and(|output| output.status.success())
 }
 
 /// Whether landing in `git`'s repository goes through a forge's pull request.

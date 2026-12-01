@@ -333,14 +333,15 @@ pub fn lock_path(home: &Path, repo_name: &str, run: &str) -> PathBuf {
         .join(format!("{repo_name}-{run}-int.lock"))
 }
 
-/// Takes the run's integration lock, blocking until it is free.
+/// Takes the run's integration lock, waiting up to [`LOCK_WAIT`] for it.
 ///
 /// # Errors
 ///
-/// Fails when the lock file cannot be opened or locked.
+/// Fails when the lock file cannot be opened or locked, or when the lock is
+/// still held after the wait ([`std::io::ErrorKind::TimedOut`]).
 pub fn lock_run(home: &Path, repo_name: &str, run: &str) -> std::io::Result<RunLock> {
     let file = open_lock(lock_path(home, repo_name, run))?;
-    file.lock()?;
+    lock_within(&file, LOCK_WAIT)?;
     Ok(RunLock { _file: file })
 }
 
@@ -376,7 +377,7 @@ pub fn land_lock_path(home: &Path, repo_name: &str, task: &str) -> PathBuf {
         .join(format!("{repo_name}-{task}-land.lock"))
 }
 
-/// Takes the task's land lock, blocking until it is free.
+/// Takes the task's land lock, waiting up to [`LOCK_WAIT`] for it.
 ///
 /// Whoever holds it is the only one pushing the task's branch, opening or
 /// merging its pull request and recording the landing. A second lander waits,
@@ -385,11 +386,43 @@ pub fn land_lock_path(home: &Path, repo_name: &str, task: &str) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Fails when the lock file cannot be opened or locked.
+/// Fails when the lock file cannot be opened or locked, or when it is still
+/// held after the wait ([`std::io::ErrorKind::TimedOut`]).
 pub fn lock_land(home: &Path, repo_name: &str, task: &str) -> std::io::Result<RunLock> {
     let file = open_lock(land_lock_path(home, repo_name, task))?;
-    file.lock()?;
+    lock_within(&file, LOCK_WAIT)?;
     Ok(RunLock { _file: file })
+}
+
+/// How long a verb waits for a lock another process holds before it gives up.
+///
+/// A holder that hangs (a git or gh call, now bounded) would otherwise freeze
+/// every waiter with no message.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Takes an exclusive advisory lock on `file`, polling until `wait` has passed.
+///
+/// # Errors
+///
+/// Fails with [`std::io::ErrorKind::TimedOut`] when the lock is still held
+/// after `wait`, or with the locking error.
+pub fn lock_within(file: &File, wait: std::time::Duration) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for a lock another process holds",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 /// Opens (making its folder and the file itself) the lock `path` names.

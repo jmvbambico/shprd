@@ -54,6 +54,9 @@ pub struct PrStatus {
     pub head_sha: String,
 }
 
+/// How long one `gh` call may run before it is killed.
+pub const FORGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Why a forge operation failed.
 #[derive(Debug, Error)]
 pub enum ForgeError {
@@ -312,7 +315,8 @@ impl GhForge {
         if let Some(token) = self.pinned_token()? {
             command.env("GH_TOKEN", token);
         }
-        spawn::output(&mut command).map_err(|source| ForgeError::Spawn { source })
+        spawn::output_timeout(&mut command, FORGE_TIMEOUT)
+            .map_err(|source| ForgeError::Spawn { source })
     }
 
     /// The pinned account's token, read once with `gh auth token -u <user>`;
@@ -339,7 +343,8 @@ impl GhForge {
             .env("LC_ALL", "C")
             .env_remove("GH_TOKEN")
             .stdin(Stdio::null());
-        let output = spawn::output(&mut command).map_err(|source| ForgeError::Spawn { source })?;
+        let output = spawn::output_timeout(&mut command, FORGE_TIMEOUT)
+            .map_err(|source| ForgeError::Spawn { source })?;
         let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !output.status.success() || token.is_empty() {
             return Err(ForgeError::Failed {
