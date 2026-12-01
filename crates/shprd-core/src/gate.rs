@@ -882,6 +882,7 @@ mod tests {
             reviewer: String::from("reviewer"),
             degraded: false,
             note: None,
+            head: None,
             seq: 7,
         });
         let mut reviewed = task(vec![attempt]);

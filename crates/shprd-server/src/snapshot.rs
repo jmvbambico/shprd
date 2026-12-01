@@ -304,9 +304,9 @@ pub(crate) fn land_waits(
     home: Option<&std::path::Path>,
     state: &RunState,
 ) -> LandWaits {
-    let Some(run) = state.run.as_ref() else {
+    if state.run.is_none() {
         return Default::default();
-    };
+    }
     let global = home.map(|home| home.join(".config").join("shprd").join("config.toml"));
     let repo_file = repo.join(".shprd").join("config.toml");
     let base = shprd_core::config::load(global.as_deref(), Some(&repo_file))
@@ -315,16 +315,12 @@ pub(crate) fn land_waits(
         Some(home) => crate::tick::pass_config(home, repo, &base).0,
         None => base,
     };
-    let local = shprd_git::git::Git::new(repo)
-        .run(&["remote"])
-        .map(|remotes| remotes.trim().is_empty())
-        .unwrap_or(true);
-    let target = if local {
-        &run.integration_branch
-    } else {
-        &run.base_branch
+    // The facts the last tick pass planned from: the same `local`, protected
+    // list and pull-request heads, so the board cannot disagree with the land
+    // step. Before the first pass there are none, and nothing is asked.
+    let Some(facts) = last_facts(state) else {
+        return Default::default();
     };
-    let configured = config.land.policy_for(target);
     let mut waits = LandWaits::default();
     for task in state.tasks.values().filter(|task| {
         !matches!(
@@ -332,16 +328,7 @@ pub(crate) fn land_waits(
             shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
         ) && shprd_core::rules::ready_to_land(task).is_ok()
     }) {
-        // The very decision the tick's land step makes.
-        let policy = shprd_core::tick::effective_policy(
-            configured,
-            !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty(),
-        );
-        let facts = forge_head(state, task).map(|head| shprd_core::tick::PrFacts {
-            head: Some(head),
-            ..Default::default()
-        });
-        if shprd_core::tick::awaits_person(policy, task, facts.as_ref()) {
+        if shprd_core::tick::awaits_person_from(&config, state, &facts, task) {
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
@@ -524,34 +511,27 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
         .map(|err| err.to_string())
 }
 
-/// The forge's pull-request head per `(run, task)`, as the last tick pass read it.
-static FORGE_HEADS: std::sync::Mutex<BTreeMap<(String, String), String>> =
+/// The facts the last tick pass planned from, per run.
+static LAST_FACTS: std::sync::Mutex<BTreeMap<String, shprd_core::tick::Facts>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-/// Remembers the forge heads a tick pass read, so the board decides approval
-/// from the same commit the planner did instead of asking the forge again.
-pub(crate) fn remember_forge_heads(
-    run_id: &str,
-    prs: &BTreeMap<String, shprd_core::tick::PrFacts>,
-) {
-    if let Ok(mut heads) = FORGE_HEADS.lock() {
-        heads.retain(|(run, _), _| run != run_id);
-        for (task, facts) in prs {
-            if let Some(head) = &facts.head {
-                heads.insert((run_id.to_string(), task.clone()), head.clone());
-            }
-        }
+/// Remembers the facts a tick pass planned from, so the board decides approval
+/// and who lands from the same inputs the planner used.
+pub(crate) fn remember_facts(run_id: &str, facts: &shprd_core::tick::Facts) {
+    if let Ok(mut all) = LAST_FACTS.lock() {
+        all.insert(run_id.to_string(), facts.clone());
     }
+}
+
+/// The facts the last tick pass of `state`'s run planned from, if there was one.
+fn last_facts(state: &RunState) -> Option<shprd_core::tick::Facts> {
+    let run = state.run.as_ref()?;
+    LAST_FACTS.lock().ok()?.get(&run.run_id).cloned()
 }
 
 /// The forge head the last tick pass read for `task`, when it read one.
 fn forge_head(state: &RunState, task: &shprd_core::state::Task) -> Option<String> {
-    let run = state.run.as_ref()?;
-    FORGE_HEADS
-        .lock()
-        .ok()?
-        .get(&(run.run_id.clone(), task.id.clone()))
-        .cloned()
+    last_facts(state)?.prs.get(&task.id)?.head.clone()
 }
 
 /// One task's pull request, as its card draws it.
@@ -969,22 +949,22 @@ mod tests {
             merged: false,
         };
         state.tasks.get_mut("T1").expect("task").pr = Some(pr);
-        let mut prs = std::collections::BTreeMap::new();
-        prs.insert(
+        let mut facts = shprd_core::tick::Facts::default();
+        facts.prs.insert(
             "T1".to_string(),
             shprd_core::tick::PrFacts {
                 head: Some("fff9999".to_string()),
                 ..Default::default()
             },
         );
-        super::remember_forge_heads("r-forge-head-test", &prs);
+        super::remember_facts("r-forge-head-test", &facts);
         let card = snapshot(&state, NOW);
         assert!(
             !card.tasks[0].pr.as_ref().expect("pr").approved,
             "the forge head moved past the approved commit"
         );
-        prs.clear();
-        super::remember_forge_heads("r-forge-head-test", &prs);
+        facts.prs.clear();
+        super::remember_facts("r-forge-head-test", &facts);
         let card = snapshot(&state, NOW);
         assert!(card.tasks[0].pr.as_ref().expect("pr").approved);
     }
