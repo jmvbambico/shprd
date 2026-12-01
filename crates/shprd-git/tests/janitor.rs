@@ -867,8 +867,7 @@ fn a_build_folder_without_a_cache_tag_is_not_build_output() {
 fn break_git(repo: &Repo, task: &str, how: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let created = create_in(repo, "cur", task);
-    std::fs::write(created.path.join("notes.txt"), "only copy\n")
-        .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(created.path.join("notes.txt"), "only copy\n").unwrap_or_else(|e| panic!("{e}"));
     let dot_git = created.path.join(".git");
     match how {
         "missing" => std::fs::remove_file(&dot_git).unwrap_or_else(|e| panic!("{e}")),
