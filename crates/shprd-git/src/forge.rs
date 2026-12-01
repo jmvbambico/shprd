@@ -755,8 +755,17 @@ impl Forge for GhForge {
 }
 
 /// Whether a forge client's complaint says GitHub's API rate limit is spent.
+///
+/// Recognised from the words "rate limit", an HTTP 429, "too many requests",
+/// abuse detection, or an HTTP 403 that talks of a limit or a retry.
 pub fn is_rate_limited(stderr: &str) -> bool {
-    stderr.to_ascii_lowercase().contains("rate limit")
+    let s = stderr.to_ascii_lowercase();
+    s.contains("rate limit")
+        || s.contains("http 429")
+        || s.contains("too many requests")
+        || s.contains("abuse detection")
+        || (s.contains("http 403")
+            && (s.contains("limit") || s.contains("abuse") || s.contains("retry")))
 }
 
 /// A forge that records what it was asked and answers from a script.
@@ -1161,6 +1170,17 @@ impl Forge for FakeForge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_limit_is_read_from_http_429_and_403_text() {
+        assert!(is_rate_limited("API rate limit exceeded"));
+        assert!(is_rate_limited("gh: HTTP 429: Too Many Requests"));
+        assert!(is_rate_limited(
+            "HTTP 403: You have exceeded a secondary limit"
+        ));
+        assert!(!is_rate_limited("HTTP 403: Resource not accessible"));
+        assert!(!is_rate_limited("no checks reported"));
+    }
 
     /// A directory holding a fake `gh` and the files that script its answers.
     struct Script {
