@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -376,7 +376,14 @@ struct Link {
     dead: watch::Sender<bool>,
     /// Kept so the child dies with the link.
     _child: Child,
+    /// Calls in a row that timed out waiting for an answer. A core that is
+    /// alive but silent never closes its pipe, so this is how the link learns
+    /// to give up and let the keeper reconnect.
+    timeouts: AtomicU32,
 }
+
+/// How many calls in a row may time out before the link is buried.
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -545,20 +552,38 @@ impl HcClient {
             );
         }
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(error) = self.write(link, &message).await {
+        // The send is inside the deadline: a core that stopped reading fills
+        // the queue, and a send that waits for room would never time out.
+        let written = match tokio::time::timeout(timeout, self.write(link, &message)).await {
+            Ok(written) => written,
+            Err(_) => {
+                link.bury("herdr-core is not reading its input");
+                Err(Error::Timeout {
+                    method: method.to_string(),
+                    after: timeout,
+                })
+            }
+        };
+        if let Err(error) = written {
             if let Ok(mut pending) = link.pending.lock() {
                 pending.remove(&id);
             }
             return Err(error);
         }
         match tokio::time::timeout(timeout, answer).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => {
+                link.timeouts.store(0, Ordering::Relaxed);
+                result
+            }
             Ok(Err(_)) => Err(Error::Unreachable(
                 "herdr-core answered nothing for this call".into(),
             )),
             Err(_) => {
                 if let Ok(mut pending) = link.pending.lock() {
                     pending.remove(&id);
+                }
+                if link.timeouts.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_CONSECUTIVE_TIMEOUTS {
+                    link.bury("herdr-core stopped answering");
                 }
                 Err(Error::Timeout {
                     method: method.to_string(),
@@ -601,7 +626,7 @@ impl HcClient {
             .and_then(Value::as_u64)
             .and_then(|channel| u32::try_from(channel).ok())
             .ok_or_else(|| Error::Output("terminal.attach answered no channel".into()))?;
-        let sent = async {
+        let send_all = async {
             for chunk in bytes.chunks(TYPE_CHUNK) {
                 let frame = wire::encode_frame(channel, FrameKind::Data, chunk)?;
                 link.outgoing.send(frame).await.map_err(|_| {
@@ -610,12 +635,21 @@ impl HcClient {
                 })?;
             }
             Ok(())
-        }
-        .await;
+        };
+        let sent = match tokio::time::timeout(timeout, send_all).await {
+            Ok(sent) => sent,
+            Err(_) => {
+                link.bury("herdr-core is not reading its input");
+                Err(Error::Timeout {
+                    method: "terminal.attach".to_string(),
+                    after: timeout,
+                })
+            }
+        };
         // Close even when the write failed: an attach left open keeps a viewer
         // on the terminal.
         if let Ok(frame) = wire::encode_frame(channel, FrameKind::Close, &[]) {
-            let _ = link.outgoing.send(frame).await;
+            let _ = link.outgoing.try_send(frame);
         }
         sent
     }
@@ -1029,6 +1063,7 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
         pending,
         dead,
         _child: child,
+        timeouts: AtomicU32::new(0),
     }))
 }
 

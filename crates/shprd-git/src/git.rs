@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use shprd_core::spawn;
 use thiserror::Error;
@@ -26,6 +27,30 @@ pub enum GitError {
         /// Whatever git wrote to stderr, trimmed.
         stderr: String,
     },
+}
+
+/// How long a local git call may run before it is killed.
+pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a git call that talks to a remote may run before it is killed.
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The deadline for `git <args>`: longer for the verbs that use the network.
+fn timeout_for(args: &[&str]) -> Duration {
+    let mut iter = args.iter();
+    let mut verb = None;
+    while let Some(arg) = iter.next() {
+        if *arg == "-c" || *arg == "-C" {
+            iter.next();
+        } else if !arg.starts_with('-') {
+            verb = Some(*arg);
+            break;
+        }
+    }
+    match verb {
+        Some("fetch" | "push" | "pull" | "clone" | "ls-remote") => NETWORK_TIMEOUT,
+        _ => LOCAL_TIMEOUT,
+    }
 }
 
 /// git in one directory.
@@ -59,7 +84,8 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
-        let output = spawn::output(&mut command).map_err(|source| GitError::Spawn { source })?;
+        let output = spawn::output_timeout(&mut command, timeout_for(args))
+            .map_err(|source| GitError::Spawn { source })?;
         if !output.status.success() {
             return Err(GitError::Failed {
                 args: args.iter().map(|arg| (*arg).to_string()).collect(),
@@ -141,5 +167,20 @@ mod tests {
         };
         assert!(matches!(err, GitError::Failed { .. }), "{err:?}");
         assert!(!err.to_string().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn network_verbs_get_the_long_deadline() {
+        assert_eq!(
+            timeout_for(&["fetch", "--quiet", "origin"]),
+            NETWORK_TIMEOUT
+        );
+        assert_eq!(timeout_for(&["-c", "a=b", "push", "x"]), NETWORK_TIMEOUT);
+        assert_eq!(timeout_for(&["status"]), LOCAL_TIMEOUT);
     }
 }
