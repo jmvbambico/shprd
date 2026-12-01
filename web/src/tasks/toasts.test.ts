@@ -51,7 +51,10 @@ describe("passItem", () => {
   it("is a toast only when the last pass failed, filed under that pass", () => {
     expect(passItem(snapshot([]))).toBeNull();
     const failed = snapshot([], { last_tick: { at_ms: 99, steps: 2, failed: [{ task: "T1", step: "spawn", error: "no slot" }, { task: "", step: "x", error: "y" }] } });
-    expect(passItem(failed)).toMatchObject({ id: "tick:99", level: "error", body: "spawn on T1: no slot (+1)" });
+    expect(passItem(failed)).toMatchObject({ id: "tick:spawn:T1:no slot", level: "error", body: "spawn on T1: no slot (+1)" });
+    // The same failure on the next pass is the same toast; a new one is a new toast.
+    const later = snapshot([], { last_tick: { at_ms: 3099, steps: 2, failed: failed.last_tick?.failed ?? [] } });
+    expect(passItem(later)?.id).toBe(passItem(failed)?.id);
     expect(fromSnapshot([], failed)).toHaveLength(1);
   });
 });

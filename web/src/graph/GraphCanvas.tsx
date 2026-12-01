@@ -117,11 +117,15 @@ export function GraphCanvas({ layout, selected, onSelect, device, viewport }: Gr
   // the right of the canvas, so the drawing moves just enough to bring the
   // selected node out from under it. It is a small pan, not a refit — every
   // other node stays where the person left it.
+  // The layout is read through a ref: a refresh that redraws the same selection
+  // must not pull the view back to it, only a new selection or a resize does.
+  const latestLayout = useRef(layout);
+  latestLayout.current = layout;
   useEffect(() => {
     if (selected === null || size.width <= 0) {
       return;
     }
-    const node = layout.nodes.find((candidate) => candidate.task.id === selected);
+    const node = latestLayout.current.nodes.find((candidate) => candidate.task.id === selected);
     if (node === undefined) {
       return;
     }
@@ -147,7 +151,7 @@ export function GraphCanvas({ layout, selected, onSelect, device, viewport }: Gr
       }
       return dx === 0 && dy === 0 ? current : panBy(current, dx, dy);
     });
-  }, [inset, selected, layout, size.width, size.height]);
+  }, [inset, selected, size.width, size.height]);
 
   const pointers = useRef(new Map<number, Point>());
   const gesture = useRef<{ view: View; points: [Point, Point] | [Point] } | null>(null);

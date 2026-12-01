@@ -22,7 +22,7 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { keys, run, shared, spaces, theme, window } from "herdr";
 
-import { SEND_PROBLEM, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { counts, lastFailure, runShort, since } from "./lib/board.js";
 import { needTask } from "./lib/asks.js";
 import { badge, countBadge, icon, openNeeds, openSettings } from "./lib/panel.js";
@@ -189,7 +189,11 @@ export default class Status extends View {
     const stuck =
       live && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(activeFolder() ?? "") ? String(problem.text).slice(0, 140) : null;
     const bad = Boolean(stuck) || !live;
-    const word = stuck ?? (live ? "shprd · up" : "shprd · down");
+    // Not up: say what the footer, which owns the service, says (reconnecting,
+    // starting, failed), so the two never disagree during a restart.
+    const phase = live ? null : shared(SERVICE_STATUS)?.phase;
+    const down = phase === "reconnecting" || phase === "starting" || phase === "failed" ? phase : "down";
+    const word = stuck ?? (live ? "shprd · up" : `shprd · ${down}`);
     return h_flex()
       .id("status-service")
       .flex_none()
