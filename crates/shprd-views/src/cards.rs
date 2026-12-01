@@ -1037,6 +1037,29 @@ mod tests {
     }
 
     #[test]
+    fn alternating_failure_texts_keep_the_newest_card_drawn() {
+        let body = |what: &str| {
+            format!(
+                "T1: its `land` step has failed the same way 3 passes in a row (attempt 1): {what}"
+            )
+        };
+        let mut state = run_with(TaskStatus::Passed);
+        let x1 = raised(5, &body("X"), "retry");
+        let y = raised(6, &body("Y"), "retry");
+        let x2 = raised(7, &body("X"), "retry");
+        let x3 = raised(8, &body("X"), "retry");
+        state.escalations = vec![x1.clone(), y.clone(), x2.clone()];
+        assert!(card(&state, &x1).is_none(), "replaced by Y");
+        assert!(card(&state, &y).is_none(), "replaced by the last X");
+        assert!(card(&state, &x2).is_some(), "the newest is drawn");
+        // An identical immediate predecessor is the card already drawn.
+        state.escalations = vec![x1.clone(), x2.clone(), x3.clone()];
+        assert!(card(&state, &x1).is_some());
+        assert!(card(&state, &x2).is_none());
+        assert!(card(&state, &x3).is_none());
+    }
+
+    #[test]
     fn every_body_of_the_table_has_a_kind_and_buttons_and_an_unknown_one_can_be_asked_about() {
         use gate::{rounds_spent_prefix, send_back_failure_prefix};
         let bodies: Vec<(Escalation, TaskStatus)> = vec![
