@@ -83,7 +83,7 @@ pub fn gate_verb(ctx: &Ctx, args: &FullGateArgs, home: Option<&Path>) -> Result<
     let head = git
         .head_sha()
         .map_err(|err| CliError::other(anyhow!(err).context("reading the integration head")))?;
-    let env = worker_env(&worktree.path, &run.run_id);
+    let env = worker_env(&worktree.path, &run.run_id, Some(&home));
     let timeout = Duration::from_secs(args.timeout_secs);
     let ran = gate::run_gate(&worktree.path, commands, timeout, &env);
     // A gate runs commands, never edits: a step that leaves the worktree dirty
@@ -158,7 +158,7 @@ fn load_config(ctx: &Ctx, home: Option<&Path>) -> Result<Config, CliError> {
 /// the engine's own work — spawning, gating, integrating — so `engine` names who
 /// is really acting; `agent:<ID>` would claim a specific agent ran the gate and
 /// the orchestrator did not.
-fn worker_env(worktree: &Path, run_id: &str) -> Vec<(String, Option<String>)> {
+fn worker_env(worktree: &Path, run_id: &str, home: Option<&Path>) -> Vec<(String, Option<String>)> {
     let base: BTreeMap<String, String> = std::env::vars().collect();
     let ctx = EnvContext {
         actor: "engine".to_string(),
@@ -167,7 +167,10 @@ fn worker_env(worktree: &Path, run_id: &str) -> Vec<(String, Option<String>)> {
         repo: worktree.to_path_buf(),
         // A gate step often runs `shprd` itself, and must resolve the config and
         // harness table this engine did.
-        home: crate::ctx::resolve_home(None).ok(),
+        home: match home {
+            Some(h) => Some(h.to_path_buf()),
+            None => crate::ctx::resolve_home(None).ok(),
+        },
         bin: shprd_agents::env::service_bin(),
         data: crate::cmd::roster::resolve_data_dir()
             .env_value()
@@ -199,7 +202,7 @@ mod tests {
     /// nested `shprd` run inside a gate step does not fail on an unknown actor.
     #[test]
     fn worker_env_sets_an_actor_the_cli_parses() {
-        let pairs = worker_env(Path::new("/repo"), "run-1");
+        let pairs = worker_env(Path::new("/repo"), "run-1", None);
         let raw = pairs
             .iter()
             .find(|(name, _)| name == "SHPRD_ACTOR")

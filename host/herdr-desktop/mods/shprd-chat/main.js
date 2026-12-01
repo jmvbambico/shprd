@@ -826,6 +826,7 @@ export default class Chat extends View {
     // them once it is answered (or the person types them as the answer).
     if (this.chat?.question && !this.answered(this.chat.question.id)) {
       this.holdSend = slot;
+      this.heldText = this.input.value();
       this.refusal = QUESTION_WAITING;
       this.cx.notify();
       return;
@@ -863,6 +864,7 @@ export default class Chat extends View {
       // The service saw a question the page had not shown yet: the same, held.
       if (err?.code === "question_waiting") {
         this.holdSend = slot;
+      this.heldText = this.input.value();
         this.holdAfter = Date.now() + FLOOR_MS;
         if (slot === this.slot) this.refusal = QUESTION_WAITING;
         this.inflight -= 1;
@@ -1034,7 +1036,15 @@ export default class Chat extends View {
     if (this.chat?.question && !this.answered(this.chat.question.id)) return;
     // The service saw a question this chat's page did not: wait for the next read before trying again.
     if (Date.now() < (this.holdAfter ?? 0)) return;
+    // The person changed the words since they were held (cleared the box, answered in the
+    // terminal, began a new draft): that draft was never asked to be sent.
+    if (this.input.value() !== (this.heldText ?? this.input.value())) {
+      this.holdSend = null;
+      this.heldText = null;
+      return;
+    }
     this.holdSend = null;
+    this.heldText = null;
     this.refusal = null;
     if (this.input.value().trim() !== "" || (this.files ?? []).length > 0) this.send();
   }
