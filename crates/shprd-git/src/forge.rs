@@ -803,6 +803,8 @@ struct FakeState {
     /// `create`: `create` then fails as the forge does ("already exists") and
     /// the pull request is open from then on.
     rival: Option<Pr>,
+    /// The branches `invalidate` was told were pushed.
+    invalidated: Vec<String>,
 }
 
 impl Default for FakeState {
@@ -819,6 +821,7 @@ impl Default for FakeState {
             failing: BTreeMap::new(),
             newest: None,
             rival: None,
+            invalidated: Vec::new(),
         }
     }
 }
@@ -923,7 +926,12 @@ impl FakeForge {
         }
     }
 
-    /// The calls made so far, in order.
+    /// The branches `invalidate` was told about, in order.
+    pub fn invalidated(&self) -> Vec<String> {
+        self.state.borrow().invalidated.clone()
+    }
+
+    /// Every call made so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.state.borrow().calls.clone()
     }
@@ -990,6 +998,10 @@ impl Default for FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn invalidate(&self, head: &str) {
+        self.state.borrow_mut().invalidated.push(head.to_string());
+    }
+
     fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
         // Not journaled: it is a look, and the landing's call sequence is the
         // thing the tests read.
