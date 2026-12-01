@@ -451,6 +451,7 @@ mod tests {
         fn still_open(&self, mux: &FakeMux, tab: &str) -> bool {
             let _ = self;
             spawn::all_handles(mux)
+                .unwrap_or_default()
                 .iter()
                 .any(|open| open.id == TabId::new(tab))
         }

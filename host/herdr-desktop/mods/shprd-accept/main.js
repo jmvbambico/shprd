@@ -32,7 +32,7 @@ import { closeOverlay, focused, layout, nextCommand, props, run, setShared, shar
 
 import { RepoCache, attach, downNotice, press, reason, singleFlight } from "./lib/client.js";
 import { finishReview, startReview } from "./lib/optimistic.js";
-import { actionBody, extraActions as more } from "./lib/board.js";
+import { actionBody, extraActions as more, rowVerb } from "./lib/board.js";
 import {
   WORDS,
   card,
@@ -106,6 +106,7 @@ export default class Accept extends View {
     this.watching = false;
     this.policy = null;
     this.policyAt = 0;
+    this.policyRead = false;
     this.changes = null;
     this.changesFor = null;
     this.changesError = null;
@@ -218,6 +219,7 @@ export default class Accept extends View {
   forget() {
     this.policy = null;
     this.policyAt = 0;
+    this.policyRead = false;
     this.changes = null;
     this.changesFor = null;
     this.changesError = null;
@@ -256,6 +258,8 @@ export default class Accept extends View {
       this.policy = null;
     }
     this.policyAt = now;
+    // Answered or failed: either way the footer may now draw its verbs.
+    this.policyRead = true;
   }
 
   /**
@@ -480,7 +484,7 @@ export default class Accept extends View {
           .text_color(t.solid_foreground)
           .hover((style) => style.opacity(0.9))
           .on_click(() => this.review(task))
-          .child("Review")
+          .child(rowVerb(task))
       : null;
     return v_flex()
       .size_full()
@@ -619,7 +623,10 @@ export default class Accept extends View {
   dialog(t) {
     const colors = tone(t);
     const task = this.selected();
-    const wired = verbs(task, this.policy, this.changes);
+    // Until the merge policy answered (or failed) the footer does not know whether
+    // Accept is a decision, so it draws no Accept rather than one that is withdrawn.
+    const asked = verbs(task, this.policy, this.changes);
+    const wired = this.policyRead ? asked : { ...asked, accept: false, acceptBlocked: null, note: null };
     const said = words(task);
     const settled = Boolean(task) && (task.status === "integrated" || task.status === "dropped");
     // The question is only a question where there is something to accept: a task

@@ -24,7 +24,7 @@
 // every mod folder that uses it. Edit the source, never a copy.
 
 import { attempt, cut, rowActions, taskById } from "./board.js";
-import { STATUS } from "./tokens.js";
+import { STATUS, isOver } from "./tokens.js";
 import { agentsOfTask } from "./tree.js";
 
 /** How much of an agent's summary a card shows before the rest folds away. */
@@ -313,7 +313,7 @@ export function reviewLine(task) {
  */
 export function verbs(task, policy, changes = null) {
   const status = task?.status;
-  const live = status !== "integrated" && status !== "dropped";
+  const live = !isOver(task);
   if (!live) return { accept: false, acceptBlocked: null, sendBack: false, drop: false, note: null };
   // Accept is for work that has been decided: a review that passed, which is
   // what `passed` and the Ready word mean. A hand-in nobody has reviewed yet is

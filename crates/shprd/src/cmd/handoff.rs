@@ -288,7 +288,7 @@ fn old_pane_tail(
     let record = spawn::tab_path(&env.briefs_dir, &env.run, task, attempt.n);
     let wanted = std::fs::read_to_string(record).ok()?;
     let wanted = wanted.trim().to_string();
-    let tabs = spawn::all_handles(mux);
+    let tabs = spawn::all_handles(mux).ok()?;
     let tab = tabs.iter().find(|tab| tab.id.as_str() == wanted)?;
     let text = mux.read(&tab.root_pane, PANE_TAIL_LINES).ok()?;
     let text = text.trim_end().to_string();
@@ -1082,7 +1082,7 @@ project_dirs = []
         assert_eq!(task.status, TaskStatus::Working);
         let space = spawn::agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = spawn::all_handles(&mux);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
         assert_eq!(tabs.len(), 1, "the old tab should be closed: {tabs:?}");
         assert_eq!(tabs[0].title, "pi·T1");
         assert!(
@@ -1288,6 +1288,7 @@ project_dirs = []
         let worktree = seed(&mux, &env);
         // What the outgoing agent last printed, which the newcomer should see.
         let pane = spawn::all_handles(&mux)
+            .unwrap_or_default()
             .into_iter()
             .next()
             .map(|tab| tab.root_pane)
@@ -1618,7 +1619,7 @@ project_dirs = []
         );
         let space = spawn::agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = spawn::all_handles(&mux);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
         assert!(
             tabs.is_empty(),
             "the newcomer's tab was left open: {tabs:?}"

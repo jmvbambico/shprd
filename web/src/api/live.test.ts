@@ -175,4 +175,42 @@ describe("LiveFeed", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(polls).toEqual([{ since: 0 }]);
   });
+
+  it("re-reads on a socket after the first, without events to toast", () => {
+    const { client, sockets } = fakeClient();
+    const refresh = vi.fn();
+    const feed = new LiveFeed(client, refresh);
+    feed.start();
+    sockets[0]?.handlers.open?.();
+    sockets[0]?.handlers.hello?.({ type: "hello", id: "a", version: "0", seq: 5 });
+    expect(refresh).not.toHaveBeenCalled();
+    expect(feed.since).toBe(5);
+
+    sockets[0]?.handlers.close?.();
+    vi.advanceTimersByTime(2_000);
+    sockets[1]?.handlers.open?.();
+    sockets[1]?.handlers.hello?.({ type: "hello", id: "a", version: "0", seq: 9 });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith({ seq: 9, events: [] });
+  });
+
+  it("polls from the seeded sequence and returns to the socket", async () => {
+    const { client, sockets, polls } = fakeClient();
+    const links: boolean[] = [];
+    const feed = new LiveFeed(client, vi.fn(), { socketRetryMs: 5_000, onLink: (c) => links.push(c) });
+    feed.seed(42);
+    feed.start();
+    sockets[0]?.handlers.close?.();
+    vi.advanceTimersByTime(2_000);
+    sockets[1]?.handlers.close?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(polls[0]?.since).toBe(42);
+
+    vi.setSystemTime(Date.now() + 6_000);
+    polls[0]?.resolve(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(3);
+    expect(links).toContain(false);
+    feed.stop();
+  });
 });

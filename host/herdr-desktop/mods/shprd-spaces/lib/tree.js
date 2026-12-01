@@ -19,7 +19,7 @@
 // source, never a copy.
 
 import { isLive, look } from "./board.js";
-import { roleRename, roleTitle, waitLabel } from "./tokens.js";
+import { isOver, roleRename, roleTitle, waitLabel } from "./tokens.js";
 
 
 /** The task states the sidebar tree shows: the ones a person can act on or watch right now. */
@@ -38,7 +38,7 @@ export function agentKept(agent, _now = Date.now(), tasks = null) {
   if (agent?.state === "done") return false;
   const task = agent?.task && Array.isArray(tasks) ? tasks.find((entry) => entry.id === agent.task) : null;
   if (!task) return true;
-  return !["integrated", "dropped", "landed", "done", "cancelled"].some((word) => task.status === word || task.derived?.status === word);
+  return !isOver(task);
 }
 
 /** The live agents that are still shown. */

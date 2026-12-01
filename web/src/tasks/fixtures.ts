@@ -100,6 +100,8 @@ export function board(state: SnapshotDto | null, extra: Partial<Board> = {}): Bo
     state,
     asks: { asks: [] },
     error: null,
+    stale: false,
+    updatedAt: null,
     reload: async () => undefined,
     toasts: [],
     dismissed: new Set(),

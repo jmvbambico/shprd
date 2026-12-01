@@ -35,10 +35,14 @@ export interface LiveOptions {
   retryMs?: number;
   /** How many socket tries may fail before the long poll takes over. */
   socketTries?: number;
+  /** How long the long poll runs before the feed tries the socket again, ms. */
+  socketRetryMs?: number;
+  /** Told whenever the feed's link changes: `true` when it hears the service. */
+  onLink?: (connected: boolean) => void;
 }
 
 /** The defaults: the service's own long-poll wait, and a short retry. */
-export const LIVE_DEFAULTS = { waitMs: 10_000, retryMs: 2_000, socketTries: 2 } as const;
+export const LIVE_DEFAULTS = { waitMs: 10_000, retryMs: 2_000, socketTries: 2, socketRetryMs: 30_000 } as const;
 
 /**
  * Follows one service's changes and calls `refresh` after each one.
@@ -53,11 +57,16 @@ export class LiveFeed {
   readonly #waitMs: number;
   readonly #retryMs: number;
   readonly #socketTries: number;
+  readonly #socketRetryMs: number;
+  readonly #onLink: ((connected: boolean) => void) | undefined;
+  #connected: boolean | null = null;
+  #opens = 0;
   #socket: Socket | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #sleepers: (() => void)[] = [];
   #since = 0;
   #tries = 0;
+  #polled = false;
   #running = false;
 
   /** Builds a feed; nothing runs until [`LiveFeed::start`]. */
@@ -67,6 +76,25 @@ export class LiveFeed {
     this.#waitMs = options.waitMs ?? LIVE_DEFAULTS.waitMs;
     this.#retryMs = options.retryMs ?? LIVE_DEFAULTS.retryMs;
     this.#socketTries = options.socketTries ?? LIVE_DEFAULTS.socketTries;
+    this.#socketRetryMs = options.socketRetryMs ?? LIVE_DEFAULTS.socketRetryMs;
+    this.#onLink = options.onLink;
+  }
+
+  /**
+   * Tells the feed the sequence the screen has already read (a snapshot's
+   * `seq`), so a poll never asks from 0 and replays the whole log.
+   */
+  seed(seq: number): void {
+    if (seq > this.#since) {
+      this.#since = seq;
+    }
+  }
+
+  #link(connected: boolean): void {
+    if (this.#connected !== connected) {
+      this.#connected = connected;
+      this.#onLink?.(connected);
+    }
   }
 
   /** Starts following: one socket, or the long poll when it cannot open. */
@@ -126,9 +154,22 @@ export class LiveFeed {
         open: () => {
           opened = true;
           this.#tries = 0;
+          this.#link(true);
+        },
+        hello: (hello) => {
+          this.#opens += 1;
+          const gap = this.#opens > 1 || this.#polled;
+          this.seed(hello.seq);
+          // A socket after the first one (or after the poll) may have missed
+          // events written while nothing was listening: read the board again.
+          // No events travel with it, so nothing is toasted twice.
+          if (gap) {
+            this.#polled = false;
+            this.#refresh({ seq: this.#since, events: [] });
+          }
         },
         change: (change) => {
-          this.#since = change.seq;
+          this.#since = Math.max(this.#since, change.seq);
           this.#refresh(change);
         },
         close: closed,
@@ -146,6 +187,7 @@ export class LiveFeed {
     if (!this.#running) {
       return;
     }
+    this.#link(false);
     // A socket that opened and later closed is the service's session cap, which
     // is normal: reconnect. A socket that never opens is this browser or this
     // network, and after a couple of tries the long poll is the honest answer.
@@ -161,17 +203,27 @@ export class LiveFeed {
 
   /** Long-polls until the feed stops; a signed-out answer ends it. */
   async #poll(): Promise<void> {
+    this.#polled = true;
+    const until = Date.now() + this.#socketRetryMs;
     while (this.#running) {
+      // The poll is the fallback, not a home: go back to the socket now and then.
+      if (Date.now() >= until) {
+        this.#tries = 0;
+        this.#listen();
+        return;
+      }
       try {
         const change = await this.#client.changes(this.#since, this.#waitMs);
         if (!this.#running) {
           return;
         }
+        this.#link(true);
         if (change !== null) {
-          this.#since = change.seq;
+          this.#since = Math.max(this.#since, change.seq);
           this.#refresh(change);
         }
       } catch (error) {
+        this.#link(false);
         // The session is gone: the app's own listener shows the login screen,
         // and a poll that kept asking would be a request per retry from a page
         // that is no longer signed in.

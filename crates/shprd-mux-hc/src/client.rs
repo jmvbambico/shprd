@@ -385,6 +385,14 @@ struct Link {
 /// How many calls in a row may time out before the link is buried.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 
+/// The gap between herdr-core heartbeats on the event channel. Checked against
+/// herdr-core itself: its `terminals.subscribe` method text says "`heartbeat`
+/// every 15 s" (the core's `HC_HEARTBEAT_MS` can only change it for tests).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Silence of this long (three heartbeat intervals) buries the link.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3 * HEARTBEAT_INTERVAL.as_secs());
+
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Link")
@@ -1083,9 +1091,16 @@ async fn read_loop(
     let mut parser = Parser::new(hello_id);
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        let read = match stdout.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
+        // The core heartbeats on the event channel; three intervals of total
+        // silence mean the link is dead or wedged, so bury it and let the
+        // keeper reconnect rather than serve a frozen fold.
+        let read = match tokio::time::timeout(HEARTBEAT_TIMEOUT, stdout.read(&mut chunk)).await {
+            Ok(Ok(0) | Err(_)) => break,
+            Ok(Ok(read)) => read,
+            Err(_) => {
+                tracing::debug!("no heartbeat from herdr-core for three intervals");
+                break;
+            }
         };
         let incoming = match parser.push(&chunk[..read]) {
             Ok(incoming) => incoming,
@@ -1143,16 +1158,16 @@ async fn read_loop(
                     payload,
                 } => {
                     let channel = event_channel.lock().ok().and_then(|slot| *slot);
-                    if Some(stream) == channel {
-                        if let Some(inner) = shared.upgrade() {
-                            split_events(&inner, &event_buffer, &payload);
-                        }
-                    } else {
-                        // A stream nobody reads still has to be credited, or
-                        // the core stops sending on it (M7ef §2.6).
-                        if let Ok(credit) = wire::credit_frame(stream, payload.len()) {
-                            let _ = outgoing.try_send(credit);
-                        }
+                    if Some(stream) == channel
+                        && let Some(inner) = shared.upgrade()
+                    {
+                        split_events(&inner, &event_buffer, &payload);
+                    }
+                    // Every data frame is answered with a credit of its
+                    // length, the event stream included, or the core stops
+                    // sending on a long-lived connection (M7ef §2.6).
+                    if let Ok(credit) = wire::credit_frame(stream, payload.len()) {
+                        let _ = outgoing.try_send(credit);
                     }
                 }
                 Incoming::Credit { .. } | Incoming::Close { .. } | Incoming::Other { .. } => {}

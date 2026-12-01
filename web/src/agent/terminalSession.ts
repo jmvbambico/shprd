@@ -78,7 +78,13 @@ export function inputToMessages(data: string): Typed {
       text = "";
     }
   };
-  const multi = rest.length > 1 && !SEQUENCES.some(([sequence]) => sequence === rest);
+  const known = SEQUENCES.some(([sequence]) => sequence === rest);
+  // A chunk that starts with ESC and is not a sequence we know is a key we do not
+  // map (Shift+Tab, F5, Ctrl+Right): dropped, never typed into the agent as text.
+  if (rest.length > 1 && rest.startsWith("\x1b") && !known) {
+    return { messages: [], cut };
+  }
+  const multi = rest.length > 1 && !known;
   let i = 0;
   while (i < rest.length) {
     const sequence = SEQUENCES.find(([seq]) => rest.startsWith(seq, i));
@@ -134,6 +140,7 @@ export class TerminalSession {
   readonly #events: SessionEvents;
   #socket: TerminalSocket | null = null;
   #live = false;
+  #everLive = false;
   #inputOpen = false;
   #sentInput = false;
   #lostInput = false;
@@ -202,6 +209,7 @@ export class TerminalSession {
       message: (message) => {
         if (!this.#live) {
           this.#live = true;
+          this.#everLive = true;
           this.#failures = 0;
           this.#events.status("watching");
           if (this.#lostInput) {
@@ -224,8 +232,10 @@ export class TerminalSession {
         this.#sentInput = false;
         this.#failures = wasLive ? 0 : this.#failures + 1;
         // A handshake that never opened is a refusal (no pane, no host, not
-        // signed in): three of them and the page stops asking.
-        if (!opened && !wasLive && this.#failures >= 3) {
+        // signed in): three of them and the page stops asking — unless this
+        // terminal was live before, when it is an outage (a restart) and the
+        // page keeps trying on the backoff.
+        if (!opened && !wasLive && !this.#everLive && this.#failures >= 3) {
           this.#events.status("refused");
           return;
         }

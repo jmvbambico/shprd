@@ -27,7 +27,7 @@ pub fn dispatch(
             TaskCommand::Report(args) => report(ctx, &args),
         },
         AgentCommand::Spawn(args) => spawn_cmd(ctx, &args, home),
-        AgentCommand::Prompt(args) => prompt_cmd(ctx, &args),
+        AgentCommand::Prompt(args) => prompt_cmd(ctx, &args, home),
         AgentCommand::Report(args) => report(ctx, &args),
         AgentCommand::Gate(args) => gate(ctx, &args),
         AgentCommand::ReviewVerdict(args) => crate::cmd::verdict::verdict_verb(ctx, &args, home),
@@ -355,9 +355,9 @@ pub(crate) fn deliver_notes_with(
 }
 
 /// Types one turn of input into the tab a spawned agent is working in.
-fn prompt_cmd(ctx: &Ctx, args: &PromptArgs) -> Result<(), CliError> {
+fn prompt_cmd(ctx: &Ctx, args: &PromptArgs, home: Option<&Path>) -> Result<(), CliError> {
     let mux = spawn::real_mux();
-    spawn::prompt(&mux, &ctx.root, &args.task, &args.text)?;
+    spawn::prompt(&mux, &ctx.root, home, &args.task, &args.text)?;
     if ctx.json {
         let value = serde_json::json!({ "task": args.task, "prompted": true });
         println!("{value}");

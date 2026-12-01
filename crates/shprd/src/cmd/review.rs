@@ -4195,6 +4195,7 @@ project_dirs = []
     fn open_tabs(mux: &FakeMux, env: &ReviewEnv<'_>) -> Vec<String> {
         let _ = env;
         let mut ids: Vec<String> = spawn::all_handles(mux)
+            .unwrap_or_default()
             .into_iter()
             .map(|tab| tab.id.to_string())
             .collect();

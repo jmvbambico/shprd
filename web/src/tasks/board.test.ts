@@ -206,3 +206,16 @@ describe("what is the person's (For you)", () => {
     expect(counts(state).needs).toBe(1);
   });
 });
+
+describe("SHP-105: verbs follow the derived word", () => {
+  const base = (status: string, word: string, extra: Record<string, unknown> = {}) =>
+    ({ id: "T1", status, derived: { status: word, for_you: false }, awaits_accept: false, ...extra }) as never;
+  it("offers no Review on a task the engine is landing", () => {
+    expect(rowActions(base("passed", "merging"))).toEqual([]);
+    expect(rowActions(base("reported", "working"))).toEqual([]);
+  });
+  it("reads Accept where the task waits on the person, else Review", () => {
+    expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Accept");
+    expect(rowActions(base("passed", "ready"))[0]?.label).toBe("Review");
+  });
+});

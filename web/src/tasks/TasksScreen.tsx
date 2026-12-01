@@ -183,6 +183,14 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
       ) : null}
 
       <div className="tasks-body">
+        {board.stale && board.state !== null ? (
+          <p className="tasks-stale" role="status">
+            Can't reach shprd, retrying…
+            {board.updatedAt !== null
+              ? ` Showing the board as of ${new Date(board.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}.`
+              : ""}
+          </p>
+        ) : null}
         {actionError !== null ? (
           <p className="tasks-wrong" role="alert">
             {actionError}
@@ -262,7 +270,15 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                         <li className="task-row" data-status="needs_you" data-row="integration-pr">
                           <span className="task-row-main">
                             <span className="task-row-text">
-                              <span className="task-row-title">Review the pull request into {group.integration.base}</span>
+                              <span className="task-row-title">
+                                {group.integration.url ? (
+                                  <a href={group.integration.url} target="_blank" rel="noreferrer">
+                                    Review the pull request into {group.integration.base}
+                                  </a>
+                                ) : (
+                                  <>Review the pull request into {group.integration.base}</>
+                                )}
+                              </span>
                               <span className="task-row-line">
                                 <span className="task-row-says">
                                   {group.integration.landed} {group.integration.landed === 1 ? "task" : "tasks"} landed on{" "}

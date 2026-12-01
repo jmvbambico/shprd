@@ -41,6 +41,12 @@ export function AskCard({
       await onAnswered();
     } catch (error) {
       setRefusal(reason(error));
+      // A refused answer (already answered, expired) leaves a dead card: read the asks again.
+      try {
+        await onAnswered();
+      } catch {
+        // The refusal stays on the card.
+      }
     }
     setBusy(false);
   }
@@ -99,6 +105,26 @@ export function AskCard({
             Type an answer
           </button>
         )
+      ) : null}
+      {card.seq !== null ? (
+        <button
+          type="button"
+          className="plain-button"
+          disabled={busy}
+          onClick={() => {
+            if (card.seq === null || busy) {
+              return;
+            }
+            setBusy(true);
+            client
+              .action({ kind: "need.dismiss", seq: card.seq })
+              .then(() => onAnswered())
+              .catch((error) => setRefusal(reason(error)))
+              .finally(() => setBusy(false));
+          }}
+        >
+          Dismiss
+        </button>
       ) : null}
       {refusal !== null ? (
         <p className="accept-error" role="alert">

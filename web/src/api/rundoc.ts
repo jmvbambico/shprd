@@ -201,7 +201,7 @@ export function parseRunDocument(value: unknown): ParseResult {
 }
 
 /** The tone a state is drawn in: the mods' three colours and their neutral. */
-export type Tone = "neutral" | "amber" | "green" | "red" | "accent";
+export type Tone = "neutral" | "amber" | "green" | "red" | "accent" | "sky";
 
 /**
  * The word and tone a task state is drawn with.
@@ -217,13 +217,13 @@ export function taskTone(state: string): { word: string; tone: Tone } {
     case "queued":
       return { word: "Queued", tone: "neutral" };
     case "working":
-      return { word: "Working", tone: "amber" };
+      return { word: "Working", tone: "sky" };
     case "review":
       return { word: "Review", tone: "green" };
     case "blocked":
       return { word: "Blocked", tone: "red" };
     case "done":
-      return { word: "Done", tone: "neutral" };
+      return { word: "Done", tone: "green" };
     case "failed":
       return { word: "Failed", tone: "red" };
     case "rejected":

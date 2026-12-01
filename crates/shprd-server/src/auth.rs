@@ -36,10 +36,11 @@ pub const WRITE_HEADER: &str = "x-shprd";
 /// The peer address, inserted by [`peer`] for everything behind it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Peer {
-    /// The address the request is counted against.
+    /// The address a rate limit is keyed on.
     pub address: IpAddr,
     /// Whether the request really came from this machine: its socket was
-    /// loopback and nothing in it claimed to be a tunnel.
+    /// loopback and nothing in it claimed to be a tunnel. The person's own
+    /// sign-in must not share the visitors' bucket (S36).
     pub local: bool,
 }
 
@@ -142,7 +143,13 @@ pub(crate) async fn require(
 
 /// What one request looks like to the gate.
 fn gate_request(request: &Request) -> GateRequest<'_> {
+    let (peer, local) = request
+        .extensions()
+        .get::<Peer>()
+        .map(|peer| (peer.address, peer.local))
+        .unwrap_or((IpAddr::V4(Ipv4Addr::LOCALHOST), true));
     GateRequest {
+        local,
         host: host_of(request.headers()),
         method: request.method().as_str(),
         origin: header_str(request.headers(), header::ORIGIN),
@@ -150,11 +157,7 @@ fn gate_request(request: &Request) -> GateRequest<'_> {
         cookies: header_str(request.headers(), header::COOKIE),
         write_header: carries_write_header(request),
         upgrade: is_socket_upgrade(request.headers()),
-        peer: request
-            .extensions()
-            .get::<Peer>()
-            .map(|peer| peer.address)
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        peer,
     }
 }
 

@@ -38,6 +38,8 @@ export interface Card {
   default_action: string | null;
   at: number | null;
   expires: number | null;
+  /** The need's sequence number, for `need.dismiss`; null for an ask. */
+  seq: number | null;
 }
 
 /** Every backticked word or command in a piece of text, in order. */
@@ -86,6 +88,7 @@ function fromAsk(ask: AskDto): Card {
     default_action: null,
     at: Number.isFinite(ask.created_at_ms) ? ask.created_at_ms : null,
     expires: ask.expires_at_ms ?? null,
+    seq: null,
   };
 }
 
@@ -96,7 +99,7 @@ function fromNeed(need: SnapshotDto["needs"][number]): Card {
     task: need.task ?? null,
     ask: null,
     kind: "escalation",
-    title: KIND.escalation,
+    title: need.kind === "notice" ? "Notice" : need.for_you === false ? "The coordinator is handling this" : KIND.escalation,
     text: need.body,
     options: [],
     freeText: false,
@@ -104,6 +107,7 @@ function fromNeed(need: SnapshotDto["needs"][number]): Card {
     default_action: need.default_action ?? null,
     at: null,
     expires: null,
+    seq: need.seq,
   };
 }
 
@@ -118,7 +122,16 @@ export function cards(state: SnapshotDto | null, asks: AskListDto | null): Card[
   const needs = (state?.needs ?? [])
     .filter((need) => !quoted(need.body).some((part) => ids.has(part)))
     .map(fromNeed);
-  return [...open, ...needs];
+  // Needs that share a `key` are one card: the newest stands.
+  const keyed = new Map<string, Card>();
+  const keys = (state?.needs ?? []).filter((need) => !quoted(need.body).some((part) => ids.has(part)));
+  keys.forEach((need, index) => {
+    const card = needs[index];
+    if (card) {
+      keyed.set(need.key || `seq:${need.seq}`, card);
+    }
+  });
+  return [...open, ...keyed.values()];
 }
 
 /** The body `POST /api/asks/answer` takes, or null when the card cannot be answered or the answer is blank. */

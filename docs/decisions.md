@@ -155,5 +155,13 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   Herdr desktop's Add machine with shprd on a second Mac, and the "two boards"
   design. The leading shape is two boards over ssh with origin as the code
   path, and only machine A lands. See
-  [plan.md](plan.md#after-m12-cross-machine-spikes).
+  [plan.md](plan.md#after-m14-cross-machine-spikes).
 - **Multiplexer order is herdr TUI (M12), then rex, then tuios last.**
+
+## 2026-12-01
+
+- **M13 is the audit hardening milestone; v0.1.0 and every later milestone
+  move up by one.** M13 fixes everything in the full code audit of 2026-12-01
+  (fix plan P1-P13 and L1-L8, tasks SHP-71 to SHP-91). The release is now M14;
+  rex, tuios and the two cross-machine spikes follow it. See
+  [plan.md](plan.md#m13--audit-hardening).

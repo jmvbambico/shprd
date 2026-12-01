@@ -1373,10 +1373,16 @@ pub(crate) fn pane_for(
 /// cannot say gives.
 fn every_tab(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, MuxError> {
     let mut tabs = Vec::new();
-    if let Ok(spaces) = mux.list_spaces() {
-        for space in spaces {
-            tabs.extend(mux.list_tabs(&space.id)?);
+    // A host with headless agents only has no spaces to list; any other error
+    // is "could not ask", never "no tabs".
+    match mux.list_spaces() {
+        Ok(spaces) => {
+            for space in spaces {
+                tabs.extend(mux.list_tabs(&space.id)?);
+            }
         }
+        Err(MuxError::Unsupported(_)) => {}
+        Err(err) => return Err(err),
     }
     // Headless agents have no tab in any space: the host lists them by label.
     tabs.extend(mux.list_agents()?.into_iter().map(|agent| agent.tab));
@@ -2105,6 +2111,7 @@ project_dirs = []
     fn pane_of_tab(mux: &FakeMux, scratch: &Scratch, tab: &str) -> PaneId {
         let _ = scratch;
         spawn::all_handles(mux)
+            .unwrap_or_default()
             .into_iter()
             .find(|listed| listed.id.as_str() == tab)
             .unwrap_or_else(|| panic!("no tab {tab}"))

@@ -95,7 +95,7 @@ Consequences:
 
 - **herdr-mobile-relay may run on tuios** because every pane is told about the
   socket by default. Whether every method the relay needs is supported still
-  needs checking. That is planned after M12, since M12 is herdr TUI only.
+  needs checking. That is planned after M14, since M12 is herdr TUI only.
 - **The herdr adapter may work on tuios through this layer.** M8 starts by
   running shprd's herdr adapter against it, then adds the tuios-native extras
   (pane grants, `ask-human`, resumable events).

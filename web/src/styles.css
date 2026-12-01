@@ -37,6 +37,7 @@
   --h-red: #ff6369;
   --h-green: #3dd68c;
   --h-amber: #f5b544;
+  --h-sky: #5fd7ff;
   --h-on-status: #000000;
 
   /* The avatar marks, unchanged light and dark. */
@@ -528,6 +529,10 @@ input {
 
 .tone-green {
   color: var(--h-green);
+}
+
+.tone-sky {
+  color: var(--h-sky);
 }
 
 .tone-red {
@@ -1995,6 +2000,10 @@ textarea.input {
   color: var(--h-amber);
 }
 
+.glyph[data-tone="sky"] {
+  color: var(--h-sky);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .glyph-spin-arc {
     transform-origin: 7px 7px;
@@ -2392,6 +2401,15 @@ textarea.input {
   border: 1px solid var(--h-border);
   border-radius: var(--radius-card);
   color: var(--h-red);
+  font-size: var(--text-label);
+}
+
+.tasks-stale {
+  margin: 4px 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-card);
+  color: var(--h-amber);
   font-size: var(--text-label);
 }
 
@@ -3877,4 +3895,16 @@ textarea.input {
   .model-menu {
     width: calc(100vw - 32px);
   }
+}
+
+.overlay-cancel {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  background: none;
+  border: 1px solid var(--h-dim);
+  border-radius: 6px;
+  color: var(--h-foreground);
+  padding: 4px 12px;
+  cursor: pointer;
 }

@@ -165,7 +165,9 @@ impl HerdrMux {
     /// dropped so the caller sees the last non-empty line.
     pub(crate) fn read_pane(&self, pane: &PaneId, lines: usize) -> Result<String> {
         let lines = lines.max(1).to_string();
-        let text = self.call_text(
+        let text = self.call_text_as(
+            "pane",
+            pane.as_str(),
             "read pane",
             &[
                 "pane",
@@ -204,35 +206,63 @@ impl HerdrMux {
         wanted: &Waited,
         timeout: Duration,
     ) -> Result<Outcome> {
-        // A wait for either outcome spends one budget, not one per side: the
-        // output wait gets the whole of it, and the exit poll gets what is left.
+        // A wait for either outcome spends one budget: the output wait runs in
+        // short slices and the exit is looked at between them, so a program
+        // that died at launch is seen at once, not after the whole budget.
+        /// How long one output wait runs before the exit is checked.
+        const SLICE: Duration = Duration::from_secs(2);
         let started = std::time::Instant::now();
         let text = match wanted {
             Waited::Exit => None,
             Waited::Output(text) | Waited::Either(text) => Some(text.as_str()),
         };
         if let Some(text) = text {
-            let millis = u64::try_from(timeout.as_millis())
-                .unwrap_or(u64::MAX)
-                .to_string();
-            let args = [
-                "pane",
-                "wait-output",
-                "--match",
-                text,
-                pane.as_str(),
-                "--timeout",
-                &millis,
-            ];
-            match self.call_verb("wait", "pane", pane.as_str(), "wait for output", &args) {
-                Ok(_) => return Ok(Outcome::matched(text)),
-                // The verb timed out, or the host does not have it: both mean
-                // "nothing matched yet", and the exit side is still asked.
-                Err(MuxError::Command { .. } | MuxError::Unsupported(_)) => {}
-                Err(MuxError::NotFound { .. }) => {
-                    return Ok(Outcome::exited(None));
+            loop {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
                 }
-                Err(error) => return Err(error),
+                let slice = if matches!(wanted, Waited::Either(_)) {
+                    remaining.min(SLICE)
+                } else {
+                    remaining
+                };
+                let millis = u64::try_from(slice.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .to_string();
+                let args = [
+                    "pane",
+                    "wait-output",
+                    "--match",
+                    text,
+                    pane.as_str(),
+                    "--timeout",
+                    &millis,
+                ];
+                // `call_verb` cannot tell the slice timing out from herdr
+                // failing, so the answer is read here.
+                match self.answer(&args).map(|answer| answer.object()) {
+                    Ok(Ok(_)) => return Ok(Outcome::matched(text)),
+                    // The slice timed out with nothing matched yet.
+                    Ok(Err(failure)) if failure.is_wait_timeout() => {}
+                    Ok(Err(failure)) if failure.is_not_found() => {
+                        return Ok(Outcome::exited(None));
+                    }
+                    // A herdr that failed to run, or refused: not a timeout.
+                    Ok(Err(failure)) | Err(failure) => {
+                        return Err(failure.into_mux_error("wait for output"));
+                    }
+                }
+                if matches!(wanted, Waited::Either(_)) {
+                    match self.exit_of(pane) {
+                        Ok(Some(outcome)) => return Ok(outcome),
+                        Ok(None) => {}
+                        Err(MuxError::NotFound { .. }) => return Ok(Outcome::exited(None)),
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    break;
+                }
             }
         }
         if matches!(wanted, Waited::Exit | Waited::Either(_)) {
@@ -292,16 +322,19 @@ impl HerdrMux {
     /// A pane with no agent in it answers `agent_not_found`, which the trait
     /// defines as [`AgentState::Unknown`], not as a failure.
     pub(crate) fn state_of(&self, pane: &PaneId) -> Result<AgentState> {
-        let result = match self.call_verb(
-            "agent state",
-            "pane",
-            pane.as_str(),
-            "agent state",
-            &["agent", "get", pane.as_str()],
-        ) {
-            Ok(result) => result,
-            Err(MuxError::NotFound { .. }) => return Ok(AgentState::Unknown),
-            Err(error) => return Err(error),
+        let args = ["agent", "get", pane.as_str()];
+        let answer = self
+            .answer(&args)
+            .map_err(|failure| failure.into_mux_error_for("agent state", "agent state"))?;
+        let result = match answer.object() {
+            Ok(value) => value.and_then(|value| value.get("result").cloned()),
+            // Only "no agent in this pane" is Unknown; a pane the host does not
+            // know is gone, and says so.
+            Err(failure) if failure.is_agent_not_found() => return Ok(AgentState::Unknown),
+            Err(failure) if failure.is_not_found() => {
+                return Err(MuxError::not_found("pane", pane));
+            }
+            Err(failure) => return Err(failure.into_mux_error_for("agent state", "agent state")),
         };
         Ok(Self::status_from(result.as_ref()))
     }
@@ -565,5 +598,23 @@ mod tests {
             "the failed spawn is not promised again"
         );
         assert!(mux.capabilities().split, "the other verbs are untouched");
+    }
+
+    /// A herdr that cannot be run is an error, not an output wait that timed
+    /// out: the caller must not wait out the whole budget for it.
+    #[test]
+    fn a_herdr_that_cannot_run_is_not_a_wait_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mux = HerdrMux::with_bin(dir.path().join("no-such-herdr"));
+        let started = std::time::Instant::now();
+        let err = mux
+            .wait_in(
+                &PaneId::new("p1"),
+                &Waited::Either("ready".to_string()),
+                Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MuxError::Command { .. }), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

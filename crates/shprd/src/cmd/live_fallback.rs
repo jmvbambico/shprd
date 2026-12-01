@@ -108,7 +108,7 @@ impl LiveFallback {
     /// records a spawn and a review wrote, and the answer is one flat list of
     /// every tab and headless agent. A host that cannot list contributes
     /// nothing rather than failing the fact.
-    fn tabs(&self) -> Vec<shprd_mux::Tab> {
+    fn tabs(&self) -> Result<Vec<shprd_mux::Tab>, shprd_mux::MuxError> {
         spawn::all_handles(&*self.mux)
     }
 
@@ -181,7 +181,10 @@ fn task_agent(task: &Task) -> String {
 
 impl shprd_server::FallbackSource for LiveFallback {
     fn agents(&self, state: &RunState) -> Vec<AgentFacts> {
-        let tabs = self.tabs();
+        // A host that cannot be asked has no facts to give this pass.
+        let Ok(tabs) = self.tabs() else {
+            return Vec::new();
+        };
         if tabs.is_empty() {
             return Vec::new();
         }
@@ -253,7 +256,9 @@ impl shprd_server::FallbackSource for LiveFallback {
     }
 
     fn nudge(&self, task: &str, agent: &str, text: &str) -> Result<String, String> {
-        let tabs = self.tabs();
+        let tabs = self
+            .tabs()
+            .map_err(|err| format!("the host could not be asked: {err}"))?;
         if tabs.is_empty() {
             return Err(format!("no space for {}", self.repo.display()));
         }
