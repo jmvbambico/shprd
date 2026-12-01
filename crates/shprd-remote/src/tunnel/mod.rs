@@ -251,6 +251,12 @@ pub trait Tunnel: Send {
     /// Where the tunnel is now. A child that has exited is `Failed`.
     fn status(&mut self) -> BoxFuture<'_, TunnelState>;
 
+    /// The pid and program of the child process behind the tunnel, when it is
+    /// one, so a crash cannot leave it running unnoticed.
+    fn child(&self) -> Option<(u32, std::path::PathBuf)> {
+        None
+    }
+
     /// Stops the tunnel and releases what it held. Stopping twice is not an
     /// error.
     fn stop(&mut self) -> BoxFuture<'_, Result<(), TunnelError>>;
