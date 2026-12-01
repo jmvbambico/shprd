@@ -188,6 +188,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
 
       {accepting !== null ? (
         <AcceptDialog
+          key={accepting}
           client={client}
           board={board}
           taskId={accepting}

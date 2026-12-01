@@ -296,11 +296,14 @@ export function listView(
     groups.push(make("coordinator", "With the coordinator", theirs));
   }
   let doneLine: { count: number; label: string } | null = null;
+  // A word this build does not know (a newer service) reads as To do rather than
+  // sitting in no group at all.
+  const known = (t: TaskDto): DerivedStatusDto => (t.derived.status in STATUS ? t.derived.status : "to_do");
   for (const w of STATUS_ORDER) {
     if (w === "needs_you" || w === "ready") {
       continue;
     }
-    const tasks = live.filter((t) => word(t) === w);
+    const tasks = live.filter((t) => known(t) === w);
     if (tasks.length === 0) {
       continue;
     }
@@ -340,6 +343,13 @@ export interface RowAct {
   action: "task.start" | "task.retry" | "task.stop" | null;
 }
 
+/** The word on a review button, on a row and in the thread head alike (the desktop's `rowVerb`). */
+export function rowVerb(task: TaskDto): "Accept" | "Review" {
+  return task.derived.status === "needs_you" || task.derived.for_you === true || task.awaits_accept === true
+    ? "Accept"
+    : "Review";
+}
+
 /**
  * The one act a row offers — or nothing. A verb is offered only where the
  * engine's rules would accept it.
@@ -354,8 +364,14 @@ export function rowActions(task: TaskDto | null | undefined): RowAct[] {
   // up from its row. Drop needs a reason, so it opens the card's Drop step.
   const drop: RowAct[] =
     status === "failed" || word === "needs_you" ? [{ id: "drop", label: "Drop", action: null }] : [];
-  if (word === "ready" || status === "passed" || status === "reported") {
-    return [{ id: "review", label: "Review", action: null }, ...(word === "needs_you" ? drop : [])];
+  const handedIn = status === "passed" || status === "reported";
+  // Review only where the row reads Ready, or needs the person about a hand-in:
+  // a task the engine is landing (merging) or still gating has nothing to review.
+  if (word === "ready" || (handedIn && word === "needs_you")) {
+    return [{ id: "review", label: rowVerb(task), action: null }, ...(word === "needs_you" ? drop : [])];
+  }
+  if (handedIn) {
+    return [];
   }
   if (status === "queued" && (word === "to_do" || word === "scheduled")) {
     return [{ id: "start", label: "Start", action: "task.start" }];
