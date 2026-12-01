@@ -174,9 +174,12 @@ impl Fixture {
                 &path.display().to_string(),
             ],
         );
-        // Untracked proof and build output: the very thing that made a removal
-        // refuse before.
-        std::fs::write(path.join("proof.txt"), "untracked").expect("write");
+        // Ignored build output: spent, so it never holds a removal back. (An
+        // untracked file that is not ignored is work, and is kept: see
+        // `a_dropped_task_with_an_untracked_file_is_kept`.)
+        let exclude = self.repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&exclude, "target/\n").expect("exclude");
         std::fs::create_dir_all(path.join("target/debug")).expect("mkdir");
         std::fs::write(path.join("target/debug/out"), "bin").expect("write");
         self.append(
@@ -404,6 +407,19 @@ fn a_dropped_task_is_cleaned_too() {
     fixture.drop_task("T1");
     fixture.passes_until("the worktree is removed", |_| !path.exists());
     assert!(!fixture.branch_exists(&branch));
+}
+
+#[test]
+fn a_dropped_task_with_an_untracked_file_is_kept() {
+    let fixture = Fixture::new();
+    let (path, branch) = fixture.task("T1");
+    std::fs::write(path.join("notes.txt"), "mine").expect("write");
+    fixture.drop_task("T1");
+    for _ in 0..3 {
+        fixture.pass();
+    }
+    assert!(path.join("notes.txt").exists(), "the untracked file survives");
+    assert!(fixture.branch_exists(&branch));
 }
 
 #[test]
