@@ -70,6 +70,8 @@ export default class Toasts extends View {
     // read, a restart and a switch of space, so the news written meanwhile is
     // still told (the ledger's sequence is continuous across a restart).
     this.cursors = new Map();
+    // The id of the standing pass failure already told (see `absorb`).
+    this.passTold = null;
     this.dir = null;
     this.checked = null;
     this.shown = "";
@@ -217,7 +219,16 @@ export default class Toasts extends View {
   absorb(events, state) {
     const items = newsItems(events, state);
     const pass = passItem(state);
-    if (pass) items.push(pass);
+    // A standing failure is told once (D7). Its item leaves the list after
+    // KEEP_MS or behind newer news, and the next board read would otherwise add
+    // it again as new; only a different failure, or the same one after a pass
+    // that failed nothing, is told again.
+    if (!pass) {
+      if (state?.last_tick) this.passTold = null;
+    } else if (pass.id !== this.passTold) {
+      this.passTold = pass.id;
+      items.push(pass);
+    }
     if (items.length === 0) return;
     this.items = mergeNews(this.items, items);
   }

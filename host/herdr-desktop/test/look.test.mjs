@@ -190,3 +190,28 @@ test("D8: the news cursor is kept across a lost service and a switch of reposito
   view.switchRepo("/state/b");
   assert.equal(view.since, 7);
 });
+
+test("D7: a standing failure is not told again once its toast has left the list", () => {
+  const view = new Toasts();
+  view.items = [];
+  view.dismissed = new Set();
+  view.passTold = null;
+  const failing = (at, error = "conflict") => ({
+    seq: 1,
+    tasks: [],
+    last_tick: { at_ms: at, steps: 1, failed: [{ step: "start", task: "T1", error }] },
+  });
+  view.absorb([], failing(1000));
+  assert.equal(view.items.length, 1);
+  // The item leaves the list (120 s old, or pushed out by newer news)...
+  view.items = [];
+  for (const at of [2000, 3000]) view.absorb([], failing(at));
+  assert.equal(view.items.length, 0, "...and the same standing failure is not told as new");
+  // A pass that failed nothing ends it; the same failure later is news again.
+  view.absorb([], { seq: 2, tasks: [], last_tick: { at_ms: 4000, steps: 1, failed: [] } });
+  view.absorb([], failing(5000));
+  assert.equal(view.items.length, 1);
+  // A different failure is told at once.
+  view.absorb([], failing(6000, "forge down"));
+  assert.equal(view.items.length, 2);
+});
