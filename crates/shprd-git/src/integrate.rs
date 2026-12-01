@@ -333,6 +333,41 @@ pub fn lock_path(home: &Path, repo_name: &str, run: &str) -> PathBuf {
         .join(format!("{repo_name}-{run}-int.lock"))
 }
 
+/// The folder a repository's locks live in, keyed on the repository's real path.
+///
+/// A lock is keyed on the repository's name and the run, and one service serves
+/// several repositories: two of them can share a name and a run id, and their
+/// verbs would then wait on one another over two different worktrees. The key
+/// is the same one a brief and a review packet carry ([`crate::worktree::Layout::repo_key`]).
+#[must_use]
+pub fn locks_dir(layout: &crate::worktree::Layout) -> PathBuf {
+    let home = layout
+        .root
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| layout.root.clone());
+    match layout.repo_key() {
+        Some(key) => home.join("locks").join(key),
+        None => home.join("locks"),
+    }
+}
+
+/// [`lock_path`] for a layout whose repository is known.
+#[must_use]
+pub fn lock_path_for(layout: &crate::worktree::Layout, repo_name: &str, run: &str) -> PathBuf {
+    locks_dir(layout).join(format!("{repo_name}-{run}-int.lock"))
+}
+
+/// [`land_lock_path`] for a layout whose repository is known.
+#[must_use]
+pub fn land_lock_path_for(
+    layout: &crate::worktree::Layout,
+    repo_name: &str,
+    task: &str,
+) -> PathBuf {
+    locks_dir(layout).join(format!("{repo_name}-{task}-land.lock"))
+}
+
 /// Takes the run's integration lock, waiting up to [`LOCK_WAIT`] for it.
 ///
 /// # Errors
@@ -390,6 +425,18 @@ pub fn land_lock_path(home: &Path, repo_name: &str, task: &str) -> PathBuf {
 /// held after the wait ([`std::io::ErrorKind::TimedOut`]).
 pub fn lock_land(home: &Path, repo_name: &str, task: &str) -> std::io::Result<RunLock> {
     let file = open_lock(land_lock_path(home, repo_name, task))?;
+    lock_within(&file, LOCK_WAIT)?;
+    Ok(RunLock { _file: file })
+}
+
+/// [`lock_land`] for a layout whose repository is known: the lock's folder
+/// carries the repository key, so two repositories never wait on one another.
+pub fn lock_land_in(
+    layout: &crate::worktree::Layout,
+    repo_name: &str,
+    task: &str,
+) -> std::io::Result<RunLock> {
+    let file = open_lock(land_lock_path_for(layout, repo_name, task))?;
     lock_within(&file, LOCK_WAIT)?;
     Ok(RunLock { _file: file })
 }
@@ -540,6 +587,28 @@ pub fn realign_outcome(repo: &Path, branch: &str, authed: impl Fn(&str) -> bool)
     if !only_here.is_empty() {
         return Realign::Kept(only_here);
     }
+    // `git cherry` skips merge commits (they have no patch id), so a local merge
+    // whose conflict resolution exists nowhere else is invisible to it. Any
+    // merge commit the remote lacks is such a resolution, and the ref is kept.
+    let merges = git
+        .run(&["rev-list", "--merges", &format!("{tracking}..{local}")])
+        .unwrap_or_default();
+    let only_here: Vec<String> = merges
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|sha| {
+            let subject = git
+                .run(&["log", "-1", "--format=%s", sha])
+                .unwrap_or_default();
+            format!("{} {}", &sha[..sha.len().min(7)], subject.trim())
+        })
+        .collect();
+    if !only_here.is_empty() {
+        return Realign::Kept(only_here);
+    }
+    // A branch checked out in a worktree must not be moved: that would change
+    // that worktree's files under it.
     let held = git
         .run(&["worktree", "list", "--porcelain"])
         .is_ok_and(|list| list.lines().any(|line| line == format!("branch {local}")));
@@ -599,7 +668,7 @@ pub fn integrate(
             path: int.path.clone(),
         });
     }
-    let tip = git.rev_parse(&task.branch)?;
+    let tip = git.rev_parse_branch(&task.branch)?;
     let expected = commits_between(&git, &task.base_sha, &tip)?;
     if expected.is_empty() {
         return Err(IntegrateError::NothingToIntegrate {

@@ -409,6 +409,7 @@ impl Gateway {
     pub async fn login(
         &self,
         ip: IpAddr,
+        local: bool,
         password: &str,
         remember: bool,
         user_agent: Option<&str>,
@@ -416,7 +417,7 @@ impl Gateway {
     ) -> Result<LoginOutcome, GateError> {
         let ticket = self
             .limits
-            .login(ip)
+            .login(ip, local)
             .map_err(|retry| GateError::TooManyRequests {
                 after_ms: retry.after_ms,
             })?;
@@ -428,7 +429,12 @@ impl Gateway {
             .map_err(|err| GateError::Failed(err.to_string()))?;
         if !matched {
             // A wrong password is what "guessing" means, and it is the account
-            // row that stops a guess spread over many addresses.
+            // row that stops a guess spread over many addresses. The person's
+            // own loopback is not a guess: a wrong password there is a typo, and
+            // it must not lock the owner out of their own machine.
+            if local {
+                return Err(GateError::Unauthorized);
+            }
             return match self.limits.failure() {
                 Ok(()) => Err(GateError::Unauthorized),
                 Err(retry) => Err(GateError::TooManyRequests {
@@ -1041,7 +1047,7 @@ mod tests {
             .block_on(
                 fixture
                     .gateway
-                    .login(peer(), PASSWORD, false, Some(UA), None),
+                    .login(peer(), false, PASSWORD, false, Some(UA), None),
             )
             .expect("the login");
         assert!(!first.refreshed);
@@ -1061,11 +1067,14 @@ mod tests {
 
         fixture.clock.advance(FRESH_SECS + 1);
         let again = runtime
-            .block_on(
-                fixture
-                    .gateway
-                    .login(peer(), PASSWORD, true, Some(UA), Some(&first.id)),
-            )
+            .block_on(fixture.gateway.login(
+                peer(),
+                false,
+                PASSWORD,
+                true,
+                Some(UA),
+                Some(&first.id),
+            ))
             .expect("the second login");
         assert!(again.refreshed, "an existing session is refreshed");
         assert_eq!(again.id, first.id);
@@ -1091,7 +1100,11 @@ mod tests {
         // No password set yet: nothing is accepted, however plausible.
         assert_eq!(
             runtime
-                .block_on(fixture.gateway.login(peer(), PASSWORD, false, None, None))
+                .block_on(
+                    fixture
+                        .gateway
+                        .login(peer(), false, PASSWORD, false, None, None)
+                )
                 .unwrap_err(),
             GateError::Unauthorized
         );
@@ -1103,11 +1116,14 @@ mod tests {
             .expect("the password sets");
         assert_eq!(
             runtime
-                .block_on(
-                    fixture
-                        .gateway
-                        .login(peer(), "a different long one", false, None, None)
-                )
+                .block_on(fixture.gateway.login(
+                    peer(),
+                    false,
+                    "a different long one",
+                    false,
+                    None,
+                    None
+                ))
                 .unwrap_err(),
             GateError::Unauthorized
         );
@@ -1127,7 +1143,14 @@ mod tests {
             .expect("a runtime");
         let mut minted = 0;
         for _ in 0..5 {
-            match runtime.block_on(fixture.gateway.login(peer(), PASSWORD, false, None, None)) {
+            match runtime.block_on(fixture.gateway.login(
+                peer(),
+                false,
+                PASSWORD,
+                false,
+                None,
+                None,
+            )) {
                 Ok(_) => minted += 1,
                 Err(GateError::TooManyRequests { .. }) => break,
                 Err(other) => panic!("unexpected refusal: {other:?}"),
@@ -1138,7 +1161,11 @@ mod tests {
             "five sessions an hour, counted from the fixture's own"
         );
         match runtime
-            .block_on(fixture.gateway.login(peer(), PASSWORD, false, None, None))
+            .block_on(
+                fixture
+                    .gateway
+                    .login(peer(), false, PASSWORD, false, None, None),
+            )
             .unwrap_err()
         {
             // Either row can be the one that refuses it: five attempts from one

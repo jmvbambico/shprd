@@ -437,15 +437,25 @@ pub fn plan(
     // A merged pull request releases what it pushed. The ledger must hold the
     // remote branch `Live` and the merge must name that exact branch as its
     // head: a stale or foreign name is never deleted from `origin`.
-    if let Some(pr) = &state.pr
-        && pr.merged
-    {
+    //
+    // Every task lands through its own pull request, so the run's is not the
+    // only one that pushes a branch: a merged task pull request releases its
+    // head the same way. Only the run's used to be planned, and a milestone
+    // left every task branch on `origin` (S23).
+    let merged_heads: BTreeMap<&str, &str> = state
+        .pr
+        .iter()
+        .chain(state.tasks.values().filter_map(|task| task.pr.as_ref()))
+        .filter(|pr| pr.merged)
+        .map(|pr| (pr.head.as_str(), pr.url.as_str()))
+        .collect();
+    if !merged_heads.is_empty() {
         for ((kind, name), record) in &state.resources {
             if *kind != ResourceKind::RemoteBranch
                 || record.status != ResourceStatus::Live
                 || !layout.owns_branch(name)
                 || is_protected_branch(name)
-                || pr.head != *name
+                || !merged_heads.contains_key(name.as_str())
             {
                 continue;
             }
@@ -639,7 +649,9 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
 /// `<root>/<repo_name>/<run>/` where `<run>` is not the current run; one with an
 /// uncommitted tracked change is listed as [`Action::KeepDirtyWorktree`] and
 /// never removed. A handed-in task (reported, passed or landed) of the current
-/// run has its `target/` removed; a retry rebuilds it.
+/// run has its `target/` removed once it landed or was dropped; a worktree
+/// whose task was only reported is left alone, because its reviewer or a
+/// reopened worker may still be compiling in it.
 pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> Vec<Action> {
     let Some(run) = &state.run else {
         return Vec::new();
@@ -706,6 +718,17 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
             )
         });
         if !handed_in || past.contains(&path) {
+            continue;
+        }
+        // A task that landed or was dropped is gone for good and nothing will
+        // compile there again. A reported one may still be reviewed in that
+        // worktree, and a reopened worker compiles there: removing its output
+        // mid-build is what the next cargo run then rebuilds from nothing.
+        let spent = matches!(
+            state.tasks.get(&task).map(|entry| entry.status),
+            Some(TaskStatus::Integrated | TaskStatus::Dropped)
+        );
+        if !spent {
             continue;
         }
         let target = path.join("target");
@@ -923,34 +946,40 @@ pub fn review_packets_due(state: &RunState) -> bool {
     state.finished
 }
 
-/// The folder holding a run's review packets: `<home>/.shprd/reviews/<run>`.
+/// The folder holding a run's review packets:
+/// `<home>/.shprd/reviews/[<repo key>/]<run>`.
 ///
 /// The layout's root is always `<home>/.shprd/wt`, so its parent is the shprd
-/// state directory the `reviews` folder sits beside. A run id that is not a
-/// plain identifier has no folder: it must never name a path.
+/// state directory the `reviews` folder sits beside. The repository is part of
+/// the key when the layout names one: one service serves several repositories,
+/// and two of them can both hold a run `r1` whose reviewer wrote findings. A run
+/// id that is not a plain identifier has no folder: it must never name a path.
 pub fn review_packets_dir(layout: &Layout, run: &str) -> Option<PathBuf> {
     if !worktree::valid_id(run) {
         return None;
     }
-    Some(layout.root.parent()?.join("reviews").join(run))
+    let reviews = layout.root.parent()?.join("reviews");
+    Some(match layout.repo_key() {
+        Some(key) => reviews.join(key).join(run),
+        None => reviews.join(run),
+    })
 }
 
-/// Where a run's review packets are archived: `<home>/.shprd/archive/reviews/<run>`.
+/// Where a run's review packets are archived:
+/// `<home>/.shprd/archive/reviews/[<repo key>/]<run>`.
 ///
 /// It sits beside the worktree root rather than inside it, so the archive is
-/// not mistaken for a worktree the janitor may remove.
+/// not mistaken for a worktree the janitor may remove, and it carries the same
+/// repository key as the folder it archives.
 pub fn review_archive_dir(layout: &Layout, run: &str) -> Option<PathBuf> {
     if !worktree::valid_id(run) {
         return None;
     }
-    Some(
-        layout
-            .root
-            .parent()?
-            .join("archive")
-            .join("reviews")
-            .join(run),
-    )
+    let archive = layout.root.parent()?.join("archive").join("reviews");
+    Some(match layout.repo_key() {
+        Some(key) => archive.join(key).join(run),
+        None => archive.join(run),
+    })
 }
 
 /// True for the branches a run is cut from, which shprd deletes nowhere.

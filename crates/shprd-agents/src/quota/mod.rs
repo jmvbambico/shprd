@@ -212,6 +212,17 @@ impl ProbeContext {
     }
 }
 
+/// A value from a field that is already a percentage (`used_percent`,
+/// `used_percentage`): taken as is, so a reading of `1` is 1 %, not 100 %.
+pub(crate) fn pct_exact(value: &Value) -> Option<f64> {
+    let v = match value {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.parse::<f64>().ok()?,
+        _ => return None,
+    };
+    v.is_finite().then_some(v)
+}
+
 /// Normalize a utilization to 0-100.
 ///
 /// Vendors disagree: `utilization` is a 0-1 fraction, `used_percentage` is
@@ -534,6 +545,7 @@ mod tests {
     fn pct_normalizes_fraction_and_percentage() {
         assert_eq!(pct(&json!(0.5)), Some(50.0));
         assert_eq!(pct(&json!(1.0)), Some(100.0));
+        assert_eq!(pct_exact(&json!(1.0)), Some(1.0));
         assert_eq!(pct(&json!(1.5)), Some(1.5));
         assert_eq!(pct(&json!(87.0)), Some(87.0));
         assert_eq!(pct(&json!("42")), Some(42.0));

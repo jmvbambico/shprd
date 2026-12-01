@@ -72,6 +72,10 @@ struct Rig<'a> {
 }
 
 impl Rig<'_> {
+    /// The folder this repository's review packets live under.
+    fn reviews(&self) -> PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.repo).reviews_root()
+    }
     /// A `shprd` command pointed at this rig and nothing else.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BIN);
@@ -401,12 +405,7 @@ fn review_request(rig: &Rig<'_>, task: &str) {
 
 /// Records the reviewer's empty findings and the engine's verdict on them.
 fn review_verdict(rig: &Rig<'_>, task: &str) {
-    let packet = rig
-        .home
-        .join(".shprd")
-        .join("reviews")
-        .join("r1")
-        .join(format!("{task}-a1"));
+    let packet = rig.reviews().join("r1").join(format!("{task}-a1"));
     std::fs::create_dir_all(&packet).expect("mkdir the packet");
     std::fs::write(packet.join("findings.json"), "[]").expect("write the findings");
     rig.ok(&[

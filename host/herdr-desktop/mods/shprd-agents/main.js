@@ -141,7 +141,15 @@ export default class Agents extends View {
       const task = (this.state?.tasks ?? []).find((entry) => entry.id === row.task);
       openTaskChat({ task: row.task, herdr: herdrSpaceOf(this.state, row.space ?? task?.space, spaces()) }, { card: row.state === "needs_you" });
     } else if (row.space) {
+      // A coordinator's row: show the space and select the coordinator's tab, or
+      // the click does nothing visible — the space may already be shown, and a
+      // picked space with no tab selected shows whatever was selected before
+      // (D13).
       setShared("spaces.picked", row.space);
+      const found = (spaces() ?? []).find((entry) => entry?.id === row.space);
+      // The tab shprd made for a space's coordinator names it (`shprd-coordinator-<space>`).
+      const tab = (found?.tabs ?? []).find((entry) => /(^|\/)shprd-coordinator(-|$)/.test(String(entry?.id ?? "")));
+      if (tab) run("tab.select", { id: tab.id });
     }
     this.cx.notify();
   }

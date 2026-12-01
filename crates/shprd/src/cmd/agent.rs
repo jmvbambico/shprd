@@ -155,7 +155,7 @@ fn spawn_cmd(ctx: &Ctx, args: &SpawnArgs, home: Option<&Path>) -> Result<(), Cli
     // The start lock is held from the cap check to the recorded attempt, so two
     // starts cannot both see a free slot.
     let name = spawn::repo_name(&ctx.root)?;
-    let _lock = crate::cmd::run_lock::lock_start(&env.home, &name, &env.run)?;
+    let _lock = crate::cmd::run_lock::lock_start_in(&env.home, &ctx.root, &name, &env.run)?;
     if let Some(queued) = spawn::queued_for_slot(&env, &ctx.state()?, &args.task) {
         println!("{}", spawn::queue_start(ctx, home, &args.task, queued));
         return Ok(());
@@ -742,6 +742,37 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
                  and proof notes never live in the repository\n\
                  write the artifact under `.shprd/proof/` in the worktree (e.g. \
                  `--proof .shprd/proof/tests.txt`), which git ignores, and pass that path"
+            )));
+        }
+        // Checked here rather than only where the packet is built: a review
+        // that goes ahead without its proof is a review nobody can believe, and
+        // the worker is the one who can still fix it.
+        let meta = std::fs::metadata(&absolute).map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: it cannot be read ({err})\n\
+                 the file has to exist in the worktree when you hand in"
+            ))
+        })?;
+        if meta.is_dir() {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: it is a folder, and a proof is one file"
+            )));
+        }
+        if !shprd_core::event::is_proof_file(proof) {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: a proof is an image or a text file \
+                 (png, jpg, gif, webp, svg, txt, log, md, diff, json), and this is neither\n\
+                 name the artifact with one of those extensions, and never hand in a credential"
+            )));
+        }
+        if meta.len() > shprd_core::event::PROOF_MAX_BYTES {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: it weighs {} and a proof may weigh at \
+                 most {}\n\
+                 downscale the screenshot (a full-window retina one is often 3 to 8 MB) and pass \
+                 the smaller copy — the reviewer reads the copy, never yours",
+                shprd_git::janitor::human_size(meta.len()),
+                shprd_git::janitor::human_size(shprd_core::event::PROOF_MAX_BYTES)
             )));
         }
     }

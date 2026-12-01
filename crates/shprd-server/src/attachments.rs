@@ -29,6 +29,19 @@ pub const MAX_BYTES: u64 = 25 * 1024 * 1024;
 /// The most files one message may attach.
 pub const MAX_FILES: usize = 10;
 
+/// How old a message's attachment folder may be before the sweep takes it.
+///
+/// A copy is the agent's to read for as long as it is working on that message;
+/// a day is far longer than any turn, and the folder is a copy of something the
+/// person still has.
+pub const KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// How many attachment folders one agent's folder may keep, whatever their age.
+///
+/// A message may carry 250 MB, and the live repository held fifteen of these
+/// folders: nothing removed them, so a chat-heavy folder only ever grew (S23).
+pub const KEEP_FOLDERS: usize = 40;
+
 /// Makes each message's folder distinct even within one millisecond.
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -278,6 +291,49 @@ fn sweep_uploads(uploads: &Path) -> Result<(), ApiReject> {
     Ok(())
 }
 
+/// Removes the attachment folders in `cwd` that are old enough to sweep.
+///
+/// Only shprd's own `<cwd>/.shprd/attachments/` is read, and only a folder named
+/// the way [`store`] names one (`<millis>-<sequence>`) is removed: a folder the
+/// person made there is left alone. The name carries when the message arrived,
+/// which no copy, link or touch of the folder can move. The newest
+/// [`KEEP_FOLDERS`] are kept whatever their age, so a busy day of chatting does
+/// not take the message an agent is still reading.
+pub fn sweep(cwd: &Path, now: SystemTime) -> Vec<PathBuf> {
+    let root = cwd.join(DIR);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let now_ms = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let keep_ms = KEEP.as_millis() as u64;
+    let mut folders: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (at, sequence) = name.split_once('-')?;
+            if sequence.parse::<u64>().is_err() || !path.is_dir() {
+                return None;
+            }
+            Some((at.parse::<u64>().ok()?, path))
+        })
+        .collect();
+    folders.sort();
+    // A folder goes when it is old, or when more than [`KEEP_FOLDERS`] newer ones
+    // arrived after it: a busy day of chatting must not grow without bound, and
+    // neither must the message an agent is still reading be taken.
+    let first_kept = folders.len().saturating_sub(KEEP_FOLDERS);
+    folders
+        .into_iter()
+        .enumerate()
+        .filter(|(at, (born, _))| *at < first_kept || now_ms.saturating_sub(*born) > keep_ms)
+        .map(|(_, (_, path))| path)
+        .filter(|path| fs::remove_dir_all(path).is_ok())
+        .collect()
+}
+
 /// Removes the copies of a message that was not sent (the host refused it), so a retry does not
 /// leave the first try's files behind. Each copy sits alone in its message's folder.
 pub fn discard(stored: &[PathBuf]) {
@@ -325,6 +381,37 @@ mod tests {
             upload: None,
             name: name.map(str::to_owned),
         }
+    }
+
+    /// Nothing removed a message's attachment folder, so a chat-heavy folder only
+    /// ever grew. The sweep takes the old ones and keeps the newest.
+    #[test]
+    fn an_old_attachment_folder_is_swept_and_the_newest_are_kept() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let root = dir.path().join(DIR);
+        std::fs::create_dir_all(&root).expect("the attachments folder");
+        let now_ms = 1_700_000_000_000u64;
+        let now = UNIX_EPOCH + std::time::Duration::from_millis(now_ms);
+        let old = now_ms - KEEP.as_millis() as u64 - 60_000;
+        let fresh = now_ms - 1000;
+        for name in [format!("{old}-0"), format!("{fresh}-0")] {
+            let folder = root.join(&name);
+            std::fs::create_dir_all(&folder).expect("a message folder");
+            std::fs::write(folder.join("a.png"), b"x").expect("a file");
+        }
+        // A folder the person made, and one whose name is not shprd's.
+        std::fs::create_dir_all(root.join("mine")).expect("the person's folder");
+        let removed = sweep(dir.path(), now);
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert!(
+            !root.join(format!("{old}-0")).exists(),
+            "the old one is gone"
+        );
+        assert!(
+            root.join(format!("{fresh}-0")).exists(),
+            "the newest is kept"
+        );
+        assert!(root.join("mine").exists(), "a folder the person made stays");
     }
 
     #[test]
