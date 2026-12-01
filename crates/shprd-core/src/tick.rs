@@ -502,6 +502,23 @@ fn step_for(
     // A task already landed is never landed again, whatever its approvals or
     // overrides: `ready_to_land` accepts an accepted failure at any status.
     let landed = matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped);
+    // A passed task whose branch tip is not the commit it was reviewed at never
+    // lands by itself and its worker has exited: say so once, so it does not sit
+    // on the board with nobody told.
+    if !landed
+        && facts.moved.contains(&task.id)
+        && !facts.is_live(&task.id)
+        && task.status == TaskStatus::Passed
+        && rules::ready_to_land(task).is_ok()
+    {
+        if already_told_moved(state, task) {
+            return None;
+        }
+        return Some(Step::NeedsYou {
+            task: task.id.clone(),
+            body: needs_you_body_moved(&task.id),
+        });
+    }
     if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
         let policy = effective_policy(
             input.config.land.policy_for(landing_target),
@@ -620,7 +637,10 @@ fn after_failed_review(
     // last word on the attempt, so the engine does not send it back one pass
     // later behind their back. Shepherdr's rule is the same — a stopped agent
     // reads Needs you and waits (`agents.py:170`, M7a §5).
-    if task.latest_attempt().is_some_and(|attempt| attempt.stopped) {
+    if task
+        .latest_attempt()
+        .is_some_and(|attempt| attempt.stopped && attempt.report.is_none())
+    {
         return None;
     }
     // A landing that clashed with work that landed after the task was cut is
@@ -844,21 +864,30 @@ pub fn awaits_person(policy: MergePolicy, task: &Task, pr: Option<&PrFacts>) -> 
     policy == MergePolicy::Ask && !approval_matches(task, pr)
 }
 
-/// Whether a human's approval was given for the head the landing would push.
+/// The commit a landing would push for `task`: the forge's pull-request head
+/// when it could be asked, else the commit the latest hand-in named.
 ///
-/// An approval names one commit: an approval of an older head says nothing
-/// about the commits now on top of it. The head is the forge's word when it
-/// could be asked, else the commit the hand-in named.
-fn approval_matches(task: &Task, pr: Option<&PrFacts>) -> bool {
-    let Some(approved) = task.approved_head.as_deref() else {
-        return false;
-    };
-    let head = pr.and_then(|pr| pr.head.as_deref()).or_else(|| {
+/// This is the one definition of "the head": the planner, the board's land sort,
+/// the task card's `approved` flag and Accept all read it, so they cannot
+/// disagree about which commit an approval has to name.
+pub fn landing_head<'a>(task: &'a Task, pr_head: Option<&'a str>) -> Option<&'a str> {
+    pr_head.or_else(|| {
         task.latest_attempt()
             .and_then(|attempt| attempt.report.as_ref())
             .and_then(|report| report.commit.as_deref())
-    });
-    head.is_some_and(|head| same_commit(head, approved))
+    })
+}
+
+/// Whether a human's approval was given for the head the landing would push.
+///
+/// An approval names one commit: an approval of an older head says nothing
+/// about the commits now on top of it. The head is [`landing_head`].
+pub fn approval_matches(task: &Task, pr: Option<&PrFacts>) -> bool {
+    let Some(approved) = task.approved_head.as_deref() else {
+        return false;
+    };
+    landing_head(task, pr.and_then(|pr| pr.head.as_deref()))
+        .is_some_and(|head| same_commit(head, approved))
 }
 
 /// Whether two commit ids name the same commit: equal, or one is a prefix of
@@ -889,6 +918,22 @@ fn already_asked(state: &RunState, task: &Task) -> bool {
     state.escalations.iter().any(|escalation| {
         escalation.task.as_deref() == Some(task.id.as_str()) && escalation.body.starts_with(&marker)
     })
+}
+
+/// Whether the person was already told that `task`'s branch moved after review.
+fn already_told_moved(state: &RunState, task: &Task) -> bool {
+    let marker = needs_you_body_moved(&task.id);
+    state.escalations.iter().any(|escalation| {
+        escalation.task.as_deref() == Some(task.id.as_str()) && escalation.body == marker
+    })
+}
+
+/// What a person is told when a passed task's branch is not at the commit that
+/// was reviewed and its worker has exited, so the land is held.
+pub fn needs_you_body_moved(task: &str) -> String {
+    format!(
+        "{task} has new commits after its review and will not land by itself: send it back to its worker or drop it in the Tasks pane"
+    )
 }
 
 /// What every `needs you` message for `task` begins with.
@@ -1978,12 +2023,35 @@ mod tests {
     }
 
     #[test]
+    fn a_passed_task_that_moved_and_exited_raises_one_card() {
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.moved.insert("A".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert!(
+            matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn landing_head_prefers_the_forge_head_over_the_reported_commit() {
+        let state = folded(&ready_log("A"));
+        let task = state.tasks.get("A").unwrap();
+        assert_eq!(landing_head(task, Some("fff")), Some("fff"));
+        assert_eq!(landing_head(task, None), Some("A-commit"));
+    }
+
+    #[test]
     fn a_task_that_committed_after_the_review_and_exited_is_not_landed() {
         let state = folded(&ready_log("A"));
         let mut facts = Facts::default();
         facts.moved.insert("A".to_string());
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
-        assert!(steps.is_empty(), "{steps:?}");
+        assert!(
+            steps.iter().all(|step| !matches!(step, Step::Land { .. })),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -2374,10 +2442,10 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_task_is_not_sent_back_behind_the_persons_back() {
-        // A person's stop is the last word on the attempt: the engine's own
-        // send-back does not run a pass later under it, or the stop would undo
-        // itself (M10 gate bug 1, `agents.py:170`).
+    fn a_stop_after_the_hand_in_does_not_hide_a_failed_review() {
+        // The stop rule is about an attempt stopped before it handed in. A tab
+        // closed after the hand-in must not leave the failed review with no
+        // send-back and no card (audit C12).
         let log = {
             let mut log = review_failed_log("A");
             let task_stopped = EventKind::TaskStopped {
@@ -2399,7 +2467,10 @@ mod tests {
             Some(TaskStatus::Failed)
         );
         let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
-        assert!(steps.is_empty(), "the stop is respected: {steps:?}");
+        assert!(
+            !steps.is_empty(),
+            "the failed review is acted on: {steps:?}"
+        );
     }
 
     #[test]

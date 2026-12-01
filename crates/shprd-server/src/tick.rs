@@ -2823,10 +2823,14 @@ impl Worker {
         let head = git
             .head_sha()
             .map_err(|err| LandFail::at(task, "reading the branch tip", err))?;
+        // The approval names the tip being landed, and the tip is the commit the
+        // hand-in named (a task whose tip moved is held by the planner).
         let approved = found
             .approved_head
             .as_deref()
-            .is_some_and(|a| shprd_core::tick::same_commit(a, &head));
+            .is_some_and(|a| shprd_core::tick::same_commit(a, &head))
+            && shprd_core::tick::landing_head(found, None)
+                .is_none_or(|reviewed| shprd_core::tick::same_commit(reviewed, &head));
         let has_work = attempt
             .report
             .as_ref()

@@ -204,7 +204,22 @@ fn land_task(
     // An approval counts only for the commit it named: a human who approved an
     // older head said nothing about the commits pushed since. A local landing
     // has no pull request, so the approval is read from the task itself.
-    let approved = task.approved_head.as_deref() == Some(head.as_str());
+    let approved = task
+        .approved_head
+        .as_deref()
+        .is_some_and(|approved| shprd_core::tick::same_commit(approved, &head));
+    // The review judged the commit the hand-in named: commits made after it have
+    // not been reviewed, so they do not land by this verb either.
+    if let Some(reviewed) = shprd_core::tick::landing_head(task, None)
+        && !shprd_core::tick::same_commit(reviewed, &head)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {task_id:?} has commits after its review: its branch is at {} but the hand-in named {}; \
+             send it back to its worker for a new hand-in",
+            short(&head),
+            short(reviewed)
+        )));
+    }
     // Whether the branch had work of its own, for the one case git cannot tell
     // a merged branch from one that never moved.
     let has_work = attempt

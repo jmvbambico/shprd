@@ -446,6 +446,17 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     }
     let number = found.pr.as_ref().map(|pr| pr.number).unwrap_or(0);
     let head = head_of(ctx.repo, found)?;
+    // What a person approves is what a reviewer saw: a tip that is not the
+    // reviewed commit holds commits nobody has looked at.
+    if let Some(reviewed) = shprd_core::tick::landing_head(found, None)
+        && !shprd_core::tick::same_commit(reviewed, &head)
+    {
+        return Err(ApiReject::refused(format!(
+            "{task}'s branch has commits after its review ({} reviewed, {} now): it has to be handed in again before it can be accepted",
+            &reviewed[..reviewed.len().min(7)],
+            &head[..head.len().min(7)]
+        )));
+    }
     let kind = EventKind::TaskApproved {
         task: task.to_string(),
         number,
