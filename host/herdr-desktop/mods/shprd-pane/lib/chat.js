@@ -396,6 +396,7 @@ export const WORDS = {
   showLess: "Show less",
   emptyTitle: "No messages yet",
   emptyTask: "The agent's conversation shows here as it writes it.",
+  lostTask: "This tab lost its task. Open the task from the board again.",
   emptyCoordinator: "The coordinator plans the work and keeps you posted.",
   coordinatorDown:
     "shprd's coordinator isn't running, so a message has nowhere to go. shprd tries to start it again; nothing is sent to any other assistant.",
@@ -553,10 +554,11 @@ export function firstCard(rows) {
  * to the orchestrator. `named` is the task a caller found the tab to be, when it
  * found one.
  */
-export function spaceOf({ props = {}, thread = null, named = null } = {}) {
+export function spaceOf({ props = {}, thread = null, named = null, lost = false } = {}) {
   if (props?.space) return String(props.space);
   if (props?.thread) return thread?.task ? String(thread.task) : null;
   if (named) return String(named);
+  if (lost) return null;
   return COORDINATOR;
 }
 
@@ -573,8 +575,14 @@ export function spaceOfTab(tabId, list = []) {
   return task ?? null;
 }
 
-/** The words an empty chat shows, by the space it is for. */
-export function emptyWords(space) {
+/** Whether a tab's name is a task id (`SHP-12`). */
+export function looksLikeTask(name) {
+  return /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(String(name ?? "").trim());
+}
+
+/** The words an empty chat shows, by the space it is for (`lost`: a tab that lost its task). */
+export function emptyWords(space, lost = false) {
+  if (lost) return WORDS.lostTask;
   return space === COORDINATOR ? WORDS.emptyCoordinator : WORDS.emptyTask;
 }
 

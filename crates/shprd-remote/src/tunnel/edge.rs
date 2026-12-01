@@ -123,9 +123,10 @@ pub fn client_address(
 pub fn rate_limit_key(ip: IpAddr) -> IpAddr {
     match ip {
         // An IPv4-mapped address is an IPv4 visitor: key it as that address.
-        IpAddr::V6(full) if full.to_ipv4_mapped().is_some() => {
-            IpAddr::V4(full.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED))
-        }
+        IpAddr::V6(full) if full.to_ipv4_mapped().is_some() => IpAddr::V4(
+            full.to_ipv4_mapped()
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+        ),
         IpAddr::V6(full) if full.segments()[0..4] != [0, 0, 0, 0] => {
             let [a, b, c, d, ..] = full.segments();
             IpAddr::V6(std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
@@ -169,7 +170,10 @@ mod tests {
     fn an_ipv4_mapped_address_is_keyed_by_its_ipv4_address() {
         let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
         let other: IpAddr = "::ffff:203.0.113.8".parse().unwrap();
-        assert_eq!(rate_limit_key(mapped), "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            rate_limit_key(mapped),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
         assert_ne!(rate_limit_key(mapped), rate_limit_key(other));
     }
 
