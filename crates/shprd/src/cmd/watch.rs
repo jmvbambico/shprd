@@ -2088,6 +2088,7 @@ project_dirs = []
     fn pane_of_tab(mux: &FakeMux, scratch: &Scratch, tab: &str) -> PaneId {
         let _ = scratch;
         spawn::all_handles(mux)
+            .unwrap_or_default()
             .into_iter()
             .find(|listed| listed.id.as_str() == tab)
             .unwrap_or_else(|| panic!("no tab {tab}"))

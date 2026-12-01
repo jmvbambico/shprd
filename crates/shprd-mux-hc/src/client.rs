@@ -385,8 +385,10 @@ struct Link {
 /// How many calls in a row may time out before the link is buried.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 
-/// The assumed gap between herdr-core heartbeats on the event channel.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// The gap between herdr-core heartbeats on the event channel. Checked against
+/// herdr-core itself: its `terminals.subscribe` method text says "`heartbeat`
+/// every 15 s" (the core's `HC_HEARTBEAT_MS` can only change it for tests).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Silence of this long (three heartbeat intervals) buries the link.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3 * HEARTBEAT_INTERVAL.as_secs());

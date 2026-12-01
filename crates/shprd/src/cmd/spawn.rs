@@ -608,7 +608,11 @@ fn adopt_live_worker(
     let record = tab_path(&env.briefs_dir, &env.run, &task.id, attempt);
     let recorded = std::fs::read_to_string(&record).ok();
     let title = worker_title(&pick.agent, &task.id);
-    let tabs = all_handles(mux);
+    let tabs = all_handles(mux).map_err(|err| {
+        CliError::other(
+            anyhow!(err).context("the host could not be asked for the task's tab; try again"),
+        )
+    })?;
     let found = tabs
         .iter()
         .find(|tab| match recorded.as_deref().map(str::trim) {
@@ -2736,7 +2740,7 @@ pub(crate) fn task_pane(
     })?;
     // A host that cannot be asked is not a host that has no such tab: the
     // caller is told the host did not answer, not that the worker is gone.
-    let handles = try_all_handles(mux).map_err(|err| {
+    let handles = all_handles(mux).map_err(|err| {
         CliError::other(anyhow!(err).context(format!(
             "the host could not be asked for task {task:?}'s tab; try again"
         )))
@@ -2754,32 +2758,10 @@ pub(crate) fn task_pane(
 /// This is the one lookup the prompt, the chat, the watchdog, a hand-off and the
 /// live set share: a host with headless agents lists them by label, a host that
 /// keeps tabs lists the tabs of each space, and a caller never has to know which
-/// one it is holding. A host that cannot be asked answers fewer handles, which
-/// every caller reads as "not there" (the safe direction).
-pub(crate) fn all_handles(mux: &dyn Host) -> Vec<shprd_mux::Tab> {
-    // A circuit breaker: the first host error ends the lookup, and what was
-    // read so far is answered. Callers that must tell "not there" from "could
-    // not ask" use [`try_all_handles`].
-    let mut handles: Vec<shprd_mux::Tab> = Vec::new();
-    let spaces = mux.list_spaces().unwrap_or_default();
-    for space in &spaces {
-        match mux.list_tabs(&space.id) {
-            Ok(tabs) => handles.extend(tabs),
-            Err(_) => return handles,
-        }
-    }
-    handles.extend(
-        mux.list_agents()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|agent| agent.tab),
-    );
-    handles
-}
-
-/// [`all_handles`] that says so when the host could not be asked: the first
-/// host error ends the lookup and is returned, never read as "no tabs".
-pub(crate) fn try_all_handles(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, shprd_mux::MuxError> {
+/// one it is holding. A host that cannot be asked is an error, never "no
+/// tabs": the first host error ends the lookup and is returned, so a caller
+/// can say "could not ask" instead of "not there".
+pub(crate) fn all_handles(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, shprd_mux::MuxError> {
     let mut handles: Vec<shprd_mux::Tab> = Vec::new();
     let spaces = match mux.list_spaces() {
         Ok(spaces) => spaces,
@@ -4102,7 +4084,11 @@ fn agent_states(
     let Some(run) = state.run.as_ref() else {
         return (live, idle);
     };
-    let tabs = all_handles(mux);
+    // A host that cannot be asked reads as nothing live here; the quiet
+    // baseline in news keeps that from looking like a stall.
+    let Ok(tabs) = all_handles(mux) else {
+        return (live, idle);
+    };
     let briefs = home.join(".shprd").join("briefs");
     for (id, task) in &state.tasks {
         // A task that cannot have an agent at work is not asked about: a long
@@ -4643,12 +4629,16 @@ project_dirs = []
         let env = scratch.spawn_env(&ctx);
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
         assert!(state.tasks["T1"].attempts.is_empty());
-        let windows = all_handles(&mux).len();
+        let windows = all_handles(&mux).unwrap_or_default().len();
 
         let report = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
 
         assert_eq!(report.attempt, 1);
-        assert_eq!(all_handles(&mux).len(), windows, "a second window opened");
+        assert_eq!(
+            all_handles(&mux).unwrap_or_default().len(),
+            windows,
+            "a second window opened"
+        );
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(
             state.tasks["T1"].attempts.len(),
@@ -4698,6 +4688,7 @@ project_dirs = []
         let report = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         // The agent is headless: found by the host's own listing.
         let pane = all_handles(&mux)
+            .unwrap_or_default()
             .into_iter()
             .find(|tab| tab.title == report.tab)
             .map(|tab| tab.root_pane)
@@ -6195,7 +6186,7 @@ project_dirs = []
         let tab_id = std::fs::read_to_string(&recorded).unwrap_or_default();
         let space = agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = all_handles(&mux);
+        let tabs = all_handles(&mux).unwrap_or_default();
         assert!(
             tabs.iter().any(|tab| tab.id.as_str() == tab_id),
             "{tab_id:?} names no tab in the task's space {tabs:?}"
@@ -7391,7 +7382,7 @@ project_dirs = []
         // refuses the program never leaves a tab behind.
         let space = agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = all_handles(&mux);
+        let tabs = all_handles(&mux).unwrap_or_default();
         assert!(tabs.is_empty(), "the tab it opened survived: {tabs:?}");
         assert!(
             !mux.calls()
