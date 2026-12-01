@@ -22,6 +22,7 @@ import {
   appMenu,
   firstPickable,
   isCoordinator,
+  reservedTabName,
   menuHeight,
   newMenu,
   paneMenu,
@@ -217,9 +218,15 @@ test("↑ and ↓ step over headings, notes, separators and dimmed rows, and wra
 });
 
 test("the coordinator's tab menu adds Edit instructions… and Switch agent, and no Rename", () => {
-  assert.equal(isCoordinator({ name: "coordinator" }), true);
+  // Keyed on the tab's id: the service titles the tab with the role's name.
+  assert.equal(isCoordinator({ id: "w1/shprd-coordinator-abc", name: "Orchestrator" }), true);
+  assert.equal(isCoordinator({ id: "tb9", name: "coordinator" }), false);
   assert.equal(isCoordinator({ name: "claude·T1" }), false);
-  const rows = tabMenu({ id: "tb1", coordinator: true, renamable: renamable({ name: "coordinator" }) });
+  assert.equal(reservedTabName("Coordinator"), true);
+  assert.equal(reservedTabName("SHP-12"), true);
+  assert.equal(reservedTabName("claude·SHP-12"), true);
+  assert.equal(reservedTabName("scratch"), false);
+  const rows = tabMenu({ id: "tb1", coordinator: true, renamable: renamable({ id: "w1/shprd-coordinator-abc" }) });
   assert.deepEqual(words(rows), ["Edit instructions…", "Switch agent", "—", "Close tab"]);
   assert.equal(rows.find((row) => row.id === "switch-agent").hint, "›");
   // A person's own tab keeps Rename and has neither coordinator row.
@@ -229,7 +236,7 @@ test("the coordinator's tab menu adds Edit instructions… and Switch agent, and
 test("a tab shprd titled is not renamed, so shprd can still find it", () => {
   assert.equal(renamable({ name: "claude·T1" }), false);
   assert.equal(renamable({ name: "claude·T1·review" }), false);
-  assert.equal(renamable({ name: "coordinator" }), false);
+  assert.equal(renamable({ id: "x/shprd-coordinator-1", name: "Orchestrator" }), false);
   assert.equal(renamable({ name: "zsh" }), true);
   assert.equal(renamable({ name: "1" }), true);
 });

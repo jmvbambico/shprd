@@ -99,9 +99,11 @@ export default class NewMenu extends View {
    * where the service put it, and the bar selects it once the answer names it.
    */
   choose(index) {
-    const row = this.rows()[index];
+    const row = (this.drawn ?? this.rows())[index];
     if (!row || row.heading || row.note || row.disabled) return;
-    closeOverlay(props()?.overlay);
+    // An agent start keeps the popup up until the service answers, so a refusal
+    // is drawn under the rows and never lost with a closed window.
+    if (!(row.action === "agent" && row.program)) closeOverlay(props()?.overlay);
     if (row.command) {
       const space = spaces().find((entry) => entry.active)?.id;
       run(row.command.name, { ...(row.command.args ?? {}), ...(space ? { space } : {}) });
@@ -140,6 +142,8 @@ export default class NewMenu extends View {
       const opened = await this.client.openAgent(program, shown);
       this.failure = null;
       if (opened?.tab) run("tab.select", { id: opened.tab });
+      closeOverlay(props()?.overlay);
+      return;
     } catch (err) {
       this.failure = reason(err);
       this.cx?.notify?.();
@@ -149,6 +153,7 @@ export default class NewMenu extends View {
   render() {
     const t = theme();
     const list = this.rows();
+    this.drawn = list;
     return v_flex()
       .id("new-menu")
       .track_focus(this.handle)
@@ -166,7 +171,6 @@ export default class NewMenu extends View {
           const choices = agentChoices(this.roster?.programs ?? []);
           const program = choices[typed];
           if (program?.installed) {
-            closeOverlay(props()?.overlay);
             this.start(program.id);
           }
           return;

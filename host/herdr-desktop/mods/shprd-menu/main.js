@@ -152,7 +152,9 @@ export default class Menu extends View {
    * list (`shprd-keybinds`, Shepherdr's wording).
    */
   choose(index) {
-    const row = this.rows()[index];
+    // The row the person saw, not the one that now sits at that index: the list
+    // is recomputed from live state, and a tab that went away shifts it.
+    const row = (this.drawn ?? this.rows())[index];
     if (!row || row.sep || row.heading || row.note || row.disabled) return;
     // The two rows that move within the popup: they close nothing.
     if (row.id === "switch-agent") {
@@ -173,7 +175,7 @@ export default class Menu extends View {
       this.switchTo(row.program);
       return;
     }
-    closeOverlay(props()?.overlay);
+    if (row.id !== "restart") closeOverlay(props()?.overlay);
     // The Tasks panel's popups hand the pick back through a shared request the
     // panel takes (its commands do not exist while it is not the shown child).
     if (row.pick) {
@@ -210,7 +212,10 @@ export default class Menu extends View {
     if (row.id === "restart") {
       const found = this.tab();
       const task = parseTabName(found?.tab?.name).task;
+      // The popup stays up while the retry is sent: a refusal is drawn under
+      // the rows, where it can be read, and the popup closes on success.
       if (task) this.restart(task);
+      else closeOverlay(props()?.overlay);
       return;
     }
     if (row.id === "new-space") {
@@ -295,6 +300,8 @@ export default class Menu extends View {
       // (`task.retry`), exactly as `shprd-tasks` and the Accept card send it.
       await this.client.action({ kind: "task.retry", task });
       this.failure = null;
+      closeOverlay(props()?.overlay);
+      return;
     } catch (err) {
       this.failure = reason(err);
     }
@@ -304,6 +311,7 @@ export default class Menu extends View {
   render() {
     const t = theme();
     const list = this.rows();
+    this.drawn = list;
     return v_flex()
       .id("menu")
       .track_focus(this.handle)
