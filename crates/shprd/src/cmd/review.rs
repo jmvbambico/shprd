@@ -2269,7 +2269,7 @@ fn switch_exhausted_in(
         // A review that already has its stuck card is still waited on: its
         // verdict is collected from the reviewer's record whatever its pane
         // says, and the gate it records closes the card.
-        if shprd_core::review::stuck_card_open(&state, &task)
+        if shprd_core::review::stuck_card_open(state, &task)
             && let Some(program) = env
                 .spawn
                 .programs
@@ -2277,8 +2277,8 @@ fn switch_exhausted_in(
                 .find(|program| program.spec.id == reviewer)
         {
             let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
-            if let Some(text) = last_reviewer_text(&env, &program.spec, &dir)
-                && collect_verdict(&env, &task, attempt, &text)
+            if let Some(text) = last_reviewer_text(env, &program.spec, &dir)
+                && collect_verdict(env, &task, attempt, &text)
             {
                 continue;
             }
@@ -2296,7 +2296,7 @@ fn switch_exhausted_in(
             // Only a host that answered without the tab says the reviewer is
             // gone; one that failed to answer says nothing.
             Ok(None) => {
-                if let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, true) {
+                if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, true) {
                     out.push(ended);
                 }
                 continue;
@@ -2323,7 +2323,7 @@ fn switch_exhausted_in(
             if matches!(
                 agent_state,
                 shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
-            ) && let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, false)
+            ) && let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false)
             {
                 out.push(ended);
             }
