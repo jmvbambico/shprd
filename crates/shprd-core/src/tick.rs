@@ -955,11 +955,20 @@ fn already_asked(state: &RunState, task: &Task) -> bool {
     })
 }
 
-/// Whether the person was already told that `task`'s branch moved after review.
+/// Whether the person was already told that `task`'s branch moved after its
+/// latest review: a card raised about an earlier review does not count, so a
+/// later attempt that moves again is told again.
 fn already_told_moved(state: &RunState, task: &Task) -> bool {
     let marker = needs_you_body_moved(&task.id);
+    let since = task
+        .latest_attempt()
+        .and_then(|attempt| attempt.reviews.last())
+        .map(|request| request.seq)
+        .unwrap_or(0);
     state.escalations.iter().any(|escalation| {
-        escalation.task.as_deref() == Some(task.id.as_str()) && escalation.body == marker
+        escalation.task.as_deref() == Some(task.id.as_str())
+            && escalation.body == marker
+            && escalation.seq > since
     })
 }
 
@@ -2084,6 +2093,11 @@ mod tests {
             matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
             "{steps:?}"
         );
+        // Told once: the card on the log after this review is not raised again.
+        let mut log = ready_log("A");
+        log.push(escalated(7, "A", &needs_you_body_moved("A")));
+        let steps = plan_for(&folded(&log), &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
     }
 
     /// [`ready_log`] whose review request names the commit its diff ended at.
