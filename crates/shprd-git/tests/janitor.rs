@@ -741,7 +741,10 @@ fn keeps_the_build_output_of_a_task_that_only_reported() {
     let mut events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
     events.retain(|e| !matches!(e.kind, EventKind::Integrated { .. }));
     let state = fold(&events);
-    assert_eq!(state.tasks["T1"].status, shprd_core::state::TaskStatus::Passed);
+    assert_eq!(
+        state.tasks["T1"].status,
+        shprd_core::state::TaskStatus::Passed
+    );
     let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
     assert!(
         !actions

@@ -368,9 +368,7 @@ fn two_writers_at_once_never_lose_a_setting_silently() {
         .map(|(key, value)| {
             let loaded = loaded.clone();
             let path_home = home.path().to_path_buf();
-            std::thread::spawn(move || {
-                loaded.write(&path_home, &Scope::You, &key, value, None)
-            })
+            std::thread::spawn(move || loaded.write(&path_home, &Scope::You, &key, value, None))
         })
         .collect();
     let results: Vec<_> = handles

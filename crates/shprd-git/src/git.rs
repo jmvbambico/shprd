@@ -130,7 +130,10 @@ impl Git {
             .run(&["show-ref", "--heads", &wanted])
             .unwrap_or_default()
             .lines()
-            .any(|line| line.split_once(' ').is_some_and(|(_, name)| name.trim() == wanted)))
+            .any(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(_, name)| name.trim() == wanted)
+            }))
     }
 
     /// Resolves `rev` to a commit id.
