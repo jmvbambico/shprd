@@ -644,11 +644,16 @@ export function sweepTaskTabs(state, { startup = false } = {}) {
   // and was never pruned (D22): a key whose tab the window no longer has, or
   // whose task left the board, is history.
   const remembered = shared(TASK_TABS_KEY) ?? {};
-  const alive = new Set(allTabs().map((tab) => tab?.id));
+  const tabsNow = allTabs();
+  const alive = new Set(tabsNow.map((tab) => tab?.id));
+  const spaceOf = new Map(tabsNow.map((tab) => [tab?.id, tab?.space]));
   const onBoard = new Set((state?.tasks ?? []).map((task) => task?.id));
+  // A task that is not on this board is history only when its tab is this
+  // board's own (or gone): another repository's tab is its board's to judge (D1).
   const kept = Object.fromEntries(
     Object.entries(remembered).filter(
-      ([task, tab]) => onBoard.has(task) && (tab === "" || alive.has(tab)),
+      ([task, tab]) =>
+        (tab === "" || alive.has(tab)) && (onBoard.has(task) || (tab !== "" && !own(spaceOf.get(tab)))),
     ),
   );
   if (Object.keys(kept).length !== Object.keys(remembered).length) setShared(TASK_TABS_KEY, kept);
