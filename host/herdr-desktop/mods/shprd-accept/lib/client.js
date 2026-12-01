@@ -403,6 +403,8 @@ export function remember(owner, client, board) {
     return;
   }
   owner.cache.set(client?.folder ?? null, board);
+  owner.readAt = Date.now();
+  owner.holding = null;
   if (owner.cache.key(client?.folder ?? null) === owner.cache.key()) {
     owner.shownKey = owner.cache.key();
     owner.state = owner.cache.get();
@@ -538,6 +540,82 @@ export function downNotice(folder = activeFolder()) {
   return "The shprd service is not up yet";
 }
 
+/** How long a board read stays drawn while the service is being replaced (D23). */
+export const HOLD_MS = 60_000;
+
+/** Whether `err` is "nothing answered" (a slow read, a restart) and not the service refusing. */
+export function isMiss(err) {
+  return err instanceof ServiceError && err.code === "no-answer";
+}
+
+/**
+ * Whether a panel may keep drawing the board it has: the service is up or being
+ * reconnected (the footer says so under [`SERVICE_STATUS`] as `up`, `reconnecting` or `starting`), and what was read is
+ * younger than [`HOLD_MS`]. `owner.state` is the shown board, `owner.readAt` when it was read.
+ */
+export function canHold(owner) {
+  if (!owner.state) return false;
+  const phase = shared(SERVICE_STATUS)?.phase;
+  // "starting" is the footer's word for a restart in flight; the status bar calls it reconnecting too.
+  if (phase !== "up" && phase !== "reconnecting" && phase !== "starting") return false;
+  return Date.now() - (owner.readAt ?? 0) < HOLD_MS;
+}
+
+/**
+ * What a panel does when a read misses (D2, D23): a slow read or a restart keeps its
+ * client (`attach` already notices a new service by its id) and keeps drawing the
+ * cached board under one quiet line, `owner.holding`; any other failure is `owner.failure`.
+ * Returns true when the miss was held.
+ */
+export function onReadError(owner, err) {
+  owner.holding = null;
+  if (isMiss(err)) {
+    // The client stays: `attach` reads `service.json` before the next read and swaps it
+    // when the service is a new one.
+    if (canHold(owner)) {
+      owner.holding = "Reconnecting…";
+      owner.failure = null;
+      return true;
+    }
+    owner.failure = reason(err);
+    return false;
+  }
+  owner.client = null;
+  owner.failure = reason(err);
+  return false;
+}
+
+/**
+ * When no service answers at all: keeps the cached board under a quiet line while it may
+ * ([`canHold`]) and returns true; else the caller throws the board away.
+ */
+export function onNoService(owner) {
+  owner.client = null;
+  if (!canHold(owner)) {
+    owner.holding = null;
+    return false;
+  }
+  owner.holding = "Reconnecting…";
+  owner.failure = null;
+  return true;
+}
+
+/**
+ * The client a verb sends with (D2): the panel's own, or one found now. A press while the
+ * panel has no client looks for the service instead of doing nothing; null when none is up.
+ */
+export async function ensureClient(owner) {
+  if (owner.client) return owner.client;
+  const cx = owner.cx;
+  try {
+    const next = await attach(null, cx ? { wait: (ms) => cx.sleep(ms) } : {});
+    if (next.client) owner.client = next.client;
+  } catch {
+    // Said by the caller as the notice below.
+  }
+  return owner.client ?? null;
+}
+
 /**
  * Reads the bearer token, or null when there is none.
  *
@@ -586,6 +664,22 @@ function guard(work, wait, ms) {
   return Promise.race([settled, deadline.promise.then(() => null)])
     .catch(() => null)
     .finally(() => deadline.cancel());
+}
+
+/** What a write that ran out of time says: the outcome is unknown, so the row is looked at first. */
+export const WRITE_UNKNOWN = "shprd did not answer; check the row before pressing again";
+
+/** `call`, or a [`noAnswer`] with [`WRITE_UNKNOWN`] once `wait(ms)` resolves first; a rejection passes through. */
+async function boundedWrite(call, wait, ms) {
+  const deadline = after(wait, ms);
+  call.catch(() => {});
+  try {
+    const won = await Promise.race([call.then((value) => ({ value })), deadline.promise.then(() => null)]);
+    if (won === null) throw noAnswer(WRITE_UNKNOWN);
+    return won.value;
+  } finally {
+    deadline.cancel();
+  }
 }
 
 /** How long the shared clock sleeps at most, so a nearer deadline is met late by this much. */
@@ -868,9 +962,11 @@ export class Client {
       }
       return parsed;
     })();
-    // A write is never given up on by the client: the person pressed a button and
-    // has to hear what happened, so it waits for the service's own answer.
-    if (write || !this.wait) return call;
+    if (!this.wait) return call;
+    // A write is bounded too (D3): a POST a dying service accepted and never answered would
+    // freeze the control that sent it. Its refusal is kept (a rejection is the service
+    // talking); only a wait that ran out is a [`noAnswer`], and the outcome is then unknown.
+    if (write) return boundedWrite(call, this.wait, WRITE_WAIT);
     const bounded = guard(call, this.wait, wait);
     return strict ? answered(bounded) : bounded;
   }
