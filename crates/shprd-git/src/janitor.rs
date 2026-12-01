@@ -549,15 +549,15 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                     });
                     continue;
                 }
-                // Untracked files and build output are spent, so the removal is
-                // forced past them. A tracked change is not: it exists nowhere
-                // else (the archive ref holds commits only), so a worktree that
-                // is not spent keeps it and the step reports why.
-                match tracked_dirty(path) {
+                // Ignored build output is spent, so the removal is forced past
+                // it. A tracked change or a new untracked file is not: it exists
+                // nowhere else (the archive ref holds commits only), so a
+                // worktree that is not spent keeps it and the step reports why.
+                match has_uncommitted(path) {
                     Ok(true) if !*spent => {
                         kept_tasks.push(task.clone());
                         Err(format!(
-                            "{}: kept, it has uncommitted changes to tracked files",
+                            "{}: kept, it has uncommitted changes or untracked files",
                             path.display()
                         ))
                     }
@@ -581,10 +581,10 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                 }
             }
             Action::RemovePastWorktree { path } => {
-                // Not forced past tracked changes: a worktree that became dirty
-                // since the scan is refused. Untracked files and build output
-                // are spent, so the removal itself is forced.
-                match tracked_dirty(path) {
+                // Not forced past uncommitted work: a worktree that became dirty
+                // (tracked change or untracked file) since the scan is refused.
+                // Ignored build output is spent, so the removal itself is forced.
+                match has_uncommitted(path) {
                     Ok(false) => worktree::remove_worktree_only(repo, layout, path, true)
                         .map(|()| action.events())
                         .map_err(|err| err.to_string()),
@@ -681,7 +681,7 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
     }
     past.sort();
     for path in &past {
-        match tracked_dirty(path) {
+        match has_uncommitted(path) {
             Ok(false) => actions.push(Action::RemovePastWorktree { path: path.clone() }),
             _ => actions.push(Action::KeepDirtyWorktree { path: path.clone() }),
         }
@@ -736,9 +736,10 @@ pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
         .sum()
 }
 
-/// True when the worktree at `path` has an uncommitted change to a tracked file.
+/// True when the worktree at `path` has an uncommitted change or an untracked
+/// (not ignored) file.
 /// A folder that is gone has none.
-fn tracked_dirty(path: &Path) -> Result<bool, String> {
+fn has_uncommitted(path: &Path) -> Result<bool, String> {
     // No usable `.git`: a removal that stopped half-way (the gitfile is left
     // pointing at an admin folder git already deleted), or a folder git never
     // owned. Git cannot say what it holds, and nothing tracked is left to lose.
@@ -754,7 +755,7 @@ fn tracked_dirty(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     Git::new(path)
-        .run(&["status", "--porcelain", "--untracked-files=no"])
+        .run(&["status", "--porcelain", "--untracked-files=normal"])
         .map(|out| !out.is_empty())
         .map_err(|err| err.to_string())
 }

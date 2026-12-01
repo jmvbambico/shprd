@@ -666,8 +666,26 @@ fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
     let tracked = support::git_in(&dirty.path, &["ls-files"]);
     let first = tracked.lines().next().unwrap_or("README.md").to_string();
     std::fs::write(dirty.path.join(&first), "changed\n").unwrap_or_else(|e| panic!("{e}"));
-    // Spent untracked output in the clean one does not block removal.
+    // Ignored build output in the clean one does not block removal.
+    let exclude = std::path::Path::new(
+        &support::git_in(&clean.path, &["rev-parse", "--git-path", "info/exclude"])
+            .trim()
+            .to_string(),
+    )
+    .to_path_buf();
+    let exclude = if exclude.is_absolute() {
+        exclude
+    } else {
+        clean.path.join(exclude)
+    };
+    if let Some(dir) = exclude.parent() {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+    }
+    std::fs::write(&exclude, "junk.txt\n").unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(clean.path.join("junk.txt"), "x").unwrap_or_else(|e| panic!("{e}"));
+    // A brand-new untracked file is uncommitted work: the worktree is kept.
+    let fresh = create_in(&repo, "old", "T4");
+    std::fs::write(fresh.path.join("new.txt"), "work").unwrap_or_else(|e| panic!("{e}"));
 
     let events = integrated_run("cur", "T3", &current.branch, &current.path, 1_000);
     let state = fold(&events);
@@ -685,6 +703,12 @@ fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
         "{actions:?}"
     );
     assert!(
+        actions.contains(&Action::KeepDirtyWorktree {
+            path: fresh.path.clone()
+        }),
+        "{actions:?}"
+    );
+    assert!(
         !actions
             .iter()
             .any(|a| matches!(a, Action::RemovePastWorktree { path } if *path == current.path)),
@@ -696,6 +720,10 @@ fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
     }
     assert!(!clean.path.exists());
     assert!(dirty.path.exists(), "a dirty worktree is never removed");
+    assert!(
+        fresh.path.join("new.txt").exists(),
+        "untracked work survives"
+    );
     assert!(current.path.exists());
     assert!(
         !repo.git(&["branch", "--list", &clean.branch]).is_empty(),
