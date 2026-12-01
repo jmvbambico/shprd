@@ -518,7 +518,11 @@ pub fn land(
         // the forge) already merged this very commit: adopt it, open nothing.
         return Ok(Landed::AlreadyMerged { pr: Some(pr), head });
     }
-    push(git, landing.branch)?;
+    if push(git, landing.branch)? {
+        // The branch moved: what the forge remembered about its pull request
+        // (a status at the old tip) is stale and would read as `HeadMoved`.
+        forge.invalidate(landing.branch);
+    }
     let pr = open_or_refresh(forge, landing)?;
     let status = forge.status(pr.number)?;
     if status.merged {
@@ -990,7 +994,7 @@ fn base_revision(git: &Git, base: &str) -> String {
 /// the remote's own hooks. The push itself may rewrite a branch whose attempt
 /// was replaced, so it is a lease: another writer's commits are never
 /// overwritten silently.
-fn push(git: &Git, branch: &str) -> Result<(), GitError> {
+fn push(git: &Git, branch: &str) -> Result<bool, GitError> {
     let head = git.head_sha()?;
     let remote = remote_of(git).unwrap_or_else(|| DEFAULT_REMOTE.to_string());
     let there = git
@@ -1003,7 +1007,7 @@ fn push(git: &Git, branch: &str) -> Result<(), GitError> {
         })
         .unwrap_or(false);
     if there {
-        return Ok(());
+        return Ok(false);
     }
     git.run(&[
         "push",
@@ -1012,7 +1016,7 @@ fn push(git: &Git, branch: &str) -> Result<(), GitError> {
         &remote,
         branch,
     ])
-    .map(|_| ())
+    .map(|_| true)
 }
 
 /// The task's open pull request, with its body refreshed, or a new one.

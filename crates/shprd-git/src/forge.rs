@@ -115,6 +115,11 @@ pub trait Forge {
         Ok(None)
     }
 
+    /// Tells the forge the branch `head` was just pushed, so anything it
+    /// remembers about that branch's pull request is stale. A forge that
+    /// remembers nothing ignores it.
+    fn invalidate(&self, _head: &str) {}
+
     /// When the forge's rate limit resets, in seconds since the Unix epoch, for
     /// a forge that can say. `None` when it does not know.
     fn rate_limit_reset(&self) -> Option<u64> {
