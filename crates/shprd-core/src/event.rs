@@ -666,6 +666,12 @@ pub enum EventKind {
         /// instead". Empty for an ordinary review.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The commit the reviewer's diff ends at: the branch was resolved to
+        /// this commit once and the packet's diff was taken up to it, so a
+        /// landing can tell a review of this work from one of an older head.
+        /// Absent on requests recorded before it was kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
     },
     /// Review is off for this repository, so a hand-in that passed its own
     /// checks passes on them alone.
@@ -1244,6 +1250,7 @@ mod tests {
                 reviewer: "codex".to_string(),
                 degraded: true,
                 note: None,
+                head: None,
             },
             EventKind::Dry {
                 agent: "codex".to_string(),

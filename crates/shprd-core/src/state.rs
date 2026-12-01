@@ -459,9 +459,10 @@ pub struct ReviewRequest {
     /// Why this reviewer and not the first choice, when the engine moved the
     /// review on (out of quota); shown on the task's card.
     pub note: Option<String>,
-    /// The commit the attempt's hand-in named when the review was requested:
-    /// the commit the reviewer was asked about, so a landing can tell a review
-    /// of this work from a review of an older head.
+    /// The commit the reviewer's diff ended at (the request's own `head`), or,
+    /// for a request recorded before that was kept, the commit the hand-in
+    /// named. [`crate::rules::may_land`] compares it with the commit a landing
+    /// would push.
     pub head: Option<String>,
     /// The `seq` of the event that recorded this request.
     ///
@@ -891,6 +892,7 @@ impl RunState {
                 reviewer,
                 degraded,
                 note,
+                head,
                 ..
             } => {
                 // A review dispatch never moves the task on: it stays Reported
@@ -898,10 +900,16 @@ impl RunState {
                 if let Some(entry) = self.tasks.get_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
-                    let head = current
-                        .report
-                        .as_ref()
-                        .and_then(|report| report.commit.clone());
+                    // The commit the reviewer's diff ended at. A request
+                    // recorded before that was kept reviewed the branch as it
+                    // was handed in, so the hand-in's commit stands for it; it
+                    // is still compared with the live tip before anything lands.
+                    let head = head.clone().or_else(|| {
+                        current
+                            .report
+                            .as_ref()
+                            .and_then(|report| report.commit.clone())
+                    });
                     current.reviews.push(ReviewRequest {
                         reviewer: reviewer.clone(),
                         degraded: *degraded,
