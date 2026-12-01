@@ -25,6 +25,8 @@ import type {
   ChatSendDto,
   ChatSendReply,
   ClientMessage,
+  LoginReply,
+  LoginRequest,
   GraphDto,
   NewTaskDto,
   PromptDto,
@@ -32,6 +34,7 @@ import type {
   PromptPutDto,
   LogoutReply,
   RosterDto,
+  SessionDto,
   SessionListDto,
   SettingsDto,
   SettingsPutDto,
@@ -47,39 +50,6 @@ import type {
 
 /** The header every write carries; the service refuses one without it. */
 export const WRITE_HEADER = "x-shprd";
-
-/**
- * The login contract this app codes against.
- *
- * `POST /api/login` and `GET /api/session` are built by M11.1 in `shprd-remote`.
- * Until its DTOs are generated into `web/src/gen/`, these three shapes are the
- * contract as this task was given it; they are structural, so a client can keep
- * them when the generated types land.
- */
-
-/** What `GET /api/session` answers when a session is live. */
-export interface SessionInfo {
-  /** When the password must be entered again, ms since the Unix epoch. */
-  fresh_until: number;
-  /** Whether this session is a "remember this device" one. */
-  remember: boolean;
-}
-
-/** The body of `POST /api/login`. */
-export interface LoginRequest {
-  /** The person's password. Never logged, never stored. */
-  password: string;
-  /** Whether the session should outlive a browser restart. */
-  remember: boolean;
-}
-
-/** The body of a refusal that needs the password again. */
-export interface ReauthBody {
-  /** Always `reauth`. */
-  code: "reauth";
-  /** One line for the person. */
-  message: string;
-}
 
 /**
  * A refusal, typed.
@@ -195,6 +165,29 @@ function scopedPath(path: string, fallback: string | null = null): string {
   return `${path}${path.includes("?") ? "&" : "?"}repo=${encodeURIComponent(repo)}`;
 }
 
+/** Whether a 400 is the service's "several repositories: name one" refusal. */
+async function isRepoRefusal(response: Response): Promise<boolean> {
+  try {
+    const body = (await response.clone().json()) as { message?: string };
+    return typeof body.message === "string" && body.message.includes("name one with ?repo");
+  } catch {
+    return false;
+  }
+}
+
+/** Puts the repository the client fell back to in the page address, so it shows and sticks. */
+function pinRepoInAddress(repo: string): void {
+  try {
+    const url = new URL(globalThis.location.href);
+    if (!url.searchParams.has("repo")) {
+      url.searchParams.set("repo", repo);
+      globalThis.history.replaceState(null, "", url);
+    }
+  } catch {
+    // No address to write to (a test, a worker): the kept id still holds.
+  }
+}
+
 /**
  * One client for one service.
  *
@@ -252,9 +245,9 @@ export class ApiClient {
    * A service older than the login routes answers `404`; that is a signed-out
    * app, not an error, so the login screen shows and the rest fails closed.
    */
-  async session(): Promise<SessionInfo | null> {
+  async session(): Promise<SessionDto | null> {
     try {
-      return await this.#get<SessionInfo>("/api/session");
+      return await this.#get<SessionDto>("/api/session");
     } catch (error) {
       if (error instanceof ApiError && (error.status === 401 || error.status === 404)) {
         return null;
@@ -270,9 +263,9 @@ export class ApiClient {
    * `429` with `Retry-After`; neither signs the app out, because the app is
    * already signed out.
    */
-  async login(password: string, remember: boolean): Promise<SessionInfo | null> {
+  async login(password: string, remember: boolean): Promise<LoginReply> {
     const body: LoginRequest = { password, remember };
-    return this.#request<SessionInfo | null>("POST", "/api/login", {
+    return this.#request<LoginReply>("POST", "/api/login", {
       body,
       signOut: false,
     });
@@ -588,10 +581,20 @@ export class ApiClient {
         });
       const first = await call();
       // Several repositories are served and the page named none: it shows the
-      // first one the service lists, and asks again.
-      if (first.status === 400 && this.#repo === undefined && REPO_ROUTES.test(path)) {
+      // first one the service lists, and asks again. Only that one refusal
+      // (the service decides the repository before it acts, so nothing ran)
+      // triggers the lookup; any other 400 is the caller's own.
+      if (
+        first.status === 400 &&
+        this.#repo === undefined &&
+        REPO_ROUTES.test(path) &&
+        (await isRepoRefusal(first))
+      ) {
         const pick = await this.#firstRepo();
-        if (pick) return await call();
+        if (pick) {
+          pinRepoInAddress(pick);
+          return await call();
+        }
       }
       return first;
     } catch (cause) {

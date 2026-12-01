@@ -1,11 +1,11 @@
-// The board, live: one read of the run (`/api/state`, `/api/asks`), kept fresh
+// The board, live: one read of the run (`/api/state`, which carries the open asks), kept fresh
 // by the change feed, with the toasts its events ask for.
 //
 // One hook feeds the whole shell — the list, the thread, the needs-you column
 // and the toasts — so a change is read once and every view agrees about it. A
 // failed read keeps what is drawn and says so; it never blanks the board.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import { ApiError } from "../api/client";
@@ -48,7 +48,6 @@ export function reason(error: unknown): string {
 /** Follows the run for as long as the caller is mounted. */
 export function useBoard(client: ApiClient): Board {
   const [state, setState] = useState<SnapshotDto | null>(null);
-  const [asks, setAsks] = useState<AskListDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
@@ -75,11 +74,9 @@ export function useBoard(client: ApiClient): Board {
     async (events: ChangeDto["events"] = []) => {
       const id = ++loadId.current;
       try {
-        const [next, nextAsks] = await Promise.all([
-          client.state(),
-          // The asks are a second file read; a failure of it must not blank the board.
-          client.asks().catch(() => null),
-        ]);
+        // The snapshot carries the open asks, so one read tells the whole board
+        // and a failed read never leaves a half-fresh one.
+        const next = await client.state();
         if (!alive.current) {
           return;
         }
@@ -94,7 +91,6 @@ export function useBoard(client: ApiClient): Board {
           return;
         }
         setState(next);
-        setAsks((held) => nextAsks ?? held);
         setError(null);
         setUpdatedAt(Date.now());
         setFailures(0);
@@ -140,6 +136,8 @@ export function useBoard(client: ApiClient): Board {
     setDismissed((set) => new Set(set).add(id));
     setToasts((list) => dismiss(list, id));
   }, []);
+
+  const asks = useMemo<AskListDto | null>(() => (state === null ? null : { asks: state.asks }), [state]);
 
   return {
     phase: state !== null ? "ready" : error !== null ? "error" : "loading",
