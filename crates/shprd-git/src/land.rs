@@ -856,6 +856,13 @@ fn undo_failed_merge(git: &Git, base: &str, commit: &str, cause: GitError) -> La
     // is authoritative, and both are needed because a merge that failed before
     // starting leaves no state to abort.
     let _ = git.run(&["merge", "--abort"]);
+    // A branch that moved since `base` was read was moved by someone else's
+    // merge; resetting it to `base` would rewind that work off the branch.
+    if git.head_sha().is_ok_and(|head| head != base) {
+        return LandError::NotRestored {
+            expected: base.to_string(),
+        };
+    }
     let restored = git.run(&["reset", "--hard", base]).is_ok()
         && git.head_sha().ok().as_deref() == Some(base)
         && git.is_clean().unwrap_or(false);

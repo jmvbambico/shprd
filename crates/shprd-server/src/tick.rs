@@ -102,6 +102,13 @@ pub trait FactsSource: Send + Sync {
     fn idle_since(&self, _state: &RunState, _now_ms: u64) -> BTreeMap<String, u64> {
         BTreeMap::new()
     }
+
+    /// The live tasks whose agent is blocked (`Some(Blocked)`) or reports
+    /// nothing (`None`), which the status rules read as they are. The default
+    /// says every live agent is plainly at work.
+    fn odd_states(&self, _state: &RunState) -> BTreeMap<String, Option<Activity>> {
+        BTreeMap::new()
+    }
 }
 
 /// A forge a pass may read and write from its own thread.
@@ -120,6 +127,9 @@ pub type CheckedLiveFn = Arc<dyn Fn(&RunState) -> Option<BTreeSet<String>> + Sen
 /// Which live tasks have an agent that is idle, as the host reports it.
 pub type IdleFn = Arc<dyn Fn(&RunState) -> BTreeSet<String> + Send + Sync>;
 
+/// Which live tasks have a blocked or unreporting agent, as the host says.
+pub type StatesFn = Arc<dyn Fn(&RunState) -> BTreeMap<String, Option<Activity>> + Send + Sync>;
+
 /// The production facts: the forge the binary drives, and the host's agents.
 pub struct LiveFacts {
     /// The forge a landing would use, and the one its facts come from.
@@ -129,6 +139,8 @@ pub struct LiveFacts {
     /// Which live tasks have an idle agent; `None` reads every live agent as
     /// at work.
     pub idle: Option<IdleFn>,
+    /// Which live tasks have a blocked agent; `None` reads none as blocked.
+    pub blocked: Option<StatesFn>,
     /// The live reading that says when the host could not be asked; `None`
     /// trusts [`LiveFacts::live`] always.
     pub checked: Option<CheckedLiveFn>,
@@ -143,6 +155,7 @@ impl LiveFacts {
             forge,
             live,
             idle: None,
+            blocked: None,
             checked: None,
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
         }
@@ -151,6 +164,12 @@ impl LiveFacts {
     /// The same facts with a live reading that can say "could not ask".
     pub fn with_checked(mut self, checked: CheckedLiveFn) -> Self {
         self.checked = Some(checked);
+        self
+    }
+
+    /// The same facts with the host's blocked reading.
+    pub fn with_blocked(mut self, blocked: StatesFn) -> Self {
+        self.blocked = Some(blocked);
         self
     }
 
@@ -232,6 +251,12 @@ impl FactsSource for LiveFacts {
             Some(checked) => checked(state),
             None => Some((self.live)(state)),
         }
+    }
+
+    fn odd_states(&self, state: &RunState) -> BTreeMap<String, Option<Activity>> {
+        self.blocked
+            .as_ref()
+            .map_or_else(BTreeMap::new, |blocked| blocked(state))
     }
 
     fn idle_since(&self, state: &RunState, now_ms: u64) -> BTreeMap<String, u64> {
@@ -1804,6 +1829,20 @@ impl Worker {
         started: Option<&BTreeMap<String, u64>>,
         now_ms: u64,
     ) -> BTreeMap<String, (Derived, TaskSignal)> {
+        let odd = if live.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.facts.odd_states(state)
+        };
+        // An agent the host cannot report is held as starting for `STARTING_MS`
+        // after its spawn: the caller without the log still gets that grace for
+        // it, and for no other task.
+        let unreported_started =
+            (started.is_none() && odd.values().any(Option::is_none)).then(|| {
+                ledger::load(&self.repo)
+                    .map(|(_, events)| news::started_at(&events))
+                    .unwrap_or_default()
+            });
         state
             .tasks
             .keys()
@@ -1811,6 +1850,12 @@ impl Worker {
                 let mut signal = TaskSignal::from_state(state, id).unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
+                if signal.started_ms.is_none()
+                    && matches!(odd.get(id), Some(None))
+                    && let Some(at) = &unreported_started
+                {
+                    signal.started_ms = at.get(id).copied();
+                }
                 let agents = if live.contains(id) {
                     // An agent seen idle is quiet since it was first seen so: the
                     // status rules give it their grace and then read the task as
@@ -1818,11 +1863,13 @@ impl Worker {
                     let quiet = idle.get(id).copied();
                     LiveAgents::new(vec![LiveAgent {
                         address: id.clone(),
-                        activity: Some(if quiet.is_some() {
-                            Activity::Idle
-                        } else {
-                            Activity::Working
-                        }),
+                        // The host's state goes through unchanged: a blocked
+                        // agent reads "Needs you · asks" even with no hook ask.
+                        activity: match odd.get(id) {
+                            Some(host) => *host,
+                            None if quiet.is_some() => Some(Activity::Idle),
+                            None => Some(Activity::Working),
+                        },
                         since_ms: quiet,
                         ..LiveAgent::default()
                     }])
@@ -2945,6 +2992,23 @@ impl Worker {
                     self.repo.display()
                 )
             })?;
+        // The integration worktree is the run lock's to guard: a hand-run
+        // `shprd sync`, `gate`, `land` or `approve` holds it while it merges
+        // there, and a second merge at the same time can rewind the first.
+        // Waiting would hold the pass, so a busy lock ends this attempt and the
+        // next pass lands the task.
+        let _run_lock = match integrate::try_lock_run(&self.home, &repo_name, &run.run_id) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Ok(StepReport::failed(
+                    step,
+                    waiting_message(
+                        "another command is working in the integration worktree; landing is retried next pass",
+                    ),
+                ));
+            }
+            Err(err) => return Err(LandFail::at(&task.id, "taking the run lock", err)),
+        };
         let layout = Layout::from_settings(&self.home, &self.repo);
         let worktree = integrate::open_integration_branch(
             &self.repo,

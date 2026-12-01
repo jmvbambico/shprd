@@ -62,6 +62,9 @@ pub fn plan_verb(
     // not list something another verb has already moved.
     let home = resolve_home(home)?;
     let _lock = run_lock::lock_run(&home, &repo_name, &run)?;
+    // The plan is made from the ledger as it is under the lock, not from the
+    // copy read before waiting for it.
+    let (state, events) = ctx.load()?;
     let mut actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
     actions.extend(janitor::scan(&ctx.root, &layout, &repo_name, &state));
     let outcomes = janitor::execute(&ctx.root, &layout, &actions);

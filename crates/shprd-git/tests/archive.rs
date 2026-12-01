@@ -304,3 +304,21 @@ fn a_retry_moves_a_ref_that_holds_an_ancestor() {
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(repo.git(&["rev-parse", &ref_name]), tip);
 }
+
+#[test]
+fn restore_prefers_a_suffixed_ref_over_the_stale_plain_one_of_the_same_attempt() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    repo.git(&["branch", "shprd/r1/T1", "main"]);
+    let stale = repo.commit_empty("stale");
+    repo.git(&["update-ref", &attempt_ref(2), &stale]);
+    let real = repo.commit_empty("real attempt two");
+    repo.git(&["update-ref", &format!("{}-2", attempt_ref(2)), &real]);
+    repo.git(&["branch", "-D", "shprd/r1/T1"]);
+
+    let branch = match archive::restore(&repo.path, &layout, "r1", "T1") {
+        Ok(branch) => branch,
+        Err(err) => panic!("restore must succeed: {err}"),
+    };
+    assert_eq!(repo.git(&["rev-parse", &branch]), real);
+}
