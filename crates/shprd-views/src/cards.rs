@@ -456,7 +456,7 @@ fn task_card(task: &shprd_core::state::Task, escalation: &Escalation, now_ms: u6
     } else {
         action::ASK_ASSISTANT
     };
-    let retry_review = if matches!(task.status, TaskStatus::Reported | TaskStatus::Passed) {
+    let retry_review = if task.status == TaskStatus::Reported {
         action::RETRY_REVIEW
     } else {
         action::ASK_ASSISTANT
@@ -834,6 +834,30 @@ mod tests {
             let ids: Vec<&str> = drawn.actions.iter().map(|a| a.id.as_str()).collect();
             assert_eq!(ids, [super::action::RETRY_REVIEW, super::action::DROP]);
         }
+    }
+
+    #[test]
+    fn another_escalation_of_a_passed_task_is_not_offered_a_review() {
+        let mut state = RunState::default();
+        state.tasks.insert(
+            String::from("T1"),
+            task(TaskStatus::Passed, vec![attempt(1)]),
+        );
+        let escalation = Escalation {
+            task: Some(String::from("T1")),
+            body: String::from("T1: the engine's review did not start: no reviewer"),
+            default_action: String::from("wait for a human"),
+            seq: 9,
+            by_agent: false,
+            at_ms: 0,
+        };
+        let drawn = card(&state, &escalation).expect("the card stands");
+        assert!(
+            drawn
+                .actions
+                .iter()
+                .all(|a| a.id != super::action::RETRY_REVIEW)
+        );
     }
 
     #[test]
