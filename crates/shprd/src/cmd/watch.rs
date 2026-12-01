@@ -270,6 +270,8 @@ pub struct Watcher {
     /// A pane that is gone cannot be read, so the output a crash card quotes is
     /// the last sample taken while the reviewer was alive.
     reviewer_tails: BTreeMap<String, String>,
+    /// When a review request was first seen with no reviewer tab recorded.
+    untabbed_since: BTreeMap<(String, u32, u64), std::time::Instant>,
     /// When the orchestrator was first seen waiting on a prompt of its own.
     ///
     /// `None` while it is not, so the clock starts the first tick that finds
@@ -292,6 +294,7 @@ impl Watcher {
             rejected: BTreeMap::new(),
             rewrite_asked: BTreeMap::new(),
             reviewer_tails: BTreeMap::new(),
+            untabbed_since: BTreeMap::new(),
             orchestrator_blocked_since: None,
             orchestrator_escalated: false,
         }
@@ -415,7 +418,19 @@ impl Watcher {
                 lines.push(format!("escalated {}: invalid findings.json", task.id));
                 continue;
             }
-            let outcome = verdict::submit_verdict(mux, &engine, home_of(env), &task.id, attempt)?;
+            // One review that cannot be decided is that task's trouble: say so
+            // and carry on with the others.
+            let outcome =
+                match verdict::submit_verdict(mux, &engine, home_of(env), &task.id, attempt) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        lines.push(format!(
+                            "{}: its review could not be decided: {err}",
+                            task.id
+                        ));
+                        continue;
+                    }
+                };
             let word = match outcome {
                 verdict::Outcome::Passed => "passed",
                 verdict::Outcome::SentBack { .. } | verdict::Outcome::Escalated { .. } => "failed",
@@ -448,6 +463,36 @@ impl Watcher {
             .map(|text| text.trim().to_string())
             .filter(|tab| !tab.is_empty())
         else {
+            // A request with no tab record and no findings: the start failed
+            // half-way or the service died between the launch and the record.
+            // Give a start in flight the rewrite grace, then call it a crashed
+            // reviewer so a person (or `review --again`) can recover it.
+            let request = state
+                .tasks
+                .get(task)
+                .and_then(|found| found.latest_attempt())
+                .and_then(|found| found.reviews.last())
+                .map_or(0, |request| request.seq);
+            let since = *self
+                .untabbed_since
+                .entry((task.to_string(), attempt, request))
+                .or_insert_with(std::time::Instant::now);
+            let marker = verdict::reviewer_crash_marker(task, attempt, "none");
+            if since.elapsed() >= shprd_core::review::REWRITE_GRACE
+                && !state
+                    .escalations
+                    .iter()
+                    .any(|card| card.body.starts_with(&marker) && card.seq > request)
+            {
+                verdict::record_reviewer_crash(
+                    env.ctx,
+                    task,
+                    attempt,
+                    "none",
+                    "no reviewer tab was recorded for this review request",
+                )?;
+                lines.push(format!("escalated {task}: its reviewer never started"));
+            }
             return Ok(());
         };
         let marker = verdict::reviewer_crash_marker(task, attempt, &tab);
@@ -1635,6 +1680,9 @@ fn lock_error(path: &Path, source: std::io::Error) -> CliError {
     ))
 }
 
+/// How many passes in a row may fail before the watchdog gives up.
+const MAX_CONSECUTIVE_FAILURES: u32 = 10;
+
 /// The `watch` verb: poll every working agent once per interval.
 ///
 /// The loop only ends when the caller stops it: an unattended run wants the
@@ -1651,10 +1699,23 @@ pub fn run_verb(ctx: &Ctx, args: &WatchArgs, home: Option<&Path>) -> Result<(), 
     let mux = spawn::real_mux();
     let env = spawn::build_env(ctx, home)?;
     let mut watcher = Watcher::new(Policy::default());
+    let mut failures = 0_u32;
     loop {
         let now_ms = SystemClock.now_ms();
-        for line in watcher.tick(&mux, &env, now_ms)? {
-            println!("{line}");
+        match watcher.tick(&mux, &env, now_ms) {
+            Ok(lines) => {
+                failures = 0;
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            // One transient log or lock error must not end the watchdog for the
+            // rest of the run; only a streak of them does.
+            Err(err) if !args.once && failures + 1 < MAX_CONSECUTIVE_FAILURES => {
+                failures += 1;
+                eprintln!("watch: pass failed ({failures}/{MAX_CONSECUTIVE_FAILURES}): {err}");
+            }
+            Err(err) => return Err(err),
         }
         if args.once {
             return Ok(());

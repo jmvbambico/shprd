@@ -881,6 +881,7 @@ mod tests {
             default_action: "wait for a human to approve T1".to_string(),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         let open = snapshot(&state, NOW);
         assert_eq!(open.needs.len(), 1, "the task still waits on a person");
@@ -905,6 +906,7 @@ mod tests {
             default_action: "answer it in its tab".to_string(),
             seq: 4,
             by_agent: false,
+            at_ms: 0,
         });
         let run_wide = snapshot(&state, NOW);
         assert_eq!(run_wide.needs.len(), 1, "{:?}", run_wide.needs);
@@ -960,6 +962,7 @@ mod tests {
             default_action: String::from("retry, take it, or drop it"),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         state.asks.insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
@@ -1038,6 +1041,7 @@ mod tests {
             default_action: String::from("spawn it by hand"),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         let waiting = snapshot(&state, NOW);
         assert_eq!(waiting.needs.len(), 1, "{:?}", waiting.needs);
@@ -1110,6 +1114,7 @@ mod tests {
             default_action: String::from(shprd_core::gate::ESCALATION_ACTION),
             seq: 4,
             by_agent: false,
+            at_ms: 0,
         });
         state.asks.insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
@@ -1170,6 +1175,7 @@ mod tests {
             default_action: String::from("create the workspace"),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         let board = snapshot(&state, NOW);
         assert_eq!(board.needs.len(), 1, "{:?}", board.needs);
@@ -2032,6 +2038,7 @@ mod tests {
             body: "review brief not delivered".to_string(),
             default_action: "ask".to_string(),
             by_agent: false,
+            at_ms: 0,
         });
         assert!(!snapshot(&state, NOW).tasks[0].derived.for_you);
     }
@@ -2123,6 +2130,7 @@ mod tests {
             body: "review brief not delivered".to_string(),
             default_action: "ask".to_string(),
             by_agent: false,
+            at_ms: 0,
         });
         let task = snapshot(&state, NOW).tasks.remove(0);
         assert_eq!(task.derived.status, DerivedStatusDto::NeedsYou);
@@ -2138,6 +2146,7 @@ mod tests {
             body: "The local `main` has commits the remote lacks: abc fix".to_string(),
             default_action: "push".to_string(),
             by_agent,
+            at_ms: 0,
         };
         state.escalations.push(escalation(90, false));
         state.escalations.push(escalation(91, true));

@@ -135,6 +135,14 @@ pub struct Facts {
     /// this fact: reading and judging the file is the executor's work.
     #[serde(default)]
     pub settled_findings: BTreeSet<String>,
+    /// The tasks whose settled findings file was modified after the engine
+    /// escalated an earlier, unreadable one.
+    ///
+    /// A reviewer that rewrites its file after the card is raised has fixed its
+    /// own mistake, so the file is read again and the card retires when the
+    /// verdict lands. Only meaningful alongside `settled_findings`.
+    #[serde(default)]
+    pub rewritten_findings: BTreeSet<String>,
     /// The tasks whose real diff touches a protected path, declared in scope or
     /// not (`shprd_git::changed::protected_hold_for_task`).
     ///
@@ -467,7 +475,7 @@ fn step_for(
     // a file already escalated as unreadable is a person's to look at.
     if awaiting_verdict(task).is_some()
         && facts.settled_findings.contains(&task.id)
-        && !invalid_findings_escalated(state, task)
+        && (!invalid_findings_escalated(state, task) || facts.rewritten_findings.contains(&task.id))
     {
         return Some(Step::Verdict {
             task: task.id.clone(),
@@ -770,23 +778,37 @@ pub fn awaiting_verdict(task: &Task) -> Option<u32> {
 /// Whether an unreadable findings file for this task's current review was
 /// already escalated.
 ///
-/// The escalation is the record that a person has been told; the recovery is
-/// theirs — they read the packet, or run `shprd agent review-verdict` once the
-/// reviewer has rewritten a valid file. Only an escalation recorded after the
+/// The escalation is the record that a person has been told. A file rewritten
+/// after it is read again by the planner (`Facts::rewritten_findings`); a person
+/// can also run `shprd agent review-verdict`. Only an escalation recorded after the
 /// latest review request counts: `review --again` starts a new review, and its
 /// findings must be read even though an earlier review of the same attempt was
 /// escalated.
 pub fn invalid_findings_escalated(state: &RunState, task: &Task) -> bool {
+    invalid_findings_escalated_at(state, task).is_some()
+}
+
+/// When the latest unreadable-findings escalation for this task's current
+/// review was recorded (milliseconds since the epoch), if there is one.
+///
+/// Same rule as [`invalid_findings_escalated`]; a findings file modified after
+/// this moment is a rewrite the engine has not read yet.
+pub fn invalid_findings_escalated_at(state: &RunState, task: &Task) -> Option<u64> {
     let marker = crate::review::invalid_findings_prefix(&task.id);
     let since = task
         .latest_attempt()
         .and_then(|attempt| attempt.reviews.last())
         .map_or(0, |request| request.seq);
-    state.escalations.iter().any(|escalation| {
-        escalation.seq > since
-            && escalation.task.as_deref() == Some(task.id.as_str())
-            && escalation.body.starts_with(&marker)
-    })
+    state
+        .escalations
+        .iter()
+        .filter(|escalation| {
+            escalation.seq > since
+                && escalation.task.as_deref() == Some(task.id.as_str())
+                && escalation.body.starts_with(&marker)
+        })
+        .map(|escalation| escalation.at_ms)
+        .max()
 }
 
 /// Whether every task `task` waits for has landed.
@@ -1613,6 +1635,33 @@ mod tests {
         let state = folded(&decided);
         let steps = plan_with(&state, &facts, &config(MergePolicy::Auto, 4), true);
         assert!(steps.is_empty(), "already decided: {steps:?}");
+    }
+
+    #[test]
+    fn an_escalated_findings_file_is_read_again_once_rewritten() {
+        let body = format!("{}bad", crate::review::invalid_findings_prefix("A"));
+        let log = vec![
+            started(1),
+            added(2, "A", &[]),
+            spawned(3, "A", 1),
+            reported(4, "A", 1),
+            review_requested(5, "A", 1),
+            escalated(6, "A", &body),
+        ];
+        let state = folded(&log);
+        let mut facts = Facts::default();
+        facts.settled_findings.insert("A".to_string());
+        let cfg = config(MergePolicy::Auto, 4);
+        let steps = plan_with(&state, &facts, &cfg, true);
+        assert!(steps.is_empty(), "left for a person: {steps:?}");
+        facts.rewritten_findings.insert("A".to_string());
+        let steps = plan_with(&state, &facts, &cfg, true);
+        assert_eq!(
+            steps,
+            vec![Step::Verdict {
+                task: "A".to_string()
+            }]
+        );
     }
 
     #[test]

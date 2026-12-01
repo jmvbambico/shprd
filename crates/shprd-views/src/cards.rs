@@ -672,6 +672,7 @@ mod tests {
             default_action: String::from(gate::ESCALATION_ACTION),
             seq: 4,
             by_agent: false,
+            at_ms: 0,
         };
         state.escalations.push(escalation.clone());
         (state, escalation)
@@ -698,6 +699,7 @@ mod tests {
             default_action: String::from("wait"),
             seq,
             by_agent,
+            at_ms: 0,
         };
         assert!(
             card(&state, &claim(true, 4)).is_none(),
@@ -734,6 +736,7 @@ mod tests {
             default_action: String::from("press Retry review"),
             seq,
             by_agent: false,
+            at_ms: 0,
         };
         // SHPR-86: the body may say what the CLI was waiting on; it retires the same way.
         let named_at = |seq| Escalation {
@@ -859,6 +862,7 @@ mod tests {
             default_action: String::from("answer it in its tab"),
             seq: 1,
             by_agent: false,
+            at_ms: 0,
         };
         let drawn = card(&state, &escalation).expect("a run's own card is never resolved");
         assert_eq!(drawn.body, escalation.body);
@@ -886,6 +890,7 @@ mod tests {
             default_action: String::from("narrow C2's scope"),
             seq: 4,
             by_agent: false,
+            at_ms: 0,
         };
         assert!(card(&state, &escalation).is_some(), "the card still holds");
 
@@ -920,6 +925,7 @@ mod tests {
             default_action: String::from("spawn it by hand"),
             seq: 9,
             by_agent: false,
+            at_ms: 0,
         };
         let drawn = card(&state, &escalation).expect("the card still holds");
         assert_eq!(drawn.body, escalation.body);
@@ -934,6 +940,7 @@ mod tests {
             default_action: action.to_string(),
             seq,
             by_agent: false,
+            at_ms: 0,
         };
         let failed = |seq| {
             mk(
@@ -969,6 +976,7 @@ mod tests {
             default_action: default_action.to_string(),
             seq,
             by_agent: false,
+            at_ms: 0,
         }
     }
 
@@ -1197,6 +1205,7 @@ mod tests {
             default_action: action.to_string(),
             seq,
             by_agent: false,
+            at_ms: 0,
         };
         let a = mk(
             1,
@@ -1313,6 +1322,7 @@ mod tests {
             default_action: default_action.to_string(),
             seq: 1,
             by_agent,
+            at_ms: 0,
         };
         assert!(is_operational_run_wide(&card(None, false, "push")));
         assert!(!is_operational_run_wide(&card(None, true, "push")));

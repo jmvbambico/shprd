@@ -576,6 +576,8 @@ pub struct Escalation {
     /// An agent's escalation is its opinion at the time; the engine's cards are facts. A
     /// later review that passes outranks the opinion (see `shprd_views::cards`).
     pub by_agent: bool,
+    /// When the event was recorded, in milliseconds since the epoch.
+    pub at_ms: u64,
 }
 
 impl Task {
@@ -1093,6 +1095,7 @@ impl RunState {
                     default_action: default_action.clone(),
                     seq: event.seq,
                     by_agent: matches!(event.actor, Actor::Agent { .. }),
+                    at_ms: event.at_ms,
                 });
             }
             EventKind::NeedDismissed { need } => {
