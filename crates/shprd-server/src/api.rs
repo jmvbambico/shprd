@@ -914,7 +914,7 @@ async fn cached_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     if let Some(snapshot) = stamp.as_ref().and_then(fresh) {
         return with_titles(state, snapshot).await;
     }
-    let snapshot = build_snapshot(&state).await?;
+    let snapshot = build_snapshot(state).await?;
     if let (Some(stamp), Ok(mut cache)) = (stamp, CACHE.lock()) {
         cache.retain(|(k, _)| *k != key);
         cache.push((key, (stamp, Instant::now(), snapshot.clone())));
