@@ -46,6 +46,8 @@ test("a board older than a minute, or a service that is not up, is not held", ()
   assert.equal(onReadError(owner, noAnswer()), true);
   assert.equal(onNoService({ ...owner, client: {} }), true);
   assert.equal(onNoService({ client: {}, state: null }), false, "nothing to hold");
+  herdr.setShared("service.status", { phase: "starting" });
+  assert.equal(canHold(owner), true, "a restart in flight is held, as the status bar says reconnecting");
 });
 
 test("a refusal, unlike a slow read, drops the client and says why", () => {

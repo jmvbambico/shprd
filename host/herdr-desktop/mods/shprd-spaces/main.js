@@ -303,7 +303,7 @@ export default class Spaces extends View {
     const t = theme();
     const colors = tone(t);
     const tree = this.state ? spaceTree(this.state, spaces()) : null;
-    const sections = [];
+    const sections = this.holding ? [note(t, this.holding)] : [];
     if (!tree) {
       // The service is down or has no run: Herdr's own spaces still show.
       const plain = plainSpaces([], spaces());

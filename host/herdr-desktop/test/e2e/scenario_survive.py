@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""SHP-25: a task's tab wears its worker's harness icon and shows that worker's own chat.
+"""SHP-81: the desktop survives a slow read and a restart (audit P11: D1, D2, D3, D15, D23).
 
-    python3 test/e2e/scenario_tasktab.py --shprd target/debug/shprd --mods host/herdr-desktop --out DIR [--hold]
+    python3 test/e2e/scenario_survive.py --shprd target/debug/shprd --mods host/herdr-desktop --out DIR [--hold]
 
-ONE private Herdr window (live.py's isolation: private HC/XDG/SHPRD dirs, a copy of the app home, torn
-down by recorded pid). The agents are `fake_claude.py` (no model, no network). Steps: a run with one task,
-its worker spawned, the task opened from the Tasks list; then the window's own list of tabs and panes is
-read and the shots are taken. `--hold` waits for DIR/quit before it tears down, for a manual look.
+ONE private Herdr window with two repository spaces (live.py's isolation: private HC/XDG/SHPRD dirs, a
+copy of the app home, torn down by recorded pid). The agents are `fake_claude.py` (no model, no network).
+Steps: a task tab opens in space A and stays open while space B is shown (D1); the private service is
+hung for 12 s and Start is pressed on a cached row, which waits for the service and then runs (D2, D3);
+the service is restarted and the panes keep their rows and the status bar says reconnecting (D23).
+Eight shots are taken. `--hold` waits for DIR/quit before it tears down, for a manual look.
 """
 import argparse
 import json

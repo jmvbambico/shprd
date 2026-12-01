@@ -510,6 +510,9 @@ export default class Accept extends View {
               .when(this.failure !== null, (el) =>
                 el.child(div().text_size(TEXT.id).text_color(colors.red).child(this.failure)),
               )
+              .when(this.failure === null && Boolean(this.holding), (el) =>
+                el.child(div().text_size(TEXT.id).text_color(t.dim).child(this.holding)),
+              )
               .when(review !== null, (el) => el.child(review)),
           )
           .child(

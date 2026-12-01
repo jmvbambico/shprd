@@ -151,12 +151,15 @@ export default class Agents extends View {
     const t = theme();
     const colors = tone(t);
     const rows = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;
-    const body =
-      rows === null
+    const held = this.holding ? [note(t, this.holding)] : [];
+    const body = [
+      ...held,
+      ...(rows === null
         ? [note(t, this.failure ?? (this.state === null ? "Loading…" : "No run yet."))]
         : rows.length === 0
           ? [note(t, "No agents running.")]
-          : rows.map((row) => (row.kind === "head" ? this.head(t, row) : this.row(t, colors, row)));
+          : rows.map((row) => (row.kind === "head" ? this.head(t, row) : this.row(t, colors, row)))),
+    ];
     return v_flex()
       .size_full()
       .min_h(0)

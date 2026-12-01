@@ -52,6 +52,11 @@ export default class TaskPr extends View {
   }
 
   /** The task the panel picked, from the one shared selection. */
+  /** The pane's surface, with the quiet "Reconnecting…" line under the header while a read is held (D23). */
+  surf(t, kids) {
+    return surface(t, this.holding ? [kids[0], note(t, this.holding), ...kids.slice(1)] : kids);
+  }
+
   selected() {
     const thread = shared("tasks.thread");
     return taskById(this.state, thread?.task ?? null);
@@ -150,7 +155,7 @@ export default class TaskPr extends View {
         ),
     );
     if (!task) {
-      return surface(t, [
+      return this.surf(t, [
         header,
         note(t, this.failure ?? "No task is open."),
         note(t, "Pick one in the list; its pull request shows here."),
@@ -159,7 +164,7 @@ export default class TaskPr extends View {
     }
     const card_ = taskPr(task);
     if (card_.kind !== "pr") {
-      return surface(t, [header, note(t, card_.line), div().flex_1()]);
+      return this.surf(t, [header, note(t, card_.line), div().flex_1()]);
     }
     const fill = card_.tone === "green" ? colors.green : colors.amber;
     const size = prSize(this.changes);
@@ -181,7 +186,7 @@ export default class TaskPr extends View {
         .hover((style) => style.bg(t.hover))
         .on_click(onClick)
         .child(label);
-    return surface(t, [
+    return this.surf(t, [
       header,
       v_flex()
         .flex_1()

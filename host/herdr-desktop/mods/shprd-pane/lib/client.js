@@ -550,13 +550,14 @@ export function isMiss(err) {
 
 /**
  * Whether a panel may keep drawing the board it has: the service is up or being
- * reconnected (the footer says so under [`SERVICE_STATUS`]), and what was read is
+ * reconnected (the footer says so under [`SERVICE_STATUS`] as `up`, `reconnecting` or `starting`), and what was read is
  * younger than [`HOLD_MS`]. `owner.state` is the shown board, `owner.readAt` when it was read.
  */
 export function canHold(owner) {
   if (!owner.state) return false;
   const phase = shared(SERVICE_STATUS)?.phase;
-  if (phase !== "up" && phase !== "reconnecting") return false;
+  // "starting" is the footer's word for a restart in flight; the status bar calls it reconnecting too.
+  if (phase !== "up" && phase !== "reconnecting" && phase !== "starting") return false;
   return Date.now() - (owner.readAt ?? 0) < HOLD_MS;
 }
 
