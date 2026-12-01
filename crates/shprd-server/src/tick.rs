@@ -1776,6 +1776,7 @@ impl Worker {
         if self.local {
             return prs;
         }
+        let run_id = state.run.as_ref().map(|run| run.run_id.clone());
         for (id, task) in &state.tasks {
             if task.latest_attempt().is_none() {
                 continue;
@@ -1783,6 +1784,9 @@ impl Worker {
             if let Some(facts) = self.facts.pr(task, state) {
                 prs.insert(id.clone(), facts);
             }
+        }
+        if let Some(run_id) = run_id {
+            crate::snapshot::remember_forge_heads(&run_id, &prs);
         }
         prs
     }

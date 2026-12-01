@@ -489,8 +489,10 @@ fn a_forge_that_cannot_be_asked_yields_no_action_that_depends_on_it() {
         recording_start(Arc::new(Mutex::new(Vec::new()))),
     );
     let report = worker.tick().expect("the pass ran");
+    // The only step allowed is the card for a branch that has moved: it needs
+    // the worktree, not the forge.
     assert!(
-        report.steps.is_empty(),
+        report.steps.iter().all(|step| step.action == "needs_you"),
         "nothing may depend on a forge that said nothing: {:?}",
         report.steps
     );

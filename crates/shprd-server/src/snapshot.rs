@@ -5,6 +5,8 @@
 //! nothing else. `GET /api/state` folds the log with the same [`RunState::fold`]
 //! the CLI uses and hands the result here.
 
+use std::collections::BTreeMap;
+
 use shprd_core::state::RunState;
 use shprd_views::status;
 
@@ -335,7 +337,11 @@ pub(crate) fn land_waits(
             configured,
             !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty(),
         );
-        if shprd_core::tick::awaits_person(policy, task, None) {
+        let facts = forge_head(state, task).map(|head| shprd_core::tick::PrFacts {
+            head: Some(head),
+            ..Default::default()
+        });
+        if shprd_core::tick::awaits_person(policy, task, facts.as_ref()) {
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
@@ -491,7 +497,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
             seq: status.seq,
         }),
         attempts: task.attempts.iter().map(attempt).collect(),
-        pr: task.pr.as_ref().map(|pr| task_pr(task, pr)),
+        pr: task.pr.as_ref().map(|pr| task_pr(state, task, pr)),
         space: None,
         phase: task
             .tags
@@ -518,8 +524,43 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
         .map(|err| err.to_string())
 }
 
+/// The forge's pull-request head per `(run, task)`, as the last tick pass read it.
+static FORGE_HEADS: std::sync::Mutex<BTreeMap<(String, String), String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Remembers the forge heads a tick pass read, so the board decides approval
+/// from the same commit the planner did instead of asking the forge again.
+pub(crate) fn remember_forge_heads(
+    run_id: &str,
+    prs: &BTreeMap<String, shprd_core::tick::PrFacts>,
+) {
+    if let Ok(mut heads) = FORGE_HEADS.lock() {
+        heads.retain(|(run, _), _| run != run_id);
+        for (task, facts) in prs {
+            if let Some(head) = &facts.head {
+                heads.insert((run_id.to_string(), task.clone()), head.clone());
+            }
+        }
+    }
+}
+
+/// The forge head the last tick pass read for `task`, when it read one.
+fn forge_head(state: &RunState, task: &shprd_core::state::Task) -> Option<String> {
+    let run = state.run.as_ref()?;
+    FORGE_HEADS
+        .lock()
+        .ok()?
+        .get(&(run.run_id.clone(), task.id.clone()))
+        .cloned()
+}
+
 /// One task's pull request, as its card draws it.
-fn task_pr(task: &shprd_core::state::Task, pr: &shprd_core::state::PrInfo) -> TaskPrDto {
+fn task_pr(
+    state: &RunState,
+    task: &shprd_core::state::Task,
+    pr: &shprd_core::state::PrInfo,
+) -> TaskPrDto {
+    let forge = forge_head(state, task);
     TaskPrDto {
         number: pr.number,
         url: pr.url.clone(),
@@ -533,7 +574,7 @@ fn task_pr(task: &shprd_core::state::Task, pr: &shprd_core::state::PrInfo) -> Ta
         // planner and the land sort decide it: an approval of any other commit
         // is not one for what would land.
         approved: pr.approved_head.as_deref().is_some_and(|approved| {
-            shprd_core::tick::landing_head(task, None)
+            shprd_core::tick::landing_head(task, forge.as_deref())
                 .is_some_and(|head| shprd_core::tick::same_commit(head, approved))
         }),
     }
@@ -652,6 +693,47 @@ mod tests {
     /// A run with one queued task `T1`.
     fn run_with_a_task() -> RunState {
         RunState::fold(&task_events()).expect("the fixture log folds")
+    }
+
+    /// [`run_with_a_task`] after attempt 1 handed in commit `abc1234`.
+    fn run_with_a_reported_commit() -> RunState {
+        let mut events = task_events();
+        for (seq, kind) in [
+            (
+                3,
+                EventKind::Spawned {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/wt".to_string(),
+                    branch: "b".to_string(),
+                },
+            ),
+            (
+                4,
+                EventKind::Reported {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    status: shprd_core::event::ReportStatus::Completed,
+                    summary: "done".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: Some("abc1234".to_string()),
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+        ] {
+            events.push(Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            });
+        }
+        RunState::fold(&events).expect("the fixture log folds")
     }
 
     /// The events behind [`run_with_a_task`].
@@ -838,7 +920,7 @@ mod tests {
         // The task PR card reads this and nothing else: a number, a state and a
         // link. A task that landed locally has none, and the board must be able
         // to tell that apart from "a pull request nobody opened yet".
-        let mut state = run_with_a_task();
+        let mut state = run_with_a_reported_commit();
         let pr = shprd_core::state::PrInfo {
             number: 12,
             url: "https://example.invalid/pr/12".to_string(),
@@ -873,6 +955,38 @@ mod tests {
         state.tasks.get_mut("T1").expect("the fixture's task").pr = None;
         let local = snapshot(&state, NOW);
         assert!(local.tasks[0].pr.is_none());
+    }
+
+    #[test]
+    fn the_card_is_approved_only_at_the_forge_head_the_planner_read() {
+        let mut state = run_with_a_reported_commit();
+        state.run.as_mut().expect("run").run_id = "r-forge-head-test".to_string();
+        let pr = shprd_core::state::PrInfo {
+            number: 12,
+            url: "https://example.invalid/pr/12".to_string(),
+            head: "shprd/r1/T1".to_string(),
+            approved_head: Some("abc1234".to_string()),
+            merged: false,
+        };
+        state.tasks.get_mut("T1").expect("task").pr = Some(pr);
+        let mut prs = std::collections::BTreeMap::new();
+        prs.insert(
+            "T1".to_string(),
+            shprd_core::tick::PrFacts {
+                head: Some("fff9999".to_string()),
+                ..Default::default()
+            },
+        );
+        super::remember_forge_heads("r-forge-head-test", &prs);
+        let card = snapshot(&state, NOW);
+        assert!(
+            !card.tasks[0].pr.as_ref().expect("pr").approved,
+            "the forge head moved past the approved commit"
+        );
+        prs.clear();
+        super::remember_forge_heads("r-forge-head-test", &prs);
+        let card = snapshot(&state, NOW);
+        assert!(card.tasks[0].pr.as_ref().expect("pr").approved);
     }
 
     #[test]
