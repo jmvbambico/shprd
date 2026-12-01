@@ -373,6 +373,7 @@ fn ready_task(
                 reviewer: String::from("codex"),
                 degraded: false,
                 note: None,
+                head: None,
             },
         ),
         ev(
@@ -494,8 +495,10 @@ fn a_forge_that_cannot_be_asked_yields_no_action_that_depends_on_it() {
         recording_start(Arc::new(Mutex::new(Vec::new()))),
     );
     let report = worker.tick().expect("the pass ran");
+    // The only step allowed is the card for a branch that has moved: it needs
+    // the worktree, not the forge.
     assert!(
-        report.steps.is_empty(),
+        report.steps.iter().all(|step| step.action == "needs_you"),
         "nothing may depend on a forge that said nothing: {:?}",
         report.steps
     );
@@ -950,6 +953,7 @@ fn a_review_that_fails_after_its_request_is_escalated_once() {
                 reviewer: String::from("codex"),
                 degraded: false,
                 note: None,
+                head: None,
             },
             &SystemClock,
         )
@@ -1177,6 +1181,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     write_findings_for_attempt(
@@ -1284,6 +1289,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     write_findings_for_attempt(&fixture, "A", 2, "[]");
@@ -2134,6 +2140,7 @@ fn handed_in_and_reviewed() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     Fixture::new(log)
@@ -2280,6 +2287,7 @@ fn two_spent_rounds() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     log.push(review_failed(6, "A", 1, 5));
@@ -2292,6 +2300,7 @@ fn two_spent_rounds() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     log.push(review_failed(10, "A", 2, 9));
@@ -2492,6 +2501,7 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
         &SystemClock,
     )
@@ -2945,6 +2955,7 @@ fn reviewer_out() -> Fixture {
             reviewer: String::from("opencode"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     Fixture::new(log)
@@ -3001,6 +3012,7 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
             reviewer: String::from("opencode"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     worker.watch_reviews(later + shprd_core::review::STUCK_AFTER_MS + 1);
@@ -3650,6 +3662,20 @@ fn checks_policy_with_a_failed_check_sends_the_task_back_naming_the_check() {
         .filter(|note| note.task.as_deref() == Some("A") && note.body.contains("test (ubuntu)"))
         .collect();
     assert_eq!(news.len(), 1, "{:?}", state.escalations);
+    // The pull request the pass closed is no longer read as open (audit S38).
+    assert!(
+        forge.calls().iter().any(|c| c.starts_with("close 1")),
+        "{:?}",
+        forge.calls()
+    );
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::TaskPrClosed { task, number: 1 } if task == "A"
+        )),
+        "the close is on the log"
+    );
+    assert!(task.pr.is_none(), "{:?}", task.pr);
 
     // The next pass sends the task back at once: a new attempt is started.
     let calls = Arc::new(Mutex::new(Vec::new()));

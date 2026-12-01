@@ -384,6 +384,7 @@ mod tests {
                 reviewer: "codex/m1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             })
             .unwrap_or_else(|err| panic!("{err}"));
             let request_seq = ctx

@@ -742,11 +742,13 @@ pub fn derive_status(signal: &TaskSignal, live: &LiveAgents, now_ms: u64) -> Der
     }
     // An agent that has not reported a status yet is starting
     // (agents.py:150-152).
-    if mine.iter().any(|agent| {
-        !matches!(
-            agent.activity,
-            Some(Activity::Idle | Activity::Done | Activity::Blocked)
-        )
+    // The wait is bounded: an agent that never reports a status (a CLI the host
+    // cannot read, one that never got its brief) is starting only for
+    // `STARTING_MS` after the spawn, then it is judged like any quiet agent.
+    if mine.iter().any(|agent| match agent.activity {
+        Some(Activity::Working) => true,
+        None => starting(signal, now_ms),
+        Some(Activity::Idle | Activity::Done | Activity::Blocked) => false,
     }) {
         return Derived::working(None);
     }
@@ -1691,6 +1693,37 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_that_never_reports_is_working_only_while_it_is_starting() {
+        let signal_at = |started: u64| {
+            let mut signal = task(TaskStatus::Working);
+            signal.started_ms = Some(started);
+            signal
+        };
+        let mut quiet = worker(None);
+        quiet.since_ms = None;
+        let silent = LiveAgents::new(vec![quiet]);
+        assert_eq!(
+            derive_status(&signal_at(NOW - STARTING_MS + 1_000), &silent, NOW),
+            Derived::working(None)
+        );
+        assert_ne!(
+            derive_status(&signal_at(NOW - STARTING_MS), &silent, NOW).status,
+            DerivedStatus::Working,
+            "an agent that never reported must not read Working for ever"
+        );
+    }
+
+    #[test]
+    fn a_blocked_agent_reads_needs_you_asks() {
+        let row = derive_status(
+            &task(TaskStatus::Working),
+            &one(Some(Activity::Blocked)),
+            NOW,
+        );
+        assert_eq!(row.needs, Some(Need::Asks));
+    }
+
+    #[test]
     fn a_quiet_agent_on_its_own_work_is_working() {
         let (signal, _) = settled(TaskStatus::Working);
         let mut owning = worker(Some(Activity::Idle));
@@ -1841,6 +1874,7 @@ mod tests {
                 reviewer: "codex".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         };
         match asked.apply(&review) {

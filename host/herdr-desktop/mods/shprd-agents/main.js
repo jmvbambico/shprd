@@ -15,7 +15,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { knownAgents, nextCommand, run, setShared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { agentRows, herdrSpaceOf } from "./lib/tree.js";
@@ -73,9 +73,10 @@ export default class Agents extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        forgetAll(this);
-        this.failure = downNotice();
+        if (!onNoService(this)) {
+          forgetAll(this);
+          this.failure = downNotice();
+        }
         cx.notify();
         return;
       }
@@ -84,8 +85,8 @@ export default class Agents extends View {
       remember(this, this.client, await this.client.state());
       this.failure = null;
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -158,12 +159,15 @@ export default class Agents extends View {
     const t = theme();
     const colors = tone(t);
     const rows = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;
-    const body =
-      rows === null
+    const held = this.holding ? [note(t, this.holding)] : [];
+    const body = [
+      ...held,
+      ...(rows === null
         ? [note(t, this.failure ?? (this.state === null ? "Loading…" : "No run yet."))]
         : rows.length === 0
           ? [note(t, "No agents running.")]
-          : rows.map((row) => (row.kind === "head" ? this.head(t, row) : this.row(t, colors, row)));
+          : rows.map((row) => (row.kind === "head" ? this.head(t, row) : this.row(t, colors, row)))),
+    ];
     return v_flex()
       .size_full()
       .min_h(0)

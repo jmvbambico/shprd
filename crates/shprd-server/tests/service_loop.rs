@@ -241,6 +241,7 @@ impl Fixture {
                     reviewer: String::from("codex"),
                     degraded: false,
                     note: None,
+                    head: None,
                 },
                 &SystemClock,
             )
@@ -482,6 +483,7 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
         reviewer: String::from("codex"),
         degraded: false,
         note: None,
+        head: None,
     });
     fixture.write_findings("T2", "[]");
     let reviewed = worker.tick().expect("the verdict pass ran");

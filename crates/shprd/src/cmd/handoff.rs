@@ -597,6 +597,7 @@ pub fn handoff(
             brief: &brief,
             brief_path: &brief_path,
             worktree: &continuing,
+            tab_record: None,
         },
     );
     let (tab_id, title, ready) = match opened {

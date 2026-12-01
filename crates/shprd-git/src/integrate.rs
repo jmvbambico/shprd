@@ -804,6 +804,10 @@ mod land_lock_tests {
             ));
             drop(second);
         });
-        assert!(held.try_lock().is_ok());
+        // A child another test forks in this process holds a copy of the lock's
+        // descriptor (flock belongs to the open file description) until it
+        // execs, so the release can lag a few milliseconds: poll, as a real
+        // lander does, rather than assert on one instant.
+        lock_within(&held, std::time::Duration::from_secs(10)).expect("the lock is free again");
     }
 }

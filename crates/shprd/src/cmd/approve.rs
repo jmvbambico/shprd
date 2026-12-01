@@ -84,6 +84,11 @@ fn approve_task(ctx: &Ctx, args: &ApproveArgs, task_id: &str) -> Result<(), CliE
             attempt.branch, attempt.worktree
         )))
     })?;
+    // What a person approves is what a reviewer saw: the one rule every landing
+    // path asks, at the tip a landing would push.
+    if let Err(refusal) = shprd_core::rules::may_land(task, &head) {
+        return Err(CliError::Invalid(anyhow!("not approved: {refusal}")));
+    }
     let question = format!("approve {label} at {}? [y/N] ", land::short(&head));
     if !confirm::answered(args.yes, "shprd approve", &question)? {
         return Err(CliError::Invalid(anyhow!(

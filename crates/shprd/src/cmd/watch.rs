@@ -2207,6 +2207,7 @@ project_dirs = []
             reviewer: "codex".to_string(),
             degraded: false,
             note: None,
+            head: None,
         })
         .unwrap_or_else(|err| panic!("{err}"));
     }
@@ -3817,6 +3818,7 @@ project_dirs = []
             reviewer: "codex".to_string(),
             degraded: false,
             note: None,
+            head: None,
         })
         .unwrap_or_else(|err| panic!("{err}"));
         write_findings(&env, &scratch, "[]", Duration::from_secs(10));

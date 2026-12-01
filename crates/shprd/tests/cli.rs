@@ -204,8 +204,6 @@ fn happy_path_reaches_integrated() {
             "cargo test",
             "--changed",
             "crates/shprd/src/main.rs",
-            "--commit",
-            "abc123",
             "--skill-used",
             "tdd",
         ],

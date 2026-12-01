@@ -987,6 +987,7 @@ mod tests {
                 reviewer: "codex/m1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             })
             .map_err(failed)?;
         engine

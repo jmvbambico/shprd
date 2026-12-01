@@ -22,7 +22,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { shared, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { card as surface, cardHeader, note } from "./lib/panel.js";
 import { PR_WORDS, branchLine, openUrl, prSize, taskPr } from "./lib/taskpr.js";
@@ -52,6 +52,11 @@ export default class TaskPr extends View {
   }
 
   /** The task the panel picked, from the one shared selection. */
+  /** The pane's surface, with the quiet "Reconnecting…" line under the header while a read is held (D23). */
+  surf(t, kids) {
+    return surface(t, this.holding ? [kids[0], note(t, this.holding), ...kids.slice(1)] : kids);
+  }
+
   selected() {
     const thread = shared("tasks.thread");
     return taskById(this.state, thread?.task ?? null);
@@ -73,9 +78,10 @@ export default class TaskPr extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        this.failure = downNotice();
-        forgetAll(this);
+        if (!onNoService(this)) {
+          this.failure = downNotice();
+          forgetAll(this);
+        }
         cx.notify();
         return;
       }
@@ -85,8 +91,8 @@ export default class TaskPr extends View {
       this.failure = null;
       await this.readChanges();
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -149,7 +155,7 @@ export default class TaskPr extends View {
         ),
     );
     if (!task) {
-      return surface(t, [
+      return this.surf(t, [
         header,
         note(t, this.failure ?? "No task is open."),
         note(t, "Pick one in the list; its pull request shows here."),
@@ -158,7 +164,7 @@ export default class TaskPr extends View {
     }
     const card_ = taskPr(task);
     if (card_.kind !== "pr") {
-      return surface(t, [header, note(t, card_.line), div().flex_1()]);
+      return this.surf(t, [header, note(t, card_.line), div().flex_1()]);
     }
     const fill = card_.tone === "green" ? colors.green : colors.amber;
     const size = prSize(this.changes);
@@ -180,7 +186,7 @@ export default class TaskPr extends View {
         .hover((style) => style.bg(t.hover))
         .on_click(onClick)
         .child(label);
-    return surface(t, [
+    return this.surf(t, [
       header,
       v_flex()
         .flex_1()

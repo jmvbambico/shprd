@@ -459,6 +459,11 @@ pub struct ReviewRequest {
     /// Why this reviewer and not the first choice, when the engine moved the
     /// review on (out of quota); shown on the task's card.
     pub note: Option<String>,
+    /// The commit the reviewer's diff ended at (the request's own `head`), or,
+    /// for a request recorded before that was kept, the commit the hand-in
+    /// named. [`crate::rules::may_land`] compares it with the commit a landing
+    /// would push.
+    pub head: Option<String>,
     /// The `seq` of the event that recorded this request.
     ///
     /// A restart records a second request for the same attempt, so the two are
@@ -523,6 +528,10 @@ pub struct OverrideRecord {
     pub rule: String,
     /// Why it was overridden.
     pub reason: String,
+    /// The attempt whose failure it accepts, when it answered a card naming one.
+    pub attempt: Option<u32>,
+    /// The failed gate it accepts, when known.
+    pub gate: Option<String>,
     /// Sequence number of the event that recorded it.
     pub seq: u64,
 }
@@ -887,6 +896,7 @@ impl RunState {
                 reviewer,
                 degraded,
                 note,
+                head,
                 ..
             } => {
                 // A review dispatch never moves the task on: it stays Reported
@@ -894,10 +904,21 @@ impl RunState {
                 if let Some(entry) = self.tasks.get_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
+                    // The commit the reviewer's diff ended at. A request
+                    // recorded before that was kept reviewed the branch as it
+                    // was handed in, so the hand-in's commit stands for it; it
+                    // is still compared with the live tip before anything lands.
+                    let head = head.clone().or_else(|| {
+                        current
+                            .report
+                            .as_ref()
+                            .and_then(|report| report.commit.clone())
+                    });
                     current.reviews.push(ReviewRequest {
                         reviewer: reviewer.clone(),
                         degraded: *degraded,
                         note: note.clone(),
+                        head,
                         seq: event.seq,
                     });
                 }
@@ -1104,12 +1125,20 @@ impl RunState {
                     self.retired_needs.insert(*need);
                 }
             }
-            EventKind::Override { task, rule, reason } => {
+            EventKind::Override {
+                task,
+                rule,
+                reason,
+                attempt,
+                gate,
+            } => {
                 // An override with an empty task is run-wide: it belongs to the
                 // run, not to any one task.
                 let record = OverrideRecord {
                     rule: rule.clone(),
                     reason: reason.clone(),
+                    attempt: *attempt,
+                    gate: gate.clone(),
                     seq: event.seq,
                 };
                 if task.is_empty() {
@@ -1206,6 +1235,19 @@ impl RunState {
                         approved_head,
                         merged: false,
                     });
+                }
+            }
+            EventKind::TaskPrClosed { task, number } => {
+                // A closed pull request is no pull request for the task; an
+                // approval stays on the task (it names a commit, not a pull
+                // request) and is honoured only at that commit.
+                if let Some(entry) = self.tasks.get_mut(task)
+                    && entry
+                        .pr
+                        .as_ref()
+                        .is_some_and(|pr| pr.number == *number && !pr.merged)
+                {
+                    entry.pr = None;
                 }
             }
             EventKind::TaskApproved {
@@ -1379,6 +1421,8 @@ mod tests {
                     task: task.to_string(),
                     rule: rule.to_string(),
                     reason: "shipping anyway".to_string(),
+                    attempt: None,
+                    gate: None,
                 },
             ),
         ]
@@ -1997,6 +2041,34 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_task_pull_request_is_no_longer_read_as_open() {
+        let opened = ev(
+            3,
+            EventKind::TaskPrOpened {
+                task: "a".to_string(),
+                number: 12,
+                url: "https://example.invalid/pull/12".to_string(),
+                head: "shprd/r1/a".to_string(),
+            },
+        );
+        let closed = |seq, number| {
+            ev(
+                seq,
+                EventKind::TaskPrClosed {
+                    task: "a".to_string(),
+                    number,
+                },
+            )
+        };
+        // Closing another number leaves this one as it was.
+        let state =
+            fold_extra(vec![opened.clone(), closed(4, 99)]).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["a"].pr.as_ref().map(|pr| pr.number), Some(12));
+        let state = fold_extra(vec![opened, closed(4, 12)]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(state.tasks["a"].pr.is_none());
+    }
+
+    #[test]
     fn a_task_pull_request_and_its_outcome_fold_onto_the_task() {
         let state = match fold_extra(vec![
             ev(
@@ -2176,6 +2248,8 @@ mod tests {
                     task: "a".to_string(),
                     rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                     reason: "fine".to_string(),
+                    attempt: None,
+                    gate: None,
                 },
             ),
         ])

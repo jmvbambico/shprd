@@ -63,7 +63,7 @@ pub fn drop_task(
     ctx.check(&kind)?;
 
     let question = format!(
-        "drop {}? its branch is kept [y/N] ",
+        "drop {}? its work is archived and kept [y/N] ",
         dropped_phrase(&args.task, crate::summary::status_name(task.status), task)
     );
     if !confirm::answered(args.yes, "shprd drop", &question)? {
@@ -102,7 +102,7 @@ pub fn drop_task(
     // so: a dropped task's pull request stays open until they close it.
     if !ctx.json {
         println!(
-            "dropped {} ({}); its worktree and branch are kept",
+            "dropped {} ({}); its work is archived, and its worktree is kept while it holds uncommitted changes",
             args.task, args.reason
         );
     }
@@ -270,6 +270,7 @@ mod tests {
                     reviewer: "codex/m1".to_string(),
                     degraded: false,
                     note: None,
+                    head: None,
                 })
                 .map_err(|err| anyhow!("{err}"))?;
             engine

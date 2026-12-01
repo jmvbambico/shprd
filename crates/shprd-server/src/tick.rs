@@ -102,6 +102,13 @@ pub trait FactsSource: Send + Sync {
     fn idle_since(&self, _state: &RunState, _now_ms: u64) -> BTreeMap<String, u64> {
         BTreeMap::new()
     }
+
+    /// The live tasks whose agent is blocked (`Some(Blocked)`) or reports
+    /// nothing (`None`), which the status rules read as they are. The default
+    /// says every live agent is plainly at work.
+    fn odd_states(&self, _state: &RunState) -> BTreeMap<String, Option<Activity>> {
+        BTreeMap::new()
+    }
 }
 
 /// A forge a pass may read and write from its own thread.
@@ -120,6 +127,9 @@ pub type CheckedLiveFn = Arc<dyn Fn(&RunState) -> Option<BTreeSet<String>> + Sen
 /// Which live tasks have an agent that is idle, as the host reports it.
 pub type IdleFn = Arc<dyn Fn(&RunState) -> BTreeSet<String> + Send + Sync>;
 
+/// Which live tasks have a blocked or unreporting agent, as the host says.
+pub type StatesFn = Arc<dyn Fn(&RunState) -> BTreeMap<String, Option<Activity>> + Send + Sync>;
+
 /// The production facts: the forge the binary drives, and the host's agents.
 pub struct LiveFacts {
     /// The forge a landing would use, and the one its facts come from.
@@ -129,6 +139,8 @@ pub struct LiveFacts {
     /// Which live tasks have an idle agent; `None` reads every live agent as
     /// at work.
     pub idle: Option<IdleFn>,
+    /// Which live tasks have a blocked agent; `None` reads none as blocked.
+    pub blocked: Option<StatesFn>,
     /// The live reading that says when the host could not be asked; `None`
     /// trusts [`LiveFacts::live`] always.
     pub checked: Option<CheckedLiveFn>,
@@ -143,6 +155,7 @@ impl LiveFacts {
             forge,
             live,
             idle: None,
+            blocked: None,
             checked: None,
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
         }
@@ -151,6 +164,12 @@ impl LiveFacts {
     /// The same facts with a live reading that can say "could not ask".
     pub fn with_checked(mut self, checked: CheckedLiveFn) -> Self {
         self.checked = Some(checked);
+        self
+    }
+
+    /// The same facts with the host's blocked reading.
+    pub fn with_blocked(mut self, blocked: StatesFn) -> Self {
+        self.blocked = Some(blocked);
         self
     }
 
@@ -232,6 +251,12 @@ impl FactsSource for LiveFacts {
             Some(checked) => checked(state),
             None => Some((self.live)(state)),
         }
+    }
+
+    fn odd_states(&self, state: &RunState) -> BTreeMap<String, Option<Activity>> {
+        self.blocked
+            .as_ref()
+            .map_or_else(BTreeMap::new, |blocked| blocked(state))
     }
 
     fn idle_since(&self, state: &RunState, now_ms: u64) -> BTreeMap<String, u64> {
@@ -605,6 +630,7 @@ impl Worker {
         // already do.
         let (config, interval) = self.pass_config();
         let live = self.facts.live(&state);
+        let (tips, moved) = self.tips_and_moved(&state);
         let facts = Facts {
             prs: self.state_prs(&state),
             live: live.clone(),
@@ -612,12 +638,14 @@ impl Worker {
             settled_findings: self.settled_findings(&state),
             rewritten_findings: self.rewritten_findings(&state),
             protected: self.protected_tasks(&state),
-            moved: self.moved_tasks(&state),
+            moved,
+            tips,
         };
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
         let ladder = self.ladder_plan(&state);
         let phases = self.phases(&state, &facts, &ladder.retries);
+        crate::snapshot::remember_facts(&state, &facts);
         let steps = tick::plan(&Input {
             state: &state,
             phases: &phases,
@@ -1564,44 +1592,15 @@ impl Worker {
             .collect()
     }
 
-    /// The tasks ready to land whose branch tip is not the commit their hand-in
-    /// named: the worker wrote again after reporting (even if it has since
-    /// exited), so the landing must wait for its next hand-in.
-    ///
-    /// Only a task that could land is read, so a pass runs git for the few tasks
-    /// at the gate. A tip git cannot read counts as moved (the land is held).
-    fn moved_tasks(&self, state: &RunState) -> BTreeSet<String> {
-        state
-            .tasks
-            .values()
-            .filter(|task| {
-                task.status == TaskStatus::Passed && shprd_core::rules::ready_to_land(task).is_ok()
-            })
-            .filter(|task| {
-                let Some(attempt) = task.latest_attempt() else {
-                    return true;
-                };
-                let Some(reported) = attempt
-                    .report
-                    .as_ref()
-                    .and_then(|report| report.commit.as_deref())
-                else {
-                    return false;
-                };
-                match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
-                    Ok(head) => !shprd_core::tick::same_commit(&head, reported),
-                    // Fail closed: a tip that cannot be read may be a commit made
-                    // after the review (by a worker that has since exited), so
-                    // the land waits until it reads and matches the reviewed
-                    // commit. The coordinator hears of it once.
-                    Err(err) => {
-                        self.tell_unreadable_tip(state, &task.id, &err.to_string());
-                        true
-                    }
-                }
-            })
-            .map(|task| task.id.clone())
-            .collect()
+    /// The branch tips of the tasks that could land, and the ones of those that
+    /// must not land at their tip ([`read_tips`]); an unreadable tip is told to
+    /// the coordinator once.
+    fn tips_and_moved(&self, state: &RunState) -> (BTreeMap<String, String>, BTreeSet<String>) {
+        let read = read_tips(state);
+        for (task, reason) in &read.unreadable {
+            self.tell_unreadable_tip(state, task, reason);
+        }
+        (read.tips, read.moved)
     }
 
     /// Tells the coordinator, once per task for this process, that a land is
@@ -1840,6 +1839,20 @@ impl Worker {
         started: Option<&BTreeMap<String, u64>>,
         now_ms: u64,
     ) -> BTreeMap<String, (Derived, TaskSignal)> {
+        let odd = if live.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.facts.odd_states(state)
+        };
+        // An agent the host cannot report is held as starting for `STARTING_MS`
+        // after its spawn: the caller without the log still gets that grace for
+        // it, and for no other task.
+        let unreported_started =
+            (started.is_none() && odd.values().any(Option::is_none)).then(|| {
+                ledger::load(&self.repo)
+                    .map(|(_, events)| news::started_at(&events))
+                    .unwrap_or_default()
+            });
         state
             .tasks
             .keys()
@@ -1847,6 +1860,12 @@ impl Worker {
                 let mut signal = TaskSignal::from_state(state, id).unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
+                if signal.started_ms.is_none()
+                    && matches!(odd.get(id), Some(None))
+                    && let Some(at) = &unreported_started
+                {
+                    signal.started_ms = at.get(id).copied();
+                }
                 let agents = if live.contains(id) {
                     // An agent seen idle is quiet since it was first seen so: the
                     // status rules give it their grace and then read the task as
@@ -1854,11 +1873,13 @@ impl Worker {
                     let quiet = idle.get(id).copied();
                     LiveAgents::new(vec![LiveAgent {
                         address: id.clone(),
-                        activity: Some(if quiet.is_some() {
-                            Activity::Idle
-                        } else {
-                            Activity::Working
-                        }),
+                        // The host's state goes through unchanged: a blocked
+                        // agent reads "Needs you · asks" even with no hook ask.
+                        activity: match odd.get(id) {
+                            Some(host) => *host,
+                            None if quiet.is_some() => Some(Activity::Idle),
+                            None => Some(Activity::Working),
+                        },
                         since_ms: quiet,
                         ..LiveAgent::default()
                     }])
@@ -2867,10 +2888,12 @@ impl Worker {
         // The branch's tip, not the worktree's `HEAD` (see `land::tip_of_branch`).
         let head = land::tip_of_branch(&worktree, &attempt.branch)
             .map_err(|err| LandFail::at(task, "reading the branch tip", err))?;
-        let approved = found
-            .approved_head
-            .as_deref()
-            .is_some_and(|a| shprd_core::tick::same_commit(a, &head));
+        // The tip read here is what this landing pushes and merges: it lands
+        // only if it is the commit the review saw, under every policy (a task
+        // accepted after a failed gate included), and an approval counts only
+        // if it names it.
+        shprd_core::rules::may_land(found, &head).map_err(|err| err.to_string())?;
+        let approved = shprd_core::rules::approved_at(found, &head);
         let has_work = land::has_work(found);
         if self.local {
             return self.land_locally(
@@ -2915,7 +2938,9 @@ impl Worker {
                 {
                     // Best effort: a pull request that cannot be closed is left
                     // for a human, and the new attempt opens its own.
-                    let _ = forge.close(*number, &stale_pr_comment(task));
+                    if forge.close(*number, &stale_pr_comment(task)).is_ok() {
+                        self.record_pr_closed(task, *number);
+                    }
                 }
                 // Not a failure: the clash is recorded as the gate the planner
                 // sends the task back on, so this pass has done its job.
@@ -2974,6 +2999,23 @@ impl Worker {
                     self.repo.display()
                 )
             })?;
+        // The integration worktree is the run lock's to guard: a hand-run
+        // `shprd sync`, `gate`, `land` or `approve` holds it while it merges
+        // there, and a second merge at the same time can rewind the first.
+        // Waiting would hold the pass, so a busy lock ends this attempt and the
+        // next pass lands the task.
+        let _run_lock = match integrate::try_lock_run(&self.home, &repo_name, &run.run_id) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Ok(StepReport::failed(
+                    step,
+                    waiting_message(
+                        "another command is working in the integration worktree; landing is retried next pass",
+                    ),
+                ));
+            }
+            Err(err) => return Err(LandFail::at(&task.id, "taking the run lock", err)),
+        };
         let layout = Layout::from_settings(&self.home, &self.repo);
         let worktree = integrate::open_integration_branch(
             &self.repo,
@@ -3153,14 +3195,29 @@ impl Worker {
         })?;
         self.notify(Some(told));
         // Best effort: the new attempt opens its own pull request.
-        let _ = forge.close(
+        let closed = forge.close(
             number,
             &format!(
                 "{} is being redone because its CI checks failed; the new attempt opens its own pull request.",
                 task.id
             ),
         );
+        if closed.is_ok() {
+            self.record_pr_closed(&task.id, number);
+        }
         Ok(Some(failed))
+    }
+
+    /// Records that `task`'s pull request `number` was closed on the forge, so
+    /// the log stops reading it as open. Best effort, like the close itself:
+    /// the next pass reads the forge and finds no open pull request anyway.
+    fn record_pr_closed(&self, task: &str, number: u64) {
+        if let Ok(seq) = self.commit(EventKind::TaskPrClosed {
+            task: task.to_string(),
+            number,
+        }) {
+            self.notify(Some(seq));
+        }
     }
 
     /// Records what a landing touched, once per pull request and outcome.
@@ -3807,6 +3864,54 @@ fn waiting_message(reason: &str) -> String {
         .collect();
     capped.push('\u{2026}');
     capped
+}
+
+/// The branch tips of the tasks that could land, as one pass reads them.
+pub(crate) struct Tips {
+    /// Each readable tip, by task id.
+    pub tips: BTreeMap<String, String>,
+    /// The tasks that must not land at their tip: it is not the commit their
+    /// review saw ([`shprd_core::rules::may_land`]), or it could not be read.
+    pub moved: BTreeSet<String>,
+    /// The tasks whose tip could not be read, with git's reason.
+    pub unreadable: Vec<(String, String)>,
+}
+
+/// Reads the branch tip of every task that could land (not landed, and
+/// [`shprd_core::rules::ready_to_land`]), a passed task and a failure a person
+/// accepted alike.
+///
+/// The tip is the commit a landing pushes, so it is what the planner and the
+/// board judge an approval and a review by. A tip git cannot read counts as
+/// moved: it may be a commit made after the review, so the land waits until it
+/// reads and matches.
+pub(crate) fn read_tips(state: &RunState) -> Tips {
+    let mut read = Tips {
+        tips: BTreeMap::new(),
+        moved: BTreeSet::new(),
+        unreadable: Vec::new(),
+    };
+    for task in state.tasks.values().filter(|task| {
+        !matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped)
+            && shprd_core::rules::ready_to_land(task).is_ok()
+    }) {
+        let Some(attempt) = task.latest_attempt() else {
+            continue;
+        };
+        match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
+            Ok(tip) => {
+                if shprd_core::rules::moved_after_review(task, &tip) {
+                    read.moved.insert(task.id.clone());
+                }
+                read.tips.insert(task.id.clone(), tip);
+            }
+            Err(err) => {
+                read.moved.insert(task.id.clone());
+                read.unreadable.push((task.id.clone(), err.to_string()));
+            }
+        }
+    }
+    read
 }
 
 #[cfg(test)]
