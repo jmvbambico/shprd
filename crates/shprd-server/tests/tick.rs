@@ -4141,7 +4141,9 @@ fn a_merge_of_the_integration_branch_alone_re_pins_the_review_and_says_so() {
     // raises no 'new commits' card.
     let (guard, path, reviewed) = moved_branch();
     git_in(guard.path(), &["merge", "--no-edit", "integration/m8"]);
-    let head = git_in(guard.path(), &["rev-parse", "HEAD"]).trim().to_string();
+    let head = git_in(guard.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
     assert_ne!(reviewed, head);
     let mut log = vec![started()];
     log.extend(ready_task(2, "A", &reviewed, &path, "task", 1));

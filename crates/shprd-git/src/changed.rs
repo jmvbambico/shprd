@@ -43,7 +43,10 @@ pub fn only_base_merged_since(
     if reviewed == head {
         return Ok(true);
     }
-    if git.run(&["merge-base", "--is-ancestor", reviewed, head]).is_err() {
+    if git
+        .run(&["merge-base", "--is-ancestor", reviewed, head])
+        .is_err()
+    {
         return Ok(false);
     }
     let range = format!("{reviewed}..{head}");
@@ -52,7 +55,12 @@ pub fn only_base_merged_since(
         return Ok(false);
     }
     let own = |rev: &str| -> Result<String, GitError> {
-        let diff = git.run(&["diff", "--no-ext-diff", "--no-color", &format!("{base}...{rev}")])?;
+        let diff = git.run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            &format!("{base}...{rev}"),
+        ])?;
         Ok(normalize_patch(&diff))
     };
     Ok(own(reviewed)? == own(head)?)

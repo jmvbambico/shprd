@@ -3730,7 +3730,8 @@ mod tests {
         // rather than the status. A pass is final for the commit it judged, but
         // a passed task whose branch moved is reviewed again at its new head
         // (`a_passed_task_is_reviewed_again_at_its_new_head`).
-        for passed in [false] {
+        {
+            let passed = false;
             let log = vec![
                 started(1),
                 added(2, "a", &["src/a"], &[]),
@@ -5550,7 +5551,11 @@ mod tests {
         );
         log.push(passed_review(6, "a", 1, 5));
         let state = folded(&log);
-        assert!(state.check_as(&Actor::Engine, &repin(8).kind, 8_000).is_ok());
+        assert!(
+            state
+                .check_as(&Actor::Engine, &repin(8).kind, 8_000)
+                .is_ok()
+        );
         log.push(repin(8));
         let state = folded(&log);
         let task = state.tasks.get("a").expect("task a");

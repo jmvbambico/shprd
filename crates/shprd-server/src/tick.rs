@@ -1644,9 +1644,10 @@ impl Worker {
             .values()
             .filter(|task| task.status == TaskStatus::Passed)
         {
-            let (Some(attempt), Some(reviewed)) =
-                (task.latest_attempt(), shprd_core::rules::reviewed_head(task))
-            else {
+            let (Some(attempt), Some(reviewed)) = (
+                task.latest_attempt(),
+                shprd_core::rules::reviewed_head(task),
+            ) else {
                 continue;
             };
             let git = Git::new(PathBuf::from(&attempt.worktree));
