@@ -473,6 +473,16 @@ impl PiColumns {
 
     /// One column of one row, trimmed; empty when the row is too short.
     fn slice(line: &str, start: usize, end: usize) -> String {
+        // Header offsets are bytes; a row with a wide character before one is
+        // cut at the nearest character boundary instead of read as empty.
+        let mut start = start.min(line.len());
+        while !line.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = end.min(line.len());
+        while !line.is_char_boundary(end) {
+            end += 1;
+        }
         line.get(start..end).unwrap_or_default().trim().to_owned()
     }
 }
@@ -510,7 +520,7 @@ fn pi_table_models(spec: &HarnessSpec, text: &str) -> Result<Vec<CatalogModel>, 
         }
         models.push(CatalogModel {
             name: id.clone(),
-            efforts: if thinking == "yes" {
+            efforts: if thinking.eq_ignore_ascii_case("yes") {
                 levels.clone()
             } else {
                 Vec::new()

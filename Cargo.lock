@@ -1898,6 +1898,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tungstenite 0.30.0",
+ "unicode-width",
  "ureq",
 ]
 

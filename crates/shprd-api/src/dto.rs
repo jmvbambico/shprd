@@ -35,6 +35,9 @@ pub enum TaskStatusDto {
     Integrated,
     /// A human decided the task will not be done.
     Dropped,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<TaskStatus> for TaskStatusDto {
@@ -76,6 +79,9 @@ pub enum DerivedStatusDto {
     Merging,
     /// Finished, or it never will be.
     Done,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_views::derived::DerivedStatus> for DerivedStatusDto {
@@ -114,6 +120,9 @@ pub enum NeedKindDto {
     Stopped,
     /// Its provider cut it off and the retries are used up.
     Provider,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_views::derived::Need> for NeedKindDto {
@@ -648,6 +657,9 @@ pub enum AskKindDto {
     Permission,
     /// The agent offers a plan and waits for approval.
     Plan,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<AskKind> for AskKindDto {
@@ -760,6 +772,9 @@ pub enum CardKindDto {
     Decision,
     /// shprd tells; nothing is left to choose, and it never makes a task Needs you.
     Notice,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_views::cards::CardKind> for CardKindDto {
@@ -2253,6 +2268,22 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn an_enum_value_from_a_newer_service_reads_as_unknown() {
+        let status: TaskStatusDto = serde_json::from_str("\"paused\"").unwrap();
+        assert_eq!(status, TaskStatusDto::Unknown);
+        let derived: DerivedStatusDto = serde_json::from_str("\"parked\"").unwrap();
+        assert_eq!(derived, DerivedStatusDto::Unknown);
+        let need: NeedKindDto = serde_json::from_str("\"billing\"").unwrap();
+        assert_eq!(need, NeedKindDto::Unknown);
+        let ask: AskKindDto = serde_json::from_str("\"survey\"").unwrap();
+        assert_eq!(ask, AskKindDto::Unknown);
+        let card: CardKindDto = serde_json::from_str("\"warning\"").unwrap();
+        assert_eq!(card, CardKindDto::Unknown);
+        let known: TaskStatusDto = serde_json::from_str("\"working\"").unwrap();
+        assert_eq!(known, TaskStatusDto::Working);
+    }
 
     fn task_add() -> Action {
         Action::TaskAdd {
