@@ -33,6 +33,12 @@ describe("inputToMessages", () => {
     expect(inputToMessages("\x1b[15~").messages.some((m) => m.type === "key")).toBe(false);
   });
 
+  it("types nothing for an escape sequence it does not know (Shift+Tab, F5, Ctrl+Right)", () => {
+    for (const seq of ["\x1b[Z", "\x1b[15~", "\x1b[1;5C"]) {
+      expect(inputToMessages(seq).messages).toEqual([]);
+    }
+  });
+
   it("turns a pasted newline into a space, so a paste never presses Enter", () => {
     const { messages } = inputToMessages("rm -rf x\nls\r\npwd");
     expect(messages).toEqual([{ type: "input", data: "rm -rf x ls  pwd" }]);

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use shprd_core::log::SystemClock;
 use shprd_remote::{PasswordStore, RemoteError, Revoked, SessionRecord, Sessions};
 
-use crate::cli::{PasswordCommand, SessionsArgs, WebCommand};
+use crate::cli::{PasswordCommand, SessionsArgs, TokenCommand, WebCommand};
 use crate::ctx::{CliError, resolve_home, resolve_state_home};
 
 /// Runs one `shprd web` verb.
@@ -34,6 +34,7 @@ pub fn run(cmd: &WebCommand, home: Option<&Path>, json: bool) -> Result<(), CliE
     let dir = state_dir(home)?;
     match cmd {
         WebCommand::Password { cmd } => password(cmd, &dir, json),
+        WebCommand::Token { cmd } => token(cmd, &dir, json),
         WebCommand::Sessions(args) => sessions(args, &dir, json),
         WebCommand::Up(args) => super::web_tunnel::up(args, &dir, json),
         WebCommand::Down => super::web_tunnel::down(&dir, json),
@@ -90,6 +91,22 @@ fn password(cmd: &PasswordCommand, dir: &Path, json: bool) -> Result<(), CliErro
                 );
             }
             Ok(())
+        }
+    }
+}
+
+/// `shprd web token rotate`.
+fn token(cmd: &TokenCommand, dir: &Path, json: bool) -> Result<(), CliError> {
+    match cmd {
+        TokenCommand::Rotate => {
+            shprd_server::rotate_token(dir)
+                .map_err(|err| CliError::Invalid(anyhow!("could not rotate the token: {err}")))?;
+            if json {
+                print_json(json!({"ok": true, "token": "rotated"}))
+            } else {
+                println!("the loopback token is replaced; the old one no longer works");
+                Ok(())
+            }
         }
     }
 }

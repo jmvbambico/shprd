@@ -64,6 +64,10 @@ impl Fixture {
         let app = App::prepare(repo.path(), PORT, &Actor::Human, state.path(), None)
             .expect("prepare")
             .with_home(home.path().to_path_buf());
+        // Accept and override over the token also carry the web password (S34).
+        shprd_remote::PasswordStore::new(state.path())
+            .set_with_cost("shprd test password", 8, 1, 1)
+            .expect("the password sets");
         let info = app.info();
         let token = fs::read_to_string(&info.token_path)
             .expect("the token file")
@@ -92,7 +96,8 @@ impl Fixture {
             .method(method.clone())
             .uri(path)
             .header(header::HOST, HOST)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.token));
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("x-shprd-password", "shprd test password");
         if method != Method::GET {
             request = request.header("x-shprd", "1");
         }

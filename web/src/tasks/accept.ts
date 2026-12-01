@@ -112,6 +112,12 @@ export function commitRows(changes: TaskChangesDto | null): {
   return { rows, rest: Math.max(0, total - rows.length) };
 }
 
+/** The one line for protected paths the task touched undeclared (the desktop's `protectedLine`), or null. */
+export function protectedLine(changes: TaskChangesDto | null): string | null {
+  const paths = (changes?.protected ?? []).filter(Boolean);
+  return paths.length === 0 ? null : `Touches protected paths: ${paths.join(", ")}`;
+}
+
 /** The changed files, biggest first, at most [`FILES_SHOWN`], and how many were folded away. */
 export function changeRows(changes: TaskChangesDto | null): {
   rows: { path: string; stat: string; binary: boolean }[];
@@ -249,7 +255,10 @@ export function verbs(task: TaskDto | null, policy: string | null): Verbs {
   if (!task || !live) {
     return { accept: false, acceptBlocked: null, sendBack: false, drop: false, note: null };
   }
-  const reviewed = status === "passed" || task.derived.status === "ready";
+  // Accept is for work that waits on the person: Ready, or passed and asking about it.
+  // A task the engine is landing (merging) or still gating is not waiting for it.
+  const word = task.derived.status;
+  const reviewed = word === "ready" || task.accepted_failure || (status === "passed" && word === "needs_you");
   // The engine's land step says who waits (`awaits_accept`): a protected path
   // asks the person whatever the merge policy.
   const waits = task.awaits_accept === true || asksFirst(policy);

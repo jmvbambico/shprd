@@ -78,7 +78,13 @@ export function inputToMessages(data: string): Typed {
       text = "";
     }
   };
-  const multi = rest.length > 1 && !SEQUENCES.some(([sequence]) => sequence === rest);
+  const known = SEQUENCES.some(([sequence]) => sequence === rest);
+  // A chunk that starts with ESC and is not a sequence we know is a key we do not
+  // map (Shift+Tab, F5, Ctrl+Right): dropped, never typed into the agent as text.
+  if (rest.length > 1 && rest.startsWith("\x1b") && !known) {
+    return { messages: [], cut };
+  }
+  const multi = rest.length > 1 && !known;
   let i = 0;
   while (i < rest.length) {
     const sequence = SEQUENCES.find(([seq]) => rest.startsWith(seq, i));
