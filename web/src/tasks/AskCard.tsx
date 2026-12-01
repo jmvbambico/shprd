@@ -106,6 +106,26 @@ export function AskCard({
           </button>
         )
       ) : null}
+      {card.seq !== null ? (
+        <button
+          type="button"
+          className="plain-button"
+          disabled={busy}
+          onClick={() => {
+            if (card.seq === null || busy) {
+              return;
+            }
+            setBusy(true);
+            client
+              .action({ kind: "need.dismiss", seq: card.seq })
+              .then(() => onAnswered())
+              .catch((error) => setRefusal(reason(error)))
+              .finally(() => setBusy(false));
+          }}
+        >
+          Dismiss
+        </button>
+      ) : null}
       {refusal !== null ? (
         <p className="accept-error" role="alert">
           {refusal}
