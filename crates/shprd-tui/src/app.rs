@@ -31,6 +31,8 @@ pub struct App {
     pub quit: bool,
     /// The footer's line: what the last key did, or why the service refused it.
     pub message: Option<String>,
+    /// Actions posted and not yet answered: a repeated key does not post twice.
+    pending: std::collections::HashSet<String>,
     /// Set when the person asked for a fresh board; the caller clears it.
     pub refresh: bool,
 }
@@ -52,6 +54,7 @@ impl App {
             settings: SettingsState::default(),
             quit: false,
             message: None,
+            pending: std::collections::HashSet::new(),
             refresh: false,
         }
     }
@@ -98,6 +101,10 @@ impl App {
         }
         if keyed.handled {
             if let Some((what, _)) = &keyed.action {
+                if !self.pending.insert(what.clone()) {
+                    self.message = Some(format!("{what}: still waiting for the answer"));
+                    return None;
+                }
                 self.message = Some(format!("{what}…"));
             }
             return keyed.action;
@@ -115,6 +122,7 @@ impl App {
 
     /// Notes how a posted action ended.
     pub fn acted(&mut self, what: &str, result: Result<(), String>) {
+        self.pending.remove(what);
         self.message = Some(match result {
             Ok(()) => format!("{what}: done"),
             Err(reason) => format!("{what}: {reason}"),

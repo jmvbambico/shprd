@@ -3,4 +3,4 @@
 /**
  * What an agent is waiting for, as a card shows it.
  */
-export type AskKindDto = "question" | "permission" | "plan";
+export type AskKindDto = "question" | "permission" | "plan" | "unknown";

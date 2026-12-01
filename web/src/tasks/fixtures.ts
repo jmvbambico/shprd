@@ -14,6 +14,7 @@ const STORED: Record<DerivedStatusDto, TaskStatusDto> = {
   ready: "passed",
   merging: "passed",
   done: "integrated",
+  unknown: "queued",
 };
 
 /** One task, with the fields a test does not care about filled in. */

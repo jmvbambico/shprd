@@ -231,7 +231,7 @@ impl Client {
             .read_to_string()
             .map_err(|err| ClientError::Request(err.to_string()))?;
         if ok {
-            serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
+            serde_json::from_str(&text).map_err(|err| ClientError::Request(older_client(&err)))
         } else {
             let reason = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
@@ -248,19 +248,8 @@ impl Client {
     ) -> Result<T, ClientError> {
         let text =
             serde_json::to_string(body).map_err(|err| ClientError::Request(err.to_string()))?;
-        let mut response = self
-            .agent
-            .post(&format!("{}{}", self.base, path))
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .header("x-shprd", "1")
-            .header("Content-Type", "application/json")
-            .send(text)
-            .map_err(|err| ClientError::Request(err.to_string()))?;
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|err| ClientError::Request(err.to_string()))?;
-        serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
+        let request = self.agent.post(&format!("{}{}", self.base, path));
+        self.send_checked(request.config().http_status_as_error(false).build(), text)
     }
 }
 
@@ -280,7 +269,13 @@ fn get_json<T: serde::de::DeserializeOwned>(
         .body_mut()
         .read_to_string()
         .map_err(|err| ClientError::Request(err.to_string()))?;
-    serde_json::from_str(&text).map_err(|err| ClientError::Request(err.to_string()))
+    serde_json::from_str(&text).map_err(|err| ClientError::Request(older_client(&err)))
+}
+
+/// The line shown when the service's answer parses to nothing this build knows:
+/// a newer service that added a status or a card kind is not an outage.
+fn older_client(err: &serde_json::Error) -> String {
+    format!("this client is older than the service; update shprd ({err})")
 }
 
 /// Percent-encodes a query value.

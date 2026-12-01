@@ -1838,7 +1838,14 @@ fn database_message(row: &DatabaseMessage) -> Option<Message> {
 /// create one that was never there.
 fn open_ro(path: &Path) -> Option<rusqlite::Connection> {
     use rusqlite::OpenFlags;
-    let uri = format!("file:{}?mode=ro", path.display());
+    // `%`, `?` and `#` would end or garble the URI: escape them.
+    let escaped = path
+        .display()
+        .to_string()
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let uri = format!("file:{escaped}?mode=ro");
     rusqlite::Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -1966,6 +1973,24 @@ fn expand_path(location: &str, roots: &Roots) -> Option<PathBuf> {
     location.starts_with('/').then(|| PathBuf::from(location))
 }
 
+/// Resolves the longest existing prefix of `path`, then re-appends the rest.
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = path.canonicalize() {
+        return Some(resolved);
+    }
+    let mut tail = Vec::new();
+    let mut at = path;
+    while let Some(parent) = at.parent() {
+        tail.push(at.file_name()?);
+        if let Ok(mut resolved) = parent.canonicalize() {
+            resolved.extend(tail.iter().rev());
+            return Some(resolved);
+        }
+        at = parent;
+    }
+    None
+}
+
 /// The name `format`'s program gives `cwd` as one folder.
 ///
 /// Each program has its own folding rule, and a chat is only found when the
@@ -1991,7 +2016,10 @@ pub fn cwd_slug(format: TranscriptFormat, cwd: &Path) -> String {
     // resolved `/private/var/…` form, while the service may hold the symlinked
     // one (`/tmp/…`). The slug is built from the resolved path, so both spell
     // the same folder.
-    let resolved = cwd.canonicalize();
+    // A worktree that is gone cannot be resolved itself: its nearest existing
+    // ancestor is, and the rest is put back, so `/tmp/x` still meets
+    // `-private-tmp-x` after the directory was deleted.
+    let resolved = canonicalize_existing_prefix(cwd);
     let cwd: &Path = resolved.as_deref().unwrap_or(cwd);
     let text = cwd.to_string_lossy();
     match format {

@@ -125,7 +125,23 @@ const PARENT_CLAUDE_PREFIX: &str = "CLAUDE_CODE_";
 /// `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and
 /// friends set how Claude Code behaves, not which session it is in.
 const PARENT_CLAUDE_KEEP: &[&str] = &[
-    "USE_", "SKIP_", "DISABLE_", "ENABLE_", "MAX_", "OAUTH_", "CLIENT_", "API_",
+    "USE_",
+    "SKIP_",
+    "DISABLE_",
+    "ENABLE_",
+    "MAX_",
+    "OAUTH_",
+    "CLIENT_",
+    "API_",
+    "CUSTOM_",
+    "EXTRA_",
+    "SUBAGENT_",
+    "AUTO_",
+    "BASH_",
+    "SHELL_",
+    "GIT_BASH_",
+    "TMPDIR",
+    "DEBUG_",
 ];
 
 /// What shprd knows about the launch and wants the CLI to inherit.

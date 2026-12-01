@@ -7,10 +7,12 @@
 //! frozen frame, because nothing that can block runs on the drawing thread.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
 use shprd_tui::app::App;
 use shprd_tui::chat::ChatWorker;
 use shprd_tui::client::state_dir;
@@ -18,8 +20,12 @@ use shprd_tui::feed::{Feed, FeedEvent};
 use shprd_tui::settings::{Command as SettingsCommand, SettingsWorker};
 use shprd_tui::view::{Effect, ViewModel};
 
-/// How often the frame is redrawn, and the keyboard read, ms.
+/// How often the keyboard and the workers' channels are looked at.
 const FRAME: Duration = Duration::from_millis(100);
+
+/// The longest an unchanged screen goes without a redraw: clocks and ages on it
+/// move by themselves.
+const IDLE_REDRAW: Duration = Duration::from_secs(1);
 
 fn main() -> Result<()> {
     let home = std::env::var_os("HOME")
@@ -36,9 +42,10 @@ fn main() -> Result<()> {
     let mut feed = Feed::spawn(dir.clone(), repo.clone());
     let chat = ChatWorker::spawn(dir.clone(), repo.clone());
     let settings = SettingsWorker::spawn(dir, repo);
-    feed.refresh();
 
     let mut terminal = ratatui::init();
+    // Best effort: a terminal without bracketed paste sends a paste as keys.
+    let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
     let result = run(
         &mut terminal,
         &mut app,
@@ -47,6 +54,7 @@ fn main() -> Result<()> {
         chat.as_ref().ok(),
         settings.as_ref().ok(),
     );
+    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -60,8 +68,10 @@ fn now_ms() -> u64 {
 }
 
 /// Folds everything the worker saw since the last frame into the view.
-fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
+fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) -> bool {
+    let mut changed = false;
     while let Some(event) = feed.try_recv() {
+        changed = true;
         match event {
             FeedEvent::Hello { seq } => model.hello(seq, now_ms()),
             FeedEvent::Heard => model.heard(now_ms()),
@@ -86,7 +96,11 @@ fn drain(app: &mut App, model: &mut ViewModel, feed: &Feed) {
     if was_live && !model.view().link.is_live() {
         feed.reconnect();
     }
-    app.view = model.view().clone();
+    if changed || was_live != model.view().link.is_live() {
+        app.view = model.view().clone();
+        return true;
+    }
+    false
 }
 
 /// Hands a command to the chat thread, or says why it cannot.
@@ -101,16 +115,20 @@ fn submit(app: &mut App, chat: Option<&ChatWorker>, command: shprd_tui::chat::Co
 }
 
 /// Folds what the chat thread saw, and asks for the next read when one is due.
-fn pump_chat(app: &mut App, chat: Option<&ChatWorker>) {
-    let Some(worker) = chat else { return };
+fn pump_chat(app: &mut App, chat: Option<&ChatWorker>) -> bool {
+    let Some(worker) = chat else { return false };
+    let mut changed = false;
     while let Some(event) = worker.try_recv() {
         app.chat.apply(event);
+        changed = true;
     }
     if app.on_chat()
         && let Some(command) = app.chat.due(now_ms())
     {
         submit(app, chat, command);
+        changed = true;
     }
+    changed
 }
 
 /// Hands a command to the settings thread, or says why it cannot.
@@ -126,10 +144,12 @@ fn submit_settings(app: &mut App, worker: Option<&SettingsWorker>, command: Sett
 }
 
 /// Folds what the settings thread saw, and asks for the first read when due.
-fn pump_settings(app: &mut App, worker: Option<&SettingsWorker>) {
+fn pump_settings(app: &mut App, worker: Option<&SettingsWorker>) -> bool {
+    let mut changed = false;
     if let Some(worker) = worker {
         while let Some(event) = worker.try_recv() {
             app.settings.apply(event);
+            changed = true;
         }
     }
     if app.on_settings()
@@ -137,7 +157,9 @@ fn pump_settings(app: &mut App, worker: Option<&SettingsWorker>) {
         && let Some(command) = app.settings.due()
     {
         submit_settings(app, worker, command);
+        changed = true;
     }
+    changed
 }
 
 fn run(
@@ -148,59 +170,93 @@ fn run(
     chat: Option<&ChatWorker>,
     settings: Option<&SettingsWorker>,
 ) -> Result<()> {
+    let mut drawn = Instant::now();
+    let mut dirty = true;
     while !app.quit {
-        drain(app, model, feed);
+        dirty |= drain(app, model, feed);
         if !app.view.link.is_live() {
             // A feed thread that never started is started again here.
             feed.retry();
         }
-        pump_chat(app, chat);
-        pump_settings(app, settings);
-        terminal.draw(|frame| app.render(frame))?;
-        if event::poll(FRAME)? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press && app.on_chat() => {
-                    match key.code {
-                        KeyCode::Tab | KeyCode::Right => app.next(),
-                        KeyCode::BackTab | KeyCode::Left => app.prev(),
-                        KeyCode::Esc if app.chat.input.is_empty() => app.quit = true,
-                        _ => {
-                            if let Some(command) = app.chat.key(key, &app.view) {
-                                submit(app, chat, command);
-                            }
-                        }
-                    }
-                }
-                Event::Key(key) if key.kind == KeyEventKind::Press && app.on_settings() => {
-                    if app.settings.is_editing() {
-                        if let Some(command) = app.settings.key(key) {
-                            submit_settings(app, settings, command);
-                        }
-                    } else {
-                        match key.code {
-                            KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
-                            KeyCode::Tab | KeyCode::Right => app.next(),
-                            KeyCode::BackTab | KeyCode::Left => app.prev(),
-                            _ => {
-                                if let Some(command) = app.settings.key(key) {
-                                    submit_settings(app, settings, command);
-                                }
-                            }
-                        }
-                    }
-                }
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if let Some((what, action)) = app.key(key) {
-                        feed.act(what, action);
-                    }
-                    if std::mem::take(&mut app.refresh) {
-                        feed.refresh();
-                    }
-                }
-                // A resize redraws on the next pass; nothing else is ours.
-                _ => {}
+        dirty |= pump_chat(app, chat);
+        dirty |= pump_settings(app, settings);
+        if dirty || drawn.elapsed() >= IDLE_REDRAW {
+            app.view.now_ms = model.view().now_ms;
+            terminal.draw(|frame| app.render(frame))?;
+            drawn = Instant::now();
+            dirty = false;
+        }
+        if !event::poll(FRAME)? {
+            continue;
+        }
+        // Every pending event is handled before the next frame, so a paste
+        // costs one frame, not one per character.
+        loop {
+            dirty = true;
+            handle(event::read()?, app, feed, chat, settings);
+            if app.quit || !event::poll(Duration::ZERO)? {
+                break;
             }
         }
     }
     Ok(())
+}
+
+/// Folds one terminal event into the screen.
+fn handle(
+    event: Event,
+    app: &mut App,
+    feed: &Feed,
+    chat: Option<&ChatWorker>,
+    settings: Option<&SettingsWorker>,
+) {
+    match event {
+        // Raw mode turns Ctrl-C into a key, not a signal: it quits.
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('c') =>
+        {
+            app.quit = true;
+        }
+        Event::Paste(text) if app.on_chat() => app.chat.paste(&text, &app.view),
+        Event::Key(key) if key.kind == KeyEventKind::Press && app.on_chat() => match key.code {
+            KeyCode::Tab | KeyCode::Right => app.next(),
+            KeyCode::BackTab | KeyCode::Left => app.prev(),
+            KeyCode::Esc if app.chat.input.is_empty() => app.quit = true,
+            _ => {
+                if let Some(command) = app.chat.key(key, &app.view) {
+                    submit(app, chat, command);
+                }
+            }
+        },
+        Event::Key(key) if key.kind == KeyEventKind::Press && app.on_settings() => {
+            if app.settings.is_editing() {
+                if let Some(command) = app.settings.key(key) {
+                    submit_settings(app, settings, command);
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
+                    KeyCode::Tab | KeyCode::Right => app.next(),
+                    KeyCode::BackTab | KeyCode::Left => app.prev(),
+                    _ => {
+                        if let Some(command) = app.settings.key(key) {
+                            submit_settings(app, settings, command);
+                        }
+                    }
+                }
+            }
+        }
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if let Some((what, action)) = app.key(key) {
+                feed.act(what, action);
+            }
+            if std::mem::take(&mut app.refresh) {
+                feed.refresh();
+            }
+        }
+        // A resize redraws on the next pass; nothing else is ours.
+        _ => {}
+    }
 }

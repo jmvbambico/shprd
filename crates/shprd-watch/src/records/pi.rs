@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify, each_json_line, parse_rfc3339_ms,
-    truncate,
+    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify, cut_incremental, each_json_line,
+    parse_rfc3339_ms, truncate,
 };
 
 /// Scan one pi session record for errors.
@@ -66,9 +66,7 @@ pub fn scan_pi(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
 /// message that failed; a later answer, or a person's message that is not
 /// shprd's carry-on, means the turn is over.
 pub fn cut_pi(path: &Path) -> Result<Option<Cut>, ReadError> {
-    let mut cut: Option<Cut> = None;
-    let mut tries = 0u32;
-    each_json_line(path, |line| {
+    cut_incremental(path, |line, cut, tries| {
         let Some(message) = line.get("message") else {
             return;
         };
@@ -85,7 +83,7 @@ pub fn cut_pi(path: &Path) -> Result<Option<Cut>, ReadError> {
         match message.get("role").and_then(|v| v.as_str()) {
             Some("assistant") => {
                 if message.get("stopReason").and_then(|v| v.as_str()) == Some("error") {
-                    tries = tries.saturating_add(1);
+                    *tries = tries.saturating_add(1);
                     let text = message
                         .get("errorMessage")
                         .and_then(|v| v.as_str())
@@ -96,32 +94,28 @@ pub fn cut_pi(path: &Path) -> Result<Option<Cut>, ReadError> {
                         .or_else(|| line.get("id").and_then(|v| v.as_str()))
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("pi-{at}"));
-                    cut = Some(Cut {
+                    *cut = Some(Cut {
                         id,
                         kind: classify(text),
                         message: truncate(text),
                         at_ms: at,
                         resets_at_ms: None,
-                        tries,
+                        tries: *tries,
                     });
                 } else {
-                    cut = None;
+                    *cut = None;
                 }
             }
             Some("user") => {
                 let words = content_text(message.get("content"));
-                cut = None;
+                *cut = None;
                 if !words.contains(NUDGE_MARK) {
-                    tries = 0;
+                    *tries = 0;
                 }
             }
             _ => {}
         }
-    })?;
-    if let Some(cut) = &mut cut {
-        cut.tries = cut.tries.max(1);
-    }
-    Ok(cut)
+    })
 }
 
 /// The words of a pi message's `content`, whether it is a string or parts.
