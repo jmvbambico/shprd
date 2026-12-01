@@ -218,7 +218,10 @@ pub fn invalid_findings_prefix(task: &str) -> String {
 /// findings mid-write (`review --again`) reads the answer from here too.
 pub fn settled_mtime(path: &Path) -> Option<SystemTime> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let age = SystemTime::now().duration_since(modified).ok()?;
+    // A mtime in the future (clock skew) would never settle: read it as settled.
+    let age = SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or(FINDINGS_SETTLE);
     (age >= FINDINGS_SETTLE).then_some(modified)
 }
 
@@ -283,7 +286,16 @@ pub fn parse_report(bytes: &[u8], path: &Path) -> Result<ReviewReport, FindingsE
     #[serde(untagged)]
     enum Shape {
         Bare(Vec<Finding>),
-        Report(ReviewReport),
+        Report(StrictReport),
+    }
+    // The object form must carry `findings`: `{}` is a reviewer that wrote
+    // nothing, not one that found nothing.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictReport {
+        findings: Vec<Finding>,
+        #[serde(default)]
+        decisions: Vec<Decision>,
     }
     let shape: Shape = serde_json::from_slice(bytes).map_err(|source| FindingsError::Parse {
         path: path.to_path_buf(),
@@ -294,7 +306,10 @@ pub fn parse_report(bytes: &[u8], path: &Path) -> Result<ReviewReport, FindingsE
             findings,
             decisions: Vec::new(),
         },
-        Shape::Report(report) => report,
+        Shape::Report(report) => ReviewReport {
+            findings: report.findings,
+            decisions: report.decisions,
+        },
     })
 }
 
@@ -574,8 +589,11 @@ mod tests {
         .expect("the object is valid");
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.decisions[0].title, "Titan card stays dark");
-        let only = parse_report(br#"{"decisions":[{"title":"x"}]}"#, path).expect("valid");
-        assert!(only.findings.is_empty(), "decisions alone are no defect");
+        assert!(
+            parse_report(br#"{"decisions":[{"title":"x"}]}"#, path).is_err(),
+            "an object without findings is not a review"
+        );
+        assert!(parse_report(b"{}", path).is_err());
         let bare = parse_report(b"[]", path).expect("the bare array still reads");
         assert!(bare.findings.is_empty() && bare.decisions.is_empty());
         assert!(
