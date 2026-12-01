@@ -505,7 +505,14 @@ fn load_setting(home: &Path, repo: Option<&Path>) -> HostChoice {
 fn probe(setting: HostChoice) -> Probe {
     let window = window();
     // One `herdr-app status` answers both "is a window there" and "why not".
-    let status = window.status();
+    // A window that is only slow (a timeout, not a refusal) is asked once
+    // more: under load "late" must not read as "not there".
+    let mut status = window.status();
+    let mut slow = matches!(status, Err(shprd_mux_hc::Error::Timeout { .. }));
+    if slow {
+        status = window.status();
+        slow = matches!(status, Err(shprd_mux_hc::Error::Timeout { .. }));
+    }
     let attached = status.is_ok();
     let mut probe = Probe {
         window: attached,
@@ -517,7 +524,9 @@ fn probe(setting: HostChoice) -> Probe {
         herdr_running: on_path("herdr")
             && herdr_server_answers(shprd_mux_herdr::HerdrMux::new(), HERDR_PROBE_TIMEOUT),
     };
-    let ask_core = attached || setting == HostChoice::HerdrDesktop;
+    // A window that went silent still has a core, and workers are headless in
+    // it: the core is asked, or the run would pick the wrong host.
+    let ask_core = attached || slow || setting == HostChoice::HerdrDesktop;
     if ask_core {
         let endpoint = endpoint();
         // A core that does not answer in time is asked once more with a longer

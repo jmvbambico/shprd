@@ -2667,8 +2667,15 @@ pub fn real_mux() -> Box<dyn Host> {
 ///
 /// Only the tab the active run's log says this task's latest attempt opened is
 /// reachable, so a prompt can never land in another run's agent.
-pub fn prompt(mux: &dyn Host, repo: &Path, task: &str, text: &str) -> Result<(), CliError> {
-    let home = crate::ctx::resolve_home(None)?;
+pub fn prompt(
+    mux: &dyn Host,
+    repo: &Path,
+    home: Option<&Path>,
+    task: &str,
+    text: &str,
+) -> Result<(), CliError> {
+    // The global `--home` wins over the environment, as it does for every verb.
+    let home = crate::ctx::resolve_home(home)?;
     // Reading the log needs the root; the actor and the flags only matter to a
     // verb that writes.
     let ctx = Ctx::new(repo.to_path_buf(), Actor::Human, false, true);
@@ -2727,7 +2734,14 @@ pub(crate) fn task_pane(
     let wanted = std::fs::read_to_string(&record).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("reading {}", record.display())))
     })?;
-    all_handles(mux)
+    // A host that cannot be asked is not a host that has no such tab: the
+    // caller is told the host did not answer, not that the worker is gone.
+    let handles = try_all_handles(mux).map_err(|err| {
+        CliError::other(anyhow!(err).context(format!(
+            "the host could not be asked for task {task:?}'s tab; try again"
+        )))
+    })?;
+    handles
         .into_iter()
         .find(|tab| tab.id.as_str() == wanted.trim())
         .map(|tab| tab.root_pane)
@@ -2743,18 +2757,11 @@ pub(crate) fn task_pane(
 /// one it is holding. A host that cannot be asked answers fewer handles, which
 /// every caller reads as "not there" (the safe direction).
 pub(crate) fn all_handles(mux: &dyn Host) -> Vec<shprd_mux::Tab> {
-    // A circuit breaker: the first host error ends the lookup. A host that is
-    // slow enough to time out would otherwise cost one timeout per space and
-    // one more for the agent list, so a pass could spend minutes on one dead
-    // core. What was read so far is answered, which every caller reads as "not
-    // there" for the rest (the safe direction).
+    // A circuit breaker: the first host error ends the lookup, and what was
+    // read so far is answered. Callers that must tell "not there" from "could
+    // not ask" use [`try_all_handles`].
     let mut handles: Vec<shprd_mux::Tab> = Vec::new();
-    let spaces = match mux.list_spaces() {
-        Ok(spaces) => spaces,
-        // A host with headless agents only has no spaces to list.
-        Err(shprd_mux::MuxError::Unsupported(_)) => Vec::new(),
-        Err(_) => return handles,
-    };
+    let spaces = mux.list_spaces().unwrap_or_default();
     for space in &spaces {
         match mux.list_tabs(&space.id) {
             Ok(tabs) => handles.extend(tabs),
@@ -2768,6 +2775,27 @@ pub(crate) fn all_handles(mux: &dyn Host) -> Vec<shprd_mux::Tab> {
             .map(|agent| agent.tab),
     );
     handles
+}
+
+/// [`all_handles`] that says so when the host could not be asked: the first
+/// host error ends the lookup and is returned, never read as "no tabs".
+pub(crate) fn try_all_handles(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, shprd_mux::MuxError> {
+    let mut handles: Vec<shprd_mux::Tab> = Vec::new();
+    let spaces = match mux.list_spaces() {
+        Ok(spaces) => spaces,
+        // A host with headless agents only has no spaces to list.
+        Err(shprd_mux::MuxError::Unsupported(_)) => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    for space in &spaces {
+        handles.extend(mux.list_tabs(&space.id)?);
+    }
+    match mux.list_agents() {
+        Ok(agents) => handles.extend(agents.into_iter().map(|agent| agent.tab)),
+        Err(shprd_mux::MuxError::Unsupported(_)) => {}
+        Err(err) => return Err(err),
+    }
+    Ok(handles)
 }
 
 /// The directory the coordinator records live under: `<home>/.shprd/coordinators`.
@@ -3191,15 +3219,29 @@ fn recorded_coordinator(
     if !record.agent || mux.is_foreign_agent(&record.pane) {
         return None;
     }
-    let pane = mux
-        .list_tabs(&space.id)
-        .ok()?
-        .into_iter()
-        .map(|tab| tab.root_pane)
-        .find(|pane| *pane == record.pane)?;
+    // A host that cannot answer is not a host that says the pane is gone: on an
+    // error the recorded pane is kept, so a hiccup at start never ends a
+    // running coordinator and its conversation.
+    let pane = match mux.list_tabs(&space.id) {
+        Ok(tabs) => tabs
+            .into_iter()
+            .map(|tab| tab.root_pane)
+            .find(|pane| *pane == record.pane)?,
+        Err(err) => {
+            tracing::warn!(%err, "the host could not list tabs; keeping the recorded coordinator");
+            return Some(FoundCoordinator {
+                pane: record.pane,
+                program: record.program.unwrap_or_default(),
+                started_ms: None,
+            });
+        }
+    };
     match mux.agent_state(&pane) {
-        Ok(AgentState::Done) | Err(_) => return None,
+        Ok(AgentState::Done) | Err(shprd_mux::MuxError::NotFound { .. }) => return None,
         Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(%err, "the host could not tell the coordinator's state; keeping it");
+        }
     }
     let started_ms = mux
         .list_coordinators()
