@@ -536,7 +536,11 @@ fn step_for(
         }
         return Some(Step::NeedsYou {
             task: task.id.clone(),
-            body: needs_you_body_moved(&task.id),
+            body: if review_unpinned(task) {
+                needs_you_body_unpinned(&task.id)
+            } else {
+                needs_you_body_moved(&task.id)
+            },
         });
     }
     if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
@@ -971,7 +975,10 @@ fn already_asked(state: &RunState, task: &Task) -> bool {
 /// latest review: a card raised about an earlier review does not count, so a
 /// later attempt that moves again is told again.
 fn already_told_moved(state: &RunState, task: &Task) -> bool {
-    let marker = needs_you_body_moved(&task.id);
+    let markers = [
+        needs_you_body_moved(&task.id),
+        needs_you_body_unpinned(&task.id),
+    ];
     let since = task
         .latest_attempt()
         .and_then(|attempt| attempt.reviews.last())
@@ -979,7 +986,7 @@ fn already_told_moved(state: &RunState, task: &Task) -> bool {
         .unwrap_or(0);
     state.escalations.iter().any(|escalation| {
         escalation.task.as_deref() == Some(task.id.as_str())
-            && escalation.body == marker
+            && markers.contains(&escalation.body)
             && escalation.seq > since
     })
 }
@@ -989,6 +996,23 @@ fn already_told_moved(state: &RunState, task: &Task) -> bool {
 pub fn needs_you_body_moved(task: &str) -> String {
     format!(
         "{task} has new commits after its review and will not land by itself: send it back to its worker or drop it in the Tasks pane"
+    )
+}
+
+/// Whether the latest attempt's review cannot be tied to a commit: it was
+/// recorded before heads were kept and the hand-in named no commit.
+fn review_unpinned(task: &Task) -> bool {
+    rules::reviewed_head(task).is_none()
+        && task
+            .latest_attempt()
+            .is_some_and(|attempt| !attempt.reviews.is_empty())
+}
+
+/// What a person is told when a passed task's review cannot be pinned to a
+/// commit, so the land is held: no commit was written after the review.
+pub fn needs_you_body_unpinned(task: &str) -> String {
+    format!(
+        "{task}'s review cannot be pinned to a commit, so it will not land by itself: send it back to its worker for a fresh review or drop it in the Tasks pane"
     )
 }
 
