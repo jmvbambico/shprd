@@ -1131,8 +1131,12 @@ export default class Settings extends View {
     // close. (The save's own answer replaces the prompt it wrote, so the two are
     // compared by id and not by identity.)
     if (this.prompt?.id !== prompt.id) return;
+    // A refusal whose words are no longer unsaved (the box was put back to what is
+    // stored, or an undo ran behind the refused save) has nothing left to guard:
+    // it must not keep "‹ Prompts" stuck on the editor.
+    const unsaved = (this.editor?.value?.() ?? "") !== this.editorSaved;
     const refusedHere =
-      this.refusal !== null && String(this.refusal.key ?? "") === `prompts.${prompt.id}`;
+      unsaved && this.refusal !== null && String(this.refusal.key ?? "") === `prompts.${prompt.id}`;
     if (refusedHere) {
       // The words are still only in the box: the editor stays with the service's
       // reason over it, and the next `Esc` closes the window instead (see
