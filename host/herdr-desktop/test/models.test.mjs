@@ -38,6 +38,9 @@ import {
   selectionLabel,
   selectionWrites,
   roleWrites,
+  LEVEL,
+  SCOPES,
+  scopeOf,
   newLine,
   defaultModel,
   withLine,
@@ -632,6 +635,16 @@ test("in this repo's scope a switch that would keep an inherited model is not wr
   const repo = roleWrites(document, "worker", before, after, true);
   assert.deepEqual(repo.writes, []);
   assert.match(repo.blocked, /model it inherits from Everywhere/);
+  // The refusal sends the person to a control the window draws: the switch is
+  // labelled LEVEL.label and its choices are SCOPES' words, which is what the
+  // dropdown shows (shprd-settings levelBar reads the same list).
+  assert.ok(repo.blocked.includes(`“${LEVEL.label}” to “${scopeOf("you").word}”`), repo.blocked);
+  for (const word of repo.blocked.match(/“([^”]+)”/g).map((q) => q.slice(1, -1))) {
+    assert.ok(
+      word === LEVEL.label || SCOPES.some((scope) => scope.word === word),
+      `“${word}” is a word the settings window shows`,
+    );
+  }
   // Everywhere clears it where it lives, so the switch goes through.
   const you = roleWrites(document, "worker", before, after, false);
   assert.equal(you.blocked, null);
@@ -641,4 +654,23 @@ test("in this repo's scope a switch that would keep an inherited model is not wr
   assert.equal(roleWrites(own, "worker", before, after, true).blocked, null);
   const picked = { ...after, model: "glm" };
   assert.equal(roleWrites(document, "worker", before, picked, true).blocked, null);
+});
+
+test("the level dropdown draws the scope words a refusal names, and offers the same two", async () => {
+  const { tree } = await drawn("agents", { scope: "repo" });
+  const level = walk(tree()).find((node) => node.idv === "level");
+  assert.ok(level, "the agents page has the level switch");
+  const words = (node) => [
+    ...node.kids.filter((kid) => typeof kid === "string"),
+    ...node.kids.flatMap((kid) => (kid?.__node ? words(kid.__node) : [])),
+  ];
+  assert.ok(words(level).includes(scopeOf("repo").word), "the switch shows This repo");
+  click(tree(), "level");
+  const opened = herdr.OVERLAYS.at(-1);
+  assert.equal(opened?.props?.key, "scope");
+  assert.deepEqual(
+    opened.props.options.map((option) => option.label),
+    SCOPES.map((scope) => scope.word),
+    "the choices are SCOPES' words: Everywhere and This repo",
+  );
 });

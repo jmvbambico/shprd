@@ -943,8 +943,19 @@ export class Client {
     const init = { method, headers: this.headers(write) };
     if (body !== null) init.body = JSON.stringify(body);
     const call = (async () => {
-      const answer = await this.fetch(url, init);
-      const text = await answer.text();
+      let answer;
+      let text;
+      try {
+        answer = await this.fetch(url, init);
+        text = await answer.text();
+      } catch (err) {
+        // The connection was refused or dropped (a service restarting, D32): that
+        // is nothing answering, not the service refusing, so it is a
+        // [`noAnswer`] — for a write, one whose outcome is unknown — and a
+        // caller never undoes or reports it as a refusal.
+        if (err instanceof ServiceError) throw err;
+        throw noAnswer(write ? WRITE_UNKNOWN : undefined);
+      }
       let parsed = null;
       if (typeof text === "string" && text.trim() !== "") {
         try {

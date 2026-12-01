@@ -535,7 +535,7 @@ export default class Settings extends View {
 
   /**
    * What an accepted write leaves behind besides "saved": a Reset puts the
-   * inherited words back in the box at once, and a write to Everywhere that this
+   * inherited words back in the box at once, and a write to every repository that this
    * repository overrides says so, since nothing changes on screen.
    */
   notePut(write, reply) {
@@ -550,7 +550,7 @@ export default class Settings extends View {
     if (!write.for_repo && write.value !== null && row?.source === "repo_entry") {
       this.refusal = {
         key: write.key,
-        text: "Saved for every repository, but this repo sets its own value, so nothing changes here. Switch to “This repo” to change it.",
+        text: `Saved for every repository, but this repo sets its own value, so nothing changes here. Switch “${LEVEL.label}” to “${scopeOf("repo").word}” to change it.`,
       };
     }
   }
@@ -1499,10 +1499,11 @@ export default class Settings extends View {
         .child(LEVEL.one);
     }
     const repository = this.settings?.repo ?? null;
-    const word = this.scope === "repo" ? "This repo" : "Everywhere";
+    // The words come from SCOPES, the same list a refusal names a scope from.
+    const word = scopeOf(this.scope).word;
     const options = [
-      { id: "you", label: "Everywhere", icon: "globe" },
-      { id: "repo", label: "This repo", hint: repository ?? undefined, icon: "branch" },
+      { id: "you", label: scopeOf("you").word, icon: "globe" },
+      { id: "repo", label: scopeOf("repo").word, hint: repository ?? undefined, icon: "branch" },
     ];
     const rec = this.rec("scope");
     return v_flex()

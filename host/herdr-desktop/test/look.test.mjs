@@ -142,3 +142,33 @@ test("absorb does not bring back a dismissed pass toast while the error stands, 
 function visibleCount(view) {
   return view.items.filter((item) => !view.dismissed.has(item.id)).length;
 }
+
+test("D4: a needs-you toast opens the task's own tab, never a command of a mod that may not be loaded", () => {
+  herdr.reset();
+  const view = new Toasts();
+  view.state = {
+    seq: 1,
+    tasks: [{ id: "T7", title: "shprd test", space: "s1", derived: { status: "needs_you" } }],
+    spaces: [],
+  };
+  view.open({ level: "warning", task: "T7", id: "news:1" });
+  const names = herdr.RUNS.map((call) => call.name);
+  assert.ok(!names.some((name) => name.startsWith("shprd-")), `no cross-mod command: ${names.join(", ")}`);
+  assert.ok(names.includes("tab.new") || names.includes("tab.select"), `the task's tab opens: ${names.join(", ")}`);
+  const opened = herdr.RUNS.find((call) => call.name === "tab.new");
+  assert.equal(opened?.args?.mod, "shprd-chat", "the tab is the task's chat");
+});
+
+test("no mod calls another mod's command (AGENTS.md: it may not be the shown child)", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const mods = join(root, "mods");
+  for (const name of readdirSync(mods).filter((entry) => entry.startsWith("shprd-"))) {
+    const file = join(mods, name, "main.js");
+    if (!existsSync(file)) continue;
+    const code = readFileSync(file, "utf8")
+      .split("\n")
+      .filter((line) => !/^\s*(\/\/|\*)/.test(line))
+      .join("\n");
+    assert.doesNotMatch(code, /\brun\(\s*["'`]shprd-/, `${name}/main.js calls a shprd mod's command`);
+  }
+});

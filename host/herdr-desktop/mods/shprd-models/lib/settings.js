@@ -711,13 +711,15 @@ export const TITLE = "Settings";
 /**
  * Where a write goes: your own settings, or this repository's entry.
  *
- * It is Shepherdr's level switch with shprd's two layers: `You` is the person's
- * own file (every repository, unless one sets its own), and `This repo` is the
- * entry for the repository this service serves. `for_repo` is what the write
- * sends, so the words and the write can never disagree.
+ * It is Shepherdr's level switch with shprd's two layers: `Everywhere` is the
+ * person's own file (every repository, unless one sets its own), and `This repo`
+ * is the entry for the repository this service serves. `word` is what the
+ * window's dropdown draws and what every sentence about a scope names, and
+ * `for_repo` is what the write sends, so the words, the control and the write
+ * can never disagree.
  */
 export const SCOPES = [
-  { id: "you", word: "You", for_repo: false },
+  { id: "you", word: "Everywhere", for_repo: false },
   { id: "repo", word: "This repo", for_repo: true },
 ];
 
@@ -1379,7 +1381,7 @@ export function selectionWrites(roleId, before, after) {
  * take effect there.
  *
  * In "This repo" scope a cleared model, level, speed or access mode only removes
- * the repo's own override: a value inherited from "Everywhere" stays, and the
+ * the repo's own override: a value inherited from the person's own layer stays, and the
  * service would refuse the pair (or store a mismatch) with the new program. When
  * the program changes and such an inherited value would survive, nothing is sent
  * and `blocked` says which, so the row can say it instead of storing half a switch.
@@ -1402,7 +1404,7 @@ export function roleWrites(document, roleId, before, after, repo) {
   if (inherited.length === 0) return { writes, blocked: null };
   return {
     writes: [],
-    blocked: `This repo would keep the ${inherited.join(", ")} it inherits from Everywhere, which the new program may not accept. Switch to “Everywhere” to change the program.`,
+    blocked: `${scopeOf("repo").word} would keep the ${inherited.join(", ")} it inherits from ${scopeOf("you").word}, which the new program may not accept. Switch “${LEVEL.label}” to “${scopeOf("you").word}” to change the program.`,
   };
 }
 
