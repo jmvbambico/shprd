@@ -636,9 +636,6 @@ fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliErr
     let Ok(state) = ctx.state() else {
         return Ok(());
     };
-    let Some(run) = state.run.as_ref() else {
-        return Ok(());
-    };
     let Some(attempt) = state
         .tasks
         .get(&args.task)
