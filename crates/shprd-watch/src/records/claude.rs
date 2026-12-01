@@ -427,7 +427,7 @@ mod tests {
             parse_reset("resets Jan 2 at 9am (UTC)", dec),
             Some(1_798_880_400_000)
         );
-        // March record, January reset (under 180 days back): still next year.
+        // March record, January reset (more than a day back): rolls to next year.
         let mar = 1_773_576_000_000; // 2026-03-15T12:00Z
         assert_eq!(
             parse_reset("resets Jan 2 at 9am (UTC)", mar),

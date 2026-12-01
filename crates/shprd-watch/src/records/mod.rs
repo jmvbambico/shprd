@@ -262,8 +262,11 @@ pub fn classify(text: &str) -> ErrorKind {
     let normalised = text.replace('_', " ").to_lowercase();
     let hit = |needles: &[&str]| needles.iter().any(|n| normalised.contains(n));
     let code = |codes: &[&str]| {
+        // Tokens keep `.`, `-` and `,` inside them so "1.401s" and "req-401-abc"
+        // stay one token; only a trailing stop is trimmed ("status 401.").
         normalised
-            .split(|c: char| !c.is_ascii_alphanumeric())
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ',')))
+            .map(|t| t.trim_matches(|c: char| matches!(c, '.' | '-' | ',')))
             .any(|token| codes.contains(&token))
     };
     if hit(AUTH) {
@@ -669,6 +672,15 @@ mod tests {
             ErrorKind::RateLimit
         );
         assert_eq!(classify("HTTP 401"), ErrorKind::Auth);
+        assert_eq!(classify("status 401."), ErrorKind::Auth);
+        assert_eq!(
+            classify("rate_limit try again in 1.401s"),
+            ErrorKind::RateLimit
+        );
+        assert_eq!(
+            classify("rate_limit request id req-401-abc"),
+            ErrorKind::RateLimit
+        );
     }
 
     #[test]
