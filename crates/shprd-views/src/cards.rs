@@ -226,12 +226,15 @@ pub fn card_at(state: &RunState, escalation: &Escalation, now_ms: u64) -> Option
     // An unchanged failure is the card already drawn (the earliest with those
     // words), never a new one; a changed error replaces it in place.
     if let Some(family) = repeated_failure_family(&escalation.body)
-        && state.escalations.iter().any(|other| {
-            other.task == escalation.task
-                && repeated_failure_family(&other.body) == Some(family)
-                && ((other.seq > escalation.seq && other.body != escalation.body)
-                    || (other.seq < escalation.seq && other.body == escalation.body))
-        })
+        && state
+            .escalations
+            .iter()
+            .filter(|other| other.task == escalation.task)
+            .any(|other| {
+                repeated_failure_family(&other.body) == Some(family)
+                    && ((other.seq > escalation.seq && other.body != escalation.body)
+                        || (other.seq < escalation.seq && other.body == escalation.body))
+            })
     {
         return None;
     }

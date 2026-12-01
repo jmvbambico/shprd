@@ -73,13 +73,26 @@ pub fn drop_task(
         )));
     }
 
+    // The task's own land lock, held across the drop: a land already pushing
+    // its branch would otherwise record `TaskLanded` on a task this verb is
+    // dropping, and the janitor would then delete what the drop promised to
+    // keep. A drop never lands, so it takes only the one lock.
+    let home = crate::ctx::resolve_home(home)?;
+    let layout = crate::ctx::resolve_layout(Some(&home), &ctx.root)?;
+    let repo_name = crate::cmd::land::repo_name(ctx)?;
+    let _land = shprd_git::integrate::lock_land_in(&layout, &repo_name, &args.task)
+        .map_err(|err| CliError::other(anyhow!(err).context("taking the land lock")))?;
+
     // The agents go first. A space left open is a worker that can keep typing
     // into a task the run has decided against — its branch may be archived and
     // its worktree gone by the time it commits — so a close that genuinely
     // fails refuses the drop, and nothing is written.
-    stop_task_tabs(mux, ctx, home, &run.run_id, &args.task)?;
+    stop_task_tabs(mux, ctx, Some(&home), &run.run_id, &args.task)?;
     let event = ctx.commit(kind)?;
     crate::cmd::emit(ctx, &event)?;
+    // The pull request is the person's to close on the forge, and closing it
+    // here would be shprd acting on a forge nobody asked it to. The card says
+    // so: a dropped task's pull request stays open until they close it.
     if !ctx.json {
         println!(
             "dropped {} ({}); its worktree and branch are kept",

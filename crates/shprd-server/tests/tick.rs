@@ -1375,7 +1375,8 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .expect("the repo has a name");
-    let held = shprd_git::integrate::lock_land(&fixture.home, &repo_name, "A").expect("lock");
+    let layout = shprd_git::worktree::Layout::from_settings(&fixture.home, &fixture.repo);
+    let held = shprd_git::integrate::lock_land_in(&layout, &repo_name, "A").expect("lock");
     let report = std::thread::scope(|scope| {
         let pass = scope.spawn(|| worker.tick().expect("the pass ran"));
         std::thread::sleep(std::time::Duration::from_millis(300));

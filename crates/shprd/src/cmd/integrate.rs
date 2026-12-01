@@ -40,6 +40,21 @@ pub fn verb(
         commits: Vec::new(),
     };
     ctx.check(&landed)?;
+    let home = resolve_home(home)?;
+    let layout = Layout::from_settings(&home, &ctx.root);
+    let repo_name = repo_name(ctx)?;
+    // The run id only picks the lock, so it is the one thing read before it.
+    let run_id = ctx
+        .state()?
+        .run
+        .as_ref()
+        .map(|run| run.run_id.clone())
+        .ok_or_else(|| CliError::other(anyhow!("no run has started")))?;
+    // The log is read *under* the lock and never before it: a landing that
+    // finished between the read and the picks would have its commits picked
+    // again on a re-run, and the crash the finding names is exactly a pick that
+    // happened but whose event was never recorded.
+    let _lock = crate::cmd::run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     let state = ctx.state()?;
     let run = state
         .run
@@ -50,11 +65,13 @@ pub fn verb(
         .get(&args.task)
         .cloned()
         .ok_or_else(|| CliError::other(anyhow!("unknown task {:?}", args.task)))?;
+    if task.status == shprd_core::state::TaskStatus::Integrated {
+        // A re-run after a pick whose event was never recorded: the task is in,
+        // and picking it again would duplicate the commits.
+        println!("{} is already integrated", args.task);
+        return Ok(());
+    }
     let branch = latest_branch(&task)?;
-    let home = resolve_home(home)?;
-    let layout = Layout::from_settings(&home, &ctx.root);
-    let repo_name = repo_name(ctx)?;
-    let _lock = crate::cmd::run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let worktree = integrate::open_integration(
         &ctx.root,
         &layout,

@@ -49,13 +49,27 @@ fn process_alive(pid: u32) -> bool {
 /// pane inside that window would close a card whose prompt is about to appear.
 const PROMPT_DRAW_GRACE_MS: u64 = 15_000;
 
+/// How many lines of a pane a prompt check reads.
+///
+/// A prompt is taller than the twenty lines a stale card used to look at: a
+/// dialog with several choices, or one that wraps, moved "(y/n)" out of the
+/// tail and its card was answered "deny" under a live prompt.
+const PROMPT_SCREEN_LINES: usize = 120;
+
 /// Screen text that means a permission prompt is waiting for a keypress.
-const PERMISSION_PROMPT_MARKERS: [&str; 5] = [
+///
+/// The match is on the whole screen, never on the agent's own output: a line a
+/// worker printed with "(y/n)" in it is not a prompt, and a prompt that has
+/// moved up the screen still is. Only the lines below the last prompt-like
+/// marker count, so the answer already typed above a still-open dialog is not
+/// read as the dialog being gone.
+const PERMISSION_PROMPT_MARKERS: [&str; 6] = [
     "do you want to",
     "esc to cancel",
     "(y/n)",
     "don't ask again",
     "allow this",
+    "waiting for your input",
 ];
 
 /// Whether the pane of `task` is readable and shows no permission prompt.
@@ -75,7 +89,7 @@ fn prompt_is_gone(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
     if matches!(mux.agent_state(&pane), Ok(AgentState::Blocked)) {
         return false;
     }
-    let Ok(screen) = mux.read(&pane, 20) else {
+    let Ok(screen) = mux.read(&pane, PROMPT_SCREEN_LINES) else {
         return false;
     };
     let screen = screen.to_lowercase();
