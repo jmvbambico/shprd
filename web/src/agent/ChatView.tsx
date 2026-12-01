@@ -123,7 +123,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
         ) : (
           <>
             {chat.older !== null && chat.older !== "" ? (
-              <button type="button" className="chat-top" data-testid="chat-older" disabled={loadingOlder} onClick={() => void loadOlder()}>
+              <button type="button" className="chat-older" data-testid="chat-older" disabled={loadingOlder} onClick={() => void loadOlder()}>
                 {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
               </button>
             ) : null}
