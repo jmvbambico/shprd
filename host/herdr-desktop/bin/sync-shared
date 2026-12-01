@@ -24,6 +24,7 @@ check=0
 mods_for() {
   case "$1" in
     tokens.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view" ;;
+    status-table.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view" ;;
     panel.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-task-view" ;;
     board.js) echo "shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-chat shprd-tabs shprd-pane shprd-spaces shprd-toasts shprd-jump shprd-agents shprd-task-view" ;;
     client.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view" ;;

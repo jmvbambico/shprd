@@ -18,7 +18,7 @@
 // Shared: the source is `mods/lib/board.js`; `bin/sync-shared` copies it into
 // every mod folder as `lib/board.js`. Edit the source, never a copy.
 
-import { NEED, STATUS, STATUS_ORDER, isOver, statusColor, status as statusOf } from "./tokens.js";
+import { NEED, STATUS, STATUS_ORDER, isDropped, isOver, statusColor, status as statusOf } from "./tokens.js";
 
 /** How many characters a row's second line may hold (Shepherdr `LINE_MAX`). */
 export const LINE_MAX = 40;
@@ -82,11 +82,15 @@ export function handedInLine(task) {
   return (latest?.reviews ?? []).length > 0 && !reviewed ? "In review" : "Running its gates";
 }
 
-export { isOver };
+export { isDropped, isOver };
 
-/** Whether a task still wants drawing: a dropped task is history, not work. */
+/**
+ * Whether a task still wants drawing: a dropped task is history, not work. A
+ * finished (`integrated`) task is over but still drawn, in the Done group, so
+ * this is `isOver`'s narrower half and shares its words through `isDropped`.
+ */
 export function isLive(task) {
-  return task?.status !== "dropped";
+  return !isDropped(task);
 }
 
 /**

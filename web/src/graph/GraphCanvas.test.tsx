@@ -71,7 +71,7 @@ describe("GraphCanvas", () => {
       task("B", [], { state: "blocked", unblock: "orchestrator", note: "gate failed" }),
     ]);
     expect(screen.getByRole("button", { name: "A: task A. Dropped." })).toBeDefined();
-    expect(screen.getByRole("button", { name: "B: task B. Blocked." })).toBeDefined();
+    expect(screen.getByRole("button", { name: "B: task B. Needs you." })).toBeDefined();
     expect(container.querySelectorAll("g.graph-node.dropped")).toHaveLength(1);
   });
 

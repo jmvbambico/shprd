@@ -118,7 +118,7 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
           Tasks
         </h1>
         {tally.needs > 0 ? (
-          <span className="count-badge" data-tone="red" aria-label={`${tally.needs} need you`}>
+          <span className="count-badge" data-tone="amber" aria-label={`${tally.needs} need you`}>
             {tally.needs}
           </span>
         ) : null}

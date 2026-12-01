@@ -19,7 +19,7 @@ const SPACES = [
 ];
 const STATE = {
   spaces: [
-    { id: "shop", name: "shop", folder: "/work/shop" },
+    // The service emits exactly one space per board (`live.rs` `decorate`).
     { id: "api", name: "api", folder: "/work/api" },
   ],
   tasks: [{ id: "T1", space: "api", status: "working", derived: { status: "working" }, attempts: [{ n: 1, agent: "claude", reviews: [] }] }],
