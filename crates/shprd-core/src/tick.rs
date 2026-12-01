@@ -626,7 +626,14 @@ fn after_failed_review(
     // answering this task's card, so one answer buys one attempt.
     let allowed = gate::allowance(state, task, input.config.review.rounds);
     let next = if conflict {
-        Next::SendBack
+        // A landing send-back spends a worker and a reviewer run too, so it is
+        // capped like a review round: once the allowance is spent a person
+        // decides, with the same card and the same choices.
+        if gate::failed_landing_rounds(task) >= allowed {
+            Next::Escalate
+        } else {
+            Next::SendBack
+        }
     } else {
         gate::after_failure(task, allowed)
     };
@@ -2509,6 +2516,42 @@ mod tests {
         );
         assert_eq!(crate::gate::failed_review_rounds(&state.tasks["A"]), 0);
         // Said once: the attempt it started is the next pass's newest.
+    }
+
+    fn landing_failed(seq: u64, id: &str, attempt: u32, gate: &str) -> Event {
+        ev(
+            seq,
+            EventKind::GateFailed {
+                task: id.to_string(),
+                attempt,
+                gate: gate.to_string(),
+                findings: vec![crate::event::Finding {
+                    severity: crate::event::Severity::Major,
+                    title: String::from("the landing failed"),
+                    location: None,
+                    detail: String::new(),
+                }],
+                source: None,
+            },
+        )
+    }
+
+    #[test]
+    fn landing_send_backs_are_capped_and_then_ask_a_person() {
+        // Two failed landings spend the default two rounds: the third is a
+        // card, not another worker and reviewer run.
+        let mut log = ready_log("A");
+        log.push(landing_failed(7, "A", 1, "ci"));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        log.push(landing_failed(10, "A", 2, "integrate"));
+        let state = folded(&log);
+        assert_eq!(crate::gate::failed_landing_rounds(&state.tasks["A"]), 2);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::Escalate { task, body, .. }] if task == "A" && body.contains("the landing failed")),
+            "{steps:?}"
+        );
     }
 
     #[test]

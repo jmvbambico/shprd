@@ -403,14 +403,43 @@ impl GhForge {
                 stderr: stderr.trim().to_string(),
             });
         }
-        let failed = Self::failed_rows(&String::from_utf8_lossy(&output.stdout));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let failed = Self::failed_rows(&stdout);
+        let pending = Self::has_pending_rows(&stdout);
         let verdict = match output.status.code() {
             Some(0) => Some(true),
-            // 8 is `gh`'s "checks still pending": no verdict unless a row failed.
-            Some(8) if failed.is_empty() => None,
-            _ => Some(false),
+            // A failed row is red only once the run has finished: reading it
+            // while other checks still run fetches a log that is not there yet.
+            Some(1 | 8) if !failed.is_empty() && !pending => Some(false),
+            Some(1 | 8) if !failed.is_empty() => None,
+            // 8 is `gh`'s "checks still pending".
+            Some(8) => None,
+            // "No checks reported" (a repository with no CI, or a workflow the
+            // pull request does not match) is its own answer: nothing failed,
+            // so it is never read as red.
+            Some(1) if stderr.to_ascii_lowercase().contains("no checks reported") => None,
+            // Anything else (auth, network, a killed call) is an error: it is
+            // not a verdict about the checks.
+            _ => {
+                return Err(ForgeError::Failed {
+                    args,
+                    code: output.status.code(),
+                    stderr: stderr.trim().to_string(),
+                });
+            }
         };
         Ok((verdict, failed))
+    }
+
+    /// Whether any row of `gh pr checks` output is still pending or running.
+    fn has_pending_rows(stdout: &str) -> bool {
+        stdout.lines().any(|line| {
+            line.split('\t').nth(1).is_some_and(|state| {
+                ["pending", "queued", "in_progress", "waiting"]
+                    .iter()
+                    .any(|s| state.trim().eq_ignore_ascii_case(s))
+            })
+        })
     }
 
     /// The link of the check named `check` on pull request `number`.
@@ -1100,7 +1129,7 @@ mod tests {
                   list) cat \"$dir/list.json\" ;;\n\
                   create) echo 'https://example.invalid/pull/8' ;;\n\
                   view) cat \"$dir/view.json\" ;;\n\
-                  checks) cat \"$dir/checks.txt\" 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
+                  checks) cat \"$dir/checks.txt\" 2>/dev/null; cat \"$dir/checks_err\" >&2 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
                   edit|merge) exit 0 ;;\n\
                   *) echo 'unknown verb' >&2; exit 3 ;;\n\
                 esac\n";
@@ -1304,10 +1333,22 @@ mod tests {
         let pending = Script::new("8");
         assert_eq!(status_of(&pending).checks_passed, None, "exit 8 is pending");
         let failed = Script::new("1");
-        assert_eq!(
-            status_of(&failed).checks_passed,
-            Some(false),
-            "any other exit is a failure"
+        failed.write("checks.txt", "lint\tfail\t2s\thttps://x/2\n");
+        assert_eq!(status_of(&failed).checks_passed, Some(false));
+    }
+
+    #[test]
+    fn no_checks_is_no_verdict_and_any_other_failure_is_an_error() {
+        let none = Script::new("1");
+        none.write("checks_err", "no checks reported on the 'shprd/x' branch\n");
+        assert_eq!(status_of(&none).checks_passed, None, "no CI is not red");
+        let broken = Script::new("1");
+        broken.write("checks_err", "HTTP 502: bad gateway\n");
+        assert!(broken.forge().and_then(|f| f.status(7)).is_err());
+        let silent = Script::new("1");
+        assert!(
+            silent.forge().and_then(|f| f.status(7)).is_err(),
+            "exit 1 with no rows and no words is not a verdict"
         );
     }
 
@@ -1323,6 +1364,9 @@ mod tests {
                 Err(err) => panic!("forge: {err}"),
             };
             assert_eq!(forge.failing_checks(7).ok(), Some(vec!["lint".to_string()]));
+            // A check still running: not red yet, so no log is fetched early.
+            assert_eq!(status_of(&script).checks_passed, None, "exit {code}");
+            script.write("checks.txt", ROWS.replace("pending", "pass").as_str());
             assert_eq!(status_of(&script).checks_passed, Some(false), "exit {code}");
         }
     }

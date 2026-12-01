@@ -2989,7 +2989,16 @@ impl Worker {
         let names = forge
             .failing_checks(number)
             .map_err(|err| format!("could not read pull request {number}'s checks: {err}"))?;
-        let mut findings: Vec<_> = names
+        // A forge that says the checks failed but names none is not a failure
+        // to send back: closing the pull request on it would redo work that may
+        // be fine. It is reported, and the next pass asks again.
+        if names.is_empty() {
+            return Err(format!(
+                "pull request {number}'s checks reported failing but none was named; not sending {} back",
+                task.id
+            ));
+        }
+        let findings: Vec<_> = names
             .iter()
             .map(|name| {
                 let url = forge.failure_link(number, name).unwrap_or_default();
@@ -2997,11 +3006,6 @@ impl Worker {
                 land::ci_finding(name, url.as_deref(), &tail)
             })
             .collect();
-        // A forge that says the checks failed but names none still sends the
-        // task back: a stalled task nobody was told about is the worse outcome.
-        if findings.is_empty() {
-            findings.push(land::ci_finding("(unnamed)", None, ""));
-        }
         let checks = names.join(", ");
         let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
         let failed = self.commit(EventKind::GateFailed {

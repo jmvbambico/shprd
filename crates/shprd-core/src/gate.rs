@@ -76,6 +76,23 @@ pub fn failed_review_rounds(task: &Task) -> u32 {
     u32::try_from(rounds).unwrap_or(u32::MAX)
 }
 
+/// How many attempts ended on a failed landing: a failed `integrate` or `ci`
+/// gate. An attempt counts once, however many such gates it recorded.
+pub fn failed_landing_rounds(task: &Task) -> u32 {
+    let rounds = task
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            attempt.gates.iter().any(|gate| {
+                !gate.passed
+                    && (gate.gate == crate::rules::LANDING_CONFLICT_GATE
+                        || gate.gate == crate::rules::CI_FAILED_GATE)
+            })
+        })
+        .count();
+    u32::try_from(rounds).unwrap_or(u32::MAX)
+}
+
 /// The newest review gate `task`'s newest attempt recorded, when it failed.
 ///
 /// A review that passed is not a failure the run has to answer, and an attempt
@@ -255,7 +272,13 @@ pub fn rounds_spent_body(task: &Task, attempt: u32, rounds: u32) -> String {
 
 /// The findings a card repeats, as one phrase, taken from the newest failure.
 fn findings_line(task: &Task) -> String {
-    latest_failed_review(task)
+    // A spent allowance may be landing send-backs: the newest failed gate of
+    // the newest attempt is what the card repeats, review or landing.
+    let newest_failed = latest_failed_review(task).or_else(|| {
+        task.latest_attempt()
+            .and_then(|attempt| attempt.gates.iter().rev().find(|gate| !gate.passed))
+    });
+    newest_failed
         .map(|gate| {
             gate.findings
                 .iter()
