@@ -6,4 +6,4 @@
  * It is the fold's [`TaskStatus`] with `Serialize` and a TypeScript type on
  * it; nothing derives it here, so the board and the CLI never disagree.
  */
-export type TaskStatusDto = "queued" | "working" | "reported" | "passed" | "failed" | "integrated" | "dropped";
+export type TaskStatusDto = "queued" | "working" | "reported" | "passed" | "failed" | "integrated" | "dropped" | "unknown";

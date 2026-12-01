@@ -239,6 +239,7 @@ fn kind(kind: AskKindDto) -> &'static str {
         AskKindDto::Question => "question",
         AskKindDto::Permission => "permission",
         AskKindDto::Plan => "plan",
+        AskKindDto::Unknown => "request",
     }
 }
 

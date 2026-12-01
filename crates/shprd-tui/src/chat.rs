@@ -30,10 +30,10 @@ pub const COORDINATOR: &str = "coordinator";
 /// How often the open chat asks for what it gained, ms.
 pub const POLL_MS: u64 = 2_000;
 
-/// What a failed read is called, so only it frees the one read in flight.
 /// How many of the newest messages are wrapped and drawn.
 const HISTORY_CAP: usize = 300;
 
+/// What a failed read is called, so only it frees the one read in flight.
 const READING: &str = "reading the chat";
 
 /// How many lines a page key scrolls.
@@ -63,6 +63,8 @@ pub enum Command {
         before: String,
         /// Which end the page is for.
         kind: PageKind,
+        /// The conversation the read was made for; a page of an older one is dropped.
+        generation: u64,
     },
     /// `POST /api/chat`.
     Send {
@@ -91,6 +93,8 @@ pub enum ChatEvent {
         kind: PageKind,
         /// The page.
         page: Box<ChatDto>,
+        /// The `generation` of the read it answers.
+        generation: u64,
     },
     /// A write went through; the line is the word to show.
     Done {
@@ -135,6 +139,8 @@ pub struct ChatState {
     pub scroll: usize,
     loaded: bool,
     in_flight: bool,
+    /// Counts space switches, so a page that was in flight across one is dropped.
+    generation: u64,
     more: bool,
     want_older: bool,
     last_poll_ms: u64,
@@ -174,6 +180,7 @@ impl Default for ChatState {
             scroll: 0,
             loaded: false,
             in_flight: false,
+            generation: 0,
             more: false,
             want_older: false,
             last_poll_ms: 0,
@@ -190,6 +197,7 @@ impl ChatState {
     pub fn switch(&mut self, space: &str) {
         *self = Self {
             space: space.to_owned(),
+            generation: self.generation.wrapping_add(1),
             ..Self::default()
         };
     }
@@ -229,6 +237,7 @@ impl ChatState {
                 since: String::new(),
                 before,
                 kind: PageKind::Older,
+                generation: self.generation,
             }
         } else if !self.loaded {
             Command::Fetch {
@@ -236,6 +245,7 @@ impl ChatState {
                 since: String::new(),
                 before: String::new(),
                 kind: PageKind::Newest,
+                generation: self.generation,
             }
         } else if self.more || now_ms.saturating_sub(self.last_poll_ms) >= POLL_MS {
             Command::Fetch {
@@ -243,6 +253,7 @@ impl ChatState {
                 since: self.cursor.clone(),
                 before: String::new(),
                 kind: PageKind::Forward,
+                generation: self.generation,
             }
         } else {
             return None;
@@ -261,10 +272,15 @@ impl ChatState {
     /// Folds one worker event in.
     pub fn apply(&mut self, event: ChatEvent) {
         match event {
-            ChatEvent::Page { kind, page } => {
-                // A late page for a space left behind says nothing about the
-                // fetch now in flight for this one.
-                if page.space != self.space {
+            ChatEvent::Page {
+                kind,
+                page,
+                generation,
+            } => {
+                // A late page for a conversation left behind (another space, or
+                // this one opened again) says nothing about the fetch now in
+                // flight.
+                if generation != self.generation || page.space != self.space {
                     return;
                 }
                 self.in_flight = false;
@@ -654,6 +670,7 @@ fn ask_kind(ask: &AskDto) -> &'static str {
         shprd_api::dto::AskKindDto::Question => "question",
         shprd_api::dto::AskKindDto::Permission => "permission",
         shprd_api::dto::AskKindDto::Plan => "plan",
+        shprd_api::dto::AskKindDto::Unknown => "request",
     }
 }
 
@@ -786,11 +803,13 @@ pub fn run(client: &Client, command: &Command) -> ChatEvent {
             since,
             before,
             kind,
+            generation,
         } => client
             .chat_page(space, since, before)
             .map(|page| ChatEvent::Page {
                 kind: *kind,
                 page: Box::new(page),
+                generation: *generation,
             }),
         Command::Send { space, text } => client
             .chat_send(space, text)
@@ -891,6 +910,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(page(COORDINATOR, messages, "c1")),
+            generation: 0,
         });
         state
     }
@@ -926,6 +946,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(empty),
+            generation: 0,
         });
         assert!(dump(&state, &View::default(), 60, 8).contains("the coordinator has not started"));
     }
@@ -942,6 +963,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Forward,
             page: Box::new(page(COORDINATOR, vec![msg("assistant", "two")], "c2")),
+            generation: 0,
         });
         assert_eq!(state.messages.len(), 2);
         state.due(2 * POLL_MS).unwrap();
@@ -950,6 +972,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Forward,
             page: Box::new(fresh),
+            generation: 0,
         });
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].text, "new session");
@@ -964,6 +987,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(newest),
+            generation: 0,
         });
         // Nothing to scroll yet; asking for more at the top wants the older page.
         let view = View::default();
@@ -977,6 +1001,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Older,
             page: Box::new(early),
+            generation: 0,
         });
         assert_eq!(state.messages[0].text, "early");
         assert_eq!(state.messages[1].text, "late");
@@ -1143,8 +1168,34 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(page("T1", vec![msg("user", "stale")], "z")),
+            generation: 0,
         });
         assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn a_page_from_before_re_entering_the_space_is_dropped() {
+        let mut state = ChatState::default();
+        state.switch("T1");
+        let Some(Command::Fetch {
+            generation: old, ..
+        }) = state.due(0)
+        else {
+            panic!("a fetch is due");
+        };
+        state.switch("T2");
+        state.switch("T1");
+        assert!(state.due(0).is_some(), "the new visit asks again");
+        state.apply(ChatEvent::Page {
+            kind: PageKind::Newest,
+            page: Box::new(page("T1", vec![msg("user", "stale")], "z")),
+            generation: old,
+        });
+        assert!(state.messages.is_empty(), "the stale page was not applied");
+        assert!(
+            state.due(0).is_none(),
+            "the visit's own read is still in flight"
+        );
     }
 
     #[test]

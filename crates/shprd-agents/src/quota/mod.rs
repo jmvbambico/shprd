@@ -353,13 +353,18 @@ pub fn probe(agent: &str, ctx: &ProbeContext) -> QuotaReport {
     if let Some(fresh) = store.fresh(agent, ctx.now_ms) {
         return fresh;
     }
+    let failure_key = (ctx.home.clone(), agent.to_owned());
+    if let Some(report) = recent_failure(&failure_key, ctx.now_ms) {
+        return report;
+    }
     let result = match agent.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => claude::probe(ctx),
         "codex" => codex::probe(ctx),
         "kilo" => kilo::probe(ctx),
         _ => return QuotaReport::unknown(agent, "none", "no quota source", ctx.now_ms),
     };
-    match result {
+    let succeeded = result.is_ok();
+    let outcome = match result {
         Ok(report) => {
             // The cache is an optimization; a failed write must not lose the
             // measurement we just took.
@@ -374,6 +379,39 @@ pub fn probe(agent: &str, ctx: &ProbeContext) -> QuotaReport {
             }
         }
         Err(error) => QuotaReport::unknown(agent, "none", &error.to_string(), ctx.now_ms),
+    };
+    note_outcome(failure_key, &outcome, !succeeded);
+    outcome
+}
+
+/// How long a failed read stands in for a new one, ms: a Keychain read of five
+/// seconds plus an HTTP call of eight must not be repeated on every poll.
+const FAILURE_TTL_MS: u64 = 30_000;
+
+type FailureKey = (PathBuf, String);
+
+fn failures() -> &'static std::sync::Mutex<std::collections::HashMap<FailureKey, QuotaReport>> {
+    static FAILURES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<FailureKey, QuotaReport>>,
+    > = std::sync::OnceLock::new();
+    FAILURES.get_or_init(Default::default)
+}
+
+/// The failed report for `key`, when it is younger than [`FAILURE_TTL_MS`].
+fn recent_failure(key: &FailureKey, now_ms: u64) -> Option<QuotaReport> {
+    let map = failures().lock().ok()?;
+    let report = map.get(key)?;
+    (now_ms.saturating_sub(report.checked_at_ms) < FAILURE_TTL_MS).then(|| report.clone())
+}
+
+/// Remembers a failed read, or forgets the failure after a good one.
+fn note_outcome(key: FailureKey, report: &QuotaReport, failed: bool) {
+    if let Ok(mut map) = failures().lock() {
+        if failed {
+            map.insert(key, report.clone());
+        } else {
+            map.remove(&key);
+        }
     }
 }
 

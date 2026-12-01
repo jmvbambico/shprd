@@ -498,6 +498,92 @@ pub(crate) fn each_json_line(
     Ok(())
 }
 
+/// Where a cut reader stopped in one record, so the next pass reads only what
+/// was appended since.
+#[derive(Clone, Default)]
+struct CutProgress {
+    inode: u64,
+    offset: u64,
+    tries: u32,
+    cut: Option<Cut>,
+}
+
+/// Progress per record path; bounded so a long-lived process cannot grow it.
+fn cut_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CutProgress>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, CutProgress>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The most records whose progress is kept.
+const CUT_CACHE_CAP: usize = 256;
+
+/// Fold the lines of `path` appended since the last pass through `step`, and
+/// return the cut the record ends on.
+///
+/// `step` gets each JSON line with the running `(cut, tries)`. Progress is kept
+/// per path as `(inode, offset, tries, cut)`; it restarts from the top when the
+/// file shrinks or its inode changes (a new newest file). A half-written last
+/// line is left for the next pass.
+pub(crate) fn cut_incremental(
+    path: &Path,
+    mut step: impl FnMut(&serde_json::Value, &mut Option<Cut>, &mut u32),
+) -> Result<Option<Cut>, ReadError> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let io = |source| ReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    let kept = cut_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.remove(path));
+    let mut progress = match kept {
+        Some(p) if p.inode == meta.ino() && p.offset <= meta.len() => p,
+        _ => CutProgress {
+            inode: meta.ino(),
+            ..CutProgress::default()
+        },
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader.seek(SeekFrom::Start(progress.offset)).map_err(io)?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+            break;
+        }
+        let complete = line.last() == Some(&b'\n');
+        let parsed = std::str::from_utf8(&line)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+        if !complete && parsed.is_none() {
+            // Still being written: read it again next pass.
+            break;
+        }
+        progress.offset += line.len() as u64;
+        if let Some(value) = parsed {
+            step(&value, &mut progress.cut, &mut progress.tries);
+        }
+    }
+    let mut out = progress.cut.clone();
+    if let Some(cut) = &mut out {
+        cut.tries = cut.tries.max(1);
+    }
+    if let Ok(mut cache) = cut_cache().lock() {
+        if cache.len() >= CUT_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), progress);
+    }
+    Ok(out)
+}
+
 /// Resolve a wall-clock time in the IANA zone `tz` to epoch milliseconds.
 ///
 /// An ambiguous local time (the hour a DST change repeats) resolves to its
@@ -527,6 +613,42 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    fn err_line(n: u32) -> String {
+        format!(
+            r#"{{"type":"assistant","isApiErrorMessage":true,"uuid":"u{n}","timestamp":"2026-01-01T00:00:0{n}Z","error":"rate_limit","message":{{"content":[{{"text":"rate limit"}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_cut_pass_reads_only_what_was_appended() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, format!("{}\n", err_line(1))).unwrap();
+        let first = cut_claude_for_test(&path).unwrap().unwrap();
+        assert_eq!((first.id.as_str(), first.tries), ("u1", 1));
+        // Half a line is left for the next pass.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let second = err_line(2);
+        f.write_all(&second.as_bytes()[..20]).unwrap();
+        assert_eq!(cut_claude_for_test(&path).unwrap().unwrap().id, "u1");
+        f.write_all(&second.as_bytes()[20..]).unwrap();
+        f.write_all(b"\n").unwrap();
+        let third = cut_claude_for_test(&path).unwrap().unwrap();
+        assert_eq!((third.id.as_str(), third.tries), ("u2", 2));
+        // A shorter file starts over.
+        std::fs::write(&path, format!("{}\n", err_line(3))).unwrap();
+        let fourth = cut_claude_for_test(&path).unwrap().unwrap();
+        assert_eq!((fourth.id.as_str(), fourth.tries), ("u3", 1));
+    }
+
+    fn cut_claude_for_test(path: &Path) -> Result<Option<Cut>, ReadError> {
+        claude::cut_claude(path)
+    }
 
     #[test]
     fn classifies_rate_limit_words() {

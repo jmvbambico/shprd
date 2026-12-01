@@ -442,7 +442,7 @@ struct Shared {
     /// Fires when a connection is (re)established, so a waiting call wakes.
     connected: Notify,
     /// The folded state, published on every change.
-    changed: watch::Sender<State>,
+    changed: watch::Sender<Arc<State>>,
 }
 
 impl std::fmt::Debug for HcClient {
@@ -485,19 +485,19 @@ impl HcClient {
                 closed: AtomicBool::new(false),
                 fold: Mutex::new(Fold::new()),
                 connected: Notify::new(),
-                changed: watch::channel(State::default()).0,
+                changed: watch::channel(Arc::new(State::default())).0,
             }),
         }
     }
 
     /// The store the fold keeps, as of now.
     pub fn state(&self) -> State {
-        self.inner.changed.borrow().clone()
+        self.inner.changed.borrow().as_ref().clone()
     }
 
     /// A watch channel carrying the fold; `changed()` on it resolves whenever
     /// the core said something that moved the model.
-    pub fn changes(&self) -> watch::Receiver<State> {
+    pub fn changes(&self) -> watch::Receiver<Arc<State>> {
         self.inner.changed.subscribe()
     }
 
@@ -745,7 +745,8 @@ impl HcClient {
             .lock()
             .map(|fold| fold.state().clone())
             .unwrap_or_default();
-        self.inner.changed.send_replace(state);
+        // One clone out of the fold; every reader of the channel shares it.
+        self.inner.changed.send_replace(Arc::new(state));
     }
 
     /// Apply one notice to the fold and publish.

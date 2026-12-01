@@ -571,7 +571,7 @@ struct Inner {
     /// What the host can do, decided once at construction.
     capabilities: Capabilities,
     /// The fold's published states; `subscribe` waits on it.
-    changes: Mutex<watch::Receiver<State>>,
+    changes: Mutex<watch::Receiver<Arc<State>>>,
     /// What `subscribe` has already reported, so it reports each change once.
     seen: Mutex<Seen>,
     /// The `herdr-app` document's value as last read, for the pane ids the
@@ -1720,7 +1720,7 @@ impl Host for HcHost {
             }
             changes.borrow_and_update().clone()
         };
-        self.diff(seen_at_call)
+        self.diff(&seen_at_call)
     }
 
     /// Store `body` as the document `shprd.<space>.<name>`, and answer its name.
@@ -1764,7 +1764,7 @@ impl Host for HcHost {
 
 /// What changed between the last report and `now`.
 impl HcHost {
-    fn diff(&self, now: State) -> Result<Vec<MuxEvent>> {
+    fn diff(&self, now: &State) -> Result<Vec<MuxEvent>> {
         let mut seen = self
             .inner
             .seen

@@ -168,6 +168,36 @@ impl HerdrMux {
         Snapshot::from_result(&result)
     }
 
+    /// One live snapshot over the TUI socket, without starting a `herdr`
+    /// process; the process is the fallback when the socket does not answer.
+    fn snapshot_fast(&self) -> Result<Snapshot> {
+        if let Some(snapshot) = self.socket_snapshot() {
+            return Ok(snapshot);
+        }
+        self.snapshot()
+    }
+
+    /// Ask the socket for `session.snapshot` on a short connection of its own.
+    fn socket_snapshot(&self) -> Option<Snapshot> {
+        let path = self.socket_path().ok()?;
+        let mut stream = UnixStream::connect(path).ok()?;
+        stream.set_write_timeout(Some(STREAM_IO_TIMEOUT)).ok()?;
+        stream.set_read_timeout(Some(STREAM_IO_TIMEOUT)).ok()?;
+        stream
+            .write_all(
+                b"{\"id\":\"shprd:snapshot\",\"method\":\"session.snapshot\",\"params\":{}}\n",
+            )
+            .ok()?;
+        let mut line = String::new();
+        use std::io::Read as _;
+        BufReader::new(stream)
+            .take(MAX_LINE * 16)
+            .read_line(&mut line)
+            .ok()?;
+        let value: Value = serde_json::from_str(line.trim()).ok()?;
+        Snapshot::from_result(value.get("result")?).ok()
+    }
+
     /// Pretend the probe saw this server (tests only).
     #[cfg(test)]
     pub(crate) fn set_detected_for_test(&self, probe: crate::Probe) {
@@ -205,7 +235,7 @@ impl HerdrMux {
     /// the caller should poll instead.
     fn stream_events(&self, timeout: Duration) -> Option<Vec<MuxEvent>> {
         let path = self.socket_path().ok()?;
-        let baseline = self.snapshot().ok()?;
+        let baseline = self.snapshot_fast().ok()?;
         // What changed between the last wait's snapshot and this one is not lost
         // to the stream: it is reported now, as the poll path would.
         let missed = {
@@ -278,7 +308,7 @@ impl HerdrMux {
                     // A pane created after the subscription has no status
                     // subscription: report it like the poll path does and
                     // end the wait, so the next wait subscribes to it too.
-                    if let Ok(current) = self.snapshot() {
+                    if let Ok(current) = self.snapshot_fast() {
                         let fresh: Vec<MuxEvent> = current
                             .changes_from(&baseline)
                             .into_iter()
@@ -301,7 +331,7 @@ impl HerdrMux {
         if !events.is_empty() {
             // What was just reported must not be reported again by the next
             // wait's diff against the remembered snapshot.
-            if let Ok(now) = self.snapshot() {
+            if let Ok(now) = self.snapshot_fast() {
                 *self.seen() = Some(now);
             }
         }
@@ -456,6 +486,7 @@ mod tests {
         let socket = dir.path().join("s.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let (tx, seen_request) = std::sync::mpsc::channel();
+        let fixture_path = fixture.clone();
         std::thread::spawn(move || {
             while let Ok((stream, _)) = listener.accept() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -463,8 +494,13 @@ mod tests {
                 if reader.read_line(&mut request).is_err() {
                     continue;
                 }
-                let _ = tx.send(request);
                 let mut stream = stream;
+                if request.contains("session.snapshot") {
+                    let body = std::fs::read_to_string(&fixture_path).unwrap_or_default();
+                    let _ = writeln!(stream, "{}", body.replace('\n', ""));
+                    continue;
+                }
+                let _ = tx.send(request);
                 for line in lines {
                     let _ = writeln!(stream, "{line}");
                 }
