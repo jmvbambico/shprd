@@ -8,7 +8,7 @@
 // MIT, commit a3f327a, see THIRD_PARTY_NOTICES.md).
 
 import type { Card } from "../tasks/asks";
-import type { ChatDto, ChatMessageDto, ChatSendDto } from "../gen";
+import type { ChatDto, ChatMessageDto, ChatQuestionDto, ChatSendDto } from "../gen";
 
 /** How many messages a screen keeps. */
 export const KEEP = 200;
@@ -44,11 +44,13 @@ export interface Chat {
   /** Where to ask for earlier history, from the first (newest) read. */
   older: string | null;
   note: string | null;
+  /** The question the agent's terminal waits on, when it has one. */
+  question: ChatQuestionDto | null;
 }
 
 /** An empty chat, before the first page arrives. */
 export function empty(space: string = COORDINATOR): Chat {
-  return { space, program: null, session: null, messages: [], cursor: "", more: false, older: null, note: null };
+  return { space, program: null, session: null, messages: [], cursor: "", more: false, older: null, note: null, question: null };
 }
 
 /**
@@ -74,6 +76,7 @@ export function fold(chat: Chat | null, answer: ChatDto): Chat {
     more: answer.more,
     older: held.session === null || restarted || held.cursor === "" ? answer.older : held.older,
     note: answer.note,
+    question: answer.question ?? null,
   };
 }
 
@@ -124,7 +127,8 @@ export function outgoing(space: string, text: string): ChatSendDto | null {
 
 /** A stable key for a message, for its fold state and its row. */
 export function messageKey(message: ChatMessageDto): string {
-  return `m:${message.at_ms ?? "-"}:${message.role}:${message.text.slice(0, 24)}`;
+  const tools = message.tools.map((tool) => `${tool.name}=${tool.summary}`).join("|");
+  return `m:${message.at_ms ?? "-"}:${message.role}:${message.text.slice(0, 24)}:${tools.slice(0, 48)}`;
 }
 
 /** About how many lines `text` takes: each line wraps at `width`. */
@@ -169,7 +173,10 @@ export function timeline(chat: Chat | null, cards: Card[] = []): Row[] {
   const messages = chat?.messages ?? [];
   const waiting = cards.slice().sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
   let next = 0;
-  if (!chat?.more && messages.length > 0) {
+  const used = new Map<string, number>();
+  // "Start of conversation" is only true when nothing earlier exists: with
+  // `more` pages to come or an `older` cursor, the top of the list is not the start.
+  if (!chat?.more && !chat?.older && messages.length > 0) {
     rows.push({ kind: "top", key: "top" });
   }
   for (const message of messages) {
@@ -181,7 +188,11 @@ export function timeline(chat: Chat | null, cards: Card[] = []): Row[] {
       rows.push({ kind: "card", key: card.id, card });
       next += 1;
     }
-    rows.push({ kind: "message", key: messageKey(message), message });
+    // Two messages can share every field the key reads: the repeat gets a suffix.
+    const base = messageKey(message);
+    const seen = used.get(base) ?? 0;
+    used.set(base, seen + 1);
+    rows.push({ kind: "message", key: seen === 0 ? base : `${base}#${seen}`, message });
   }
   for (; next < waiting.length; next += 1) {
     const card = waiting[next];

@@ -66,7 +66,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     if (el && pinned.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [rows.length, space]);
+  }, [rows.length, rows[rows.length - 1]?.key, space]);
 
   function toggle(key: string) {
     setOpened((now) => {
@@ -130,7 +130,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
               <AskCard key={row.key} client={client} card={row.card} onAnswered={async () => void (await onAnswered?.())} />
             ) : (
               <Bubble
-                key={row.key + String(row.message.at_ms)}
+                key={row.key}
                 message={row.message}
                 open={opened.has(row.key)}
                 onToggle={() => toggle(row.key)}
@@ -139,6 +139,17 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
           )
         )}
       </div>
+
+      {chat.question !== null ? (
+        <div className="chat-said" role="status" data-kind="note" data-testid="chat-question">
+          <strong>The agent is waiting on a question in its terminal: </strong>
+          {chat.question.header !== "" ? `${chat.question.header} — ` : ""}
+          {chat.question.question}
+          {chat.question.options.length > 0
+            ? ` (${chat.question.options.map((option) => option.label).join(" / ")})`
+            : ""}
+        </div>
+      ) : null}
 
       {said !== null ? (
         <p className="chat-said" role="status" data-kind={refusal !== null || failure !== null ? "problem" : "note"}>

@@ -25,6 +25,8 @@ export interface Board {
   error: string | null;
   /** True when the board on screen may be behind: a failed read or a feed that cannot hear shprd. */
   stale: boolean;
+  /** True when the service was updated while this page was open: reload for the new app. */
+  outdated: boolean;
   /** When the board was last read, ms since the epoch; null before the first read. */
   updatedAt: number | null;
   /** Reads the board again now. */
@@ -52,6 +54,7 @@ export function useBoard(client: ApiClient): Board {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const [linkLost, setLinkLost] = useState(false);
+  const [outdated, setOutdated] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const loadId = useRef(0);
   // The log's last sequence when the page first read it: an event at or before
@@ -117,7 +120,7 @@ export function useBoard(client: ApiClient): Board {
     (change) => {
       void load(change.events);
     },
-    { onLink: (connected) => setLinkLost(!connected) },
+    { onLink: (connected) => setLinkLost(!connected), onVersion: () => setOutdated(true) },
   );
 
   // A failed read is retried on a growing wait (2 s, 4 s … 30 s) instead of
@@ -145,6 +148,7 @@ export function useBoard(client: ApiClient): Board {
     asks,
     error,
     stale: error !== null || linkLost,
+    outdated,
     updatedAt,
     reload,
     toasts,

@@ -131,6 +131,15 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
         </button>
       </header>
 
+      {board.outdated ? (
+        <p className="tasks-stale" role="status" data-testid="outdated">
+          shprd was updated while this page was open.{" "}
+          <button type="button" className="quiet" onClick={() => globalThis.location.reload()}>
+            Reload
+          </button>
+        </p>
+      ) : null}
+
       {layout === "desktop" ? (
         <nav className="rail" aria-label="Screens">
           <ScreenList screen={selected} onScreen={setScreen} />

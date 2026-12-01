@@ -44,13 +44,17 @@ export function useChat(client: ApiClient, space: string): ChatState {
   const [sending, setSending] = useState(false);
   const held = useRef<Chat>(chat);
   const current = useRef(space);
-  const busy = useRef(false);
+  // The generation of the space whose read is in flight, or -1. A switch of
+  // space starts a new generation and never clears a read still running for the old one.
+  const generation = useRef(0);
+  const busy = useRef(-1);
 
   const refresh = useCallback(async () => {
-    if (busy.current) {
+    const mine = generation.current;
+    if (busy.current === mine) {
       return;
     }
-    busy.current = true;
+    busy.current = mine;
     const asked = current.current;
     try {
       for (let page = 0; page < PAGES; page += 1) {
@@ -71,7 +75,9 @@ export function useChat(client: ApiClient, space: string): ChatState {
         setFailure(wording(err));
       }
     } finally {
-      busy.current = false;
+      if (busy.current === mine) {
+        busy.current = -1;
+      }
       if (asked === current.current) {
         setLoading(false);
       }
@@ -86,7 +92,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
     setLoading(true);
     setFailure(null);
     setRefusal(null);
-    busy.current = false;
+    generation.current += 1;
     void refresh();
   }, [space, refresh]);
 
