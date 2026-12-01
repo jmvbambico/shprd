@@ -8,7 +8,7 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import { answerBody, footer, type Card } from "./asks";
@@ -51,9 +51,20 @@ export function AskCard({
     setBusy(false);
   }
 
-  const note = footer(card);
+  // Expiry is time, not data: tick so "5m left" counts down and an expired
+  // card stops offering answers without waiting for the next change.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (card.expires === null) {
+      return undefined;
+    }
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [card.expires]);
+  const expired = card.expires !== null && card.expires <= now;
+  const note = footer(card, now);
   return (
-    <article className="ask-card" data-from={card.from} data-refused={refusal !== null} aria-label={card.title}>
+    <article className="ask-card" data-from={card.from} data-refused={refusal !== null} data-expired={expired} aria-label={card.title}>
       <header className="ask-card-head">
         <span className="ask-card-kind">{card.title}</span>
         <span className="grow" />
@@ -68,7 +79,7 @@ export function AskCard({
               key={option.answer}
               type="button"
               className="plain-button"
-              disabled={busy}
+              disabled={busy || expired}
               onClick={() => void answer(option.answer)}
             >
               {option.label}
@@ -101,7 +112,7 @@ export function AskCard({
             </button>
           </form>
         ) : (
-          <button type="button" className="plain-button" disabled={busy} onClick={() => setTyping(true)}>
+          <button type="button" className="plain-button" disabled={busy || expired} onClick={() => setTyping(true)}>
             Type an answer
           </button>
         )

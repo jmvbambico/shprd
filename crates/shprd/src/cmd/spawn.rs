@@ -2383,18 +2383,24 @@ fn program_line_note(
     ))
 }
 
-/// The agent strings a spawn tries, in order: every program line of the worker
-/// role, then the configured workers.
+/// The agent strings a spawn tries, in order: the program lines of the worker
+/// role (the program and its fallbacks) and nothing else.
 ///
-/// A role's program that is not installed falls through to the configured
-/// workers, exactly as an uninstalled worker does, so a machine without it
-/// still starts the task.
+/// The configured workers (`roster.workers`) are the person's global list, not
+/// this repository's choice, so they are used only when the role names no
+/// program at all. A role whose programs are not installed says so and the
+/// start is retried; it never becomes the global worker's program (SHP-115: a
+/// retry that found the repository's program briefly missing started on the
+/// global one).
 fn role_candidates(role: Option<&ResolvedRole>, workers: &[String]) -> Vec<String> {
-    let mut candidates: Vec<String> = role
+    let own: Vec<String> = role
         .map(|role| role.lines().iter().map(|line| line.agent_ref()).collect())
         .unwrap_or_default();
-    candidates.extend(workers.iter().cloned());
-    candidates
+    if own.is_empty() {
+        workers.to_vec()
+    } else {
+        own
+    }
 }
 
 /// The agent strings the coordinator tries, in order: its own role's chain
@@ -4973,6 +4979,79 @@ project_dirs = []
         assert!(brief.contains("- Program: pi (you)"), "{brief}");
         assert!(brief.contains("- Model: sonnet (you)"), "{brief}");
         assert!(brief.contains("- Effort: high (you)"), "{brief}");
+    }
+
+    /// SHP-115: a repository's own worker beats the person's global one on
+    /// every start: a first spawn and engine retries after a failed review. The
+    /// orchestrator's CLI spawn (no `$SHPRD_REPO`, cwd at the root) is covered by
+    /// `tests/spawn_repo_worker.rs`.
+    #[test]
+    fn the_repos_worker_is_used_by_every_start_not_the_global_one() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let text = format!(
+            "version = 1\n[roles.worker]\nagent = \"pi\"\nmodel = \"global-model\"\n\
+             [repos.\"{}\".roles.worker]\nagent = \"sh\"\nmodel = \"repo-model\"\n",
+            scratch.repo_name()
+        );
+        let mut env = scratch.spawn_env_with(&ctx, &text);
+        // Read the way `build_env` reads it: with the repository's root.
+        env.settings = Loaded::read(scratch.home.path(), Some(scratch.root()))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // The configured workers are the global worker's program.
+        env.workers = vec!["pi/global-model".to_owned()];
+        env.programs.push(Program {
+            spec: fake_spec("pi"),
+            installed: true,
+        });
+        let mux = host(&scratch);
+
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            (first.agent.as_str(), first.model.as_deref()),
+            ("sh", Some("repo-model"))
+        );
+
+        // The engine's retry after a failed review.
+        fail_review(&ctx, 1);
+        let retry = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(retry.attempt, 2);
+        assert_eq!(
+            (retry.agent.as_str(), retry.model.as_deref()),
+            ("sh", Some("repo-model"))
+        );
+
+        // A second retry after another failed review.
+        fail_review(&ctx, 2);
+        let third = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(third.attempt, 3);
+        assert_eq!(
+            (third.agent.as_str(), third.model.as_deref()),
+            ("sh", Some("repo-model"))
+        );
+
+        // The repository's program missing for a moment: the retry fails and is
+        // tried again; it is never started on the global worker's program.
+        fail_review(&ctx, 3);
+        for program in env
+            .programs
+            .iter_mut()
+            .filter(|program| program.spec.id == "sh")
+        {
+            program.installed = false;
+        }
+        let refused = spawn(&mux, &env, &request());
+        assert!(
+            refused.is_err(),
+            "the global worker must not take the retry"
+        );
+        assert_eq!(
+            ctx.state().unwrap_or_else(|err| panic!("{err}")).tasks["T1"]
+                .attempts
+                .len(),
+            3,
+            "a refused start records no attempt"
+        );
     }
 
     /// A worker with several program lines: the default is the first, and a task

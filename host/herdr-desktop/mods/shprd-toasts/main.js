@@ -31,7 +31,8 @@ import { run, setShared, spaces, theme } from "herdr";
 
 import { attach, alive, singleFlight, POLL_WAIT } from "./lib/client.js";
 import { canReview } from "./lib/accept.js";
-import { icon, openAccept } from "./lib/panel.js";
+import { icon, openAccept, openTaskChat } from "./lib/panel.js";
+import { herdrSpaceOf } from "./lib/tree.js";
 import { spaceIndex } from "./lib/spaces.js";
 import {
   BODY_MAX,
@@ -249,8 +250,7 @@ export default class Toasts extends View {
     // A toast that says a task needs the person opens that task's thread, where
     // the card that asks is in the timeline (the Asks panel is gone).
     if (item.level === "warning" && item.task && task) {
-      setShared("tasks.thread", { task: task.id, title: task.title ?? "", at: Date.now() });
-      run("shprd-tasks.open");
+      openTaskChat({ task: task.id, herdr: herdrSpaceOf(this.state, task.space, spaces() ?? []) }, { card: true });
       return;
     }
     const space = spaceIndex(spaces()).tasks.get(item.task);

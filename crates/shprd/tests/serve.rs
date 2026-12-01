@@ -1191,3 +1191,94 @@ fn repo_dir(state: &Path) -> PathBuf {
         .map(|entry| entry.path())
         .unwrap_or_else(|| repos.join("none"))
 }
+
+/// Runs `shprd serve` for a test, from `cwd`, with a private home and state.
+fn serve_in(cwd: &Path, repo: Option<&Path>, state: &Path, home: &Path) -> std::process::Output {
+    let mut command = Command::new(BIN);
+    isolate(&mut command, state);
+    command.current_dir(cwd);
+    if let Some(repo) = repo {
+        command.args(["--repo", &repo.display().to_string()]);
+    }
+    command
+        .args([
+            "--home",
+            &home.display().to_string(),
+            "serve",
+            "--port",
+            "0",
+        ])
+        .env("XDG_STATE_HOME", state)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env_remove("SHPRD_REPO")
+        .output()
+        .expect("serve runs")
+}
+
+#[test]
+fn a_second_serve_on_the_same_run_is_refused_whatever_its_state_directory() {
+    let (repo, state, home) = repo_with_a_run();
+    let first = Service::start(repo.path(), state.path(), home.path());
+    // The repository names its holder: a second engine with its own state
+    // directory and home still finds the first, and says where it is.
+    let (state2, home2) = (
+        TempDir::new().expect("state dir"),
+        TempDir::new().expect("home dir"),
+    );
+    let second = serve_in(repo.path(), Some(repo.path()), state2.path(), home2.path());
+    assert_eq!(second.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("already running") && stderr.contains("--repo"),
+        "{stderr}"
+    );
+    first.stop();
+}
+
+#[test]
+fn a_private_home_serve_in_a_worktree_is_refused_unless_repo_names_one_under_the_home() {
+    let git = |dir: &Path, args: &[&str]| {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=shprd test",
+                "-c",
+                "user.email=t@example.com",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let (real, state, home) = repo_without_a_run();
+    git(real.path(), &["init", "-q", "-b", "main"]);
+    git(
+        real.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    let tree = TempDir::new().expect("worktree dir");
+    let tree_path = tree.path().join("wt");
+    git(
+        real.path(),
+        &["worktree", "add", "-q", &tree_path.display().to_string()],
+    );
+    // Started from inside the worktree, the root resolves to the real
+    // repository, which is not under the private home: refused.
+    let refused = serve_in(&tree_path, None, state.path(), home.path());
+    assert_eq!(refused.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("not under it") && stderr.contains("--repo"),
+        "{stderr}"
+    );
+    // Naming a repository under that home starts.
+    let inside = home.path().join("repo");
+    fs::create_dir_all(&inside).expect("repo under the home");
+    let service = Service::start(&inside, state.path(), home.path());
+    service.stop();
+}

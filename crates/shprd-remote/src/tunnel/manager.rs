@@ -163,6 +163,8 @@ impl TunnelManager {
     /// A new service has no tunnel, whatever the file says; leaving "on" there
     /// would show a link that goes nowhere.
     pub fn reset(&self) {
+        // A tunnel process the dead service left behind is ended first.
+        super::process::reap_leftover_child(&self.inner.state_dir);
         let was = WebFile::read(&self.inner.state_dir);
         let why = was
             .on
@@ -277,6 +279,9 @@ impl TunnelManager {
             "the tunnel is up"
         );
 
+        if let Some((pid, program)) = tunnel.child() {
+            super::process::remember_child(&inner.state_dir, pid, &program);
+        }
         slot.generation += 1;
         let generation = slot.generation;
         slot.host = Some(endpoint.host.clone());
@@ -424,6 +429,7 @@ impl Inner {
             Some(mut tunnel) => tunnel.stop().await,
             None => Ok(()),
         };
+        super::process::forget_child(&self.state_dir);
         if let Some(host) = slot.host.take() {
             self.hosts.remove(&host);
         }

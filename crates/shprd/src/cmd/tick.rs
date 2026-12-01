@@ -65,6 +65,7 @@ pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 /// Runs one advance pass.
 pub fn tick_verb(ctx: &Ctx, args: &TickArgs, home: Option<&Path>) -> Result<(), CliError> {
     let home = resolve_home(home)?;
+    crate::cmd::drive_guard::check(ctx, &home, "tick")?;
     let config = load_config(ctx, &home)?;
     let worker = worker(ctx, &home, config)?;
     let report = worker

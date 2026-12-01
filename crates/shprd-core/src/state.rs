@@ -960,7 +960,7 @@ impl RunState {
                     }
                 }
             }
-            EventKind::ReviewSkipped { task, attempt } => {
+            EventKind::ReviewSkipped { task, attempt, .. } => {
                 // Review is off: the hand-in's own passing checks are all the
                 // verdict there is. The rules admit it only for a Reported task
                 // with no review request.

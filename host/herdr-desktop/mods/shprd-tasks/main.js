@@ -756,7 +756,7 @@ export default class Tasks extends View {
         ),
       )
       .when(tally.needs > 0, (el) =>
-        el.child(badge(t, countBadge(tally.needs), colors.red, colors.on)),
+        el.child(badge(t, countBadge(tally.needs), colors.amber, colors.on)),
       )
       .when(tally.ready > 0, (el) =>
         el.child(badge(t, countBadge(tally.ready), colors.green, colors.on)),
