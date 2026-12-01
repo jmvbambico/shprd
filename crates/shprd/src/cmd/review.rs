@@ -354,7 +354,7 @@ fn proof_section(copies: &[(String, Option<String>)]) -> String {
             Some(copy) => out.push_str(&format!("- `{named}` is at `{copy}`\n")),
             None => out.push_str(&format!(
                 "- `{named}` could not be copied into the packet: {}`{named}`\n",
-                "it is missing, outside the worktree, not a proof type or too large: "
+                "it is missing, not under the worktree's proof/ or .shprd/proof/ folder, not an image (png, jpg, jpeg, gif, webp) or .md/.txt file, or too large: "
             )),
         }
     }
@@ -417,6 +417,23 @@ const PROOF_COPY_LIMIT: u64 = shprd_core::event::PROOF_MAX_BYTES;
 /// retina resolution reads at this size, and the copy stays a few hundred KB.
 const PROOF_IMAGE_SIDE: u32 = 1600;
 
+/// Whether `relative` (a path inside the worktree) may be copied into a review
+/// packet: an image (png, jpg, jpeg, gif, webp) or a `.md`/`.txt` note, under
+/// the worktree's `proof/` or `.shprd/proof/` folder. A log may hold an older,
+/// wider proof list, so the packet applies this itself: it goes to another
+/// vendor and must never carry a stray file from the tree.
+fn is_packet_proof(relative: &Path) -> bool {
+    let in_proof_folder = relative.starts_with("proof") || relative.starts_with(".shprd/proof");
+    let allowed_type = relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"].contains(&ext.as_str())
+        });
+    in_proof_folder && allowed_type
+}
+
 /// Copies the proof files an attempt named from its worktree into
 /// `<packet>/proof/`, and returns where each one went.
 ///
@@ -450,6 +467,7 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
                     .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
                     .unwrap_or(false)
             })
+            .filter(|real| is_packet_proof(real.strip_prefix(&root).unwrap_or(real)))
             .filter(|real| {
                 // The hand-in refuses these, but a log may hold an older one: a
                 // proof the reader cannot open is not copied at all.
@@ -2373,6 +2391,45 @@ mod tests {
         let text = proof_section(&copies);
         assert!(text.contains(&format!("`.shprd/proof/run.txt` is at `{first}`")));
         assert!(text.contains("`.shprd/proof/missing.txt` could not be copied"));
+    }
+
+    #[test]
+    fn only_images_and_notes_under_a_proof_folder_reach_the_packet() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir_all(tree.join(".shprd/proof")).unwrap();
+        std::fs::create_dir_all(tree.join("proof")).unwrap();
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        for file in [
+            ".shprd/proof/a.md",
+            "proof/b.txt",
+            ".shprd/proof/c.json",
+            ".shprd/proof/d.diff",
+            "src/notes.txt",
+            "src/shot.png",
+            "README.md",
+        ] {
+            std::fs::write(tree.join(file), "x").unwrap();
+        }
+        let packet = dir.path().join("packet");
+        std::fs::create_dir(&packet).unwrap();
+        let named: Vec<String> = [
+            ".shprd/proof/a.md",
+            "proof/b.txt",
+            ".shprd/proof/c.json",
+            ".shprd/proof/d.diff",
+            "src/notes.txt",
+            "src/shot.png",
+            "README.md",
+        ]
+        .map(String::from)
+        .to_vec();
+        let copies = copy_proofs(&tree, &named, &packet);
+        let copied: Vec<bool> = copies.iter().map(|(_, copy)| copy.is_some()).collect();
+        assert_eq!(copied, [true, true, false, false, false, false, false]);
+        let text = proof_section(&copies);
+        assert!(text.contains("`src/notes.txt` could not be copied"));
+        assert!(text.contains("not under the worktree's proof/ or .shprd/proof/ folder"));
     }
 
     /// A full-window retina screenshot is commonly 3 to 8 MB: it was dropped
