@@ -2010,6 +2010,7 @@ mod tests {
             default_action: String::from("redo the task on top of the latest"),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         let soon = TaskSignal::from_state_at(&state, "T1", 1_000_000 + 60_000).expect("T1");
         assert_ne!(derive_from_fold(&soon, NOW).status, DerivedStatus::NeedsYou);

@@ -212,11 +212,12 @@ pub(crate) fn read_findings(path: &Path) -> Result<Vec<Finding>, CliError> {
         .map_err(|err| CliError::Invalid(anyhow!(err).context("reading the findings")))
 }
 
-/// Parses the JSON array of findings the reviewer reported.
+/// Parses the findings the reviewer reported, in either shape the schema allows
+/// (a bare array, or an object with `findings` and `decisions`): the same parser
+/// the service's own verdict step uses.
 fn parse_findings(bytes: &[u8], path: &Path) -> Result<Vec<Finding>, CliError> {
-    serde_json::from_slice(bytes)
-        .with_context(|| format!("parsing findings in {}", path.display()))
-        .map_err(CliError::Invalid)
+    shprd_core::review::parse_findings(bytes, path)
+        .map_err(|err| CliError::Invalid(anyhow!(err).context("parsing the findings")))
 }
 
 /// The folded task, or an error naming the id when the plan has no such task.

@@ -583,6 +583,7 @@ impl Worker {
             live: live.clone(),
             local: self.local,
             settled_findings: self.settled_findings(&state),
+            rewritten_findings: self.rewritten_findings(&state),
             protected: self.protected_tasks(&state),
             moved: self.moved_tasks(&state),
         };
@@ -1494,6 +1495,33 @@ impl Worker {
                 let path =
                     shprd_core::review::findings_path(&reviews, &run.run_id, &task.id, attempt);
                 shprd_core::review::settled_mtime(&path).is_some()
+            })
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
+    /// The tasks whose findings file was modified after an unreadable one was
+    /// escalated: the reviewer fixed its own mistake, so the file is read again.
+    fn rewritten_findings(&self, state: &RunState) -> BTreeSet<String> {
+        let Some(run) = state.run.as_ref() else {
+            return BTreeSet::new();
+        };
+        let reviews = self.home.join(".shprd").join("reviews");
+        state
+            .tasks
+            .values()
+            .filter(|task| {
+                let Some(attempt) = tick::awaiting_verdict(task) else {
+                    return false;
+                };
+                let Some(escalated_ms) = tick::invalid_findings_escalated_at(state, task) else {
+                    return false;
+                };
+                let path =
+                    shprd_core::review::findings_path(&reviews, &run.run_id, &task.id, attempt);
+                shprd_core::review::settled_mtime(&path)
+                    .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_some_and(|since| since.as_millis() > u128::from(escalated_ms))
             })
             .map(|task| task.id.clone())
             .collect()
@@ -2585,6 +2613,25 @@ impl Worker {
         }
     }
 
+    /// The modification time of a task's findings file, in milliseconds.
+    fn findings_mtime_ms(&self, state: &RunState, task: &str) -> Option<u128> {
+        let run = state.run.as_ref()?;
+        let attempt = tick::awaiting_verdict(state.tasks.get(task)?)?;
+        let path = shprd_core::review::findings_path(
+            &self.home.join(".shprd").join("reviews"),
+            &run.run_id,
+            task,
+            attempt,
+        );
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        Some(
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+    }
+
     /// Records once that a reviewer's findings file could not be read.
     ///
     /// The body begins with [`shprd_core::review::invalid_findings_prefix`], so a
@@ -2598,10 +2645,14 @@ impl Worker {
         reason: &str,
     ) -> Result<Option<u64>, String> {
         let marker = shprd_core::review::invalid_findings_prefix(task);
-        let already = state
-            .tasks
-            .get(task)
-            .is_some_and(|found| shprd_core::tick::invalid_findings_escalated(state, found));
+        // A file rewritten (and still unreadable) after the last escalation is a
+        // new mistake, escalated again; the planner only offers it then.
+        let already = state.tasks.get(task).is_some_and(|found| {
+            shprd_core::tick::invalid_findings_escalated_at(state, found).is_some_and(|at| {
+                let modified = self.findings_mtime_ms(state, task).unwrap_or(0);
+                modified <= u128::from(at)
+            })
+        });
         if already {
             return Ok(None);
         }
@@ -3781,6 +3832,7 @@ mod diverged_tests {
             default_action: "push".to_string(),
             seq,
             by_agent: false,
+            at_ms: 0,
         }
     }
 

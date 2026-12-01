@@ -1330,6 +1330,9 @@ pub fn render_review_brief(input: &ReviewBrief<'_>) -> String {
     out
 }
 
+/// Waits between tries when the host does not answer a reviewer launch.
+const LAUNCH_BACKOFF_MS: [u64; 2] = [500, 2000];
+
 /// Opens the reviewer's tab in `dir` and starts its CLI there.
 ///
 /// The tab's cwd is the packet folder, never the worktree: where a reviewer's
@@ -1380,8 +1383,12 @@ fn open_reviewer(
     // it: a Claude reviewer sat on its folder-trust question and never got its
     // kickoff.
     spawn::trust_launch_folder(&reviewer.agent, &real_cwd, &env.spawn.base_env, &mut argv);
-    let tab = mux
-        .spawn_agent(&shprd_mux::AgentLaunch {
+    // A host that does not answer once may answer a moment later: the request
+    // is already in the log, and a failed start would otherwise wait for a
+    // person to run `review --again`.
+    let mut tries = 0_usize;
+    let tab = loop {
+        let launched = mux.spawn_agent(&shprd_mux::AgentLaunch {
             space: &space.id,
             title: &title,
             argv: &argv,
@@ -1391,14 +1398,33 @@ fn open_reviewer(
             task: Some(task),
             program: &reviewer.agent,
             parent: parent.as_ref(),
-        })
-        .map_err(|err| CliError::other(anyhow!(err).context("starting the reviewer")))?;
+        });
+        match launched {
+            Ok(tab) => break tab,
+            Err(err) if tries < LAUNCH_BACKOFF_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(LAUNCH_BACKOFF_MS[tries]));
+                tries += 1;
+                let _ = err;
+            }
+            Err(err) => {
+                return Err(CliError::other(
+                    anyhow!(err).context("starting the reviewer"),
+                ));
+            }
+        }
+    };
+    // The tab is recorded right after the launch, before the brief goes in, so
+    // a crash from here on leaves a tab the watchdog can find, not a reviewer
+    // nobody tracks.
+    let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, task, brief.attempt);
+    spawn::write_tab(&record, &tab.id);
     // The tab exists from here on, so every failure closes it again.
     let started = deliver_review_turn(mux, env, reviewer, task, &text, &tab, brief_in_args);
     match started {
         Ok(()) => Ok((tab.id, title)),
         Err(err) => {
             spawn::close_tab(mux, &tab.id);
+            let _ = std::fs::remove_file(&record);
             Err(err)
         }
     }
@@ -1696,11 +1722,7 @@ pub fn review(
         degraded: reviewer.degraded,
         note: reviewer.card_note.clone(),
     })?;
-    let (tab_id, tab) = open_reviewer(mux, env, &task.id, &reviewer, &dir, &brief, &brief_path)?;
-    spawn::write_tab(
-        &tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n),
-        &tab_id,
-    );
+    let (_, tab) = open_reviewer(mux, env, &task.id, &reviewer, &dir, &brief, &brief_path)?;
     Ok(ReviewReport {
         task: task.id.clone(),
         attempt: attempt.n,

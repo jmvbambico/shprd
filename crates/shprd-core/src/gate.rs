@@ -1243,6 +1243,7 @@ mod tests {
             default_action: action.to_string(),
             seq,
             by_agent: false,
+            at_ms: 0,
         }
     }
 
