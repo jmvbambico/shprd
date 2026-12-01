@@ -121,6 +121,9 @@ fn describe(outcome: &Outcome) -> String {
             "the last update failed and nothing it builds from changed since; not trying again"
                 .into()
         }
+        Outcome::Deferred => {
+            "the last update was under ten minutes ago; the next landing will apply this one".into()
+        }
         Outcome::BuildFailed(why) => format!("the build failed; nothing changed: {why}"),
         Outcome::Updated { head, version } => format!("updated to {version} at {head}"),
         Outcome::RolledBack(why) => format!("rolled back to the previous shprd: {why}"),
@@ -705,11 +708,6 @@ impl Machine<'_> {
 }
 
 impl Steps for Machine<'_> {
-    fn pause(&self, ms: u64) {
-        let ms = self.args.quiet_secs.map_or(ms, |cap| ms.min(cap * 1000));
-        std::thread::sleep(Duration::from_millis(ms));
-    }
-
     fn head(&self) -> Result<String, String> {
         let git = self.repo_git();
         let base = self.args.base.as_str();
@@ -922,7 +920,6 @@ mod tests {
             app_home: None,
             health_timeout_secs: 1,
             no_news: true,
-            quiet_secs: Some(0),
             build: Vec::new(),
         }
     }

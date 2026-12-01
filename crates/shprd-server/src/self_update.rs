@@ -47,13 +47,10 @@ const START_BY_HAND: &str = "start shprd again by hand: it may not be running";
 /// keeps moving cannot hold the helper for ever.
 pub const MAX_PASSES: usize = 5;
 
-/// The quiet period between two build attempts for one repository: a landing
-/// that arrives sooner waits for it, and the landings in between share one build.
+/// The quiet period between two build attempts for one repository: a pass that
+/// starts sooner returns at once ([`Outcome::Deferred`]) and a later pass builds
+/// the landings in between together.
 pub const MIN_GAP_MS: u64 = 10 * 60 * 1000;
-
-/// How long a repository is left alone after an attempt that failed (the build,
-/// or a new binary that was rolled back).
-pub const FAIL_BACKOFF_MS: u64 = 60 * 60 * 1000;
 
 /// Whether `path` changes what a build of shprd contains: a watched path that is
 /// not a test tree or a document under `crates/`.
@@ -315,11 +312,6 @@ pub trait Steps {
     fn swap(&self, built: &Path) -> Result<(), String>;
     /// Installs the new binary's desktop layout and mods.
     fn install_desktop(&self) -> Result<(), String>;
-    /// Waits `ms` milliseconds before the next attempt (the quiet period). The
-    /// real machine sleeps; a test records the request.
-    fn pause(&self, ms: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-    }
     /// Tells the coordinator, in a line.
     fn say(&self, line: &str);
     /// Puts a card in front of the person: something went wrong and they should
@@ -349,6 +341,9 @@ pub enum Outcome {
     Unknown(String),
     /// The last attempt failed and nothing a build picks up changed since.
     BackedOff,
+    /// The last attempt ended less than the quiet period ago: nothing was done
+    /// and no one waited. The next landing's pass picks it up.
+    Deferred,
     /// The build failed; nothing on the machine changed.
     BuildFailed(String),
     /// The new version is running.
@@ -400,9 +395,6 @@ impl<S: Steps> Pipeline<'_, S> {
         let mut outcomes = Vec::new();
         for _ in 0..MAX_PASSES {
             let seen = read_request(self.dirs, self.repo);
-            // Wait out the quiet period before taking the machine's lock, so
-            // another repository's update is not held up by the wait.
-            self.wait_quiet();
             // Then the machine's: another repository's update is one binary being
             // swapped, so this one waits its turn rather than being dropped.
             let Some(machine) = open_lock(&self.dirs.lock()) else {
@@ -431,23 +423,14 @@ impl<S: Steps> Pipeline<'_, S> {
         outcomes
     }
 
-    /// Sleeps until the quiet period since the last attempt is over, longer
-    /// after a failure. Landings that arrive meanwhile bump the counter and are
-    /// built together by the one pass that follows.
-    fn wait_quiet(&self) {
-        let Some(last) = Attempts::read(self.dirs).0.get(self.repo).cloned() else {
-            return;
-        };
-        let gap = if last.failed.is_some() {
-            FAIL_BACKOFF_MS
-        } else {
-            MIN_GAP_MS
-        };
-        let due = last.at_ms.saturating_add(gap);
-        let now = now_ms();
-        if due > now {
-            self.steps.pause(due - now);
-        }
+    /// How long the quiet period since the last successful attempt still has
+    /// to run, in ms; `None` when it is over or there was no attempt. It never
+    /// waits: a pass inside it returns [`Outcome::Deferred`] at once, and the
+    /// landings meanwhile are built together by the pass that follows.
+    fn quiet_left(&self) -> Option<u64> {
+        let last = Attempts::read(self.dirs).0.get(self.repo).cloned()?;
+        let due = last.at_ms.saturating_add(MIN_GAP_MS);
+        due.checked_sub(now_ms()).filter(|left| *left > 0)
     }
 
     /// One look at the head, and one update when it is due.
@@ -482,6 +465,9 @@ impl<S: Steps> Pipeline<'_, S> {
             if !moved {
                 return Outcome::BackedOff;
             }
+            // The head moved past the failure: no backoff, build at once.
+        } else if self.quiet_left().is_some() {
+            return Outcome::Deferred;
         }
         if let Some(from) = &from {
             match self.steps.changed(from, &head) {
@@ -726,9 +712,6 @@ mod tests {
                 Ok(PathBuf::from("/built/shprd"))
             }
         }
-        fn pause(&self, ms: u64) {
-            self.calls.borrow_mut().push(format!("pause {ms}"));
-        }
         fn swap(&self, _built: &Path) -> Result<(), String> {
             self.calls.borrow_mut().push(String::from("swap"));
             Ok(())
@@ -816,8 +799,6 @@ mod tests {
         assert_eq!(run(&fake, &dirs), vec![Outcome::BackedOff]);
         assert_eq!(fake.count("build"), 1);
         assert_eq!(fake.escalated.borrow().len(), 1);
-        // The retry waits out the hour first.
-        assert!(fake.calls.borrow().iter().any(|c| c.starts_with("pause")));
         // A new head whose diff touches shprd's code is tried.
         fake.heads.borrow_mut().push(String::from("h2"));
         assert!(matches!(run(&fake, &dirs)[0], Outcome::BuildFailed(_)));
@@ -835,16 +816,27 @@ mod tests {
     }
 
     #[test]
-    fn a_second_attempt_inside_the_quiet_period_waits() {
+    fn a_second_attempt_inside_the_quiet_period_returns_at_once() {
         let tmp = TempDir::new().unwrap();
         let dirs = Dirs::at(tmp.path());
         let fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
         run(&fake, &dirs);
-        assert_eq!(fake.count("pause"), 0);
         fake.heads.borrow_mut().push(String::from("h2"));
-        run(&fake, &dirs);
-        assert_eq!(fake.count("pause"), 1);
-        assert_eq!(fake.count("build"), 2);
+        let started = std::time::Instant::now();
+        assert_eq!(run(&fake, &dirs), vec![Outcome::Deferred]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(fake.count("build"), 1);
+    }
+
+    #[test]
+    fn a_moved_head_after_a_failure_builds_at_once() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = Dirs::at(tmp.path());
+        Attempts::record(&dirs, "/repo", Some(String::from("h0")));
+        let fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
+        let started = std::time::Instant::now();
+        assert!(matches!(run(&fake, &dirs)[0], Outcome::Updated { .. }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -888,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn two_landings_during_one_build_cause_exactly_one_more_build() {
+    fn two_landings_during_one_build_wait_for_the_quiet_period() {
         let tmp = TempDir::new().unwrap();
         let dirs = Dirs::at(tmp.path());
         let fake = Fake::new(&dirs, "h1", &["crates/a.rs"]);
@@ -904,15 +896,13 @@ mod tests {
             .filter(|call| call.starts_with("build"))
             .cloned()
             .collect();
-        assert_eq!(
-            builds,
-            vec!["build h1".to_string(), "build h3".to_string()],
-            "{out:?}"
-        );
-        assert_eq!(out.len(), 2);
+        assert_eq!(builds, vec!["build h1".to_string()], "{out:?}");
+        // The landings during the build wait out the quiet period, unslept.
+        assert!(matches!(out[0], Outcome::Updated { .. }), "{out:?}");
+        assert_eq!(out[1], Outcome::Deferred);
         assert_eq!(
             Installed::read(&dirs).0.get("/repo").map(String::as_str),
-            Some("h3")
+            Some("h1")
         );
     }
 

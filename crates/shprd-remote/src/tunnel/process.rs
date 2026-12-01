@@ -193,7 +193,11 @@ pub(crate) fn reap_leftover_child(state_dir: &Path) {
     if pid.parse::<u32>().is_err() {
         return;
     }
-    let ps = std::process::Command::new("/bin/ps")
+    // `ps` and `kill` live in /bin on macOS and /usr/bin on most Linux systems.
+    let Some(ps_program) = first_existing(&["/bin/ps", "/usr/bin/ps"]) else {
+        return;
+    };
+    let ps = std::process::Command::new(ps_program)
         .args(["-o", "comm=", "-p", pid])
         .stdin(Stdio::null())
         .output();
@@ -202,10 +206,21 @@ pub(crate) fn reap_leftover_child(state_dir: &Path) {
     if !ps.status.success() || !comm.trim().ends_with(name) {
         return;
     }
-    let _ = std::process::Command::new("/bin/kill")
+    let Some(kill_program) = first_existing(&["/bin/kill", "/usr/bin/kill"]) else {
+        return;
+    };
+    let _ = std::process::Command::new(kill_program)
         .args(["-TERM", "--", pid])
         .stdin(Stdio::null())
         .status();
+}
+
+/// The first of `paths` that exists.
+fn first_existing<'a>(paths: &[&'a str]) -> Option<&'a str> {
+    paths
+        .iter()
+        .copied()
+        .find(|path| std::path::Path::new(path).exists())
 }
 
 /// Ends `child` and waits briefly for it to be gone.

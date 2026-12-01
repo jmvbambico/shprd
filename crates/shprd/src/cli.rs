@@ -438,10 +438,6 @@ pub struct SelfUpdateArgs {
     /// Do not tell the coordinator (a test has none).
     #[arg(long)]
     pub no_news: bool,
-    /// Longest the helper waits out the quiet period between attempts, in
-    /// seconds; by default it waits the whole of it. A test sets 0.
-    #[arg(long, value_name = "SECS", hide = true)]
-    pub quiet_secs: Option<u64>,
     /// The build command, after `--`; the default is rustup's `cargo build
     /// --release -p shprd`. It runs in the build worktree and leaves its binary
     /// at `$CARGO_TARGET_DIR/release/shprd`.

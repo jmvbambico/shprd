@@ -3784,6 +3784,9 @@ pub async fn run(
         let pass = tokio::task::spawn_blocking(move || {
             let _held = held.blocking_lock();
             let _marker = PassMarker::set(marker);
+            // An answer file with no logged event (a failed commit whose undo
+            // failed too) is recorded on every pass, not only at start.
+            crate::actions::reconcile_answers(&running.repo);
             running.tick()
         });
         tokio::select! {

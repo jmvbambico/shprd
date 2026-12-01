@@ -1024,7 +1024,7 @@ fn read_error(err: ReadError) -> ApiReject {
 ///
 /// Answering writes the answer file and then appends `AskAnswered`; a service
 /// killed between the two leaves a hook that got its answer and a card that stays
-/// open. Run when a repository's service starts: each answer file whose ask the
+/// open. Run when a repository's service starts and on every tick pass: each answer file whose ask the
 /// log still shows open gets its event. Returns how many were recorded.
 pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
     let queue = shprd_core::ask::AskQueue::for_repo(repo);
