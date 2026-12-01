@@ -1371,6 +1371,21 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_advanced_on_an_existing_remote_branch_drops_the_cached_status() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = fixture.forge(Some(true));
+        let _ = land_with(&fixture, &forge, MergePolicy::Ask, false);
+        let first = forge.invalidated().len();
+        // The remote branch now exists; the worker pushes a newer tip.
+        fixture.git_in(
+            &fixture.worktree.clone(),
+            &["commit", "--allow-empty", "-m", "more"],
+        );
+        let _ = land_with(&fixture, &forge, MergePolicy::Ask, false);
+        assert!(forge.invalidated().len() > first);
+    }
+
+    #[test]
     fn ask_opens_the_pull_request_and_waits() {
         let fixture = Fixture::new("shprd/r1/T1");
         let forge = fixture.forge(Some(true));
