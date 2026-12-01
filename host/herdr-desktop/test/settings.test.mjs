@@ -71,6 +71,8 @@ import {
   stepped,
   withRole,
   withoutRole,
+  removeRoleWrites,
+  cleanTitle,
   workflowRows,
 } from "../mods/lib/settings.js";
 import {
@@ -1237,4 +1239,81 @@ test("every page, Remote included, draws without throwing", async () => {
     view.revealed = true;
     assert.ok(view.pageBody(t, colors).length > 0, `${page} with the link showing`);
   }
+});
+
+// -- SHP-106: settings writes ---------------------------------------------------
+
+test("D27: a prompt save during a reset waits for the reset and then ends", async () => {
+  const view = await editing();
+  let release;
+  view.client.resetPrompt = () => new Promise((resolve) => (release = () => resolve({ id: "worker", text: "shipped words", state: "default" })));
+  const reset = view.resetPrompt();
+  const saving = view.savePrompt();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  release();
+  await Promise.all([reset, saving]);
+  assert.equal(view.writing, null);
+});
+
+test("D28: words the service refused are not sent again until they change", async () => {
+  const service = new ServiceError("refused", { status: 409, code: "refused" });
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  view.client = client(null, service);
+  const key = "roles.worker.title";
+  view.boxOf(key, "").state.set_value("Bad");
+  await view.writeBox(key);
+  await view.writeBox(key);
+  assert.equal(view.client.calls.length, 1, "one refusal, one write");
+  view.boxes.get(key).state.set_value("Good");
+  await view.writeBox(key);
+  assert.equal(view.client.calls.length, 2, "changed words are sent");
+});
+
+test("D28: a role name is cut by code point, never inside an emoji", () => {
+  const name = cleanTitle("😀".repeat(30));
+  assert.equal(Array.from(name).length, 24);
+  assert.doesNotMatch(name, /[\ud800-\udbff](?![\udc00-\udfff])/);
+});
+
+test("D32: no answer requeues the write, and undoes nothing", async () => {
+  const dead = new ServiceError("no answer", { status: 0, code: "no-answer" });
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  view.client = client(null, dead);
+  await view.applyBatch([
+    { key: "roles.worker.agent", value: "codex" },
+    { key: "roles.worker.model", value: "gpt" },
+  ]);
+  assert.equal(view.client, null);
+  assert.deepEqual(view.queue.map((write) => write.key), ["roles.worker.agent", "roles.worker.model"]);
+  assert.ok(view.queue.every((write) => !write.undo));
+});
+
+test("D30: removing a role clears every key a layer holds for it, then the order", () => {
+  const doc = {
+    values: [
+      { key: "roles.order", value: ["worker", "docs"], source: "you" },
+      { key: "roles.docs.agent", value: "pi", source: "you" },
+      { key: "roles.docs.title", value: "Docs", source: "repo_entry" },
+      { key: "roles.worker.agent", value: "claude", source: "you" },
+    ],
+  };
+  assert.deepEqual(removeRoleWrites(doc, "docs"), [
+    { key: "roles.docs.agent", value: null, for_repo: false },
+    { key: "roles.docs.title", value: null, for_repo: true },
+    { key: "roles.order", value: ["worker"] },
+  ]);
+});
+
+test("D33: closing with words the service did not take asks first", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  view.client = null;
+  view.queue.push({ key: "tasks.max_running", value: 2, for_repo: false, batch: 1 });
+  await view.dismiss();
+  assert.deepEqual(herdr.CLOSED, [], "the window stays up");
+  assert.match(view.refusal.text, /not saved/);
+  await view.dismiss();
+  assert.deepEqual(herdr.CLOSED, ["ov-1"], "the next press closes");
 });

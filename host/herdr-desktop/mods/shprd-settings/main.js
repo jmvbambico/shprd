@@ -483,7 +483,7 @@ export default class Settings extends View {
         if (!next.undo) (this.batchDone[next.batch] ??= []).push(next);
       } catch (err) {
         this.writes += 1;
-        if (err instanceof ServiceError && err.code === "no-answer") {
+        if (err?.code === "no-answer") {
           // No answer is not a refusal: the outcome is unknown and the service is
           // probably restarting. Nothing is undone against a dead client; this
           // write and the rest of its choice wait, and the next read that gets
