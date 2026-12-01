@@ -40,7 +40,7 @@ pub mod action {
     pub const REVIEW: &str = "review";
     /// Send the task back to a new attempt (`task.retry`); the task must be failed.
     pub const RETRY: &str = "retry";
-    /// Start the task's review again (`task.review_again`); the task must be reported.
+    /// Start the task's review again (`task.review_again`); the task must be reported, or passed with its branch moved.
     pub const RETRY_REVIEW: &str = "retry_review";
     /// Deliver the task's brief again (`task.resend_brief`).
     pub const RESEND_BRIEF: &str = "resend_brief";
@@ -414,7 +414,7 @@ fn task_card(task: &shprd_core::state::Task, escalation: &Escalation, now_ms: u6
     } else {
         action::ASK_ASSISTANT
     };
-    let retry_review = if task.status == TaskStatus::Reported {
+    let retry_review = if matches!(task.status, TaskStatus::Reported | TaskStatus::Passed) {
         action::RETRY_REVIEW
     } else {
         action::ASK_ASSISTANT
@@ -444,6 +444,14 @@ fn task_card(task: &shprd_core::state::Task, escalation: &Escalation, now_ms: u6
         ))
     {
         return decision(plain_body(body), &[retry_review, action::DROP]);
+    }
+    // A passed task whose branch moved after its review: its review runs again at
+    // the new head (the same button), or the person drops it.
+    if (*body == shprd_core::tick::needs_you_body_moved(id)
+        || *body == shprd_core::tick::needs_you_body_unpinned(id))
+        && task.status == TaskStatus::Passed
+    {
+        return decision(plain_body(body), &[action::RETRY_REVIEW, action::DROP]);
     }
     if spent_review_attempt(id, body).is_some() {
         return decision(plain_body(body), &[action::REVIEW, action::DROP]);

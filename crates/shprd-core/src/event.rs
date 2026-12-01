@@ -673,6 +673,20 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head: Option<String>,
     },
+    /// The engine moved a passed task's reviewed commit to the branch's head
+    /// without a new review, because the only commits since the review were
+    /// merges of the integration branch that brought in no change of the
+    /// task's own (its diff against the integration tip is the same).
+    ReviewRepinned {
+        /// The task.
+        task: TaskId,
+        /// Attempt number.
+        attempt: u32,
+        /// The commit the review had seen.
+        from: String,
+        /// The commit the review now stands for.
+        head: String,
+    },
     /// Review is off for this repository, so a hand-in that passed its own
     /// checks passes on them alone.
     ///
@@ -1055,6 +1069,7 @@ impl EventKind {
             | Self::TaskStopped { task, .. }
             | Self::TaskReopened { task, .. }
             | Self::ReviewRequested { task, .. }
+            | Self::ReviewRepinned { task, .. }
             | Self::ReviewSkipped { task, .. }
             | Self::HandedOff { task, .. }
             | Self::Override { task, .. }
@@ -1259,6 +1274,12 @@ mod tests {
                 task: "M1.3".to_string(),
                 attempt: 1,
             },
+            EventKind::ReviewRepinned {
+                task: "M1.1".to_string(),
+                attempt: 1,
+                from: "abc1234".to_string(),
+                head: "def5678".to_string(),
+            },
             EventKind::ReviewSkipped {
                 task: "M1.1".to_string(),
                 attempt: 1,
@@ -1393,7 +1414,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 32, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 33, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {

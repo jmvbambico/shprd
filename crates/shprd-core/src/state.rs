@@ -900,10 +900,18 @@ impl RunState {
                 ..
             } => {
                 // A review dispatch never moves the task on: it stays Reported
-                // until the review gate records its verdict.
+                // until the review gate records its verdict. One that follows a
+                // passing verdict (the branch moved after it) takes the task
+                // back to Reported with that verdict set aside; the log keeps it.
                 if let Some(entry) = self.tasks.get_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
+                    if entry.status == TaskStatus::Passed {
+                        entry.status = TaskStatus::Reported;
+                        current
+                            .gates
+                            .retain(|gate| gate.gate != crate::gate::REVIEW_GATE);
+                    }
                     // The commit the reviewer's diff ended at. A request
                     // recorded before that was kept reviewed the branch as it
                     // was handed in, so the hand-in's commit stands for it; it
@@ -921,6 +929,24 @@ impl RunState {
                         head,
                         seq: event.seq,
                     });
+                }
+            }
+            EventKind::ReviewRepinned {
+                task,
+                attempt,
+                head,
+                ..
+            } => {
+                // The review stands for the new head: the newest request now
+                // says it, so what may land is judged at that commit.
+                if let Some(entry) = self.tasks.get_mut(task)
+                    && let Some(current) = entry
+                        .attempts
+                        .iter_mut()
+                        .find(|current| current.n == *attempt)
+                    && let Some(request) = current.reviews.last_mut()
+                {
+                    request.head = Some(head.clone());
                 }
             }
             EventKind::Integrated { task, .. } => {

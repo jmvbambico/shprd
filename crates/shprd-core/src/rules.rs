@@ -926,6 +926,9 @@ fn check_with(
         EventKind::ReviewRequested { task, attempt, .. } => {
             check_review_requested(state, task, *attempt, provenance)
         }
+        EventKind::ReviewRepinned { task, attempt, .. } => {
+            check_review_repinned(state, task, *attempt, provenance)
+        }
         EventKind::Integrated { task, .. } => check_integrated(state, task, provenance),
         EventKind::TaskStatus {
             task,
@@ -1986,6 +1989,17 @@ fn check_review_requested(
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
     let current = expect_current_attempt(task, found, attempt)?;
+    // A passed task whose branch moved is reviewed again at its new head: the
+    // request that follows a passing verdict replaces it.
+    if found.status == TaskStatus::Passed
+        && current
+            .gates
+            .iter()
+            .rfind(|gate| gate.gate == REVIEW_GATE)
+            .is_some_and(|gate| gate.passed)
+    {
+        return Ok(());
+    }
     if current.gates.iter().any(|gate| gate.gate == REVIEW_GATE) {
         return Err(RuleError::ReviewDecided {
             task: task.to_string(),
@@ -1996,6 +2010,29 @@ fn check_review_requested(
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Reported",
+            found: found.status,
+        });
+    }
+    Ok(())
+}
+
+/// Rules for re-pinning a passed task's reviewed commit.
+///
+/// Only a task that passed its review on the newest attempt has a review to
+/// re-pin; the engine decides, from git, that the new head says the same.
+fn check_review_repinned(
+    state: &RunState,
+    task: &str,
+    attempt: u32,
+    provenance: Provenance,
+) -> Result<(), RuleError> {
+    check_not_dropped(state, task, provenance)?;
+    let found = task_in(state, task)?;
+    expect_current_attempt(task, found, attempt)?;
+    if found.status != TaskStatus::Passed {
+        return Err(RuleError::WrongStatus {
+            task: task.to_string(),
+            expected: "Passed",
             found: found.status,
         });
     }
@@ -3689,9 +3726,11 @@ mod tests {
 
     #[test]
     fn a_decided_review_cannot_be_requested_again() {
-        // Both verdicts close the door: a pass and a fail are equally final for
-        // this attempt, and a restart names the verdict rather than the status.
-        for passed in [true, false] {
+        // A failed verdict closes the door and a restart names the verdict
+        // rather than the status. A pass is final for the commit it judged, but
+        // a passed task whose branch moved is reviewed again at its new head
+        // (`a_passed_task_is_reviewed_again_at_its_new_head`).
+        for passed in [false] {
             let log = vec![
                 started(1),
                 added(2, "a", &["src/a"], &[]),
@@ -5459,6 +5498,63 @@ mod tests {
                 attempt,
             },
         )
+    }
+
+    /// SHP-118: a passed task whose branch moved is reviewed again at its new
+    /// head: the request is admitted, the task is Reported again with the old
+    /// verdict set aside, and the next verdict passes it at the new head.
+    #[test]
+    fn a_passed_task_is_reviewed_again_at_its_new_head() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        assert_eq!(status(&state, "a"), TaskStatus::Passed);
+        let again = review_requested(9, "a", 1, "codex/m1", false);
+        assert!(state.check_as(&Actor::Engine, &again.kind, 9_000).is_ok());
+        log.push(again);
+        let state = folded(&log);
+        assert_eq!(status(&state, "a"), TaskStatus::Reported);
+        let attempt = state.tasks.get("a").and_then(|t| t.latest_attempt());
+        let Some(attempt) = attempt else {
+            panic!("the attempt stays")
+        };
+        assert_eq!(attempt.reviews.len(), 2);
+        assert!(attempt.gates.iter().all(|gate| gate.gate != REVIEW_GATE));
+        log.push(passed_review(10, "a", 1, 9));
+        assert_eq!(status(&folded(&log), "a"), TaskStatus::Passed);
+    }
+
+    /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed
+    /// task has a review to move.
+    #[test]
+    fn a_repin_moves_the_reviewed_head_of_a_passed_task_only() {
+        let mut log = reviewable();
+        let repin = |seq| Event {
+            seq,
+            at_ms: seq * 1000,
+            actor: Actor::Engine,
+            kind: EventKind::ReviewRepinned {
+                task: "a".to_string(),
+                attempt: 1,
+                from: "old".to_string(),
+                head: "newcommit".to_string(),
+            },
+        };
+        let reported_state = folded(&log);
+        assert!(
+            reported_state
+                .check_as(&Actor::Engine, &repin(8).kind, 8_000)
+                .is_err(),
+            "a task still in review has no verdict to re-pin"
+        );
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        assert!(state.check_as(&Actor::Engine, &repin(8).kind, 8_000).is_ok());
+        log.push(repin(8));
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert_eq!(reviewed_head(task), Some("newcommit"));
+        assert!(may_land(task, "newcommit").is_ok());
     }
 
     /// Item 2: a human reopens a Reported or Passed task, for the same attempt;

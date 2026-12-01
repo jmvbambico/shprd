@@ -660,6 +660,27 @@ fn reviewed_attempt(task: &Task) -> Result<&Attempt, CliError> {
     }
 }
 
+/// The attempt of a passed task that a review may look at again, or the refusal.
+///
+/// A passed task has a verdict on the commit its review saw; when its branch has
+/// moved since, that verdict no longer covers the head, so the same attempt is
+/// reviewed again at the current head. It needs the completed report a review
+/// reads.
+fn passed_attempt(task: &Task) -> Result<&Attempt, CliError> {
+    let attempt = task
+        .attempts
+        .last()
+        .ok_or_else(|| CliError::Invalid(anyhow!("task {:?} has no attempt to review", task.id)))?;
+    match attempt.report.as_ref() {
+        Some(report) if report.status == ReportStatus::Completed => Ok(attempt),
+        _ => Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} has no completed report: there is nothing to review again",
+            task.id,
+            attempt.n
+        ))),
+    }
+}
+
 /// The attempt a review may restart, or the refusal saying why not.
 ///
 /// A restart is for a review that exists and is not decided: the attempt needs
@@ -1678,7 +1699,12 @@ pub fn review(
 ) -> Result<ReviewReport, CliError> {
     let state = env.spawn.ctx.state()?;
     let task = spawn::task_of(&state, &req.task)?;
-    let attempt = if req.again {
+    // A passed task whose branch moved after its review is reviewed again at its
+    // current head: the same attempt, its old verdict replaced by the new one.
+    let rereview = task.status == TaskStatus::Passed;
+    let attempt = if rereview {
+        passed_attempt(task)?
+    } else if req.again {
         restartable_attempt(task)?
     } else {
         let attempt = reviewed_attempt(task)?;
@@ -1706,7 +1732,7 @@ pub fn review(
     // A restart replaces the review it restarts: the old reviewer's tab is
     // closed and any findings it half-wrote are removed before the packet is
     // rebuilt, so nothing reads a stale verdict as this review's.
-    if req.again {
+    if req.again || rereview {
         // Refused before the first side effect, because a closed tab and a
         // removed file are not undone by an error on the next line.
         check_restartable_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
