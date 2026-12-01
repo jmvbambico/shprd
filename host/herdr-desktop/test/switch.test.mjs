@@ -114,22 +114,32 @@ function head() {
   return view;
 }
 
-test("the thread's Terminal view re-focuses the task's agent when another agent was focused since", () => {
+test("the thread's Terminal view focuses its task's agent once, and never takes the keyboard back", () => {
   herdr.reset();
   herdr.setTerminals([{ address: "t5", state: "live" }]);
   herdr.setLayout({ id: "tasks-thread-body", type: "stack", active: "tasks-thread-term", children: [] });
   const view = head();
   herdr.setFocused({ agent: "t5" });
   view.settle();
-  assert.deepEqual(herdr.RUNS.filter((r) => r.name === "agent.focus"), [], "already showing it: nothing to do");
-  view.settle();
-  // The person focused another agent's pane; the block now shows that one.
-  herdr.setFocused({ agent: "t9" });
-  view.settle();
   assert.deepEqual(
     herdr.RUNS.filter((r) => r.name === "agent.focus").map((r) => r.args),
     [{ terminal: "t5" }],
-    "the head asks Herdr which agent is shown, not its own memory of the last ask",
+    "the head focuses the agent when the view is entered",
+  );
+  view.settle();
+  assert.equal(
+    herdr.RUNS.filter((r) => r.name === "agent.focus").length,
+    1,
+    "and not again on every beat",
+  );
+  // The person focused another agent's pane; the block now shows that one, and
+  // the beat must not pull the keyboard back twice a second (D10).
+  herdr.setFocused({ agent: "t9" });
+  view.settle();
+  assert.equal(
+    herdr.RUNS.filter((r) => r.name === "agent.focus").length,
+    1,
+    "the beat never takes the keyboard back from the person's click",
   );
 });
 

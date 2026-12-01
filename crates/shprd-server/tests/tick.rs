@@ -38,6 +38,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The folder this repository's review packets live under.
+    fn reviews(&self) -> std::path::PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.repo).reviews_root()
+    }
+
     /// A repository holding `events` as its run log, with the run's branches
     /// seeded in git (all at one commit).
     ///
@@ -1376,7 +1381,8 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .expect("the repo has a name");
-    let held = shprd_git::integrate::lock_land(&fixture.home, &repo_name, "A").expect("lock");
+    let layout = shprd_git::worktree::Layout::from_settings(&fixture.home, &fixture.repo);
+    let held = shprd_git::integrate::lock_land_in(&layout, &repo_name, "A").expect("lock");
     let report = std::thread::scope(|scope| {
         let pass = scope.spawn(|| worker.tick().expect("the pass ran"));
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -2111,8 +2117,7 @@ fn write_findings(fixture: &Fixture, task: &str, body: &str) {
 
 /// [`write_findings`] for one named attempt.
 fn write_findings_for_attempt(fixture: &Fixture, task: &str, attempt: u32, body: &str) {
-    let reviews = fixture.home.join(".shprd").join("reviews");
-    let path = shprd_core::review::findings_path(&reviews, "r1", task, attempt);
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", task, attempt);
     std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
     std::fs::write(&path, body).expect("write the findings");
     let file = std::fs::File::options()
@@ -2581,8 +2586,7 @@ fn an_unreadable_findings_file_is_escalated_once_and_left_to_a_person() {
     let waiting = worker.tick().expect("the pass ran");
     assert!(waiting.steps.iter().all(|step| step.ok), "{waiting:?}");
     assert!(escalations(&fixture).is_empty(), "no card inside the grace");
-    let reviews = fixture.home.join(".shprd").join("reviews");
-    let path = shprd_core::review::findings_path(&reviews, "r1", "A", 1);
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
     shprd_server::tick::backdate_bad_findings(
         &path,
         shprd_core::review::REWRITE_GRACE + Duration::from_secs(5),
@@ -3058,6 +3062,78 @@ fn a_review_with_no_reviewer_left_is_one_plain_card_asked_again_once_answered() 
     );
     worker.watch_reviews(now);
     assert_eq!(fixture.state().asks.len(), 2);
+}
+
+#[test]
+fn a_reviewer_that_ended_without_a_verdict_is_a_card_at_once_and_not_a_loop() {
+    let fixture = reviewer_out();
+    let mut worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    worker.switch_reviewers = Some(Arc::new(|_repo: &Path| {
+        vec![shprd_core::review::ReviewSwitch::Ended {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("pi"),
+            cut_off: false,
+        }]
+    }));
+    let now = SystemClock.now_ms();
+
+    // At once, not after half an hour, and only once while it waits.
+    worker.watch_reviews(now);
+    worker.watch_reviews(now);
+    let state = fixture.state();
+    assert_eq!(state.asks.len(), 1, "{:?}", state.asks);
+    let ask = state.asks.values().next().expect("the card");
+    assert!(
+        ask.text.contains("the reviewer finished without a verdict"),
+        "{}",
+        ask.text
+    );
+    assert!(!ask.text.contains("hung"), "{}", ask.text);
+    assert!(
+        ask.options
+            .iter()
+            .any(|choice| choice == shprd_core::review::REVIEW_AGAIN_CHOICE)
+    );
+
+    // `review again`, and the same reviewer ends the same way: the second card
+    // no longer offers the loop.
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::AskAnswered {
+            task: String::from("A"),
+            ask: shprd_core::review::stuck_ask(1, 1),
+            answer: String::from(shprd_core::review::REVIEW_AGAIN_CHOICE),
+        },
+    );
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("pi"),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    );
+    worker.watch_reviews(now);
+    let state = fixture.state();
+    assert_eq!(state.asks.len(), 2, "{:?}", state.asks);
+    let second = state
+        .asks
+        .values()
+        .find(|ask| ask.id == shprd_core::review::stuck_ask(1, 2))
+        .expect("the second card");
+    assert_eq!(
+        second.options,
+        vec![shprd_core::review::STUCK_DROP_CHOICE.to_string()]
+    );
 }
 
 /// A task added with an explicit scope.

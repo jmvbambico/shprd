@@ -15,7 +15,7 @@ import { GraphScreen } from "../graph/GraphScreen";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { AcceptDialog } from "../tasks/AcceptDialog";
 import { canReview } from "../tasks/accept";
-import { NEED, ref, taskById } from "../tasks/board";
+import { NEED, isLive, isMine, ref, taskById } from "../tasks/board";
 import { TaskThread } from "../tasks/TaskThread";
 import { TasksScreen } from "../tasks/TasksScreen";
 import type { Toast } from "../tasks/toasts";
@@ -290,7 +290,12 @@ function ScreenList({
 
 /** The tasks that need the person, as the desktop's needs-you list shows them. */
 function NeedsYou({ board, onOpen }: { board: ReturnType<typeof useBoard>; onOpen: (id: string) => void }) {
-  const waiting = (board.state?.tasks ?? []).filter((task) => task.derived.status === "needs_you");
+  // The person's own: needs-you tasks the coordinator does not settle, then Ready ones, as For you lists them.
+  const live = (board.state?.tasks ?? []).filter(isLive);
+  const waiting = [
+    ...live.filter((task) => task.derived.status === "needs_you" && isMine(task)),
+    ...live.filter((task) => task.derived.status === "ready"),
+  ];
   const pr = board.state?.integration_pr ?? null;
   if (waiting.length === 0 && !pr) {
     return <p className="side-note">Nothing needs you right now.</p>;

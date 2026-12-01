@@ -291,3 +291,75 @@ mod tests {
         assert!(split_nul("").is_empty());
     }
 }
+
+/// Whether `path` looks like something that holds a secret.
+///
+/// A whole-folder commit — the first commit of a folder a person just added to
+/// the window, or the checkpoint a hand-off makes — would otherwise commit a
+/// key file or a cloud credential, which is the one mistake a person cannot undo
+/// by editing a file. `.env` files are on this list through
+/// [`shprd_core::scope::forbidden`]; this adds the files a credential usually
+/// lives in. Only the name is read: what a file holds is not.
+pub fn looks_secret(path: &str) -> bool {
+    if shprd_core::scope::forbidden(path).is_some() {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    let named = matches!(
+        lower.as_str(),
+        "id_rsa"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_ed25519"
+            | ".netrc"
+            | ".pgpass"
+            | ".npmrc"
+            | ".pypirc"
+            | "credentials"
+            | "credentials.json"
+            | "secrets.json"
+            | "secrets.toml"
+            | "auth.json"
+            | "service-account.json"
+    );
+    named
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".keystore")
+        || lower.ends_with(".jks")
+        || lower.contains("service-account")
+        || lower.contains("service_account")
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    #[test]
+    fn a_credential_by_name_is_a_secret_and_an_ordinary_file_is_not() {
+        for path in [
+            ".env",
+            ".env.local",
+            "deploy/id_ed25519",
+            "certs/server.pem",
+            "deploy/service-account.json",
+            ".netrc",
+            ".shprd/briefs/r1/T1.md",
+        ] {
+            assert!(looks_secret(path), "{path}");
+        }
+        for path in [
+            "README.md",
+            "src/main.rs",
+            ".env.example",
+            "key.rs",
+            "certs/README.md",
+            "Cargo.toml",
+        ] {
+            assert!(!looks_secret(path), "{path}");
+        }
+    }
+}

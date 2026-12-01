@@ -12,7 +12,7 @@
 // Shared: the source is `mods/lib/tree.js`; `bin/sync-shared` copies it. Edit the
 // source, never a copy.
 
-import { isLive, look } from "./board.js";
+import { isLive, look, runWideNeeds } from "./board.js";
 import { isOver, roleRename, roleTitle, waitLabel } from "./tokens.js";
 
 
@@ -276,6 +276,9 @@ export function spaceTree(state, herdrSpaces = [], now = Date.now()) {
       ready: tasks.filter((task) => task.status === "ready").length,
     };
   });
+  // The integration pull request and a run-wide need belong to no task: the badge of the first space carries them, so the sidebar counts what the Tasks header counts.
+  const runWide = (state?.integration_pr ? 1 : 0) + runWideNeeds(state);
+  if (own[0]) own[0] = { ...own[0], needs: own[0].needs + runWide };
   return inWindowOrder([...own, ...plainSpaces(list, herdrSpaces)], list, herdrSpaces);
 }
 
@@ -415,7 +418,12 @@ export function agentRows(state, { grouped = false, now = Date.now(), icons = {}
  */
 export function graphRows(state, pickedId = null, herdrSpaces = []) {
   const list = spacesOf(state);
-  const spaceId = pickedId === null ? null : resolveSpace(state, pickedId, herdrSpaces);
+  // A pick that names no space of this board scopes the list to every task
+  // (`scopeToSpace`) and the graph to none: the two disagreed, and the same
+  // click showed every task in one pane and nothing in the other. Both treat
+  // such a pick as "no pick" (D16).
+  const named = pickedId === null ? null : resolveSpace(state, pickedId, herdrSpaces);
+  const spaceId = list.some((space) => space.id === named) || String(named ?? "").startsWith("herdr:") ? named : null;
   const tasks = (state?.tasks ?? [])
     .filter(isLive)
     .filter((task) => spaceId === null || (task.space ?? (list.length === 1 ? list[0].id : null)) === spaceId);
@@ -464,7 +472,7 @@ export function graphRows(state, pickedId = null, herdrSpaces = []) {
         pct: shape.pct,
         word: task.pending?.label ?? words,
         // The dependency a waiting task is held by, so the view can dim it.
-        waits: !task.pending?.label && words.startsWith("waits"),
+        waits: !task.pending?.label && String(words ?? "").startsWith("waits"),
       });
       const next = top ? "" : `${prefix}${last ? "   " : "│  "}`;
       const own = kids.get(task.id) ?? [];

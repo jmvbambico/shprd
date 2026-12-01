@@ -1023,7 +1023,8 @@ impl Worker {
         } else {
             BTreeSet::from([run.run_id])
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         for dir in clean::expire_review_packets(
             &reviews,
             std::time::SystemTime::now(),
@@ -1031,6 +1032,13 @@ impl Worker {
             &keep,
         ) {
             tracing::info!(dir = %dir.display(), "removed old review packets");
+        }
+        // A chat message's attachments are copies in the agent's folder, and
+        // nothing removed them: a message may carry 250 MB and the live
+        // repository held fifteen such folders (S23). They are the agent's to
+        // read for as long as it works on the message, so the sweep is a day.
+        for dir in crate::attachments::sweep(&self.repo, std::time::SystemTime::now()) {
+            tracing::info!(dir = %dir.display(), "removed an old chat attachment folder");
         }
     }
 
@@ -1339,8 +1347,17 @@ impl Worker {
     /// is the same answerable card a stuck review raises, so `review again` and
     /// `drop it` mean what they always do.
     fn report_switch(&self, outcome: shprd_core::review::ReviewSwitch) {
-        let shprd_core::review::ReviewSwitch::NoneLeft { task, attempt, why } = outcome else {
-            return;
+        let (task, attempt, why, ended) = match outcome {
+            shprd_core::review::ReviewSwitch::NoneLeft { task, attempt, why } => {
+                (task, attempt, why, None)
+            }
+            shprd_core::review::ReviewSwitch::Ended {
+                task,
+                attempt,
+                reviewer,
+                cut_off,
+            } => (task, attempt, String::new(), Some((reviewer, cut_off))),
+            shprd_core::review::ReviewSwitch::Switched { .. } => return,
         };
         let Ok((state, _)) = ledger::load(&self.repo) else {
             return;
@@ -1367,9 +1384,26 @@ impl Worker {
         {
             return;
         }
-        let text = shprd_core::review::none_left_body(&task, attempt, &why);
+        let (text, options) = match &ended {
+            Some((reviewer, cut_off)) => {
+                // A second end on the same attempt is a loop that cannot
+                // succeed: the card no longer offers the same reviewer again.
+                let repeat = own.iter().any(|ask| {
+                    ask.text.contains(shprd_core::review::ENDED_PHRASE)
+                        || ask.text.contains(shprd_core::review::CUT_OFF_PHRASE)
+                });
+                (
+                    shprd_core::review::ended_body(&task, attempt, reviewer, repeat, *cut_off),
+                    shprd_core::review::ended_options(repeat),
+                )
+            }
+            None => (
+                shprd_core::review::none_left_body(&task, attempt, &why),
+                shprd_core::review::stuck_options(),
+            ),
+        };
         let id = shprd_core::review::stuck_ask(attempt, own.len() + 1);
-        if let Err(err) = self.raise_card(&task, &id, &text, shprd_core::review::stuck_options()) {
+        if let Err(err) = self.raise_card(&task, &id, &text, options) {
             tracing::warn!(%task, %err, "the card for a review with no reviewer left could not be recorded");
         }
     }
@@ -1539,7 +1573,8 @@ impl Worker {
         let Some(run) = state.run.as_ref() else {
             return BTreeSet::new();
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         state
             .tasks
             .values()
@@ -1561,7 +1596,8 @@ impl Worker {
         let Some(run) = state.run.as_ref() else {
             return BTreeSet::new();
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         state
             .tasks
             .values()
@@ -1843,11 +1879,18 @@ impl Worker {
                     .map(|(_, events)| news::started_at(&events))
                     .unwrap_or_default()
             });
+        let index = shprd_views::cards::EscalationIndex::new(state);
         state
             .tasks
             .keys()
             .map(|id| {
-                let mut signal = TaskSignal::from_state(state, id).unwrap_or_default();
+                let mut signal = TaskSignal::from_state_indexed(
+                    state,
+                    &index,
+                    id,
+                    shprd_views::cards::wall_ms(),
+                )
+                .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
                 if signal.started_ms.is_none()
@@ -2577,7 +2620,8 @@ impl Worker {
             .run
             .as_ref()
             .ok_or_else(|| String::from("the run has not started"))?;
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         let path = shprd_core::review::findings_path(&reviews, &run.run_id, task, attempt);
         let bytes =
             std::fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
@@ -2685,7 +2729,7 @@ impl Worker {
         let run = state.run.as_ref()?;
         let attempt = tick::awaiting_verdict(state.tasks.get(task)?)?;
         let path = shprd_core::review::findings_path(
-            &self.home.join(".shprd").join("reviews"),
+            &Layout::from_settings(&self.home, &self.repo).reviews_root(),
             &run.run_id,
             task,
             attempt,
@@ -2845,7 +2889,8 @@ impl Worker {
             })?;
         // One land of a task at a time across processes: a hand-run `shprd tick`
         // or `shprd land` waits here, then finds the task landed.
-        let _land = integrate::lock_land(&self.home, &repo_name, task)
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let _land = integrate::lock_land_in(&layout, &repo_name, task)
             .map_err(|err| LandFail::at(task, "taking the land lock", err))?;
         // What the pass planned from is older than whatever landed while this
         // one waited, so the log is read again under the lock.
@@ -2887,8 +2932,8 @@ impl Worker {
             .ok_or_else(|| String::from("the run has not started"))?;
         let worktree = PathBuf::from(&attempt.worktree);
         let git = Git::new(&worktree);
-        let head = git
-            .head_sha()
+        // The branch's tip, not the worktree's `HEAD` (see `land::tip_of_branch`).
+        let head = land::tip_of_branch(&worktree, &attempt.branch)
             .map_err(|err| LandFail::at(task, "reading the branch tip", err))?;
         // The tip read here is what this landing pushes and merges: it lands
         // only if it is the commit the review saw, under every policy (a task
@@ -2896,12 +2941,7 @@ impl Worker {
         // if it names it.
         shprd_core::rules::may_land(found, &head).map_err(|err| err.to_string())?;
         let approved = shprd_core::rules::approved_at(found, &head);
-        let has_work = attempt
-            .report
-            .as_ref()
-            .and_then(|report| report.commit.as_ref())
-            .is_some()
-            || found.pr.is_some();
+        let has_work = land::has_work(found);
         if self.local {
             return self.land_locally(
                 &step,

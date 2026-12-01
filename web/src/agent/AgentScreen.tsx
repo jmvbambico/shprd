@@ -10,7 +10,8 @@ import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
-import type { TaskDto } from "../gen";
+import type { SnapshotDto, TaskDto } from "../gen";
+import { cards, forCoordinator } from "../tasks/asks";
 import { COORDINATOR } from "./chatModel";
 import { roleTitle } from "../roles";
 import { ChatView } from "./ChatView";
@@ -58,9 +59,12 @@ export function AgentScreen({ client, view, onView, space, onSpace, screenFactor
   const [tasks, setTasks] = useState<Pick<TaskDto, "id" | "title">[]>([]);
   const [coordinatorName, setCoordinatorName] = useState(() => roleTitle(null, "coordinator"));
 
+  const [snapshot, setSnapshot] = useState<SnapshotDto | null>(null);
+
   const loadTasks = useCallback(async () => {
     try {
       const snapshot = await client.state();
+      setSnapshot(snapshot);
       setTasks(snapshot.tasks);
       setCoordinatorName(roleTitle(snapshot.role_titles, "coordinator"));
     } catch {
@@ -113,7 +117,13 @@ export function AgentScreen({ client, view, onView, space, onSpace, screenFactor
         </div>
       </header>
       {view === "chat" ? (
-        <ChatView client={client} space={space} coordinatorName={coordinatorName} />
+        <ChatView
+          client={client}
+          space={space}
+          coordinatorName={coordinatorName}
+          cards={space === COORDINATOR ? forCoordinator(cards(snapshot, null)) : []}
+          onAnswered={loadTasks}
+        />
       ) : (
         <Suspense fallback={<p className="terminal-wait" role="status">Opening the terminal…</p>}>
           <TerminalView client={client} space={space} screenFactory={screenFactory} />

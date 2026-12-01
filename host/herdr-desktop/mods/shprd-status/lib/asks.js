@@ -543,5 +543,13 @@ export function oldestCard(state, asks = null) {
 export function needTask(state, asks = null) {
   const card = oldestCard(state, asks);
   if (card) return card.task ?? null;
-  return (state?.tasks ?? []).find((entry) => entry?.derived?.status === "needs_you")?.id ?? null;
+  // A card the coordinator owns (`for_you: false`) is drawn nowhere a person
+  // decides, so the pill must not land there: it looks for a task that is
+  // really theirs. When the only need is the integration pull request (a
+  // run-wide card) there is no task to outline, and the pill lands nowhere.
+  return (
+    (state?.tasks ?? []).find(
+      (entry) => entry?.derived?.status === "needs_you" && entry?.derived?.for_you !== false,
+    )?.id ?? null
+  );
 }

@@ -77,6 +77,8 @@ import {
   settleEchoes,
   spaceOf,
   status,
+  taskOfTab,
+  looksLikeTask,
   timeline,
   toolLine,
   toolsSummary,
@@ -105,6 +107,22 @@ const PICK_SETTLE_MS = 1200;
 /** How long a restart the person asked for keeps the conversation, ms. */
 const KEEP_MS = 10 * 60 * 1000;
 
+/** How many conversations the window keeps, newest first; a thread visits each task. */
+const CHATS_KEPT = 12;
+
+/**
+ * Drops the oldest conversations from `chats` beyond `kept`, never the one `keep`.
+ *
+ * A `Map` keeps insertion order, so the front is the oldest visited.
+ */
+function evict(chats, keep, kept) {
+  if (!chats || chats.size <= kept) return;
+  for (const key of chats.keys()) {
+    if (chats.size <= kept) break;
+    if (key !== keep) chats.delete(key);
+  }
+}
+
 /** A second Enter this close to the first is the same press (the key and the chord's submit), ms. */
 const ENTER_DEBOUNCE_MS = 120;
 
@@ -119,6 +137,9 @@ const QUESTION_WAITING = "A question is waiting above: answer it, and your messa
 
 /** How long a just-answered terminal question stays hidden while the record catches up. */
 const ANSWER_GRACE_MS = 6000;
+
+/** What an answered terminal question's card says once the record should have caught up but has not. */
+const ANSWER_WAITING = "Sent, waiting for the agent: this dialog is not answered twice.";
 
 /** How long the card the Needs you pill took the person to stays outlined. */
 const LIT_MS = 2500;
@@ -285,9 +306,44 @@ export default class Chat extends View {
     cx?.notify?.();
   }
 
-  /** The space to show now: the thread's task (it moves), a pane's own, or the coordinator's. */
+  /**
+   * The space to show now: the thread's task (it moves), a pane's own, the task
+   * its tab is named for, or else the coordinator's.
+   *
+   * The last two are what stops a task tab whose props the app lost (`panes()`
+   * lists a mod pane with no props at all, and `tab.new` stored them as a string
+   * once) from showing, and sending to, the coordinator's conversation while its
+   * title says `SHP-12` (D9).
+   */
   wanted() {
-    return spaceOf({ props: { ...props(), space: this.fixed, thread: this.thread }, thread: shared("tasks.thread") });
+    return spaceOf({
+      props: { ...props(), space: this.fixed, thread: this.thread },
+      thread: shared("tasks.thread"),
+      named: this.namedTask(),
+      lost: this.lostTab(),
+    });
+  }
+
+  /**
+   * Whether this pane's tab is a task's by name but no task of the board can be found for it,
+   * so it must say so rather than show the coordinator's chat (D9).
+   */
+  lostTab() {
+    if (this.thread || this.fixed) return false;
+    const active = (spaces() ?? []).find((space) => space?.active);
+    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    if (!tab || /(^|\/)shprd-coordinator(-|$)/.test(String(tab.id))) return false;
+    return looksLikeTask(tab.name) && !this.namedTask();
+  }
+
+  /** The task this pane's own tab is named for, when it is one's tab. */
+  namedTask() {
+    if (this.thread) return null;
+    if (this.fixed && this.fixed !== COORDINATOR) return this.fixed;
+    const active = (spaces() ?? []).find((space) => space?.active);
+    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    const named = tab ? taskOfTab(tab.id, spaces(), terminals()) : null;
+    return named ?? null;
   }
 
   /** The composer's hint, by whose chat this is. */
@@ -531,6 +587,12 @@ export default class Chat extends View {
       if (reset) {
         this.chats.clear();
         this.loaded.clear();
+      } else {
+        // Every conversation the person opened is kept so coming back is
+        // instant, and a thread visits each task: nothing evicted them, so the
+        // window held one conversation per task for its whole life (D22). The
+        // newest still win, and the one coming back is never evicted.
+        evict(this.chats, now, CHATS_KEPT);
       }
     }
     const kept = this.chats?.get(now) ?? null;
@@ -832,6 +894,7 @@ export default class Chat extends View {
     // them once it is answered (or the person types them as the answer).
     if (this.chat?.question && !this.answered(this.chat.question.id)) {
       this.holdSend = slot;
+      this.heldText = this.input.value();
       this.refusal = QUESTION_WAITING;
       this.cx.notify();
       return;
@@ -869,6 +932,7 @@ export default class Chat extends View {
       // The service saw a question the page had not shown yet: the same, held.
       if (err?.code === "question_waiting") {
         this.holdSend = slot;
+      this.heldText = this.input.value();
         this.holdAfter = Date.now() + FLOOR_MS;
         if (slot === this.slot) this.refusal = QUESTION_WAITING;
         this.inflight -= 1;
@@ -1018,6 +1082,9 @@ export default class Chat extends View {
   async answerTerminal(card, { option = null, text = null }, button = null) {
     if (this.answering !== null) return;
     if (option === null && String(text ?? "").trim() === "") return;
+    // A question already answered is answered once: the keys go to the terminal
+    // blindly, and a second press lands on whatever it shows by then (D12).
+    if (card.question && this.answeredQ === card.question) return;
     this.answering = card.id;
     this.answerRefusal = null;
     if (!(this.client || (await ensureClient(this)))) {
@@ -1055,7 +1122,15 @@ export default class Chat extends View {
     if (this.chat?.question && !this.answered(this.chat.question.id)) return;
     // The service saw a question this chat's page did not: wait for the next read before trying again.
     if (Date.now() < (this.holdAfter ?? 0)) return;
+    // The person changed the words since they were held (cleared the box, answered in the
+    // terminal, began a new draft): that draft was never asked to be sent.
+    if (this.input.value() !== (this.heldText ?? this.input.value())) {
+      this.holdSend = null;
+      this.heldText = null;
+      return;
+    }
     this.holdSend = null;
+    this.heldText = null;
     this.refusal = null;
     if (this.input.value().trim() !== "" || (this.files ?? []).length > 0) this.send();
   }
@@ -1246,13 +1321,17 @@ export default class Chat extends View {
     else if (card.buttons[n - 1]) this.choose(card, card.buttons[n - 1]);
   }
 
-  /** Whether this terminal question was just answered and its record has not caught up yet (within the grace). */
+  /**
+   * Whether this terminal question was just answered and its card is still
+   * hidden while the record catches up.
+   *
+   * Only within the grace. After it the record still listing the same question
+   * is a slow program, not a press that did not take, so its card is drawn —
+   * disabled, by [`answeredQ`] — and never answered twice (D12).
+   */
   answered(id) {
     if (id !== this.answeredQ) return false;
-    if (Date.now() - this.answeredAt < ANSWER_GRACE_MS) return true;
-    // Still pending after the grace: the keys did not take, so the card comes back.
-    this.answeredQ = null;
-    return false;
+    return Date.now() - this.answeredAt < ANSWER_GRACE_MS;
   }
 
   /** Shows the agent's terminal: the thread's Terminal view, or this pane's terminal. */
@@ -1361,7 +1440,7 @@ export default class Chat extends View {
       .gap(6)
       .items_center()
       .child(div().text_size(TEXT.body).font_medium().text_color(t.foreground).child(WORDS.emptyTitle))
-      .child(div().text_size(TEXT.label).text_color(t.muted).child(said ?? emptyWords(this.space)))
+      .child(div().text_size(TEXT.label).text_color(t.muted).child(said ?? emptyWords(this.space, this.space === null && this.lostTab())))
       .when(said === SEND_REFUSED, (el) => el.child(this.button(t, "Show terminal", () => this.showTerminal(), false)));
   }
 
@@ -1530,7 +1609,10 @@ export default class Chat extends View {
   card(t, colors, card_) {
     const tone_ = card_.notice ? t.muted : colors.amber;
     const refused = this.answerRefusal?.card === card_.id;
-    const busy = this.answering === card_.id;
+    // A terminal question this pane already answered is shown, disabled, until
+    // the record catches up: a second press would type its keys blind (D12).
+    const sent = Boolean(card_.question) && this.answeredQ === card_.question;
+    const busy = this.answering === card_.id || sent;
     const pressed = this.held().get(card_.id) ?? null;
     const buttons = card_.buttons ?? [];
     const line = footer(card_);
@@ -1550,7 +1632,8 @@ export default class Chat extends View {
           .bg(lit ? t.selected ?? t.raised : t.raised)
           .child(div().text_size(TEXT.id).font_medium().text_color(tone_).child(card_.title))
           .child(div().text_size(TEXT.body).text_color(t.foreground).child(card_.text))
-          .when(card_.from === "terminal" && pressed === null && (card_.options ?? []).length > 0, (el) =>
+          .when(sent, (el) => el.child(div().text_size(TEXT.label).text_color(t.dim).child(ANSWER_WAITING)))
+          .when(!sent && card_.from === "terminal" && pressed === null && (card_.options ?? []).length > 0, (el) =>
             el.child(
               v_flex()
                 .gap(3)
@@ -1584,7 +1667,7 @@ export default class Chat extends View {
                 .child(pressed?.phase === "chose" ? `You chose: ${pressed.label}` : pressed?.busy ?? ""),
             ),
           )
-          .when(pressed === null && buttons.length > 0, (el) =>
+          .when(!sent && pressed === null && buttons.length > 0, (el) =>
             el.child(
               h_flex()
                 .gap(6)
@@ -1601,10 +1684,10 @@ export default class Chat extends View {
                 ),
             ),
           )
-          .when(pressed === null && card_.freeText, (el) =>
+          .when(!sent && pressed === null && card_.freeText, (el) =>
             el.child(this.typeRow(t, card_, busy)),
           )
-          .when(pressed === null && !card_.freeText && this.typing === card_.id, (el) =>
+          .when(!sent && pressed === null && !card_.freeText && this.typing === card_.id, (el) =>
             el.child(this.typeRow(t, card_, busy)),
           )
           .when(refused, (el) =>

@@ -399,8 +399,29 @@ export function threadAgent(state, taskId, now = Date.now()) {
   const mine = agentsOfTask(state, taskId, now);
   const newest = (list) =>
     list.reduce((best, agent) => (began(agent) >= began(best) ? agent : best), null);
-  return newest(mine.filter((agent) => agent.state !== "done")) ?? newest(mine);
+  // A task whose hand-in is in keeps its last agent here: the service stops
+  // listing an ended agent (`crates/shprd-server/src/live.rs`), and a finished
+  // task's Terminal segment then had nothing at all to show (D16). The record's
+  // own attempt says which agent it ran, and its screen is still on disk.
+  const done = newest(mine.filter((agent) => agent.state !== "done"));
+  if (done) return done;
+  const ended = newest(mine);
+  if (ended) return ended;
+  const attempt = (taskById(state, taskId)?.attempts ?? []).at(-1);
+  if (!attempt?.agent) return null;
+  return {
+    id: attempt.agent,
+    task: taskId,
+    role: attempt.reviews?.length > 0 ? "reviewer" : "worker",
+    program: attempt.agent,
+    state: "done",
+    terminal: null,
+    started_ms: null,
+    ended_ms: null,
+  };
 }
+
+
 
 /**
  * Whether the window holds `agent`'s terminal, so its block can show it: the

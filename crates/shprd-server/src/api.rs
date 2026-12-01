@@ -819,12 +819,12 @@ pub(crate) fn router(state: AppState) -> Router {
 /// version.
 async fn health(
     State(state): State<AppState>,
-    Extension(auth::Peer(peer)): Extension<auth::Peer>,
+    Extension(peer): Extension<auth::Peer>,
     headers: HeaderMap,
 ) -> Json<HealthDto> {
     Json(HealthDto {
         ok: true,
-        id: auth::is_local_caller(peer, &headers).then(|| state.id.clone()),
+        id: auth::is_local_caller(peer.address, &headers).then(|| state.id.clone()),
         version: state.version.clone(),
     })
 }
@@ -989,6 +989,8 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     })
     .await?;
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
+    // Last: the review button's word reads the status the passes above settled.
+    crate::snapshot::apply_row_action(&mut snapshot);
     Ok(snapshot)
 }
 

@@ -207,7 +207,7 @@ export function AcceptDialog({
     }
   }, [reauthTick, send]);
 
-  const wired = verbs(task, policy);
+  const wired = verbs(task, policy, changes);
   const said = words(task);
   const settled = task !== null && (task.status === "integrated" || task.status === "dropped");
   const title = !task ? WORDS.title : wired.accept ? WORDS.question(task.id) : task.id;
