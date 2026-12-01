@@ -1015,7 +1015,10 @@ fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
             })?;
             Ok(Box::new(fake))
         }
-        ForgeChoice::Gh => Ok(Box::new(GhForge::new(dir).with_user(gh_user))),
+        ForgeChoice::Gh => Ok(Box::new(shprd_git::forge_cache::CachingForge::new(
+            GhForge::new(dir).with_user(gh_user),
+            shprd_git::forge_cache::shared_cache(dir),
+        ))),
     }
 }
 

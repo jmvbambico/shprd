@@ -754,7 +754,30 @@ fn push_integration(git: &Git, branch: &str) {
 /// in a local worktree, which moves the local integration ref apart from the
 /// remote's.
 pub fn forge_expected(git: &Git) -> bool {
-    forge_expected_with(git, |host| gh_authed(git.dir(), host))
+    /// How long an answer for one repository holds: a remote or a sign-in does
+    /// not change within a pass, and a pass asks this several times.
+    const TTL: std::time::Duration = std::time::Duration::from_secs(20);
+    type Memo = std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Instant, bool)>>;
+    static MEMO: Memo = std::sync::Mutex::new(Vec::new());
+    let key = git.dir().to_path_buf();
+    let fresh = |memo: &Memo| {
+        let memo = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.iter()
+            .find(|(dir, at, _)| *dir == key && at.elapsed() < TTL)
+            .map(|(_, _, answer)| *answer)
+    };
+    if let Some(answer) = fresh(&MEMO) {
+        return answer;
+    }
+    let answer = forge_expected_with(git, |host| gh_authed(git.dir(), host));
+    let mut memo = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    memo.retain(|(dir, at, _)| *dir != key && at.elapsed() < TTL);
+    memo.push((key, std::time::Instant::now(), answer));
+    answer
 }
 
 /// [`forge_expected`] with the forge-client check given: a GitHub remote always

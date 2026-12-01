@@ -257,6 +257,10 @@ impl std::fmt::Debug for Token {
     }
 }
 
+/// What `gh pr view` answers: approved, merged, head, and the checks verdict
+/// when the reply carried the rollup.
+type PrView = (bool, bool, String, Option<Option<bool>>);
+
 impl GhForge {
     /// A forge that runs `gh` in `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -378,20 +382,60 @@ impl GhForge {
     }
 
     /// `gh pr view <n> --json reviewDecision,state,headRefOid`, parsed.
-    fn view(&self, number: u64) -> Result<(bool, bool, String), ForgeError> {
+    fn view(&self, number: u64) -> Result<PrView, ForgeError> {
         let args = vec![
             "pr".to_string(),
             "view".to_string(),
             number.to_string(),
             "--json".to_string(),
-            "reviewDecision,state,headRefOid".to_string(),
+            "reviewDecision,state,headRefOid,statusCheckRollup".to_string(),
         ];
         let text = self.run(&args)?;
         let value: Value = self.parse(&text, "pr view")?;
         let approved = matches!(value.get("reviewDecision"), Some(Value::String(decision)) if decision == "APPROVED");
         let merged = matches!(value.get("state"), Some(Value::String(state)) if state == "MERGED");
         let head_sha = self.text(&value, "headRefOid")?;
-        Ok((approved, merged, head_sha))
+        // One call answers the checks too; a reply without the rollup (an old
+        // `gh`) leaves them to `gh pr checks`.
+        let verdict = value
+            .get("statusCheckRollup")
+            .and_then(Value::as_array)
+            .map(|rows| Self::rollup_verdict(rows));
+        Ok((approved, merged, head_sha, verdict))
+    }
+
+    /// The verdict of a `statusCheckRollup`, as `gh pr checks` would give it:
+    /// red only once every check has finished, `None` while any runs or when
+    /// there are none.
+    fn rollup_verdict(rows: &[Value]) -> Option<bool> {
+        let mut failed = false;
+        let mut pending = false;
+        for row in rows {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            // A check run has a status and a conclusion; a commit status a state.
+            let state = text("state");
+            if !state.is_empty() {
+                match state {
+                    "FAILURE" | "ERROR" => failed = true,
+                    "PENDING" | "EXPECTED" => pending = true,
+                    _ => {}
+                }
+                continue;
+            }
+            if text("status") != "COMPLETED" {
+                pending = true;
+            } else if matches!(
+                text("conclusion"),
+                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
+            ) {
+                failed = true;
+            }
+        }
+        if rows.is_empty() || pending {
+            None
+        } else {
+            Some(!failed)
+        }
     }
 
     /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
@@ -618,10 +662,13 @@ impl Forge for GhForge {
     }
 
     fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
-        let (approved, merged, head_sha) = self.view(number)?;
+        let (approved, merged, head_sha, rollup) = self.view(number)?;
         Ok(PrStatus {
             approved,
-            checks_passed: self.checks(number)?.0,
+            checks_passed: match rollup {
+                Some(verdict) => verdict,
+                None => self.checks(number)?.0,
+            },
             merged,
             head_sha,
         })

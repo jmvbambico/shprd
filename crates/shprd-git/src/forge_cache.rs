@@ -78,12 +78,39 @@ struct Memory {
 pub struct ForgeCache {
     /// The memory behind its lock.
     memory: Mutex<Memory>,
+    /// Where the back-off deadline is kept so every process reads it.
+    backoff_file: Option<PathBuf>,
 }
 
 impl ForgeCache {
     /// An empty cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty cache whose back-off deadline lives in `file`, shared by every
+    /// process of the repository.
+    pub fn with_backoff_file(file: PathBuf) -> Self {
+        Self {
+            memory: Mutex::default(),
+            backoff_file: Some(file),
+        }
+    }
+
+    /// The deadline another process left in the back-off file, if any.
+    fn stored_backoff(&self) -> Option<u64> {
+        let text = std::fs::read_to_string(self.backoff_file.as_ref()?).ok()?;
+        text.trim().parse().ok()
+    }
+
+    /// Leaves the deadline where other processes read it; best effort.
+    fn store_backoff(&self, until: u64) {
+        if let Some(file) = &self.backoff_file {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(file, until.to_string());
+        }
     }
 
     /// The memory, whatever happened to the thread that last held it.
@@ -101,7 +128,11 @@ pub fn shared_cache(repo: &Path) -> Arc<ForgeCache> {
     let mut map = map
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(map.entry(repo.to_path_buf()).or_default())
+    Arc::clone(map.entry(repo.to_path_buf()).or_insert_with(|| {
+        Arc::new(ForgeCache::with_backoff_file(
+            repo.join(".shprd").join("forge-backoff"),
+        ))
+    }))
 }
 
 /// The wall clock, in epoch milliseconds.
@@ -151,7 +182,14 @@ impl<F: Forge> CachingForge<F> {
 
     /// The back-off in force at `now`, if any.
     fn backoff(&self, now: u64) -> Option<u64> {
-        self.cache.lock().backoff_until.filter(|until| *until > now)
+        let held = self.cache.lock().backoff_until;
+        // Another process may have met the limit since this one last looked.
+        let stored = self.cache.stored_backoff();
+        let until = held.max(stored);
+        if until != held {
+            self.cache.lock().backoff_until = until;
+        }
+        until.filter(|until| *until > now)
     }
 
     /// Notes a rate-limit error: backs off until the reset and queues one notice.
@@ -167,6 +205,7 @@ impl<F: Forge> CachingForge<F> {
         let mut memory = self.cache.lock();
         let already = memory.backoff_until.is_some_and(|prev| prev > now);
         memory.backoff_until = Some(until);
+        self.cache.store_backoff(until);
         if !already {
             memory.notice = Some(format!(
                 "GitHub's API rate limit is spent, so landings and the release card wait \
@@ -717,6 +756,30 @@ mod tests {
         assert_eq!(forge.find_open("x").unwrap(), found);
         assert!(forge.status(7).is_ok());
         assert_eq!(inner.count(), before, "answers came from memory");
+    }
+
+    #[test]
+    fn a_back_off_is_shared_with_another_process_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("forge-backoff");
+        let make = |inner: &Arc<Counting>| {
+            CachingForge::new(
+                Arc::clone(inner),
+                Arc::new(ForgeCache::with_backoff_file(file.clone())),
+            )
+            .with_clock(Arc::new(|| 1_000_000))
+        };
+        let first = Arc::new(Counting {
+            reset: 1_000 + 1_800,
+            ..Arc::try_unwrap(Counting::new()).ok().unwrap()
+        });
+        *first.limited.lock().unwrap() = true;
+        let _ = make(&first).find_open("a");
+        assert!(file.exists(), "the deadline is written down");
+        // A second process, with its own empty memory, asks nothing.
+        let second = Counting::new();
+        assert!(make(&second).find_open("a").is_err());
+        assert_eq!(second.count(), 0, "the other process backs off too");
     }
 
     #[test]
