@@ -35,7 +35,14 @@ pub const WRITE_HEADER: &str = "x-shprd";
 
 /// The peer address, inserted by [`peer`] for everything behind it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Peer(pub IpAddr);
+pub(crate) struct Peer {
+    /// The address a rate limit is keyed on.
+    pub address: IpAddr,
+    /// Whether the request really came from this machine: its socket was
+    /// loopback and nothing in it claimed to be a tunnel. The person's own
+    /// sign-in must not share the visitors' bucket (S36).
+    pub local: bool,
+}
 
 /// Records the address the request came from.
 ///
@@ -66,9 +73,23 @@ pub(crate) async fn peer(
         header_str(headers, HeaderName::from_static("x-forwarded-for")),
         header_str(headers, HeaderName::from_static("cf-connecting-ip")),
     );
-    request.extensions_mut().insert(Peer(address));
+    // The person's own client is the one `is_local_caller` names: a loopback
+    // address, a loopback name, and no tunnel header. Over a tunnel every peer
+    // is loopback too, but its headers say so, and the person's own loopback
+    // must not share the visitors' bucket (S36).
+    let local = is_local_caller(address, headers);
+    request.extensions_mut().insert(Peer { address, local });
     next.run(request).await
 }
+
+/// The headers a tunnel's edge adds to every request it forwards.
+const TUNNEL_HEADERS: [&str; 5] = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "forwarded",
+    "cf-connecting-ip",
+    "cf-ray",
+];
 
 /// Whether the request is a local caller: its client address (the recorded
 /// [`Peer`]) is loopback, it is addressed to a loopback name, and it carries
@@ -79,15 +100,9 @@ pub(crate) async fn peer(
 pub(crate) fn is_local_caller(peer: IpAddr, headers: &HeaderMap) -> bool {
     peer.is_loopback()
         && shprd_remote::hosts::is_loopback_request(host_of(headers))
-        && [
-            "x-forwarded-for",
-            "x-forwarded-host",
-            "forwarded",
-            "cf-connecting-ip",
-            "cf-ray",
-        ]
-        .iter()
-        .all(|name| !headers.contains_key(HeaderName::from_static(name)))
+        && !TUNNEL_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(HeaderName::from_static(name)))
 }
 
 /// Refuses a request addressed to a name this service does not answer to.
@@ -123,13 +138,20 @@ pub(crate) async fn require(
 
 /// What one request looks like to the gate.
 fn gate_request(request: &Request) -> GateRequest<'_> {
+    // A router driven without a socket (every test) has no [`Peer`]: it is
+    // loopback, and what it names decides, exactly as the recorded address does.
     let peer = request
         .extensions()
         .get::<Peer>()
-        .map(|peer| peer.0)
+        .map(|peer| peer.address)
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let local = request
+        .extensions()
+        .get::<Peer>()
+        .map(|peer| peer.local)
+        .unwrap_or_else(|| is_local_caller(peer, request.headers()));
     GateRequest {
-        local: is_local_caller(peer, request.headers()),
+        local,
         host: host_of(request.headers()),
         method: request.method().as_str(),
         origin: header_str(request.headers(), header::ORIGIN),

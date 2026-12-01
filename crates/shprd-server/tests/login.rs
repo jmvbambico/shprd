@@ -320,6 +320,9 @@ async fn a_login_with_the_password_sets_a_cookie_and_opens_the_door() {
     assert!(cookie.contains("SameSite=Lax"), "{cookie}");
     assert!(cookie.contains("Path=/"), "{cookie}");
     assert!(!cookie.contains("Secure"), "a browser drops that on http");
+    // A cookie with no lifetime is dropped when the browser closes, while the
+    // server keeps the session: "remember this device" forgot the device.
+    assert!(cookie.contains("Max-Age="), "{cookie}");
 
     let id = cookie_id(&cookie);
     assert_eq!(id.len(), 64, "32 bytes of hex");
@@ -641,6 +644,24 @@ async fn accepting_a_task_needs_the_password_again_like_dropping_does() {
         )
         .await;
     assert_ne!(token.status, StatusCode::UNAUTHORIZED, "{:?}", token.body);
+}
+
+/// A remembered device's cookie lives as long as its server session does.
+#[tokio::test]
+async fn a_remembered_device_gets_a_cookie_that_outlives_the_window() {
+    let fixture = Fixture::new().with_password();
+    let reply = fixture
+        .send(Call::login(json!({"password": PASSWORD, "remember": true})))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let cookie = reply.cookie.expect("a Set-Cookie");
+    let max_age: u64 = cookie
+        .split(';')
+        .filter_map(|part| part.trim().strip_prefix("Max-Age="))
+        .filter_map(|value| value.parse().ok())
+        .next()
+        .unwrap_or_else(|| panic!("no Max-Age: {cookie}"));
+    assert_eq!(max_age, 30 * 24 * 60 * 60, "30 days: {cookie}");
 }
 
 #[tokio::test]

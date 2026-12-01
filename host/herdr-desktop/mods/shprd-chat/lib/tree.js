@@ -3,17 +3,11 @@
 // `GET /api/state` answer. No Herdr, no clock of its own, no I/O, so a fixture
 // (`test/fixtures/proto.json`) tests the whole shape.
 //
-// PROTOTYPE (SHPR-18). Two fields are not in the service's answer yet; this is the
-// contract the real task must provide, and the prototype's fixture defines it:
-//
-// - `spaces[]`: `{id, name, folder, branch}`, one per repo/folder, and on each
-//   task `space` (a space id) and `phase` (a short group word, may be absent).
-//   A state without `spaces` gets one space made from `run`, so a real service
-//   still draws.
-// - `live_agents[]`: `{id, space, task|null, role, program, state, since_ms}`.
-//   `role` is worker | reviewer | coordinator; `task` is null for a coordinator;
-//   `state` is working | needs_you | idle | done; `since_ms` is when it entered
-//   that state, in ms since the epoch. Headless: an agent has no tab or space.
+// The service's answer carries both: `spaces[]` is exactly one entry per board
+// (`crates/shprd-server/src/live.rs`, `decorate`), `{id, name, folder, branch}`,
+// with `space` on each task; `live_agents[]` is `{id, space, task|null, role,
+// program, state, since_ms}`. A state without `spaces` gets one space made from
+// `run`, so an older service still draws.
 //
 // Shared: the source is `mods/lib/tree.js`; `bin/sync-shared` copies it. Edit the
 // source, never a copy.
@@ -421,7 +415,12 @@ export function agentRows(state, { grouped = false, now = Date.now(), icons = {}
  */
 export function graphRows(state, pickedId = null, herdrSpaces = []) {
   const list = spacesOf(state);
-  const spaceId = pickedId === null ? null : resolveSpace(state, pickedId, herdrSpaces);
+  // A pick that names no space of this board scopes the list to every task
+  // (`scopeToSpace`) and the graph to none: the two disagreed, and the same
+  // click showed every task in one pane and nothing in the other. Both treat
+  // such a pick as "no pick" (D16).
+  const named = pickedId === null ? null : resolveSpace(state, pickedId, herdrSpaces);
+  const spaceId = list.some((space) => space.id === named) || String(named ?? "").startsWith("herdr:") ? named : null;
   const tasks = (state?.tasks ?? [])
     .filter(isLive)
     .filter((task) => spaceId === null || (task.space ?? (list.length === 1 ? list[0].id : null)) === spaceId);
@@ -470,7 +469,7 @@ export function graphRows(state, pickedId = null, herdrSpaces = []) {
         pct: shape.pct,
         word: task.pending?.label ?? words,
         // The dependency a waiting task is held by, so the view can dim it.
-        waits: !task.pending?.label && words.startsWith("waits"),
+        waits: !task.pending?.label && String(words ?? "").startsWith("waits"),
       });
       const next = top ? "" : `${prefix}${last ? "   " : "│  "}`;
       const own = kids.get(task.id) ?? [];

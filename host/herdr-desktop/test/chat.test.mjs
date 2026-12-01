@@ -431,6 +431,7 @@ test("the space a chat shows is the thread's task, a pane's own, or the coordina
   assert.equal(spaceOf({ props: { thread: true }, thread: { task: "T4" } }), "T4");
   assert.equal(spaceOf({ props: { thread: true }, thread: null }), null);
   assert.equal(spaceOf({ props: { space: "T2" } }), "T2");
+  assert.equal(spaceOf({ props: {}, lost: true }), null);
   assert.equal(spaceOf({ props: {} }), COORDINATOR);
 });
 
@@ -1024,7 +1025,7 @@ test("the Needs you pill scrolls the chat to the question card and outlines it",
   assert.deepEqual(view.scroll.revealed, [cardAt], "the chat scrolls to the card's row");
 });
 
-test("a question answered but still pending after the grace comes back", async () => {
+test("a question answered but still pending after the grace is shown disabled, never answered twice", async () => {
   const { view } = panel([page({ question: QUESTION })]);
   view.client.answerQuestion = async () => ({ answered: true });
   view.chat = fold(empty(), page({ question: QUESTION }));
@@ -1033,8 +1034,13 @@ test("a question answered but still pending after the grace comes back", async (
   const realNow = Date.now;
   try {
     Date.now = () => realNow() + 7000;
-    assert.equal(view.answered(QUESTION.id), false, "the keys did not take: the card is back");
-    assert.equal(view.answeredQ, null);
+    // A slow program, not a press that did not take: the card comes back, but
+    // pressing it again would type its keys blind into whatever shows then.
+    assert.equal(view.answered(QUESTION.id), false, "the card is back");
+    assert.equal(view.answeredQ, QUESTION.id, "and it knows it was answered");
+    const again = await view.answerTerminal(questionCard(QUESTION, COORDINATOR), { option: 2 });
+    assert.equal(again, undefined);
+    assert.equal(view.answeredQ, QUESTION.id, "a second press is refused");
   } finally {
     Date.now = realNow;
   }

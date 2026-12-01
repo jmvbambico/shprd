@@ -119,15 +119,36 @@ impl Git {
     }
 
     /// True when a local branch called `branch` exists.
+    ///
+    /// `branch --list` takes a glob, so an id with `*` or `?` in it would ask a
+    /// question about other branches than the one named. `show-ref` takes a
+    /// plain ref name instead, and its output is compared rather than trusted:
+    /// only the exact `refs/heads/<branch>` line counts.
     pub fn branch_exists(&self, branch: &str) -> Result<bool, GitError> {
-        // `branch --list` exits zero and prints nothing when the branch is
-        // absent, so a missing branch is not an error here.
-        Ok(!self.run(&["branch", "--list", branch])?.is_empty())
+        let wanted = format!("refs/heads/{branch}");
+        Ok(self
+            .run(&["show-ref", "--heads", &wanted])
+            .unwrap_or_default()
+            .lines()
+            .any(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(_, name)| name.trim() == wanted)
+            }))
     }
 
     /// Resolves `rev` to a commit id.
+    ///
+    /// A name that is both a branch and a tag would be read as the tag, which
+    /// is not the branch a caller named. A caller that asks about a branch asks
+    /// about `refs/heads/` by name.
     pub fn rev_parse(&self, rev: &str) -> Result<String, GitError> {
         self.run(&["rev-parse", "--verify", rev])
+    }
+
+    /// Resolves the local branch `branch` to a commit id, whatever else shares
+    /// its name.
+    pub fn rev_parse_branch(&self, branch: &str) -> Result<String, GitError> {
+        self.rev_parse(&format!("refs/heads/{branch}"))
     }
 }
 

@@ -240,7 +240,29 @@ fn security_headers(headers: &mut axum::http::HeaderMap) {
         header::REFERRER_POLICY,
         axum::http::HeaderValue::from_static("no-referrer"),
     );
+    // The app renders what agents wrote and holds a cookie that is as good as a
+    // shell on this machine, so the page may load only its own code: no inline
+    // script (the build has none), nothing from another origin, and no frame
+    // that could put a button of its own over the person's. `connect-src` still
+    // allows the service's own origin, which is where the page is served.
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(CSP),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
 }
+
+/// The content security policy every page and asset answer carries.
+///
+/// It is one string rather than a header map entry because the page, the assets
+/// and a manifest all need the same rules. `style-src 'unsafe-inline'` is what
+/// the app's own CSS-in-JS attributes need; nothing else is inline.
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; \
+     frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'";
 
 /// The requested path as a file name, or `None` when it cannot be one.
 ///

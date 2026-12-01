@@ -162,6 +162,57 @@ fn realigning_moves_a_local_ref_whose_commits_are_all_on_origin_by_content() {
     assert!(repo.git(&["cat-file", "-t", &local_tip]).contains("commit"));
 }
 
+/// A merge commit the remote lacks is a conflict resolution that exists
+/// nowhere else. `git cherry` skips merges (they have no patch id) and reports
+/// the merged branch's commits as carried over by content, so the check must ask
+/// git for the merges or it moves the ref off that resolution.
+#[test]
+fn realigning_keeps_a_local_merge_the_remote_lacks() {
+    let (repo, bare) = forge_repo();
+    // A side commit, merged locally into `main`.
+    repo.git(&["switch", "-q", "-c", "side"]);
+    repo.commit("side.txt", "side\n", "side work");
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["merge", "--no-ff", "--no-edit", "-m", "merge side", "side"]);
+    let merged = repo.git(&["rev-parse", "HEAD"]);
+
+    // The same change reaches origin as one ordinary commit, so `git cherry`
+    // sees the side commit as carried over and lists no `+` line at all.
+    let other = bare.parent().unwrap().join("carry");
+    let out = std::process::Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&bare)
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&other)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    run(&["config", "user.name", "t"]);
+    run(&["config", "user.email", "t@example.invalid"]);
+    std::fs::write(other.join("side.txt"), "side\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "side work"]);
+    run(&["push", "-q", "origin", "main"]);
+
+    repo.git(&["switch", "-q", "-c", "elsewhere"]);
+    match integrate::realign_outcome(&repo.path, "main", |_| false) {
+        integrate::Realign::Kept(commits) => assert!(
+            commits.iter().any(|line| line.starts_with(&merged[..7])),
+            "the merge commit is named: {commits:?}"
+        ),
+        other => panic!("a local merge must be kept, got {other:?}"),
+    }
+    assert!(!integrate::realign_with_remote(&repo.path, "main"));
+    assert_eq!(repo.git(&["rev-parse", "main"]), merged);
+}
+
 #[test]
 fn a_github_remote_always_expects_the_forge_so_a_landing_never_goes_local() {
     let (repo, _bare) = forge_repo();

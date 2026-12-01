@@ -640,6 +640,23 @@ export function sweepTaskTabs(state, { startup = false } = {}) {
     if (spare) run("tab.select", { id: spare.id });
   }
   for (const { tab } of closing) run("tab.close", { id: tab });
+  // The table keeps a key per task ever opened, which lived in `shared.json`
+  // and was never pruned (D22): a key whose tab the window no longer has, or
+  // whose task left the board, is history.
+  const remembered = shared(TASK_TABS_KEY) ?? {};
+  const tabsNow = allTabs();
+  const alive = new Set(tabsNow.map((tab) => tab?.id));
+  const spaceOf = new Map(tabsNow.map((tab) => [tab?.id, tab?.space]));
+  const onBoard = new Set((state?.tasks ?? []).map((task) => task?.id));
+  // A task that is not on this board is history only when its tab is this
+  // board's own (or gone): another repository's tab is its board's to judge (D1).
+  const kept = Object.fromEntries(
+    Object.entries(remembered).filter(
+      ([task, tab]) =>
+        (tab === "" || alive.has(tab)) && (onBoard.has(task) || (tab !== "" && !own(spaceOf.get(tab)))),
+    ),
+  );
+  if (Object.keys(kept).length !== Object.keys(remembered).length) setShared(TASK_TABS_KEY, kept);
   return closing.map((entry) => entry.task);
 }
 
