@@ -51,12 +51,14 @@ const STOP_WAIT: Duration = Duration::from_secs(60);
 
 /// The longest the helper waits for a pass in flight, before the signal and
 /// after it. A pass may be in a landing that waits on a push or on `gh`, and
-/// killing it there leaves a merge unrecorded; but a marker that never clears
-/// must not hold the helper for ever, so a marker older than this is stale.
-const PASS_WAIT: Duration = Duration::from_secs(15 * 60);
+/// killing it there leaves a merge unrecorded, so a pass is never judged by its
+/// age: it counts while the service that wrote the marker is alive. This bound
+/// is only a last guard against a pass that hangs for ever.
+const PASS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Whether a service pass is running, by the marker files it keeps in the state
-/// directory. A marker older than [`PASS_WAIT`] is stale and does not count.
+/// directory. A marker holds its service's pid, and counts while that process is
+/// alive; one left by a service that died says nothing.
 fn pass_in_flight(state_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(state_dir) else {
         return false;
@@ -66,12 +68,10 @@ fn pass_in_flight(state_dir: &Path) -> bool {
             .file_name()
             .to_string_lossy()
             .starts_with(shprd_server::tick::PASS_MARKER_PREFIX)
-            && entry
-                .metadata()
-                .and_then(|meta| meta.modified())
+            && fs::read_to_string(entry.path())
                 .ok()
-                .and_then(|at| at.elapsed().ok())
-                .is_some_and(|age| age < PASS_WAIT)
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .is_some_and(|pid| pid > 1 && alive(pid))
     })
 }
 
@@ -1093,8 +1093,15 @@ mod pass_marker_tests {
         let marker = dir
             .path()
             .join(format!("{}abc", shprd_server::tick::PASS_MARKER_PREFIX));
-        fs::write(&marker, "1").unwrap();
+        // A marker names a live pid (this test's own): in flight, however old.
+        fs::write(&marker, std::process::id().to_string()).unwrap();
         assert!(pass_in_flight(dir.path()));
+        // A marker whose service is gone says nothing.
+        fs::write(&marker, "0").unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        fs::write(&marker, "not a pid").unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        fs::write(&marker, std::process::id().to_string()).unwrap();
         fs::remove_file(&marker).unwrap();
         assert!(!pass_in_flight(dir.path()));
     }
