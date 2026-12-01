@@ -118,4 +118,4 @@ login does not cover them. **herdr-mobile-relay may also run on tuios**, since
 tuios hosts herdr plugins and serves a herdr-compatible socket, which every pane
 is told about by default (see
 [Multiplexers](multiplexers.md#tuios-speaks-herdr)). That gets tested in the tuios
-milestone, which comes last, after M12 (herdr TUI only) and rex.
+milestone, which comes last, after M14 (the v0.1.0 release) and rex.
