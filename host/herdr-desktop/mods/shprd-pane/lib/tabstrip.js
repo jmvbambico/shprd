@@ -207,7 +207,7 @@ export function tabRows(space, panes, state, coordinator = null, icons = {}) {
       from: shape.from,
       needs: isNeed(shape.status),
       // The badge's two numbers: one task is one tab, so a pill's count is at most
-      // one of each — what needs the person (red) and what is ready (green). They
+      // one of each — what needs the person (amber) and what is ready (green). They
       // are counts, not flags, because the badge is the one that takes two.
       need: isNeed(shape.status) ? 1 : 0,
       ready: shape.tone === "green" ? 1 : 0,

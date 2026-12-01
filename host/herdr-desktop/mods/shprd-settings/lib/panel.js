@@ -122,14 +122,14 @@ export function countBadge(n) {
 }
 
 /**
- * The two-number count badge: what needs the person in red, what is ready in
+ * The two-number count badge: what needs the person in amber, what is ready in
  * green, one oval split down the middle when both, and nothing when neither.
  *
  * Shepherdr's `countBadge` (`lib/ui.js:167-176`), drawn rather than written so the
  * digits can sit on the fill: it is always 16 tall, so a row never jumps when a
  * count changes kind, and each number stops at `9+`. `line` is the colour behind
  * the badge (the row's own), so the split reads as a line rather than a gap.
- * `colors` is `tone(theme())`: `{red, green, on}`.
+ * `colors` is `tone(theme())`: `{amber, green, on}`.
  */
 export function countsBadge(t, need, ready, line, colors) {
   const value = (n) => (Number.isFinite(n) && n > 9 ? "9+" : String(Math.max(0, Math.floor(n || 0))));

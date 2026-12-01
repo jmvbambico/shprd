@@ -223,7 +223,7 @@ export function taskTone(state: string): { word: string; tone: Tone } {
     case "review":
       return { word: "Review", tone: STATUS_TABLE.ready.tone };
     case "blocked":
-      return { word: "Blocked", tone: "red" };
+      return { word: STATUS_TABLE.needs_you.word, tone: STATUS_TABLE.needs_you.tone };
     case "done":
       return { word: "Done", tone: STATUS_TABLE.done.tone };
     case "failed":
