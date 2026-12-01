@@ -612,6 +612,22 @@ pub fn landing_conflict(task: &Task) -> bool {
         .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
 }
 
+/// The gate a landing records as failed when the pull request's CI checks
+/// failed under `tasks.merge = checks`.
+///
+/// Like [`LANDING_CONFLICT_GATE`] it sends the task back at once without
+/// spending a review round; its finding names the failing check and carries the
+/// tail of its log.
+pub const CI_FAILED_GATE: &str = "ci";
+
+/// Whether `task`'s newest attempt ended on a pull request whose CI checks
+/// failed.
+pub fn ci_failed(task: &Task) -> bool {
+    task.latest_attempt()
+        .and_then(|attempt| attempt.gates.last())
+        .is_some_and(|gate| gate.gate == CI_FAILED_GATE && !gate.passed)
+}
+
 /// Rule name a human overrides to integrate an attempt whose gate failed.
 pub const INTEGRATE_AFTER_FAILED_GATE: &str = "integrate_after_failed_gate";
 
@@ -1366,7 +1382,11 @@ fn check_spawned(
     }
     for dep in &found.deps {
         let needed = task_in(state, dep)?;
-        if needed.status != TaskStatus::Integrated {
+        // A dropped dependency never lands: the person's `start anyway` on its
+        // card is what releases the dependent.
+        let released =
+            needed.status == TaskStatus::Dropped && crate::gate::dep_start_anyway(state, task, dep);
+        if needed.status != TaskStatus::Integrated && !released {
             return Err(RuleError::UnmetDependency {
                 task: task.to_string(),
                 dep: dep.clone(),
@@ -1980,7 +2000,13 @@ fn check_handed_off(
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
-    if found.status != TaskStatus::Working {
+    // An attempt the watchdog stopped because its worker was gone is Failed
+    // with no hand-in; handing it on restarts it, worktree and commits kept.
+    let stopped_unreported = found.status == TaskStatus::Failed
+        && found
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.stopped);
+    if found.status != TaskStatus::Working && !stopped_unreported {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Working",
@@ -3651,6 +3677,7 @@ mod tests {
             ev(
                 4,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "a".to_string(),
                     from_agent: "agent-1".to_string(),
                     to_agent: "agent-2".to_string(),
@@ -4557,6 +4584,7 @@ mod tests {
                 note: None,
             },
             EventKind::HandedOff {
+                to_model: None,
                 task: "a".to_string(),
                 from_agent: "agent-1".to_string(),
                 to_agent: "agent-2".to_string(),

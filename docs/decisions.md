@@ -97,6 +97,8 @@ truth; this log holds how we got there.
   password is set.
 - **Out of v1:** voice and dictation, the agent-driven browser view, and
   multi-machine "serve from". Automations and artifacts come after M10.
+  (Amended 2026-11-29: v0.1.0 stays single-machine, but two spikes after M12
+  decide whether to build cross-machine work; see the 2026-11-29 entry.)
 - **Smaller calls:** agents report status through `shprd` commands that append
   to the ledger under its lock; a Shepherdr "space" maps to a repo; permission
   modes use Shepherdr's set; the look follows Herdr's default theme.
@@ -135,3 +137,23 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   reviewer is pi on GLM. This replaces the Shepherdr coordinator.
 - **When shprd misbehaves while coordinating, that is planned as a task.** It is
   not worked around.
+
+## 2026-11-28
+
+- **M12 is herdr TUI only.** tuios moves to a later milestone, by the person's
+  decision; the terminal host work is not split across two multiplexers at once.
+  See [plan.md](plan.md#m12--herdr-tui).
+- **The API types get their own crate.** `shprd-api` holds the DTOs, actions and
+  ts-rs bindings, so `shprd-tui` and the web app read one shape instead of
+  reaching into the service.
+
+## 2026-11-29
+
+- **Explore cross-machine orchestration after M12.** v0.1.0 stays
+  single-machine, so "multi-machine is out of v1" (2026-11-14) still holds for
+  the release. Two report-only spikes after M12 decide whether to build it:
+  Herdr desktop's Add machine with shprd on a second Mac, and the "two boards"
+  design. The leading shape is two boards over ssh with origin as the code
+  path, and only machine A lands. See
+  [plan.md](plan.md#after-m12-cross-machine-spikes).
+- **Multiplexer order is herdr TUI (M12), then rex, then tuios last.**

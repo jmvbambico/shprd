@@ -330,6 +330,9 @@ impl Kind {
 /// The merge policies, in the words a settings file uses.
 pub const MERGE_WORDS: [&str; 3] = ["ask", "checks", "auto"];
 
+/// The ways a release branch is synced to its target, in a settings file's words.
+pub const SYNC_WORDS: [&str; 3] = ["merge", "rebase", "none"];
+
 /// The severities a review must fix, in the words a settings file uses.
 pub const MUST_FIX_WORDS: [&str; 4] = ["critical", "major", "minor", "trivial"];
 
@@ -525,18 +528,32 @@ pub enum TaskKey {
     TickSecs,
     /// Seconds a change must hold before the coordinator is told about it.
     NewsSettleSecs,
+    /// The branch a run's release pull request targets; empty is the run's own
+    /// integration branch, else its base.
+    ReleaseTarget,
+    /// How the release branch is brought up to date with its target: `merge`,
+    /// `rebase`, or `none` (hand it to a worker or the coordinator).
+    ReleaseSync,
+    /// The checks a release must pass; empty is the ones the forge marks
+    /// required, else all of them.
+    ReleaseChecks,
     /// Whether shprd rebuilds and restarts itself after a landed task changes it.
     SelfUpdate,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     AutoClean,
+    /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
+    MinFreeGb,
     /// The `gh` account every forge call uses; empty uses whichever is active.
     GhUser,
     /// The three-letter prefix of auto-assigned task ids; empty derives it from the repository's name.
     IdPrefix,
 }
 
+/// The free gigabytes `tasks.min_free_gb` keeps when nothing sets it.
+pub const DEFAULT_MIN_FREE_GB: u32 = 20;
+
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 19] = [
+pub const TASK_KEYS: [TaskKey; 23] = [
     TaskKey::Merge,
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
@@ -552,8 +569,12 @@ pub const TASK_KEYS: [TaskKey; 19] = [
     TaskKey::WorktreeFiles,
     TaskKey::TickSecs,
     TaskKey::NewsSettleSecs,
+    TaskKey::ReleaseTarget,
+    TaskKey::ReleaseSync,
+    TaskKey::ReleaseChecks,
     TaskKey::SelfUpdate,
     TaskKey::AutoClean,
+    TaskKey::MinFreeGb,
     TaskKey::GhUser,
     TaskKey::IdPrefix,
 ];
@@ -577,8 +598,12 @@ impl TaskKey {
             Self::WorktreeFiles => "worktree_files",
             Self::TickSecs => "tick_secs",
             Self::NewsSettleSecs => "news_settle_secs",
+            Self::ReleaseTarget => "release_target",
+            Self::ReleaseSync => "release_sync",
+            Self::ReleaseChecks => "release_checks",
             Self::SelfUpdate => "self_update",
             Self::AutoClean => "auto_clean",
+            Self::MinFreeGb => "min_free_gb",
             Self::GhUser => "gh_user",
             Self::IdPrefix => "id_prefix",
         }
@@ -594,6 +619,7 @@ impl TaskKey {
         match self {
             Self::Merge => Some(&MERGE_WORDS),
             Self::MustFix => Some(&MUST_FIX_WORDS),
+            Self::ReleaseSync => Some(&SYNC_WORDS),
             _ => None,
         }
     }
@@ -606,6 +632,7 @@ impl TaskKey {
             Self::ArchiveAfter => Some((0, 3650)),
             Self::TickSecs => Some((1, 3600)),
             Self::NewsSettleSecs => Some((0, 3600)),
+            Self::MinFreeGb => Some((0, 100_000)),
             _ => None,
         }
     }
@@ -771,7 +798,8 @@ impl Key {
                 TaskKey::Proof | TaskKey::Worktrees | TaskKey::SelfUpdate | TaskKey::AutoClean => {
                     Kind::Switch
                 }
-                TaskKey::Merge | TaskKey::MustFix => match key.words() {
+                TaskKey::ReleaseChecks => Kind::List,
+                TaskKey::Merge | TaskKey::MustFix | TaskKey::ReleaseSync => match key.words() {
                     Some(words) => Kind::OneOf(words),
                     None => Kind::Text,
                 },
@@ -779,7 +807,8 @@ impl Key {
                 | TaskKey::MaxRunning
                 | TaskKey::ArchiveAfter
                 | TaskKey::TickSecs
-                | TaskKey::NewsSettleSecs => Kind::Number,
+                | TaskKey::NewsSettleSecs
+                | TaskKey::MinFreeGb => Kind::Number,
                 _ => Kind::Text,
             },
             Self::GraphDagr => Kind::Text,
@@ -1570,6 +1599,10 @@ pub fn builtin() -> Layer {
     layer.set(Key::Task(TaskKey::Worktrees), Value::Switch(true));
     layer.set(Key::Task(TaskKey::SelfUpdate), Value::Switch(false));
     layer.set(Key::Task(TaskKey::AutoClean), Value::Switch(true));
+    layer.set(
+        Key::Task(TaskKey::MinFreeGb),
+        Value::Number(i64::from(DEFAULT_MIN_FREE_GB)),
+    );
     layer.set(Key::Task(TaskKey::Base), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::GhUser), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::IdPrefix), Value::Text(String::new()));
@@ -1591,6 +1624,15 @@ pub fn builtin() -> Layer {
         Key::Task(TaskKey::NewsSettleSecs),
         Value::Number(i64::try_from(NEWS_SETTLE_SECS).unwrap_or(5)),
     );
+    layer.set(
+        Key::Task(TaskKey::ReleaseTarget),
+        Value::Text(String::new()),
+    );
+    layer.set(
+        Key::Task(TaskKey::ReleaseSync),
+        Value::Text("merge".to_owned()),
+    );
+    layer.set(Key::Task(TaskKey::ReleaseChecks), Value::List(Vec::new()));
     layer.set(Key::GraphDagr, Value::Text(String::new()));
     layer.set(Key::CrossVendor, Value::Switch(true));
     layer.set(Key::Host, Value::Text(HostChoice::Auto.name().to_owned()));
@@ -2110,6 +2152,8 @@ pub struct Tasks {
     pub self_update: bool,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     pub auto_clean: bool,
+    /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
+    pub min_free_gb: u32,
     /// The branch new tasks start from and merge into.
     pub base: String,
     /// The `gh` account pinned for forge calls; empty means the active one.
@@ -2130,6 +2174,70 @@ pub struct Tasks {
     /// Seconds a change must hold before a space's coordinator is told about
     /// it; `0` tells it at once.
     pub news_settle_secs: u64,
+    /// The release pull request's settings.
+    pub release: Release,
+}
+
+/// How a run's release pull request is made and judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// The target branch; empty means the run's own integration branch, else
+    /// its base. Nothing is hard-coded to `main`.
+    pub target: String,
+    /// How the release branch is synced to its target.
+    pub sync: SyncStrategy,
+    /// The checks that must pass; empty means the ones the forge marks
+    /// required, else all.
+    pub checks: Vec<String>,
+}
+
+impl Release {
+    /// The branch the release targets: the setting, else the run's integration
+    /// branch, else its base.
+    pub fn target_for<'a>(&'a self, integration: Option<&'a str>, base: &'a str) -> &'a str {
+        if !self.target.is_empty() {
+            return &self.target;
+        }
+        match integration {
+            Some(branch) if !branch.is_empty() => branch,
+            _ => base,
+        }
+    }
+
+    /// The checks that must pass: the setting when it names any, else the ones
+    /// the forge marks required, else every check the pull request has.
+    pub fn required_checks(&self, forge_required: &[String], all: &[String]) -> Vec<String> {
+        if !self.checks.is_empty() {
+            self.checks.clone()
+        } else if !forge_required.is_empty() {
+            forge_required.to_vec()
+        } else {
+            all.to_vec()
+        }
+    }
+}
+
+/// How a release branch is brought up to date with its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStrategy {
+    /// Merge the target in.
+    Merge,
+    /// Rebase onto the target.
+    Rebase,
+    /// shprd does nothing: a worker or the coordinator is handed the sync.
+    None,
+}
+
+impl SyncStrategy {
+    /// The strategy a settings word names.
+    pub fn parse(text: &str) -> Option<SyncStrategy> {
+        match text {
+            "merge" => Some(Self::Merge),
+            "rebase" => Some(Self::Rebase),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
 }
 
 /// One line of `settings show`: a key, its value and the layer it came from.
@@ -2282,6 +2390,7 @@ impl Resolved {
             worktrees: self.on(TaskKey::Worktrees, true),
             self_update: self.on(TaskKey::SelfUpdate, false),
             auto_clean: self.on(TaskKey::AutoClean, true),
+            min_free_gb: self.count(TaskKey::MinFreeGb, DEFAULT_MIN_FREE_GB),
             base: self.text(TaskKey::Base).unwrap_or_default().to_owned(),
             gh_user: self
                 .text(TaskKey::GhUser)
@@ -2317,6 +2426,22 @@ impl Resolved {
                 TaskKey::NewsSettleSecs,
                 u32::try_from(NEWS_SETTLE_SECS).unwrap_or(5),
             )),
+            release: Release {
+                target: self
+                    .text(TaskKey::ReleaseTarget)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                sync: self
+                    .text(TaskKey::ReleaseSync)
+                    .and_then(SyncStrategy::parse)
+                    .unwrap_or(SyncStrategy::Merge),
+                checks: self
+                    .get(&Key::Task(TaskKey::ReleaseChecks))
+                    .and_then(|sourced| sourced.value.list())
+                    .unwrap_or_default()
+                    .to_vec(),
+            },
         }
     }
 

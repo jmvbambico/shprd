@@ -111,6 +111,11 @@ describe("verbs", () => {
     expect(asksFirst("auto")).toBe(false);
   });
 
+  it("offers Accept under any policy when the engine waits for the person", () => {
+    expect(verbs(ready, "checks").accept).toBe(false);
+    expect(verbs({ ...ready, awaits_accept: true }, "checks").accept).toBe(true);
+  });
+
   it("says so, and offers no Accept, where nothing waits for an approval", () => {
     const v = verbs(ready, "auto");
     expect(v.accept).toBe(false);

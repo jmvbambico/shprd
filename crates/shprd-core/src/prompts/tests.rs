@@ -987,6 +987,11 @@ fn worker_and_coordinator_wordings_are_current_and_retired_ones_upgrade() {
             ASSISTANT_M11_PRE_BOARD_BUTTONS,
             ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST,
         ),
+        (
+            "assistant",
+            ASSISTANT_M12_PRE_GIT_FLOW,
+            ASSISTANT_M12_PRE_GIT_FLOW_DIGEST,
+        ),
     ] {
         assert_eq!(digest(old.as_bytes()), old_digest);
         let temp = dir();

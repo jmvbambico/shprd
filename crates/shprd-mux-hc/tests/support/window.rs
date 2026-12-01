@@ -66,6 +66,7 @@ impl Window {
         let log = self.path("calls").to_string_lossy().into_owned();
         let script = format!(
             r#"#!/bin/sh
+[ "$1" = "--warm" ] && exit 0
 printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "status" ]; then
   echo '{{"layout":"main","space":"spc3f2a"}}'
@@ -89,6 +90,7 @@ esac
             std::fs::set_permissions(self.path("herdr-app"), permissions)
                 .expect("makes the script executable");
         }
+        super::warm(&self.path("herdr-app"));
     }
 }
 

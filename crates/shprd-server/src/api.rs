@@ -838,14 +838,34 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     .await?;
     let (folded, last) = loaded;
     let (folded, _) = folded.map_err(|err| ApiReject::internal(err.to_string()))?;
-    let mut snapshot = SnapshotDto::from_state(&folded, SystemClock.now_ms());
+    let mut snapshot = crate::snapshot::snapshot(&folded, SystemClock.now_ms());
     snapshot.last_tick = last.as_ref().map(crate::dto::LastTickDto::from);
     // A Ready task the engine lands by itself is Landing, never the person's.
     let landing = {
         let (repo, home) = (state.repo.clone(), state.home.clone());
-        blocking(move || crate::snapshot::auto_landing(&repo, home.as_deref(), &folded)).await?
+        blocking(move || crate::snapshot::land_waits(&repo, home.as_deref(), &folded)).await?
     };
     crate::snapshot::apply_landing(&mut snapshot, &landing);
+    // A failed task whose retry already waits for a slot reads Queued.
+    crate::snapshot::apply_start_queue(
+        &mut snapshot,
+        &crate::start_queue::waiting(&state.state_dir),
+    );
+    // The integration pull request leaves once merged or closed on the forge.
+    if snapshot.integration_pr.is_some() {
+        let repo = state.repo.clone();
+        let release = crate::release::settings(state.home.as_deref(), &repo);
+        snapshot = blocking(move || {
+            // The tick's own cache: the card and the land step share answers.
+            let forge = shprd_git::forge_cache::CachingForge::new(
+                shprd_git::forge::GhForge::new(&repo),
+                shprd_git::forge_cache::shared_cache(&repo),
+            );
+            crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &release, &forge);
+            snapshot
+        })
+        .await?;
+    }
     // The host is asked off the runtime: a host call blocks on its own.
     let live = state.live.clone();
     let repo = state.repo.clone();
@@ -877,7 +897,7 @@ async fn graph(State(state): State<AppState>) -> Result<Json<GraphDto>, ApiRejec
         .await?
         .map_err(|err| ApiReject::internal(err.to_string()))?
         .map(|run| run.run_id);
-    Ok(Json(GraphDto::new(
+    Ok(Json(crate::graph::graph_dto(
         &state.repo,
         run.as_deref(),
         dagr.as_ref(),

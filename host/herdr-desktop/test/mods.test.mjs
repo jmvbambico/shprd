@@ -68,6 +68,7 @@ import {
   counts,
   etaMinutes,
   filterChips,
+  taskBucket,
   found,
   lastFailure,
   listView,
@@ -202,7 +203,7 @@ test("a task row carries the word, the colour and the reason the service gave it
   const rows = sidebarRows(STATE, SPACES);
   const t3 = rows.tasks.find((row) => row.id === "T3");
   assert.equal(t3.word, "Needs you");
-  assert.equal(t3.tone, "red");
+  assert.equal(t3.tone, "amber");
   assert.equal(t3.glyph, "dot");
   assert.equal(t3.needs, true);
   assert.equal(t3.ready, false);
@@ -819,7 +820,7 @@ test("a row offers the one verb the engine has for its state", () => {
   // T2 is passed, so its act opens the Accept card rather than posting a verb.
   // It needs the person too, so it can also be dropped from its row.
   assert.deepEqual(rowActions(boardTask("T2")), [
-    { id: "review", label: "Review", action: null },
+    { id: "review", label: "Accept", action: null },
     { id: "drop", label: "Drop", action: null },
   ]);
   // T3 failed its review: the send-back is a spawn, which is what a retry is.
@@ -836,6 +837,13 @@ test("a row offers the one verb the engine has for its state", () => {
   assert.deepEqual(rowActions(boardTask("T4")), []);
   assert.deepEqual(rowActions(boardTask("T6")), []);
   assert.deepEqual(rowActions(null), []);
+});
+
+test("a ready task waiting on the person's approval reads Accept, other ready rows Review", () => {
+  const ready = { id: "T9", status: "passed", derived: { status: "ready" } };
+  assert.equal(rowActions(ready)[0].label, "Review");
+  assert.equal(rowActions({ ...ready, derived: { status: "ready", for_you: true } })[0].label, "Accept");
+  assert.equal(rowActions({ ...ready, awaits_accept: true })[0].label, "Accept");
 });
 
 test("a task that may start is the one the rules would accept a start for", () => {
@@ -881,7 +889,12 @@ test("the card shows the task the panel picked", () => {
   const head = acceptHead(boardTask("T2"));
   assert.equal(head.id, "T2");
   assert.equal(head.word, "needs you");
-  assert.equal(head.tone, "red", "the engine wants the person, so the header says so");
+  assert.equal(head.tone, "amber", "the engine wants the person, so the header says so in the waiting colour");
+  // The tone is the one status table's, so a failed task waiting on a decision
+  // reads amber here too rather than a red of its own.
+  assert.equal(acceptHead({ ...boardTask("T2"), status: "failed" }).tone, "amber");
+  assert.equal(acceptHead(boardTask("T5")).tone, "amber", "working is amber in the one table too");
+  assert.equal(acceptHead(boardTask("T1")).tone, "dim", "a done task's glyph is dim, its colour token green");
   assert.match(head.question, /^Accept T2\?$/);
 });
 
@@ -1100,6 +1113,13 @@ test("a failed task a person accepted offers Accept", () => {
   assert.equal(verbs(accepted, "checks").accept, false);
 });
 
+test("a task the engine waits on the person for offers Accept under any merge policy", () => {
+  const ready = { ...boardTask("T2"), status: "passed", derived: { status: "ready", for_you: true } };
+  assert.equal(verbs(ready, "checks").accept, false, "it lands by itself");
+  assert.equal(verbs({ ...ready, awaits_accept: true }, "checks").accept, true);
+  assert.equal(verbs({ ...ready, awaits_accept: true }, "auto").accept, true);
+});
+
 test("Accept is offered disabled, with the reason, where landing would refuse", () => {
   const why = "T2 was handed in but no review was requested";
   const blocked = { ...boardTask("T2"), accept_blocked: why };
@@ -1307,14 +1327,22 @@ test("a search finds Done tasks too, all shown", () => {
 });
 
 test("a status filter is that word's tasks, flat; the chips count what is there", () => {
-  const view = listView(STATE, { filter: "ready" });
+  const view = listView(STATE, { filter: "decision" });
   assert.equal(view.groups.length, 1);
   assert.equal(view.groups[0].flat, true);
-  assert.deepEqual(view.groups[0].tasks.map((t) => t.id), ["T2"]);
+  assert.deepEqual(view.groups[0].tasks.map((t) => t.id).sort(), ["T2", "T3"]);
   const chips = filterChips(STATE);
-  assert.deepEqual(chips.primary.map((c) => c.key), ["needs_you", "working", "ready"]);
-  assert.equal(chips.more.some((c) => c.key === "done"), true);
-  assert.equal(chips.primary.find((c) => c.key === "ready").count, 1);
+  assert.deepEqual(chips.map((c) => c.word), ["All", "Needs decision", "Working", "Merging", "Queued", "Done"]);
+  const live = STATE.tasks.filter((t) => t.derived.status !== undefined);
+  assert.equal(chips.slice(1).reduce((n, c) => n + c.count, 0) >= 1, true);
+  for (const c of chips.slice(1)) {
+    assert.equal(listView(STATE, { filter: c.key }).groups.flatMap((g) => g.tasks).length, c.count, c.key);
+  }
+  assert.equal(taskBucket({ derived: { status: "ready" } }), "decision");
+  assert.equal(taskBucket({ derived: { status: "ready" }, pending: { label: "Merging…" } }), "merging");
+  assert.equal(taskBucket({ derived: { status: "needs_you" } }), "decision");
+  for (const w of ["to_do", "scheduled", "queued"]) assert.equal(taskBucket({ derived: { status: w } }), "queued");
+  assert.ok(live.length > 0);
 });
 
 test("minutes left show only when the service reports them", () => {
@@ -1733,7 +1761,7 @@ test("the Drop dialog never draws two Drop task controls, and Enter, Esc and a b
 
 // --- "For you" holds only what is the person's (m11-close T6) -----------------------------
 
-import { counts as boardCounts, forYou, integrationRow, rowActions as boardRowActions } from "../mods/lib/board.js";
+import { counts as boardCounts, forYou, integrationRow, integrationUrl, rowActions as boardRowActions } from "../mods/lib/board.js";
 import { panelButtons as stripButtons } from "../mods/lib/tabstrip.js";
 
 const COORD = {
@@ -1791,7 +1819,13 @@ test("the integration pull request is the one card For you adds once every task 
   const state = { ...COORD, tasks: [], integration_pr: { base: "main", branch: "integration/m11", landed: 3 } };
   const row = integrationRow(state);
   assert.equal(row.synthetic, "integration_pr");
-  assert.match(row.title, /main/);
+  assert.match(row.title, /from integration\/m11 into main/, "names its real source and target");
+  assert.equal(integrationUrl(row), null, "no forge URL: it opens nothing");
+  const withUrl = integrationRow({ ...state, integration_pr: { ...state.integration_pr, url: "https://github.com/o/r/pull/9" } });
+  assert.equal(integrationUrl(withUrl), "https://github.com/o/r/pull/9", "a click opens the pull request");
+  assert.equal(row.derived.reason, "3 tasks landed", "no head known: no commit shown");
+  const checked = integrationRow({ ...state, integration_pr: { ...state.integration_pr, head: "0123456789abcdef" } });
+  assert.equal(checked.derived.reason, "3 tasks landed, checked at 0123456", "the card shows the head it was checked at");
   assert.equal(boardCounts(state).needs, 1);
   const you = listView(state, {}).groups.find((g) => g.key === "you");
   assert.equal(you.tasks[0].id, "PR");

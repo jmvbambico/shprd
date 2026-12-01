@@ -20,12 +20,12 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { keys, run, spaces, theme, window } from "herdr";
+import { keys, run, shared, spaces, theme, window } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { SEND_PROBLEM, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { counts, lastFailure, runShort, since } from "./lib/board.js";
 import { needTask } from "./lib/asks.js";
-import { badge, countBadge, icon, openNeeds } from "./lib/panel.js";
+import { badge, countBadge, icon, openNeeds, openSettings } from "./lib/panel.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { followChanges } from "./lib/watch.js";
 
@@ -49,6 +49,7 @@ export default class Status extends View {
     this.client = null;
     this.cx = cx;
     this.watching = false;
+    this.branch = null;
     this.refresh();
     // The change file is the live arm, exactly as in the panels: a bar that only
     // polled would be a minute behind the board beside it. The timer is the
@@ -71,8 +72,23 @@ export default class Status extends View {
     return singleFlight(this, () => this.readOnce(cx));
   }
 
+  /**
+   * The shown repository's branch: Herdr's own answer when it has one, else the
+   * repository's `.git/HEAD`, so a space Herdr did not detect still shows it.
+   */
+  async readBranch() {
+    const given = spaces().find((space) => space.active)?.branch;
+    if (given) {
+      this.branch = given;
+      return;
+    }
+    const folder = activeFolder();
+    this.branch = folder ? await gitBranch(folder).catch(() => null) : null;
+  }
+
   /** One read of the service and one repaint; [`refresh`] is what callers use. */
   async readOnce(cx) {
+    await this.readBranch();
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
@@ -162,6 +178,34 @@ export default class Status extends View {
       .child(div().text_color(color ?? t.muted).child(text));
   }
 
+  /**
+   * The service's one chip: `shprd · up`, or red `shprd · down` (the reason it is
+   * down is on the board panes and in `shprd status`). A chat line that could not be sent says so here in red while the
+   * service is up. Clicking opens shprd's settings; the footer mod is what finds
+   * and starts the service.
+   */
+  chip(t, colors, live) {
+    const problem = shared(SEND_PROBLEM);
+    const stuck =
+      live && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(activeFolder() ?? "") ? String(problem.text).slice(0, 140) : null;
+    const bad = Boolean(stuck) || !live;
+    const word = stuck ?? (live ? "shprd · up" : "shprd · down");
+    return h_flex()
+      .id("status-service")
+      .flex_none()
+      .gap(6)
+      .items_center()
+      .px(6)
+      .h(20)
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .hover((style) => style.bg(t.hover))
+      .on_click(() => openSettings())
+      // The plug the sidebar's old footer row wore, coloured with the state.
+      .child(icon("plug", 14, bad ? colors.red : colors.green))
+      .child(div().text_color(bad ? colors.red : colors.green).child(word));
+  }
+
   render() {
     syncRepo(this);
     const t = theme();
@@ -169,7 +213,7 @@ export default class Status extends View {
     const live = this.service !== null;
     const failure = this.failure ?? lastFailure(this.state);
     const need = counts(this.state).needs;
-    const branch = spaces().find((space) => space.active)?.branch;
+    const branch = spaces().find((space) => space.active)?.branch || this.branch;
     // Shepherdr's bar (`mods/workspace-status-chat/main.js:37-44`): the machine,
     // the shown space's branch, the red badge and "Needs you", then the key hint.
     // shprd adds the run beside the machine and the service's state when it is
@@ -185,11 +229,11 @@ export default class Status extends View {
       .text_size(TEXT.label)
       .text_color(t.muted)
       .child(this.label(t, "monitor", "This computer"))
+      .child(this.chip(t, colors, live))
+      // Left to right: the machine, the service, the run, the branch (the
+      // maintainer's layout, 2026-11-29), so what a person reads sits together.
       .when(live && Boolean(this.state), (el) =>
         el.child(div().flex_none().text_color(t.foreground).child(this.failure ?? runShort(this.state))),
-      )
-      .when(!live, (el) =>
-        el.child(div().flex_none().text_color(colors.red).child(this.failure ?? "shprd · down")),
       )
       .when(Boolean(branch), (el) => el.child(this.label(t, "branch", branch)))
       .when(live && need > 0, (el) =>

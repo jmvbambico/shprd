@@ -250,6 +250,29 @@ impl AskQueue {
         Ok(self.root.join(task).join(format!("{ask}.answer.json")))
     }
 
+    /// Where the file naming the process that waits on one ask lives.
+    pub fn owner_path(&self, task: &str, ask: &str) -> Result<PathBuf, AskError> {
+        let task = check_name("task", task)?;
+        let ask = check_name("ask", ask)?;
+        Ok(self.root.join(task).join(format!("{ask}.owner")))
+    }
+
+    /// Records `pid` as the process waiting on the ask: the hook that raised it.
+    ///
+    /// When that process is gone the prompt behind the card is gone too
+    /// (answered in the pane, declined by the program's own timeout, or the
+    /// program moved on), and the watch pass closes the card.
+    pub fn set_owner(&self, task: &str, ask: &str, pid: u32) -> Result<(), AskError> {
+        let path = self.owner_path(task, ask)?;
+        fs::write(&path, pid.to_string()).map_err(|source| AskError::Io { path, source })
+    }
+
+    /// The process waiting on the ask, when one was recorded.
+    pub fn owner_of(&self, task: &str, ask: &str) -> Option<u32> {
+        let path = self.owner_path(task, ask).ok()?;
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
     /// Raises `ask`, writing it atomically and refusing a duplicate id.
     pub fn raise(&self, ask: &Ask) -> Result<(), AskError> {
         let path = self.ask_path(&ask.task, &ask.id)?;
@@ -445,7 +468,11 @@ impl AskQueue {
     /// The ledger is the durable record; this only tidies the queue after an
     /// ask is settled or a caller decides to abandon it.
     pub fn remove(&self, task: &str, ask: &str) -> Result<(), AskError> {
-        for path in [self.ask_path(task, ask)?, self.answer_path(task, ask)?] {
+        for path in [
+            self.ask_path(task, ask)?,
+            self.answer_path(task, ask)?,
+            self.owner_path(task, ask)?,
+        ] {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}

@@ -48,6 +48,7 @@ use anyhow::anyhow;
 use shprd_core::config;
 use shprd_core::event::Actor;
 use shprd_git::forge::{Forge, GhForge};
+use shprd_git::forge_cache::CachingForge;
 use shprd_mux::Host;
 use shprd_server::{NewsDesk, Starter, TickReport, Worker};
 
@@ -227,6 +228,11 @@ pub(crate) fn worker_with_hub(
         after_write: None,
         hub,
         news,
+        free_space: if record_only() {
+            None
+        } else {
+            Some(shprd_server::disk::df_free_space())
+        },
     })
 }
 
@@ -314,7 +320,12 @@ fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge + Send + Sync>, CliE
             let fake = ScriptedForge::new(Path::new(&path))?;
             Ok(Box::new(fake))
         }
-        _ => Ok(Box::new(GhForge::new(dir).with_user(gh_user))),
+        // One cache per repository, shared with the board's snapshot, so a pass
+        // and a page read the same answers and GitHub's budget is spent once.
+        _ => Ok(Box::new(CachingForge::new(
+            GhForge::new(dir).with_user(gh_user),
+            shprd_git::forge_cache::shared_cache(dir),
+        ))),
     }
 }
 

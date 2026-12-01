@@ -32,6 +32,7 @@ pub mod serve;
 pub mod serve_migrate;
 pub mod set;
 pub mod settings;
+pub mod setup;
 pub mod spawn;
 pub mod sync;
 pub mod task;
@@ -78,6 +79,10 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     // outside a repository too.
     if let Some(Command::Install(args)) = &cli.command {
         return install::run(args, cli.global.home.as_deref(), cli.global.json);
+    }
+    // `setup` writes herdr's config, not a log, so it answers outside a repository.
+    if let Some(Command::Setup(args)) = &cli.command {
+        return setup::run(args, cli.global.home.as_deref(), cli.global.json);
     }
     // `self-update` is the helper the service starts; it names every path it
     // touches and reads no run log.
@@ -169,6 +174,8 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         // Unreachable in practice: `install` returns above.
         Some(Command::Install(args)) => install::run(&args, None, ctx.json),
+        // Unreachable in practice: `setup` returns above.
+        Some(Command::Setup(args)) => setup::run(&args, None, ctx.json),
         // Unreachable in practice: `self-update` returns above.
         Some(Command::SelfUpdate { cmd }) => match cmd {
             SelfUpdateCommand::Run(args) => self_update::run(&args),

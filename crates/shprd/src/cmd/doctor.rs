@@ -182,15 +182,24 @@ fn contradicted_stops_line(count: u32) -> (Level, String) {
     }
 }
 
+/// How `run start` probes the installed agent CLIs: the environment, the
+/// harness table and the roles in, one [`Detection`] per harness out.
+type Probe<'a> = &'a dyn Fn(&Facts, &[HarnessSpec], &Roles) -> Vec<Detection>;
+
 /// What `run start` warns about: the programs that fail to start, and whether
 /// the reviewer's model reads images. Only warnings, never a refusal.
 pub fn start_warnings(home: Option<&Path>) -> Vec<String> {
-    let facts = Facts::resolve(home);
+    start_warnings_with(Facts::resolve(home), &detect_every)
+}
+
+/// [`start_warnings`] with the machine facts and the harness probe passed in, so
+/// a test can answer for the CLIs without launching a real one.
+fn start_warnings_with(facts: Facts, probe: Probe<'_>) -> Vec<String> {
     let mut scratch = Report::default();
     let specs = data(&mut scratch, &facts);
     let roles = config_section(&mut scratch, &facts);
     let clean = worker_env(&facts);
-    let detections = detect_every(&facts, &specs, &roles);
+    let detections = probe(&facts, &specs, &roles);
     let mut report = Report::default();
     preflight_section(&mut report, &facts, &specs, &detections, &clean);
     if let Some(reviewer) = roles.reviewer.as_deref() {
@@ -1456,6 +1465,87 @@ mod tests {
         config.roster.orchestrator = orchestrator.map(str::to_owned);
         config.roster.workers = workers.iter().map(|agent| (*agent).to_owned()).collect();
         config
+    }
+
+    /// Facts for a start-warnings test: `path_env` is the only `PATH` the page
+    /// sees, so no real agent CLI or `node` can be found.
+    fn facts_on(path_env: &str) -> Facts {
+        Facts {
+            current: BTreeMap::new(),
+            path_env: path_env.to_owned(),
+            home: None,
+            repo: None,
+            data: crate::cmd::roster::resolve_data_dir(),
+        }
+    }
+
+    /// A system program that exits `code`: no stub file is written, so a test
+    /// never races another thread's fork over a busy executable.
+    fn system_exit(code: i32) -> PathBuf {
+        let name = if code == 0 { "true" } else { "false" };
+        ["/usr/bin", "/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join(name))
+            .find(|path| path.exists())
+            .unwrap_or_else(|| panic!("no system `{name}`"))
+    }
+
+    /// A detection of harness `id`, as a fake probe reports it.
+    fn detection(id: &str, binary: Option<PathBuf>, signin: SignIn) -> Detection {
+        Detection {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            vendor: shprd_agents::spec::Vendor::Anthropic,
+            binary,
+            version: None,
+            signin,
+        }
+    }
+
+    #[test]
+    fn start_warnings_name_a_found_harness_that_fails_to_start() {
+        let bad = system_exit(1);
+        let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
+            vec![detection("claude", Some(bad.clone()), SignIn::SignedIn)]
+        };
+        let warnings = start_warnings_with(facts_on(""), &probe);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("claude fails to start") && w.contains("exited 1")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn start_warnings_are_quiet_about_a_found_harness_that_starts() {
+        let good = system_exit(0);
+        let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
+            vec![detection("claude", Some(good.clone()), SignIn::SignedIn)]
+        };
+        let warnings = start_warnings_with(facts_on(""), &probe);
+        assert!(
+            !warnings.iter().any(|w| w.contains("claude")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn start_warnings_skip_a_missing_harness_and_a_failed_auth() {
+        let good = system_exit(0);
+        let probe = move |_: &Facts, _: &[HarnessSpec], _: &Roles| {
+            vec![
+                detection("claude", None, SignIn::Unknown("not installed".to_owned())),
+                detection("codex", Some(good.clone()), SignIn::SignedOut),
+            ]
+        };
+        let warnings = start_warnings_with(facts_on(""), &probe);
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("claude") || w.contains("codex")),
+            "a missing harness and a signed-out one are not start failures: {warnings:?}"
+        );
     }
 
     #[test]

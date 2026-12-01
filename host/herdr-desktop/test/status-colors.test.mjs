@@ -14,8 +14,10 @@ test("each status maps to its token", () => {
   assert.equal(look(task("done")).color, "done");
   assert.equal(look(task("ready")).color, "done");
   assert.equal(look(task("working")).color, "working");
-  assert.equal(look(task("needs_you", { need: "stopped" })).color, "failed");
-  assert.equal(statusColor({ status: "failed", derived: { status: "needs_you" } }), "failed");
+  assert.equal(look(task("merging")).color, "done");
+  assert.equal(look(task("needs_you", { need: "stopped" })).color, "waiting");
+  assert.equal(statusColor({ status: "failed", derived: { status: "merging" } }), "done");
+  assert.equal(statusColor({ status: "failed", derived: { status: "needs_you", for_you: false } }), "waiting");
   assert.equal(look(task("needs_you", { need: "asks", for_you: false })).color, "waiting");
   assert.equal(look(task("needs_you", { need: "attention" })).color, "waiting");
   for (const grey of ["queued", "to_do", "scheduled"]) assert.equal(look(task(grey)).color, undefined);

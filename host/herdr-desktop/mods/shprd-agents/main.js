@@ -231,7 +231,7 @@ export default class Agents extends View {
    * program at the right; under it the state and how long it has been so.
    */
   row(t, colors, row) {
-    const picked = this.picked === row.id || (row.task && activeTaskId() === row.task);
+    const picked = this.picked === row.id || (row.task && activeTaskId(this.state?.tasks) === row.task);
     return h_flex()
       .id(`agent-${row.id}`)
       .h(44)
@@ -279,7 +279,7 @@ export default class Agents extends View {
               .flex()
               .items_center()
               .text_size(TEXT.label)
-              .text_color(row.state === "needs_you" ? colors.red : t.dim)
+              .text_color(row.state === "needs_you" ? colors.waiting : t.dim)
               .child(row.line),
           ),
       );

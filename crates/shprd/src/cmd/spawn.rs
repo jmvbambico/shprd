@@ -358,6 +358,9 @@ pub fn spawn(
     // flight is refused here, before anything is removed.
     // Without a worktree there is nothing of an earlier attempt's to remove: it
     // worked in the repository itself, which a retry must never delete.
+    // The host is asked first: a window that does not answer must leave no
+    // archive, no removed worktree and no half-made attempt behind.
+    let space = agent_space(mux, env)?;
     let replaced = if uses_worktrees(env) {
         replace_previous(mux, env, &state, task, attempt)?
     } else {
@@ -407,7 +410,6 @@ pub fn spawn(
     // with headless agents makes no tab and no space for the task at all. A host
     // that refuses (tuios without the `admin` grant, say) refuses here, before
     // the worktree exists.
-    let space = agent_space(mux, env)?;
     let carried = replaced
         .as_ref()
         .and_then(|earlier| earlier.carried.as_deref());
@@ -1674,7 +1676,18 @@ fn replace_previous(
             task.status
         )));
     }
-    let ref_name = archive::archive_ref_for_attempt(&env.run, &task.id, previous);
+    // A ref an earlier, half-finished restart already wrote is kept, and the new
+    // point goes under a suffix of its own, so a restart never fails for it.
+    let ref_name = if branch_exists {
+        archive::free_attempt_ref(
+            &env.ctx.root,
+            &branch,
+            &archive::archive_ref_for_attempt(&env.run, &task.id, previous),
+        )
+        .map_err(|err| plain_failure(&task.id, "the old attempt's work could not be saved", &err))?
+    } else {
+        archive::archive_ref_for_attempt(&env.run, &task.id, previous)
+    };
     let task_id = Some(task.id.clone());
     // What the new attempt starts from: the branch's last commit, when the
     // attempt made commits of its own that have not landed.
@@ -1761,7 +1774,7 @@ fn replace_previous(
             )
         });
     if branch_exists {
-        archive::archive_to(&env.ctx.root, &branch, &ref_name).map_err(|err| {
+        archive::archive_attempt(&env.ctx.root, &branch, &ref_name).map_err(|err| {
             plain_failure(&task.id, "the old attempt's work could not be saved", &err)
         })?;
         for event in ref_events {
@@ -1943,7 +1956,7 @@ fn plain_failure(task: &str, what: &str, detail: &dyn std::fmt::Display) -> CliE
     CliError::other(anyhow!(
         "Could not start a new attempt of {task}: {what}. \
          Nothing was lost, and the old attempt's commits are kept. \
-         Try Retry again, and if it keeps failing, ask your Assistant to look at it."
+         Try Retry again, and if it keeps failing, check the log shprd printed."
     ))
 }
 
@@ -6394,6 +6407,53 @@ project_dirs = []
             .collect()
     }
 
+    /// A restart that failed after archiving leaves its archive ref behind; the
+    /// next restart keeps it, archives under a suffix and succeeds.
+    #[test]
+    fn a_retry_after_a_half_finished_restart_still_succeeds() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let tip = commit_in(&first.worktree, "retry.txt", "attempt one\n");
+        std::fs::write(first.worktree.join("retry.txt"), "unsaved\n")
+            .unwrap_or_else(|err| panic!("{err}"));
+        fail_review(&ctx, 1);
+        // What the failed restart left: the ref, at a commit the branch lacks.
+        let stray = git_out(
+            scratch.root(),
+            &[
+                "commit-tree",
+                "-m",
+                "stray",
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            ],
+        );
+        git_out(
+            scratch.root(),
+            &["update-ref", "refs/shprd/archive/t1/T1-a1", &stray],
+        );
+
+        let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        let replaced = second
+            .replaced
+            .unwrap_or_else(|| panic!("the retry must name its ref"));
+        assert_eq!(replaced.ref_name, "refs/shprd/archive/t1/T1-a1-2");
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["rev-parse", "refs/shprd/archive/t1/T1-a1"]
+            ),
+            stray
+        );
+        assert_eq!(
+            git_out(scratch.root(), &["rev-parse", &replaced.ref_name]),
+            tip
+        );
+    }
+
     /// A failed review sends the attempt back, and the retry has to take over
     /// the same worktree path and branch name that attempt used. So the retry
     /// archives that attempt's branch first, then removes its worktree and
@@ -8451,6 +8511,59 @@ off = ["--no-fast"]
             "gate `review` failed",
             "- major: the unwrap panics on an empty log (crates/shprd/src/cmd/spawn.rs:120) — Return a CliError instead.",
             "Fix these first; keep what already works.",
+        ] {
+            assert!(
+                text.contains(needle),
+                "brief is missing {needle:?}:\n{text}"
+            );
+        }
+    }
+
+    /// A task sent back for a failed CI check hands the new worker the check's
+    /// name, its run link and the failing log lines, whole.
+    #[test]
+    fn a_new_attempts_brief_carries_the_failed_ci_check_and_its_log() {
+        let skills = Vec::new();
+        let mut plan = task_sent_back();
+        let log: String = (0..40)
+            .map(|n| format!("test line {n} FAILED: boom\n"))
+            .collect();
+        plan.attempts[0].gates[0] = GateResult {
+            gate: shprd_core::rules::CI_FAILED_GATE.to_string(),
+            passed: false,
+            findings: vec![shprd_git::land::ci_finding(
+                "test (macos)",
+                Some("https://github.com/o/r/actions/runs/9"),
+                &log,
+            )],
+            source: None,
+            seq: 7,
+        };
+        let text = render_brief(&BriefInput {
+            task: &plan,
+            run: "m4",
+            attempt: 2,
+            agent: "claude",
+            model: None,
+            branch: "shprd/m4/M4.4",
+            worktree: "/wt/m4/M4.4",
+            skills: &skills,
+            gates: &[],
+            archive: None,
+            prompt: None,
+            ask: AskRoute::Hook,
+            proof: true,
+            settings: None,
+            role: None,
+            warnings: &[],
+            program_line: None,
+        });
+        for needle in [
+            "gate `ci` failed",
+            "CI check `test (macos)` failed",
+            "https://github.com/o/r/actions/runs/9",
+            "test line 0 FAILED: boom",
+            "test line 39 FAILED: boom",
         ] {
             assert!(
                 text.contains(needle),

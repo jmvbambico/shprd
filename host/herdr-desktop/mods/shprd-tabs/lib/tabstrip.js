@@ -55,10 +55,13 @@ export const ROLE = {
  */
 export const SUFFIX = { review: "reviewer", worker: "worker" };
 
+/** Whether a tab's status is one that waits on someone (the host says blocked, shprd needs_you). */
+const isNeed = (status) => status === "blocked" || status === "needs_you";
+
 /** Herdr's agent states, as a pill names and colours them. */
 export const LIVE = {
   working: { word: "Working", tone: "amber", color: "working", glyph: "pie" },
-  blocked: { word: "Needs you", tone: "red", color: "waiting", glyph: "dot" },
+  blocked: { word: "Needs you", tone: "amber", color: "waiting", glyph: "dot" },
   done: { word: "Finished", tone: "green", color: "done", glyph: "tick" },
   idle: { word: "Idle", tone: "dim", glyph: "ring" },
 };
@@ -176,7 +179,9 @@ export function tabRows(space, panes, state, coordinator = null, icons = {}) {
     const named = parseTabName(tab?.name);
     const shape = tabState(tab, panes, state);
     const task = taskOf(state, named.task);
-    const program = tabProgram(panes, tab?.id) ?? taskTabProgram(panes, tab?.id, state, icons);
+    // A task's tab wears its harness's icon (`taskTabProgram`) before anything its panes
+    // report: the chat pane reports a program of its own with no icon, which used to win.
+    const program = taskTabProgram(tab, state, icons) ?? tabProgram(panes, tab?.id);
     // The coordinator's tab is its role's, not the repository's: the role's display
     // name from the settings, and the icon of the harness the role runs now.
     const mine = shprdCoordinatorTab(tab);
@@ -200,11 +205,11 @@ export function tabRows(space, panes, state, coordinator = null, icons = {}) {
       color: shape.color,
       glyph: shape.glyph,
       from: shape.from,
-      needs: shape.tone === "red",
+      needs: isNeed(shape.status),
       // The badge's two numbers: one task is one tab, so a pill's count is at most
       // one of each — what needs the person (red) and what is ready (green). They
       // are counts, not flags, because the badge is the one that takes two.
-      need: shape.tone === "red" ? 1 : 0,
+      need: isNeed(shape.status) ? 1 : 0,
       ready: shape.tone === "green" ? 1 : 0,
       // The pill's icon: the program's own, from the app's table (`name` for the
       // tab's own title when nobody named it).
@@ -237,18 +242,29 @@ export function taskHarness(task, state) {
 }
 
 /**
- * What a task's chat tab shows as its program: the icon of the harness on that
- * task (`taskHarness`), from the app's own table of agents (`icons`, harness id to
+ * The task a tab is the task tab of: its name is a task's id on the board (`openTaskChat`
+ * titles the tab with the id), and it is not a coordinator tab. The tab's name is the
+ * key, never a pane's `props`: the app's `panes()` lists a mod pane with no props at all,
+ * so a lookup on them found no task tab and the pill never got its icon (SHP-25). It holds
+ * whichever view the tab is on (the chat, or the agent's terminal after the switch).
+ */
+export function taskIdOfTab(tab, state) {
+  if (!tab || shprdCoordinatorTab(tab)) return null;
+  const name = String(tab.name ?? "").trim();
+  return name !== "" && taskOf(state, name) ? name : null;
+}
+
+/**
+ * What a task tab shows as its program: the icon of the harness on that task
+ * (`taskHarness`), from the app's own table of agents (`icons`, harness id to
  * `{icon, tint}`). It is read each paint, so it changes with the task's state.
  */
-export function taskTabProgram(panes, tabId, state, icons = {}) {
-  const chat = (panes ?? []).find(
-    (pane) => pane?.tab === tabId && pane?.mod === "shprd-chat" && pane?.props?.space && pane.props.space !== "coordinator",
-  );
-  if (!chat) return null;
-  const id = taskHarness(taskOf(state, chat.props.space), state);
-  const found = id ? icons[id] : null;
-  return found ? { name: id, icon: found.icon, tint: Boolean(found.tint) } : null;
+export function taskTabProgram(tab, state, icons = {}) {
+  const id = taskIdOfTab(tab, state);
+  if (!id) return null;
+  const harness = taskHarness(taskOf(state, id), state);
+  const found = harness ? icons[harness] : null;
+  return found ? { name: harness, icon: found.icon, tint: Boolean(found.tint) } : null;
 }
 
 /**
@@ -334,7 +350,7 @@ export function pillCounts(rows) {
   const tally = { total: 0, working: 0, needs: 0, ready: 0 };
   for (const row of rows ?? []) {
     tally.total += 1;
-    if (row.tone === "red") tally.needs += 1;
+    if (isNeed(row.status)) tally.needs += 1;
     else if (row.tone === "amber") tally.working += 1;
     else if (row.tone === "green") tally.ready += 1;
   }

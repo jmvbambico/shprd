@@ -135,13 +135,21 @@ pub struct Facts {
     /// this fact: reading and judging the file is the executor's work.
     #[serde(default)]
     pub settled_findings: BTreeSet<String>,
-    /// The tasks whose real diff touches a protected path they did not declare
-    /// ([`crate::gate::protected_undeclared`]).
+    /// The tasks whose real diff touches a protected path, declared in scope or
+    /// not (`shprd_git::changed::protected_hold_for_task`).
     ///
     /// Such a task never lands by itself: under an automatic merge policy it
     /// waits for the person's Accept, as under `ask`. Nothing is refused.
     #[serde(default)]
     pub protected: BTreeSet<String>,
+    /// The tasks whose branch tip is not the commit their hand-in named: the
+    /// worker committed again after reporting.
+    ///
+    /// Only a task the planner could land is looked at. A worker pane that is
+    /// merely busy (a background shell left running) is not in this set, so it
+    /// does not hold a landing; one that wrote more is.
+    #[serde(default)]
+    pub moved: BTreeSet<String>,
 }
 
 impl Facts {
@@ -209,6 +217,19 @@ pub enum Step {
         /// What needs deciding, in one line.
         body: String,
     },
+    /// Ask a person about a queued task whose dependency was dropped.
+    ///
+    /// A dropped dependency never lands, so the dependent would wait for ever.
+    /// The executor raises one card per dependent and dependency, with the
+    /// choices `start anyway` and `drop it`.
+    DepDropped {
+        /// The dependent task.
+        task: String,
+        /// The dropped dependency.
+        dep: String,
+        /// What the card says.
+        body: String,
+    },
     /// Send a task whose review failed back for another attempt.
     ///
     /// The attempt is started by the same spawn path a person's
@@ -248,6 +269,7 @@ impl Step {
             | Self::Land { task, .. }
             | Self::MarkLanded { task, .. }
             | Self::NeedsYou { task, .. }
+            | Self::DepDropped { task, .. }
             | Self::SendBack { task, .. }
             | Self::Escalate { task, .. } => task,
         }
@@ -263,6 +285,7 @@ impl Step {
             Self::Land { .. } => "land",
             Self::MarkLanded { .. } => "mark_landed",
             Self::NeedsYou { .. } => "needs_you",
+            Self::DepDropped { .. } => "dep_dropped",
             Self::SendBack { .. } => "send_back",
             Self::Escalate { .. } => "escalate",
         }
@@ -288,7 +311,7 @@ pub struct Input<'a> {
     pub review: bool,
 }
 
-/// Plans one pass: every action to take now, in task id order.
+/// Plans one pass: every action to take now, in [`start_order`].
 ///
 /// A finished run, or one that never started, gets nothing: there is nothing to
 /// advance. Otherwise each task is asked, in id order, for the one thing that
@@ -315,7 +338,8 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
     let max_running = input.config.tick.max_running.max(1);
     let mut running = running_count(state, input.facts, input.phases);
     let mut steps = Vec::new();
-    for (id, task) in &state.tasks {
+    for task in start_order(state) {
+        let id = &task.id;
         let phase = input
             .phases
             .get(id)
@@ -326,6 +350,67 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
         }
     }
     steps
+}
+
+/// The tasks in the order a pass asks them, which is the order slots go out.
+///
+/// A retry of a task already in progress comes first, then the task the most
+/// others wait on (transitively, counting only dependents that have not
+/// finished), then the oldest queued, then the numeric id, so `SHP-3` comes
+/// before `SHP-30` instead of after `SHP-29`.
+fn start_order(state: &RunState) -> Vec<&Task> {
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for task in state.tasks.values() {
+        for dep in &task.deps {
+            dependents.entry(dep).or_default().push(&task.id);
+        }
+    }
+    let open = |id: &str| {
+        state
+            .tasks
+            .get(id)
+            .is_some_and(|t| !matches!(t.status, TaskStatus::Integrated | TaskStatus::Dropped))
+    };
+    let count = |root: &str| -> usize {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            for next in dependents.get(id).into_iter().flatten() {
+                if open(next) && seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        seen.remove(root);
+        seen.len()
+    };
+    let mut keyed: Vec<_> = state
+        .tasks
+        .values()
+        .map(|task| {
+            let key = (
+                std::cmp::Reverse(!task.attempts.is_empty()),
+                std::cmp::Reverse(count(&task.id)),
+                task.added_at_ms,
+                id_key(&task.id),
+            );
+            (key, task)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, task)| task).collect()
+}
+
+/// A task id as a sort key: the prefix, then the number as a number, then the
+/// whole id for ids that do not end in one.
+fn id_key(id: &str) -> (String, u64, String) {
+    match id.rsplit_once('-') {
+        Some((prefix, n)) => match n.parse::<u64>() {
+            Ok(n) => (prefix.to_string(), n, id.to_string()),
+            Err(_) => (id.to_string(), 0, id.to_string()),
+        },
+        None => (id.to_string(), 0, id.to_string()),
+    }
 }
 
 /// The one thing that moves `task` forward now, if there is one.
@@ -396,31 +481,44 @@ fn step_for(
     let nothing_to_merge = task.nothing_to_merge.is_some();
     // Not while its agent has taken the work up again: a landing judges the
     // commit the branch is at, and an agent that is writing produces another.
-    let busy = facts.is_live(&task.id) || matches!(phase, Phase::Working | Phase::Merging);
+    // A task that passed review at the commit it handed in is finished: a pane
+    // that still shows busy (background shells, a monitor) has nothing left to do
+    // and must not hold the land. Only a worker that took the work up again — a
+    // new commit (`moved`) or a new report, which leaves `Passed` — does.
+    let finished = (task.status == TaskStatus::Passed || rules::accepted_after_failure(task))
+        && !facts.moved.contains(&task.id)
+        && rules::ready_to_land(task).is_ok();
+    let busy = matches!(phase, Phase::Merging)
+        || facts.moved.contains(&task.id)
+        || (!finished && (facts.is_live(&task.id) || matches!(phase, Phase::Working)));
     // A task already landed is never landed again, whatever its approvals or
     // overrides: `ready_to_land` accepts an accepted failure at any status.
     let landed = matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped);
     if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
-        let policy = input.config.land.policy_for(landing_target);
-        // A task that touched a protected path it did not declare is the
-        // person's to accept, whatever the merge policy says.
-        let policy = if facts.protected.contains(&task.id) {
-            MergePolicy::Ask
-        } else {
-            policy
-        };
+        let policy = effective_policy(
+            input.config.land.policy_for(landing_target),
+            facts.protected.contains(&task.id),
+        );
         let land = Step::Land {
             task: task.id.clone(),
             policy,
         };
         return match policy {
             MergePolicy::Auto => Some(land),
-            // The checks are the forge's to report: while they run, or while the
-            // forge cannot say, nothing depends on them being green. A local
-            // landing has no forge to ask, so its checks are the hand-in's own
-            // report, which `ready_to_land` already read and accepted.
+            // The checks are the forge's to report. A local landing has no forge
+            // to ask, so its checks are the hand-in's own report, which
+            // `ready_to_land` already read and accepted. With a forge, the
+            // landing is what opens the pull request, so a task with none yet
+            // is landed to get one (it waits there); once one is open the
+            // landing waits only while its checks run, and runs again when they
+            // settle: green merges, red is recorded as a failed `ci` gate.
             MergePolicy::Checks if facts.local => Some(land),
-            MergePolicy::Checks => (pr.and_then(|pr| pr.checks) == Some(true)).then_some(land),
+            MergePolicy::Checks => match pr {
+                // The forge could not be asked: nothing is decided from it.
+                None => None,
+                Some(pr) if pr.open && pr.checks.is_none() => None,
+                Some(_) => Some(land),
+            },
             MergePolicy::Ask => {
                 if approval_matches(task, pr) {
                     Some(land)
@@ -451,10 +549,29 @@ fn step_for(
     // A queued task whose dependencies have all landed is the `--after` wait
     // releasing, and the concurrency cap is what keeps one repository from
     // running every task of the plan at once.
-    if task.status != TaskStatus::Queued
-        || !matches!(phase, Phase::ToDo | Phase::Queued)
-        || !deps_landed(state, task)
-    {
+    if task.status != TaskStatus::Queued || !matches!(phase, Phase::ToDo | Phase::Queued) {
+        return None;
+    }
+    // A dropped dependency never lands: one card per dependency asks the person
+    // what to do, instead of the task waiting for ever without a word.
+    for dep in &task.deps {
+        let dropped = state
+            .tasks
+            .get(dep)
+            .is_some_and(|found| found.status == TaskStatus::Dropped);
+        if dropped
+            && !state
+                .asks
+                .contains_key(&(task.id.clone(), gate::dep_dropped_ask(dep)))
+        {
+            return Some(Step::DepDropped {
+                task: task.id.clone(),
+                dep: dep.clone(),
+                body: gate::dep_dropped_body(&task.id, dep),
+            });
+        }
+    }
+    if !deps_landed(state, task) {
         return None;
     }
     // Declared paths are a hint, not a lock: two tasks that name the same file
@@ -486,6 +603,11 @@ fn after_failed_review(
     if task.status != TaskStatus::Failed {
         return None;
     }
+    // A person who took the failure as it is has answered it: the next step is
+    // the land path (pull request, then CI), never another attempt or a card.
+    if rules::accepted_after_failure(task) {
+        return None;
+    }
     // A task a person stopped is the person's to pick up again: the stop is the
     // last word on the attempt, so the engine does not send it back one pass
     // later behind their back. Shepherdr's rule is the same — a stopped agent
@@ -495,7 +617,7 @@ fn after_failed_review(
     }
     // A landing that clashed with work that landed after the task was cut is
     // not a review failure: it goes back at once and spends no review round.
-    let conflict = rules::landing_conflict(task);
+    let conflict = rules::landing_conflict(task) || rules::ci_failed(task);
     if !conflict {
         gate::latest_failed_review(task)?;
     }
@@ -638,26 +760,59 @@ pub fn awaiting_verdict(task: &Task) -> Option<u32> {
     (!attempt.reviews.is_empty() && !decided).then_some(attempt.n)
 }
 
-/// Whether an unreadable findings file for this task was already escalated.
+/// Whether an unreadable findings file for this task's current review was
+/// already escalated.
 ///
 /// The escalation is the record that a person has been told; the recovery is
 /// theirs — they read the packet, or run `shprd agent review-verdict` once the
-/// reviewer has rewritten a valid file.
-fn invalid_findings_escalated(state: &RunState, task: &Task) -> bool {
+/// reviewer has rewritten a valid file. Only an escalation recorded after the
+/// latest review request counts: `review --again` starts a new review, and its
+/// findings must be read even though an earlier review of the same attempt was
+/// escalated.
+pub fn invalid_findings_escalated(state: &RunState, task: &Task) -> bool {
     let marker = crate::review::invalid_findings_prefix(&task.id);
+    let since = task
+        .latest_attempt()
+        .and_then(|attempt| attempt.reviews.last())
+        .map_or(0, |request| request.seq);
     state.escalations.iter().any(|escalation| {
-        escalation.task.as_deref() == Some(task.id.as_str()) && escalation.body.starts_with(&marker)
+        escalation.seq > since
+            && escalation.task.as_deref() == Some(task.id.as_str())
+            && escalation.body.starts_with(&marker)
     })
 }
 
 /// Whether every task `task` waits for has landed.
 fn deps_landed(state: &RunState, task: &Task) -> bool {
     task.deps.iter().all(|dep| {
-        state
-            .tasks
-            .get(dep)
-            .is_some_and(|found| found.status == TaskStatus::Integrated)
+        state.tasks.get(dep).is_some_and(|found| {
+            found.status == TaskStatus::Integrated
+                || (found.status == TaskStatus::Dropped
+                    && gate::dep_start_anyway(state, &task.id, dep))
+        })
     })
+}
+
+/// The merge policy the land step applies to one task.
+///
+/// A task that touched a protected path is the person's to accept, whatever the
+/// merge policy says. This is the one place that rule lives: the tick's land
+/// step and the board's "will the engine land this by itself" both read it.
+pub fn effective_policy(configured: MergePolicy, protected: bool) -> MergePolicy {
+    if protected {
+        MergePolicy::Ask
+    } else {
+        configured
+    }
+}
+
+/// Whether the land step holds `task` for the person's Accept right now: the
+/// policy asks and no approval names the commit the landing would push.
+///
+/// The board's snapshot reads this, so a task the land step holds is For you
+/// with an Accept, and one an approval released reads as the engine's.
+pub fn awaits_person(policy: MergePolicy, task: &Task, pr: Option<&PrFacts>) -> bool {
+    policy == MergePolicy::Ask && !approval_matches(task, pr)
 }
 
 /// Whether a human's approval was given for the head the landing would push.
@@ -994,6 +1149,70 @@ mod tests {
     }
 
     #[test]
+    fn the_task_most_others_wait_on_starts_first() {
+        // One slot. SHP-9 is added first and nothing waits on it; SHP-30
+        // is waited on by SHP-31 and, through it, SHP-32.
+        let log = vec![
+            started(1),
+            added(2, "SHP-9", &[]),
+            added(3, "SHP-30", &[]),
+            added(4, "SHP-31", &["SHP-30"]),
+            added(5, "SHP-32", &["SHP-31"]),
+        ];
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 1));
+        assert_eq!(
+            steps,
+            vec![Step::Start {
+                task: "SHP-30".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn queued_tasks_start_in_numeric_not_string_id_order() {
+        // Added in one batch, so the same moment: only the id breaks the tie.
+        let mut log = run_with(&["SHP-29", "SHP-3", "SHP-30"]);
+        for event in &mut log[1..] {
+            event.at_ms = 5000;
+        }
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 2));
+        let started: Vec<_> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Start { task } => Some(task.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, ["SHP-3", "SHP-29"]);
+        assert_eq!(
+            super::start_order(&state)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["SHP-3", "SHP-29", "SHP-30"]
+        );
+    }
+
+    #[test]
+    fn a_retry_of_a_task_in_progress_outranks_dependents() {
+        let log = vec![
+            started(1),
+            added(2, "SHP-5", &[]),
+            added(3, "SHP-6", &[]),
+            added(4, "SHP-7", &["SHP-6"]),
+            spawned(5, "SHP-5", 1),
+        ];
+        let state = folded(&log);
+        let order: Vec<_> = super::start_order(&state)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(order, ["SHP-5", "SHP-6", "SHP-7"]);
+    }
+
+    #[test]
     fn tasks_with_overlapping_paths_start_in_the_same_pass() {
         let log = vec![
             started(1),
@@ -1218,9 +1437,11 @@ mod tests {
         let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
         assert!(steps.is_empty(), "checks are still running: {steps:?}");
 
+        // A red verdict runs the landing, which records the failed check and
+        // never merges; only a pending verdict is waited out.
         facts.prs.get_mut("A").expect("inserted").checks = Some(false);
         let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
-        assert!(steps.is_empty(), "failed checks do not land: {steps:?}");
+        assert_eq!(steps.len(), 1, "{steps:?}");
 
         facts.prs.get_mut("A").expect("inserted").checks = Some(true);
         let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
@@ -1231,6 +1452,25 @@ mod tests {
                 policy: MergePolicy::Checks,
             }]
         );
+    }
+
+    #[test]
+    fn a_checks_policy_opens_the_pull_request_when_there_is_none() {
+        // The landing is what opens the pull request, so a task with none yet
+        // is landed to get one; the forge being unreachable decides nothing.
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.prs.insert("A".to_string(), PrFacts::default());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Checks, 4));
+        assert!(steps.is_empty(), "{steps:?}");
     }
 
     #[test]
@@ -1406,6 +1646,51 @@ mod tests {
                 .iter()
                 .any(|step| matches!(step, Step::Verdict { .. })),
             "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_protected_checks_task_is_held_then_lands_once_approved() {
+        // SHP-35's case: merge = checks, a protected path, no approval. The
+        // land step holds it (so the board must say For you); an approval of
+        // its head makes the very same step land it.
+        let mut facts = Facts {
+            local: true,
+            ..Facts::default()
+        };
+        facts.protected.insert("A".to_string());
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut log = ready_log("A");
+        let held = plan_for(&folded(&log), &facts, &cfg);
+        assert!(
+            matches!(held.as_slice(), [Step::NeedsYou { task, .. }] if task == "A"),
+            "{held:?}"
+        );
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        let policy = effective_policy(MergePolicy::Checks, true);
+        assert!(awaits_person(policy, task, None), "the board reads this");
+
+        log.push(Event {
+            seq: 8,
+            at_ms: 8_000,
+            actor: Actor::Human,
+            kind: EventKind::TaskApproved {
+                task: "A".to_string(),
+                number: 0,
+                head_sha: "A-commit".to_string(),
+            },
+        });
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        assert!(!awaits_person(policy, task, None));
+        let landed = plan_for(&state, &facts, &cfg);
+        assert_eq!(
+            landed,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Ask,
+            }]
         );
     }
 
@@ -1627,12 +1912,47 @@ mod tests {
     }
 
     #[test]
-    fn a_task_whose_agent_took_the_work_up_again_is_not_landed() {
+    fn a_task_whose_agent_committed_after_the_review_is_not_landed() {
         let state = folded(&ready_log("A"));
         let mut facts = Facts::default();
         facts.live.insert("A".to_string());
+        facts.moved.insert("A".to_string());
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
         assert!(steps.is_empty(), "its agent is working again: {steps:?}");
+    }
+
+    #[test]
+    fn a_task_that_committed_after_the_review_and_exited_is_not_landed() {
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.moved.insert("A".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
+    fn a_passed_task_lands_while_its_worker_pane_is_merely_busy() {
+        // Background shells left running after the hand-in keep the pane busy;
+        // the commit is the reviewed one, so nothing is being written.
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.live.insert("A".to_string());
+        let mut phases = phases(&state);
+        phases.insert("A".to_string(), Phase::Working);
+        let steps = plan(&Input {
+            state: &state,
+            phases: &phases,
+            facts: &facts,
+            config: &config(MergePolicy::Auto, 4),
+            review: false,
+        });
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Auto,
+            }]
+        );
     }
 
     #[test]
@@ -1909,6 +2229,47 @@ mod tests {
         for policy in [MergePolicy::Ask, MergePolicy::Auto, MergePolicy::Checks] {
             let steps = plan_for(&after, &Facts::default(), &config(policy, 4));
             assert!(steps.is_empty(), "A has landed ({policy:?}): {steps:?}");
+        }
+    }
+
+    #[test]
+    fn an_overridden_failed_review_opens_its_pr_under_checks_and_never_spawns() {
+        let mut log = two_failed_rounds_log("A");
+        log.push(Event {
+            seq: 11,
+            at_ms: 11_000,
+            actor: Actor::Human,
+            kind: EventKind::Override {
+                task: "A".to_string(),
+                rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: String::from("take it as it is"),
+            },
+        });
+        let state = folded(&log);
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts::default();
+        facts.prs.insert("A".to_string(), PrFacts::default());
+        let steps = plan_for(&state, &facts, &cfg);
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+        // The forge unknown, or a worker still idle in its pane: still no spawn.
+        for facts in [Facts::default(), {
+            let mut f = Facts::default();
+            f.live.insert("A".to_string());
+            f
+        }] {
+            let steps = plan_for(&state, &facts, &cfg);
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| matches!(s, Step::SendBack { .. } | Step::Start { .. })),
+                "no new attempt after an override: {steps:?}"
+            );
         }
     }
 
@@ -2269,5 +2630,98 @@ mod tests {
         let second = plan_for(&state, &facts, &config);
         assert_eq!(first, second);
         assert_eq!(first.len(), 2, "the cap holds: {first:?}");
+    }
+
+    /// A log where `B` depends on `A` and `A` was dropped.
+    fn dropped_dependency_log() -> Vec<Event> {
+        vec![
+            started(1),
+            added(2, "A", &[]),
+            added(3, "B", &["A"]),
+            ev(
+                4,
+                EventKind::TaskDropped {
+                    task: String::from("A"),
+                    reason: String::from("re-landed as another task"),
+                },
+            ),
+        ]
+    }
+
+    fn dep_card(seq: u64) -> Event {
+        ev(
+            seq,
+            EventKind::AskRaised {
+                task: String::from("B"),
+                ask: gate::dep_dropped_ask("A"),
+                ask_kind: crate::ask::AskKind::Question,
+                text: gate::dep_dropped_body("B", "A"),
+                options: Vec::new(),
+                created_at_ms: seq * 1000,
+                expires_at_ms: None,
+            },
+        )
+    }
+
+    fn dep_answer(seq: u64, answer: &str) -> Event {
+        ev(
+            seq,
+            EventKind::AskAnswered {
+                task: String::from("B"),
+                ask: gate::dep_dropped_ask("A"),
+                answer: answer.to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_dropped_dependency_raises_one_card_and_start_anyway_starts_the_dependent() {
+        let mut log = dropped_dependency_log();
+        let state = folded(&log);
+        let cfg = config(MergePolicy::Auto, 4);
+        let steps = plan_for(&state, &Facts::default(), &cfg);
+        assert_eq!(
+            steps,
+            vec![Step::DepDropped {
+                task: String::from("B"),
+                dep: String::from("A"),
+                body: gate::dep_dropped_body("B", "A"),
+            }]
+        );
+        // Raised once: with the card in the log the next pass plans nothing.
+        log.push(dep_card(5));
+        let state = folded(&log);
+        assert!(plan_for(&state, &Facts::default(), &cfg).is_empty());
+        // `start anyway` releases the dependent, in the plan and in the rules.
+        log.push(dep_answer(6, "start anyway"));
+        let state = folded(&log);
+        assert_eq!(
+            plan_for(&state, &Facts::default(), &cfg),
+            vec![Step::Start {
+                task: String::from("B")
+            }]
+        );
+        let mut with_spawn = log;
+        with_spawn.push(spawned(7, "B", 1));
+        assert!(RunState::fold(&with_spawn).is_ok());
+    }
+
+    #[test]
+    fn a_dropped_dependency_still_blocks_a_spawn_until_the_card_is_answered() {
+        let mut log = dropped_dependency_log();
+        log.push(spawned(5, "B", 1));
+        assert!(RunState::fold(&log).is_err());
+    }
+
+    #[test]
+    fn a_drop_answer_drops_the_dependent() {
+        let mut log = dropped_dependency_log();
+        log.push(dep_card(5));
+        let state = folded(&log);
+        let task = state.tasks.get("B").expect("B");
+        let kind = gate::rounds_spent_followup(task, &gate::dep_dropped_ask("A"), "drop it");
+        assert!(matches!(kind, Some(EventKind::TaskDropped { .. })));
+        let none = gate::rounds_spent_followup(task, &gate::dep_dropped_ask("A"), "start anyway");
+        assert!(none.is_none());
     }
 }

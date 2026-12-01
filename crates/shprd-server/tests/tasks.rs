@@ -210,6 +210,17 @@ fn append(fixture: &Fixture, kind: EventKind) {
 }
 
 /// Runs one git command in `dir`, with a HOME and a config of its own.
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .args(args)
@@ -252,6 +263,11 @@ fn with_a_task_branch_also_changing(extra: &[&str]) -> Fixture {
 
 /// [`with_a_task_branch`] for the task `id` (e.g. `SHP-12`): its branch is `shprd/r1/<id>`.
 fn with_a_branch_for(id: &str, extra: &[&str]) -> Fixture {
+    with_a_declared_branch_for(id, extra, &[])
+}
+
+/// [`with_a_branch_for`] where the task also declares `declared` in its scope.
+fn with_a_declared_branch_for(id: &str, extra: &[&str], declared: &[&str]) -> Fixture {
     let repo = TempDir::new().expect("repo dir");
     let root = repo.path().to_path_buf();
     git(&root, &["init", "-q", "-b", "main"]);
@@ -284,7 +300,11 @@ fn with_a_branch_for(id: &str, extra: &[&str]) -> Fixture {
         EventKind::TaskAdded {
             task: id.to_string(),
             title: "a task with work".to_string(),
-            scope: vec!["kept.txt".to_string(), "new.txt".to_string()],
+            scope: ["kept.txt", "new.txt"]
+                .iter()
+                .chain(declared)
+                .map(|path| path.to_string())
+                .collect(),
             acceptance: vec!["it works".to_string()],
             tags: Vec::new(),
             skills: Vec::new(),
@@ -317,7 +337,9 @@ fn with_a_branch_for(id: &str, extra: &[&str]) -> Fixture {
                 "cargo test --workspace",
             )],
             changed_paths: vec!["kept.txt".to_string(), "new.txt".to_string()],
-            commit: None,
+            // A hand-in that declared a path names its commit, as a real one does.
+            commit: (!declared.is_empty())
+                .then(|| git_out(&root, &["rev-parse", &format!("shprd/r1/{id}")])),
             skills_used: Vec::new(),
             proofs: Vec::new(),
         },
@@ -327,6 +349,7 @@ fn with_a_branch_for(id: &str, extra: &[&str]) -> Fixture {
 
 /// One task's row in a `/api/state` body, by id.
 fn task_in(state: &Reply, id: &str) -> Value {
+    assert_eq!(state.status, StatusCode::OK, "{:?}", state.body);
     state.json()["tasks"]
         .as_array()
         .expect("the tasks")
@@ -1313,6 +1336,121 @@ async fn a_task_flagged_for_a_protected_path_is_accepted_under_auto_and_its_card
             .any(|event| matches!(&event.kind, EventKind::TaskApproved { .. })),
         "the person's Accept is recorded"
     );
+}
+
+/// Passes T1's independent review, so it is Ready to land: the state the land
+/// step reads.
+fn passed(fixture: Fixture) -> Fixture {
+    let path = fixture.repo.path().join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&path).expect("the log opens");
+    let request = log
+        .append(
+            Actor::Engine,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "codex".to_string(),
+                degraded: false,
+                note: None,
+            },
+            &SystemClock,
+        )
+        .expect("the request appends");
+    log.append(
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: "T1".to_string(),
+            attempt: 1,
+            gate: shprd_core::gate::REVIEW_GATE.to_string(),
+            findings: Vec::new(),
+            source: Some(shprd_core::event::ReviewSource {
+                reviewer: "codex".to_string(),
+                findings_sha256: "0".repeat(64),
+                request_seq: request.seq,
+            }),
+        },
+        &SystemClock,
+    )
+    .expect("the verdict appends");
+    fixture
+}
+
+#[tokio::test]
+async fn a_ready_task_on_a_protected_path_waits_for_the_person_under_checks() {
+    let fixture = passed(with_a_task_branch_also_changing(&["AGENTS.md"]))
+        .settings("[tasks]\nmerge = \"checks\"\n");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["derived"]["status"], json!("ready"), "{task}");
+    assert_eq!(task["derived"]["for_you"], json!(true), "{task}");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
+    // And the Accept it offers lands: the approval is recorded.
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+/// SHP-35's case: passed review, AGENTS.md (protected) declared in its scope,
+/// `merge = checks`, no approval. The land step holds it for the person, so the
+/// board says For you with an Accept; an approval of its head releases it, and
+/// then (and only then) the board reads Merging.
+#[tokio::test]
+async fn a_ready_task_the_land_step_holds_is_for_you_until_approved_then_merging() {
+    let fixture = with_a_declared_branch_for("T1", &["AGENTS.md"], &["AGENTS.md"]);
+    let head = git_out(fixture.repo.path(), &["rev-parse", "shprd/r1/T1"]);
+    let fixture = passed(fixture).settings("[tasks]\nmerge = \"checks\"\n");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["derived"]["status"], json!("ready"), "{task}");
+    assert_eq!(task["derived"]["for_you"], json!(true), "{task}");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
+    // The Accept the board offers is taken, not refused as "lands on its own":
+    // the accept action and the land hold agree.
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    // The approval event the Accept records for this head.
+    append(
+        &fixture,
+        EventKind::TaskApproved {
+            task: "T1".to_string(),
+            number: 0,
+            head_sha: head,
+        },
+    );
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["derived"]["status"], json!("merging"), "{task}");
+    assert_eq!(task["derived"]["for_you"], json!(false), "{task}");
+    assert_eq!(task["awaits_accept"], json!(false), "{task}");
+}
+
+#[tokio::test]
+async fn a_ready_task_that_lands_by_itself_is_not_for_you() {
+    for policy in ["checks", "auto"] {
+        let fixture =
+            passed(with_a_task_branch()).settings(&format!("[tasks]\nmerge = \"{policy}\"\n"));
+        let state = fixture.send(Method::GET, "/api/state", None).await;
+        let task = task_in(&state, "T1");
+        assert_eq!(
+            task["derived"]["status"],
+            json!("merging"),
+            "{policy}: {task}"
+        );
+        assert_eq!(task["derived"]["for_you"], json!(false), "{policy}: {task}");
+        assert_eq!(task["awaits_accept"], json!(false), "{policy}: {task}");
+    }
+}
+
+#[tokio::test]
+async fn a_ready_task_waits_for_the_person_where_the_policy_asks() {
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["derived"]["for_you"], json!(true), "{task}");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
 }
 
 #[tokio::test]

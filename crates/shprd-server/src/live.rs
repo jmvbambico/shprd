@@ -204,6 +204,28 @@ pub(crate) fn decorate(
     for task in &mut snapshot.tasks {
         task.space = Some(id.clone());
     }
+    // The list is of agents that are alive: a worker or reviewer whose pane exited
+    // (state done), or whose task landed or was dropped, is not listed, whatever
+    // stale record the host still keeps for it. The coordinator stays with its space.
+    let over: Vec<&str> = snapshot
+        .tasks
+        .iter()
+        .filter(|task| {
+            matches!(
+                task.status,
+                crate::dto::TaskStatusDto::Integrated | crate::dto::TaskStatusDto::Dropped
+            )
+        })
+        .map(|task| task.id.as_str())
+        .collect();
+    let rows: Vec<LiveAgentRow> = rows
+        .into_iter()
+        .filter(|row| {
+            row.role == "coordinator"
+                || (row.state != "done"
+                    && !row.task.as_deref().is_some_and(|task| over.contains(&task)))
+        })
+        .collect();
     snapshot.live_agents = rows
         .into_iter()
         .map(|row| LiveAgentDto {

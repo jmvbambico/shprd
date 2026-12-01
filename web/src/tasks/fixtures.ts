@@ -36,6 +36,7 @@ export function task(
     added_at_ms: 0,
     touched_at_ms: 0,
     accepted_failure: false,
+    awaits_accept: false,
     last_status: { message: `says ${id}`, seq: 1 },
     ...extra,
   };

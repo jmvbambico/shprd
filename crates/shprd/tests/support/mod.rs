@@ -33,6 +33,42 @@ pub fn isolate(command: &mut std::process::Command, anchor: &std::path::Path) {
         command.env_remove(name);
     }
     herdr::isolate(command, anchor);
+    // `run start` probes every installed agent CLI for its warnings; a test
+    // never launches a real one (SHP-32, SHP-40): stub CLIs sit first on PATH.
+    let stubs = stub_agent_clis();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![stubs];
+    dirs.extend(std::env::split_paths(&path));
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        command.env("PATH", joined);
+    }
+}
+
+/// The agent CLIs `run start` probes by name.
+const AGENT_CLIS: &[&str] = &["claude", "codex", "kilo", "opencode", "pi"];
+
+/// A folder under the build's test scratch dir (never the fixture, which tests
+/// assert stays free of stray files) holding a stub for every agent CLI that prints a
+/// version and exits 0 whatever it is asked, so a probe finds a harness that
+/// starts and never reaches a real one.
+fn stub_agent_clis() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("stub-agent-clis");
+    // Best effort: a failed write only leaves the real PATH to answer.
+    let _ = std::fs::create_dir_all(&dir);
+    for name in AGENT_CLIS {
+        let path = dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        // Write then rename, so a probe never execs a half-written stub.
+        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+        if std::fs::write(&tmp, format!("#!/bin/sh\necho '{name} 1.0.0'\n")).is_ok() {
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    dir
 }
 
 /// Appends the engine's review of `task`'s attempt 1: a request, then a

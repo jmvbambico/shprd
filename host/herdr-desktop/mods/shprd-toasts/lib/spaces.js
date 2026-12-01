@@ -172,8 +172,9 @@ export function sidebarRows(state, list = []) {
       sub: (look.status === "needs_you" ? needWords(task, state) : null) ?? secondLine(task),
       status: look.status,
       word: look.word,
-      // A card the coordinator settles itself is not the person's: it reads amber (on it), not red.
-      tone: look.status === "needs_you" && task?.derived?.for_you === false ? "amber" : look.tone,
+      // One tone for every waiting row, whether the person or the coordinator owes
+      // it: it comes from the status table, so no pane decides it again here.
+      tone: look.tone,
       color: look.color,
       glyph: look.glyph,
       pct: look.pct,

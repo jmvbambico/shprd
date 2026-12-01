@@ -34,7 +34,8 @@ beforeEach(() => {
 
 /** The window after `tab.new`: a chat pane for the task in a tab of its space, shown or not. */
 function showTab(task, tab = "tab-t", { active = false } = {}) {
-  herdr.setPanes([{ pane: `p-${tab}`, mod: "shprd-chat", tab, props: { space: task } }]);
+  // The app lists a mod pane with no props: the tab is found by its name.
+  herdr.setPanes([{ pane: `p-${tab}`, mod: "shprd-chat", tab }]);
   const spaces = structuredClone(SPACES);
   spaces[1].tabs.push({ id: tab, name: task, active });
   if (active) {
@@ -53,7 +54,7 @@ test("a click opens the task's chat as one tab in its repo space, titled with th
   assert.equal(made.length, 1);
   assert.equal(made[0].args.name, "T1", "its title is the task id");
   assert.equal(made[0].args.mod, "shprd-chat");
-  assert.deepEqual(JSON.parse(made[0].args.props), { space: "T1" }, "fixed to the task, not the following thread");
+  assert.deepEqual(made[0].args.props, { space: "T1" }, "an object (run stores a string as given, and the chat would read no space)");
   assert.equal(made[0].args.focus, true);
   assert.equal(herdr.shared("shprd.chat.composer").space, "T1", "the composer takes the keyboard");
   assert.equal(herdr.shared("shprd.chat.focus"), null, "no card unless an ask waits");
@@ -91,7 +92,11 @@ test("an ended task's tab closes when it is not shown, and once the person leave
 
   herdr.RUNS.length = 0;
   showTab("T1", "tab-t", { active: true });
-  assert.equal(activeTaskId(), "T1");
+  assert.equal(activeTaskId(STATE.tasks), "T1");
+  assert.equal(activeTaskId(null), null, "no board loaded: nothing is selected");
+  // An ordinary tab named like no task is never a task tab.
+  herdr.setSpaces([{ id: "sp1", active: true, tabs: [{ id: "tab-a", name: "Assistant", active: true }] }]);
+  assert.equal(activeTaskId(STATE.tasks), null);
   assert.deepEqual(sweepTaskTabs(landed), [], "the shown tab stays");
   showTab("T1", "tab-t", { active: false });
   assert.deepEqual(sweepTaskTabs(landed), ["T1"], "closed once left");
@@ -100,6 +105,7 @@ test("an ended task's tab closes when it is not shown, and once the person leave
   assert.deepEqual(sweepTaskTabs({ tasks: [{ id: "T1", status: "dropped", derived: { status: "done" } }] }), ["T1"], "dropped");
   herdr.RUNS.length = 0;
   herdr.setPanes([]);
+  herdr.setSpaces(structuredClone(SPACES));
   openTaskChat({ task: "T1", herdr: "sp2" });
   herdr.RUNS.length = 0;
   showTab("T1");
@@ -139,6 +145,10 @@ test("the tab wears the icon of the harness on the task: the worker's while work
 
   const working = structuredClone(STATE);
   assert.equal(iconOf(working).icon, "claude.svg");
+  // The chat pane reports a program of its own with no icon: it must not hide the harness's.
+  herdr.setPanes([{ pane: "p-tab-t", mod: "shprd-chat", tab: "tab-t", program: { name: "shprd-chat", icon: null } }]);
+  assert.equal(iconOf(working).icon, "claude.svg", "a program with no icon does not win");
+  showTab("T1");
   assert.equal(iconOf(working).label, "T1");
 
   const review = structuredClone(STATE);

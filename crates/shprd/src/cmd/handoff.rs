@@ -55,10 +55,16 @@ pub struct HandoffRequest {
 /// The attempt being handed over: the latest one, which must be Working, or
 /// Reported or Passed, which the hand-off reopens first.
 fn working_attempt(task: &Task) -> Result<&Attempt, CliError> {
-    if !matches!(
-        task.status,
-        TaskStatus::Working | TaskStatus::Reported | TaskStatus::Passed
-    ) {
+    // A stopped attempt whose worker was lost is Failed with no hand-in; a
+    // hand-off restarts it, worktree and commits kept.
+    let lost = task.status == TaskStatus::Failed
+        && task.latest_attempt().is_some_and(|attempt| attempt.stopped);
+    if !lost
+        && !matches!(
+            task.status,
+            TaskStatus::Working | TaskStatus::Reported | TaskStatus::Passed
+        )
+    {
         return Err(CliError::Invalid(anyhow!(
             "task {:?} is {:?}, not Working, Reported or Passed: only a task an agent is working on or has handed in can be handed off",
             task.id,
@@ -428,6 +434,7 @@ pub fn handoff(
         to_agent: to.agent.clone(),
         checkpoint: "<pending>".to_string(),
         reason: Some(req.reason.clone()),
+        to_model: to.model.clone(),
     };
     match &reopen {
         None => env.ctx.check(&handed_off)?,
@@ -629,6 +636,7 @@ pub fn handoff(
         to_agent: to.agent.clone(),
         checkpoint: checkpoint.clone(),
         reason: Some(req.reason.clone()),
+        to_model: to.model.clone(),
     };
     if let Some(reopen) = reopen
         && let Err(err) = env.ctx.commit(reopen)

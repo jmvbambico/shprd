@@ -239,14 +239,8 @@ pub(crate) fn changes_in(
         base,
         branch,
         merge_base,
-        protected: shprd_core::gate::protected_undeclared(
-            &files
-                .iter()
-                .map(|file| file.path.clone())
-                .collect::<Vec<_>>(),
-            &task.scope,
-            &shprd_core::ask::high_risk_globs_in(repo),
-        ),
+        // The engine's own reading, so the card and the land step agree.
+        protected: changed::protected_for_task(repo, folded, task),
         files,
     })
 }

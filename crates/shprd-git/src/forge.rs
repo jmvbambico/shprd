@@ -32,6 +32,15 @@ pub struct Pr {
     pub head: String,
 }
 
+/// Where a branch's newest pull request stands, open, merged or closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrLook {
+    /// The URL a human opens to read it.
+    pub url: String,
+    /// True while the forge still has it open.
+    pub open: bool,
+}
+
 /// What the forge says about a pull request right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrStatus {
@@ -93,6 +102,28 @@ pub trait Forge {
     /// Fails when the forge cannot be asked.
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError>;
 
+    /// The newest pull request whose head is `head`, open, merged or closed, or
+    /// `None` when there never was one (or the forge cannot say).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn newest(&self, _head: &str) -> Result<Option<PrLook>, ForgeError> {
+        Ok(None)
+    }
+
+    /// When the forge's rate limit resets, in seconds since the Unix epoch, for
+    /// a forge that can say. `None` when it does not know.
+    fn rate_limit_reset(&self) -> Option<u64> {
+        None
+    }
+
+    /// A line the forge wants the coordinator to hear, handed out once (a
+    /// spent rate limit, say). `None` when there is nothing new to say.
+    fn take_notice(&self) -> Option<String> {
+        None
+    }
+
     /// Opens a pull request from `head` into `base`, with `title` and the body
     /// read from `body_file`.
     ///
@@ -142,6 +173,39 @@ pub trait Forge {
     /// Fails when the forge cannot be asked.
     fn mergeable(&self, number: u64) -> Result<Option<bool>, ForgeError> {
         let _ = number;
+        Ok(None)
+    }
+
+    /// The names of pull request `number`'s checks that failed, in the order
+    /// the forge lists them. Empty when none failed or the forge does not say.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        let _ = number;
+        Ok(Vec::new())
+    }
+
+    /// The last lines of the log of pull request `number`'s failed check
+    /// `check`. Empty when the forge does not say.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
+        let _ = (number, check);
+        Ok(String::new())
+    }
+
+    /// The link to the run of pull request `number`'s failed check `check`.
+    /// `None` when the forge does not say.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        let _ = (number, check);
         Ok(None)
     }
 
@@ -204,6 +268,22 @@ impl GhForge {
         let user = user.trim();
         self.user = (!user.is_empty()).then(|| user.to_string());
         self
+    }
+
+    /// How many trailing log lines a failed check's finding carries.
+    const LOG_TAIL_LINES: usize = 40;
+
+    /// The run id in a check's link (`.../actions/runs/<id>/job/<id>`), if any.
+    fn run_id_from_link(link: &str) -> Option<String> {
+        let rest = link.split("/runs/").nth(1)?;
+        let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// The last `n` lines of `text`.
+    fn tail_lines(text: &str, n: usize) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
     }
 
     /// The same forge, running `program` instead of `gh`.
@@ -304,17 +384,74 @@ impl GhForge {
         Ok((approved, merged, head_sha))
     }
 
-    /// `gh pr checks <n>`, read as a verdict: 0 passed, 8 still running, any
-    /// other failure.
-    fn checks(&self, number: u64) -> Result<Option<bool>, ForgeError> {
+    /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
+    ///
+    /// `gh` exits nonzero when checks are pending (8) or failing (1), but
+    /// still prints one tab-separated row per check on stdout, so the rows are
+    /// kept and read whatever the exit code. A failed row is a failure even
+    /// when others are still pending.
+    fn checks(&self, number: u64) -> Result<(Option<bool>, Vec<String>), ForgeError> {
         let args = vec!["pr".to_string(), "checks".to_string(), number.to_string()];
         let output = self.exec(&args)?;
-        match output.status.code() {
-            Some(0) => Ok(Some(true)),
-            // 8 is `gh`'s "checks still pending": not a failure, no verdict.
-            Some(8) => Ok(None),
-            _ => Ok(Some(false)),
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_rate_limited(&stderr) {
+            // A spent rate limit exits 1 like a failing check, with no rows:
+            // read as a verdict it would fail every check on the board.
+            return Err(ForgeError::Failed {
+                args,
+                code: output.status.code(),
+                stderr: stderr.trim().to_string(),
+            });
         }
+        let failed = Self::failed_rows(&String::from_utf8_lossy(&output.stdout));
+        let verdict = match output.status.code() {
+            Some(0) => Some(true),
+            // 8 is `gh`'s "checks still pending": no verdict unless a row failed.
+            Some(8) if failed.is_empty() => None,
+            _ => Some(false),
+        };
+        Ok((verdict, failed))
+    }
+
+    /// The link of the check named `check` on pull request `number`.
+    fn check_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "checks".to_string(),
+            number.to_string(),
+            "--json".to_string(),
+            "name,link".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value: Value = self.parse(&text, "pr checks")?;
+        Ok(value.as_array().into_iter().flatten().find_map(|row| {
+            (row.get("name")?.as_str()? == check)
+                .then(|| row.get("link")?.as_str().map(str::to_string))?
+        }))
+    }
+
+    /// The names in the rows of `gh pr checks` output whose state is a failure.
+    fn failed_rows(stdout: &str) -> Vec<String> {
+        stdout
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.split('\t');
+                let name = cells.next()?.trim();
+                let state = cells.next()?.trim();
+                (!name.is_empty()
+                    && [
+                        "fail",
+                        "failure",
+                        "cancel",
+                        "cancelled",
+                        "error",
+                        "timed_out",
+                    ]
+                    .iter()
+                    .any(|bad| state.eq_ignore_ascii_case(bad)))
+                .then(|| name.to_string())
+            })
+            .collect()
     }
 
     /// Parses one JSON answer, naming what it was for.
@@ -349,6 +486,31 @@ impl GhForge {
 }
 
 impl Forge for GhForge {
+    fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "list".to_string(),
+            "--head".to_string(),
+            head.to_string(),
+            "--state".to_string(),
+            "all".to_string(),
+            "--limit".to_string(),
+            "1".to_string(),
+            "--json".to_string(),
+            "url,state".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value = self.parse(&text, "pr list")?;
+        let Some(found) = value.as_array().and_then(|rows| rows.first()) else {
+            return Ok(None);
+        };
+        let open = matches!(found.get("state"), Some(Value::String(state)) if state == "OPEN");
+        Ok(Some(PrLook {
+            url: self.text(found, "url")?,
+            open,
+        }))
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -420,7 +582,7 @@ impl Forge for GhForge {
         let (approved, merged, head_sha) = self.view(number)?;
         Ok(PrStatus {
             approved,
-            checks_passed: self.checks(number)?,
+            checks_passed: self.checks(number)?.0,
             merged,
             head_sha,
         })
@@ -444,15 +606,54 @@ impl Forge for GhForge {
             "view".to_string(),
             number.to_string(),
             "--json".to_string(),
-            "mergeable".to_string(),
+            "mergeable,mergeStateStatus".to_string(),
         ];
         let text = self.run(&args)?;
         let value: Value = self.parse(&text, "pr view mergeable")?;
+        let state = value.get("mergeStateStatus").and_then(Value::as_str);
         Ok(match value.get("mergeable").and_then(Value::as_str) {
             Some("CONFLICTING") => Some(false),
+            // A dirty merge state is a conflict even when `mergeable` lags.
+            _ if state == Some("DIRTY") => Some(false),
             Some("MERGEABLE") => Some(true),
             _ => None,
         })
+    }
+
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        Ok(self.checks(number)?.1)
+    }
+
+    fn rate_limit_reset(&self) -> Option<u64> {
+        // `gh api rate_limit` is free: it never counts against the limit.
+        let args = ["api", "rate_limit", "--jq"]
+            .map(String::from)
+            .into_iter()
+            .chain([String::from(
+                "[.resources[] | select(.remaining == 0) | .reset] | max // empty",
+            )])
+            .collect::<Vec<_>>();
+        self.run(&args).ok()?.trim().parse().ok()
+    }
+
+    fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
+        let Some(run_id) = self
+            .check_link(number, check)?
+            .and_then(|link| Self::run_id_from_link(&link))
+        else {
+            return Ok(String::new());
+        };
+        let args = vec![
+            "run".to_string(),
+            "view".to_string(),
+            run_id,
+            "--log-failed".to_string(),
+        ];
+        Ok(Self::tail_lines(&self.run(&args)?, Self::LOG_TAIL_LINES))
+    }
+
+    fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        self.check_link(number, check)
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
@@ -465,6 +666,11 @@ impl Forge for GhForge {
         ];
         self.run(&args).map(|_| ())
     }
+}
+
+/// Whether a forge client's complaint says GitHub's API rate limit is spent.
+pub fn is_rate_limited(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("rate limit")
 }
 
 /// A forge that records what it was asked and answers from a script.
@@ -502,6 +708,15 @@ struct FakeState {
     merge_silent: bool,
     /// The pull requests the forge reports as conflicting with their base.
     conflicting: BTreeSet<u64>,
+    /// The failed checks `failing_checks` lists per pull request, each with the
+    /// log tail `failure_log` answers.
+    failing: BTreeMap<u64, Vec<(String, String)>>,
+    /// What `newest` answers with, when the script sets one.
+    newest: Option<PrLook>,
+    /// A pull request a rival opens in the moment between `find_open` and
+    /// `create`: `create` then fails as the forge does ("already exists") and
+    /// the pull request is open from then on.
+    rival: Option<Pr>,
 }
 
 impl Default for FakeState {
@@ -515,6 +730,9 @@ impl Default for FakeState {
             merge_fails: false,
             merge_silent: false,
             conflicting: BTreeSet::new(),
+            failing: BTreeMap::new(),
+            newest: None,
+            rival: None,
         }
     }
 }
@@ -646,9 +864,26 @@ impl FakeForge {
         self.state.borrow_mut().statuses.insert(number, status);
     }
 
+    /// Scripts the failed checks of pull request `number`, as `(name, log tail)`.
+    pub fn set_failing(&self, number: u64, checks: Vec<(String, String)>) {
+        self.state.borrow_mut().failing.insert(number, checks);
+    }
+
     /// Scripts `pr` as the open pull request `find_open` answers with.
     pub fn add_open(&self, pr: Pr) {
         self.state.borrow_mut().open.push(pr);
+    }
+
+    /// Scripts the pull request `newest` answers with (an open, merged or
+    /// closed one).
+    pub fn set_newest(&self, look: PrLook) {
+        self.state.borrow_mut().newest = Some(look);
+    }
+
+    /// Scripts a rival that opens `pr` just before this forge's next `create`,
+    /// so that `create` fails with "already exists".
+    pub fn set_rival(&self, pr: Pr) {
+        self.state.borrow_mut().rival = Some(pr);
     }
 
     /// Records one call, in memory and in the journal when there is one.
@@ -669,6 +904,13 @@ impl Default for FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
+        // Not journaled: it is a look, and the landing's call sequence is the
+        // thing the tests read.
+        let _ = head;
+        Ok(self.state.borrow().newest.clone())
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         self.record(format!("find_open {head}"));
         let found = self
@@ -693,6 +935,14 @@ impl Forge for FakeForge {
             body_file.display()
         ));
         let mut state = self.state.borrow_mut();
+        if let Some(rival) = state.rival.take() {
+            state.open.push(rival);
+            return Err(ForgeError::Failed {
+                args: vec!["pr".to_string(), "create".to_string()],
+                code: Some(1),
+                stderr: format!("a pull request for branch {head:?} already exists"),
+            });
+        }
         let number = state.next_number;
         state.next_number += 1;
         let url = match &state.create_url {
@@ -740,6 +990,41 @@ impl Forge for FakeForge {
             .conflicting
             .contains(&number)
             .then_some(false))
+    }
+
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.record(format!("failing_checks {number}"));
+        Ok(self
+            .state
+            .borrow()
+            .failing
+            .get(&number)
+            .map(|rows| rows.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_default())
+    }
+
+    fn failure_log(&self, number: u64, check: &str) -> Result<String, ForgeError> {
+        self.record(format!("failure_log {number} {check}"));
+        Ok(self
+            .state
+            .borrow()
+            .failing
+            .get(&number)
+            .and_then(|rows| rows.iter().find(|(name, _)| name == check))
+            .map(|(_, log)| log.clone())
+            .unwrap_or_default())
+    }
+
+    fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
+        self.record(format!("failure_link {number} {check}"));
+        // The fake's run link is derived from the pull request and the check.
+        Ok(self
+            .state
+            .borrow()
+            .failing
+            .get(&number)
+            .is_some_and(|rows| rows.iter().any(|(name, _)| name == check))
+            .then(|| format!("https://example.invalid/actions/runs/{number}")))
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
@@ -815,7 +1100,7 @@ mod tests {
                   list) cat \"$dir/list.json\" ;;\n\
                   create) echo 'https://example.invalid/pull/8' ;;\n\
                   view) cat \"$dir/view.json\" ;;\n\
-                  checks) exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
+                  checks) cat \"$dir/checks.txt\" 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
                   edit|merge) exit 0 ;;\n\
                   *) echo 'unknown verb' >&2; exit 3 ;;\n\
                 esac\n";
@@ -1024,6 +1309,56 @@ mod tests {
             Some(false),
             "any other exit is a failure"
         );
+    }
+
+    const ROWS: &str = "build\tpass\t1m\thttps://x/1\nlint\tfail\t2s\thttps://x/2\ntest\tpending\t0\thttps://x/3\n";
+
+    #[test]
+    fn failing_check_names_survive_a_nonzero_exit() {
+        for code in ["1", "8"] {
+            let script = Script::new(code);
+            script.write("checks.txt", ROWS);
+            let forge = match script.forge() {
+                Ok(forge) => forge,
+                Err(err) => panic!("forge: {err}"),
+            };
+            assert_eq!(forge.failing_checks(7).ok(), Some(vec!["lint".to_string()]));
+            assert_eq!(status_of(&script).checks_passed, Some(false), "exit {code}");
+        }
+    }
+
+    #[test]
+    fn pending_rows_without_a_failure_are_no_verdict_and_pass_has_no_failures() {
+        let pending = Script::new("8");
+        pending.write("checks.txt", "build\tpending\t0\thttps://x/1\n");
+        assert_eq!(status_of(&pending).checks_passed, None);
+        let pass = Script::new("0");
+        pass.write("checks.txt", "build\tpass\t1m\thttps://x/1\n");
+        assert_eq!(status_of(&pass).checks_passed, Some(true));
+        assert_eq!(
+            pass.forge().and_then(|f| f.failing_checks(7)).ok(),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn mergeable_reads_conflict_clean_and_unknown() {
+        let cases = [
+            ("CONFLICTING", "DIRTY", Some(false)),
+            ("UNKNOWN", "DIRTY", Some(false)),
+            ("MERGEABLE", "CLEAN", Some(true)),
+            ("UNKNOWN", "UNKNOWN", None),
+        ];
+        for (mergeable, state, want) in cases {
+            let script = Script::new("0");
+            script.write(
+                "view.json",
+                &format!("{{\"mergeable\":\"{mergeable}\",\"mergeStateStatus\":\"{state}\"}}"),
+            );
+            let got = script.forge().and_then(|f| f.mergeable(7));
+            assert_eq!(got.ok(), Some(want), "{mergeable}/{state}");
+            assert!(script.calls().contains("mergeable,mergeStateStatus"));
+        }
     }
 
     #[test]

@@ -105,6 +105,29 @@ pub enum Action {
         /// The folder holding them.
         dir: PathBuf,
     },
+    /// Remove a worktree of a past run, found on disk under the worktree root.
+    ///
+    /// Only a worktree with no uncommitted tracked change is planned this way;
+    /// the branch and its archive refs are never touched.
+    RemovePastWorktree {
+        /// The worktree.
+        path: PathBuf,
+    },
+    /// A past run's worktree holding an uncommitted tracked change: listed, never
+    /// removed.
+    KeepDirtyWorktree {
+        /// The worktree.
+        path: PathBuf,
+    },
+    /// Remove the `target/` build output of a task whose attempt has handed in.
+    RemoveBuildOutput {
+        /// The task.
+        task: TaskId,
+        /// The `target` directory.
+        path: PathBuf,
+        /// Its size in bytes when it was planned.
+        bytes: u64,
+    },
 }
 
 impl Action {
@@ -126,6 +149,22 @@ impl Action {
             Self::DeleteRemoteBranch { branch } => format!("delete remote branch {branch}"),
             Self::ArchiveReviewPackets { run, dir, .. } => {
                 format!("archive review packets {run}: {}", dir.display())
+            }
+            Self::RemovePastWorktree { path } => {
+                format!("remove past-run worktree: {}", path.display())
+            }
+            Self::KeepDirtyWorktree { path } => {
+                format!(
+                    "keep past-run worktree (uncommitted change): {}",
+                    path.display()
+                )
+            }
+            Self::RemoveBuildOutput { task, path, bytes } => {
+                format!(
+                    "remove build output {task}: {} ({})",
+                    path.display(),
+                    human_size(*bytes)
+                )
             }
         }
     }
@@ -190,6 +229,11 @@ impl Action {
                 name: dir.display().to_string(),
                 task: None,
             }],
+            // Not in the ledger: a past run's worktree, and a build directory,
+            // are found on disk, and a cleanup they leave no record of is fine.
+            Self::RemovePastWorktree { .. }
+            | Self::KeepDirtyWorktree { .. }
+            | Self::RemoveBuildOutput { .. } => Vec::new(),
         }
     }
 
@@ -202,8 +246,12 @@ impl Action {
             Self::ArchiveRef { task, .. }
             | Self::RemoveWorktree { task, .. }
             | Self::DeleteBranch { task, .. }
-            | Self::ExpireArchive { task, .. } => Some(task),
-            Self::DeleteRemoteBranch { .. } | Self::ArchiveReviewPackets { .. } => None,
+            | Self::ExpireArchive { task, .. }
+            | Self::RemoveBuildOutput { task, .. } => Some(task),
+            Self::DeleteRemoteBranch { .. }
+            | Self::ArchiveReviewPackets { .. }
+            | Self::RemovePastWorktree { .. }
+            | Self::KeepDirtyWorktree { .. } => None,
         }
     }
 }
@@ -476,6 +524,32 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                         .map_err(|err| err.to_string())
                 }
             }
+            Action::RemovePastWorktree { path } => {
+                // Not forced past tracked changes: a worktree that became dirty
+                // since the scan is refused. Untracked files and build output
+                // are spent, so the removal itself is forced.
+                match tracked_dirty(path) {
+                    Ok(false) => worktree::remove_worktree_only(repo, layout, path, true)
+                        .map(|()| action.events())
+                        .map_err(|err| err.to_string()),
+                    Ok(true) => Err(format!("{}: has uncommitted changes", path.display())),
+                    Err(err) => Err(err),
+                }
+            }
+            Action::KeepDirtyWorktree { .. } => Ok(Vec::new()),
+            Action::RemoveBuildOutput { path, .. } => {
+                if !worktree::inside_root(&layout.root, path)
+                    || path.file_name().and_then(|part| part.to_str()) != Some("target")
+                {
+                    Err(format!("{}: not a build output folder", path.display()))
+                } else {
+                    match std::fs::remove_dir_all(path) {
+                        Ok(()) => Ok(Vec::new()),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                        Err(err) => Err(format!("{}: could not be removed: {err}", path.display())),
+                    }
+                }
+            }
             Action::ExpireArchive { ref_name, .. } => archive::expire(repo, ref_name)
                 .map(|()| action.events())
                 .map_err(|err| err.to_string()),
@@ -498,6 +572,151 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
         });
     }
     outcomes
+}
+
+/// Finds what the ledger cannot: worktrees of runs that are not the current
+/// one, and build output of tasks whose attempt has handed in.
+///
+/// Reads the disk and git, so it is not part of the pure [`plan`]. Past-run
+/// worktrees are the ones `git worktree list` reports under
+/// `<root>/<repo_name>/<run>/` where `<run>` is not the current run; one with an
+/// uncommitted tracked change is listed as [`Action::KeepDirtyWorktree`] and
+/// never removed. A handed-in task (reported, passed or landed) of the current
+/// run has its `target/` removed; a retry rebuilds it.
+pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> Vec<Action> {
+    let Some(run) = &state.run else {
+        return Vec::new();
+    };
+    let base = layout.root.join(repo_name);
+    // Git reports resolved paths (`/private/var`), the layout may not.
+    let resolved_base = worktree::resolve(&base);
+    let mut actions = Vec::new();
+    let mut past: Vec<PathBuf> = Vec::new();
+    let mut current: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(listing) = Git::new(repo).run(&["worktree", "list", "--porcelain"]) {
+        for line in listing.lines() {
+            let Some(path) = line.strip_prefix("worktree ") else {
+                continue;
+            };
+            let full = worktree::resolve(Path::new(path));
+            let Ok(rest) = full.strip_prefix(&resolved_base) else {
+                continue;
+            };
+            let rest = rest.to_path_buf();
+            let path = base.join(&rest);
+            let mut parts = rest.components();
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let second = parts.next();
+            if !worktree::inside_root(&layout.root, &path) {
+                continue;
+            }
+            if first.as_os_str().to_str() == Some(run.run_id.as_str()) {
+                // A task worktree of the current run: its build output may go.
+                if let Some(task) = second.and_then(|part| part.as_os_str().to_str()) {
+                    current.push((task.to_string(), path));
+                }
+                continue;
+            }
+            past.push(path);
+        }
+    }
+    past.sort();
+    for path in &past {
+        match tracked_dirty(path) {
+            Ok(false) => actions.push(Action::RemovePastWorktree { path: path.clone() }),
+            _ => actions.push(Action::KeepDirtyWorktree { path: path.clone() }),
+        }
+    }
+    for ((kind, name), record) in &state.resources {
+        if let (ResourceKind::Worktree, ResourceStatus::Live, Some(task)) =
+            (kind, &record.status, &record.task)
+        {
+            let path = PathBuf::from(name);
+            if worktree::inside_root(&layout.root, &path)
+                && !current.iter().any(|(_, known)| *known == path)
+            {
+                current.push((task.clone(), path));
+            }
+        }
+    }
+    for (task, path) in current {
+        let handed_in = state.tasks.get(&task).is_some_and(|entry| {
+            matches!(
+                entry.status,
+                TaskStatus::Reported | TaskStatus::Passed | TaskStatus::Integrated
+            )
+        });
+        if !handed_in || past.contains(&path) {
+            continue;
+        }
+        let target = path.join("target");
+        let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir());
+        if is_dir {
+            actions.push(Action::RemoveBuildOutput {
+                task,
+                bytes: dir_size(&target),
+                path: target,
+            });
+        }
+    }
+    actions
+}
+
+/// Total bytes freed by the build output removals in `outcomes` that succeeded.
+pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.result.is_ok())
+        .filter_map(|outcome| match &outcome.action {
+            Action::RemoveBuildOutput { bytes, .. } => Some(*bytes),
+            _ => None,
+        })
+        .sum()
+}
+
+/// True when the worktree at `path` has an uncommitted change to a tracked file.
+/// A folder that is gone has none.
+fn tracked_dirty(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    Git::new(path)
+        .run(&["status", "--porcelain", "--untracked-files=no"])
+        .map(|out| !out.is_empty())
+        .map_err(|err| err.to_string())
+}
+
+/// The size of a folder tree in bytes, never following a link.
+pub fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
+            Ok(_) => entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// A byte count as `1.5 GB`.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// The task a resource event records, or `None` for a run-level resource.

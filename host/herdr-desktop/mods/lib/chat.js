@@ -585,6 +585,36 @@ export function chatLabel(pane) {
   return pane ? String(pane).split("/").pop() : "";
 }
 
+/** The labels shprd puts on an agent's terminal: its task, and what it is for (`worker`, `reviewer`). */
+export const TASK_LABEL = "shprd.task";
+export const ROLE_LABEL = "shprd.role";
+
+/**
+ * The task a tab is the tab of, or null: the tab is named for a task (`openTaskChat`) and an
+ * agent terminal carries that task (`shprd.task`). Panes carry no props in the app's list, so
+ * the tab's name and the terminals' labels are what a header can read.
+ */
+export function taskOfTab(tabId, spaces = [], terminals = []) {
+  for (const space of spaces ?? []) {
+    const tab = (space?.tabs ?? []).find((entry) => entry?.id === tabId);
+    if (!tab) continue;
+    const name = String(tab.name ?? "").trim();
+    if (name === "" || /(^|\/)shprd-coordinator(-|$)/.test(String(tab.id))) return null;
+    return (terminals ?? []).some((term) => term?.labels?.[TASK_LABEL] === name) ? name : null;
+  }
+  return null;
+}
+
+/**
+ * The live agent terminal of a task: the reviewer's while one runs, else the worker's.
+ * Null when none is running.
+ */
+export function taskTerminal(task, terminals = []) {
+  const mine = (terminals ?? []).filter((term) => term?.labels?.[TASK_LABEL] === task && term?.state === "live");
+  const reviewer = mine.find((term) => term?.labels?.[ROLE_LABEL] === "reviewer");
+  return (reviewer ?? mine[0])?.address ?? null;
+}
+
 /** The live agent a chat pane shows: the terminal parked behind it. */
 export function agentOf(chat, terminals = []) {
   const wanted = chatLabel(chat);
@@ -604,14 +634,18 @@ export function agentOf(chat, terminals = []) {
  */
 export function paneChat({ pane, terminals = [], spaces = [] } = {}) {
   const chatMode = pane?.mod === CHAT_MOD;
-  // A chat pane's own props name its space first: a pane showing a task inside the
-  // coordinator's tab is that task's chat, not the coordinator's.
+  // A task's tab is named for the task and its agent's terminal carries it (`taskOfTab`):
+  // the task's chat, never the coordinator's, whatever space the tab sits in. A pane's own
+  // props name the space when the app gives them (a task shown inside the coordinator's tab).
+  const tabTask = taskOfTab(pane?.tab, spaces, terminals);
   const own = chatMode && pane?.props?.space ? String(pane.props.space) : null;
-  const space = own ?? spaceOfTab(pane?.tab, spaces);
+  const space = own ?? tabTask ?? spaceOfTab(pane?.tab, spaces);
   if (chatMode) {
-    const agent = agentOf(pane?.pane, terminals);
-    // `chatOnly`: no agent is parked behind this pane, so closing it must not end anyone.
-    return { chatMode, agent, space, canSwitch: agent !== null, chatOnly: agent === null };
+    const parked = agentOf(pane?.pane, terminals);
+    // A task's chat can switch to its agent's terminal even when nothing is parked behind it
+    // (the worker has no pane of its own): `taskTab`, and closing it must not end the agent.
+    const agent = parked ?? (tabTask ? taskTerminal(tabTask, terminals) : null);
+    return { chatMode, agent, space, canSwitch: agent !== null, chatOnly: parked === null, taskTab: tabTask !== null };
   }
   const agent = pane?.terminal ?? null;
   const reports = pane?.status !== null && pane?.status !== undefined;

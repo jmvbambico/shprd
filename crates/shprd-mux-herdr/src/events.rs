@@ -1,20 +1,25 @@
-//! Events, by polling `herdr api snapshot` and diffing it.
+//! Events: herdr's socket `events.subscribe` when the probe says the server
+//! answers it, and `herdr api snapshot` polling plus a diff otherwise.
 //!
-//! herdr 0.9.5 does have an event stream — `events.subscribe` and `events.wait`
-//! exist in the socket API — but the CLI exposes no way to call them: `herdr
-//! api` offers only `snapshot` and `schema`. So this adapter polls the snapshot
-//! on a short interval and reports what changed between two polls: an agent
-//! whose status word changed, and a pane that disappeared.
+//! The stream path connects to the TUI socket, subscribes to pane exits and,
+//! per pane in the current snapshot, agent status changes, and turns what
+//! arrives into [`MuxEvent`]s. A missing socket, a server the probe did not
+//! see answering `events.subscribe`, or a stream that fails before it is
+//! acknowledged falls back to the poll path, which reports what changed between
+//! two snapshots: an agent whose status word changed, and a pane that
+//! disappeared. Agent output is not part of either path: it stays on
+//! `pane.read` polling.
 //!
-//! The consequence is documented on [`shprd_mux::Capabilities::resumable_events`]
-//! (which this adapter answers `false`): a state that changed and changed back
-//! between two polls is never seen, and nothing produced before the first call
-//! is replayed. The orchestrator treats events as hints and still polls state
-//! before it acts, so this is a degradation, not a correctness hole.
+//! Either way events are hints (see
+//! [`shprd_mux::Capabilities::resumable_events`], `false` here): a stream
+//! lives for one wait, so events between two waits are lost, and the
+//! orchestrator still polls state before it acts.
 
 use serde_json::Value;
 use shprd_mux::{MuxError, MuxEvent, PaneId, Result};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::net::UnixStream;
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
@@ -24,6 +29,77 @@ use crate::panes::map_status;
 /// How long to wait between two snapshots while [`crate::HerdrMux::poll_events`]
 /// waits for something to happen.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often a live stream re-reads the pane list, to subscribe to panes that
+/// were created after the stream started.
+const PANE_REFRESH: Duration = Duration::from_secs(1);
+
+/// How long a write to the event socket may take.
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What one line from the event stream means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamLine {
+    /// The reply to `events.subscribe`: the stream is live.
+    Acknowledged,
+    /// An event this adapter reports.
+    Event(MuxEvent),
+    /// Something this adapter does not report (a tab focused, ...).
+    Ignored,
+}
+
+/// Read one line of the `events.subscribe` stream.
+///
+/// Errors when the line is an error reply (the subscribe was refused) or not
+/// JSON at all.
+pub(crate) fn parse_stream_line(line: &str) -> Result<StreamLine> {
+    let value: Value = serde_json::from_str(line.trim())
+        .map_err(|error| MuxError::command("read event", format!("not JSON: {error}")))?;
+    if let Some(error) = value.get("error") {
+        let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+        return Err(MuxError::command("subscribe to events", message));
+    }
+    if value.get("result").is_some() {
+        return Ok(StreamLine::Acknowledged);
+    }
+    let kind = value.get("event").and_then(Value::as_str).unwrap_or("");
+    let data = value.get("data").unwrap_or(&Value::Null);
+    let pane = data.get("pane_id").and_then(Value::as_str);
+    Ok(match (kind, pane) {
+        ("pane_agent_status_changed", Some(pane)) => {
+            match data.get("agent_status").and_then(Value::as_str) {
+                Some(status) => StreamLine::Event(MuxEvent::AgentState {
+                    pane: PaneId::new(pane),
+                    state: map_status(status),
+                }),
+                None => StreamLine::Ignored,
+            }
+        }
+        ("pane_exited" | "pane_closed", Some(pane)) => StreamLine::Event(MuxEvent::PaneExited {
+            pane: PaneId::new(pane),
+        }),
+        _ => StreamLine::Ignored,
+    })
+}
+
+/// The `events.subscribe` request for `panes`.
+pub(crate) fn subscribe_request(panes: &[String]) -> String {
+    let mut subscriptions = vec![
+        serde_json::json!({"type": "pane.exited"}),
+        serde_json::json!({"type": "pane.closed"}),
+    ];
+    subscriptions.extend(
+        panes
+            .iter()
+            .map(|pane| serde_json::json!({"type": "pane.agent_status_changed", "pane_id": pane})),
+    );
+    let request = serde_json::json!({
+        "id": "shprd:events",
+        "method": "events.subscribe",
+        "params": {"subscriptions": subscriptions},
+    });
+    format!("{request}\n")
+}
 
 /// The part of a snapshot this adapter remembers: each pane's reported status.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,6 +165,15 @@ impl HerdrMux {
         Snapshot::from_result(&result)
     }
 
+    /// Pretend the probe saw this server (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_detected_for_test(&self, probe: crate::Probe) {
+        match self.probed.lock() {
+            Ok(mut slot) => *slot = Some(probe),
+            Err(poisoned) => *poisoned.into_inner() = Some(probe),
+        }
+    }
+
     /// The remembered snapshot, recovering from a poisoned lock instead of
     /// panicking: a previous caller's panic must not stop the event pump.
     fn seen(&self) -> MutexGuard<'_, Option<Snapshot>> {
@@ -104,6 +189,89 @@ impl HerdrMux {
     /// "the state of every pane at startup" is not a change; it still waits out
     /// the timeout so the caller's contract ("wait up to `timeout`") holds.
     pub(crate) fn poll_events(&self, timeout: Duration) -> Result<Vec<MuxEvent>> {
+        if self.detected().is_some_and(|probe| probe.events_subscribe)
+            && let Some(events) = self.stream_events(timeout)
+        {
+            return Ok(events);
+        }
+        self.poll_snapshots(timeout)
+    }
+
+    /// Wait up to `timeout` on the socket stream. `None` means the stream was
+    /// not usable (no socket, refused, closed before it was acknowledged) and
+    /// the caller should poll instead.
+    fn stream_events(&self, timeout: Duration) -> Option<Vec<MuxEvent>> {
+        let path = self.socket_path().ok()?;
+        let baseline = self.snapshot().ok()?;
+        let panes: Vec<String> = baseline.panes.keys().cloned().collect();
+        let mut stream = UnixStream::connect(path).ok()?;
+        stream.set_write_timeout(Some(STREAM_IO_TIMEOUT)).ok()?;
+        stream
+            .write_all(subscribe_request(&panes).as_bytes())
+            .ok()?;
+        let deadline = Instant::now() + timeout;
+        let mut reader = BufReader::new(stream);
+        let mut acknowledged = false;
+        let mut events = Vec::new();
+        let mut line = String::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // After the first event, only drain what already arrived; before
+            // it, wake now and then to look for panes the stream has no
+            // subscription for.
+            let wait = if events.is_empty() {
+                remaining.min(PANE_REFRESH)
+            } else {
+                remaining.min(Duration::from_millis(20))
+            };
+            if wait.is_zero() {
+                break;
+            }
+            reader.get_ref().set_read_timeout(Some(wait)).ok()?;
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => match parse_stream_line(&line) {
+                    Ok(StreamLine::Acknowledged) => acknowledged = true,
+                    Ok(StreamLine::Event(event)) if acknowledged => events.push(event),
+                    Ok(_) => {}
+                    Err(_) if !acknowledged => return None,
+                    Err(_) => {}
+                },
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    if !events.is_empty() || !acknowledged {
+                        break;
+                    }
+                    // A pane created after the subscription has no status
+                    // subscription: report it like the poll path does and
+                    // end the wait, so the next wait subscribes to it too.
+                    if let Ok(current) = self.snapshot() {
+                        let fresh: Vec<MuxEvent> = current
+                            .changes_from(&baseline)
+                            .into_iter()
+                            .filter(|event| match event {
+                                MuxEvent::AgentState { pane, .. } => {
+                                    !baseline.panes.contains_key(pane.as_str())
+                                }
+                                _ => false,
+                            })
+                            .collect();
+                        if !fresh.is_empty() {
+                            events = fresh;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (acknowledged || !events.is_empty()).then_some(events)
+    }
+
+    /// Poll snapshots until something changed or `timeout` expires.
+    fn poll_snapshots(&self, timeout: Duration) -> Result<Vec<MuxEvent>> {
         let started = Instant::now();
         loop {
             let current = self.snapshot()?;
@@ -135,6 +303,7 @@ mod tests {
 
     use super::*;
     use shprd_mux::AgentState;
+    use std::io::{BufRead, BufReader, Write};
 
     const SNAPSHOT: &str = include_str!("../tests/fixtures/snapshot.json");
 
@@ -199,6 +368,158 @@ mod tests {
                 state: AgentState::Working,
             }]
         );
+    }
+
+    #[test]
+    fn stream_lines_become_events() {
+        let status = r#"{"event":"pane_agent_status_changed","data":{"pane_id":"w1:p1","workspace_id":"w1","agent_status":"idle"}}"#;
+        assert_eq!(
+            parse_stream_line(status).unwrap(),
+            StreamLine::Event(MuxEvent::AgentState {
+                pane: PaneId::new("w1:p1"),
+                state: AgentState::Idle,
+            })
+        );
+        let closed = r#"{"event":"pane_closed","data":{"pane_id":"w1:p2","workspace_id":"w1"}}"#;
+        assert_eq!(
+            parse_stream_line(closed).unwrap(),
+            StreamLine::Event(MuxEvent::PaneExited {
+                pane: PaneId::new("w1:p2")
+            })
+        );
+        assert_eq!(
+            parse_stream_line(r#"{"id":"x","result":{"type":"subscription_started"}}"#).unwrap(),
+            StreamLine::Acknowledged
+        );
+        assert_eq!(
+            parse_stream_line(r#"{"event":"tab_focused","data":{}}"#).unwrap(),
+            StreamLine::Ignored
+        );
+        assert!(parse_stream_line(r#"{"error":{"code":"x","message":"no"}}"#).is_err());
+        assert!(parse_stream_line("nope").is_err());
+    }
+
+    /// A fake herdr: `api snapshot` prints the fixture; a fake socket serves
+    /// `lines` after the subscribe request (when `subscribes`).
+    struct Fake {
+        dir: tempfile::TempDir,
+        mux: HerdrMux,
+        seen_request: std::sync::mpsc::Receiver<String>,
+    }
+
+    fn fake(lines: &'static [&'static str]) -> Fake {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("snapshot.json");
+        std::fs::write(&fixture, SNAPSHOT).unwrap();
+        let bin = dir.path().join("herdr");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", fixture.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (tx, seen_request) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                if reader.read_line(&mut request).is_err() {
+                    continue;
+                }
+                let _ = tx.send(request);
+                let mut stream = stream;
+                for line in lines {
+                    let _ = writeln!(stream, "{line}");
+                }
+                // Hold the stream open like herdr does.
+                std::thread::sleep(Duration::from_secs(4));
+            }
+        });
+        let mux = HerdrMux::with_bin(&bin).with_environment(&socket, dir.path());
+        Fake {
+            dir,
+            mux,
+            seen_request,
+        }
+    }
+
+    fn detected(events_subscribe: bool) -> crate::Probe {
+        crate::Probe {
+            version: "0.9.5".into(),
+            protocol: 22,
+            events_subscribe,
+            events_wait: events_subscribe,
+        }
+    }
+
+    const ACK: &str = r#"{"id":"shprd:events","result":{"type":"subscription_started"}}"#;
+    const EVENT: &str = r#"{"event":"pane_agent_status_changed","data":{"pane_id":"w1:p1","workspace_id":"w1","agent_status":"blocked"}}"#;
+
+    #[test]
+    fn with_events_subscribe_the_socket_stream_is_used() {
+        let fake = fake(&[ACK, EVENT]);
+        fake.mux.set_detected_for_test(detected(true));
+        let events = fake.mux.poll_events(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            events,
+            vec![MuxEvent::AgentState {
+                pane: PaneId::new("w1:p1"),
+                state: AgentState::Blocked,
+            }]
+        );
+        let request = fake.seen_request.try_recv().unwrap();
+        assert!(request.contains("events.subscribe"));
+        assert!(request.contains("pane.agent_status_changed"));
+        drop(fake.dir);
+    }
+
+    #[test]
+    fn without_events_subscribe_it_polls_snapshots_and_never_touches_the_socket() {
+        let fake = fake(&[ACK, EVENT]);
+        fake.mux.set_detected_for_test(detected(false));
+        // The fake herdr always prints the same snapshot: nothing changes.
+        let events = fake.mux.poll_events(Duration::from_millis(300)).unwrap();
+        assert!(events.is_empty());
+        assert!(fake.seen_request.try_recv().is_err());
+        assert!(fake.mux.seen().is_some(), "the poll path took a baseline");
+    }
+
+    #[test]
+    fn a_pane_created_during_a_wait_is_reported_so_it_gets_subscribed() {
+        let fake = fake(&[ACK]);
+        fake.mux.set_detected_for_test(detected(true));
+        let fixture = fake.dir.path().join("snapshot.json");
+        let mut value: Value = serde_json::from_str(SNAPSHOT).unwrap();
+        let panes = value["result"]["snapshot"]["panes"].as_array_mut().unwrap();
+        let mut added = panes[0].clone();
+        added["pane_id"] = Value::String("w9:p9".into());
+        added["agent_status"] = Value::String("working".into());
+        panes.push(added);
+        let changed = value.to_string();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2000));
+            std::fs::write(fixture, changed).unwrap();
+        });
+        let events = fake.mux.poll_events(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            events,
+            vec![MuxEvent::AgentState {
+                pane: PaneId::new("w9:p9"),
+                state: AgentState::Working,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_missing_socket_falls_back_to_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake(&[]);
+        let mux = HerdrMux::with_bin(fake.mux.bin())
+            .with_environment(dir.path().join("none.sock"), dir.path());
+        mux.set_detected_for_test(detected(true));
+        let events = mux.poll_events(Duration::from_millis(300)).unwrap();
+        assert!(events.is_empty());
+        assert!(mux.seen().is_some(), "the poll path took a baseline");
     }
 
     #[test]

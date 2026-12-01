@@ -105,14 +105,27 @@ export function integrationRow(state) {
   const pr = state?.integration_pr;
   if (!pr) return null;
   const n = Number(pr.landed ?? 0);
+  // The commit the pull request was checked clean and green at, when the service
+  // knows it: the person sees which head the "needs you" verdict is about.
+  const head = typeof pr.head === "string" && pr.head ? pr.head.slice(0, 7) : "";
+  const reason = `${n} ${n === 1 ? "task" : "tasks"} landed${head ? `, checked at ${head}` : ""}`;
   return {
     id: "PR",
-    title: `Review the pull request into ${pr.base}`,
+    title: `Review the pull request from ${pr.branch} into ${pr.base}`,
+    url: typeof pr.url === "string" ? pr.url : "",
     status: "integration_pr",
     synthetic: "integration_pr",
-    derived: { status: "needs_you", need: "attention", reason: `${n} ${n === 1 ? "task" : "tasks"} landed on ${pr.branch}`, for_you: true },
+    derived: { status: "needs_you", need: "attention", reason, for_you: true },
     added_at_ms: Number.MAX_SAFE_INTEGER,
   };
+}
+
+/**
+ * Where a click on the integration pull request's row goes: the forge URL, or
+ * null when there is none (it then opens nothing, never an empty task thread).
+ */
+export function integrationUrl(row) {
+  return row?.synthetic === "integration_pr" && typeof row.url === "string" && row.url.startsWith("http") ? row.url : null;
 }
 
 /** The counts a badge or the status bar shows, over the live tasks. */
@@ -216,8 +229,31 @@ export function newestFirst(a, b) {
 /** Done rows a group shows before "Show N more" (Shepherdr `DONE_SHOWN`). */
 export const DONE_SHOWN = 5;
 
-/** The words a filter chip may name, besides "all". */
-export const FILTER_PRIMARY = ["needs_you", "working", "ready"];
+/** The filter row, in order: `all`, then the five buckets every task falls under exactly one of. */
+export const FILTERS = [
+  { key: "all", word: "All" },
+  { key: "decision", word: "Needs decision" },
+  { key: "working", word: "Working" },
+  { key: "merging", word: "Merging" },
+  { key: "queued", word: "Queued" },
+  { key: "done", word: "Done" },
+];
+
+/**
+ * The filter bucket one task falls under:
+ * - needs_you (including a failure waiting on the coordinator) and ready -> `decision`,
+ *   except a ready task the engine is landing now (a pending "Merging…") -> `merging`;
+ * - working -> `working`; merging -> `merging`;
+ * - queued, scheduled, to do (and any word this build does not know) -> `queued`;
+ * - done -> `done`.
+ */
+export function taskBucket(task) {
+  const word = task?.derived?.status;
+  if (word === "ready") return /^merg/i.test(task?.pending?.label ?? "") ? "merging" : "decision";
+  if (word === "needs_you") return "decision";
+  if (word === "working" || word === "merging" || word === "done") return word;
+  return "queued";
+}
 
 /**
  * Whether every word of `query` is somewhere in one of `fields`.
@@ -255,17 +291,17 @@ export function etaMinutes(task) {
 }
 
 /**
- * The filter row's chips over the live tasks: `{key, word, count}` for each word
- * a task is in, split into the chips drawn (Needs you, Working, Ready, when they
- * have rows) and the ones that go under "More".
+ * The filter row's chips over the live tasks: `{key, word, count}` for All and
+ * the five buckets (see [`taskBucket`]), always all six; `count` is 0 for All.
  */
 export function filterChips(state) {
-  const rows = statusCounts(state);
-  const chip = (r) => ({ key: r.status, word: r.word, count: r.count });
-  return {
-    primary: FILTER_PRIMARY.map((k) => rows.find((r) => r.status === k)).filter(Boolean).map(chip),
-    more: rows.filter((r) => !FILTER_PRIMARY.includes(r.status)).map(chip),
-  };
+  const tally = new Map();
+  for (const task of state?.tasks ?? []) {
+    if (!isLive(task)) continue;
+    const key = taskBucket(task);
+    tally.set(key, (tally.get(key) ?? 0) + 1);
+  }
+  return FILTERS.map((f) => ({ key: f.key, word: f.word, count: f.key === "all" ? 0 : (tally.get(f.key) ?? 0) }));
 }
 
 /** The ways the Tasks list can be grouped (the header's Group by menu). */
@@ -293,7 +329,7 @@ export function groupMode(value) {
  *   Old leftovers (see [`staleIds`]) leave every grouping for one folded "Older"
  *   group at the bottom (`stale: true`, `ids`: what a "Clear old tasks" drops),
  *   open with `olderOpen`; inside a word the newest task is on top.
- * - a status word: that word's tasks, flat, under no heading.
+ * - a filter key (see [`FILTERS`]): that bucket's tasks, flat, under no heading.
  * - a query: every finding, Done included, all shown, headings not folding.
  *
  * `shut` is the set of folded heading keys. A group is
@@ -339,9 +375,10 @@ export function listView(
       ...extra,
     };
   };
-  if (filter !== "all" && STATUS[filter]) {
-    const tasks = live.filter((t) => word(t) === filter);
-    return { groups: tasks.length === 0 ? [] : [make(`flat-${filter}`, STATUS[filter].word, tasks, { flat: true })], doneLine: null };
+  const chip = FILTERS.find((f) => f.key === filter);
+  if (filter !== "all" && chip) {
+    const tasks = byRank(live.filter((t) => taskBucket(t) === filter));
+    return { groups: tasks.length === 0 ? [] : [make(`flat-${filter}`, chip.word, tasks, { flat: true })], doneLine: null };
   }
   const groups = [];
   // Old leftovers (stale open tasks and what waits on them) leave the groups and
@@ -639,6 +676,8 @@ function cardActions(task, state) {
   const card = newestDecision(state, task.id);
   const primary = CARD_ACTS[(card?.actions ?? [])[0]];
   if (!primary) return null;
+  // The card's Review, on a task waiting on the person, is the Accept button.
+  if (primary.id === "review") return [{ ...primary, label: "Accept" }, drop];
   return primary.id === "drop" ? [drop] : [{ ...primary }, drop];
 }
 
@@ -678,7 +717,10 @@ export function rowActions(task, state = null) {
     return [{ id: "retry_review", label: "Retry review", action: "task.review_again" }, ...drop];
   }
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
-    return [{ id: "review", label: "Review", action: null }, ...(word === "needs_you" ? drop : [])];
+    // A task that waits on the person's approval reads Accept: the button opens the same
+    // accept card, which is where Accept lands it. Other ready rows keep Review.
+    const label = word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
+    return [{ id: "review", label, action: null }, ...(word === "needs_you" ? drop : [])];
   }
   if (handedIn) return [];
   if (status === "queued" && (word === "to_do" || word === "scheduled")) {

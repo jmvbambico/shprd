@@ -1,0 +1,28 @@
+[package]
+name = "shprd-tui"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "shprd-tui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shprd-api = { path = "../shprd-api" }
+thiserror.workspace = true
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

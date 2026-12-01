@@ -38,6 +38,7 @@ crates/
   shprd-mux-hc/     Herdr desktop through herdr-core (`hc`)
   shprd-remote/     the web login, sessions, gate and tunnels (M11)
   shprd-server/     the service: HTTP + WebSocket API, auth, event hub, tick loop
+  shprd-api/        the API types every client reads: DTOs, actions, ts-rs bindings (M12)
   shprd/            the binary: clap CLI, wiring
 data/
   harness/*.toml    one file per agent CLI
@@ -227,9 +228,10 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
   (Cloudflare, ngrok, tunnl.gg, Tailscale) with a password login, and the
   engine's guarantees (ledger, engine-recorded review, integration gate).
 - **Herdr desktop first, then the terminal hosts.** Herdr desktop gets a
-  layout plus thin JS mods. herdr TUI gets a plugin, and tuios installs the same
-  plugin (`tuios plugins install`, with `[herdr] manifest`). rex is planned
-  later.
+  layout plus thin JS mods. Among the multiplexer hosts the order is herdr TUI
+  (M12, now), then rex, then tuios last (the maintainer's decision,
+  2026-11-29, replacing the 2026-11-28 note that put tuios right after M12).
+  rex's milestone still waits on rex's public plugin/block API.
 - **One Rust service, many thin UIs.** `shprd serve` holds all logic. The
   desktop mods, the TypeScript web app and the terminal panels are clients; the
   mods hold no logic because Herdr desktop only loads JavaScript mods.
@@ -237,7 +239,7 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
 
 ```
 M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr desktop ─┬─► M11 web + remote ─┐
-                                                                                └─► M12 herdr TUI + tuios ┴─► M13 release ─► (later) rex
+                                                                              └─► M12 herdr TUI ────┴─► M13 release ─► (later) rex ─► (last) tuios
 ```
 
 ### Workspace changes
@@ -247,10 +249,11 @@ M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr
 | `shprd-core`, `shprd-git`, `shprd-views`, `shprd-watch` | keep |
 | `shprd-roster` | becomes `shprd-agents`: Shepherdr-style roles plus custom roles, one adapter per agent CLI; detection, models, quota and launch env stay |
 | `shprd-mux` | moves from tabs to Shepherdr's space-per-task model; `naming.rs` goes |
-| `shprd-mux-herdr` | kept for the herdr TUI and tuios port; `keys.rs` goes (the plugin manifest declares keys); detects host capabilities at connect |
+| `shprd-mux-herdr` | kept for the herdr TUI and tuios port; `keys.rs` goes (herdr binds keys in the user's `config.toml`); detects host capabilities at connect |
 | `shprd-mux-hc` | **new**: Herdr desktop through herdr-core (`hc`) |
 | `shprd-server` | **new**: axum HTTP + WebSocket API, login, tunnels, embedded web app |
-| `shprd-tui` | emptied now; rebuilt in M12 as terminal versions of the desktop panels |
+| `shprd-api` | **new** (M12): the API types a client needs — DTOs, actions and the ts-rs bindings — so the web app and `shprd-tui` share one shape |
+| `shprd-tui` | emptied now; rebuilt in M12 as a herdr TUI client (Tasks+Graph, chat, needs-you/accept, Settings) |
 | `shprd-mux-tuios` | deleted: tuios speaks the herdr protocol |
 | `shprd` | `up`, `launch`, `keys` deleted (tab-per-agent); `spawn` loses its tab handling; the other verbs stay and the service calls them |
 | `web/` | **new**: Vite + React 19 + TypeScript, types generated from Rust with ts-rs |
@@ -259,7 +262,8 @@ M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr
 Stack as built through M11: tokio, axum, tower-http, ts-rs, rust-embed, argon2,
 qrcode, tracing on the Rust side (the rate limits are shprd's own, in
 `shprd-remote`); Vite, React 19, xterm.js, marked + DOMPurify and Vitest on the
-web side. ratatui + crossterm for `shprd-tui` is still the M12 plan.
+web side. ratatui + crossterm for `shprd-tui` is still the M12 plan, and the
+API types move to `shprd-api` so the terminal panels read the same shapes.
 
 ---
 
@@ -526,14 +530,19 @@ Known gaps:
 
 ---
 
-## M12 · herdr TUI and tuios
+## M12 · herdr TUI
 
-`plugin/herdr-plugin.toml` (actions, panes, events) and
-`plugin/tuios-plugin.toml`; `shprd-tui` panels that mirror the desktop mods as
-closely as a terminal allows; capability checks in `shprd-mux-herdr` with a
-polling fallback where tuios lacks `terminal.attach`.
+Herdr TUI only. rex is the next multiplexer milestone after this one, and tuios
+comes last (the maintainer's decision, 2026-11-29).
 
-**Gate:** the M10 flow passes on herdr TUI and on tuios.
+`plugin/herdr-plugin.toml` (actions, panes, events); `shprd-tui` panels that
+mirror the desktop mods as closely as a terminal allows: Tasks+Graph, chat,
+needs-you and accept, and Settings; the API types in a new crate, `shprd-api`,
+shared with the web app; capability checks in `shprd-mux-herdr`, with socket
+events and snapshot polling as the fallback where the host lacks an event
+stream.
+
+**Gate:** the M10 flow passes on herdr TUI.
 
 ---
 
@@ -542,10 +551,57 @@ polling fallback where tuios lacks `terminal.attach`.
 Release binaries with the web app embedded, Homebrew tap, install docs per
 host, a clean-machine run on each host, `THIRD_PARTY_NOTICES.md` audit.
 
-### Later: rex
+### After M12: cross-machine spikes
 
-A Lua action that opens `shprd-tui` in a block, once rex is public; native
-blocks when rex publishes its block-plugin API.
+The maintainer decided on 2026-11-29 to explore cross-machine orchestration
+after M12. v0.1.0 stays single-machine; these two report-only spikes decide
+whether it gets built. Nothing here changes a crate.
+
+1. **Herdr desktop, Add machine, shprd on a second Mac.** Add the second Mac
+   with Add machine. Record every prompt, what runs where (service, workers,
+   worktrees, agent logins), whether `hc exec --on` can run `shprd --version`
+   there, and whether the shprd layout shows the remote space safely (today the
+   footer would send a remote space's folder to the local service as a
+   repository).
+2. **The "two boards" design.** Each Mac runs its own `shprd serve` and
+   coordinator. The coordinator on Mac A files a task on Mac B's board by
+   running B's shprd over ssh (`ssh B shprd agent task add ... --json`). B's
+   service picks it up, B's worker pushes a branch to origin and opens the
+   pull request, and only A lands. List every step that needed a person.
+
+**Per-multiplexer support** (study of 2026-11-29; Herdr columns run on this
+Mac, rex and tuios from public docs only):
+
+| Multiplexer | Remote machines natively | Cross-machine verdict |
+|---|---|---|
+| Herdr desktop | yes: `hc run --on`, `machine.exec`, files, events carry a machine | yes, remote workers or two boards |
+| herdr TUI | partial: whole remote servers via `herdr --machine`, not single panes | partial: two boards yes; remote workers only by driving B's whole server |
+| rex | partial, unverified: Rex server over ssh or Tailscale; beta, license not found, not installed | partial: two boards yes; remote workers likely, not proven |
+| tuios | yes on paper: remote panes, `--host`, linked hosts with allow lists | yes on paper; not run live |
+
+Sources: `hc` 0.1.22 schema and help, `herdr` 0.9.5 help and its docs
+(Connecting machines, CLI reference), Rex docs (Remote access, CLI reference,
+Server API), tuios v0.13.3 docs (SESSIONS.md, CLI_REFERENCE.md, protocol.md).
+
+**Gaps in the code today:**
+
+- The `Host` trait in `shprd-mux` has no machine argument; a launch has only a
+  local `cwd`.
+- `shprd-mux-hc` knows the wire has machines but never sends `on`.
+- `shprd-git` is local only: worktrees, gates, landing and the forge run local
+  git and `gh`.
+- `shprd-remote` is the web app's login, not a peer link; the bearer token is
+  the full local key and must not travel.
+
+---
+
+### Later: rex, then tuios last
+
+rex is the next multiplexer milestone after the herdr TUI (M12) and still waits
+on rex's public plugin/block API: a Lua action that opens `shprd-tui` in a
+block, once rex is public; native blocks when rex publishes its block-plugin
+API. tuios is the last multiplexer milestone, after rex (the maintainer's
+decision, 2026-11-29). M13 (v0.1.0) stays right after M12.
 
 ---
 

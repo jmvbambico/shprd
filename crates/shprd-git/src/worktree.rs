@@ -428,7 +428,7 @@ pub fn host_of_url(url: &str) -> Option<String> {
 ///
 /// Shepherdr reads the remotes the same way, and a repository with no remote at
 /// all simply branches from its local base.
-pub(crate) fn remote_of(git: &Git) -> Option<String> {
+pub fn remote_of(git: &Git) -> Option<String> {
     let remotes = git.run(&["remote"]).ok()?;
     let names: Vec<&str> = remotes
         .lines()
@@ -631,7 +631,7 @@ pub(crate) fn inside_root(root: &Path, path: &Path) -> bool {
 
 /// Replaces `path` with an absolute, symlink-free path, resolving as much of
 /// it as exists and appending the rest unchanged.
-fn resolve(path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     let mut prefix = path.to_path_buf();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {

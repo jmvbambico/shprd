@@ -34,6 +34,8 @@ toml_edit.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+ratatui.workspace = true
+shprd-tui = { path = "../shprd-tui" }
 sha2.workspace = true
 tempfile.workspace = true
 

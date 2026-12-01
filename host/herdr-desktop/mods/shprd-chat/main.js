@@ -30,7 +30,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, theme } from "herdr";
+import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, terminals, theme } from "herdr";
 
 import { RepoCache, SEND_PROBLEM, activeFolder, attach, downNotice, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
@@ -53,6 +53,7 @@ import {
   COORDINATOR,
   SEND_REFUSED,
   TERMINAL_KEY,
+  taskTerminal,
   sendWords,
   GUTTER,
   bubbleSpan,
@@ -259,7 +260,7 @@ export default class Chat extends View {
    * One command by name: `focus` (the keyboard goes to the box), `type:<words>` (as typing),
    * `enter` (what the Enter key calls), `send` (what the send button calls), `attach:<path>`,
    * `menu` (the model menu), `pick:<agent>:<model>[:<effort>]` (what the menu's answer does),
-   * `choose:<n>` and `reply:<words>` (press the waiting terminal question's n-th button, or answer it
+   * `terminal` (the Terminal view of the switch), `choose:<n>` and `reply:<words>` (press the waiting terminal question's n-th button, or answer it
    * with words, as the card's own button and Send do), `stop`, `mic`.
    */
   command(command, cx) {
@@ -277,6 +278,7 @@ export default class Chat extends View {
       this.applyPick();
     } else if (name === "choose") this.pressShown(Number(arg));
     else if (name === "reply") this.pressShown(null, arg);
+    else if (name === "terminal") this.showTerminal();
     else if (name === "stop") this.stop();
     else if (name === "mic") this.toggleDictation();
     cx?.notify?.();
@@ -1220,9 +1222,10 @@ export default class Chat extends View {
       openThread({ task: this.space, title: "" }, "terminal");
       return;
     }
-    // A pane fixed to one task with no terminal parked behind it has nothing for the
-    // pane's own switch to show: the task's terminal is in the Tasks thread.
-    if (this.fixed && this.fixed !== COORDINATOR && !props()?.terminal) {
+    // A task's tab switches to its live agent's terminal like the coordinator's (the pane's
+    // header takes the request); only a task with no running agent has nothing for the switch
+    // to show, and its terminal view is in the Tasks thread.
+    if (this.fixed && this.fixed !== COORDINATOR && !props()?.terminal && taskTerminal(this.fixed, terminals()) === null) {
       openThread({ task: this.fixed, title: "" }, "terminal");
       return;
     }

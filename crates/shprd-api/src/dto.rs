@@ -2,18 +2,16 @@
 //! generate.
 //!
 //! Everything a client reads or writes goes through one of these types. They
-//! are plain JSON both ways, derived from the fold by [`crate::snapshot`], and
+//! are plain JSON both ways, derived from the fold by `shprd-server`, and
 //! every one of them is exported to `web/src/gen/` as a TypeScript type (see
-//! [`crate::bindings`]) so the web app and a Herdr mod never hand-write the
+//! [`exports`]) so the web app and a Herdr mod never hand-write the
 //! shapes.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shprd_core::ask::AskKind;
-use shprd_core::state::{RunState, TaskStatus};
+use shprd_core::state::TaskStatus;
 use ts_rs::TS;
-
-use crate::snapshot;
 
 /// Where a task sits in the run, as the web reads it.
 ///
@@ -227,24 +225,6 @@ pub struct LastTickDto {
     pub failed: Vec<FailedStepDto>,
 }
 
-impl From<&crate::pass::LastPass> for LastTickDto {
-    fn from(last: &crate::pass::LastPass) -> Self {
-        Self {
-            at_ms: last.at_ms,
-            steps: last.steps,
-            failed: last
-                .failed
-                .iter()
-                .map(|step| FailedStepDto {
-                    task: step.task.clone(),
-                    step: step.step.clone(),
-                    error: step.error.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-
 /// One task of the run plan, with its progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "TaskDto.ts")]
@@ -309,6 +289,12 @@ pub struct TaskDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub accept_blocked: Option<String>,
+    /// True when the engine's land step waits for this task's Accept (the merge
+    /// policy asks, or its diff touches a protected path it did not declare):
+    /// exactly the tasks a board shows under For you, each with a working
+    /// Accept button.
+    #[serde(default)]
+    pub awaits_accept: bool,
     /// When the task was added, ms since the Unix epoch.
     ///
     /// A board shows the newest work first and folds a run's old leftovers out
@@ -849,6 +835,15 @@ pub struct IntegrationPrDto {
     pub branch: String,
     /// How many tasks landed on it.
     pub landed: u32,
+    /// The pull request's forge URL, when the forge has one open for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+    /// The head commit the pull request was checked clean and green at, when the
+    /// forge said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head: Option<String>,
 }
 
 /// One space of the sidebar's tree: a repository.
@@ -934,13 +929,6 @@ pub struct AgentAttachDto {
     pub terminal: String,
     /// The route that types into it: `GET /api/terminal` with this query.
     pub socket: String,
-}
-
-impl SnapshotDto {
-    /// Folds `state` into the snapshot a board draws, as of `now_ms`.
-    pub fn from_state(state: &RunState, now_ms: u64) -> Self {
-        snapshot::snapshot(state, now_ms)
-    }
 }
 
 /// What a client learns from `GET /api/health`, before it authenticates.
@@ -2138,114 +2126,113 @@ impl SettingsDto {
 ///
 /// Order does not matter: the generator writes one file per type and takes each
 /// type's own imports from its declaration.
-pub(crate) fn exports() -> Result<Vec<(String, String)>, ts_rs::ExportError> {
-    fn one<T: TS + 'static>() -> Result<(String, String), ts_rs::ExportError> {
-        let cfg = crate::bindings::config();
+pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::ExportError> {
+    fn one<T: TS + 'static>(cfg: &ts_rs::Config) -> Result<(String, String), ts_rs::ExportError> {
         let name = match T::output_path().and_then(|path| path.to_str().map(str::to_owned)) {
             Some(name) => name,
-            None => format!("{}.ts", T::ident(&cfg)),
+            None => format!("{}.ts", T::ident(cfg)),
         };
-        Ok((name, T::export_to_string(&cfg)?))
+        Ok((name, T::export_to_string(cfg)?))
     }
     Ok(vec![
-        one::<TaskStatusDto>()?,
-        one::<DerivedStatusDto>()?,
-        one::<NeedKindDto>()?,
-        one::<CardKindDto>()?,
-        one::<TaskDerivedDto>()?,
-        one::<ReportStatusDto>()?,
-        one::<SeverityDto>()?,
-        one::<RunDto>()?,
-        one::<FailedStepDto>()?,
-        one::<LastTickDto>()?,
-        one::<TaskDto>()?,
-        one::<TaskPrDto>()?,
-        one::<PrStateDto>()?,
-        one::<NewTaskDto>()?,
-        one::<AgentOpenDto>()?,
-        one::<AgentTabDto>()?,
-        one::<SpaceDto>()?,
-        one::<IntegrationPrDto>()?,
-        one::<LiveAgentDto>()?,
-        one::<AgentOutputDto>()?,
-        one::<AgentAttachDto>()?,
-        one::<FileChangeDto>()?,
-        one::<CommitDto>()?,
-        one::<TaskChangesDto>()?,
-        one::<TaskProgressDto>()?,
-        one::<AttemptDto>()?,
-        one::<ReportDto>()?,
-        one::<CheckDto>()?,
-        one::<GateDto>()?,
-        one::<FindingDto>()?,
-        one::<RemarkAnswerDto>()?,
-        one::<RemarkOfDto>()?,
-        one::<DecisionDto>()?,
-        one::<DecisionsDto>()?,
-        one::<AnswerRemarkRequest>()?,
-        one::<ReviewDto>()?,
-        one::<AgentDto>()?,
-        one::<NeedDto>()?,
-        one::<AskKindDto>()?,
-        one::<AskDto>()?,
-        one::<AskListDto>()?,
-        one::<AnswerAsk>()?,
-        one::<AskReply>()?,
-        one::<ChatMessageDto>()?,
-        one::<ChatToolDto>()?,
-        one::<ChatDto>()?,
-        one::<ChatSendDto>()?,
-        one::<ChatAttachmentDto>()?,
-        one::<ChatSendReply>()?,
-        one::<ChatOptionDto>()?,
-        one::<ChatQuestionDto>()?,
-        one::<ChatAnswerDto>()?,
-        one::<ChatAnswerReply>()?,
-        one::<ChatStopDto>()?,
-        one::<ChatStopReply>()?,
-        one::<TerminalServerMsg>()?,
-        one::<TerminalClientMsg>()?,
-        one::<SnapshotDto>()?,
-        one::<HealthDto>()?,
-        one::<EventNoticeDto>()?,
-        one::<ChangeDto>()?,
-        one::<Action>()?,
-        one::<ActionReply>()?,
-        one::<ErrorCode>()?,
-        one::<shprd_remote::dto::LoginRequest>()?,
-        one::<shprd_remote::dto::LoginReply>()?,
-        one::<shprd_remote::dto::LoginFailure>()?,
-        one::<shprd_remote::dto::LogoutReply>()?,
-        one::<shprd_remote::dto::ViaDto>()?,
-        one::<shprd_remote::dto::SessionInfoDto>()?,
-        one::<shprd_remote::dto::SessionDto>()?,
-        one::<shprd_remote::dto::SessionListDto>()?,
-        one::<shprd_remote::UaClass>()?,
-        one::<shprd_remote::dto::TunnelStartRequest>()?,
-        one::<shprd_remote::dto::TunnelProviderDto>()?,
-        one::<shprd_remote::dto::TunnelStatusDto>()?,
-        one::<ErrorBody>()?,
-        one::<WsMessage>()?,
-        one::<ClientMessage>()?,
-        one::<SettingsSourceDto>()?,
-        one::<SettingsValueDto>()?,
-        one::<SettingsDto>()?,
-        one::<SettingsPutDto>()?,
-        one::<SettingsWriteDto>()?,
-        one::<PromptDto>()?,
-        one::<PromptStateDto>()?,
-        one::<PromptPutDto>()?,
-        one::<PromptSummaryDto>()?,
-        one::<PromptListDto>()?,
-        one::<SettingsOutcomeDto>()?,
-        one::<RosterDto>()?,
-        one::<ProgramDto>()?,
-        one::<ModelChoiceDto>()?,
-        one::<PermissionDto>()?,
-        one::<ModelsSourceDto>()?,
-        one::<GraphDto>()?,
-        one::<DagrDto>()?,
-        one::<DagrOriginDto>()?,
+        one::<TaskStatusDto>(cfg)?,
+        one::<DerivedStatusDto>(cfg)?,
+        one::<NeedKindDto>(cfg)?,
+        one::<CardKindDto>(cfg)?,
+        one::<TaskDerivedDto>(cfg)?,
+        one::<ReportStatusDto>(cfg)?,
+        one::<SeverityDto>(cfg)?,
+        one::<RunDto>(cfg)?,
+        one::<FailedStepDto>(cfg)?,
+        one::<LastTickDto>(cfg)?,
+        one::<TaskDto>(cfg)?,
+        one::<TaskPrDto>(cfg)?,
+        one::<PrStateDto>(cfg)?,
+        one::<NewTaskDto>(cfg)?,
+        one::<AgentOpenDto>(cfg)?,
+        one::<AgentTabDto>(cfg)?,
+        one::<SpaceDto>(cfg)?,
+        one::<IntegrationPrDto>(cfg)?,
+        one::<LiveAgentDto>(cfg)?,
+        one::<AgentOutputDto>(cfg)?,
+        one::<AgentAttachDto>(cfg)?,
+        one::<FileChangeDto>(cfg)?,
+        one::<CommitDto>(cfg)?,
+        one::<TaskChangesDto>(cfg)?,
+        one::<TaskProgressDto>(cfg)?,
+        one::<AttemptDto>(cfg)?,
+        one::<ReportDto>(cfg)?,
+        one::<CheckDto>(cfg)?,
+        one::<GateDto>(cfg)?,
+        one::<FindingDto>(cfg)?,
+        one::<RemarkAnswerDto>(cfg)?,
+        one::<RemarkOfDto>(cfg)?,
+        one::<DecisionDto>(cfg)?,
+        one::<DecisionsDto>(cfg)?,
+        one::<AnswerRemarkRequest>(cfg)?,
+        one::<ReviewDto>(cfg)?,
+        one::<AgentDto>(cfg)?,
+        one::<NeedDto>(cfg)?,
+        one::<AskKindDto>(cfg)?,
+        one::<AskDto>(cfg)?,
+        one::<AskListDto>(cfg)?,
+        one::<AnswerAsk>(cfg)?,
+        one::<AskReply>(cfg)?,
+        one::<ChatMessageDto>(cfg)?,
+        one::<ChatToolDto>(cfg)?,
+        one::<ChatDto>(cfg)?,
+        one::<ChatSendDto>(cfg)?,
+        one::<ChatAttachmentDto>(cfg)?,
+        one::<ChatSendReply>(cfg)?,
+        one::<ChatOptionDto>(cfg)?,
+        one::<ChatQuestionDto>(cfg)?,
+        one::<ChatAnswerDto>(cfg)?,
+        one::<ChatAnswerReply>(cfg)?,
+        one::<ChatStopDto>(cfg)?,
+        one::<ChatStopReply>(cfg)?,
+        one::<TerminalServerMsg>(cfg)?,
+        one::<TerminalClientMsg>(cfg)?,
+        one::<SnapshotDto>(cfg)?,
+        one::<HealthDto>(cfg)?,
+        one::<EventNoticeDto>(cfg)?,
+        one::<ChangeDto>(cfg)?,
+        one::<Action>(cfg)?,
+        one::<ActionReply>(cfg)?,
+        one::<ErrorCode>(cfg)?,
+        one::<shprd_remote::dto::LoginRequest>(cfg)?,
+        one::<shprd_remote::dto::LoginReply>(cfg)?,
+        one::<shprd_remote::dto::LoginFailure>(cfg)?,
+        one::<shprd_remote::dto::LogoutReply>(cfg)?,
+        one::<shprd_remote::dto::ViaDto>(cfg)?,
+        one::<shprd_remote::dto::SessionInfoDto>(cfg)?,
+        one::<shprd_remote::dto::SessionDto>(cfg)?,
+        one::<shprd_remote::dto::SessionListDto>(cfg)?,
+        one::<shprd_remote::UaClass>(cfg)?,
+        one::<shprd_remote::dto::TunnelStartRequest>(cfg)?,
+        one::<shprd_remote::dto::TunnelProviderDto>(cfg)?,
+        one::<shprd_remote::dto::TunnelStatusDto>(cfg)?,
+        one::<ErrorBody>(cfg)?,
+        one::<WsMessage>(cfg)?,
+        one::<ClientMessage>(cfg)?,
+        one::<SettingsSourceDto>(cfg)?,
+        one::<SettingsValueDto>(cfg)?,
+        one::<SettingsDto>(cfg)?,
+        one::<SettingsPutDto>(cfg)?,
+        one::<SettingsWriteDto>(cfg)?,
+        one::<PromptDto>(cfg)?,
+        one::<PromptStateDto>(cfg)?,
+        one::<PromptPutDto>(cfg)?,
+        one::<PromptSummaryDto>(cfg)?,
+        one::<PromptListDto>(cfg)?,
+        one::<SettingsOutcomeDto>(cfg)?,
+        one::<RosterDto>(cfg)?,
+        one::<ProgramDto>(cfg)?,
+        one::<ModelChoiceDto>(cfg)?,
+        one::<PermissionDto>(cfg)?,
+        one::<ModelsSourceDto>(cfg)?,
+        one::<GraphDto>(cfg)?,
+        one::<DagrDto>(cfg)?,
+        one::<DagrOriginDto>(cfg)?,
     ])
 }
 
@@ -2481,59 +2468,4 @@ pub enum DagrOriginDto {
     Path,
     /// The `herdr-dagr` herdr plugin's checkout.
     Plugin,
-}
-
-impl From<crate::graph::Origin> for DagrOriginDto {
-    fn from(origin: crate::graph::Origin) -> Self {
-        match origin {
-            crate::graph::Origin::Env => Self::Env,
-            crate::graph::Origin::Setting => Self::Setting,
-            crate::graph::Origin::Path => Self::Path,
-            crate::graph::Origin::Plugin => Self::Plugin,
-        }
-    }
-}
-
-impl GraphDto {
-    /// The answer for `repo`, whose run is `run` (when one has started), with
-    /// what the binary found when it looked for dagr.
-    pub fn new(
-        repo: &std::path::Path,
-        run: Option<&str>,
-        dagr: Option<&crate::graph::Dagr>,
-    ) -> Self {
-        let run_json = crate::graph::run_json(repo);
-        let (details, argv, message) = match dagr {
-            Some(crate::graph::Dagr::Found(located)) => (
-                Some(DagrDto {
-                    path: located.path.display().to_string(),
-                    origin: DagrOriginDto::from(located.origin),
-                }),
-                located.command(&run_json),
-                None,
-            ),
-            Some(crate::graph::Dagr::Missing(missing)) => {
-                (None, Vec::new(), Some(missing.message()))
-            }
-            // A service nobody told reads nothing of the machine, so it says so
-            // rather than pretending the machine has no dagr.
-            None => (
-                None,
-                Vec::new(),
-                Some(format!(
-                    "this service was not told where dagr is: set `{}` and restart it",
-                    crate::graph::SETTING
-                )),
-            ),
-        };
-        Self {
-            repo: repo.display().to_string(),
-            run_json: run_json.display().to_string(),
-            run: run.map(str::to_owned),
-            dagr: details,
-            argv,
-            setting: crate::graph::SETTING.to_owned(),
-            message,
-        }
-    }
 }

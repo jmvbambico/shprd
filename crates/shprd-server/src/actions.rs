@@ -437,7 +437,7 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
         .ok_or_else(|| ApiReject::unknown_task(task))?;
     if let Some(policy) = ctx.merge
         && policy != MergePolicy::Ask
-        && shprd_git::changed::protected_for_task(ctx.repo, &folded, found).is_empty()
+        && shprd_git::changed::protected_hold_for_task(ctx.repo, &folded, found).is_empty()
     {
         let word = shprd_core::settings::merge_name(policy);
         return Err(ApiReject::refused(format!(
@@ -626,6 +626,8 @@ pub(crate) fn answer_ask(
             }
         }
         Some(Proposal::RunClose) => {
+            // `shprd run close` also moves the finished log to
+            // `.shprd/runs/<run-id>.jsonl`, so the next run starts clean.
             run_a_verb(ctx, "run close")?;
             if let Ok((state, _)) = ledger::load(ctx.repo) {
                 ctx.hub.publish(state.last_seq);

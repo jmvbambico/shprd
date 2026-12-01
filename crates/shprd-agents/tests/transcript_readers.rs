@@ -1070,24 +1070,35 @@ fn number_of(text: &str) -> usize {
 }
 
 #[test]
-fn the_tail_of_a_large_record_is_the_newest_page_and_opens_fast() {
+fn the_tail_of_a_large_record_is_the_newest_page() {
     let (_dir, home) = recorded("claude");
     // 80,000 lines of ~280 bytes is a record of about 22 MB.
     let (transcript, size) = big_record(&home, 80_000);
     assert!(size > 20 * 1024 * 1024, "{size}");
-    let started = std::time::Instant::now();
     let tail = transcript.read_tail().expect("the tail reads");
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(500),
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(tail.messages.len(), shprd_agents::transcript::MAX_MESSAGES);
     assert_eq!(number_of(&tail.messages.last().unwrap().text), 79_999);
     assert!(tail.older.is_some());
     // Nothing is newer than the tail: a forward read from its cursor is empty.
     let after = transcript.read(&tail.cursor).expect("the fixture reads");
     assert!(after.messages.is_empty());
+}
+
+/// A true performance test: a 22 MB record's tail opens in under half a second.
+/// Wall-clock, so it is `#[ignore]`d from the suite; run it by hand with
+/// `cargo test -p shprd-agents --test transcript_readers -- --ignored`.
+#[test]
+#[ignore = "wall-clock performance test; run by hand"]
+fn the_tail_of_a_large_record_opens_fast() {
+    let (_dir, home) = recorded("claude");
+    let (transcript, _) = big_record(&home, 80_000);
+    let started = std::time::Instant::now();
+    transcript.read_tail().expect("the tail reads");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

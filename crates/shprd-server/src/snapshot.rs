@@ -81,7 +81,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
 ///
 /// It is the one thing the person is expected to look at besides a protected-path
 /// accept, so a board draws it under "For you".
-fn integration_pr(state: &RunState) -> Option<IntegrationPrDto> {
+pub(crate) fn integration_pr(state: &RunState) -> Option<IntegrationPrDto> {
     use shprd_core::state::TaskStatus;
     let run = state.run.as_ref()?;
     let landed = state
@@ -97,22 +97,211 @@ fn integration_pr(state: &RunState) -> Option<IntegrationPrDto> {
         base: run.base_branch.clone(),
         branch: run.integration_branch.clone(),
         landed: u32::try_from(landed).unwrap_or(u32::MAX),
+        url: None,
+        head: None,
     })
 }
 
-/// The tasks the engine will land by itself, once they are Ready: the merge
-/// policy that applies to where they land is `auto` and their real diff touches
-/// no protected path they did not declare.
+/// How long a forge answer about the integration pull request is believed.
+const PR_LOOK_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What the repository and the forge say about the integration pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrVerdict {
+    /// Merged or closed, or the branch has nothing left to merge: no entry.
+    Gone,
+    /// Still to review, with its forge URL when the forge has one.
+    Open {
+        /// The forge URL, when it has one.
+        url: Option<String>,
+        /// The head commit it was checked clean and green at, when known.
+        head: Option<String>,
+    },
+    /// Open, but conflicting or not green: not the person's yet.
+    Held,
+    /// The forge could not be asked (rate limit, network): neither shown nor
+    /// ruled out, so the last answer it gave stands.
+    Unknown,
+}
+
+/// Whether `branch` carries anything `base` lacks, by git alone; `None` when
+/// either side is unknown here.
+fn has_unmerged(repo: &std::path::Path, base: &str, branch: &str) -> Option<bool> {
+    let git = shprd_git::git::Git::new(repo);
+    let first = |names: [String; 2]| names.into_iter().find(|n| git.rev_parse(n).is_ok());
+    let base = first([format!("origin/{base}"), base.to_string()])?;
+    let branch = first([branch.to_string(), format!("origin/{branch}")])?;
+    let count = git
+        .run(&["rev-list", "--count", &format!("{base}..{branch}")])
+        .ok()?;
+    Some(count.trim() != "0")
+}
+
+/// Judges the integration pull request: gone once the forge reports it merged or
+/// closed, or when the branch has nothing left to merge; otherwise open.
+pub(crate) fn judge_integration_pr(
+    repo: &std::path::Path,
+    base: &str,
+    branch: &str,
+    release: &shprd_core::settings::Release,
+    forge: &dyn shprd_git::forge::Forge,
+) -> PrVerdict {
+    if has_unmerged(repo, base, branch) == Some(false) {
+        return PrVerdict::Gone;
+    }
+    match forge.newest(branch) {
+        Ok(Some(look)) if look.open => {
+            // The card is the person's only when the pull request merges
+            // cleanly and its checks pass; the head it was checked at rides
+            // along so a new head is checked again.
+            let url = Some(look.url);
+            // Fail closed: a lookup that cannot establish clean and green holds.
+            let pr = match forge.find_open(branch) {
+                Ok(Some(pr)) => pr,
+                Ok(None) => return PrVerdict::Held,
+                Err(_) => return PrVerdict::Unknown,
+            };
+            match crate::release::judge(forge, pr.number, release) {
+                Ok(crate::release::Verdict::Ready { head }) => PrVerdict::Open {
+                    url,
+                    head: Some(head),
+                },
+                Ok(_) => PrVerdict::Held,
+                Err(_) => PrVerdict::Unknown,
+            }
+        }
+        Ok(Some(_)) => PrVerdict::Gone,
+        // Fail closed: no forge word is no proof of clean and green.
+        Ok(None) => PrVerdict::Held,
+        Err(_) => PrVerdict::Unknown,
+    }
+}
+
+/// The target branch's head here (the remote one when known), or empty when the
+/// branch is unknown; part of the verdict cache key.
+fn target_head(repo: &std::path::Path, base: &str) -> String {
+    let git = shprd_git::git::Git::new(repo);
+    [format!("origin/{base}"), base.to_string()]
+        .iter()
+        .find_map(|n| git.rev_parse(n).ok())
+        .unwrap_or_default()
+}
+
+/// Settles the snapshot's integration pull request against the repository and
+/// the forge (answers are kept for [`PR_LOOK_TTL`]), so a merged or closed pull
+/// request never shows and a restart reads the same truth from them.
+pub(crate) fn settle_integration_pr(
+    snapshot: &mut SnapshotDto,
+    repo: &std::path::Path,
+    release: &shprd_core::settings::Release,
+    forge: &dyn shprd_git::forge::Forge,
+) {
+    type Key = (std::path::PathBuf, String, String);
+    type Entry = (Key, std::time::Instant, PrVerdict, Option<(String, String)>);
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let Some(pr) = snapshot.integration_pr.as_mut() else {
+        return;
+    };
+    // The release setting names where the card's pull request goes; a run based
+    // on its integration branch would otherwise compare the branch with itself.
+    if !release.target.is_empty() {
+        pr.base = release.target.clone();
+    }
+    let key: Key = (repo.to_path_buf(), pr.base.clone(), pr.branch.clone());
+    // The head the forge shows now; a cached answer holds only for that head.
+    // The target branch's head counts too: when it moves, mergeability
+    // changes without the pull request head moving.
+    let head_now = |branch: &str| {
+        let open = forge.find_open(branch).ok().flatten()?;
+        let head = forge.status(open.number).ok().map(|st| st.head_sha)?;
+        Some((head, target_head(repo, &pr.base)))
+    };
+    let cached = CACHE.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|(k, at, _, _)| *k == key && at.elapsed() < PR_LOOK_TTL)
+            .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
+    });
+    // The last Open answer, however old: what stands while the forge is down.
+    let last_open = CACHE.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|(k, _, v, _)| *k == key && matches!(v, PrVerdict::Open { .. }))
+            .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
+    });
+    let cached = cached.and_then(|(verdict, head)| {
+        if verdict == PrVerdict::Gone {
+            return Some(verdict);
+        }
+        head.as_ref()?;
+        match head_now(&pr.branch) {
+            now if now == head => Some(verdict),
+            // The forge could not say what the head is: not a new head.
+            None => Some(verdict),
+            Some(_) => None,
+        }
+    });
+    let verdict = cached.unwrap_or_else(|| {
+        let head = head_now(&pr.branch);
+        let verdict = match judge_integration_pr(repo, &pr.base, &pr.branch, release, forge) {
+            // A forge that cannot answer (a spent rate limit, a network blip)
+            // must take a card away or keep it from showing: git already says
+            // the branch has something to merge, so with no earlier answer the
+            // card shows without a URL (checking), and the next look asks the
+            // forge again (no head is kept, so nothing is served from cache).
+            PrVerdict::Unknown => match &last_open {
+                Some((open, _)) => open.clone(),
+                None => PrVerdict::Open {
+                    url: None,
+                    head: None,
+                },
+            },
+            verdict => verdict,
+        };
+        let head = if matches!(verdict, PrVerdict::Open { .. }) && head.is_none() {
+            // Keep the head it was checked at, so the next look re-asks.
+            last_open.and_then(|(_, h)| h)
+        } else {
+            head
+        };
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.retain(|(k, _, _, _)| *k != key);
+            cache.push((key, std::time::Instant::now(), verdict.clone(), head));
+        }
+        verdict
+    });
+    match verdict {
+        PrVerdict::Gone | PrVerdict::Held | PrVerdict::Unknown => snapshot.integration_pr = None,
+        PrVerdict::Open { url, head } => {
+            pr.url = url;
+            pr.head = head;
+        }
+    }
+}
+
+/// Who a Ready task's land step waits on, as the engine's tick reads it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct LandWaits {
+    /// Tasks the engine lands by itself (`auto`, or `checks` once the forge
+    /// agrees): a merge under way, never the person's.
+    pub engine: std::collections::BTreeSet<String>,
+    /// Tasks whose land step waits for the person's Accept: the policy asks, or
+    /// the real diff touches a protected path the task did not declare.
+    pub person: std::collections::BTreeSet<String>,
+}
+
+/// Sorts the tasks at the land gate into the engine's and the person's.
 ///
 /// It reads what a tick reads (the settings, then the repository's config; a
 /// repository with no remote lands on its integration branch, any other on its
-/// base), so the board and the engine agree about whose turn it is. Only Ready
-/// tasks are asked about, so git runs for the few at the gate.
-pub(crate) fn auto_landing(
+/// base, the protected list outranking the merge policy), so the board and the
+/// engine agree about whose turn it is. Only tasks that pass `ready_to_land` are
+/// asked about, so git runs for the few at the gate.
+pub(crate) fn land_waits(
     repo: &std::path::Path,
     home: Option<&std::path::Path>,
     state: &RunState,
-) -> std::collections::BTreeSet<String> {
+) -> LandWaits {
     let Some(run) = state.run.as_ref() else {
         return Default::default();
     };
@@ -133,35 +322,65 @@ pub(crate) fn auto_landing(
     } else {
         &run.base_branch
     };
-    if config.land.policy_for(target) != shprd_core::config::MergePolicy::Auto {
-        return Default::default();
+    let configured = config.land.policy_for(target);
+    let mut waits = LandWaits::default();
+    for task in state.tasks.values().filter(|task| {
+        !matches!(
+            task.status,
+            shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
+        ) && shprd_core::rules::ready_to_land(task).is_ok()
+    }) {
+        // The very decision the tick's land step makes.
+        let policy = shprd_core::tick::effective_policy(
+            configured,
+            !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty(),
+        );
+        if shprd_core::tick::awaits_person(policy, task, None) {
+            waits.person.insert(task.id.clone());
+        } else {
+            waits.engine.insert(task.id.clone());
+        }
     }
-    state
-        .tasks
-        .values()
-        .filter(|task| {
-            !matches!(
-                task.status,
-                shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
-            )
-        })
-        .filter(|task| shprd_core::rules::ready_to_land(task).is_ok())
-        .filter(|task| shprd_git::changed::protected_for_task(repo, state, task).is_empty())
-        .map(|task| task.id.clone())
-        .collect()
+    waits
 }
 
-/// Reads the tasks the engine lands by itself as Landing.
+/// Reads each Ready task as the engine's land step does.
 ///
-/// `ids` are the tasks whose merge policy is automatic and that touch no
-/// protected path: a Ready one is a merge under way, never the person's. A task
-/// that is not Ready (still working, or needing something) is left as it reads.
-pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, ids: &std::collections::BTreeSet<String>) {
+/// A Ready task the engine lands by itself is Landing (a merge under way), never
+/// the person's. One that waits for the person's Accept is For you and carries
+/// `awaits_accept`, so every board offers its Accept button. A task that is not
+/// Ready (still working, or needing something) is left as it reads.
+pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
     for task in &mut snapshot.tasks {
-        if task.derived.status == DerivedStatusDto::Ready && ids.contains(&task.id) {
+        if task.derived.status != DerivedStatusDto::Ready {
+            continue;
+        }
+        if waits.engine.contains(&task.id) {
             task.derived.status = DerivedStatusDto::Merging;
             task.derived.need = None;
             task.derived.reason = Some(shprd_views::derived::LANDING.to_string());
+            task.derived.for_you = false;
+        } else if waits.person.contains(&task.id) {
+            task.derived.for_you = true;
+            task.awaits_accept = true;
+        }
+    }
+}
+
+/// Words for a failed task whose retry already waits for a worker slot.
+pub const RETRY_QUEUED: &str = "Retry waits for a worker slot";
+
+/// Reads a failed task whose retry the coordinator already queued (`shprd agent
+/// spawn` at the cap) as Queued: nothing is left for anyone to decide.
+///
+/// `waiting` are the task ids in the start queue. Only a task that reads Needs
+/// you is touched, so a queued first start keeps its own words.
+pub(crate) fn apply_start_queue(snapshot: &mut SnapshotDto, waiting: &[String]) {
+    for task in &mut snapshot.tasks {
+        if task.derived.status == DerivedStatusDto::NeedsYou && waiting.contains(&task.id) {
+            task.derived.status = DerivedStatusDto::Queued;
+            task.derived.need = None;
+            task.derived.reason = Some(RETRY_QUEUED.to_string());
             task.derived.for_you = false;
         }
     }
@@ -282,6 +501,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
             .filter(|word| !word.is_empty()),
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
+        awaits_accept: false,
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
     }
@@ -379,7 +599,7 @@ fn report(report: &shprd_core::state::Report) -> ReportDto {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{RunState, snapshot};
+    use super::{LandWaits, PrVerdict, RunState, judge_integration_pr, snapshot};
     use crate::dto::{DerivedStatusDto, NeedKindDto, TaskStatusDto};
     use shprd_core::ask::AskKind;
     use shprd_core::event::{Actor, Event, EventKind};
@@ -689,6 +909,21 @@ mod tests {
         let run_wide = snapshot(&state, NOW);
         assert_eq!(run_wide.needs.len(), 1, "{:?}", run_wide.needs);
         assert!(run_wide.needs[0].task.is_none());
+    }
+
+    #[test]
+    fn a_failed_task_with_a_queued_retry_reads_queued() {
+        let mut state = run_with_a_task();
+        state.tasks.get_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
+        let mut snap = snapshot(&state, NOW);
+        assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
+        super::apply_start_queue(&mut snap, &[String::from("T1")]);
+        let derived = &snap.tasks[0].derived;
+        assert_eq!(derived.status, DerivedStatusDto::Queued);
+        assert!(!derived.for_you && derived.need.is_none());
+        let mut other = snapshot(&state, NOW);
+        super::apply_start_queue(&mut other, &[String::from("T9")]);
+        assert_eq!(other.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
     }
 
     #[test]
@@ -1076,6 +1311,654 @@ mod tests {
         RunState::fold(&events).expect("the fixture log folds")
     }
 
+    struct FakeForge(Option<shprd_git::forge::PrLook>);
+
+    impl shprd_git::forge::Forge for FakeForge {
+        fn find_open(
+            &self,
+            _head: &str,
+        ) -> Result<Option<shprd_git::forge::Pr>, shprd_git::forge::ForgeError> {
+            Ok(None)
+        }
+        fn create(
+            &self,
+            _base: &str,
+            _head: &str,
+            _title: &str,
+            _body_file: &std::path::Path,
+        ) -> Result<shprd_git::forge::Pr, shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn edit_body(
+            &self,
+            _n: u64,
+            _f: &std::path::Path,
+        ) -> Result<(), shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn status(
+            &self,
+            _n: u64,
+        ) -> Result<shprd_git::forge::PrStatus, shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn merge(&self, _n: u64, _s: &str) -> Result<(), shprd_git::forge::ForgeError> {
+            unreachable!("not used")
+        }
+        fn newest(
+            &self,
+            _head: &str,
+        ) -> Result<Option<shprd_git::forge::PrLook>, shprd_git::forge::ForgeError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn release() -> shprd_core::settings::Release {
+        shprd_core::settings::Release {
+            target: String::new(),
+            sync: shprd_core::settings::SyncStrategy::Merge,
+            checks: Vec::new(),
+        }
+    }
+
+    /// A forge with one open pull request whose merge state and checks are set.
+    struct GatedForge {
+        mergeable: Option<bool>,
+        checks: Option<bool>,
+        failing: Vec<String>,
+    }
+
+    impl shprd_git::forge::Forge for GatedForge {
+        fn find_open(
+            &self,
+            head: &str,
+        ) -> Result<Option<shprd_git::forge::Pr>, shprd_git::forge::ForgeError> {
+            Ok(Some(shprd_git::forge::Pr {
+                number: 7,
+                url: "https://forge/pr/7".into(),
+                head: head.into(),
+            }))
+        }
+        fn newest(
+            &self,
+            _head: &str,
+        ) -> Result<Option<shprd_git::forge::PrLook>, shprd_git::forge::ForgeError> {
+            Ok(Some(shprd_git::forge::PrLook {
+                url: "https://forge/pr/7".into(),
+                open: true,
+            }))
+        }
+        fn create(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<shprd_git::forge::Pr, shprd_git::forge::ForgeError> {
+            unreachable!()
+        }
+        fn edit_body(
+            &self,
+            _: u64,
+            _: &std::path::Path,
+        ) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn status(
+            &self,
+            _: u64,
+        ) -> Result<shprd_git::forge::PrStatus, shprd_git::forge::ForgeError> {
+            Ok(shprd_git::forge::PrStatus {
+                approved: false,
+                checks_passed: self.checks,
+                merged: false,
+                head_sha: "feed123".into(),
+            })
+        }
+        fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn mergeable(&self, _: u64) -> Result<Option<bool>, shprd_git::forge::ForgeError> {
+            Ok(self.mergeable)
+        }
+        fn failing_checks(&self, _: u64) -> Result<Vec<String>, shprd_git::forge::ForgeError> {
+            Ok(self.failing.clone())
+        }
+    }
+
+    #[test]
+    fn the_integration_pr_card_needs_a_clean_green_pull_request() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "a",
+            ],
+            vec!["checkout", "-q", "-b", "integration/x"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "b",
+            ],
+        ] {
+            git.run(&args).expect("git");
+        }
+        let release = release();
+        let judge = |mergeable, checks, failing: &[&str]| {
+            let forge = GatedForge {
+                mergeable,
+                checks,
+                failing: failing.iter().map(|s| s.to_string()).collect(),
+            };
+            judge_integration_pr(dir.path(), "main", "integration/x", &release, &forge)
+        };
+        assert_eq!(
+            judge(Some(true), Some(true), &[]),
+            PrVerdict::Open {
+                url: Some("https://forge/pr/7".into()),
+                head: Some("feed123".into())
+            },
+            "clean and green shows the card at its head"
+        );
+        assert_eq!(
+            judge(Some(false), Some(true), &[]),
+            PrVerdict::Held,
+            "conflicts"
+        );
+        assert_eq!(
+            judge(Some(true), Some(false), &["lint"]),
+            PrVerdict::Held,
+            "red"
+        );
+        assert_eq!(
+            judge(Some(true), None, &[]),
+            PrVerdict::Held,
+            "still running"
+        );
+    }
+
+    #[test]
+    fn configured_checks_decide_which_failures_hold_the_card() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+            .into_iter()
+            .chain(["--allow-empty", "-m"]);
+        git.run(&["init", "-q", "-b", "main"]).expect("git");
+        git.run(&commit.clone().chain(["a"]).collect::<Vec<_>>())
+            .expect("git");
+        git.run(&["checkout", "-q", "-b", "integration/x"])
+            .expect("git");
+        git.run(&commit.chain(["b"]).collect::<Vec<_>>())
+            .expect("git");
+        let mut release = release();
+        release.checks = vec!["lint".into()];
+        let judge = |failing: &[&str]| {
+            let forge = GatedForge {
+                mergeable: Some(true),
+                checks: Some(false),
+                failing: failing.iter().map(|s| s.to_string()).collect(),
+            };
+            judge_integration_pr(dir.path(), "main", "integration/x", &release, &forge)
+        };
+        assert!(
+            matches!(judge(&["docs"]), PrVerdict::Open { .. }),
+            "a red job outside release.checks does not hide the card"
+        );
+        assert_eq!(
+            judge(&["docs", "lint"]),
+            PrVerdict::Held,
+            "a red required check hides it"
+        );
+    }
+
+    /// A forge whose pull request head moves with a shared cell.
+    struct MovingForge(std::cell::RefCell<String>, std::cell::Cell<bool>);
+
+    impl shprd_git::forge::Forge for MovingForge {
+        fn find_open(
+            &self,
+            head: &str,
+        ) -> Result<Option<shprd_git::forge::Pr>, shprd_git::forge::ForgeError> {
+            Ok(Some(shprd_git::forge::Pr {
+                number: 7,
+                url: "https://forge/pr/7".into(),
+                head: head.into(),
+            }))
+        }
+        fn newest(
+            &self,
+            _head: &str,
+        ) -> Result<Option<shprd_git::forge::PrLook>, shprd_git::forge::ForgeError> {
+            Ok(Some(shprd_git::forge::PrLook {
+                url: "https://forge/pr/7".into(),
+                open: true,
+            }))
+        }
+        fn create(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<shprd_git::forge::Pr, shprd_git::forge::ForgeError> {
+            unreachable!()
+        }
+        fn edit_body(
+            &self,
+            _: u64,
+            _: &std::path::Path,
+        ) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn status(
+            &self,
+            _: u64,
+        ) -> Result<shprd_git::forge::PrStatus, shprd_git::forge::ForgeError> {
+            Ok(shprd_git::forge::PrStatus {
+                approved: false,
+                checks_passed: Some(true),
+                merged: false,
+                head_sha: self.0.borrow().clone(),
+            })
+        }
+        fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn mergeable(&self, _: u64) -> Result<Option<bool>, shprd_git::forge::ForgeError> {
+            Ok(Some(self.1.get()))
+        }
+    }
+
+    #[test]
+    fn a_cached_verdict_does_not_outlive_a_new_pull_request_head() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = |m: &str| {
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                m,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        };
+        git.run(&["init", "-q", "-b", "main"]).expect("git");
+        git.run(&commit("a").iter().map(String::as_str).collect::<Vec<_>>())
+            .expect("git");
+        git.run(&["checkout", "-q", "-b", "integration/cache"])
+            .expect("git");
+        git.run(&commit("b").iter().map(String::as_str).collect::<Vec<_>>())
+            .expect("git");
+        let forge = MovingForge(std::cell::RefCell::new("aaa111".into()), true.into());
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let shown = |snap: &mut crate::dto::SnapshotDto| {
+            snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+                base: "main".into(),
+                branch: "integration/cache".into(),
+                landed: 1,
+                url: None,
+                head: None,
+            });
+            crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
+            snap.integration_pr.as_ref().and_then(|p| p.head.clone())
+        };
+        assert_eq!(shown(&mut snap).as_deref(), Some("aaa111"));
+        *forge.0.borrow_mut() = "bbb222".into();
+        assert_eq!(
+            shown(&mut snap).as_deref(),
+            Some("bbb222"),
+            "a new head is checked again, not served from the cache"
+        );
+    }
+
+    /// A forge that answers like `MovingForge` until it is taken down, then
+    /// fails every question the way a spent rate limit does.
+    struct FlakyForge(MovingForge, std::cell::Cell<bool>);
+
+    impl FlakyForge {
+        fn err<T>(&self) -> Result<T, shprd_git::forge::ForgeError> {
+            Err(shprd_git::forge::ForgeError::Failed {
+                args: vec!["pr".into()],
+                code: Some(1),
+                stderr: "GraphQL: API rate limit already exceeded".into(),
+            })
+        }
+    }
+
+    impl shprd_git::forge::Forge for FlakyForge {
+        fn find_open(
+            &self,
+            head: &str,
+        ) -> Result<Option<shprd_git::forge::Pr>, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.find_open(head)
+            }
+        }
+        fn newest(
+            &self,
+            head: &str,
+        ) -> Result<Option<shprd_git::forge::PrLook>, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.newest(head)
+            }
+        }
+        fn create(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<shprd_git::forge::Pr, shprd_git::forge::ForgeError> {
+            unreachable!()
+        }
+        fn edit_body(
+            &self,
+            _: u64,
+            _: &std::path::Path,
+        ) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn status(
+            &self,
+            n: u64,
+        ) -> Result<shprd_git::forge::PrStatus, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.status(n)
+            }
+        }
+        fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {
+            Ok(())
+        }
+        fn mergeable(&self, n: u64) -> Result<Option<bool>, shprd_git::forge::ForgeError> {
+            if self.1.get() {
+                self.err()
+            } else {
+                self.0.mergeable(n)
+            }
+        }
+    }
+
+    #[test]
+    fn a_shown_card_survives_the_forge_failing_for_a_while() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let run = |args: &[&str]| git.run(args).expect("git");
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+        ];
+        run(&["init", "-q", "-b", "main"]);
+        run(&[&commit[..], &["a"]].concat());
+        run(&["checkout", "-q", "-b", "integration/m12"]);
+        run(&[&commit[..], &["b"]].concat());
+        let forge = FlakyForge(
+            MovingForge(std::cell::RefCell::new("aaa111".into()), true.into()),
+            false.into(),
+        );
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let shown = |snap: &mut crate::dto::SnapshotDto| {
+            snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+                base: "main".into(),
+                branch: "integration/m12".into(),
+                landed: 1,
+                url: None,
+                head: None,
+            });
+            crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
+            snap.integration_pr.as_ref().and_then(|p| p.head.clone())
+        };
+        assert_eq!(shown(&mut snap).as_deref(), Some("aaa111"));
+        // The forge's GraphQL budget is spent: every question fails.
+        forge.1.set(true);
+        assert_eq!(
+            shown(&mut snap).as_deref(),
+            Some("aaa111"),
+            "a forge that cannot answer does not take a shown card away"
+        );
+    }
+
+    #[test]
+    fn a_forge_that_cannot_answer_on_the_first_look_still_shows_the_card() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let run = |args: &[&str]| git.run(args).expect("git");
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+        ];
+        run(&["init", "-q", "-b", "main"]);
+        run(&[&commit[..], &["a"]].concat());
+        run(&["checkout", "-q", "-b", "integration/m12"]);
+        run(&[&commit[..], &["b"]].concat());
+        // Down from the very first question: a restart under a spent rate limit.
+        let forge = FlakyForge(
+            MovingForge(std::cell::RefCell::new("aaa111".into()), true.into()),
+            true.into(),
+        );
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+            base: "main".into(),
+            branch: "integration/m12".into(),
+            landed: 1,
+            url: None,
+            head: None,
+        });
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        assert!(
+            snap.integration_pr.is_some(),
+            "no forge answer yet is not a held card"
+        );
+        // The forge comes back: the next look judges it for real.
+        forge.1.set(false);
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        let pr = snap.integration_pr.expect("still shown");
+        assert_eq!(pr.head.as_deref(), Some("aaa111"));
+    }
+
+    #[test]
+    fn the_card_targets_the_release_target_when_the_run_is_based_on_its_integration_branch() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = |m: &str| {
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+                .into_iter()
+                .chain(["--allow-empty", "-m", m])
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let run = |args: Vec<String>| {
+            git.run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                .expect("git")
+        };
+        run(vec!["init".into(), "-q".into(), "-b".into(), "main".into()]);
+        run(commit("a"));
+        run(["checkout", "-q", "-b", "integration/m12"]
+            .map(String::from)
+            .to_vec());
+        run(commit("b"));
+        let forge = MovingForge(std::cell::RefCell::new("aaa111".into()), true.into());
+        let mut release = release();
+        release.target = "main".into();
+        // The run's base is its integration branch, as on purpose in a milestone.
+        let mut state = run_with_a_task();
+        if let Some(r) = state.run.as_mut() {
+            r.base_branch = "integration/m12".into();
+            r.integration_branch = "integration/m12".into();
+        }
+        let mut snap = snapshot(&state, NOW);
+        snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+            base: "integration/m12".into(),
+            branch: "integration/m12".into(),
+            landed: 1,
+            url: None,
+            head: None,
+        });
+        crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
+        let pr = snap.integration_pr.expect("the release card shows");
+        assert_eq!(pr.base, "main");
+        assert_eq!(pr.branch, "integration/m12");
+        assert_eq!(pr.url.as_deref(), Some("https://forge/pr/7"));
+        assert_eq!(pr.head.as_deref(), Some("aaa111"));
+    }
+
+    #[test]
+    fn a_cached_verdict_does_not_outlive_the_target_branch_moving() {
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        let commit = |m: &str| {
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+                .into_iter()
+                .chain(["--allow-empty", "-m", m])
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let run = |args: Vec<String>| {
+            git.run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                .expect("git")
+        };
+        run(vec!["init".into(), "-q".into(), "-b".into(), "main".into()]);
+        run(commit("a"));
+        run(["checkout", "-q", "-b", "integration/t"]
+            .map(String::from)
+            .to_vec());
+        run(commit("b"));
+        let forge = MovingForge(std::cell::RefCell::new("aaa111".into()), true.into());
+        let release = release();
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let shown = |snap: &mut crate::dto::SnapshotDto| {
+            snap.integration_pr = Some(crate::dto::IntegrationPrDto {
+                base: "main".into(),
+                branch: "integration/t".into(),
+                landed: 1,
+                url: None,
+                head: None,
+            });
+            crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
+            snap.integration_pr.is_some()
+        };
+        assert!(shown(&mut snap), "clean and green shows the card");
+        // The target moves and the pull request turns conflicting; its own
+        // head is unchanged.
+        run(["checkout", "-q", "main"].map(String::from).to_vec());
+        run(commit("c"));
+        forge.1.set(false);
+        assert!(
+            !shown(&mut snap),
+            "a moved target is judged again, not served from the cache"
+        );
+    }
+
+    #[test]
+    fn the_integration_pr_leaves_once_merged_closed_or_empty() {
+        use shprd_git::forge::PrLook;
+        let dir = tempfile::tempdir().expect("dir");
+        let git = shprd_git::git::Git::new(dir.path());
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "a",
+            ],
+            vec!["checkout", "-q", "-b", "integration/x"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "b",
+            ],
+        ] {
+            git.run(&args).expect("git");
+        }
+        let open = FakeForge(Some(PrLook {
+            url: "https://forge/pr/1".into(),
+            open: true,
+        }));
+        let closed = FakeForge(Some(PrLook {
+            url: "https://forge/pr/1".into(),
+            open: false,
+        }));
+        let none = FakeForge(None);
+        let release = release();
+        let judge =
+            |f: &FakeForge| judge_integration_pr(dir.path(), "main", "integration/x", &release, f);
+        assert_eq!(
+            judge(&open),
+            PrVerdict::Held,
+            "a pull request that cannot be looked up is held, never shown unchecked"
+        );
+        assert_eq!(
+            judge(&closed),
+            PrVerdict::Gone,
+            "merged or closed on the forge"
+        );
+        assert_eq!(
+            judge(&none),
+            PrVerdict::Held,
+            "no forge word holds it: nothing proves clean and green"
+        );
+        // Once main has everything the branch has, there is nothing to merge.
+        git.run(&["checkout", "-q", "main"]).expect("git");
+        git.run(&["merge", "-q", "--ff-only", "integration/x"])
+            .expect("git");
+        assert_eq!(judge(&open), PrVerdict::Gone, "nothing left to merge");
+    }
+
     #[test]
     fn the_integration_pr_waits_until_every_task_has_landed_or_dropped() {
         // A queued task is still to do: no pull request to show yet.
@@ -1103,12 +1986,18 @@ mod tests {
     fn a_ready_task_the_engine_lands_reads_landing_and_not_for_you() {
         let mut snap = snapshot(&run_with_a_task(), NOW);
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
-        let mut ids = std::collections::BTreeSet::new();
-        // Not in the set (protected, or the policy asks): it stays Ready, the person's.
-        crate::snapshot::apply_landing(&mut snap, &ids);
+        let mut waits = LandWaits::default();
+        // Waiting on the person (protected, or the policy asks): Ready, For you,
+        // and it carries the Accept.
+        waits.person.insert("T1".to_string());
+        crate::snapshot::apply_landing(&mut snap, &waits);
         assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::Ready);
-        ids.insert("T1".to_string());
-        crate::snapshot::apply_landing(&mut snap, &ids);
+        assert!(snap.tasks[0].derived.for_you && snap.tasks[0].awaits_accept);
+        let mut waits = LandWaits::default();
+        waits.engine.insert("T1".to_string());
+        snap.tasks[0].awaits_accept = false;
+        crate::snapshot::apply_landing(&mut snap, &waits);
+        assert!(!snap.tasks[0].awaits_accept);
         assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::Merging);
         assert_eq!(
             snap.tasks[0].derived.reason.as_deref(),
@@ -1186,8 +2075,9 @@ mod tests {
             .asks
             .insert(("T7".to_string(), "ask-1".to_string()), ask);
         let mut snap = snapshot(&state, NOW);
-        let mut landing = std::collections::BTreeSet::new();
-        landing.insert("T6".to_string());
+        let mut landing = LandWaits::default();
+        landing.engine.insert("T6".to_string());
+        landing.person.insert("T5".to_string());
         crate::snapshot::apply_landing(&mut snap, &landing);
         let for_you: Vec<(&str, bool)> = snap
             .tasks

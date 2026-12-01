@@ -133,7 +133,7 @@ test("a refused verb rolls the row back and says why in one line", async () => {
 
 test("the Tasks pane draws an old review-out task and its Needs you badge counts the open ask", () => {
   herdr.SHARED.clear();
-  herdr.setSpaces([{ folder: "/work/shop", active: true }]);
+  herdr.setSpaces([{ id: "spshop", folder: "/work/shop", active: true }]);
   const view = pane();
   Object.assign(view, {
     shut: new Set(),
@@ -142,7 +142,7 @@ test("the Tasks pane draws an old review-out task and its Needs you badge counts
     olderOpen: false,
     allDone: false,
     groupBy: "you",
-    chips: { primary: [], more: [] },
+    chips: [],
     view: "tasks",
     clearing: null,
     adding: false,
@@ -161,6 +161,7 @@ test("the Tasks pane draws an old review-out task and its Needs you badge counts
   });
   view.cache.set("/work/shop", {
     seq: 1,
+    spaces: [{ id: "sp-shop", name: "shop", folder: "/work/shop" }],
     tasks: [mk("OUT", "needs_you"), mk("OLD", "queued")],
     asks: [{ id: "review-out-2", task: "OUT", kind: "question", text: "OUT: review failed", options: ["retry with another round", "take it as it is", "drop it"] }],
     needs: [{ seq: 1, task: "OUT", body: "OUT: review failed", default_action: "x", kind: "decision", actions: ["review", "drop"] }],

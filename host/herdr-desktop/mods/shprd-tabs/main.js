@@ -212,7 +212,8 @@ export default class Tabs extends View {
     try {
       this.icons = harnessIcons(await knownAgents());
     } catch {
-      // No icons: the tab is words only.
+      // No icons yet: the tab is words only, and the next paint asks again.
+      this.iconsRead = false;
     }
   }
 
@@ -574,7 +575,7 @@ export default class Tabs extends View {
    * what matters.
    */
   pill(t, colors, row) {
-    const fill = row.tone === "dim" ? t.dim : (colors[row.tone] ?? t.dim);
+    const fill = row.tone === "dim" ? t.dim : (colors[row.color ?? row.tone] ?? t.dim);
     const line = row.active ? t.raised : t.chrome;
     return h_flex()
       .id(`tab-${row.id}`)

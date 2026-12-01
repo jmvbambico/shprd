@@ -360,9 +360,11 @@ impl Watch {
         self.idle_since_ms = None;
         let reason = String::from(EXIT_REASON);
         if self.exit_count > p.exit_budget.max(1) {
+            // The same words `resume` rebuilds from the log, so a human's
+            // hand-off lifts this parking even when no tick saw it parked.
             self.health = Health::Escalated {
                 since_ms: now_ms,
-                reason: reason.clone(),
+                reason: String::from(ParkReason::ExitBudget.reason()),
             };
             return vec![Action::Escalate {
                 reason: exit_escalation_reason(self.exit_count),

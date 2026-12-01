@@ -9,9 +9,11 @@ members = [
     "crates/shprd-mux",
     "crates/shprd-mux-herdr",
     "crates/shprd-mux-hc",
+    "crates/shprd-api",
     "crates/shprd-server",
     "crates/shprd-remote",
     "crates/shprd",
+    "crates/shprd-tui",
 ]
 
 [workspace.package]
@@ -25,11 +27,13 @@ version = "0.0.0"
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["ws"] }
+crossterm = "0.29"
 chrono = { version = "0.4", features = ["clock"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 http-body-util = "0.1"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rust-embed = { version = "8", features = ["debug-embed", "mime-guess"] }

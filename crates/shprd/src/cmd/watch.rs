@@ -32,6 +32,121 @@ use crate::cmd::spawn::{self, Program, SpawnEnv};
 use crate::cmd::{deliver, review, verdict};
 use crate::ctx::{CliError, Ctx};
 
+/// Whether process `pid` is still running.
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(true)
+}
+
+/// How long a permission card must be open before its pane may call it stale.
+///
+/// A prompt takes a moment to draw after the hook raises its card; reading the
+/// pane inside that window would close a card whose prompt is about to appear.
+const PROMPT_DRAW_GRACE_MS: u64 = 15_000;
+
+/// Screen text that means a permission prompt is waiting for a keypress.
+const PERMISSION_PROMPT_MARKERS: [&str; 5] = [
+    "do you want to",
+    "esc to cancel",
+    "(y/n)",
+    "don't ask again",
+    "allow this",
+];
+
+/// Whether the pane of `task` is readable and shows no permission prompt.
+///
+/// `false` whenever the answer is uncertain: no pane, a host that will not
+/// hand the screen over, or a host that reports the agent blocked.
+fn prompt_is_gone(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
+    let Some(attempt) = task.attempts.last() else {
+        return false;
+    };
+    let Some(tab) = recorded_tab(env, &task.id, attempt.n) else {
+        return false;
+    };
+    let Ok(Some(pane)) = pane_for(mux, env, &tab) else {
+        return false;
+    };
+    if matches!(mux.agent_state(&pane), Ok(AgentState::Blocked)) {
+        return false;
+    }
+    let Ok(screen) = mux.read(&pane, 20) else {
+        return false;
+    };
+    let screen = screen.to_lowercase();
+    !PERMISSION_PROMPT_MARKERS
+        .iter()
+        .any(|marker| screen.contains(marker))
+}
+
+/// Closes every open permission card whose prompt is gone.
+///
+/// A prompt answered in the pane, declined by the program's own timeout or left
+/// behind by an agent that moved on leaves nobody to read the card's answer,
+/// yet its hook may sit blocked for the rest of the card's life. The prompt is
+/// gone when the hook that raised the card has exited, or when the worker's
+/// pane (after a short draw grace) no longer shows a permission prompt. The
+/// card is answered with its refusing choice and leaves For you. A card with no
+/// owner and no readable pane, or one already answered, is left alone.
+fn close_stale_asks(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    state: &RunState,
+    now_ms: u64,
+    lines: &mut Vec<String>,
+) {
+    let queue = shprd_core::ask::AskQueue::for_repo(&env.ctx.root);
+    let engine = env.ctx.as_actor(Actor::Engine);
+    for ((task, ask), record) in &state.asks {
+        if record.answer.is_some() || record.expires_at_ms.is_some_and(|until| until <= now_ms) {
+            continue;
+        }
+        if matches!(queue.answer_of(task, ask), Ok(Some(_))) {
+            continue;
+        }
+        let hook_gone = queue
+            .owner_of(task, ask)
+            .is_some_and(|pid| !process_alive(pid));
+        let pane_gone = record.kind == shprd_core::ask::AskKind::Permission
+            && now_ms.saturating_sub(record.created_at_ms) >= PROMPT_DRAW_GRACE_MS
+            && state
+                .tasks
+                .get(task)
+                .is_some_and(|task| prompt_is_gone(mux, env, task));
+        if !hook_gone && !pane_gone {
+            continue;
+        }
+        let answer = record
+            .options
+            .iter()
+            .find(|option| {
+                matches!(
+                    option.trim().to_ascii_lowercase().as_str(),
+                    "deny" | "reject" | "no"
+                )
+            })
+            .or(record.options.last())
+            .cloned()
+            .unwrap_or_else(|| String::from("no longer waiting"));
+        let _ = queue.answer(task, ask, &answer, now_ms);
+        match engine.commit(EventKind::AskAnswered {
+            task: task.clone(),
+            ask: ask.clone(),
+            answer,
+        }) {
+            Ok(_) => lines.push(format!(
+                "closed the card {ask} of {task}: its prompt is gone"
+            )),
+            Err(err) => eprintln!("warning: could not close the card {ask} of {task}: {err}"),
+        }
+    }
+}
+
 /// The newest `*.jsonl` file in `dir`, if the directory holds one.
 ///
 /// A directory that cannot be read yields `None`: a missing record says
@@ -144,6 +259,12 @@ pub struct Watcher {
     /// A reviewer's bad file is one escalation, not one per tick: the mark is
     /// cleared by a rewrite, which is the reviewer's second chance.
     rejected: BTreeMap<PathBuf, SystemTime>,
+    /// Per review request: the mtime of the unreadable `findings.json` the
+    /// reviewer was asked to rewrite.
+    ///
+    /// The reviewer is asked once. A file rewritten and still unreadable, or one
+    /// left untouched past [`shprd_core::review::REWRITE_GRACE`], is escalated.
+    rewrite_asked: BTreeMap<(PathBuf, u64), SystemTime>,
     /// Per reviewer tab: the last lines its pane showed.
     ///
     /// A pane that is gone cannot be read, so the output a crash card quotes is
@@ -169,6 +290,7 @@ impl Watcher {
             cooldowns: BTreeMap::new(),
             policy,
             rejected: BTreeMap::new(),
+            rewrite_asked: BTreeMap::new(),
             reviewer_tails: BTreeMap::new(),
             orchestrator_blocked_since: None,
             orchestrator_escalated: false,
@@ -189,6 +311,7 @@ impl Watcher {
         let mut lines = Vec::new();
         self.tick_cooldowns(env, &state, now_ms, &mut lines)?;
         self.tick_reviews(mux, env, &state, &mut lines)?;
+        close_stale_asks(mux, env, &state, now_ms, &mut lines);
         for task in state.tasks.values() {
             // Only work in flight is watched: a task that reported has nothing
             // to hand over, and one a human dropped is nobody's worker to miss.
@@ -250,14 +373,38 @@ impl Watcher {
                 // body begins with the marker the service's own pass compares, so
                 // `watch` and `serve` cannot each escalate the same file.
                 let marker = shprd_core::review::invalid_findings_prefix(&task.id);
-                if state.escalations.iter().any(|escalation| {
-                    escalation.task.as_deref() == Some(task.id.as_str())
-                        && escalation.body.starts_with(&marker)
-                }) {
+                if shprd_core::tick::invalid_findings_escalated(state, task) {
                     continue;
                 }
                 if self.rejected.get(&path) == Some(&modified) {
                     continue;
+                }
+                // The reviewer gets one chance to fix its own file before a
+                // person is told: it is still open and knows what it wrote.
+                let request = task
+                    .latest_attempt()
+                    .and_then(|found| found.reviews.last())
+                    .map_or(0, |request| request.seq);
+                let key = (path.clone(), request);
+                match self.rewrite_asked.get(&key) {
+                    None => {
+                        if ask_rewrite(mux, env, (&task.id, attempt), &err.to_string()) {
+                            self.rewrite_asked.insert(key, modified);
+                            lines.push(format!(
+                                "asked {}'s reviewer to rewrite findings.json",
+                                task.id
+                            ));
+                            continue;
+                        }
+                    }
+                    Some(asked) => {
+                        let waited = modified
+                            .elapsed()
+                            .is_ok_and(|age| age >= shprd_core::review::REWRITE_GRACE);
+                        if *asked == modified && !waited {
+                            continue;
+                        }
+                    }
                 }
                 self.rejected.insert(path, modified);
                 env.ctx.commit(EventKind::Escalated {
@@ -877,6 +1024,14 @@ fn tick_task(
         watcher.watches.remove(&key);
         return Ok(());
     }
+    // A worker whose pane is gone and that never handed in is recorded stopped
+    // in this very pass, so its slot frees even if nothing can replace it. The
+    // hand-off below restarts it (a stopped attempt may be handed on, worktree
+    // and commits kept) and a failed or exhausted one leaves the escalation
+    // card the coordinator restarts it from.
+    if process_exited {
+        stop_lost_attempt(env, events, &task.id, attempt.n, true, lines);
+    }
     let record_error = record_error(
         program,
         &env.transcript_roots,
@@ -989,6 +1144,44 @@ fn tick_task(
     Ok(())
 }
 
+/// Whether the attempt ever handed in, with any status.
+fn has_reported(events: &[Event], task: &str, attempt: u32) -> bool {
+    events.iter().any(|event| {
+        matches!(&event.kind, EventKind::Reported { task: id, attempt: n, .. }
+            if id == task && *n == attempt)
+    })
+}
+
+/// Records an attempt whose worker is gone, that nobody could replace and that
+/// never reported, as stopped.
+///
+/// Without it the board keeps the task Working for ever, its slot stays taken
+/// and a restart is refused. The escalation the caller already raised is the
+/// card the coordinator restarts it from, keeping the worktree and its commits.
+/// An attempt that handed in is left alone: the hand-in is the engine's to
+/// review. A failed write is a line in the pass, not a failed pass.
+fn stop_lost_attempt(
+    env: &SpawnEnv<'_>,
+    events: &[Event],
+    task: &str,
+    attempt: u32,
+    process_exited: bool,
+    lines: &mut Vec<String>,
+) {
+    if !process_exited || has_reported(events, task, attempt) {
+        return;
+    }
+    match env.ctx.commit(EventKind::TaskStopped {
+        task: task.to_string(),
+        attempt,
+    }) {
+        Ok(_) => lines.push(format!(
+            "stopped {task}: its worker is gone and no report followed"
+        )),
+        Err(err) => lines.push(format!("cannot record {task} as stopped: {err}")),
+    }
+}
+
 /// Records that a hand-off failed, without stopping the pass.
 fn escalate(env: &SpawnEnv<'_>, task: &str, err: &CliError, lines: &mut Vec<String>) {
     let kind = EventKind::Escalated {
@@ -1037,6 +1230,32 @@ fn reviews_dir(env: &SpawnEnv<'_>) -> Option<PathBuf> {
 /// same file and must trust it at the same age.
 pub(crate) fn settled_mtime(path: &Path) -> Option<SystemTime> {
     shprd_core::review::settled_mtime(path)
+}
+
+/// Tells a reviewer its `findings.json` could not be read and asks it to write
+/// the file again, returning whether the message reached its pane.
+fn ask_rewrite(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    (task, attempt): (&str, u32),
+    err: &str,
+) -> bool {
+    let record = review::tab_record_path(&env.briefs_dir, &env.run, task, attempt);
+    let Some(tab) = std::fs::read_to_string(record)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|tab| !tab.is_empty())
+    else {
+        return false;
+    };
+    let Ok(Some(pane)) = pane_for(mux, env, &tab) else {
+        return false;
+    };
+    let text = format!(
+        "Your findings.json could not be read ({}). Rewrite it as one valid JSON array of findings, with nothing before or after the array, then stop.",
+        err.replace('\n', " ")
+    );
+    mux.write(&pane, &text, true).is_ok()
 }
 
 /// The attempt of `task` a review is still owed for, if there is one.
@@ -2216,6 +2435,79 @@ project_dirs = []
         assert_eq!(escalations, 1, "the exit past the budget escalates");
     }
 
+    /// A worker that keeps dying with no report is recorded as stopped, so the
+    /// board stops saying Working, the slot is free and a restart is allowed.
+    #[test]
+    fn a_dead_worker_that_never_reported_is_recorded_as_stopped() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let policy = Policy::default();
+        let t0 = 1_700_000_000_000u64;
+        let mut watcher = Watcher::new(policy.clone());
+        for round in 0..=policy.exit_budget {
+            let fresh = one_exit(
+                &mut watcher,
+                &ctx,
+                &env,
+                &mux,
+                1,
+                t0 + 10_000 * round as u64,
+            );
+            assert_eq!(
+                count(&fresh, |kind| matches!(kind, EventKind::TaskStopped { .. })),
+                1,
+                "every exit with no report is stopped in the pass that sees it: {fresh:?}"
+            );
+        }
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Failed);
+        assert!(!state.tasks["T1"].attempts[0].worktree.is_empty());
+        let later = one_exit(&mut watcher, &ctx, &env, &mux, 1, t0 + 100_000);
+        assert!(later.is_empty(), "nothing more is decided: {later:?}");
+    }
+
+    /// A worker that handed in and then ended is the engine's to review, not a
+    /// lost attempt: nothing is stopped.
+    #[test]
+    fn a_pane_gone_after_a_report_is_not_stopped() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        ctx.commit(EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: ReportStatus::Completed,
+            summary: "did it".to_string(),
+            tests: Vec::new(),
+            checks: vec![shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            )],
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        let mut watcher = Watcher::new(Policy::default());
+        let t0 = 1_700_000_000_000u64;
+        for round in 0..5u64 {
+            let fresh = one_exit(&mut watcher, &ctx, &env, &mux, 1, t0 + 10_000 * round);
+            assert_eq!(
+                count(&fresh, |kind| matches!(kind, EventKind::TaskStopped { .. })),
+                0,
+                "{fresh:?}"
+            );
+        }
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert_ne!(state.tasks["T1"].status, TaskStatus::Failed);
+    }
+
     /// The exit streak is the log's, not a counter in memory: a watchdog that
     /// restarts must not hand off an attempt whose budget is already spent.
     #[test]
@@ -2399,6 +2691,7 @@ project_dirs = []
         })
         .unwrap_or_else(|err| panic!("{err}"));
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -2536,6 +2829,7 @@ project_dirs = []
         })
         .unwrap_or_else(|err| panic!("{err}"));
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -2605,22 +2899,7 @@ project_dirs = []
         // A human gives up on the attempt and spawns the next one: the log now
         // holds a worker newer than the escalation, so the watchdog watches
         // again instead of staying parked.
-        ctx.commit(EventKind::Reported {
-            task: "T1".to_string(),
-            attempt: 1,
-            status: ReportStatus::Failed,
-            summary: "died four times".to_string(),
-            tests: Vec::new(),
-            checks: vec![shprd_core::event::CheckReport::passed(
-                "tests",
-                "cargo test",
-            )],
-            changed_paths: Vec::new(),
-            commit: None,
-            skills_used: Vec::new(),
-            proofs: Vec::new(),
-        })
-        .unwrap_or_else(|err| panic!("{err}"));
+        // The stop the watchdog recorded already left the attempt Failed.
         // The human also clears the dead attempt's worktree and branch.
         let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
         let dead = &state.tasks["T1"].attempts[0];
@@ -2722,6 +3001,7 @@ project_dirs = []
 
         // A human carries the hand-off out by hand: same attempt, new worker.
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -2822,6 +3102,7 @@ project_dirs = []
         })
         .unwrap_or_else(|err| panic!("{err}"));
         ctx.commit(EventKind::HandedOff {
+            to_model: None,
             task: "T1".to_string(),
             from_agent: "sh".to_string(),
             to_agent: "sh".to_string(),
@@ -2866,6 +3147,7 @@ project_dirs = []
             dealt(
                 seq,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "T1".to_string(),
                     from_agent: "sh".to_string(),
                     to_agent: "pi".to_string(),
@@ -2976,6 +3258,7 @@ project_dirs = []
             dealt(
                 seq,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "T1".to_string(),
                     from_agent: "sh".to_string(),
                     to_agent: "sh".to_string(),
@@ -3048,6 +3331,7 @@ project_dirs = []
             dealt(
                 seq,
                 EventKind::HandedOff {
+                    to_model: None,
                     task: "T1".to_string(),
                     from_agent: "sh".to_string(),
                     to_agent: "sh".to_string(),
@@ -3333,6 +3617,120 @@ project_dirs = []
         assert!(
             !lines.iter().any(|line| line.contains("review p")),
             "a review this pass did not decide is not reported as its own: {lines:?}"
+        );
+    }
+
+    /// The reviewer's tab, recorded the way `shprd agent review` records it.
+    fn reviewer_tab(scratch: &Scratch, env: &SpawnEnv<'_>) -> (FakeMux, PaneId) {
+        let mux = mux_with_workspace(scratch);
+        let space = mux
+            .find_space(&spawn::repo_space_name(&scratch.repo_name()))
+            .unwrap_or_else(|err| panic!("{err}"))
+            .unwrap_or_else(|| panic!("no space"));
+        let tab = mux.with_pane(&space.id, "reviewer");
+        let record = review::tab_record_path(&env.briefs_dir, &env.run, "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap_or(&env.briefs_dir))
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(&record, tab.id.as_str()).unwrap_or_else(|err| panic!("{err}"));
+        (mux, tab.root_pane)
+    }
+
+    /// A malformed file is first sent back to the reviewer; the rewrite it
+    /// answers with is read and its verdict recorded, with no escalation.
+    #[test]
+    fn malformed_then_valid_findings_record_a_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["codex"]);
+        awaiting_review_task(&ctx);
+        let (mux, pane) = reviewer_tab(&scratch, &env);
+        write_findings(&env, &scratch, "[] trailing", Duration::from_secs(10));
+
+        let mut watcher = Watcher::new(Policy::default());
+        let before = events(&ctx).len();
+        let lines = watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            !appended(&events(&ctx)[before..], is_escalation),
+            "the reviewer is asked first: {lines:?}"
+        );
+        let sent = prompts(&mux);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].0, pane);
+        assert!(sent[0].1.contains("Rewrite"), "{}", sent[0].1);
+
+        // Still waiting, so nothing more is said.
+        watcher
+            .tick(&mux, &env, 1_700_000_010_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(prompts(&mux).len(), 1, "asked once");
+        assert!(!appended(&events(&ctx)[before..], is_escalation));
+
+        write_findings(&env, &scratch, "[]", Duration::from_secs(10));
+        let lines = watcher
+            .tick(&mux, &env, 1_700_000_020_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            appended(&events(&ctx)[before..], |kind| matches!(
+                kind,
+                EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE
+            )),
+            "no verdict: {lines:?}"
+        );
+    }
+
+    /// A reviewer that rewrites the file and still gets it wrong is escalated.
+    #[test]
+    fn a_rewrite_that_is_still_malformed_is_escalated() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["codex"]);
+        awaiting_review_task(&ctx);
+        let (mux, _) = reviewer_tab(&scratch, &env);
+        write_findings(&env, &scratch, "nope", Duration::from_secs(20));
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let before = events(&ctx).len();
+        write_findings(&env, &scratch, "still nope", Duration::from_secs(10));
+        watcher
+            .tick(&mux, &env, 1_700_000_010_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(appended(&events(&ctx)[before..], is_escalation));
+    }
+
+    /// An attempt whose first review was escalated for unreadable findings is
+    /// reviewed again, and the new review's valid findings are recorded.
+    #[test]
+    fn an_escalated_attempt_reviewed_again_gets_its_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["codex"]);
+        awaiting_review_task(&ctx);
+        write_findings(&env, &scratch, "not json", Duration::from_secs(10));
+        let mut watcher = Watcher::new(Policy::default());
+        let (first, _) = tick_events(&mut watcher, &ctx, &env, 1_700_000_000_000);
+        assert!(first.iter().any(|l| l.contains("invalid")), "{first:?}");
+
+        // `review --again`: a second request, and the file removed then rewritten.
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "codex".to_string(),
+            degraded: false,
+            note: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        write_findings(&env, &scratch, "[]", Duration::from_secs(10));
+        let (lines, fresh) = tick_events(&mut watcher, &ctx, &env, 1_700_000_100_000);
+        assert!(
+            appended(&fresh, |kind| matches!(
+                kind,
+                EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE
+            )),
+            "the second review was never read: {lines:?}"
         );
     }
 
@@ -4144,6 +4542,114 @@ project_dirs = []
             integrated[0].line,
             "all tasks integrated: shprd gate, then shprd land"
         );
+    }
+
+    /// SHP-30: a permission card whose prompt is gone (the hook behind it died:
+    /// answered in the pane, auto-declined, or the agent moved on) closes within
+    /// one watch pass, while one whose hook still waits stays open.
+    #[test]
+    fn a_permission_card_closes_when_its_prompt_is_gone() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        let queue = AskQueue::for_repo(&ctx.root);
+        let raise = |id: &str, pid: u32| {
+            let ask = Ask::new(id, "T1", AskKind::Permission, "Run: cargo test", 1_000)
+                .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+                .expires_at(4_102_444_800_000);
+            queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+            queue
+                .set_owner("T1", id, pid)
+                .unwrap_or_else(|err| panic!("{err}"));
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: id.to_string(),
+                ask_kind: AskKind::Permission,
+                text: "Run: cargo test".to_string(),
+                options: vec!["Allow".to_string(), "Deny".to_string()],
+                created_at_ms: 1_000,
+                expires_at_ms: ask.expires_at_ms,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        };
+        // A hook that has exited, reaped so its pid is free.
+        let mut gone = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|err| panic!("{err}"));
+        let dead = gone.id();
+        gone.wait().unwrap_or_else(|err| panic!("{err}"));
+        raise("gone", dead);
+        raise("waiting", std::process::id());
+
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let answer_of = |id: &str| {
+            state.asks[&("T1".to_string(), id.to_string())]
+                .answer
+                .as_ref()
+                .map(|a| a.text.clone())
+        };
+        assert_eq!(answer_of("gone").as_deref(), Some("Deny"));
+        assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
+    }
+
+    /// SHP-30: a prompt answered in the pane while its hook still waits closes
+    /// the card in one pass; a prompt still on screen keeps it open.
+    #[test]
+    fn a_permission_card_closes_when_the_pane_no_longer_shows_its_prompt() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
+        let queue = AskQueue::for_repo(&ctx.root);
+        // The hook (this process) stays alive throughout.
+        let ask = Ask::new("live", "T1", AskKind::Permission, "Run: cargo test", 1_000)
+            .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "live", std::process::id())
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "live".to_string(),
+            ask_kind: AskKind::Permission,
+            text: "Run: cargo test".to_string(),
+            options: vec!["Allow".to_string(), "Deny".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: ask.expires_at_ms,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        let answered = || {
+            let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+            state.asks[&("T1".to_string(), "live".to_string())]
+                .answer
+                .as_ref()
+                .map(|a| a.text.clone())
+        };
+        let mut watcher = Watcher::new(Policy::default());
+        mux.set_screen(
+            &pane,
+            "Bash command\ncargo test\nDo you want to proceed?\n1. Yes",
+        );
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(answered(), None, "a prompt on screen keeps its card");
+        // Resolved in the pane, without the board.
+        mux.set_screen(&pane, "ran cargo test\nall green");
+        watcher
+            .tick(&mux, &env, 1_700_000_005_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(answered().as_deref(), Some("Deny"));
     }
 
     #[test]
