@@ -20,7 +20,10 @@ use super::{Cut, ReadError, claude::cut_claude, codex::cut_codex, pi::cut_pi, sq
 pub fn newest_record(program: &str, home: &Path, cwd: &Path) -> Option<PathBuf> {
     match program {
         "claude" => {
-            let slug = cwd.to_string_lossy().replace(['/', '.'], "-");
+            let slug = shprd_agents::transcript::cwd_slug(
+                shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+                cwd,
+            );
             newest_with_extension(&home.join(".claude").join("projects").join(slug), "jsonl")
         }
         "pi" => {
@@ -171,7 +174,10 @@ mod tests {
     fn finds_and_reads_a_claude_record() {
         let home = tempfile::tempdir().unwrap();
         let cwd = Path::new("/tmp/worktree");
-        let slug = cwd.to_string_lossy().replace(['/', '.'], "-");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
         let dir = home.path().join(".claude").join("projects").join(slug);
         fs::create_dir_all(&dir).unwrap();
         let line = r#"{"timestamp":"2026-10-27T06:30:00Z","type":"assistant","isApiErrorMessage":true,"error":"rate_limit","message":{"role":"assistant","content":[{"type":"text","text":"Rate limit reached"}]}}"#;

@@ -1921,6 +1921,7 @@ dependencies = [
  "chrono-tz",
  "rusqlite",
  "serde_json",
+ "shprd-agents",
  "shprd-mux",
  "tempfile",
  "thiserror",

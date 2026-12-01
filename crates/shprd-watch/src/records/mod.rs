@@ -194,8 +194,6 @@ impl ReadError {
 
 /// Authentication keywords: the login is gone, which waiting cannot fix.
 const AUTH: &[&str] = &[
-    "401",
-    "403",
     "authentication",
     "invalid api key",
     "authorization",
@@ -208,7 +206,7 @@ const AUTH: &[&str] = &[
 ];
 /// Rate-limit keywords: checked before the allowance group, because
 /// "rate limit reached" contains "limit reached" too.
-const RATE_LIMIT: &[&str] = &["rate limit", "rate_limit", "429", "too many requests"];
+const RATE_LIMIT: &[&str] = &["rate limit", "rate_limit", "too many requests"];
 /// Allowance keywords: the account has nothing left until it resets.
 const QUOTA: &[&str] = &[
     "usage limit",
@@ -216,6 +214,8 @@ const QUOTA: &[&str] = &[
     "monthly limit",
     "limit reached",
     "hit your limit",
+    "-hour limit",
+    "session limit",
     "quota",
     "insufficient",
     "credit",
@@ -225,7 +225,6 @@ const QUOTA: &[&str] = &[
 /// Provider-down and timeout keywords: waiting is the fix.
 const OVERLOADED: &[&str] = &[
     "overloaded",
-    "529",
     "at capacity",
     "timed out",
     "timeout",
@@ -262,11 +261,22 @@ const OVERLOADED: &[&str] = &[
 pub fn classify(text: &str) -> ErrorKind {
     let normalised = text.replace('_', " ").to_lowercase();
     let hit = |needles: &[&str]| needles.iter().any(|n| normalised.contains(n));
+    let code = |codes: &[&str]| {
+        normalised
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| codes.contains(&token))
+    };
     if hit(AUTH) {
         ErrorKind::Auth
-    } else if hit_allowance(&normalised) {
+    } else if hit_allowance(&normalised)
+        || (normalised.contains("limit") && normalised.contains("hit your"))
+    {
         ErrorKind::Quota
+    } else if code(&["401", "403"]) {
+        ErrorKind::Auth
     } else if hit(RATE_LIMIT) {
+        ErrorKind::RateLimit
+    } else if code(&["429"]) {
         ErrorKind::RateLimit
     } else if hit(OVERLOADED) || has_5xx(&normalised) {
         ErrorKind::Overloaded
@@ -651,6 +661,19 @@ mod tests {
     }
 
     #[test]
+    fn a_five_hour_limit_is_quota_and_numbers_are_not_codes() {
+        assert_eq!(
+            classify("You've hit your 5-hour limit · resets 1:30am (Asia/Saigon)"),
+            ErrorKind::Quota
+        );
+        assert_eq!(
+            classify("rate_limit Limit 40000, Used 34012, Requested 7403. try again in 1.401s"),
+            ErrorKind::RateLimit
+        );
+        assert_eq!(classify("HTTP 401"), ErrorKind::Auth);
+    }
+
+    #[test]
     fn classifies_rate_limit_words() {
         assert_eq!(classify("rate_limit"), ErrorKind::RateLimit);
         assert_eq!(classify("Error 429: slow down"), ErrorKind::RateLimit);
@@ -684,7 +707,10 @@ mod tests {
     fn a_chat_tail_skips_the_brief_and_keeps_the_conversation() {
         let home = tempfile::tempdir().unwrap();
         let cwd = Path::new("/tmp/worktree");
-        let slug = cwd.to_string_lossy().replace(['/', '.'], "-");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
         let dir = home.path().join(".claude").join("projects").join(slug);
         std::fs::create_dir_all(&dir).unwrap();
         let lines = [
