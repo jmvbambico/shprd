@@ -448,7 +448,8 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     let head = head_of(ctx.repo, found)?;
     // What a person approves is what a reviewer saw: a tip that is not the
     // reviewed commit holds commits nobody has looked at.
-    if let Some(reviewed) = shprd_core::tick::landing_head(found, None)
+    let forge = crate::snapshot::forge_head(&folded, found);
+    if let Some(reviewed) = shprd_core::tick::landing_head(found, forge.as_deref())
         && !shprd_core::tick::same_commit(reviewed, &head)
     {
         return Err(ApiReject::refused(format!(
