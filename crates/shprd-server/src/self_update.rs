@@ -397,8 +397,6 @@ impl<S: Steps> Pipeline<'_, S> {
         let Some(mine) = Held::try_take(mine) else {
             return vec![Outcome::Busy];
         };
-        // Then the machine's: another repository's update is one binary being
-        // swapped, so this one waits its turn rather than being dropped.
         let mut outcomes = Vec::new();
         for _ in 0..MAX_PASSES {
             let seen = read_request(self.dirs, self.repo);
