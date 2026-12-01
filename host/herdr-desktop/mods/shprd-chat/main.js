@@ -105,6 +105,22 @@ const PICK_SETTLE_MS = 1200;
 /** How long a restart the person asked for keeps the conversation, ms. */
 const KEEP_MS = 10 * 60 * 1000;
 
+/** How many conversations the window keeps, newest first; a thread visits each task. */
+const CHATS_KEPT = 12;
+
+/**
+ * Drops the oldest conversations from `chats` beyond `kept`, never the one `keep`.
+ *
+ * A `Map` keeps insertion order, so the front is the oldest visited.
+ */
+function evict(chats, keep, kept) {
+  if (!chats || chats.size <= kept) return;
+  for (const key of chats.keys()) {
+    if (chats.size <= kept) break;
+    if (key !== keep) chats.delete(key);
+  }
+}
+
 /** A second Enter this close to the first is the same press (the key and the chord's submit), ms. */
 const ENTER_DEBOUNCE_MS = 120;
 
@@ -557,6 +573,12 @@ export default class Chat extends View {
       if (reset) {
         this.chats.clear();
         this.loaded.clear();
+      } else {
+        // Every conversation the person opened is kept so coming back is
+        // instant, and a thread visits each task: nothing evicted them, so the
+        // window held one conversation per task for its whole life (D22). The
+        // newest still win, and the one coming back is never evicted.
+        evict(this.chats, now, CHATS_KEPT);
       }
     }
     const kept = this.chats?.get(now) ?? null;

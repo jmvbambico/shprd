@@ -422,15 +422,25 @@ pub fn plan(
     // A merged pull request releases what it pushed. The ledger must hold the
     // remote branch `Live` and the merge must name that exact branch as its
     // head: a stale or foreign name is never deleted from `origin`.
-    if let Some(pr) = &state.pr
-        && pr.merged
-    {
+    //
+    // Every task lands through its own pull request, so the run's is not the
+    // only one that pushes a branch: a merged task pull request releases its
+    // head the same way. Only the run's used to be planned, and a milestone
+    // left every task branch on `origin` (S23).
+    let merged_heads: BTreeMap<&str, &str> = state
+        .pr
+        .iter()
+        .chain(state.tasks.values().filter_map(|task| task.pr.as_ref()))
+        .filter(|pr| pr.merged)
+        .map(|pr| (pr.head.as_str(), pr.url.as_str()))
+        .collect();
+    if !merged_heads.is_empty() {
         for ((kind, name), record) in &state.resources {
             if *kind != ResourceKind::RemoteBranch
                 || record.status != ResourceStatus::Live
                 || !layout.owns_branch(name)
                 || is_protected_branch(name)
-                || pr.head != *name
+                || !merged_heads.contains_key(name.as_str())
             {
                 continue;
             }

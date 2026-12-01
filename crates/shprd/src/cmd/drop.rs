@@ -77,7 +77,14 @@ pub fn drop_task(
     // its branch would otherwise record `TaskLanded` on a task this verb is
     // dropping, and the janitor would then delete what the drop promised to
     // keep. A drop never lands, so it takes only the one lock.
-    let home = crate::ctx::resolve_home(home)?;
+    let home = crate::ctx::resolve_home(home).map_err(|err| {
+        // The same refusal the tab check below gives: a drop that cannot find
+        // the home cannot check the tabs it must close, and nothing is written.
+        CliError::Invalid(anyhow!(err).context(format!(
+            "the home directory could not be resolved, so the tabs recorded for task {} cannot be checked: pass --home or set SHPRD_HOME, then run `shprd drop` again",
+            args.task
+        )))
+    })?;
     let layout = crate::ctx::resolve_layout(Some(&home), &ctx.root)?;
     let repo_name = crate::cmd::land::repo_name(ctx)?;
     let _land = shprd_git::integrate::lock_land_in(&layout, &repo_name, &args.task)

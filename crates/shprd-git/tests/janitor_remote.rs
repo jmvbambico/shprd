@@ -257,6 +257,63 @@ fn an_open_pull_request_releases_nothing_on_origin() {
     assert!(is_dir(&worktree), "the worktree stays too");
 }
 
+/// Every task lands through its own pull request, and its merged head is what
+/// pushed the branch: the janitor deleted only the run's, so a milestone left
+/// every task branch on `origin` (S23).
+#[test]
+fn a_merged_task_branch_is_deleted_from_origin_too() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let worktree = integration_worktree(&repo, &layout);
+    let task_branch = layout.branch_name(RUN, "T1");
+    let mut events = run_ledger(&layout, &worktree, true);
+    let task = events.first().map(|_| ()).map(|()| "T1");
+    let mut extra = vec![
+        EventKind::TaskAdded {
+            task: task.unwrap_or_default().to_string(),
+            title: "a task".to_string(),
+            scope: vec!["crates/x".to_string()],
+            acceptance: vec!["it works".to_string()],
+            tags: Vec::new(),
+            skills: Vec::new(),
+            deps: Vec::new(),
+        },
+        EventKind::Resource {
+            action: ResourceAction::Created,
+            kind: ResourceKind::RemoteBranch,
+            name: task_branch.clone(),
+            task: None,
+        },
+        EventKind::TaskPrOpened {
+            task: "T1".to_string(),
+            number: 9,
+            url: "https://example.invalid/pr/9".to_string(),
+            head: task_branch.clone(),
+        },
+        EventKind::TaskLanded {
+            task: "T1".to_string(),
+            base: "integration/m1".to_string(),
+            head: "abc1234".to_string(),
+            number: Some(9),
+            outcome: shprd_core::event::LandOutcome::Merged,
+        },
+    ];
+    for kind in extra {
+        let seq = events.len() as u64 + 1;
+        events.push(event(seq, 1_000, kind));
+    }
+    let state = fold(&events);
+    assert!(
+        state.tasks["T1"].pr.as_ref().is_some_and(|pr| pr.merged),
+        "the fixture's task pull request is merged"
+    );
+    let actions = janitor::plan(&state, &events, &layout, 2_000, DAYS);
+    assert!(
+        remote_actions(&actions).contains(&task_branch),
+        "the merged task branch is planned: {actions:?}"
+    );
+}
+
 #[test]
 fn a_foreign_remote_branch_is_never_planned() {
     let repo = Repo::new();

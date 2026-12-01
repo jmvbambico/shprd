@@ -978,6 +978,13 @@ impl Worker {
         ) {
             tracing::info!(dir = %dir.display(), "removed old review packets");
         }
+        // A chat message's attachments are copies in the agent's folder, and
+        // nothing removed them: a message may carry 250 MB and the live
+        // repository held fifteen such folders (S23). They are the agent's to
+        // read for as long as it works on the message, so the sweep is a day.
+        for dir in crate::attachments::sweep(&self.repo, std::time::SystemTime::now()) {
+            tracing::info!(dir = %dir.display(), "removed an old chat attachment folder");
+        }
     }
 
     /// One run-wide card for the coordinator about a removal that kept failing.

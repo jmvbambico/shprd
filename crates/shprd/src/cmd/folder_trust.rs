@@ -251,6 +251,10 @@ fn trust_claude_projects(config: &Path, folders: &[PathBuf]) -> io::Result<bool>
     if !add_trust(&mut document, folders) {
         return Ok(false);
     }
+    // A worktree that is gone leaves its entry behind, one per task for ever:
+    // the ones whose folder no longer exists are dropped with the trust this
+    // write already has the file open for (S23).
+    prune_vanished(&mut document);
     let mut text = serde_json::to_string_pretty(&document).map_err(io::Error::other)?;
     text.push('\n');
     write_replacing(config, text.as_bytes())?;
@@ -307,6 +311,32 @@ fn read_document(config: &Path) -> io::Result<serde_json::Value> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(serde_json::json!({})),
         Err(err) => Err(err),
+    }
+}
+
+/// Drops the `projects` entries whose folder is not on disk any more.
+///
+/// Only an entry under a shprd worktree root is ever dropped: another
+/// project of the person's may live on a machine they are not at, and claude
+/// decides about it when it is opened. A folder that cannot be asked about
+/// (a permission error) is kept.
+fn prune_vanished(document: &mut serde_json::Value) {
+    let Some(projects) = document
+        .get_mut("projects")
+        .and_then(|value| value.as_object_mut())
+    else {
+        return;
+    };
+    let gone: Vec<String> = projects
+        .keys()
+        .filter(|path| path.contains("/.shprd/wt/") || path.contains("/.shprd\\wt\\"))
+        .filter(|path| {
+            std::fs::metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        })
+        .cloned()
+        .collect();
+    for path in gone {
+        projects.remove(&path);
     }
 }
 
@@ -426,6 +456,43 @@ mod tests {
     fn read(path: &Path) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(path).expect("the file is there"))
             .expect("the file is JSON")
+    }
+
+    /// A worktree that is gone leaves its entry behind, one per task for ever.
+    #[test]
+    fn a_trusted_folder_that_is_gone_is_pruned() {
+        let home = TempDir::new().expect("temp home");
+        let config = home.path().join(".claude.json");
+        let root = home.path().join(".shprd").join("wt").join("repo");
+        let gone = root.join("r1").join("T1");
+        std::fs::create_dir_all(&gone).expect("folder");
+        // One folder under a shprd worktree root, one that is the person's own.
+        let theirs = home.path().join("their-project");
+        std::fs::write(
+            &config,
+            serde_json::json!({"projects": {
+                gone.display().to_string(): {"hasTrustDialogAccepted": true},
+                theirs.display().to_string(): {"hasTrustDialogAccepted": true},
+            }})
+            .to_string(),
+        )
+        .expect("seed");
+        std::fs::remove_dir_all(&gone).expect("the worktree is gone");
+        let folder = home.path().join("fresh");
+        std::fs::create_dir(&folder).expect("folder");
+        let mut argv = vec!["claude".to_string()];
+        let env = env_with(&[("HOME", home.path())]);
+        trust_folder("claude", &folder, &env, &mut argv).expect("trust");
+        let doc = read(&config);
+        assert!(
+            doc["projects"].get(gone.display().to_string()).is_none(),
+            "the vanished worktree's entry is gone: {doc}"
+        );
+        assert_eq!(
+            doc["projects"][theirs.display().to_string()]["hasTrustDialogAccepted"],
+            true,
+            "another project is the person's, not the janitor's: {doc}"
+        );
     }
 
     /// Two spawns at once must not lose one another's write, and the document

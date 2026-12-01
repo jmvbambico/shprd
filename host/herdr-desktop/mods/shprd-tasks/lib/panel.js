@@ -612,6 +612,18 @@ export function sweepTaskTabs(state, { startup = false } = {}) {
     if (spare) run("tab.select", { id: spare.id });
   }
   for (const { tab } of closing) run("tab.close", { id: tab });
+  // The table keeps a key per task ever opened, which lived in `shared.json`
+  // and was never pruned (D22): a key whose tab the window no longer has, or
+  // whose task left the board, is history.
+  const remembered = shared(TASK_TABS_KEY) ?? {};
+  const alive = new Set(allTabs().map((tab) => tab?.id));
+  const onBoard = new Set((state?.tasks ?? []).map((task) => task?.id));
+  const kept = Object.fromEntries(
+    Object.entries(remembered).filter(
+      ([task, tab]) => onBoard.has(task) && (tab === "" || alive.has(tab)),
+    ),
+  );
+  if (Object.keys(kept).length !== Object.keys(remembered).length) setShared(TASK_TABS_KEY, kept);
   return closing.map((entry) => entry.task);
 }
 
