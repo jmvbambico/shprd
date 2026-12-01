@@ -801,3 +801,27 @@ async fn a_session_is_not_a_token_and_a_token_is_not_a_session() {
         .await;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn the_token_alone_cannot_accept_or_override_when_no_password_is_set() {
+    let fixture = Fixture::new();
+    for kind in ["task.accept", "task.override"] {
+        let reply = fixture
+            .send(
+                Call::post(
+                    "/api/action",
+                    json!({"kind": kind, "task": "T1", "reason": "x"}),
+                )
+                .with_token(&fixture.token)
+                .with_origin(ORIGIN)
+                .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            reply.body
+        );
+    }
+}

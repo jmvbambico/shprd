@@ -1217,25 +1217,26 @@ async fn action(
 
     // The bearer token is readable by any process of the person's user, agents
     // included, so on its own it must not land or override a task as the
-    // person (S34). When a web password is set, accept and override over the
-    // token door also carry it, in `X-Shprd-Password`: a second factor the
+    // person (S34). Accept and override over the
+    // token door also carry the web password (and are refused when none is set), in `X-Shprd-Password`: a second factor the
     // agents do not hold. Sessions already proved it through the fresh rule.
     if matches!(
         action,
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
     ) && matches!(door, shprd_remote::Door::Token)
     {
-        let set = state.remote.password().is_set().unwrap_or(true);
-        if set {
-            let given = headers
-                .get("x-shprd-password")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let ok =
-                !given.is_empty() && state.remote.password().verify(given).await.unwrap_or(false);
-            if !ok {
-                return Err(ApiReject::reauth());
-            }
+        // Fail closed: with no password set there is no second factor, so the
+        // bearer alone is refused, and so is an unreadable password file.
+        let set = state.remote.password().is_set().unwrap_or(false);
+        let given = headers
+            .get("x-shprd-password")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let ok = set
+            && !given.is_empty()
+            && state.remote.password().verify(given).await.unwrap_or(false);
+        if !ok {
+            return Err(ApiReject::reauth());
         }
     }
 
