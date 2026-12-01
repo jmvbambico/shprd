@@ -15,7 +15,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { props, shared, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { VIEW_WORDS, artifactSections, streamLines } from "./lib/taskview.js";
 import { threadAgent } from "./lib/accept.js";
@@ -60,9 +60,10 @@ export default class TaskView extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        this.failure = downNotice();
-        forgetAll(this);
+        if (!onNoService(this)) {
+          this.failure = downNotice();
+          forgetAll(this);
+        }
         cx.notify();
         return;
       }
@@ -72,8 +73,8 @@ export default class TaskView extends View {
       this.failure = null;
       if (this.kind === "stream") await this.readScreen();
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      onReadError(this, err);
     }
     cx.notify();
   }

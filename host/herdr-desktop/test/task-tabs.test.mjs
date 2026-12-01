@@ -24,6 +24,8 @@ const STATE = {
   ],
   tasks: [{ id: "T1", space: "api", status: "running", derived: { status: "working" }, attempts: [{ n: 1, agent: "claude", reviews: [] }] }],
 };
+/** The board the service serves for the api repository: exactly one space (live.rs), the one its tabs are in. */
+const API = [{ id: "api", name: "api", folder: "/work/api", herdr_id: "sp2" }];
 const tabsOf = () => herdr.RUNS.filter((r) => r.name === "tab.new");
 
 beforeEach(() => {
@@ -86,7 +88,7 @@ test("closing the tab leaves the worker alone, and a new click reopens it", () =
 
 test("an ended task's tab closes when it is not shown, and once the person leaves it when it is", () => {
   showTab("T1", "tab-t", { active: false });
-  const landed = { tasks: [{ id: "T1", status: "merged", derived: { status: "done" } }] };
+  const landed = { spaces: API, tasks: [{ id: "T1", status: "merged", derived: { status: "done" } }] };
   assert.deepEqual(sweepTaskTabs(landed), ["T1"]);
   assert.deepEqual(herdr.RUNS, [{ name: "tab.close", args: { id: "tab-t" } }]);
 
@@ -102,17 +104,32 @@ test("an ended task's tab closes when it is not shown, and once the person leave
   assert.deepEqual(sweepTaskTabs(landed), ["T1"], "closed once left");
 
   herdr.RUNS.length = 0;
-  assert.deepEqual(sweepTaskTabs({ tasks: [{ id: "T1", status: "dropped", derived: { status: "done" } }] }), ["T1"], "dropped");
+  assert.deepEqual(sweepTaskTabs({ spaces: API, tasks: [{ id: "T1", status: "dropped", derived: { status: "done" } }] }), ["T1"], "dropped");
   herdr.RUNS.length = 0;
   herdr.setPanes([]);
   herdr.setSpaces(structuredClone(SPACES));
   openTaskChat({ task: "T1", herdr: "sp2" });
   herdr.RUNS.length = 0;
   showTab("T1");
-  assert.deepEqual(sweepTaskTabs({ tasks: [] }), ["T1"], "cleared (gone from the board)");
+  assert.deepEqual(sweepTaskTabs({ spaces: API, tasks: [] }), ["T1"], "cleared (gone from the board)");
   herdr.RUNS.length = 0;
-  assert.deepEqual(sweepTaskTabs(STATE), [], "a live task's tab stays");
+  assert.deepEqual(sweepTaskTabs({ ...STATE, spaces: API }), [], "a live task's tab stays");
   assert.deepEqual(sweepTaskTabs({}), [], "an unread board closes nothing");
+});
+
+test("a board only judges the tabs of its own repository's space (D1)", () => {
+  // T1's tab is open in the api space; the window shows the shop space, whose board
+  // does not list T1. The api tab is not "cleared": it is another repository's.
+  showTab("T1", "tab-t", { active: false });
+  herdr.setShared("shprd.task-tabs", { T1: "tab-t" });
+  herdr.RUNS.length = 0;
+  const shop = { spaces: [{ id: "shop", name: "shop", folder: "/work/shop", herdr_id: "sp1" }], tasks: [] };
+  assert.deepEqual(sweepTaskTabs(shop), [], "the shop board closes nothing of the api space");
+  assert.deepEqual(sweepTaskTabs(shop, { startup: true }), [], "nor at startup");
+  assert.ok(!herdr.RUNS.some((r) => r.name === "tab.close"));
+  const unnamed = { spaces: [], tasks: [] };
+  assert.deepEqual(sweepTaskTabs(unnamed), [], "a board that does not say which space it is closes nothing");
+  assert.deepEqual(sweepTaskTabs({ spaces: API, tasks: [] }), ["T1"], "its own board still clears it");
 });
 
 test("the other entry points never open a tab", () => {
@@ -197,7 +214,7 @@ test("a landed task's restored tab is closed at startup, even when it is the sho
   spaces[0].tabs[0].active = false;
   herdr.setSpaces(spaces);
   herdr.setPanes([{ pane: "p", mod: "shprd-chat", tab: "tab-t34", props: { space: "T34" } }]);
-  const landed = { tasks: [{ id: "T34", status: "merged", derived: { status: "done" } }] };
+  const landed = { spaces: [{ id: "shop", folder: "/work/shop", herdr_id: "sp1" }], tasks: [{ id: "T34", status: "merged", derived: { status: "done" } }] };
   assert.deepEqual(sweepTaskTabs(landed), [], "a later sweep keeps the shown tab");
   assert.deepEqual(sweepTaskTabs(landed, { startup: true }), ["T34"]);
   assert.deepEqual(herdr.RUNS, [{ name: "tab.select", args: { id: "tab-main" } }, { name: "tab.close", args: { id: "tab-t34" } }]);

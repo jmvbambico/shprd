@@ -568,6 +568,29 @@ export function openTaskChat(p, { card = false } = {}) {
   return tab;
 }
 
+/**
+ * A test for "this Herdr space is the board's own", or null when the board does not say which
+ * space it is (then nothing is swept). A board names its space by its Herdr id or its folder.
+ */
+function boardSpaceIds(state) {
+  // The same folder key `client.js` uses, kept here so a mod that carries this file need not carry that one.
+  const normalizeFolder = (folder) => {
+    let text = String(folder ?? "").trim();
+    while (text.length > 1 && text.endsWith("/")) text = text.slice(0, -1);
+    return text.replace(/^\/private(?=\/(var|tmp|etc)(\/|$))/, "");
+  };
+  const mine = Array.isArray(state?.spaces) ? state.spaces[0] : null;
+  const id = mine?.herdr_id ? String(mine.herdr_id) : null;
+  const folder = mine?.folder ? normalizeFolder(String(mine.folder)) : null;
+  if (id === null && folder === null) return null;
+  const list = spaces() ?? [];
+  return (spaceId) => {
+    if (id !== null && spaceId === id) return true;
+    const space = list.find((entry) => entry?.id === spaceId);
+    return folder !== null && Boolean(space?.folder) && normalizeFolder(String(space.folder)) === folder;
+  };
+}
+
 /** The task states that end a task's tab: landed, dropped. A task gone from the board is cleared. */
 const ENDED = new Set(["landed", "done", "dropped", "cancelled"]);
 
@@ -594,9 +617,15 @@ export function endedTabs(tasks, tabs, activeTab, known = []) {
  */
 export function sweepTaskTabs(state, { startup = false } = {}) {
   if (!Array.isArray(state?.tasks)) return [];
+  // The board is one repository's: only the tabs of that repository's own space are judged
+  // by it. A task tab of another space is "not on this board" without being cleared (D1).
+  const own = boardSpaceIds(state);
+  if (own === null) return [];
   // Only a tab showing the chat closes: in its Terminal view it holds the agent's own terminal,
   // and closing that tab would end the agent.
-  const names = new Map(allTabs().map((tab) => [tab.id, isCoordinatorTab(tab) ? "" : String(tab.name ?? "").trim()]));
+  const names = new Map(
+    allTabs().map((tab) => [tab.id, isCoordinatorTab(tab) || !own(tab.space) ? "" : String(tab.name ?? "").trim()]),
+  );
   const tabs = (panes() ?? [])
     .filter((p) => p?.mod === TASK_CHAT_MOD && p?.tab && names.get(p.tab))
     .map((p) => ({ tab: p.tab, task: names.get(p.tab) }));
