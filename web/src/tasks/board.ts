@@ -63,6 +63,11 @@ export function ref(id: string | null | undefined, max = 14): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
+/** Whether a search names the integration pull-request row (its words, base or branch). */
+export function prFound(pr: IntegrationPrDto, query: string): boolean {
+  return matches(query, "Review the pull request into", pr.base, pr.branch);
+}
+
 /** One status, or `to_do` for a word this build does not know. */
 export function look(task: TaskDto | null | undefined): { word: string; tone: Tone; glyph: Glyph } {
   const word = task?.derived?.status;
@@ -87,6 +92,11 @@ export function cut(text: unknown, max = LINE_MAX): string {
  */
 export function secondLine(task: TaskDto | null | undefined): string {
   const derived = task?.derived;
+  // A done task says it is done: its report's summary, else the word. Never what
+  // its agent last said, which was true only while it worked.
+  if (derived?.status === "done") {
+    return doneLine(task);
+  }
   const said = derived?.reason ?? (derived?.need ? NEED[derived.need] : null);
   if (said) {
     return cut(said);
@@ -103,6 +113,15 @@ export function secondLine(task: TaskDto | null | undefined): string {
     return cut(line, line.startsWith("Waiting: ") ? WAITING_MAX : LINE_MAX);
   }
   return cut(task?.title ?? "");
+}
+
+/** The second line of a done task: its latest report's summary, else "Done". */
+export function doneLine(task: TaskDto | null | undefined): string {
+  const summaries = (task?.attempts ?? [])
+    .map((a) => a.report?.summary ?? "")
+    .filter((text) => text.trim() !== "");
+  const last = summaries[summaries.length - 1];
+  return last ? cut(last.replace(/\s+/g, " ")) : "Done";
 }
 
 /**
@@ -123,7 +142,7 @@ export function handedInLine(task: TaskDto | null | undefined): string | null {
 
 /** The percent an agent reported while it worked; null once it handed in, so a stale one is not drawn. */
 export function progressOf(task: TaskDto | null | undefined): number | undefined {
-  return handedInLine(task) === null ? task?.last_status?.progress : undefined;
+  return handedInLine(task) === null && task?.derived?.status !== "done" ? task?.last_status?.progress : undefined;
 }
 
 /** Whether a task still wants drawing: a dropped task is history. */
@@ -152,6 +171,51 @@ export function counts(state: SnapshotDto | null): { needs: number; ready: numbe
     tally.needs += 1;
   }
   return tally;
+}
+
+/** How long an open task may sit untouched before the board calls it old (3 hours). */
+export const STALE_MS = 3 * 60 * 60 * 1000;
+
+/** Words of an open, waiting task: not started, so it can be an old leftover. */
+const WAITING_WORDS: string[] = ["to_do", "scheduled", "queued"];
+
+/**
+ * The ids of the old leftovers: not-started tasks untouched for [`STALE_MS`],
+ * plus a not-started task that waits on one of them. A task with an open ask is
+ * never old: the person owes it an answer. Same rule as the desktop's `staleIds`.
+ */
+export function staleIds(state: SnapshotDto | null, now = Date.now()): Set<string> {
+  const tasks = (state?.tasks ?? []).filter(isLive);
+  const stale = new Set<string>();
+  const asking = new Set((state?.asks ?? []).map((ask) => ask.task));
+  for (const task of tasks) {
+    const touched = task.touched_at_ms;
+    if (asking.has(task.id) || !Number.isFinite(touched) || touched <= 0) {
+      continue;
+    }
+    if (WAITING_WORDS.includes(task.derived.status) && now - touched >= STALE_MS) {
+      stale.add(task.id);
+    }
+  }
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const task of tasks) {
+      if (stale.has(task.id) || !WAITING_WORDS.includes(task.derived.status)) {
+        continue;
+      }
+      if ((task.deps ?? []).some((dep) => stale.has(dep))) {
+        stale.add(task.id);
+        grew = true;
+      }
+    }
+  }
+  return stale;
+}
+
+/** Newest first: a task added later sorts before one added earlier. */
+export function newestFirst(a: TaskDto, b: TaskDto): number {
+  return (b.added_at_ms ?? 0) - (a.added_at_ms ?? 0);
 }
 
 /** Done rows a group shows before "Show N more". */
@@ -238,6 +302,10 @@ export interface ListOptions {
   shut?: ReadonlySet<string>;
   doneOpen?: boolean;
   allDone?: boolean;
+  /** Whether the folded "Older" group is open. */
+  olderOpen?: boolean;
+  /** The clock, for what counts as old. */
+  now?: number;
 }
 
 /**
@@ -250,11 +318,13 @@ export interface ListOptions {
  */
 export function listView(
   state: SnapshotDto | null,
-  { query = "", filter = "all", shut = new Set<string>(), doneOpen = false, allDone = false }: ListOptions = {},
+  { query = "", filter = "all", shut = new Set<string>(), doneOpen = false, allDone = false, olderOpen = false, now = Date.now() }: ListOptions = {},
 ): { groups: Group[]; doneLine: { count: number; label: string } | null } {
   const searching = query.trim() !== "";
   const live = (state?.tasks ?? []).filter(isLive).filter((t) => !searching || found(t, query));
   const word = (t: TaskDto) => t.derived.status;
+  // Newest first inside a word, so what was just added is on top.
+  const newest = (list: TaskDto[]) => [...list].sort(newestFirst);
   const make = (key: string, label: string, tasks: TaskDto[], flat = false): Group => {
     const done = key === "done";
     const all = searching || allDone;
@@ -264,7 +334,7 @@ export function listView(
       label,
       top: key === "you",
       count: tasks.length,
-      shut: !searching && shut.has(key),
+      shut: !searching && (key === "older" ? !olderOpen : shut.has(key)),
       cut: hidden,
       more: done && tasks.length > DONE_SHOWN,
       tasks: hidden > 0 ? tasks.slice(0, tasks.length - hidden) : tasks,
@@ -272,7 +342,7 @@ export function listView(
     };
   };
   if (filter !== "all" && filter in STATUS) {
-    const tasks = live.filter((t) => word(t) === filter);
+    const tasks = newest(live.filter((t) => word(t) === filter));
     return {
       groups: tasks.length === 0 ? [] : [make(`flat-${filter}`, STATUS[filter as DerivedStatusDto].word, tasks, true)],
       doneLine: null,
@@ -280,11 +350,15 @@ export function listView(
   }
   const groups: Group[] = [];
   const mine = (t: TaskDto): boolean => t.derived.for_you !== false;
-  const you = [
-    ...live.filter((t) => word(t) === "needs_you" && mine(t)),
-    ...live.filter((t) => word(t) === "ready"),
-  ];
-  const pr = !searching ? (state?.integration_pr ?? null) : null;
+  // Old leftovers leave the groups for one folded "Older" group at the bottom; a
+  // search still finds them in place.
+  const old = searching ? new Set<string>() : staleIds(state, now);
+  const rest = live.filter((t) => !old.has(t.id));
+  const you = newest([
+    ...rest.filter((t) => word(t) === "needs_you" && mine(t)),
+    ...rest.filter((t) => word(t) === "ready"),
+  ]);
+  const pr = state?.integration_pr && (!searching || prFound(state.integration_pr, query)) ? state.integration_pr : null;
   if (you.length > 0 || pr) {
     const group = make("you", "For you", you);
     if (pr) {
@@ -294,7 +368,7 @@ export function listView(
     groups.push(group);
   }
   // What the coordinator settles itself stays visible, under its own heading.
-  const theirs = live.filter((t) => word(t) === "needs_you" && !mine(t));
+  const theirs = newest(rest.filter((t) => word(t) === "needs_you" && !mine(t)));
   if (theirs.length > 0) {
     groups.push(make("coordinator", "With the coordinator", theirs));
   }
@@ -306,7 +380,7 @@ export function listView(
     if (w === "needs_you" || w === "ready") {
       continue;
     }
-    const tasks = live.filter((t) => known(t) === w);
+    const tasks = newest(rest.filter((t) => known(t) === w));
     if (tasks.length === 0) {
       continue;
     }
@@ -315,6 +389,10 @@ export function listView(
       continue;
     }
     groups.push(make(w, STATUS[w].word, tasks));
+  }
+  const older = newest(live.filter((t) => old.has(t.id)));
+  if (older.length > 0) {
+    groups.push(make("older", "Older", older));
   }
   return { groups, doneLine };
 }

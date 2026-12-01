@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
-import { empty, fold, outgoing, type Chat } from "./chatModel";
+import { empty, fold, outgoing, prepend, type Chat } from "./chatModel";
 
 /** How often the chat reads when nothing woke it, ms (the window's floor). */
 export const FLOOR_MS = 3000;
@@ -26,6 +26,10 @@ export interface ChatState {
   send: (text: string) => Promise<boolean>;
   /** Reads again now. */
   retry: () => void;
+  /** Loads the page of messages before the first one drawn. */
+  loadOlder: () => Promise<void>;
+  /** Whether an earlier page is being read. */
+  loadingOlder: boolean;
 }
 
 function wording(err: unknown): string {
@@ -42,15 +46,20 @@ export function useChat(client: ApiClient, space: string): ChatState {
   const [failure, setFailure] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const held = useRef<Chat>(chat);
   const current = useRef(space);
-  const busy = useRef(false);
+  // The generation of the space whose read is in flight, or -1. A switch of
+  // space starts a new generation and never clears a read still running for the old one.
+  const generation = useRef(0);
+  const busy = useRef(-1);
 
   const refresh = useCallback(async () => {
-    if (busy.current) {
+    const mine = generation.current;
+    if (busy.current === mine) {
       return;
     }
-    busy.current = true;
+    busy.current = mine;
     const asked = current.current;
     try {
       for (let page = 0; page < PAGES; page += 1) {
@@ -71,7 +80,9 @@ export function useChat(client: ApiClient, space: string): ChatState {
         setFailure(wording(err));
       }
     } finally {
-      busy.current = false;
+      if (busy.current === mine) {
+        busy.current = -1;
+      }
       if (asked === current.current) {
         setLoading(false);
       }
@@ -86,7 +97,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
     setLoading(true);
     setFailure(null);
     setRefusal(null);
-    busy.current = false;
+    generation.current += 1;
     void refresh();
   }, [space, refresh]);
 
@@ -120,5 +131,28 @@ export function useChat(client: ApiClient, space: string): ChatState {
     [client, refresh],
   );
 
-  return { loading, chat, failure, refusal, sending, send, retry: () => void refresh() };
+  const loadOlder = useCallback(async () => {
+    const asked = current.current;
+    const before = held.current.older;
+    if (before === null || before === "") {
+      return;
+    }
+    setLoadingOlder(true);
+    try {
+      const answer = await client.chat(asked, held.current.cursor, before);
+      if (asked === current.current && held.current.older === before) {
+        held.current = prepend(held.current, answer);
+        setChat(held.current);
+        setFailure(null);
+      }
+    } catch (err) {
+      if (asked === current.current) {
+        setFailure(wording(err));
+      }
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [client]);
+
+  return { loading, chat, failure, refusal, sending, send, retry: () => void refresh(), loadOlder, loadingOlder };
 }

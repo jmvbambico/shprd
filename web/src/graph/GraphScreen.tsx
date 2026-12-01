@@ -12,7 +12,7 @@
 // missing-document message names the file. Nothing here invents a fact the
 // document does not carry.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
 import { parseRunDocument, type RunDocument } from "../api/rundoc";
@@ -94,6 +94,10 @@ export function GraphScreen({ client }: { client: ApiClient }) {
     [],
   );
 
+  // The layout is rebuilt only when the run's tasks are a new read, not on every render.
+  const tasks = state.phase === "ready" ? state.document.tasks : null;
+  const built = useMemo(() => (tasks === null ? null : layoutGraph(tasks)), [tasks]);
+
   if (state.phase === "loading") {
     return (
       <section className="card graph-card placeholder" aria-busy="true">
@@ -126,7 +130,7 @@ export function GraphScreen({ client }: { client: ApiClient }) {
   }
 
   const { document } = state;
-  const layout = layoutGraph(document.tasks);
+  const layout = built ?? layoutGraph(document.tasks);
   const open = document.tasks.find((task) => task.id === selected);
 
   return (
