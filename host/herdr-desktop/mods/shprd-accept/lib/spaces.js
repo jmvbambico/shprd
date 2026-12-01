@@ -129,7 +129,7 @@ export function taskLook(task) {
 /**
  * The two numbers a row's badge shows: what needs the person, and what is ready.
  *
- * It is Shepherdr's rule for its space rows — one badge, red *Needs you* on the
+ * It is Shepherdr's rule for its space rows — one badge, amber *Needs you* on the
  * left and green *Ready* on the right, drawn by `countBadge(need, ready)` —
  * filled the way shprd's data allows: the coordinator's row counts the run's
  * tasks, a task's row is one task and so counts at most one of each. A row with
