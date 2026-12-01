@@ -523,6 +523,7 @@ fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     let proofs = proof_paths(ctx, args)?;
     if matches!(args.status, crate::cli::StatusArg::Completed) {
         refuse_forbidden_commits(ctx, args)?;
+        refuse_uncommitted_hand_in(ctx, args)?;
     }
     let kind = EventKind::Reported {
         task: args.task.clone(),
@@ -618,6 +619,58 @@ fn refuse_forbidden_commits(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError
                 },
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuses a completed hand-in whose work is not committed: a tracked change
+/// still sitting in the worktree, or a branch with no commit beyond the run's
+/// integration branch.
+///
+/// Uncommitted work exists nowhere else, and a hand-in with nothing committed
+/// would otherwise be reviewed as an empty diff and settle as "nothing to
+/// merge", while the cleanup that follows deletes the only copy. Best effort,
+/// like [`refuse_forbidden_commits`]: a worktree or branch git cannot read
+/// leaves the judging to the rules.
+fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
+    let Ok(state) = ctx.state() else {
+        return Ok(());
+    };
+    let Some(run) = state.run.as_ref() else {
+        return Ok(());
+    };
+    let Some(attempt) = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+    else {
+        return Ok(());
+    };
+    let tree = Path::new(&attempt.worktree);
+    if tree.is_dir()
+        && let Ok(dirty) = shprd_git::git::Git::new(tree).run(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
+        && !dirty.trim().is_empty()
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {} is not handed in: its worktree has uncommitted changes to tracked \
+             files. Commit them, then report again",
+            args.task
+        )));
+    }
+    let range = format!("{}..{}", run.integration_branch, attempt.branch);
+    if let Ok(count) = shprd_git::git::Git::new(&ctx.root).run(&["rev-list", "--count", &range])
+        && count.trim() == "0"
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {} is not handed in: its branch has no commit beyond {}. Commit the \
+             work, then report again",
+            args.task,
+            run.integration_branch
+        )));
     }
     Ok(())
 }
