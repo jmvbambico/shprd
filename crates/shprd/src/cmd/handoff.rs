@@ -1165,6 +1165,7 @@ project_dirs = []
             .commit(shprd_core::event::EventKind::ReviewSkipped {
                 task: "T1".to_string(),
                 attempt: 1,
+                settings: String::new(),
             })
             .unwrap_or_else(|err| panic!("{err}"));
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
