@@ -862,3 +862,44 @@ fn a_build_folder_without_a_cache_tag_is_not_build_output() {
     let state = fold(&events);
     assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
 }
+
+/// A worktree whose `.git` git cannot use, with untracked work inside.
+fn break_git(repo: &Repo, task: &str, how: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let created = create_in(repo, "cur", task);
+    std::fs::write(created.path.join("notes.txt"), "only copy\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let dot_git = created.path.join(".git");
+    match how {
+        "missing" => std::fs::remove_file(&dot_git).unwrap_or_else(|e| panic!("{e}")),
+        "dangling" => std::fs::write(&dot_git, "gitdir: /private/tmp/shprd-no-such-admin\n")
+            .unwrap_or_else(|e| panic!("{e}")),
+        _ => std::fs::set_permissions(&dot_git, std::fs::Permissions::from_mode(0o000))
+            .unwrap_or_else(|e| panic!("{e}")),
+    }
+    created.path
+}
+
+#[test]
+fn a_folder_git_cannot_inspect_is_kept_missing_unreadable_or_dangling_gitfile() {
+    for how in ["missing", "unreadable", "dangling"] {
+        let repo = Repo::new();
+        let layout = repo.layout();
+        let past = break_git(&repo, "T1", how);
+        let current = break_git(&repo, "T2", how);
+        let actions = vec![
+            Action::RemovePastWorktree { path: past.clone() },
+            Action::RemoveWorktree {
+                task: "T2".into(),
+                path: current.clone(),
+                spent: true,
+            },
+        ];
+        let outcomes = janitor::execute(&repo.path, &layout, &actions);
+        for outcome in &outcomes {
+            assert!(outcome.result.is_err(), "{how}: {outcome:?}");
+        }
+        assert!(past.join("notes.txt").exists(), "{how}: past kept");
+        assert!(current.join("notes.txt").exists(), "{how}: current kept");
+    }
+}

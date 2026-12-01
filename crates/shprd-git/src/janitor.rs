@@ -561,7 +561,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                             path.display()
                         ))
                     }
-                    Err(err) if !*spent => {
+                    Err(err) => {
                         kept_tasks.push(task.clone());
                         Err(err)
                     }
@@ -740,9 +740,10 @@ pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
 /// (not ignored) file.
 /// A folder that is gone has none.
 fn has_uncommitted(path: &Path) -> Result<bool, String> {
-    // No usable `.git`: a removal that stopped half-way (the gitfile is left
-    // pointing at an admin folder git already deleted), or a folder git never
-    // owned. Git cannot say what it holds, and nothing tracked is left to lose.
+    // No usable `.git` (missing, unreadable, or a gitfile pointing at an admin
+    // folder that is gone): git cannot say what the folder holds, and it may
+    // hold untracked work. Only a folder that is gone or truly empty is clean;
+    // anything else is an error, so the caller keeps it.
     let dot_git = path.join(".git");
     let usable = match std::fs::read_to_string(&dot_git) {
         Ok(text) => text
@@ -752,7 +753,20 @@ fn has_uncommitted(path: &Path) -> Result<bool, String> {
         Err(_) => dot_git.is_dir(),
     };
     if !usable {
-        return Ok(false);
+        return match std::fs::read_dir(path) {
+            Ok(mut entries) => {
+                if entries.next().is_none() {
+                    Ok(false)
+                } else {
+                    Err(format!(
+                        "{}: kept, git cannot inspect it (no usable .git)",
+                        path.display()
+                    ))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(format!("{}: kept, unreadable: {err}", path.display())),
+        };
     }
     Git::new(path)
         .run(&["status", "--porcelain", "--untracked-files=normal"])
