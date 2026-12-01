@@ -158,9 +158,22 @@ pub struct Facts {
     /// does not hold a landing; one that wrote more is.
     #[serde(default)]
     pub moved: BTreeSet<String>,
+    /// The branch tip of each task that could land, as this pass read it.
+    ///
+    /// The tip is what a landing pushes and merges, so it is the commit an
+    /// approval has to name and a review has to have seen
+    /// ([`rules::may_land`]). A task whose tip could not be read has no entry
+    /// (and is in [`Facts::moved`]), and is never taken as approved.
+    #[serde(default)]
+    pub tips: BTreeMap<String, String>,
 }
 
 impl Facts {
+    /// The branch tip this pass read for `task`, if it read one.
+    pub fn tip(&self, task: &str) -> Option<&str> {
+        self.tips.get(task).map(String::as_str)
+    }
+
     /// The pull request facts for `task`, if the forge could be asked.
     pub fn pr(&self, task: &str) -> Option<&PrFacts> {
         self.prs.get(task)
@@ -496,13 +509,14 @@ fn step_for(
     // A task already landed is never landed again, whatever its approvals or
     // overrides: `ready_to_land` accepts an accepted failure at any status.
     let landed = matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped);
-    // A passed task whose branch tip is not the commit it was reviewed at never
-    // lands by itself and its worker has exited: say so once, so it does not sit
-    // on the board with nobody told.
+    // A task that could land but whose branch tip is not the commit it was
+    // reviewed at never lands by itself and its worker has exited: say so once,
+    // so it does not sit on the board with nobody told. A task a person accepted
+    // after a failed gate is held the same way: the acceptance was of the commit
+    // the review saw, not of what was written after it.
     if !landed
         && facts.moved.contains(&task.id)
         && !facts.is_live(&task.id)
-        && task.status == TaskStatus::Passed
         && rules::ready_to_land(task).is_ok()
     {
         if already_told_moved(state, task) {
@@ -536,7 +550,7 @@ fn step_for(
                 Some(_) => Some(land),
             },
             MergePolicy::Ask => {
-                if approval_matches(task, pr) {
+                if approval_matches(task, facts.tip(&task.id)) {
                     Some(land)
                 } else if already_asked(state, task) {
                     // Said once already: a pass must not repeat itself.
@@ -884,43 +898,31 @@ pub fn awaits_person_from(
     awaits_person(
         land_policy(config, state, facts, task),
         task,
-        facts.prs.get(&task.id),
+        facts.tip(&task.id),
     )
 }
 
 /// Whether the land step holds `task` for the person's Accept right now: the
 /// policy asks and no approval names the commit the landing would push.
 ///
-/// The board's snapshot reads this, so a task the land step holds is For you
-/// with an Accept, and one an approval released reads as the engine's.
-pub fn awaits_person(policy: MergePolicy, task: &Task, pr: Option<&PrFacts>) -> bool {
-    policy == MergePolicy::Ask && !approval_matches(task, pr)
+/// `tip` is the task branch's tip as last read, the commit a landing pushes
+/// (see [`rules::may_land`]); an unread tip is never approved. The board's
+/// snapshot reads this, so a task the land step holds is For you with an
+/// Accept, and one an approval released reads as the engine's.
+pub fn awaits_person(policy: MergePolicy, task: &Task, tip: Option<&str>) -> bool {
+    policy == MergePolicy::Ask && !approval_matches(task, tip)
 }
 
-/// The commit a landing would push for `task`: the forge's pull-request head
-/// when it could be asked, else the commit the latest hand-in named.
-///
-/// This is the one definition of "the head": the planner, the board's land sort,
-/// the task card's `approved` flag and Accept all read it, so they cannot
-/// disagree about which commit an approval has to name.
-pub fn landing_head<'a>(task: &'a Task, pr_head: Option<&'a str>) -> Option<&'a str> {
-    pr_head.or_else(|| {
-        task.latest_attempt()
-            .and_then(|attempt| attempt.report.as_ref())
-            .and_then(|report| report.commit.as_deref())
-    })
+/// Whether a person's approval lets `task` land at `tip`: the approval names
+/// that commit and [`rules::may_land`] allows landing it, so an approval of a
+/// tip the review never saw releases nothing.
+pub fn approval_matches(task: &Task, tip: Option<&str>) -> bool {
+    tip.is_some_and(|tip| rules::approved_at(task, tip) && rules::may_land(task, tip).is_ok())
 }
 
-/// Whether a human's approval was given for the head the landing would push.
-///
-/// An approval names one commit: an approval of an older head says nothing
-/// about the commits now on top of it. The head is [`landing_head`].
-pub fn approval_matches(task: &Task, pr: Option<&PrFacts>) -> bool {
-    let Some(approved) = task.approved_head.as_deref() else {
-        return false;
-    };
-    landing_head(task, pr.and_then(|pr| pr.head.as_deref()))
-        .is_some_and(|head| same_commit(head, approved))
+/// The short form of a commit id, for a line a person reads.
+pub fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
 }
 
 /// Whether two commit ids name the same commit: equal, or one is a prefix of
@@ -1093,6 +1095,7 @@ mod tests {
                 reviewer: "codex".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         )
     }
@@ -1232,6 +1235,13 @@ mod tests {
             config,
             review,
         })
+    }
+
+    /// Facts in which `id`'s branch tip was read at `sha`.
+    fn tipped(id: &str, sha: &str) -> Facts {
+        let mut facts = Facts::default();
+        facts.tips.insert(id.to_string(), sha.to_string());
+        facts
     }
 
     /// Plans a pass with review off, which is what most rules are about.
@@ -1793,6 +1803,7 @@ mod tests {
             ..Facts::default()
         };
         facts.protected.insert("A".to_string());
+        facts.tips.insert("A".to_string(), "A-commit".to_string());
         let cfg = config(MergePolicy::Checks, 4);
         let mut log = ready_log("A");
         let held = plan_for(&folded(&log), &facts, &cfg);
@@ -1817,7 +1828,11 @@ mod tests {
         });
         let state = folded(&log);
         let task = state.tasks.get("A").expect("task A");
-        assert!(!awaits_person(policy, task, None));
+        assert!(!awaits_person(policy, task, Some("A-commit")));
+        assert!(
+            awaits_person(policy, task, None),
+            "an unread tip is never approved"
+        );
         let landed = plan_for(&state, &facts, &cfg);
         assert_eq!(
             landed,
@@ -1851,9 +1866,8 @@ mod tests {
             },
         });
         let state = folded(&log);
-        // The approval names the commit the hand-in reported, which is the only
-        // head there is when the forge cannot be asked.
-        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 4));
+        // The approval names the branch tip, which the review saw.
+        let steps = plan_for(&state, &tipped("A", "A-commit"), &config(MergePolicy::Ask, 4));
         assert_eq!(
             steps,
             vec![Step::Land {
@@ -1894,10 +1908,11 @@ mod tests {
 
     #[test]
     fn a_short_report_commit_matches_the_full_approved_sha() {
-        let log = short_report_commit_log("c1dc9247e7eea8e38d5f0505722f1472384d5688");
+        let full = "c1dc9247e7eea8e38d5f0505722f1472384d5688";
+        let log = short_report_commit_log(full);
         let steps = plan_for(
             &folded(&log),
-            &Facts::default(),
+            &tipped("A", full),
             &config(MergePolicy::Ask, 4),
         );
         assert_eq!(
@@ -1911,7 +1926,7 @@ mod tests {
         let log = short_report_commit_log("c1dc92ffffffffffffffffffffffffffffffffff");
         let steps = plan_for(
             &folded(&log),
-            &Facts::default(),
+            &tipped("A", full),
             &config(MergePolicy::Ask, 4),
         );
         assert!(!steps.iter().any(|s| matches!(s, Step::Land { .. })));
@@ -2067,12 +2082,109 @@ mod tests {
         );
     }
 
+    /// [`ready_log`] whose review request names the commit its diff ended at.
+    fn reviewed_at_log(id: &str, reviewed: &str) -> Vec<Event> {
+        let mut log = ready_log(id);
+        for event in &mut log {
+            if let EventKind::ReviewRequested { head, .. } = &mut event.kind {
+                *head = Some(reviewed.to_string());
+            }
+        }
+        log
+    }
+
     #[test]
-    fn landing_head_prefers_the_forge_head_over_the_reported_commit() {
+    fn may_land_compares_the_reviewed_head_with_the_live_tip() {
+        // The hand-in named `A-commit`, but the reviewer's diff ended at
+        // `R-commit`: the review is of `R-commit`, and only that tip may land.
+        // Comparing the review with the hand-in instead would pass a tip the
+        // reviewer never saw (review finding of SHP-93 a4).
+        let state = folded(&reviewed_at_log("A", "R-commit"));
+        let task = state.tasks.get("A").expect("task A");
+        assert_eq!(rules::reviewed_head(task), Some("R-commit"));
+        assert!(rules::may_land(task, "R-commit").is_ok());
+        assert!(matches!(
+            rules::may_land(task, "A-commit"),
+            Err(rules::RuleError::MovedAfterReview { .. })
+        ));
+        assert!(matches!(
+            rules::may_land(task, "later00"),
+            Err(rules::RuleError::MovedAfterReview { .. })
+        ));
+    }
+
+    #[test]
+    fn a_review_recorded_without_its_head_stands_for_the_hand_in_commit() {
         let state = folded(&ready_log("A"));
-        let task = state.tasks.get("A").unwrap();
-        assert_eq!(landing_head(task, Some("fff")), Some("fff"));
-        assert_eq!(landing_head(task, None), Some("A-commit"));
+        let task = state.tasks.get("A").expect("task A");
+        assert_eq!(rules::reviewed_head(task), Some("A-commit"));
+        assert!(rules::may_land(task, "A-commit").is_ok());
+        assert!(rules::may_land(task, "B-commit").is_err());
+    }
+
+    #[test]
+    fn an_accepted_failure_does_not_land_a_tip_past_its_review() {
+        // A person's acceptance of a failed review is of the commit the review
+        // saw; commits written after it were never looked at (audit S42).
+        let state = folded(&overridden_approved_log("A"));
+        let task = state.tasks.get("A").expect("task A");
+        assert!(rules::ready_to_land(task).is_ok());
+        assert!(rules::may_land(task, "A-commit").is_ok());
+        assert!(matches!(
+            rules::may_land(task, "later00"),
+            Err(rules::RuleError::MovedAfterReview { .. })
+        ));
+        // The planner holds it and tells the person, as for a passed task.
+        let mut facts = tipped("A", "later00");
+        facts.moved.insert("A".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
+        assert!(
+            matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn an_approval_releases_the_land_only_at_the_reviewed_tip() {
+        // The tip is what a landing pushes: an approval and a review of the
+        // same tip release it, and an approval of a tip past the review does
+        // not, whatever head the pull request shows.
+        let mut log = ready_log("A");
+        log.push(Event {
+            seq: 8,
+            at_ms: 8_000,
+            actor: Actor::Human,
+            kind: EventKind::TaskApproved {
+                task: "A".to_string(),
+                number: 0,
+                head_sha: "A-commit".to_string(),
+            },
+        });
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        assert!(approval_matches(task, Some("A-commit")));
+        assert!(!approval_matches(task, Some("B-commit")));
+        assert!(!approval_matches(task, None));
+
+        let mut facts = Facts::default();
+        facts.tips.insert("A".to_string(), "A-commit".to_string());
+        // A pull request left at another head (an earlier attempt's) does not
+        // hold a land whose tip is the reviewed and approved commit.
+        facts.prs.insert(
+            "A".to_string(),
+            PrFacts {
+                open: true,
+                checks: Some(true),
+                head: Some("0ld0ld0".to_string()),
+                number: Some(4),
+                ..PrFacts::default()
+            },
+        );
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::Land { task, .. }] if task == "A"),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -2364,7 +2476,7 @@ mod tests {
         let mut log = overridden_approved_log("A");
         let state = folded(&log);
         let cfg = config(MergePolicy::Ask, 4);
-        let steps = plan_for(&state, &Facts::default(), &cfg);
+        let steps = plan_for(&state, &tipped("A", "A-commit"), &cfg);
         assert_eq!(
             steps,
             vec![Step::Land {
