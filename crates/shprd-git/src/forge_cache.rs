@@ -221,6 +221,7 @@ impl<F: Forge> CachingForge<F> {
 
     /// Forgets every answer about pull request `number` and the branch lookups.
     fn forget(&self, number: Option<u64>) {
+        let now = (self.now)();
         let mut memory = self.cache.lock();
         memory.find.clear();
         memory.newest.clear();
@@ -229,6 +230,19 @@ impl<F: Forge> CachingForge<F> {
             memory.mergeable.remove(&number);
             memory.failing.remove(&number);
         }
+        // `status`, `mergeable` and `failing` are keyed by pull request number,
+        // and one run opens one per task: they were never pruned (C23). An
+        // answer older than the longest time it may hold can be shown by
+        // nothing, so it goes with the mutation that noticed.
+        memory
+            .status
+            .retain(|_, entry| entry.ttl > 0 && now.saturating_sub(entry.at) < entry.ttl);
+        memory
+            .mergeable
+            .retain(|_, entry| entry.ttl > 0 && now.saturating_sub(entry.at) < entry.ttl);
+        memory
+            .failing
+            .retain(|_, entry| entry.ttl > 0 && now.saturating_sub(entry.at) < entry.ttl);
     }
 
     /// A mutation never rides on memory: it reaches the forge unless backing off.
