@@ -524,7 +524,9 @@ export function newLine(document, roster, roleId = "worker") {
 
 /** The lines after line `at` (0-based) is replaced by `line`, or taken out when `line` is null. */
 export function withLine(lines, at, line) {
-  return line === null ? lines.filter((_, i) => i !== at) : lines.map((kept, i) => (i === at ? line : kept));
+  if (line === null) return lines.filter((_, i) => i !== at);
+  if (at >= lines.length) return [...lines, line];
+  return lines.map((kept, i) => (i === at ? line : kept));
 }
 
 /**
