@@ -446,10 +446,24 @@ pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<Eve
     let choice = answer.trim();
     let lower = choice.to_ascii_lowercase();
     if lower.starts_with("take") && !stuck {
+        // The card names the attempt it was raised for: the answer accepts that
+        // attempt's failed gate, and no later attempt's.
+        let attempt = ask
+            .strip_prefix(ROUNDS_SPENT_ASK_PREFIX)
+            .and_then(|n| n.parse::<u32>().ok());
+        let gate = attempt.and_then(|n| {
+            task.attempts
+                .iter()
+                .find(|found| found.n == n)
+                .and_then(|found| found.gates.iter().rfind(|gate| !gate.passed))
+                .map(|gate| gate.gate.clone())
+        });
         return Some(EventKind::Override {
             task: task.id.clone(),
             rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
             reason: format!("the person answered `{choice}` on the card `{ask}`"),
+            attempt,
+            gate,
         });
     }
     if lower.starts_with("drop") {
@@ -1136,7 +1150,15 @@ mod tests {
         let found = spent("T1", 1);
         let ask = rounds_spent_ask(1);
         match rounds_spent_followup(&found, &ask, " Take it as it is ") {
-            Some(EventKind::Override { task, rule, reason }) => {
+            Some(EventKind::Override {
+                task,
+                rule,
+                reason,
+                attempt,
+                gate,
+            }) => {
+                assert_eq!(attempt, Some(1), "the card names attempt 1");
+                assert!(gate.is_some(), "the failed gate it was asked about");
                 assert_eq!(task, "T1");
                 assert_eq!(rule, INTEGRATE_AFTER_FAILED_GATE);
                 assert!(reason.contains("person answered"), "{reason}");
@@ -1226,6 +1248,8 @@ mod tests {
             rule: String::from(INTEGRATE_AFTER_FAILED_GATE),
             reason: String::from("the failure is cosmetic"),
             seq: 9,
+            attempt: None,
+            gate: None,
         });
         assert!(rounds_spent_verb_ran(&found, "take it as it is"));
         // A drop settles any answer, including one in the person's own words.

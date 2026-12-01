@@ -3829,7 +3829,7 @@ pub(crate) fn read_tips(state: &RunState) -> Tips {
         };
         match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
             Ok(tip) => {
-                if shprd_core::rules::may_land(task, &tip).is_err() {
+                if shprd_core::rules::moved_after_review(task, &tip) {
                     read.moved.insert(task.id.clone());
                 }
                 read.tips.insert(task.id.clone(), tip);

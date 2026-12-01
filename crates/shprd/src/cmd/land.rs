@@ -1035,11 +1035,7 @@ pub(crate) fn local_landing(git: &Git) -> bool {
     {
         return !shprd_git::worktree::has_remote(git);
     }
-    !(land::forge_expected(git) || land::uses_forge(git, |host| gh_ready(git.dir(), host)))
-}
-
-fn gh_ready(dir: &Path, host: &str) -> bool {
-    land::gh_authed(dir, host)
+    land::lands_locally(git)
 }
 
 /// The config's `[land]`, with the repo file winning over the global one.
@@ -1209,6 +1205,8 @@ mod tests {
                 task: task.to_string(),
                 rule: rule.to_string(),
                 reason: reason.to_string(),
+                attempt: None,
+                gate: None,
             },
         )
     }

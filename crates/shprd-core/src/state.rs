@@ -528,6 +528,10 @@ pub struct OverrideRecord {
     pub rule: String,
     /// Why it was overridden.
     pub reason: String,
+    /// The attempt whose failure it accepts, when it answered a card naming one.
+    pub attempt: Option<u32>,
+    /// The failed gate it accepts, when known.
+    pub gate: Option<String>,
     /// Sequence number of the event that recorded it.
     pub seq: u64,
 }
@@ -1121,12 +1125,20 @@ impl RunState {
                     self.retired_needs.insert(*need);
                 }
             }
-            EventKind::Override { task, rule, reason } => {
+            EventKind::Override {
+                task,
+                rule,
+                reason,
+                attempt,
+                gate,
+            } => {
                 // An override with an empty task is run-wide: it belongs to the
                 // run, not to any one task.
                 let record = OverrideRecord {
                     rule: rule.clone(),
                     reason: reason.clone(),
+                    attempt: *attempt,
+                    gate: gate.clone(),
                     seq: event.seq,
                 };
                 if task.is_empty() {
@@ -1409,6 +1421,8 @@ mod tests {
                     task: task.to_string(),
                     rule: rule.to_string(),
                     reason: "shipping anyway".to_string(),
+                    attempt: None,
+                    gate: None,
                 },
             ),
         ]
@@ -2233,6 +2247,8 @@ mod tests {
                     task: "a".to_string(),
                     rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                     reason: "fine".to_string(),
+                    attempt: None,
+                    gate: None,
                 },
             ),
         ])

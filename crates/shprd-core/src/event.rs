@@ -757,6 +757,15 @@ pub enum EventKind {
         rule: String,
         /// Why it was overridden.
         reason: String,
+        /// The attempt whose failure the person was asked about, when the
+        /// override answers a card that names one (`review-out-<n>`): it then
+        /// accepts that attempt's failure and no later one's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        /// The failed gate the person was asked about, when known: the override
+        /// accepts that gate's failure and no other's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<String>,
     },
     /// A resource was created, archived or removed.
     Resource {
@@ -1285,6 +1294,8 @@ mod tests {
                 task: "M1.1".to_string(),
                 rule: "no_main_push".to_string(),
                 reason: "release branch".to_string(),
+                attempt: None,
+                gate: None,
             },
             EventKind::Resource {
                 action: ResourceAction::Created,
