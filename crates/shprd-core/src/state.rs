@@ -2061,9 +2061,10 @@ mod tests {
             )
         };
         // Closing another number leaves this one as it was.
-        let state = fold_extra(vec![opened.clone(), closed(4, 99)]).expect("folds");
+        let state =
+            fold_extra(vec![opened.clone(), closed(4, 99)]).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(state.tasks["a"].pr.as_ref().map(|pr| pr.number), Some(12));
-        let state = fold_extra(vec![opened, closed(4, 12)]).expect("folds");
+        let state = fold_extra(vec![opened, closed(4, 12)]).unwrap_or_else(|err| panic!("{err}"));
         assert!(state.tasks["a"].pr.is_none());
     }
 
