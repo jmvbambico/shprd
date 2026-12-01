@@ -249,7 +249,7 @@ export interface Verbs {
  * The verbs the card's footer offers: Accept where `tasks.merge` is `ask` and the
  * work was reviewed, Send back for a failed attempt, Drop for any live task.
  */
-export function verbs(task: TaskDto | null, policy: string | null): Verbs {
+export function verbs(task: TaskDto | null, policy: string | null, changes: TaskChangesDto | null = null): Verbs {
   const status = task?.status;
   const live = status !== "integrated" && status !== "dropped";
   if (!task || !live) {
@@ -261,7 +261,7 @@ export function verbs(task: TaskDto | null, policy: string | null): Verbs {
   const reviewed = word === "ready" || task.accepted_failure || (status === "passed" && word === "needs_you");
   // The engine's land step says who waits (`awaits_accept`): a protected path
   // asks the person whatever the merge policy.
-  const waits = task.awaits_accept === true || asksFirst(policy);
+  const waits = task.awaits_accept === true || asksFirst(policy) || protectedLine(changes) !== null;
   const accept = reviewed && waits;
   const acceptBlocked = accept ? (task.accept_blocked ?? null) : null;
   return {

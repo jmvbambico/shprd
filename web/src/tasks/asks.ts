@@ -165,6 +165,10 @@ function fromNeed(need: SnapshotDto["needs"][number]): Card {
         confirm: id === "drop",
       }))
     : [];
+  // A need with no actions of its own (an old service) still offers Dismiss.
+  if (!buttons.some((button) => button.id === "dismiss") && !notice) {
+    buttons.push({ id: "dismiss", label: ACTION_LABEL.dismiss ?? "Dismiss", payload: payloadOf("dismiss", need), confirm: false });
+  }
   return {
     id: `need:${need.seq}`,
     key: need.key ? need.key : `need:${need.seq}`,

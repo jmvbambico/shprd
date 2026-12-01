@@ -385,6 +385,7 @@ export function panelButtons(state, shown = "tasks") {
     else if (task?.derived?.status === "ready") tally.ready += 1;
   }
   if (state?.integration_pr) tally.needs += 1;
+  tally.needs += (state?.needs ?? []).filter((need) => !need?.task && need?.for_you !== false && need?.kind !== "notice").length;
   return PANELS.map((panel) => ({
     ...panel,
     active: panel.id === shown,

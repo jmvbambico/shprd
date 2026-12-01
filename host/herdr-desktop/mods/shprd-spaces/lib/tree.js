@@ -276,6 +276,9 @@ export function spaceTree(state, herdrSpaces = [], now = Date.now()) {
       ready: tasks.filter((task) => task.status === "ready").length,
     };
   });
+  // The integration pull request and a run-wide need belong to no task: the badge of the first space carries them, so the sidebar counts what the Tasks header counts.
+  const runWide = (state?.integration_pr ? 1 : 0) + (state?.needs ?? []).filter((need) => !need?.task && need?.for_you !== false && need?.kind !== "notice").length;
+  if (own[0]) own[0] = { ...own[0], needs: own[0].needs + runWide };
   return inWindowOrder([...own, ...plainSpaces(list, herdrSpaces)], list, herdrSpaces);
 }
 

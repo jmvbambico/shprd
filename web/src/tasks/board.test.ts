@@ -195,6 +195,12 @@ describe("what is the person's (For you)", () => {
     expect(view.groups.find((g) => g.key === "coordinator")?.tasks.map((t) => t.id)).toEqual(["T1"]);
   });
 
+  it("counts a run-wide need (no task) as the person's, unless the coordinator settles it", () => {
+    const need = { seq: 1, body: "x", key: "k", kind: "escalation" };
+    const state = snapshot([task("T1", "done")], { needs: [need, { ...need, seq: 2, for_you: false }] } as never);
+    expect(counts(state).needs).toBe(1);
+  });
+
   it("counts the integration pull request as the person's", () => {
     const state = snapshot([task("T1", "done")], {
       integration_pr: { base: "main", branch: "integration/m11", landed: 1 },

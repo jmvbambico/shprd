@@ -177,6 +177,8 @@ export function counts(state: SnapshotDto | null): { needs: number; ready: numbe
   if (state?.integration_pr) {
     tally.needs += 1;
   }
+  // A need with no task (a run-wide escalation) is the person's too, unless the coordinator settles it.
+  tally.needs += (state?.needs ?? []).filter((n) => !n.task && n.for_you !== false && n.kind !== "notice").length;
   return tally;
 }
 
