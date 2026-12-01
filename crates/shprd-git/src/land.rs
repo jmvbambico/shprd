@@ -826,8 +826,8 @@ fn merge_local(
     } else {
         git.run(&["merge", "--no-ff", "--no-edit", "-m", &message, head])
     };
-    if result.is_err() {
-        return Err(undo_failed_merge(git, base, head));
+    if let Err(cause) = result {
+        return Err(undo_failed_merge(git, base, head, cause));
     }
     Ok(git.head_sha()?)
 }
@@ -838,7 +838,7 @@ fn merge_local(
 /// The worktree is put back on `base` and the result is verified rather than
 /// assumed, so a caller that sees [`LandError::Conflict`] can trust the
 /// integration branch is where it was.
-fn undo_failed_merge(git: &Git, base: &str, commit: &str) -> LandError {
+fn undo_failed_merge(git: &Git, base: &str, commit: &str, cause: GitError) -> LandError {
     let files = match git.run(&["diff", "--name-only", "-z", "--diff-filter=U"]) {
         Ok(raw) => split_nul(&raw),
         Err(_) => Vec::new(),
@@ -854,6 +854,12 @@ fn undo_failed_merge(git: &Git, base: &str, commit: &str) -> LandError {
         return LandError::NotRestored {
             expected: base.to_string(),
         };
+    }
+    if files.is_empty() {
+        // No unmerged path: the merge never started (no identity, a refusing
+        // hook, a stale lock, a full disk), so the command's own failure is
+        // the reason and calling it a conflict would hide it.
+        return LandError::Git(cause);
     }
     LandError::Conflict {
         commit: commit.to_string(),
