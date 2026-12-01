@@ -41,11 +41,13 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// How long the old service has to exit after it is asked to.
 /// How long one `hc` call of the restart may run before it is killed.
 const HC_TIMEOUT: Duration = Duration::from_secs(30);
 
-const STOP_WAIT: Duration = Duration::from_secs(20);
+/// How long the old service has to exit after it is asked to. A shutdown ends
+/// long polls at once but lets a pass in flight finish, and a landing may wait on
+/// a push or on `gh`, so this is well above the longest step.
+const STOP_WAIT: Duration = Duration::from_secs(120);
 
 /// Runs the pipeline for one repository and prints one line per pass.
 pub fn run(args: &SelfUpdateArgs) -> Result<(), CliError> {
@@ -89,6 +91,10 @@ fn describe(outcome: &Outcome) -> String {
         Outcome::UpToDate => "shprd is already built from the accepted change".into(),
         Outcome::NoCodeChange => "the accepted change touches nothing shprd is built from".into(),
         Outcome::Unknown(why) => format!("could not tell what to build: {why}"),
+        Outcome::BackedOff => {
+            "the last update failed and nothing it builds from changed since; not trying again"
+                .into()
+        }
         Outcome::BuildFailed(why) => format!("the build failed; nothing changed: {why}"),
         Outcome::Updated { head, version } => format!("updated to {version} at {head}"),
         Outcome::RolledBack(why) => format!("rolled back to the previous shprd: {why}"),
@@ -734,13 +740,14 @@ impl Steps for Machine<'_> {
                 .map_err(|err| format!("{}: {err}", fresh.display()))?;
         }
         if live.exists() {
-            fs::rename(live, &prev).map_err(|err| format!("{}: {err}", prev.display()))?;
+            // A hard link, not a rename: the live path never has a moment with no
+            // binary behind it (a worker running `shprd agent ...` in that gap
+            // would get "command not found").
+            let _ = fs::remove_file(&prev);
+            fs::hard_link(live, &prev).map_err(|err| format!("{}: {err}", prev.display()))?;
         }
+        // One rename over the live path replaces it atomically.
         if let Err(err) = fs::rename(&fresh, live) {
-            // The old one goes straight back: the live path is never left empty.
-            if prev.exists() {
-                let _ = fs::rename(&prev, live);
-            }
             return Err(format!("{}: {err}", live.display()));
         }
         Ok(())

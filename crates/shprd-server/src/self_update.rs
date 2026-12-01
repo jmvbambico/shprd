@@ -22,8 +22,8 @@
 //!   the counter moved. That pass builds only if the integration head is not the
 //!   one already installed.
 //! - What is installed is recorded per repository ([`Installed`]), so a landing
-//!   that only touched docs builds nothing, a failed build leaves the next
-//!   landing to try again, and a restart never rebuilds the commit it came from.
+//!   that only touched docs builds nothing, a failed build is remembered (see
+//!   [`Attempts`]) and not repeated until a watched path changes, and a restart never rebuilds the commit it came from.
 //! - A failed build changes nothing. A new binary that does not come up healthy
 //!   is rolled back to `shprd.prev` and the person is told.
 
@@ -47,11 +47,35 @@ const START_BY_HAND: &str = "start shprd again by hand: it may not be running";
 /// keeps moving cannot hold the helper for ever.
 pub const MAX_PASSES: usize = 5;
 
+/// The quiet period between two build attempts for one repository: a landing
+/// that arrives sooner waits for it, and the landings in between share one build.
+pub const MIN_GAP_MS: u64 = 10 * 60 * 1000;
+
+/// How long a repository is left alone after an attempt that failed (the build,
+/// or a new binary that was rolled back).
+pub const FAIL_BACKOFF_MS: u64 = 60 * 60 * 1000;
+
+/// Whether `path` changes what a build of shprd contains: a watched path that is
+/// not a test tree or a document under `crates/`.
+fn is_watched(path: &str) -> bool {
+    if !WATCHED.iter().any(|prefix| path.starts_with(prefix)) {
+        return false;
+    }
+    if path.starts_with("crates/") {
+        let in_tests = path
+            .split('/')
+            .any(|part| part == "tests" || part == "benches");
+        let doc = Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        return !(in_tests || doc);
+    }
+    true
+}
+
 /// Whether any of `paths` is one a rebuild of shprd would pick up.
 pub fn touches_binary(paths: &[String]) -> bool {
-    paths
-        .iter()
-        .any(|path| WATCHED.iter().any(|prefix| path.starts_with(prefix)))
+    paths.iter().any(|path| is_watched(path))
 }
 
 /// Where the updater keeps its files: the lock, the request counter, what is
@@ -113,6 +137,51 @@ impl Dirs {
 
     fn status(&self) -> PathBuf {
         self.root.join("status.json")
+    }
+
+    fn attempts(&self) -> PathBuf {
+        self.root.join("attempts.json")
+    }
+}
+
+/// The last build attempt for one repository.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attempt {
+    /// When it ended, ms since the epoch.
+    pub at_ms: u64,
+    /// The head it failed on, when it failed; `None` after a success.
+    pub failed: Option<String>,
+}
+
+/// The last attempt for each repository, so a failure is remembered and the
+/// next attempt is not made sooner than the quiet period.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attempts(pub BTreeMap<String, Attempt>);
+
+impl Attempts {
+    /// What `dirs` holds, or nothing when it holds no readable record.
+    pub fn read(dirs: &Dirs) -> Self {
+        fs::read_to_string(dirs.attempts())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn record(dirs: &Dirs, repo: &str, failed: Option<String>) {
+        let mut all = Self::read(dirs);
+        all.0.insert(
+            repo.to_string(),
+            Attempt {
+                at_ms: now_ms(),
+                failed,
+            },
+        );
+        let written = serde_json::to_string_pretty(&all)
+            .map_err(|err| err.to_string())
+            .and_then(|text| write_file(&dirs.attempts(), text.as_bytes()));
+        if let Err(why) = written {
+            tracing::warn!(%why, "the update attempt could not be recorded");
+        }
     }
 }
 
@@ -246,6 +315,11 @@ pub trait Steps {
     fn swap(&self, built: &Path) -> Result<(), String>;
     /// Installs the new binary's desktop layout and mods.
     fn install_desktop(&self) -> Result<(), String>;
+    /// Waits `ms` milliseconds before the next attempt (the quiet period). The
+    /// real machine sleeps; a test records the request.
+    fn pause(&self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     /// Tells the coordinator, in a line.
     fn say(&self, line: &str);
     /// Puts a card in front of the person: something went wrong and they should
@@ -273,6 +347,8 @@ pub enum Outcome {
     NoCodeChange,
     /// The head could not be read, so nothing was decided.
     Unknown(String),
+    /// The last attempt failed and nothing a build picks up changed since.
+    BackedOff,
     /// The build failed; nothing on the machine changed.
     BuildFailed(String),
     /// The new version is running.
@@ -323,29 +399,57 @@ impl<S: Steps> Pipeline<'_, S> {
         };
         // Then the machine's: another repository's update is one binary being
         // swapped, so this one waits its turn rather than being dropped.
-        let Some(machine) = open_lock(&self.dirs.lock()) else {
-            return vec![Outcome::Unknown(String::from(
-                "the lock could not be opened",
-            ))];
-        };
-        let machine = match Held::take(machine) {
-            Ok(held) => held,
-            Err(err) => return vec![Outcome::Unknown(err)],
-        };
         let mut outcomes = Vec::new();
         for _ in 0..MAX_PASSES {
             let seen = read_request(self.dirs, self.repo);
+            // Wait out the quiet period before taking the machine's lock, so
+            // another repository's update is not held up by the wait.
+            self.wait_quiet();
+            // Then the machine's: another repository's update is one binary being
+            // swapped, so this one waits its turn rather than being dropped.
+            let Some(machine) = open_lock(&self.dirs.lock()) else {
+                outcomes.push(Outcome::Unknown(String::from(
+                    "the lock could not be opened",
+                )));
+                break;
+            };
+            let machine = match Held::take(machine) {
+                Ok(held) => held,
+                Err(err) => {
+                    outcomes.push(Outcome::Unknown(err));
+                    break;
+                }
+            };
             let outcome = self.once();
+            drop(machine);
             let finished = matches!(outcome, Outcome::Stuck(_));
             outcomes.push(outcome);
             if finished || read_request(self.dirs, self.repo) == seen {
                 break;
             }
         }
-        // Dropping the guards unlocks, then closes, the files.
-        drop(machine);
+        // Dropping the guard unlocks, then closes, the file.
         drop(mine);
         outcomes
+    }
+
+    /// Sleeps until the quiet period since the last attempt is over, longer
+    /// after a failure. Landings that arrive meanwhile bump the counter and are
+    /// built together by the one pass that follows.
+    fn wait_quiet(&self) {
+        let Some(last) = Attempts::read(self.dirs).0.get(self.repo).cloned() else {
+            return;
+        };
+        let gap = if last.failed.is_some() {
+            FAIL_BACKOFF_MS
+        } else {
+            MIN_GAP_MS
+        };
+        let due = last.at_ms.saturating_add(gap);
+        let now = now_ms();
+        if due > now {
+            self.steps.pause(due - now);
+        }
     }
 
     /// One look at the head, and one update when it is due.
@@ -362,6 +466,24 @@ impl<S: Steps> Pipeline<'_, S> {
             .or_else(|| self.steps.baseline(&head));
         if from.as_deref() == Some(head.as_str()) {
             return Outcome::UpToDate;
+        }
+        // A failed attempt is remembered: the same head, or one whose diff
+        // since the failure touches nothing a build picks up, is not tried again.
+        if let Some(bad) = Attempts::read(self.dirs)
+            .0
+            .get(self.repo)
+            .and_then(|attempt| attempt.failed.clone())
+        {
+            let moved = bad != head
+                && self
+                    .steps
+                    .changed(&bad, &head)
+                    .map(|paths| touches_binary(&paths))
+                    // A diff that cannot be read is not a reason to hold back.
+                    .unwrap_or(true);
+            if !moved {
+                return Outcome::BackedOff;
+            }
         }
         if let Some(from) = &from {
             match self.steps.changed(from, &head) {
@@ -380,6 +502,7 @@ impl<S: Steps> Pipeline<'_, S> {
             Err(why) => {
                 let line = could_not_update(&short, &why);
                 self.finish(false, &line);
+                Attempts::record(self.dirs, self.repo, Some(head.clone()));
                 self.steps.escalate(&line, NOTHING_TO_DO);
                 return Outcome::BuildFailed(why);
             }
@@ -390,6 +513,7 @@ impl<S: Steps> Pipeline<'_, S> {
         if let Err(why) = self.steps.swap(&built) {
             let line = could_not_update(&short, &why);
             self.finish(false, &line);
+            Attempts::record(self.dirs, self.repo, Some(head.clone()));
             self.steps.escalate(&line, NOTHING_TO_DO);
             return Outcome::Stuck(why);
         }
@@ -408,6 +532,7 @@ impl<S: Steps> Pipeline<'_, S> {
                     "shprd restarted and is now running version {version} (commit {short})."
                 );
                 self.finish(true, &line);
+                Attempts::record(self.dirs, self.repo, None);
                 self.steps.say(&line);
                 Outcome::Updated { head, version }
             }
@@ -417,6 +542,7 @@ impl<S: Steps> Pipeline<'_, S> {
                         "The new shprd ({short}) did not start properly, so shprd went back to the version it had before. Reason: {why}"
                     );
                     self.finish(false, &line);
+                    Attempts::record(self.dirs, self.repo, Some(head.clone()));
                     self.steps.escalate(&line, BACK_ON_OLD);
                     self.steps.say(&line);
                     Outcome::RolledBack(why)
@@ -426,6 +552,7 @@ impl<S: Steps> Pipeline<'_, S> {
                         "The new shprd ({short}) did not start properly and putting the old one back failed too ({also}). shprd may not be running: start it again by hand. Reason: {why}"
                     );
                     self.finish(false, &line);
+                    Attempts::record(self.dirs, self.repo, Some(head.clone()));
                     self.steps.escalate(&line, START_BY_HAND);
                     Outcome::Stuck(also)
                 }
@@ -601,6 +728,9 @@ mod tests {
                 Ok(PathBuf::from("/built/shprd"))
             }
         }
+        fn pause(&self, ms: u64) {
+            self.calls.borrow_mut().push(format!("pause {ms}"));
+        }
         fn swap(&self, _built: &Path) -> Result<(), String> {
             self.calls.borrow_mut().push(String::from("swap"));
             Ok(())
@@ -661,6 +791,62 @@ mod tests {
             "web/src/a.ts"
         ])));
         assert!(!touches_binary(&paths(&[])));
+    }
+
+    #[test]
+    fn tests_and_docs_under_crates_are_not_worth_a_build() {
+        let paths = |list: &[&str]| list.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
+        assert!(!touches_binary(&paths(&[
+            "crates/shprd-core/tests/it.rs",
+            "crates/shprd/README.md"
+        ])));
+        assert!(touches_binary(&paths(&[
+            "crates/shprd-core/tests/it.rs",
+            "crates/shprd-core/src/lib.rs"
+        ])));
+    }
+
+    #[test]
+    fn a_failed_head_is_remembered_and_not_built_or_raised_again() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = Dirs::at(tmp.path());
+        let mut fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
+        fake.build_fails = true;
+        assert!(matches!(run(&fake, &dirs)[0], Outcome::BuildFailed(_)));
+        assert_eq!(fake.escalated.borrow().len(), 1);
+        // The same head again: nothing is built and no new card is raised.
+        assert_eq!(run(&fake, &dirs), vec![Outcome::BackedOff]);
+        assert_eq!(fake.count("build"), 1);
+        assert_eq!(fake.escalated.borrow().len(), 1);
+        // The retry waits out the hour first.
+        assert!(fake.calls.borrow().iter().any(|c| c.starts_with("pause")));
+        // A new head whose diff touches shprd's code is tried.
+        fake.heads.borrow_mut().push(String::from("h2"));
+        assert!(matches!(run(&fake, &dirs)[0], Outcome::BuildFailed(_)));
+        assert_eq!(fake.count("build"), 2);
+    }
+
+    #[test]
+    fn a_success_clears_the_failure() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = Dirs::at(tmp.path());
+        Attempts::record(&dirs, "/repo", Some(String::from("h0")));
+        let fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
+        assert!(matches!(run(&fake, &dirs)[0], Outcome::Updated { .. }));
+        assert_eq!(Attempts::read(&dirs).0["/repo"].failed, None);
+    }
+
+    #[test]
+    fn a_second_attempt_inside_the_quiet_period_waits() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = Dirs::at(tmp.path());
+        let fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
+        run(&fake, &dirs);
+        assert_eq!(fake.count("pause"), 0);
+        fake.heads.borrow_mut().push(String::from("h2"));
+        run(&fake, &dirs);
+        assert_eq!(fake.count("pause"), 1);
+        assert_eq!(fake.count("build"), 2);
     }
 
     #[test]
