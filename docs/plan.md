@@ -239,7 +239,7 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
 
 ```
 M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr desktop ─┬─► M11 web + remote ─┐
-                                                                              └─► M12 herdr TUI ────┴─► M13 release ─► (later) rex ─► (last) tuios
+                                                                              └─► M12 herdr TUI ────┴─► M13 audit hardening ─► M14 release ─► (later) rex ─► (last) tuios
 ```
 
 ### Workspace changes
@@ -546,15 +546,62 @@ stream.
 
 ---
 
-## M13 · v0.1.0
+## M13 · Audit hardening
+
+The maintainer's decision (2026-12-01): M13 is the hardening milestone. It fixes
+everything in the full code audit of 2026-12-01
+(`shprd-audit-2026-12-01.html`: four read-only audit sections, 174 findings,
+written at `0dbbc36` to decide what to fix before v0.1.0). The release moves to
+M14 and every later milestone moves up by one.
+
+**21 fix tasks, SHP-71 to SHP-91:** the audit's fix plan P1-P13 (before the
+release) and L1-L8 (the later set, now also in M13).
+
+| Id | Fix |
+|---|---|
+| P1 | Cap landing send-backs; stop reading "could not tell" as "failed" |
+| P2 | Deadline on every subprocess and lock wait; stop the pass at the first host timeout; protected-path check fails closed |
+| P3 | Decide "approved and may land" in one core function; raise a card when a passed task has moved |
+| P4 | Reviews recover by themselves (re-read a rewritten findings file, one parser, retry a failed reviewer start) |
+| P5 | Host truth: an error is not "not there", and a finished terminal is not Working |
+| P6 | Make spawn atomic |
+| P7 | Never delete uncommitted work: janitor, retry, restore and local landing |
+| P8 | Debounce self-update and make the restart safe |
+| P9 | Close the remote and agent doors: attachment paths, local-only token, fresh password, actor checks, task id validation |
+| P10 | Serve the board from one cached snapshot with a version check; tree-diff the protected paths |
+| P11 | Desktop survives a slow read or a restart |
+| P12 | First-run and date-bound fixes |
+| P13 | Web feed resyncs on reconnect, returns from the long poll, and shows when it is stale |
+| L1 | Cut forge calls and fix the release card |
+| L2 | Backup ladder, dry verdicts and brief delivery |
+| L3 | One board reader for the mods and one feed for the web |
+| L4 | One status table and one set of predicates for desktop and web |
+| L5 | Settings, menus, toasts and news |
+| L6 | Incremental fold, batch append and a tolerant log reader |
+| L7 | TUI, host adapters and transcript reading |
+| L8 | Hygiene sweep: secrets, unlocked files, tunnel lockout, proofs, small defects |
+
+**Order** (from the audit): wave 1 in parallel: P1, P2, P4, P7, P9, P11, P12,
+P13. Wave 2: P3 (after P1), P5 (after P2), P8 (after P2). Wave 3: P6 (after P5),
+P10 (after P3). P1, P3 and P4 all edit `crates/shprd-server/src/tick.rs`, so land
+them one after another. P8 goes in before the next run that has self-update on.
+The L tasks follow: L1 after P1 (same `forge.rs` status code); L3 and L4 after
+P13 (a DTO change regenerates `web/src/gen`).
+
+**Gate:** every audit finding is fixed or recorded as declined in
+[Decisions](decisions.md); the M12 flow still passes.
+
+---
+
+## M14 · v0.1.0
 
 Release binaries with the web app embedded, Homebrew tap, install docs per
 host, a clean-machine run on each host, `THIRD_PARTY_NOTICES.md` audit.
 
-### After M12: cross-machine spikes
+### After M14: cross-machine spikes
 
 The maintainer decided on 2026-11-29 to explore cross-machine orchestration
-after M12. v0.1.0 stays single-machine; these two report-only spikes decide
+after M14. v0.1.0 stays single-machine; these two report-only spikes decide
 whether it gets built. Nothing here changes a crate.
 
 1. **Herdr desktop, Add machine, shprd on a second Mac.** Add the second Mac
@@ -597,11 +644,11 @@ Server API), tuios v0.13.3 docs (SESSIONS.md, CLI_REFERENCE.md, protocol.md).
 
 ### Later: rex, then tuios last
 
-rex is the next multiplexer milestone after the herdr TUI (M12) and still waits
+rex is the next multiplexer milestone after the release (M14) and still waits
 on rex's public plugin/block API: a Lua action that opens `shprd-tui` in a
 block, once rex is public; native blocks when rex publishes its block-plugin
 API. tuios is the last multiplexer milestone, after rex (the maintainer's
-decision, 2026-11-29). M13 (v0.1.0) stays right after M12.
+decision, 2026-11-29). M14 (v0.1.0) stays right after M13 (audit hardening).
 
 ---
 
@@ -637,7 +684,7 @@ release.** No release PRs and no manual tagging.
 - **Safety:** the workflow refuses to tag if the CI run for that commit didn't
   pass, or if the tag already exists. A failed publish leaves no tag behind.
 - **Before v0.1.0:** no automatic releases. Milestone merges stay untagged
-  until M13 ships v0.1.0.
+  until M14 ships v0.1.0.
 
 ---
 
