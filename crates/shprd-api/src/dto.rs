@@ -304,6 +304,12 @@ pub struct TaskDto {
     /// Accept button.
     #[serde(default)]
     pub awaits_accept: bool,
+    /// The word of the task's review button, decided once by the service so no
+    /// board derives it: `accept` when the task waits on the person, else
+    /// `review`. A payload without it comes from an old service: read it as
+    /// `review`.
+    #[serde(default)]
+    pub row_action: RowActionDto,
     /// When the task was added, ms since the Unix epoch.
     ///
     /// A board shows the newest work first and folds a run's old leftovers out
@@ -375,6 +381,18 @@ pub struct TaskDerivedDto {
     /// badge. A payload without it comes from an old service: read it as true.
     #[serde(default = "yes")]
     pub for_you: bool,
+}
+
+/// The word on a task's review button (`TaskDto::row_action`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "RowActionDto.ts")]
+pub enum RowActionDto {
+    /// The task waits on the person: the button reads Accept.
+    Accept,
+    /// Anything else with a button: it reads Review.
+    #[default]
+    Review,
 }
 
 /// `true`, for a field that an older service never sent.
@@ -2164,6 +2182,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
     Ok(vec![
         one::<TaskStatusDto>(cfg)?,
         one::<DerivedStatusDto>(cfg)?,
+        one::<RowActionDto>(cfg)?,
         one::<NeedKindDto>(cfg)?,
         one::<CardKindDto>(cfg)?,
         one::<TaskDerivedDto>(cfg)?,

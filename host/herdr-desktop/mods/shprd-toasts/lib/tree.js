@@ -12,7 +12,7 @@
 // Shared: the source is `mods/lib/tree.js`; `bin/sync-shared` copies it. Edit the
 // source, never a copy.
 
-import { isLive, look } from "./board.js";
+import { isLive, look, runWideNeeds } from "./board.js";
 import { isOver, roleRename, roleTitle, waitLabel } from "./tokens.js";
 
 
@@ -276,6 +276,9 @@ export function spaceTree(state, herdrSpaces = [], now = Date.now()) {
       ready: tasks.filter((task) => task.status === "ready").length,
     };
   });
+  // The integration pull request and a run-wide need belong to no task: the badge of the first space carries them, so the sidebar counts what the Tasks header counts.
+  const runWide = (state?.integration_pr ? 1 : 0) + runWideNeeds(state);
+  if (own[0]) own[0] = { ...own[0], needs: own[0].needs + runWide };
   return inWindowOrder([...own, ...plainSpaces(list, herdrSpaces)], list, herdrSpaces);
 }
 

@@ -887,6 +887,8 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
     let titles_state = state.clone();
     snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
+    // Last: the review button's word reads the status the passes above settled.
+    crate::snapshot::apply_row_action(&mut snapshot);
     Ok(Json(snapshot))
 }
 

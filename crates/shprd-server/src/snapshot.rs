@@ -12,8 +12,8 @@ use shprd_views::status;
 
 use crate::dto::{
     AgentDto, AskDto, AttemptDto, CardKindDto, DerivedStatusDto, FindingDto, GateDto,
-    IntegrationPrDto, NeedDto, NeedKindDto, PrStateDto, ReportDto, ReviewDto, RunDto, SnapshotDto,
-    TaskDerivedDto, TaskDto, TaskPrDto, TaskProgressDto,
+    IntegrationPrDto, NeedDto, NeedKindDto, PrStateDto, ReportDto, ReviewDto, RowActionDto, RunDto,
+    SnapshotDto, TaskDerivedDto, TaskDto, TaskPrDto, TaskProgressDto,
 };
 
 /// What `GET /api/state` answers with when the repository has no run yet.
@@ -427,6 +427,27 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
     }
 }
 
+/// Sets each task's `row_action` from its derived status, `for_you` and
+/// `awaits_accept`: the one place the review button's word is decided. Run last,
+/// after every pass that changes those.
+pub(crate) fn apply_row_action(snapshot: &mut SnapshotDto) {
+    for task in &mut snapshot.tasks {
+        task.row_action = row_action_of(task);
+    }
+}
+
+/// The review button's word for one task: Accept when it waits on the person.
+pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
+    if task.derived.status == DerivedStatusDto::NeedsYou
+        || task.derived.for_you
+        || task.awaits_accept
+    {
+        RowActionDto::Accept
+    } else {
+        RowActionDto::Review
+    }
+}
+
 /// Words for a failed task whose retry already waits for a worker slot.
 pub const RETRY_QUEUED: &str = "Retry waits for a worker slot";
 
@@ -577,6 +598,7 @@ fn task_of_indexed(
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
         awaits_accept: false,
+        row_action: RowActionDto::Review,
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
     }
@@ -2269,6 +2291,29 @@ mod tests {
             Some(shprd_views::derived::LANDING)
         );
         assert!(!snap.tasks[0].derived.for_you);
+    }
+
+    #[test]
+    fn row_action_reads_accept_only_where_the_task_waits_on_the_person() {
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let words = |snap: &mut crate::dto::SnapshotDto| {
+            crate::snapshot::apply_row_action(snap);
+            snap.tasks[0].row_action
+        };
+        // Ready and the engine lands it: Review.
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].derived.for_you = false;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
+        // Ready and it waits for the person's Accept.
+        snap.tasks[0].awaits_accept = true;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
+        // Needs you reads Accept even when the coordinator settles it.
+        snap.tasks[0].awaits_accept = false;
+        snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
+        // A task still working is Review.
+        snap.tasks[0].derived.status = DerivedStatusDto::Working;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
     }
 
     #[test]

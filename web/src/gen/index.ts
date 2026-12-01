@@ -71,6 +71,7 @@ export * from "./ReportDto";
 export * from "./ReportStatusDto";
 export * from "./ReviewDto";
 export * from "./RosterDto";
+export * from "./RowActionDto";
 export * from "./RunDto";
 export * from "./SessionDto";
 export * from "./SessionInfoDto";

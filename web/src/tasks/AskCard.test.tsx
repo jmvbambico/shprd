@@ -14,6 +14,9 @@ afterEach(cleanup);
 
 const card: Card = {
   id: "A1",
+  key: "A1",
+  notice: false,
+  buttons: [],
   from: "ask",
   task: "T1",
   ask: "A1",

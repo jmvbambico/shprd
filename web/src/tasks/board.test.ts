@@ -1,7 +1,11 @@
 // The board's rules: grouping, the filter row, the search, a row's one act and
 // the add-task form's reading — the same rules the Herdr panel follows.
 
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
+
+import type { TaskDto } from "../gen";
 
 import {
   counts,
@@ -13,6 +17,8 @@ import {
   rowActions,
   secondLine,
   taskById,
+  isMine,
+  rowVerb,
 } from "./board";
 import { attemptWithReport, snapshot, task } from "./fixtures";
 
@@ -189,6 +195,12 @@ describe("what is the person's (For you)", () => {
     expect(view.groups.find((g) => g.key === "coordinator")?.tasks.map((t) => t.id)).toEqual(["T1"]);
   });
 
+  it("counts a run-wide need (no task) as the person's, unless the coordinator settles it", () => {
+    const need = { seq: 1, body: "x", key: "k", kind: "escalation" };
+    const state = snapshot([task("T1", "done")], { needs: [need, { ...need, seq: 2, for_you: false }] } as never);
+    expect(counts(state).needs).toBe(1);
+  });
+
   it("counts the integration pull request as the person's", () => {
     const state = snapshot([task("T1", "done")], {
       integration_pr: { base: "main", branch: "integration/m11", landed: 1 },
@@ -217,6 +229,16 @@ describe("SHP-105: verbs follow the derived word", () => {
   it("reads Accept where the task waits on the person, else Review", () => {
     expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Accept");
     expect(rowActions(base("passed", "ready"))[0]?.label).toBe("Review");
+  });
+});
+
+describe("SHP-113: the service's row_action decides the verb", () => {
+  it("reads row_action when sent and derives it only for an older service", () => {
+    const row = (row_action: unknown) =>
+      ({ id: "T1", status: "passed", derived: { status: "ready", for_you: false }, awaits_accept: false, row_action }) as never;
+    expect(rowVerb(row("accept"))).toBe("Accept");
+    expect(rowVerb(row("review"))).toBe("Review");
+    expect(rowVerb(row(undefined))).toBe("Review");
   });
 });
 
@@ -253,4 +275,16 @@ describe("SHP-114 board odds and ends", () => {
     expect(listView(state, { query: "pull request" }).groups.some((g) => g.integration)).toBe(true);
     expect(listView(state, { query: "T1" }).groups.some((g) => g.integration)).toBe(false);
   });
+});
+
+describe("one isMine and rowVerb, shared with the desktop", () => {
+  const rows = JSON.parse(
+    readFileSync(new URL("../../../host/herdr-desktop/test/fixtures/row-rules.json", import.meta.url), "utf8"),
+  ) as { why: string; task: TaskDto; mine: boolean; verb: string }[];
+  for (const row of rows) {
+    it(row.why, () => {
+      expect(isMine(row.task)).toBe(row.mine);
+      expect(rowVerb(row.task)).toBe(row.verb);
+    });
+  }
 });
