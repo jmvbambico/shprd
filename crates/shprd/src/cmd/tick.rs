@@ -122,6 +122,15 @@ pub(crate) fn worker_with_hub(
         }
         crate::cmd::spawn::idle_tasks(&*idle_host, &idle_home, state)
     });
+    let blocked_repo = repo.display().to_string();
+    let blocked_home = home.to_path_buf();
+    let blocked_host = std::sync::Arc::clone(&host);
+    let blocked: shprd_server::StatesFn = std::sync::Arc::new(move |state| {
+        if record_only() || Path::new(&blocked_repo).file_name().is_none() {
+            return Default::default();
+        }
+        crate::cmd::spawn::odd_states(&*blocked_host, &blocked_home, state)
+    });
     let checked_repo = repo.display().to_string();
     let checked_home = home.to_path_buf();
     let checked_host = std::sync::Arc::clone(&host);
@@ -134,6 +143,7 @@ pub(crate) fn worker_with_hub(
     let facts: std::sync::Arc<dyn shprd_server::FactsSource> = std::sync::Arc::new(
         shprd_server::LiveFacts::new(forge.clone(), live)
             .with_idle(idle)
+            .with_blocked(blocked)
             .with_checked(checked),
     );
     let spawn_home = home.to_path_buf();
@@ -257,7 +267,7 @@ pub(crate) fn worker_with_hub(
 fn start_once(ctx: &Ctx, home: &Path, repo: &Path, task: &str) -> Result<String, String> {
     let name = crate::cmd::spawn::repo_name(repo).map_err(|err| err.to_string())?;
     let (run, _) = run_and_briefs(repo, home)?;
-    let _lock =
+    let lock =
         crate::cmd::run_lock::lock_start(home, &name, &run).map_err(|err| err.to_string())?;
     let fresh = ctx.state().map_err(|err| err.to_string())?;
     if let Some(found) = fresh.tasks.get(task)
@@ -269,7 +279,7 @@ fn start_once(ctx: &Ctx, home: &Path, repo: &Path, task: &str) -> Result<String,
     {
         return Ok(format!("{task} was already started by another pass"));
     }
-    crate::cmd::agent::start_for_tick(ctx, home, task)
+    crate::cmd::agent::start_for_tick(ctx, home, task, &lock)
 }
 
 /// The run id and the briefs directory of `repo`, as a tab-closing closure needs

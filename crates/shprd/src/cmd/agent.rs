@@ -152,6 +152,10 @@ fn spawn_cmd(ctx: &Ctx, args: &SpawnArgs, home: Option<&Path>) -> Result<(), Cli
     }
     let mux = spawn::real_mux();
     let env = spawn::build_env(ctx, home)?;
+    // The start lock is held from the cap check to the recorded attempt, so two
+    // starts cannot both see a free slot.
+    let name = spawn::repo_name(&ctx.root)?;
+    let _lock = crate::cmd::run_lock::lock_start(&env.home, &name, &env.run)?;
     if let Some(queued) = spawn::queued_for_slot(&env, &ctx.state()?, &args.task) {
         println!("{}", spawn::queue_start(ctx, home, &args.task, queued));
         return Ok(());
@@ -161,7 +165,7 @@ fn spawn_cmd(ctx: &Ctx, args: &SpawnArgs, home: Option<&Path>) -> Result<(), Cli
         agent: args.agent.clone(),
         effort: args.effort.clone(),
     };
-    let report = spawn::spawn(&mux, &env, &request)?;
+    let report = spawn::spawn_locked(&mux, &env, &request)?;
     print_report(ctx, &report);
     sync_dagr(ctx);
     Ok(())
@@ -378,7 +382,12 @@ fn prompt_cmd(ctx: &Ctx, args: &PromptArgs, home: Option<&Path>) -> Result<(), C
 /// tab or a CLI. Only a test sets it: the integration tests have no multiplexer
 /// and no installed agent, and what they assert is that the tick started the
 /// task, not that a terminal appeared.
-pub(crate) fn start_for_tick(ctx: &Ctx, home: &Path, task: &str) -> Result<String, String> {
+pub(crate) fn start_for_tick(
+    ctx: &Ctx,
+    home: &Path,
+    task: &str,
+    _held: &crate::cmd::run_lock::RunLock,
+) -> Result<String, String> {
     if record_only_for_tick() {
         return record_attempt_only(ctx, home, task);
     }
@@ -393,7 +402,7 @@ pub(crate) fn start_for_tick(ctx: &Ctx, home: &Path, task: &str) -> Result<Strin
         agent: None,
         effort: None,
     };
-    let report = spawn::spawn(&mux, &env, &request).map_err(|err| err.to_string())?;
+    let report = spawn::spawn_locked(&mux, &env, &request).map_err(|err| err.to_string())?;
     let warnings = match report.warnings.is_empty() {
         true => String::new(),
         false => format!(" ({})", report.warnings.join("; ")),
