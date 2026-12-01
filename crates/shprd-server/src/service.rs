@@ -850,6 +850,11 @@ impl Service {
         // ask raised that way, so a card arrives without waiting for a client
         // to poll the file.
         registry.start_ticks(tick);
+        // A tunnel that was on before a restart (a self-update's) comes back.
+        {
+            let state = registry.base().clone();
+            tokio::spawn(async move { crate::tunnels::resume(&state).await });
+        }
         // The peer address is the kernel's, and it is what every rate limit is
         // keyed on: `X-Forwarded-For` is a header a client writes, and is ignored
         // until the tunnel task decides when it may be trusted.

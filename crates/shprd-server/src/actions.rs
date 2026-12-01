@@ -1069,6 +1069,58 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn an_answer_file_with_no_event_is_recorded_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let start = [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                ask_kind: AskKind::Question,
+                text: "which".to_string(),
+                options: Vec::new(),
+                created_at_ms: shprd_core::log::Clock::now_ms(&SystemClock),
+                expires_at_ms: None,
+            },
+        ];
+        for kind in start {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(&shprd_core::ask::Ask::new(
+                "A1",
+                "T1",
+                AskKind::Question,
+                "which",
+                1,
+            ))
+            .unwrap();
+        // The answer file is there; the event is not (a kill between the two).
+        queue.answer("T1", "A1", "yes", 2).unwrap();
+        assert_eq!(reconcile_answers(repo), 1);
+        let (state, _) = ledger::load(repo).unwrap();
+        let record = &state.asks[&("T1".to_string(), "A1".to_string())];
+        assert_eq!(record.answer.as_ref().map(|a| a.text.as_str()), Some("yes"));
+        assert_eq!(reconcile_answers(repo), 0);
+    }
+
     /// A run with task `T1` and one proposal card on it.
     fn state_with(ask: &str, text: &str, options: &[&str]) -> RunState {
         let kinds = vec![
