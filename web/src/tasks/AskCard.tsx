@@ -41,6 +41,12 @@ export function AskCard({
       await onAnswered();
     } catch (error) {
       setRefusal(reason(error));
+      // A refused answer (already answered, expired) leaves a dead card: read the asks again.
+      try {
+        await onAnswered();
+      } catch {
+        // The refusal stays on the card.
+      }
     }
     setBusy(false);
   }

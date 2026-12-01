@@ -3896,3 +3896,15 @@ textarea.input {
     width: calc(100vw - 32px);
   }
 }
+
+.overlay-cancel {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  background: none;
+  border: 1px solid var(--h-dim);
+  border-radius: 6px;
+  color: var(--h-foreground);
+  padding: 4px 12px;
+  cursor: pointer;
+}

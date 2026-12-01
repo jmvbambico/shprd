@@ -239,6 +239,12 @@ function PromptEditor({
             // Words the service refused stay in the box: the first Back keeps
             // them and shows why, and only a second one (now "Discard…") leaves.
             if (failed && latest.current !== stored.current) {
+              // "Discard and go back": drop the refused words so the unmount save has nothing to store.
+              latest.current = stored.current;
+              if (timer.current !== null) {
+                clearTimeout(timer.current);
+                timer.current = null;
+              }
               onBack();
               return;
             }

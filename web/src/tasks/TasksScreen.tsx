@@ -270,7 +270,15 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                         <li className="task-row" data-status="needs_you" data-row="integration-pr">
                           <span className="task-row-main">
                             <span className="task-row-text">
-                              <span className="task-row-title">Review the pull request into {group.integration.base}</span>
+                              <span className="task-row-title">
+                                {group.integration.url ? (
+                                  <a href={group.integration.url} target="_blank" rel="noreferrer">
+                                    Review the pull request into {group.integration.base}
+                                  </a>
+                                ) : (
+                                  <>Review the pull request into {group.integration.base}</>
+                                )}
+                              </span>
                               <span className="task-row-line">
                                 <span className="task-row-says">
                                   {group.integration.landed} {group.integration.landed === 1 ? "task" : "tasks"} landed on{" "}

@@ -3,7 +3,7 @@
 // Every screen is real: the shell owns the navigation, the open thread and the
 // dialogs over them.
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import { SCREENS, SCREEN_LABEL, type Screen } from "../layout/layout";
@@ -63,6 +63,23 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   };
   // Counts up each time the password was entered again, so a refused verb is sent again.
   const [reauthTick, setReauthTick] = useState(0);
+
+  // Escape closes the password prompt, and only it: the dialog under it keeps its
+  // pending verb instead of closing with it.
+  useEffect(() => {
+    if (!reauth) {
+      return;
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        event.preventDefault();
+        onReauthClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [reauth, onReauthClose]);
 
   function setScreen(next: Screen) {
     if (next === "settings") {
@@ -216,6 +233,9 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
 
       {reauth ? (
         <div className="overlay" role="dialog" aria-modal="true" aria-label="Enter your password again">
+          <button type="button" className="overlay-cancel" onClick={onReauthClose}>
+            Cancel
+          </button>
           <Login
             client={client}
             reauth
