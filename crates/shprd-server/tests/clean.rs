@@ -418,7 +418,10 @@ fn a_dropped_task_with_an_untracked_file_is_kept() {
     for _ in 0..3 {
         fixture.pass();
     }
-    assert!(path.join("notes.txt").exists(), "the untracked file survives");
+    assert!(
+        path.join("notes.txt").exists(),
+        "the untracked file survives"
+    );
     assert!(fixture.branch_exists(&branch));
 }
 
