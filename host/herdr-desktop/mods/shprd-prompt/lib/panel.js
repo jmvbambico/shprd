@@ -775,9 +775,9 @@ export function icon(name, size, color) {
 /**
  * The status glyph, in a fixed 14 px box so nothing moves when a state changes.
  *
- * Shepherdr's shapes (`lib/dot.js`, ported with its SVGs): an amber pie filling
- * with the progress (`shape.pct`, one picture per 5 %), a red dot with a faint
- * halo for *Needs you*, a green disc with a tick for *Ready* (grey for *Done*), a
+ * Shepherdr's shapes (`lib/dot.js`, ported with its SVGs): a sky-blue pie filling
+ * with the progress (`shape.pct`, one picture per 5 %), an amber dot with a faint
+ * halo for *Needs you*, a green disc with a tick for *Ready* and *Done*, a
  * green ring with a gap, turning, for *Merging*, and plain rings for what waits.
  * `shape` is a row's `{glyph, tone, pct}`, as `lib/spaces.js` and
  * `lib/tabstrip.js` build it, and `colors` is `tone(theme())`.

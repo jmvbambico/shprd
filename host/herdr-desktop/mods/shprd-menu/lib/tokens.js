@@ -178,11 +178,11 @@ export const STATUS = {
   to_do: { word: "To do", tone: "dim", glyph: "ring" },
   scheduled: { word: "Scheduled", tone: "dim", glyph: "calendar" },
   queued: { word: "Queued", tone: "dim", glyph: "clock" },
-  working: { word: "Working", tone: "amber", glyph: "pie" },
+  working: { word: "Working", tone: "sky", glyph: "pie" },
   needs_you: { word: "Needs you", tone: "amber", glyph: "dot" },
   ready: { word: "Ready", tone: "green", glyph: "tick" },
   merging: { word: "Merging", tone: "green", glyph: "spin" },
-  done: { word: "Done", tone: "dim", glyph: "tick" },
+  done: { word: "Done", tone: "green", glyph: "tick" },
 };
 
 /**
