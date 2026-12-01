@@ -140,12 +140,44 @@ def main():
         sc.say(f"stopping the private service pid {pid} for 14 s")
         os.kill(pid, 19)
         try:
-            time.sleep(14)
-            sc.shot(e, out, "4-service-hung-panes-keep-rows")
+            time.sleep(8)
+            # D2/D3: a press while every read is missing. The cached row is still there to press; the
+            # press must wait for the service (not vanish) and run when it answers.
+            sc.say("pressing Start on T2 while the service is hung")
+            sc.app_do(e, "shprd-tasks.press:task.start:T2")
+            time.sleep(1)
+            sc.shot(e, out, "4-service-hung-panes-keep-rows-press-T2-Start")
+            time.sleep(5)
         finally:
             os.kill(pid, 18)
-        time.sleep(5)
-        sc.shot(e, out, "5-service-back")
+        time.sleep(8)
+        sc.shot(e, out, "5-service-back-T2-started-by-the-press")
+        try:
+            state = sc.api(e, "GET", "/api/state", folder)
+            t2 = [t for t in (state.get("tasks") or []) if t.get("id") == "T2"]
+            sc.say("T2 after the press: " + json.dumps(t2)[:400])
+            open(f"{out}/T2-after-press.json", "w").write(json.dumps(t2, indent=1))
+        except Exception as exc:  # noqa: BLE001
+            sc.say(f"state read failed: {exc}")
+        # D23: a real restart: stop the private service for good, shoot during, bring it back, shoot after.
+        svc = json.load(open(f"{e['XDG_STATE_HOME']}/shprd/service.json"))
+        pid = int(svc["pid"])
+        sc.say(f"restarting the private service pid {pid}")
+        os.kill(pid, 15)
+        time.sleep(4)
+        sc.shot(e, out, "6-restart-during-panes-keep-rows")
+        proc = subprocess.Popen([binary, "serve"], env=e, stdout=open(f"{base}/serve.log", "w"), stderr=subprocess.STDOUT)
+        sc.say(f"started shprd serve pid {proc.pid}")
+        sc.wait_for(lambda: (sc.service(e) and json.load(open(f"{e['XDG_STATE_HOME']}/shprd/service.json")).get("pid") != pid), "service back", 60)
+        time.sleep(8)
+        sc.shot(e, out, "7-restart-after-panes-and-bar")
+        # D1 again after the restart: switch space; the other space's task tab must remain.
+        sc.app_do(e, "space.select", id=space_b)
+        time.sleep(8)
+        sc.app_do(e, "space.select", id=space)
+        time.sleep(4)
+        sc.say("T1 tab after restart + switch: " + str("T1" in json.dumps(sc.ls(e))))
+        sc.shot(e, out, "8-after-restart-and-switch-T1-tab-still-there")
         if args.hold:
             open(f"{base}/env.sh", "w").write("".join(f"export {k}='{v}'\n" for k, v in e.items()))
             sc.say(f"HOLD base={base} folder={folder}")
