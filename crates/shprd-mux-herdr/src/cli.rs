@@ -175,6 +175,14 @@ impl Failure {
             .is_some_and(|code| code.ends_with("not_found"))
     }
 
+    /// True when herdr said the pane has no agent in it (not that the pane is
+    /// gone).
+    pub(crate) fn is_agent_not_found(&self) -> bool {
+        self.code
+            .as_deref()
+            .is_some_and(|code| code.ends_with("agent_not_found"))
+    }
+
     /// True when the host allowed the verb and refused *this* caller it.
     ///
     /// herdr never answers this; tuios does, for every verb that needs the
@@ -308,7 +316,7 @@ impl HerdrMux {
     }
 
     /// Run `herdr` with `args` and capture both streams.
-    fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
+    pub(crate) fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
         let mut command = self.command(args);
         let deadline = if args.contains(&"wait-output") {
             WAIT_TIMEOUT
@@ -410,6 +418,27 @@ impl HerdrMux {
             .map_err(|failure| failure.into_mux_error(context))?;
         match answer.object() {
             Ok(_) => Ok(answer.stdout),
+            Err(failure) => Err(failure.into_mux_error(context)),
+        }
+    }
+}
+
+impl HerdrMux {
+    /// [`HerdrMux::call_text`] for a verb that names an object: "herdr does not
+    /// know `id`" becomes [`MuxError::NotFound`], as the trait promises.
+    pub(crate) fn call_text_as(
+        &self,
+        what: &'static str,
+        id: &str,
+        context: &str,
+        args: &[&str],
+    ) -> Result<String> {
+        let answer = self
+            .answer(args)
+            .map_err(|failure| failure.into_mux_error(context))?;
+        match answer.object() {
+            Ok(_) => Ok(answer.stdout),
+            Err(failure) if failure.is_not_found() => Err(MuxError::not_found(what, id)),
             Err(failure) => Err(failure.into_mux_error(context)),
         }
     }

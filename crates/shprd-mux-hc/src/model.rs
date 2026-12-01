@@ -359,9 +359,11 @@ impl Terminal {
     /// one, else `done` for a finished terminal and `idle` for a live one that
     /// never reported.
     pub fn agent_state(&self) -> AgentState {
+        if !self.is_live() {
+            return AgentState::Done;
+        }
         match &self.status {
             Some(status) => status.state.get().clone(),
-            None if !self.is_live() => AgentState::Done,
             None => AgentState::Idle,
         }
     }

@@ -1143,16 +1143,16 @@ async fn read_loop(
                     payload,
                 } => {
                     let channel = event_channel.lock().ok().and_then(|slot| *slot);
-                    if Some(stream) == channel {
-                        if let Some(inner) = shared.upgrade() {
-                            split_events(&inner, &event_buffer, &payload);
-                        }
-                    } else {
-                        // A stream nobody reads still has to be credited, or
-                        // the core stops sending on it (M7ef §2.6).
-                        if let Ok(credit) = wire::credit_frame(stream, payload.len()) {
-                            let _ = outgoing.try_send(credit);
-                        }
+                    if Some(stream) == channel
+                        && let Some(inner) = shared.upgrade()
+                    {
+                        split_events(&inner, &event_buffer, &payload);
+                    }
+                    // Every data frame is answered with a credit of its
+                    // length, the event stream included, or the core stops
+                    // sending on a long-lived connection (M7ef §2.6).
+                    if let Ok(credit) = wire::credit_frame(stream, payload.len()) {
+                        let _ = outgoing.try_send(credit);
                     }
                 }
                 Incoming::Credit { .. } | Incoming::Close { .. } | Incoming::Other { .. } => {}

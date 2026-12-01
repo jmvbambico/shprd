@@ -1417,6 +1417,14 @@ impl Host for HcHost {
     /// Every headless agent, from the core's own fold by label.
     fn list_agents(&self) -> Result<Vec<LiveAgent>> {
         let state = self.inner.client.state();
+        // No snapshot yet (or the link died and the fold was forgotten): that
+        // is "could not tell", never "there are no agents".
+        if state.seq == 0 {
+            return Err(MuxError::command(
+                "list agents",
+                "herdr-core has not sent its terminals yet",
+            ));
+        }
         Ok(state
             .terminals()
             .filter(|terminal| agent_label(terminal, TASK_SPACE_LABEL).is_some())
@@ -1868,6 +1876,10 @@ fn launch_argv(argv: &[String], env: &[(String, Option<String>)]) -> Launch {
 /// model — reading it as `done` would make a spawn's check believe the program
 /// had exited — so it is the trait's `unknown`, the conservative answer.
 fn reported_state(terminal: &Terminal) -> AgentState {
+    // A finished terminal is done whatever word it last reported.
+    if !terminal.is_live() {
+        return AgentState::Done;
+    }
     match &terminal.status {
         Some(status) => match status.state.get() {
             model::AgentState::Idle => AgentState::Idle,
@@ -1876,7 +1888,6 @@ fn reported_state(terminal: &Terminal) -> AgentState {
             model::AgentState::Done => AgentState::Done,
             model::AgentState::Error | model::AgentState::Other(_) => AgentState::Unknown,
         },
-        None if !terminal.is_live() => AgentState::Done,
         None => AgentState::Unknown,
     }
 }
