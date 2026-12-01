@@ -35,9 +35,15 @@ pub fn name_for(host: Option<&str>) -> &'static str {
 ///
 /// `host` is the request's `Host` header: a loopback host gets the plain form,
 /// and any other host — the tunnel's — gets `Secure` and the `__Host-` prefix.
-pub fn set(id: &str, host: Option<&str>) -> String {
+/// `max_age` is how long the browser keeps it, in seconds: without one a browser
+/// drops the cookie when it closes, while the server keeps the session for its
+/// whole idle window, so "remember this device" forgot the device.
+pub fn set(id: &str, host: Option<&str>, max_age: u64) -> String {
     let secure = !is_loopback_request(host);
-    let mut cookie = format!("{}={id}; Path=/; HttpOnly; SameSite=Lax", name_for(host));
+    let mut cookie = format!(
+        "{}={id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+        name_for(host)
+    );
     if secure {
         cookie.push_str("; Secure");
     }
@@ -94,19 +100,20 @@ mod tests {
 
     #[test]
     fn a_tunnel_request_gets_the_secure_host_prefixed_cookie() {
-        let cookie = set("abc123", Some("shprd.example.com"));
+        let cookie = set("abc123", Some("shprd.example.com"), 2_592_000);
         assert!(cookie.starts_with("__Host-shprd=abc123;"), "{cookie}");
         assert!(cookie.contains("; Secure"), "{cookie}");
         assert!(cookie.contains("HttpOnly"), "{cookie}");
         assert!(cookie.contains("SameSite=Lax"), "{cookie}");
         assert!(cookie.contains("Path=/"), "{cookie}");
+        assert!(cookie.contains("Max-Age=2592000"), "{cookie}");
         assert!(!cookie.contains("Domain"), "a __Host- cookie has no Domain");
     }
 
     #[test]
     fn a_loopback_request_gets_a_plain_cookie_a_browser_will_store() {
         for host in ["127.0.0.1:18080", "localhost:18080", "[::1]:18080"] {
-            let cookie = set("abc123", Some(host));
+            let cookie = set("abc123", Some(host), 2_592_000);
             assert!(cookie.starts_with("shprd=abc123;"), "{host}: {cookie}");
             assert!(!cookie.contains("Secure"), "{host}: {cookie}");
             assert!(cookie.contains("HttpOnly"), "{host}: {cookie}");

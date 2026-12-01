@@ -760,12 +760,21 @@ async fn health_repos(
         .into_iter()
         .map(|(repo, state)| (repo.id, state.repo))
         .collect();
+    // A page in a browser is not the self-update: it can send this request
+    // cross-origin (the response is unreadable, but the fold still runs), so a
+    // request that came from a page is refused whatever it names.
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return Err(ApiReject::not_found("not found"));
+    }
     if let Some(folder) = params.get("folder").map(PathBuf::from) {
         let canon =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let known = canon(&folder);
         let named = targets.iter().any(|(_, root)| canon(root) == known);
-        if !named && folder.is_dir() {
+        // A folder that is not a repository has no log to fold, and folding one
+        // anyway is a lever to make the service read and parse arbitrary
+        // directories: only a folder that holds shprd's own state counts.
+        if !named && folder.is_dir() && folder.join(".shprd").is_dir() {
             targets.push((folder.display().to_string(), folder));
         }
     }

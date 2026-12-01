@@ -195,7 +195,9 @@ fn checkpoint(worktree: &Path, from: &str) -> Result<String, CliError> {
     })?;
     if !clean {
         let message = format!("wip(shprd): checkpoint before hand-off from {from}");
-        git.run(&["add", "-A"])
+        // A checkpoint must not capture a credential the agent happened to
+        // write: the same names the first commit refuses (`changed::looks_secret`).
+        stage_but_secrets(&git)
             .map_err(|err| CliError::other(anyhow!(err).context("staging the outgoing work")))?;
         // The commit carries its own identity and skips the hooks: an
         // unattended checkpoint must not depend on the machine's git config.
@@ -291,6 +293,22 @@ fn old_pane_tail(
     let text = mux.read(&tab.root_pane, PANE_TAIL_LINES).ok()?;
     let text = text.trim_end().to_string();
     if text.is_empty() { None } else { Some(text) }
+}
+
+/// Stages the worktree, leaving the files that look like credentials out.
+fn stage_but_secrets(git: &Git) -> Result<(), shprd_git::git::GitError> {
+    git.run(&["add", "-A"])?;
+    let staged = git.run(&["diff", "--cached", "--name-only"])?;
+    for path in staged
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if shprd_git::changed::looks_secret(path) {
+            git.run(&["rm", "--cached", "--quiet", "--ignore-unmatch", path])?;
+        }
+    }
+    Ok(())
 }
 
 /// What the hand-off section of the brief says, as data.
