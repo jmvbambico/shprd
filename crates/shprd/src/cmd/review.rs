@@ -823,19 +823,38 @@ fn reviewed_attempt(task: &Task) -> Result<&Attempt, CliError> {
 /// moved since, that verdict no longer covers the head, so the same attempt is
 /// reviewed again at the current head. It needs the completed report a review
 /// reads.
-fn passed_attempt(task: &Task) -> Result<&Attempt, CliError> {
+fn passed_attempt<'a>(env: &ReviewEnv<'_>, task: &'a Task) -> Result<&'a Attempt, CliError> {
     let attempt = task
         .attempts
         .last()
         .ok_or_else(|| CliError::Invalid(anyhow!("task {:?} has no attempt to review", task.id)))?;
-    match attempt.report.as_ref() {
-        Some(report) if report.status == ReportStatus::Completed => Ok(attempt),
-        _ => Err(CliError::Invalid(anyhow!(
+    if !matches!(
+        attempt.report.as_ref(),
+        Some(report) if report.status == ReportStatus::Completed
+    ) {
+        return Err(CliError::Invalid(anyhow!(
             "task {:?} attempt {} has no completed report: there is nothing to review again",
             task.id,
             attempt.n
-        ))),
+        )));
     }
+    // A verdict that covers the branch's current head is final: a second review
+    // of the same commit would only spend a round. The head that cannot be read
+    // goes on to the review, whose diff reads it again and fails loudly.
+    let head = Git::new(&env.spawn.ctx.root)
+        .rev_parse(&format!("{}^{{commit}}", attempt.branch))
+        .ok();
+    if let (Some(head), Some(reviewed)) = (head, shprd_core::rules::reviewed_head(task))
+        && shprd_core::tick::same_commit(reviewed, &head)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} already has a review verdict for the branch's current head: \
+             there is nothing to review again until the branch moves",
+            task.id,
+            attempt.n
+        )));
+    }
+    Ok(attempt)
 }
 
 /// The attempt a review may restart, or the refusal saying why not.
@@ -1881,7 +1900,7 @@ pub fn review(
     // current head: the same attempt, its old verdict replaced by the new one.
     let rereview = task.status == TaskStatus::Passed;
     let attempt = if rereview {
-        passed_attempt(task)?
+        passed_attempt(env, task)?
     } else if req.again {
         restartable_attempt(task)?
     } else {
@@ -4332,6 +4351,60 @@ project_dirs = []
             closed_tabs(&mux).is_empty(),
             "the decided reviewer stays open"
         );
+    }
+
+    /// Records a passing review verdict for the newest request, as the engine does.
+    fn pass_review(ctx: &Ctx) {
+        let request = recorded_reviews(ctx)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("the review request is missing"));
+        ctx.as_actor(Actor::Engine)
+            .commit(EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: REVIEW_GATE.to_string(),
+                findings: Vec::new(),
+                source: Some(ReviewSource {
+                    reviewer: request.reviewer.clone(),
+                    findings_sha256: "ba7816bf".to_string(),
+                    request_seq: request.seq,
+                }),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// SHP-118: the card and the news offer a review of a passed task whose
+    /// branch moved; it reviews the current head of the same attempt.
+    #[test]
+    fn a_passed_task_whose_branch_moved_is_reviewed_again_at_its_new_head() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let env = scratch.review_env(&ctx, Some("codex/m1"));
+        let mux = scratch.mux();
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        pass_review(&ctx);
+        // Nothing moved: the verdict covers the head, so a plain review is refused.
+        let err = review(&mux, &env, &request(false)).expect_err("nothing moved");
+        assert!(format!("{err}").contains("already has a review verdict"));
+
+        let root = scratch.root();
+        git(root, &["checkout", "-q", "feature/t1"]);
+        std::fs::write(root.join("README.md"), "scratch\nand more change\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "t1 more work"]);
+        git(root, &["checkout", "-q", "main"]);
+        let moved = Git::new(root).rev_parse("feature/t1").unwrap();
+
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Passed);
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = &state.tasks["T1"];
+        assert_eq!(task.status, TaskStatus::Reported, "the review is out again");
+        assert_eq!(task.attempts.len(), 1, "the same attempt");
+        assert_eq!(shprd_core::rules::reviewed_head(task), Some(moved.as_str()));
+        assert_eq!(recorded_reviews(&ctx).len(), 2);
     }
 
     /// A restart never deletes findings the reviewer finished writing.
