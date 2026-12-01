@@ -2041,31 +2041,76 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
 const RECORD_SETTLE: Duration = Duration::from_secs(10);
 
 /// The text of the last thing a reviewer said, from its session record, when
-/// the record has settled. `None` when there is no record, it is still being
+/// the record has settled, looking from the newest session begun after the
+/// request back to the oldest for one that holds a verdict. `None` when there is no record, it is still being
 /// written, or it ends on something other than an assistant message.
-fn last_reviewer_text(env: &ReviewEnv<'_>, spec: &HarnessSpec, dir: &Path) -> Option<String> {
+fn last_reviewer_text(
+    env: &ReviewEnv<'_>,
+    spec: &HarnessSpec,
+    dir: &Path,
+    task: &str,
+    attempt: u32,
+) -> Option<String> {
     use shprd_agents::transcript::{Role, Transcript};
-    let transcript = Transcript::locate_in(
+    // Only a session begun after this review was requested is its own. The
+    // request is when its tab record was written.
+    let since_ms = std::fs::metadata(tab_record_path(
+        &env.spawn.briefs_dir,
+        &env.spawn.run,
+        task,
+        attempt,
+    ))
+    .ok()
+    .and_then(|meta| meta.modified().ok())
+    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+    .and_then(|d| u64::try_from(d.as_millis()).ok());
+    let sessions = Transcript::locate_all_since(
         &spec.transcript,
         &env.spawn.transcript_roots,
         &real_dir(dir),
-    )?;
-    if let Some(path) = transcript.path() {
-        let age = std::fs::metadata(path)
-            .ok()?
-            .modified()
-            .ok()?
-            .elapsed()
-            .ok()?;
-        if age < RECORD_SETTLE {
+        since_ms,
+    );
+    let mut newest = true;
+    let mut fallback: Option<String> = None;
+    for transcript in sessions {
+        let settled = match transcript.path() {
+            Some(path) => std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age >= RECORD_SETTLE),
+            None => true,
+        };
+        // The newest session still being written is the reviewer's live one:
+        // its final word is not in yet, and an older one is not its answer.
+        if !settled && newest {
             return None;
         }
+        newest = false;
+        if !settled {
+            continue;
+        }
+        let Ok(page) = transcript.read_tail() else {
+            continue;
+        };
+        let Some(last) = page.messages.iter().rev().find(|message| {
+            message.role != Role::News
+                && !(message.text.trim().is_empty() && message.tools.is_empty())
+        }) else {
+            continue;
+        };
+        if last.role == Role::Assistant
+            && shprd_core::review::extract_verdict_json(&last.text).is_some()
+        {
+            return Some(last.text.clone());
+        }
+        // The newest session said no verdict: it is the answer unless an older
+        // one holds one, so keep its text as the fallback.
+        if fallback.is_none() && last.role == Role::Assistant {
+            fallback = Some(last.text.clone());
+        }
     }
-    let page = transcript.read_tail().ok()?;
-    let last = page.messages.iter().rev().find(|message| {
-        message.role != Role::News && !(message.text.trim().is_empty() && message.tools.is_empty())
-    })?;
-    (last.role == Role::Assistant).then(|| last.text.clone())
+    fallback
 }
 
 /// Takes the verdict a reviewer said in its last message and writes it as the
@@ -2114,7 +2159,7 @@ fn reviewer_ended(
         .find(|program| program.spec.id == reviewer)?;
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
     let mut cut_off = false;
-    match last_reviewer_text(env, &program.spec, &dir) {
+    match last_reviewer_text(env, &program.spec, &dir, task, attempt) {
         Some(text) => {
             if collect_verdict(env, task, attempt, &text) {
                 return None;
@@ -4857,6 +4902,11 @@ project_dirs = []
     /// Writes a pi session record for the packet folder, aged past the settle
     /// window, whose last message is the assistant's `text`.
     fn pi_record_for(scratch: &Scratch, env: &mut ReviewEnv<'_>, text: &str) {
+        pi_session(scratch, env, "2099-01-01_s1.jsonl", text, 120);
+    }
+
+    /// One named pi session for the packet folder, last written `age` seconds ago.
+    fn pi_session(scratch: &Scratch, env: &mut ReviewEnv<'_>, name: &str, text: &str, age: u64) {
         use shprd_agents::transcript::{Roots, cwd_slug};
         env.spawn.transcript_roots = Roots::at(scratch.home.path());
         let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
@@ -4868,9 +4918,9 @@ project_dirs = []
             "type": "message",
             "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}
         });
-        let file = dir.join("2099-01-01_s1.jsonl");
+        let file = dir.join(name);
         std::fs::write(&file, format!("{line}\n")).unwrap();
-        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        let old = std::time::SystemTime::now() - Duration::from_secs(age);
         std::fs::File::options()
             .write(true)
             .open(&file)
@@ -4913,6 +4963,71 @@ project_dirs = []
             marker.contains("the engine wrote findings.json"),
             "{marker}"
         );
+    }
+
+    const VERDICT: &str = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n```";
+
+    /// Stamps the review's request (its tab record) `secs` from now.
+    fn request_at(env: &ReviewEnv<'_>, secs: i64) {
+        let path = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, "T1", 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "tab\n").unwrap();
+        let at = if secs >= 0 {
+            std::time::SystemTime::now() + Duration::from_secs(secs.unsigned_abs())
+        } else {
+            std::time::SystemTime::now() - Duration::from_secs(secs.unsigned_abs())
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_aborted_newest_session_falls_back_to_an_older_one_with_a_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        request_at(&env, -3600);
+        pi_session(&scratch, &mut env, "a_old.jsonl", VERDICT, 300);
+        pi_session(&scratch, &mut env, "b_new.jsonl", "Operation aborted", 60);
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
+        assert_eq!(findings[0].title, "t");
+    }
+
+    #[test]
+    fn a_session_from_before_the_request_is_ignored() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        request_at(&env, 3600);
+        pi_session(&scratch, &mut env, "a_old.jsonl", VERDICT, 300);
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "pi", false),
+            None | Some(shprd_core::review::ReviewSwitch::Ended { .. })
+        ));
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn an_unfenced_json_verdict_at_the_end_of_a_message_is_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(
+            &scratch,
+            &mut env,
+            "Review done [see below].\n{\"findings\": [{\"severity\":\"major\",\"title\":\"raw\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]}",
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
+        assert_eq!(findings[0].title, "raw");
     }
 
     #[test]
