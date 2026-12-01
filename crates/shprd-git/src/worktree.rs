@@ -28,6 +28,15 @@ pub struct Layout {
     /// `{n}` and `{slug}` filled in (`tasks.branch`). [`None`] names a branch
     /// `<run>/<task>`.
     pub pattern: Option<String>,
+    /// The repository this layout works in, once one is known.
+    ///
+    /// One service serves several repositories, and a run id and a task id are
+    /// chosen by whoever started the run: two repositories can both hold run
+    /// `r1` and task `T1`. Every path keyed on those two alone — a brief, a
+    /// review packet, a run lock — would then reach the other repository's
+    /// worker, so the repository is part of the key once a caller says which it
+    /// is. [`None`] keeps the old path, as a test's layout does.
+    pub repo: Option<PathBuf>,
 }
 
 impl Layout {
@@ -38,6 +47,7 @@ impl Layout {
             root: home.into().join(".shprd").join("wt"),
             namespace: "shprd/".to_string(),
             pattern: None,
+            repo: None,
         }
     }
 
@@ -48,7 +58,7 @@ impl Layout {
     /// settings is the next branch's name and the next janitor's prefix. A
     /// settings file that cannot be read leaves the default layout.
     pub fn from_settings(home: &Path, repo: &Path) -> Self {
-        let layout = Self::default_for_home(home);
+        let layout = Self::default_for_home(home).for_repo(repo);
         // The old `config.toml` files (the person's, then the repository's own)
         // stand where no settings layer names the namespace: a repository's file
         // predates the settings model and is not one of its layers.
@@ -71,6 +81,83 @@ impl Layout {
             legacy.as_str()
         };
         layout.with_settings(namespace, &tasks.branch)
+    }
+
+    /// This layout, naming `repo` as the repository it works in.
+    ///
+    /// Every path that a run id and a task id alone would collide on is keyed
+    /// on this too (see [`Layout::repo`]).
+    #[must_use]
+    pub fn for_repo(mut self, repo: &Path) -> Self {
+        self.repo = Some(repo.to_path_buf());
+        self
+    }
+
+    /// The key that separates this repository's run records from another's.
+    ///
+    /// A short hash of the repository's real path, so two checkouts of the same
+    /// repository are two keys, and the folder names stay short enough to read.
+    #[must_use]
+    pub fn repo_key(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let repo = self.repo.as_ref()?;
+        let canonical = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+        let name = canonical
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let short: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        Some(format!("{safe}-{short}"))
+    }
+
+    /// The shprd state directory this layout works in: `<home>/.shprd`.
+    ///
+    /// The worktree root is `<home>/.shprd/wt`, and the records beside it —
+    /// `briefs`, `locks`, `reviews` — live in its parent.
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone())
+    }
+
+    /// Where a run's own records live: `<home>/.shprd/briefs/[<repo key>/]`.
+    ///
+    /// Briefs, tab records and spawn records are keyed on the run and the task,
+    /// so without the repository key two repositories that both hold run `r1`
+    /// and task `T1` would read each other's tabs and briefs. The state
+    /// directory is the worktree root's parent, beside `locks` and `reviews`.
+    #[must_use]
+    pub fn briefs_dir(&self) -> PathBuf {
+        match self.repo_key() {
+            Some(key) => self.state_dir().join("briefs").join(key),
+            None => self.state_dir().join("briefs"),
+        }
+    }
+
+    /// The folder a repository's review packets live under:
+    /// `<home>/.shprd/reviews/<repo key>`, the same key the briefs use.
+    ///
+    /// A packet is keyed on the run, the task and the attempt, so without the
+    /// repository key one repository's reviewer could read another's findings.
+    #[must_use]
+    pub fn reviews_root(&self) -> PathBuf {
+        match self.repo_key() {
+            Some(key) => self.state_dir().join("reviews").join(key),
+            None => self.state_dir().join("reviews"),
+        }
     }
 
     /// This layout with the resolved workflow values applied.
@@ -888,6 +975,34 @@ mod tests {
         git.run(&["add", "--", "calc.py"]).expect("git add");
         git.run(&["commit", "-m", "seed"]).expect("git commit");
         (repo, home)
+    }
+
+    /// One service serves several repositories, and a run id and a task id are
+    /// chosen by whoever started the run: two of them can be the same. Every
+    /// record keyed on those two alone carries the repository too.
+    #[test]
+    fn two_repositories_with_one_run_id_keep_their_records_apart() {
+        let (one, home) = fixture();
+        let two = tempfile::tempdir().expect("a second repository");
+        let first = Layout::from_settings(home.path(), one.path());
+        let second = Layout::from_settings(home.path(), two.path());
+        assert_ne!(first.repo_key(), second.repo_key());
+        assert!(first.repo_key().is_some(), "a real path is a key");
+        assert_ne!(first.briefs_dir(), second.briefs_dir());
+        assert_ne!(first.reviews_root(), second.reviews_root());
+        assert_ne!(
+            crate::integrate::locks_dir(&first),
+            crate::integrate::locks_dir(&second)
+        );
+        // Both still sit in the one state directory, under the same parents.
+        for layout in [&first, &second] {
+            assert!(layout.briefs_dir().starts_with(home.path().join(".shprd")));
+            assert!(
+                layout
+                    .reviews_root()
+                    .starts_with(home.path().join(".shprd"))
+            );
+        }
     }
 
     /// The repository's own exclude file, as git points at it.

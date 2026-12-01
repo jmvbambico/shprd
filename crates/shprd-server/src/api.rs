@@ -819,12 +819,12 @@ pub(crate) fn router(state: AppState) -> Router {
 /// version.
 async fn health(
     State(state): State<AppState>,
-    Extension(auth::Peer(peer)): Extension<auth::Peer>,
+    Extension(peer): Extension<auth::Peer>,
     headers: HeaderMap,
 ) -> Json<HealthDto> {
     Json(HealthDto {
         ok: true,
-        id: auth::is_local_caller(peer, &headers).then(|| state.id.clone()),
+        id: auth::is_local_caller(peer.address, &headers).then(|| state.id.clone()),
         version: state.version.clone(),
     })
 }

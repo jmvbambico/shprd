@@ -34,6 +34,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The folder this repository's review packets live under, keyed as the
+    /// binary keys it.
+    fn reviews(&self) -> PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root).reviews_root()
+    }
     /// A repository on `main` with one commit, and an `integration/m9` branch.
     fn new() -> Fixture {
         let temp = TempDir::new().expect("temp dir");
@@ -248,9 +253,7 @@ fn the_contract_lists_every_check_the_worker_handed_in() {
     let _ = command.output().expect("the binary runs");
     let contract = std::fs::read_to_string(
         fixture
-            .home
-            .join(".shprd")
-            .join("reviews")
+            .reviews()
             .join("r1")
             .join("T1-a1")
             .join("contract.md"),

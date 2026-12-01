@@ -71,8 +71,11 @@ impl LiveFallback {
     }
 
     /// The directory briefs and tab records are written under.
+    ///
+    /// Keyed on the repository as well as the run, like the spawn that wrote
+    /// them: one service serves several repositories.
     fn briefs(&self) -> PathBuf {
-        self.home.join(".shprd").join("briefs")
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.repo).briefs_dir()
     }
 
     /// The pane a task's worker or reviewer runs in, when its record names one
@@ -225,12 +228,9 @@ impl shprd_server::FallbackSource for LiveFallback {
             let Some(pane) = self.pane(&tabs, &task.id, attempt.n, true) else {
                 continue;
             };
-            let packet = review::packet_dir(
-                &self.home.join(".shprd").join("reviews"),
-                &self.run,
-                &task.id,
-                attempt.n,
-            );
+            let reviews =
+                shprd_git::worktree::Layout::from_settings(&self.home, &self.repo).reviews_root();
+            let packet = review::packet_dir(&reviews, &self.run, &task.id, attempt.n);
             facts.push(AgentFacts {
                 task: task.id.clone(),
                 attempt: attempt.n,

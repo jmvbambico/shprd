@@ -200,8 +200,7 @@ impl Fixture {
     /// Writes the findings file a reviewer for `task` would write, backdated so
     /// a pass trusts it without waiting out the settle window.
     fn write_findings(&self, task: &str, body: &str) {
-        let reviews = self.home.join(".shprd").join("reviews");
-        let path = shprd_core::review::findings_path(&reviews, "r1", task, 1);
+        let path = shprd_core::review::findings_path(&self.reviews(), "r1", task, 1);
         std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
         std::fs::write(&path, body).expect("write the findings");
         let file = std::fs::File::options()
@@ -210,6 +209,12 @@ impl Fixture {
             .expect("open the findings");
         file.set_modified(SystemTime::now() - Duration::from_secs(5))
             .expect("backdate the findings");
+    }
+
+    /// The folder this repository's review packets live under.
+    fn reviews(&self) -> PathBuf {
+        let layout = shprd_git::worktree::Layout::from_settings(&self.home, &self.root);
+        layout.reviews_root()
     }
 
     /// The integration branch's head in the repository.
@@ -242,7 +247,9 @@ impl Fixture {
             )
             .map_err(|err| err.to_string())?;
             // And what the reviewer itself writes: a clean findings file.
-            let reviews = reviewer_home.join(".shprd").join("reviews");
+            let reviews =
+                shprd_git::worktree::Layout::from_settings(&reviewer_home, &reviewer_root)
+                    .reviews_root();
             let findings = shprd_core::review::findings_path(&reviews, "r1", task, 1);
             std::fs::create_dir_all(findings.parent().expect("a packet folder"))
                 .map_err(|err| err.to_string())?;

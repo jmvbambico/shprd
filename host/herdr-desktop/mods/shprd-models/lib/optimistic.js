@@ -169,8 +169,15 @@ export function alive(op, now = Date.now()) {
 
 function write(ops, put = setShared, get = shared) {
   const { v } = read(get);
-  put(KEY, { v: v + 1, ops });
+  // Dead ops were dropped only by the next `begin`, and `confirm`/`fail` wrote
+  // them back, so a pane that only ever answered left them in `shared.json` for
+  // ever (D22). A write keeps the newest few: an op that old can be shown by
+  // nothing, and the cap does not read a clock a test may be moving by hand.
+  put(KEY, { v: v + 1, ops: ops.slice(-OPS_KEPT) });
 }
+
+/** How many optimistic ops the shared file keeps, newest last. */
+const OPS_KEPT = 50;
 
 /**
  * Starts an op for `kind` on `tasks`, in the repository `folder`: the effect shows

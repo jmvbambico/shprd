@@ -9,6 +9,7 @@ version.workspace = true
 [dependencies]
 shprd-core = { path = "../shprd-core" }
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

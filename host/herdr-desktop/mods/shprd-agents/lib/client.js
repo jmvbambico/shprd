@@ -264,9 +264,15 @@ export function repoName(folder) {
  */
 export async function gitBranch(folder, read = readTextFile) {
   let dir = normalizeFolder(folder);
+  // A folder outside any repository costs sixteen failed reads (eight parents,
+  // two files each) on every refresh, and the answer does not change between
+  // two refreshes a second apart: "no branch" is remembered for a while.
+  const remembered = NOT_A_REPO.get(dir);
+  if (remembered !== undefined && Date.now() - remembered < NOT_A_REPO_TTL_MS) return null;
   for (let depth = 0; dir && depth < 8; depth += 1) {
     const dotgit = `${dir}/.git`;
     let head = await read(`${dotgit}/HEAD`).catch(() => null);
+    // A worktree has no `.git` folder, only a file naming one.
     if (head == null) {
       const pointer = await read(dotgit).catch(() => null);
       const target = /^gitdir:\s*(.+)$/m.exec(pointer ?? "")?.[1]?.trim();
@@ -285,8 +291,15 @@ export async function gitBranch(folder, read = readTextFile) {
     if (cut <= 0) break;
     dir = dir.slice(0, cut);
   }
+  NOT_A_REPO.set(normalizeFolder(folder), Date.now());
   return null;
 }
+
+/** How long "this folder is in no repository" is remembered, ms. */
+const NOT_A_REPO_TTL_MS = 10_000;
+
+/** The folders last found to be in no repository, and when. */
+const NOT_A_REPO = new Map();
 
 /** The folder of the space the window shows, or null. */
 export function activeFolder() {

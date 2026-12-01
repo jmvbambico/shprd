@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::ctx::CliError;
+use crate::ctx::{CliError, resolve_layout};
 
 /// One run's exclusive integration lock, released when it is dropped.
 ///
@@ -31,37 +31,56 @@ pub struct RunLock {
     _held: shprd_git::integrate::RunLock,
 }
 
-/// Takes the run's integration lock, blocking until it is free.
+/// Takes the run's integration lock for `repo`, which is part of its name.
 ///
-/// Two verbs on the same run would otherwise write the same worktree at the
-/// same time, and both would see the head the other is about to move. A caller
-/// therefore takes this before it reads the head, so whatever landed while it
-/// waited is part of what it works on.
+/// Two repositories one service serves can share a name and a run id, and would
+/// then wait on one lock over two different worktrees. The lock's folder carries
+/// the repository key a brief and a review packet carry too.
 ///
 /// # Errors
 ///
 /// Fails when the lock file cannot be opened or locked.
-pub fn lock_run(home: &Path, repo_name: &str, run: &str) -> Result<RunLock, CliError> {
-    let held = shprd_git::integrate::lock_run(home, repo_name, run)
-        .with_context(|| {
-            format!(
-                "locking {}",
-                shprd_git::integrate::lock_path(home, repo_name, run).display()
-            )
-        })
+pub fn lock_run_in(
+    home: &Path,
+    repo: &Path,
+    repo_name: &str,
+    run: &str,
+) -> Result<RunLock, CliError> {
+    let layout = resolve_layout(Some(home), repo)?;
+    let path = shprd_git::integrate::lock_path_for(&layout, repo_name, run);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating {}", dir.display()))
+            .map_err(CliError::other)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))
         .map_err(CliError::other)?;
-    Ok(RunLock { _held: held })
+    shprd_git::integrate::lock_within(&file, shprd_git::integrate::LOCK_WAIT)
+        .with_context(|| format!("locking {}", path.display()))
+        .map_err(CliError::other)?;
+    Ok(RunLock {
+        _held: shprd_git::integrate::RunLock::from_locked(file),
+    })
 }
 
-/// Takes the run's start lock, blocking until it is free.
+/// Takes the run's start lock for `repo`, which is part of its name.
 ///
-/// Two start passes (the service's own and a coordinator's `shprd tick`) can
-/// pick the same queued task in the same moment. A start holds this lock from
-/// reading the log to writing the attempt, so the second one waits, then sees
-/// the task already started and leaves it alone. It is not the integration
-/// lock: a start can take a while and must not hold up an integrate.
-pub fn lock_start(home: &Path, repo_name: &str, run: &str) -> Result<RunLock, CliError> {
-    take(start_lock_path(home, repo_name, run))
+/// Keyed on the repository as the integration lock is ([`lock_run_in`]), so two
+/// repositories one service serves never wait on one another's start.
+pub fn lock_start_in(
+    home: &Path,
+    repo: &Path,
+    repo_name: &str,
+    run: &str,
+) -> Result<RunLock, CliError> {
+    let layout = resolve_layout(Some(home), repo)?;
+    take(shprd_git::integrate::locks_dir(&layout).join(format!("{repo_name}-{run}-start.lock")))
 }
 
 /// Opens `path` and takes an exclusive advisory lock on it.
@@ -87,13 +106,6 @@ fn take(path: PathBuf) -> Result<RunLock, CliError> {
     Ok(RunLock {
         _held: shprd_git::integrate::RunLock::from_locked(file),
     })
-}
-
-/// The file the run's start lock sits on.
-fn start_lock_path(home: &Path, repo_name: &str, run: &str) -> PathBuf {
-    home.join(".shprd")
-        .join("locks")
-        .join(format!("{repo_name}-{run}-start.lock"))
 }
 
 #[cfg(test)]
@@ -133,8 +145,10 @@ mod tests {
     /// landing.
     #[test]
     fn the_start_lock_is_not_the_integration_lock() {
+        let layout = shprd_git::worktree::Layout::default_for_home("/home");
+        let start = shprd_git::integrate::locks_dir(&layout).join("repo-r1-start.lock");
         assert_ne!(
-            start_lock_path(&PathBuf::from("/home"), "repo", "r1"),
+            start,
             shprd_git::integrate::lock_path(&PathBuf::from("/home"), "repo", "r1")
         );
     }
@@ -143,7 +157,8 @@ mod tests {
     #[test]
     fn a_second_holder_waits_for_the_first_to_release() {
         let (_temp, home) = home();
-        let held = match lock_run(&home, "repo", "r1") {
+        let repo = home.join("repo");
+        let held = match lock_run_in(&home, &repo, "repo", "r1") {
             Ok(lock) => lock,
             Err(err) => panic!("first lock: {err:#}"),
         };
@@ -151,7 +166,7 @@ mod tests {
         let waiting = std::thread::spawn({
             let home = home.clone();
             move || {
-                let second = lock_run(&home, "repo", "r1");
+                let second = lock_run_in(&home, &home.join("repo"), "repo", "r1");
                 let _ = tx.send(second.is_ok());
             }
         });

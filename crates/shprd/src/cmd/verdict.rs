@@ -167,7 +167,10 @@ fn packet_path(ctx: &Ctx, home: &Path, task: &str, attempt: u32) -> Result<PathB
             "no run has started: there is no review packet for {task} attempt {attempt}"
         ))
     })?;
-    let reviews = home.join(".shprd").join("reviews");
+    // Keyed on the repository as well as the run, like the packet itself.
+    let layout = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map_err(|err| CliError::other(anyhow!(err).context("resolving the layout")))?;
+    let reviews = layout.reviews_root();
     Ok(review::findings_path(&reviews, &run, task, attempt))
 }
 
@@ -181,7 +184,9 @@ fn close_reviewer(mux: &dyn Host, ctx: &Ctx, home: &Path, task: &str, attempt: u
     let Some(run) = active_run(ctx) else {
         return;
     };
-    let briefs = home.join(".shprd").join("briefs");
+    let briefs = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map(|layout| layout.briefs_dir())
+        .unwrap_or_else(|_| home.join(".shprd").join("briefs"));
     if let Err(err) = review::close_reviewer(mux, &briefs, &run, task, attempt) {
         eprintln!("warning: {err}");
     }
@@ -300,7 +305,10 @@ fn note_unjudged_images(
     let Some(run) = active_run(ctx) else {
         return;
     };
-    let packet = review::packet_dir(&home.join(".shprd").join("reviews"), &run, id, attempt);
+    let reviews = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map(|layout| layout.reviews_root())
+        .unwrap_or_else(|_| home.join(".shprd").join("reviews"));
+    let packet = review::packet_dir(&reviews, &run, id, attempt);
     let lines = unjudged_lines(&task.acceptance, &image_proofs(&packet), reviewer);
     if lines.is_empty() {
         return;

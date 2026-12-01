@@ -92,7 +92,7 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
     // Held from the head read to the push: a sync or a cherry-pick landing
     // meanwhile would move the head the gate is pinned to, and the branch would
     // leave between the gate check and the push.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     let worktree =
         integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base_branch)
             .map_err(|err| {
@@ -135,7 +135,10 @@ fn land_task(
     let _land = {
         let home = resolve_home(home)?;
         let repo_name = repo_name(ctx)?;
-        shprd_git::integrate::lock_land(&home, &repo_name, task_id)
+        // Keyed on the repository too: one service serves several, and two of
+        // them can share a task id and would then wait on one lock.
+        let layout = crate::ctx::resolve_layout(Some(&home), &ctx.root)?;
+        shprd_git::integrate::lock_land_in(&layout, &repo_name, task_id)
             .map_err(|err| CliError::other(anyhow!(err).context("taking the land lock")))?
     };
     let (state, events) = ctx.load()?;
@@ -194,7 +197,10 @@ fn land_task(
     let worktree = PathBuf::from(&attempt.worktree);
     let branch = attempt.branch.clone();
     let git = Git::new(&worktree);
-    let head = git.head_sha().map_err(|err| {
+    // The branch's tip, not the worktree's `HEAD`: `shprd integrate` detaches a
+    // worktree between lands, and a person may leave it on another branch. Both
+    // made every landing compare one commit with another and fail as `HeadMoved`.
+    let head = land::tip_of_branch(&worktree, &branch).map_err(|err| {
         CliError::other(anyhow!(err).context(format!(
             "reading the head of {} in {}",
             attempt.branch,
@@ -214,12 +220,7 @@ fn land_task(
     }
     // Whether the branch had work of its own, for the one case git cannot tell
     // a merged branch from one that never moved.
-    let has_work = attempt
-        .report
-        .as_ref()
-        .and_then(|report| report.commit.as_ref())
-        .is_some()
-        || task.pr.is_some();
+    let has_work = land::has_work(task);
     // A repository with no remote, or with no forge to drive, lands locally:
     // the task's branch is merged into the run's integration branch in shprd's
     // own worktree; a non-GitHub remote is then pushed to, best effort.
@@ -235,7 +236,7 @@ fn land_task(
     let repo_name = repo_name(ctx)?;
     // Held from here to the merge: a spawn replacing the attempt meanwhile
     // would delete the branch under the push.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     // A landing goes through the forge, so the local copy of its target is
     // brought back to origin's before anything lands.
     integrate::realign_with_remote(&ctx.root, &base);
@@ -315,7 +316,7 @@ fn land_task_local(
     let repo_name = repo_name(ctx)?;
     // Held from the head read to the merge: a spawn replacing the attempt
     // meanwhile would move the branch under the merge.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run.run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let layout = resolve_layout(Some(&home), &ctx.root)?;
     let worktree = integrate::open_integration_branch(
         &ctx.root,

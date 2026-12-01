@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::detect::{DetectError, run_with_timeout};
 use crate::quota::{
-    ProbeContext, QuotaError, QuotaReport, Tier, Window, first, pct, state_from_windows,
+    ProbeContext, QuotaError, QuotaReport, Tier, Window, first, pct, pct_exact, state_from_windows,
     timestamp_ms,
 };
 
@@ -179,7 +179,11 @@ pub fn parse(body: &str, now_ms: u64) -> Result<QuotaReport, QuotaError> {
         let Some(window) = limits.get(name).filter(|v| !v.is_null()) else {
             continue;
         };
-        let Some(used) = first(window, &["utilization", "used_percentage"]).and_then(pct) else {
+        let used = match window.get("used_percentage").filter(|v| !v.is_null()) {
+            Some(v) => pct_exact(v),
+            None => window.get("utilization").and_then(pct),
+        };
+        let Some(used) = used else {
             continue;
         };
         windows.push(Window {

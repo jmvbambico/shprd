@@ -62,7 +62,7 @@ pub(crate) fn reject(err: GateError) -> ApiReject {
 /// cache keeps the reply.
 pub(crate) async fn login(
     State(state): State<AppState>,
-    Extension(auth::Peer(peer)): Extension<auth::Peer>,
+    Extension(peer): Extension<auth::Peer>,
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
@@ -71,7 +71,14 @@ pub(crate) async fn login(
     let current = cookie::session_id(auth::header_str(&headers, header::COOKIE));
     match state
         .remote
-        .login(peer, &body.password, body.remember, user_agent, current)
+        .login(
+            peer.address,
+            peer.local,
+            &body.password,
+            body.remember,
+            user_agent,
+            current,
+        )
         .await
     {
         Ok(outcome) => {
@@ -81,7 +88,14 @@ pub(crate) async fn login(
                 session: shprd_remote::dto::SessionInfoDto::new(&outcome.record, now),
                 refreshed: outcome.refreshed,
             };
-            with_cookie(Json(reply).into_response(), cookie::set(&outcome.id, host))
+            // The browser keeps a remembered device for as long as the server
+            // keeps the session, and an ordinary one for its own idle window:
+            // without a lifetime it dropped the cookie when it closed.
+            let max_age = outcome.record.expires_at().saturating_sub(now);
+            with_cookie(
+                Json(reply).into_response(),
+                cookie::set(&outcome.id, host, max_age),
+            )
         }
         Err(GateError::Unauthorized) => failure(StatusCode::UNAUTHORIZED, None),
         Err(GateError::TooManyRequests { after_ms }) => failure(

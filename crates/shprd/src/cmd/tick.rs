@@ -268,8 +268,8 @@ pub(crate) fn worker_with_hub(
 fn start_once(ctx: &Ctx, home: &Path, repo: &Path, task: &str) -> Result<String, String> {
     let name = crate::cmd::spawn::repo_name(repo).map_err(|err| err.to_string())?;
     let (run, _) = run_and_briefs(repo, home)?;
-    let lock =
-        crate::cmd::run_lock::lock_start(home, &name, &run).map_err(|err| err.to_string())?;
+    let lock = crate::cmd::run_lock::lock_start_in(home, repo, &name, &run)
+        .map_err(|err| err.to_string())?;
     let fresh = ctx.state().map_err(|err| err.to_string())?;
     if let Some(found) = fresh.tasks.get(task)
         && !found.attempts.is_empty()
@@ -297,7 +297,9 @@ fn run_and_briefs(repo: &Path, home: &Path) -> Result<(String, PathBuf), String>
         .ok()
         .and_then(|state| state.run.map(|run| run.run_id))
         .ok_or_else(|| String::from("the run has not started"))?;
-    Ok((run, home.join(".shprd").join("briefs")))
+    // Keyed on the repository as well as the run: one service serves several.
+    let layout = crate::ctx::resolve_layout(Some(home), repo).map_err(|err| err.to_string())?;
+    Ok((run, layout.briefs_dir()))
 }
 
 /// How long a change must hold before the coordinator is told, ms.
