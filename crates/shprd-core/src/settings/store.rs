@@ -33,6 +33,13 @@ pub(super) fn edit(
     change: Option<&Value>,
     expected: Option<&str>,
 ) -> Result<(), SettingsError> {
+    // A read, an edit and a rename are not one step: two changes at once (the
+    // web UI and a verb) both read the old text and the second rename loses the
+    // first one. The sidecar lock serialises them, and the `expected` check
+    // below then refuses a writer that still saw the text someone else moved.
+    // A lock file that cannot be made still edits: the check is what keeps the
+    // file whole, and failing closed here would make settings unwritable.
+    let _lock = lock_beside(path);
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -159,6 +166,40 @@ fn edit_value(value: &Value) -> EditValue {
     }
 }
 
+/// Takes an exclusive advisory lock on `<path>.lock`, if it can.
+///
+/// The handle is returned rather than a guard type so the caller keeps it only
+/// as long as it edits; dropping it releases the lock, however the function
+/// ends. A folder or file that refuses the lock answers `None`, and the edit
+/// goes on: the stale-text check still refuses an edit that would lose a
+/// change, and settings that cannot be written at all are worse than one that
+/// can.
+fn lock_beside(path: &Path) -> Option<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let lock = path.with_extension("toml.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .ok()?;
+    // Half a minute: a web request and a verb that both write settings are
+    // short, and a holder that hung must not freeze every other writer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Write `text` to `path` through a fresh file beside it, then rename it in.
 fn write_atomic(path: &Path, text: &str) -> Result<(), SettingsError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -166,12 +207,17 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), SettingsError> {
         path: parent.to_path_buf(),
         source,
     })?;
+    // The process id is not enough: two writers in one process (the web UI and a
+    // verb) would share the temp file and one rename would take the other's.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp: PathBuf = parent.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}-{}.tmp",
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "settings.toml".to_owned()),
-        std::process::id()
+        std::process::id(),
+        unique
     ));
     let written = fs::File::create(&temp).and_then(|mut file| {
         file.write_all(text.as_bytes())?;

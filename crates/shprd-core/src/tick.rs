@@ -727,6 +727,10 @@ fn is_running(id: &str, task: &Task, facts: &Facts, phases: &BTreeMap<String, Ph
     match phases.get(id) {
         Some(Phase::NeedsYou) => false,
         Some(Phase::Working | Phase::Merging) => true,
+        // A task that is Ready or Done is finished with its agent, whatever pane
+        // the host still lists for it: an idle pane of a handed-in task would
+        // otherwise hold a start slot until something closed it.
+        Some(Phase::Ready | Phase::Done) => false,
         _ => facts.is_live(id) || task.status == TaskStatus::Working,
     }
 }
@@ -887,7 +891,15 @@ pub fn same_commit(a: &str, b: &str) -> bool {
 fn already_asked(state: &RunState, task: &Task) -> bool {
     let marker = needs_you_prefix(&task.id);
     state.escalations.iter().any(|escalation| {
-        escalation.task.as_deref() == Some(task.id.as_str()) && escalation.body.starts_with(&marker)
+        escalation.task.as_deref() == Some(task.id.as_str())
+            && escalation.body.starts_with(&marker)
+            // A card the person dismissed asks nothing any more, so a later
+            // readiness (a redo, a send-back that finished) needs a card of its
+            // own, or the row waits with nothing to press. A card the engine
+            // retired itself ended with the cause it named, and is not re-asked
+            // while that record stands.
+            && (!state.dismissed_needs.contains(&escalation.seq)
+                || state.retired_needs.contains(&escalation.seq))
     })
 }
 
@@ -1321,6 +1333,79 @@ mod tests {
             vec![Step::Start {
                 task: "T5".to_string()
             }]
+        );
+    }
+
+    #[test]
+    fn a_ready_task_whose_pane_is_still_listed_holds_no_slot() {
+        // A handed-in task's pane may still be listed by the host for a while.
+        // Its work is done, so it must not hold a start slot that way.
+        let log = vec![
+            started(1),
+            added(2, "T1", &[]),
+            spawned(3, "T1", 1),
+            reported(4, "T1", 1),
+            added(5, "T5", &[]),
+        ];
+        let state = folded(&log);
+        let mut phases = phases(&state);
+        assert_eq!(phases["T1"], Phase::Ready, "{phases:?}");
+        let mut facts = Facts::default();
+        facts.live.insert("T1".to_string());
+        let input = |phases: &BTreeMap<String, Phase>| {
+            plan(&Input {
+                state: &state,
+                phases,
+                facts: &facts,
+                config: &config(MergePolicy::Ask, 1),
+                review: false,
+            })
+        };
+        assert!(
+            input(&phases)
+                .iter()
+                .any(|step| matches!(step, Step::Start { task } if task == "T5")),
+            "a ready task's idle pane holds no slot: {:?}",
+            input(&phases)
+        );
+        // An agent still working is a different fact: the slot is held.
+        phases.insert("T1".to_string(), Phase::Working);
+        assert!(
+            !input(&phases)
+                .iter()
+                .any(|step| matches!(step, Step::Start { .. })),
+            "a working task holds its slot: {:?}",
+            input(&phases)
+        );
+    }
+
+    #[test]
+    fn a_dismissed_card_does_not_silence_a_later_attempt() {
+        // The card raised for the first readiness was dismissed; the task is
+        // still ready. The pass asks again, or the row waits with nothing to
+        // press. A dismissed card is history, not an answer.
+        let log = ready_log("A");
+        let body = needs_you_body("A", None);
+        let mut asked = log;
+        asked.push(escalated(7, "A", &body));
+        let mut state = folded(&asked);
+        assert!(
+            !plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 4))
+                .iter()
+                .any(|step| matches!(step, Step::NeedsYou { .. })),
+            "one card per readiness"
+        );
+        let seq = state
+            .escalations
+            .first()
+            .map(|escalation| escalation.seq)
+            .unwrap_or_else(|| panic!("the fixture holds no escalation"));
+        state.dismissed_needs.insert(seq);
+        assert!(
+            plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 4))
+                .iter()
+                .any(|step| matches!(step, Step::NeedsYou { .. })),
+            "a dismissed card is asked again"
         );
     }
 

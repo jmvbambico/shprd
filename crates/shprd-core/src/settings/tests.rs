@@ -347,6 +347,52 @@ fn unset_removes_the_key_and_leaves_the_file_readable() {
     assert_eq!(nothing.outcome, WriteOutcome::WasUnset);
 }
 
+/// Two writers that read the same text serialise on the sidecar lock: the
+/// second sees the file the first wrote and is refused rather than silently
+/// replacing it. Nothing a writer decided is lost without a message.
+#[test]
+fn two_writers_at_once_never_lose_a_setting_silently() {
+    let home = home();
+    let path = user_file(home.path());
+    let writes = vec![
+        (Key::Task(TaskKey::MaxRunning), Some(Value::Number(2))),
+        (
+            Key::Task(TaskKey::Merge),
+            Some(Value::Text("checks".to_owned())),
+        ),
+    ];
+    // Both writers read the empty file before either writes, as two verbs do.
+    let loaded = Loaded::read(home.path(), None).expect("an empty home loads");
+    let handles: Vec<_> = writes
+        .into_iter()
+        .map(|(key, value)| {
+            let loaded = loaded.clone();
+            let path_home = home.path().to_path_buf();
+            std::thread::spawn(move || {
+                loaded.write(&path_home, &Scope::You, &key, value, None)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("the writer finishes"))
+        .collect();
+    let stored = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(stored, 1, "exactly one writer stores its change");
+    let refused = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .count();
+    assert_eq!(refused, 1, "the other is told the file moved: {results:?}");
+    // The file is readable and holds the change that was stored.
+    let text = std::fs::read_to_string(&path).expect("the file exists");
+    File::parse(&text).expect("the file still loads");
+    assert!(
+        text.contains("max_running") || text.contains("merge"),
+        "a setting was stored: {text}"
+    );
+}
+
 #[test]
 fn a_file_that_changed_while_it_was_being_edited_is_refused() {
     let home = home();
