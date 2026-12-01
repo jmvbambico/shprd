@@ -189,6 +189,14 @@ pub struct Reading {
     /// a sighting, and is told as a question once the task has been quiet for
     /// [`STOP_QUIET_MS`].
     pub stop_confirmed: bool,
+    /// Whether the host said, on this pass, that the task's agent is there.
+    ///
+    /// A sighting is activity at the pass's own time: [`News`] keeps the newest
+    /// one per task, so quiet counts from the last time the agent was seen
+    /// whether or not the caller also folded it into
+    /// [`Reading::last_activity_ms`], and a later pass that lost the host's word
+    /// does not fall back to an old log event.
+    pub live: bool,
 }
 
 impl Reading {
@@ -208,6 +216,7 @@ impl Reading {
             last_activity_ms: 0,
             attempt: None,
             stop_confirmed: false,
+            live: false,
         }
     }
 }
@@ -494,12 +503,7 @@ impl News {
     /// stands apart, because a handover is its own event either way.
     pub fn observe(&mut self, now_ms: u64, snapshot: &Snapshot) {
         for (task, raw) in snapshot {
-            // Quiet counts from the newest of the log's activity and the last
-            // time the host said the agent was there.
-            let mut counted = raw.clone();
-            if let Some(seen) = self.seen.get(task) {
-                counted.last_activity_ms = counted.last_activity_ms.max(seen.activity_ms);
-            }
+            let counted = self.counted(task, raw, now_ms);
             let reading = &counted;
             let stall = stall_of(reading, now_ms);
             let Some(prev) = self.seen.get(task).cloned() else {
@@ -629,6 +633,25 @@ impl News {
         self.seen.retain(|task, _| known.contains(task));
     }
 
+    /// `raw` with quiet counted from the newest of the log's activity, the
+    /// newest activity this memory kept for the task, and, when the host sees
+    /// the agent on this pass, the pass itself.
+    ///
+    /// Both [`News::observe`] and [`News::settled`] read tasks through it, so a
+    /// queued line is re-checked against the same baseline it was raised on.
+    /// What it returns is what [`Seen::after`] keeps as the new baseline, so
+    /// every live sighting moves it forward, not only the first.
+    fn counted(&self, task: &str, raw: &Reading, now_ms: u64) -> Reading {
+        let mut counted = raw.clone();
+        if raw.live {
+            counted.last_activity_ms = counted.last_activity_ms.max(now_ms);
+        }
+        if let Some(seen) = self.seen.get(task) {
+            counted.last_activity_ms = counted.last_activity_ms.max(seen.activity_ms);
+        }
+        counted
+    }
+
     /// Queue one line, replacing a line of the same task that has not been told
     /// yet (Shepherdr's outbox rule, `news.py:166-170`).
     fn queue(
@@ -673,10 +696,17 @@ impl News {
     /// for [`KEEP_MS`] is forgotten. A space's batch waits for its oldest line,
     /// so the lines of one moment go together (Shepherdr's `news_pass()`).
     pub fn settled(&mut self, now_ms: u64, settle_ms: u64, current: &Snapshot) -> Vec<Batch> {
+        // Re-check against the same baseline `observe` raised the line on: a
+        // stall marked from a live sighting must not be dropped (and raised
+        // again, and dropped) because the raw log is older than the sighting.
+        let current: Snapshot = current
+            .iter()
+            .map(|(task, raw)| (task.clone(), self.counted(task, raw, now_ms)))
+            .collect();
         let mut contradicted: Vec<String> = Vec::new();
         let mut stalls_dropped: Vec<String> = Vec::new();
         self.outbox.retain(|item| {
-            let holds = item.holds_against(current, now_ms);
+            let holds = item.holds_against(&current, now_ms);
             if !holds && matches!(item.holds, Holds::Stalled(_)) {
                 stalls_dropped.push(item.task.clone());
             }
@@ -1366,6 +1396,40 @@ mod tests {
         let at = seen_at + 5 * 60_000;
         news.observe(at, &current);
         assert!(settled_at(&mut news, at + 20_000, &current).is_empty());
+    }
+
+    /// The host's word alone (`live`, with the log's activity left old) moves
+    /// the saved quiet baseline: an early sighting and then passes that read
+    /// only the old log timestamp queue no stall until the agent has really
+    /// been unseen for the quiet window.
+    #[test]
+    fn a_live_sighting_alone_advances_the_saved_baseline() {
+        let old_log = NOW - 60 * 60_000;
+        let mut first = reading("repo", DerivedStatus::Working);
+        first.last_activity_ms = old_log;
+        first.live = true;
+        let mut news = News::new();
+        news.observe(NOW, &snapshot(vec![("T1", first.clone())]));
+        // 20 minutes on, the host sees it again; the log still says an hour ago.
+        let seen_at = NOW + 20 * 60_000;
+        news.observe(seen_at, &snapshot(vec![("T1", first)]));
+        // Then the host's word is lost; only the old log timestamp is left.
+        let mut lost = reading("repo", DerivedStatus::Working);
+        lost.last_activity_ms = old_log;
+        let current = snapshot(vec![("T1", lost)]);
+        let at = seen_at + QUIET_MS - 60_000;
+        news.observe(at, &current);
+        assert!(
+            settled_at(&mut news, at + 20_000, &current).is_empty(),
+            "quiet counts from the last sighting, not the old log"
+        );
+        // Unseen for the whole quiet window after the last sighting: a stall,
+        // marked from that sighting, and it holds when re-checked.
+        let later = seen_at + QUIET_MS + 60_000;
+        news.observe(later, &current);
+        let told = settled_at(&mut news, later + 20_000, &current);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].items[0].text.contains("went quiet"), "{told:?}");
     }
 
     /// A stall line dropped unsent leaves no mark behind: a real stall of the
