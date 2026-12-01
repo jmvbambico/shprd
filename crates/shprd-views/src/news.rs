@@ -1347,6 +1347,27 @@ mod tests {
         assert!(settled_at(&mut news, at + 20_000, &current).is_empty());
     }
 
+    /// Each later live sighting moves the quiet baseline forward, not only the
+    /// first one.
+    #[test]
+    fn a_later_live_sighting_refreshes_the_quiet_baseline() {
+        let mut first = reading("repo", DerivedStatus::Working);
+        first.last_activity_ms = NOW;
+        let mut news = after_first_look(snapshot(vec![("T1", first)]));
+        // 40 minutes on, the host says: here, now.
+        let seen_at = NOW + 40 * 60_000;
+        let mut live = reading("repo", DerivedStatus::Working);
+        live.last_activity_ms = seen_at;
+        news.observe(seen_at, &snapshot(vec![("T1", live)]));
+        // Five minutes later the live word is lost; the log is 40+ minutes old.
+        let mut lost = reading("repo", DerivedStatus::Working);
+        lost.last_activity_ms = NOW;
+        let current = snapshot(vec![("T1", lost)]);
+        let at = seen_at + 5 * 60_000;
+        news.observe(at, &current);
+        assert!(settled_at(&mut news, at + 20_000, &current).is_empty());
+    }
+
     /// A stall line dropped unsent leaves no mark behind: a real stall of the
     /// same quiet spell is still told.
     #[test]
