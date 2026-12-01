@@ -1900,10 +1900,13 @@ fn snapshot_dirty_tree(
     if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
         return Ok(());
     }
-    let dirty = tree.run(&["status", "--porcelain", "--untracked-files=no"])?;
+    let dirty = tree.run(&["status", "--porcelain", "--untracked-files=all"])?;
     if dirty.trim().is_empty() {
         return Ok(());
     }
+    // `stash create` skips untracked files, so stage them (intent-to-add is not
+    // enough: they must be in the index) before snapshotting, then unstage.
+    tree.run(&["add", "-A"])?;
     let snapshot = tree.run(&[
         "-c",
         "user.name=shprd",
@@ -1912,7 +1915,9 @@ fn snapshot_dirty_tree(
         "stash",
         "create",
         "shprd: uncommitted work of a replaced attempt",
-    ])?;
+    ]);
+    let _ = tree.run(&["reset", "--quiet"]);
+    let snapshot = snapshot?;
     let snapshot = snapshot.trim();
     if snapshot.is_empty() {
         return Ok(());
@@ -6553,6 +6558,9 @@ project_dirs = []
         // from being reused, so this is the replace path.
         std::fs::write(first.worktree.join("retry.txt"), "unsaved\n")
             .unwrap_or_else(|err| panic!("{err}"));
+        // A brand-new untracked file is uncommitted work too.
+        std::fs::write(first.worktree.join("fresh.txt"), "untracked\n")
+            .unwrap_or_else(|err| panic!("{err}"));
         fail_review(&ctx, 1);
 
         let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
@@ -6564,6 +6572,14 @@ project_dirs = []
             .unwrap_or_else(|| panic!("the retry must name the ref it archived"));
         assert_eq!(replaced.attempt, 1);
         assert!(replaced.reused.is_none());
+        assert_eq!(
+            git_out(
+                scratch.root(),
+                &["show", "refs/shprd/archive/t1/T1-a1:fresh.txt"]
+            ),
+            "untracked",
+            "an untracked file must survive the retry"
+        );
         assert_eq!(replaced.ref_name, "refs/shprd/archive/t1/T1-a1");
         assert_eq!(
             replaced.line("janitor-reviews"),
@@ -6678,6 +6694,13 @@ project_dirs = []
         let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         let tip = commit_in(&first.worktree, "retry.txt", "attempt one\n");
         // A build the new attempt should not have to repeat.
+        // Build output is git-ignored in a real repository.
+        let exclude = git_out(scratch.root(), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = scratch.root().join(exclude);
+        if let Some(dir) = exclude.parent() {
+            std::fs::create_dir_all(dir).unwrap_or_default();
+        }
+        std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
         // Work lands on the integration branch after the task was cut.
@@ -6737,6 +6760,13 @@ project_dirs = []
         let mux = host(&scratch);
         let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
         commit_in(&first.worktree, "retry.txt", "attempt one\n");
+        // Build output is git-ignored in a real repository.
+        let exclude = git_out(scratch.root(), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = scratch.root().join(exclude);
+        if let Some(dir) = exclude.parent() {
+            std::fs::create_dir_all(dir).unwrap_or_default();
+        }
+        std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
         report_completed(&ctx, 1);
