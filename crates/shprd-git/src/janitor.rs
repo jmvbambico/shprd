@@ -739,7 +739,9 @@ pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
 /// True when the worktree at `path` has an uncommitted change to a tracked file.
 /// A folder that is gone has none.
 fn tracked_dirty(path: &Path) -> Result<bool, String> {
-    if !path.exists() {
+    // No `.git` entry: a removal that stopped half-way, or a folder git never
+    // owned. Git cannot say what it holds, and nothing tracked is left to lose.
+    if !path.join(".git").exists() {
         return Ok(false);
     }
     Git::new(path)
