@@ -1227,6 +1227,19 @@ fn choose_main_reviewer(
     let families = families_table();
     let author_vendor = author_vendor(&specs, author, author_model, &families);
     let reviewer_vendor = agent_vendor(&parsed, &specs, &families);
+    // A read-only mode of a program whose session record cannot be read cannot
+    // hand in a verdict: the mode is passed over and the card says so.
+    let blind_readonly = role.perm().filter(|perm| {
+        program.spec.permissions.readonly.as_deref() == Some(*perm)
+            && program.spec.transcript.format.is_none()
+    });
+    let skipped_note = blind_readonly.map(|perm| {
+        format!(
+            "the access mode `{perm}` of `{raw}` was passed over: it has no tool that writes \
+             findings and shprd cannot read its session record, so it could never hand in a \
+             verdict; it reviews in its own default mode"
+        )
+    });
     let mut reviewer = Reviewer {
         agent: parsed.program,
         model: parsed.model,
@@ -1246,12 +1259,7 @@ fn choose_main_reviewer(
             .filter(|id| {
                 !(role.line_perm && program.spec.permissions.readonly.as_deref() == Some(*id))
             })
-            // A read-only mode of a program whose session record cannot be
-            // read cannot hand in a verdict either.
-            .filter(|id| {
-                !(program.spec.permissions.readonly.as_deref() == Some(*id)
-                    && program.spec.transcript.format.is_none())
-            })
+            .filter(|id| blind_readonly != Some(*id))
             .map(str::to_owned),
         spec: program.spec.clone(),
         blocking_prompts: program.spec.blocking_prompts.clone(),
@@ -1261,7 +1269,7 @@ fn choose_main_reviewer(
         // branches below set it, and it stays false for an independent review.
         degraded: false,
         note: None,
-        card_note: None,
+        card_note: skipped_note,
     };
     // `review.cross_vendor = false` is the person's own answer: any reviewer will
     // do, and nothing about this review is labelled degraded.
@@ -2105,11 +2113,13 @@ fn reviewer_ended(
         .iter()
         .find(|program| program.spec.id == reviewer)?;
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
+    let mut cut_off = false;
     match last_reviewer_text(env, &program.spec, &dir) {
         Some(text) => {
             if collect_verdict(env, task, attempt, &text) {
                 return None;
             }
+            cut_off = shprd_core::review::verdict_cut_off(&text);
         }
         // Idle with nothing in its record: not started, or a program whose
         // record cannot be read. Only a vanished tab is an ended review.
@@ -2120,6 +2130,7 @@ fn reviewer_ended(
         task: task.to_owned(),
         attempt,
         reviewer: reviewer.to_owned(),
+        cut_off,
     })
 }
 
@@ -4541,7 +4552,15 @@ project_dirs = []
         let chosen = choose_reviewer(&role, "claude", Some("sonnet"), &programs, false)
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(chosen.agent, "codex");
-        assert!(chosen.card_note.is_none());
+        // No fallback ran: the only note is the passed-over read-only mode.
+        assert!(
+            chosen
+                .card_note
+                .as_deref()
+                .is_none_or(|note| note.contains("passed over") && !note.contains("instead")),
+            "{:?}",
+            chosen.card_note
+        );
         // Whenever a fallback reviews, the card says why.
         let mut role = role;
         role.agent = Some(Sourced::new("nosuch".to_owned(), Source::Legacy));
@@ -4916,11 +4935,23 @@ project_dirs = []
                 task,
                 attempt,
                 reviewer,
+                cut_off,
             }) => {
                 assert_eq!((task.as_str(), attempt, reviewer.as_str()), ("T1", 1, "pi"));
+                assert!(!cut_off);
             }
             other => panic!("expected an ended review, got {other:?}"),
         }
+        // A last message that stops inside its findings block is cut off.
+        pi_record_for(
+            &scratch,
+            &mut env,
+            "Verdict:\n```json\n{\"findings\": [{\"sev",
+        );
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "pi", false),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: true, .. })
+        ));
         let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
         assert!(!packet.join("findings.json").exists());
     }
@@ -4949,6 +4980,12 @@ project_dirs = []
         let chosen = choose_reviewer(&role, "claude", Some("claude-opus-5-5"), &programs, true)
             .expect("pi still reviews");
         assert_eq!(chosen.perm, None, "its read-only mode cannot hand in");
+        // The card says which mode was passed over and why.
+        let note = chosen.card_note.expect("a card note");
+        assert!(
+            note.contains("passed over") && note.contains("read-only"),
+            "{note}"
+        );
     }
 
     #[test]

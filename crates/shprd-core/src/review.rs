@@ -71,6 +71,8 @@ pub enum ReviewSwitch {
         attempt: u32,
         /// The reviewer that ended.
         reviewer: String,
+        /// Its last message opened a findings block and stopped before the end.
+        cut_off: bool,
     },
 }
 
@@ -93,14 +95,31 @@ pub fn short_note(note: &str) -> String {
 /// phrase a later pass compares to tell this card from a stuck one.
 pub const ENDED_PHRASE: &str = "the reviewer finished without a verdict";
 
+/// What the card says when a reviewer's last message stopped mid-findings.
+pub const CUT_OFF_PHRASE: &str = "the reviewer's verdict was cut off";
+
 /// What the card says when a reviewer ended (or went idle) with no
 /// `findings.json` and none could be read from its record.
 ///
 /// `repeat` is true when an earlier review of this attempt ended the same way:
 /// another try with the same reviewer would end the same way too, so the card
 /// says to change the reviewer instead of offering the loop again.
-pub fn ended_body(task: &str, attempt: u32, reviewer: &str, repeat: bool) -> String {
+pub fn ended_body(task: &str, attempt: u32, reviewer: &str, repeat: bool, cut_off: bool) -> String {
     let label = crate::event::attempt_label(task, attempt);
+    if cut_off {
+        return if repeat {
+            format!(
+                "{task}: {CUT_OFF_PHRASE} again on {label} ({reviewer}); reviewing again with \
+                 the same reviewer would end the same way. Choose another reviewer in Settings, \
+                 then review again from the board; or drop the task"
+            )
+        } else {
+            format!(
+                "{task}: {CUT_OFF_PHRASE} on {label} ({reviewer}): its last message stopped in \
+                 the middle of the findings"
+            )
+        };
+    }
     if repeat {
         format!(
             "{task}: {ENDED_PHRASE} again on {label} ({reviewer}); reviewing again with the \
@@ -151,11 +170,25 @@ pub fn extract_verdict_json(text: &str) -> Option<String> {
             None => {}
         }
     }
+    // A block the message never closed (cut off by a limit) is tried too.
+    if let Some(block) = open {
+        blocks.push(block);
+    }
     blocks
         .iter()
         .rev()
         .find_map(|block| readable(block))
         .or_else(|| readable(text))
+}
+
+/// Whether the text ends inside a fenced block that was never closed, which
+/// holds no readable verdict: the reviewer's message was cut off.
+pub fn verdict_cut_off(text: &str) -> bool {
+    let fences = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    fences % 2 == 1 && extract_verdict_json(text).is_none()
 }
 
 /// What the person's card says when no reviewer is left.
@@ -638,11 +671,24 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ENDED_PHRASE, FINDINGS_SETTLE, REVIEW_AGAIN_CHOICE, RemarkAnswer, RemarkRef,
-        STUCK_DROP_CHOICE, ended_body, ended_options, extract_verdict_json, findings_path,
-        packet_dir, parse_remark_ask, parse_report, read_findings, remark_ask, remark_title,
-        report_schema, settled_mtime,
+        CUT_OFF_PHRASE, ENDED_PHRASE, FINDINGS_SETTLE, REVIEW_AGAIN_CHOICE, RemarkAnswer,
+        RemarkRef, STUCK_DROP_CHOICE, ended_body, ended_options, extract_verdict_json,
+        findings_path, packet_dir, parse_remark_ask, parse_report, read_findings, remark_ask,
+        remark_title, report_schema, settled_mtime, verdict_cut_off,
     };
+
+    #[test]
+    fn a_cut_off_verdict_block_is_read_when_it_parses_and_called_cut_off_when_not() {
+        let whole = "{\"findings\":[]}";
+        let _ = whole;
+        let cut = "My verdict:\n```json\n{\"findings\": [{\"sev";
+        assert!(extract_verdict_json(cut).is_none());
+        assert!(verdict_cut_off(cut));
+        assert!(!verdict_cut_off("I looked; fine."));
+        let body = ended_body("T1", 1, "pi", false, true);
+        assert!(body.contains(CUT_OFF_PHRASE), "{body}");
+        assert!(!body.contains(ENDED_PHRASE), "{body}");
+    }
 
     #[test]
     fn a_report_carries_decisions_apart_from_findings() {
@@ -808,11 +854,11 @@ mod tests {
 
     #[test]
     fn an_ended_review_says_so_and_stops_offering_the_same_loop() {
-        let first = ended_body("T1", 1, "pi", false);
+        let first = ended_body("T1", 1, "pi", false, false);
         assert!(first.contains(ENDED_PHRASE), "{first}");
         assert!(!first.contains("30"), "{first}");
         assert!(ended_options(false).contains(&REVIEW_AGAIN_CHOICE.to_string()));
-        let again = ended_body("T1", 1, "pi", true);
+        let again = ended_body("T1", 1, "pi", true, false);
         assert!(again.contains("another reviewer"), "{again}");
         assert_eq!(ended_options(true), vec![STUCK_DROP_CHOICE.to_string()]);
     }

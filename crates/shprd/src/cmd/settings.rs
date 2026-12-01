@@ -413,3 +413,52 @@ fn print_json(document: &serde_json::Value) -> Result<(), CliError> {
 fn invalid(error: impl std::fmt::Display) -> CliError {
     CliError::Invalid(anyhow!("{error}"))
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn settings_set_refuses_a_read_only_reviewer_whose_record_cannot_be_read() {
+        let home = tempfile::tempdir().expect("home");
+        let loaded = load(home.path(), None).expect("loads");
+        let mut table =
+            shprd_agents::roles::Table::load(&crate::ctx::resolve_data_dir()).expect("table");
+        for spec in &mut table.specs {
+            if spec.id == "pi" {
+                spec.transcript.format = None;
+            }
+        }
+        let checker = Checker::with(table);
+        let args = |key: &str, value: &str| SettingsSetArgs {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            for_repo: false,
+            task: None,
+        };
+        set(
+            &loaded,
+            home.path(),
+            &args("roles.reviewer.agent", "pi"),
+            false,
+            &checker,
+        )
+        .expect("the program alone is fine");
+        let loaded = load(home.path(), None).expect("reloads");
+        let err = set(
+            &loaded,
+            home.path(),
+            &args("roles.reviewer.perm", "read-only"),
+            false,
+            &checker,
+        )
+        .expect_err("refused");
+        let text = err.to_string();
+        assert!(
+            text.contains("would be refused") && text.contains("cannot run in `read-only`"),
+            "{text}"
+        );
+    }
+}

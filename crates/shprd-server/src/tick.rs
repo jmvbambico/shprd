@@ -1347,7 +1347,8 @@ impl Worker {
                 task,
                 attempt,
                 reviewer,
-            } => (task, attempt, String::new(), Some(reviewer)),
+                cut_off,
+            } => (task, attempt, String::new(), Some((reviewer, cut_off))),
             shprd_core::review::ReviewSwitch::Switched { .. } => return,
         };
         let Ok((state, _)) = ledger::load(&self.repo) else {
@@ -1376,14 +1377,15 @@ impl Worker {
             return;
         }
         let (text, options) = match &ended {
-            Some(reviewer) => {
+            Some((reviewer, cut_off)) => {
                 // A second end on the same attempt is a loop that cannot
                 // succeed: the card no longer offers the same reviewer again.
-                let repeat = own
-                    .iter()
-                    .any(|ask| ask.text.contains(shprd_core::review::ENDED_PHRASE));
+                let repeat = own.iter().any(|ask| {
+                    ask.text.contains(shprd_core::review::ENDED_PHRASE)
+                        || ask.text.contains(shprd_core::review::CUT_OFF_PHRASE)
+                });
                 (
-                    shprd_core::review::ended_body(&task, attempt, reviewer, repeat),
+                    shprd_core::review::ended_body(&task, attempt, reviewer, repeat, *cut_off),
                     shprd_core::review::ended_options(repeat),
                 )
             }

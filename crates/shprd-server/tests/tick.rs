@@ -3072,6 +3072,7 @@ fn a_reviewer_that_ended_without_a_verdict_is_a_card_at_once_and_not_a_loop() {
             task: String::from("A"),
             attempt: 1,
             reviewer: String::from("pi"),
+            cut_off: false,
         }]
     }));
     let now = SystemClock.now_ms();
