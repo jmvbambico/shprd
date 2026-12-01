@@ -234,6 +234,10 @@ pub struct ContractInput<'a> {
     /// path inside the packet)`. A proof the worker named that is not here
     /// could not be copied, and the contract says so.
     pub proof_copies: &'a [(String, Option<String>)],
+    /// The image proofs the packet leaves out because the reviewer's model
+    /// cannot read images. The contract names them so the reviewer says which
+    /// acceptance lines it could not judge.
+    pub withheld_images: &'a [String],
     /// The protected paths the attempt's real diff touches that the task did
     /// not declare ([`shprd_git::changed::protected_touches`]). Flagged for the
     /// reviewer, never refused.
@@ -295,6 +299,7 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
     out.push_str(&listed("changed paths", &report.changed_paths));
     out.push_str(&listed("proof", &report.proofs));
     out.push_str(&proof_section(input.proof_copies));
+    out.push_str(&withheld_section(input.withheld_images));
     if let Some(commit) = &report.commit {
         out.push_str(&format!("- commit: {commit}\n"));
     }
@@ -347,6 +352,51 @@ fn proof_section(copies: &[(String, Option<String>)]) -> String {
                 "- `{named}` could not be copied into the packet: it is missing, outside the worktree or too large\n"
             )),
         }
+    }
+    out
+}
+
+/// What the task's card says when the reviewer's model cannot see the
+/// screenshots the worker named.
+const IMAGES_WITHHELD_NOTE: &str = "the reviewer cannot see the screenshots";
+
+/// Whether a proof path names an image by its extension.
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
+/// The image proofs among `proofs` a reviewer on `model` cannot see: all of
+/// them when the model is known not to read images, none otherwise (an unknown
+/// model is never guessed blind).
+fn withheld_images(proofs: &[String], model: Option<&str>) -> Vec<String> {
+    let blind = model
+        .map(|model| shprd_agents::detect::model_reads_images(model) == Some(false))
+        .unwrap_or(false);
+    if !blind {
+        return Vec::new();
+    }
+    proofs
+        .iter()
+        .filter(|proof| is_image_path(proof))
+        .cloned()
+        .collect()
+}
+
+/// The contract's note on the screenshots the reviewer cannot see.
+fn withheld_section(withheld: &[String]) -> String {
+    if withheld.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n## Screenshots you cannot see\n\nYour model does not read images, so these proof \
+         images are not in the packet. Do not judge a claim that rests on them; say in a finding \
+         which acceptance lines you could not check:\n\n",
+    );
+    for name in withheld {
+        out.push_str(&format!("- `{name}`\n"));
     }
     out
 }
@@ -569,6 +619,7 @@ fn write_packet(
     env: &ReviewEnv<'_>,
     task: &Task,
     attempt: &Attempt,
+    withheld: &[String],
 ) -> Result<(PathBuf, String), CliError> {
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
@@ -598,7 +649,15 @@ fn write_packet(
         .map(|((ask_task, ask), record)| (ask_task.clone(), ask.clone(), record.clone()))
         .collect();
     let proof_copies = match attempt.report.as_ref() {
-        Some(report) => copy_proofs(Path::new(&attempt.worktree), &report.proofs, &dir),
+        Some(report) => {
+            let sent: Vec<String> = report
+                .proofs
+                .iter()
+                .filter(|proof| !withheld.contains(proof))
+                .cloned()
+                .collect();
+            copy_proofs(Path::new(&attempt.worktree), &sent, &dir)
+        }
         None => Vec::new(),
     };
     write_file(
@@ -607,6 +666,7 @@ fn write_packet(
             task,
             asks: &asks,
             proof_copies: &proof_copies,
+            withheld_images: withheld,
             protected: &protected,
         }),
     )?;
@@ -1167,6 +1227,19 @@ fn choose_main_reviewer(
     let families = families_table();
     let author_vendor = author_vendor(&specs, author, author_model, &families);
     let reviewer_vendor = agent_vendor(&parsed, &specs, &families);
+    // A read-only mode of a program whose session record cannot be read cannot
+    // hand in a verdict: the mode is passed over and the card says so.
+    let blind_readonly = role.perm().filter(|perm| {
+        program.spec.permissions.readonly.as_deref() == Some(*perm)
+            && program.spec.transcript.format.is_none()
+    });
+    let skipped_note = blind_readonly.map(|perm| {
+        format!(
+            "the access mode `{perm}` of `{raw}` was passed over: it has no tool that writes \
+             findings and shprd cannot read its session record, so it could never hand in a \
+             verdict; it reviews in its own default mode"
+        )
+    });
     let mut reviewer = Reviewer {
         agent: parsed.program,
         model: parsed.model,
@@ -1186,6 +1259,7 @@ fn choose_main_reviewer(
             .filter(|id| {
                 !(role.line_perm && program.spec.permissions.readonly.as_deref() == Some(*id))
             })
+            .filter(|id| blind_readonly != Some(*id))
             .map(str::to_owned),
         spec: program.spec.clone(),
         blocking_prompts: program.spec.blocking_prompts.clone(),
@@ -1195,7 +1269,7 @@ fn choose_main_reviewer(
         // branches below set it, and it stays false for an independent review.
         degraded: false,
         note: None,
-        card_note: None,
+        card_note: skipped_note,
     };
     // `review.cross_vendor = false` is the person's own answer: any reviewer will
     // do, and nothing about this review is labelled degraded.
@@ -1300,6 +1374,9 @@ pub struct ReviewBrief<'a> {
     pub dir: &'a str,
     /// Whether the review is degraded, and so must say so.
     pub degraded: bool,
+    /// Whether image proof was left out because the reviewer's model cannot
+    /// read images.
+    pub images_withheld: bool,
     /// The reviewer role's standing words, when its prompt can be read.
     pub prompt: Option<&'a str>,
 }
@@ -1347,6 +1424,10 @@ pub fn render_review_brief(input: &ReviewBrief<'_>) -> String {
     out.push_str("3. `proof/` — copies of the proof files the worker named, when it named any; `contract.md` says where each one is\n");
     out.push_str("4. `findings.schema.json` — the shape of what you write\n\n");
     out.push_str("Write `findings.json` in this folder once: a JSON array of `{severity, title, location, detail}`, where severity is one of `critical`, `major`, `minor` or `trivial`. Write nothing else, and nothing outside this folder.\n");
+    out.push_str("If you have no tool that writes a file, end your last message with that same JSON array in one fenced `json` block and nothing after it: the engine reads it from there and writes `findings.json` itself.\n");
+    if input.images_withheld {
+        out.push_str("\nYour model cannot read images, so the screenshots the worker named are not in this folder: you cannot see them. `contract.md` lists them; say in a finding which acceptance lines you could not check.\n");
+    }
     out
 }
 
@@ -1719,7 +1800,12 @@ pub fn review(
         )?;
         clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
     }
-    let (dir, head) = write_packet(env, task, attempt)?;
+    let withheld = attempt
+        .report
+        .as_ref()
+        .map(|report| withheld_images(&report.proofs, reviewer.model.as_deref()))
+        .unwrap_or_default();
+    let (dir, head) = write_packet(env, task, attempt, &withheld)?;
     let brief_path = brief_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n);
     let brief = ReviewBrief {
         task,
@@ -1729,18 +1815,24 @@ pub fn review(
         model: reviewer.model.as_deref(),
         dir: &dir.display().to_string(),
         degraded: reviewer.degraded,
+        images_withheld: !withheld.is_empty(),
         prompt: Some(&prompt),
     };
     spawn::write_brief(&brief_path, &render_review_brief(&brief))?;
     // Who reviews, and whether the review can be independent, is a recorded
     // fact before the reviewer exists: a refused event opens no tab, and
     // `shprd land` reads this instead of guessing it out of prose.
+    let note = match (&reviewer.card_note, withheld.is_empty()) {
+        (note, true) => note.clone(),
+        (None, false) => Some(IMAGES_WITHHELD_NOTE.to_owned()),
+        (Some(note), false) => Some(format!("{note}; {IMAGES_WITHHELD_NOTE}")),
+    };
     env.spawn.ctx.commit(EventKind::ReviewRequested {
         task: task.id.clone(),
         attempt: attempt.n,
         reviewer: reviewer.agent.clone(),
         degraded: reviewer.degraded,
-        note: reviewer.card_note.clone(),
+        note,
         head: Some(head),
     })?;
     let (_, tab) = open_reviewer(mux, env, &task.id, &reviewer, &dir, &brief, &brief_path)?;
@@ -1944,6 +2036,104 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
     })
 }
 
+/// How long a reviewer's record must sit untouched before its last message is
+/// taken for its final word.
+const RECORD_SETTLE: Duration = Duration::from_secs(10);
+
+/// The text of the last thing a reviewer said, from its session record, when
+/// the record has settled. `None` when there is no record, it is still being
+/// written, or it ends on something other than an assistant message.
+fn last_reviewer_text(env: &ReviewEnv<'_>, spec: &HarnessSpec, dir: &Path) -> Option<String> {
+    use shprd_agents::transcript::{Role, Transcript};
+    let transcript = Transcript::locate_in(
+        &spec.transcript,
+        &env.spawn.transcript_roots,
+        &real_dir(dir),
+    )?;
+    if let Some(path) = transcript.path() {
+        let age = std::fs::metadata(path)
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .ok()?;
+        if age < RECORD_SETTLE {
+            return None;
+        }
+    }
+    let page = transcript.read_tail().ok()?;
+    let last = page.messages.iter().rev().find(|message| {
+        message.role != Role::News && !(message.text.trim().is_empty() && message.tools.is_empty())
+    })?;
+    (last.role == Role::Assistant).then(|| last.text.clone())
+}
+
+/// Takes the verdict a reviewer said in its last message and writes it as the
+/// packet's `findings.json`, with `findings.collected` beside it naming where it
+/// came from. True when it wrote a verdict.
+///
+/// A pi reviewer in read-only mode has no tool that writes a file; the engine
+/// writes the verdict it said instead, and records that it did.
+fn collect_verdict(env: &ReviewEnv<'_>, task: &str, attempt: u32, text: &str) -> bool {
+    let Some(json) = shprd_core::review::extract_verdict_json(text) else {
+        return false;
+    };
+    let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
+    let target = dir.join("findings.json");
+    let staged = dir.join("findings.json.collecting");
+    if write_file(&staged, &json).is_err() || std::fs::rename(&staged, &target).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return false;
+    }
+    let _ = write_file(
+        &dir.join("findings.collected"),
+        "the engine wrote findings.json from the reviewer's last message in its session record: \
+         the reviewer had no tool that writes it\n",
+    );
+    eprintln!("note: {task}: the engine collected the reviewer's verdict from its session record");
+    true
+}
+
+/// What a reviewer with no `findings.json` has done: its verdict is collected
+/// from its record when it said one, and it has ended when it said none.
+///
+/// `gone` says the reviewer's tab is closed. A reviewer that merely sits idle
+/// is judged only when its record shows it said something last; a program with
+/// no record to read is left to the clock.
+fn reviewer_ended(
+    env: &ReviewEnv<'_>,
+    task: &str,
+    attempt: u32,
+    reviewer: &str,
+    gone: bool,
+) -> Option<shprd_core::review::ReviewSwitch> {
+    let program = env
+        .spawn
+        .programs
+        .iter()
+        .find(|program| program.spec.id == reviewer)?;
+    let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
+    let mut cut_off = false;
+    match last_reviewer_text(env, &program.spec, &dir) {
+        Some(text) => {
+            if collect_verdict(env, task, attempt, &text) {
+                return None;
+            }
+            cut_off = shprd_core::review::verdict_cut_off(&text);
+        }
+        // Idle with nothing in its record: not started, or a program whose
+        // record cannot be read. Only a vanished tab is an ended review.
+        None if !gone => return None,
+        None => {}
+    }
+    Some(shprd_core::review::ReviewSwitch::Ended {
+        task: task.to_owned(),
+        attempt,
+        reviewer: reviewer.to_owned(),
+        cut_off,
+    })
+}
+
 /// One pass over the reviewers that are out: a reviewer whose account is spent
 /// is stopped, its program is remembered as dry, and the review starts again on
 /// the next reviewer in the settings list, with no question to anyone.
@@ -1990,8 +2180,17 @@ pub fn switch_exhausted(
         )) else {
             continue;
         };
-        let Ok(Some(pane)) = crate::cmd::watch::pane_for(mux, &env.spawn, tab.trim()) else {
-            continue;
+        let pane = match crate::cmd::watch::pane_for(mux, &env.spawn, tab.trim()) {
+            Ok(Some(pane)) => pane,
+            // Only a host that answered without the tab says the reviewer is
+            // gone; one that failed to answer says nothing.
+            Ok(None) => {
+                if let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, true) {
+                    out.push(ended);
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         let (Ok(screen), Ok(agent_state)) = (
             mux.read(&pane, shprd_watch::screen::WINDOW_LINES),
@@ -2008,6 +2207,15 @@ pub fn switch_exhausted(
             .unwrap_or_default();
         let working = agent_state == shprd_mux::AgentState::Working;
         let Some(spent) = spent_pane(&patterns, &screen, working, now_ms) else {
+            // A reviewer that stopped without a verdict is not hung: it is
+            // finished, and a card says so at once.
+            if matches!(
+                agent_state,
+                shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
+            ) && let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, false)
+            {
+                out.push(ended);
+            }
             continue;
         };
         let already = state
@@ -2630,6 +2838,7 @@ project_dirs = []
             task,
             asks: &asks,
             proof_copies: &[],
+            withheld_images: &[],
             protected: &[],
         })
     }
@@ -2647,6 +2856,7 @@ project_dirs = []
             task: &task,
             asks: &[],
             proof_copies: &[],
+            withheld_images: &[],
             protected: &[],
         });
         assert!(
@@ -2667,6 +2877,7 @@ project_dirs = []
             task: &task,
             asks: &[],
             proof_copies: &[],
+            withheld_images: &[],
             protected: &["AGENTS.md".to_string()],
         });
         assert!(
@@ -3318,7 +3529,14 @@ project_dirs = []
                     installed: true,
                 },
                 Program {
-                    spec: fake_spec("codex", "openai"),
+                    // Its session record is readable, so its read-only mode can
+                    // hand in a verdict.
+                    spec: {
+                        let mut spec = fake_spec("codex", "openai");
+                        spec.transcript.format =
+                            Some(shprd_agents::spec::TranscriptFormat::PiJsonl);
+                        spec
+                    },
                     installed: true,
                 },
             ],
@@ -4334,7 +4552,15 @@ project_dirs = []
         let chosen = choose_reviewer(&role, "claude", Some("sonnet"), &programs, false)
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(chosen.agent, "codex");
-        assert!(chosen.card_note.is_none());
+        // No fallback ran: the only note is the passed-over read-only mode.
+        assert!(
+            chosen
+                .card_note
+                .as_deref()
+                .is_none_or(|note| note.contains("passed over") && !note.contains("instead")),
+            "{:?}",
+            chosen.card_note
+        );
         // Whenever a fallback reviews, the card says why.
         let mut role = role;
         role.agent = Some(Sourced::new("nosuch".to_owned(), Source::Legacy));
@@ -4626,5 +4852,158 @@ project_dirs = []
         commit_file(&repo, "elsewhere.txt");
         let (diff, _) = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
         assert!(diff.contains("elsewhere.txt"), "{diff}");
+    }
+
+    /// Writes a pi session record for the packet folder, aged past the settle
+    /// window, whose last message is the assistant's `text`.
+    fn pi_record_for(scratch: &Scratch, env: &mut ReviewEnv<'_>, text: &str) {
+        use shprd_agents::transcript::{Roots, cwd_slug};
+        env.spawn.transcript_roots = Roots::at(scratch.home.path());
+        let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
+        std::fs::create_dir_all(&packet).unwrap();
+        let slug = cwd_slug(shprd_agents::spec::TranscriptFormat::PiJsonl, &packet);
+        let dir = scratch.home.path().join(".pi/agent/sessions").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = serde_json::json!({
+            "type": "message",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}
+        });
+        let file = dir.join("2099-01-01_s1.jsonl");
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    fn pi_env<'a>(scratch: &Scratch, ctx: &'a Ctx) -> ReviewEnv<'a> {
+        scratch.review_env_with(
+            ctx,
+            Some("pi"),
+            vec![Program {
+                spec: shipped_spec("pi"),
+                installed: true,
+            }],
+        )
+    }
+
+    #[test]
+    fn a_read_only_pi_reviewers_last_message_becomes_a_recorded_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        let verdict = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n```";
+        pi_record_for(
+            &scratch,
+            &mut env,
+            &format!("Here is my review.\n{verdict}"),
+        );
+        // The reviewer's pane is still there but idle: the engine takes the verdict.
+        let out = reviewer_ended(&env, "T1", 1, "pi", false);
+        assert!(out.is_none(), "a verdict is not an ended review: {out:?}");
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json"))
+            .expect("findings.json is written and readable");
+        assert_eq!(findings[0].title, "t");
+        let marker = std::fs::read_to_string(packet.join("findings.collected")).unwrap();
+        assert!(
+            marker.contains("the engine wrote findings.json"),
+            "{marker}"
+        );
+    }
+
+    #[test]
+    fn a_pi_reviewer_that_said_no_verdict_has_ended_and_one_with_no_record_has_not() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        // Idle with no record at all: not started, left to the clock.
+        env.spawn.transcript_roots = shprd_agents::transcript::Roots::at(scratch.home.path());
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        // Its tab gone with no record: ended.
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "pi", true),
+            Some(shprd_core::review::ReviewSwitch::Ended { .. })
+        ));
+        // Idle after a message that holds no findings: ended, at once.
+        pi_record_for(&scratch, &mut env, "I looked at the diff; it seems fine.");
+        match reviewer_ended(&env, "T1", 1, "pi", false) {
+            Some(shprd_core::review::ReviewSwitch::Ended {
+                task,
+                attempt,
+                reviewer,
+                cut_off,
+            }) => {
+                assert_eq!((task.as_str(), attempt, reviewer.as_str()), ("T1", 1, "pi"));
+                assert!(!cut_off);
+            }
+            other => panic!("expected an ended review, got {other:?}"),
+        }
+        // A last message that stops inside its findings block is cut off.
+        pi_record_for(
+            &scratch,
+            &mut env,
+            "Verdict:\n```json\n{\"findings\": [{\"sev",
+        );
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "pi", false),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: true, .. })
+        ));
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn a_reviewer_whose_program_cannot_read_a_record_is_refused_a_read_only_mode() {
+        // pi reads its record, so its read-only mode may review.
+        let scratch = Scratch::new();
+        let programs = vec![Program {
+            spec: shipped_spec("pi"),
+            installed: true,
+        }];
+        let mut role = reviewer_role(Some("pi/Command Code/z-ai/glm-5.3-flash"));
+        role.perm = Some(Sourced::new("read-only".to_string(), Source::You));
+        let chosen = choose_reviewer(&role, "claude", Some("claude-opus-5-5"), &programs, true)
+            .expect("pi reviews");
+        assert_eq!(chosen.perm.as_deref(), Some("read-only"));
+        let _ = scratch;
+        // A program with no session reader never keeps one.
+        let mut blind = shipped_spec("pi");
+        blind.transcript.format = None;
+        let programs = vec![Program {
+            spec: blind,
+            installed: true,
+        }];
+        let chosen = choose_reviewer(&role, "claude", Some("claude-opus-5-5"), &programs, true)
+            .expect("pi still reviews");
+        assert_eq!(chosen.perm, None, "its read-only mode cannot hand in");
+        // The card says which mode was passed over and why.
+        let note = chosen.card_note.expect("a card note");
+        assert!(
+            note.contains("passed over") && note.contains("read-only"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn image_proof_goes_only_to_a_reviewer_whose_model_reads_images() {
+        let proofs = vec![
+            ".shprd/proof/ui.png".to_string(),
+            ".shprd/proof/run.txt".to_string(),
+        ];
+        assert_eq!(
+            withheld_images(&proofs, Some("z-ai/glm-5.3-flash")),
+            vec![".shprd/proof/ui.png".to_string()]
+        );
+        assert!(withheld_images(&proofs, Some("claude-opus-5-5")).is_empty());
+        assert!(withheld_images(&proofs, None).is_empty());
+        let text = withheld_section(&[".shprd/proof/ui.png".to_string()]);
+        assert!(
+            text.contains("cannot see") || text.contains("does not read images"),
+            "{text}"
+        );
     }
 }
