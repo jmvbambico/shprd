@@ -156,6 +156,8 @@ pub fn task_changes(repo: &Path, base: &str, branch: &str) -> Result<Vec<String>
     {
         return Ok(hit.clone());
     }
+    #[cfg(test)]
+    MISSES.with(|misses| misses.set(misses.get() + 1));
     let merge_base = crate::sync::attempt_base(&git, base, branch, false)?;
     let paths = changed_paths(repo, &merge_base, branch)?;
     // Two tree diffs replace a blob lookup per path and per ref: a path whose
@@ -186,6 +188,12 @@ pub fn task_changes(repo: &Path, base: &str, branch: &str) -> Result<Vec<String>
         memo.insert(key, out.clone());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many [`task_changes`] calls on this thread ran git rather than the memo.
+    static MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The memo key: repo, base name, branch tip, base tip, tracking tip.
@@ -361,5 +369,83 @@ mod secret_tests {
         ] {
             assert!(!looks_secret(path), "{path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{MISSES, task_changes};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn commit(dir: &Path, path: &str, body: &str) {
+        std::fs::write(dir.join(path), body).unwrap();
+        git(dir, &["add", "--", path]);
+        git(dir, &["commit", "-q", "-m", path]);
+    }
+
+    fn misses() -> u64 {
+        MISSES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_second_call_is_answered_by_the_memo_until_a_tip_moves() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.name", "shprd test"]);
+        git(dir, &["config", "user.email", "test@example.invalid"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        commit(dir, "seed.txt", "seed\n");
+        git(dir, &["checkout", "-q", "-b", "t1"]);
+        commit(dir, "a.txt", "a\n");
+
+        let start = misses();
+        let first = task_changes(dir, "main", "t1").unwrap();
+        assert_eq!(first, vec!["a.txt".to_string()]);
+        assert_eq!(misses(), start + 1, "the first call runs git");
+        assert_eq!(task_changes(dir, "main", "t1").unwrap(), first);
+        assert_eq!(misses(), start + 1, "the second is the memo's");
+
+        // The branch tip moves: the answer is worked out again.
+        commit(dir, "b.txt", "b\n");
+        let mut moved = task_changes(dir, "main", "t1").unwrap();
+        moved.sort();
+        assert_eq!(moved, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        assert_eq!(misses(), start + 2);
+
+        // The base tip moves (it lands `a.txt` as is): worked out again.
+        git(dir, &["checkout", "-q", "main"]);
+        commit(dir, "a.txt", "a\n");
+        assert_eq!(
+            task_changes(dir, "main", "t1").unwrap(),
+            vec!["b.txt".to_string()]
+        );
+        assert_eq!(misses(), start + 3);
+
+        // A tracking ref appears: part of the key, so worked out again.
+        git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+        assert_eq!(
+            task_changes(dir, "main", "t1").unwrap(),
+            vec!["b.txt".to_string()]
+        );
+        assert_eq!(misses(), start + 4);
+        assert_eq!(
+            task_changes(dir, "main", "t1").unwrap(),
+            vec!["b.txt".to_string()]
+        );
+        assert_eq!(misses(), start + 4);
     }
 }
