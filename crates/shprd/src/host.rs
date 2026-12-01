@@ -8,7 +8,10 @@
 //! the machine:
 //!
 //! - **Herdr desktop** when a Herdr window answers *and* a herdr-core answers for
-//!   the session this process is in;
+//!   the session this process is in, or when Herdr desktop is installed, its
+//!   window is silent (slow, erroring) and its core answers, with no herdr TUI
+//!   server running: workers are headless in the core, so a window that does not
+//!   answer must not send the run to a host that has none of them;
 //! - **the herdr TUI** otherwise, because it is what a person running shprd
 //!   inside herdr or tuios already has.
 //!
@@ -21,10 +24,12 @@
 //!
 //! Asking a herdr-core anything *starts* it when no core is running (M7ef §2.3),
 //! so the probe asks the **window** first with `herdr-app status`, which starts
-//! nothing, and asks the core only when a window answered — a desktop without a
-//! window has nobody to show a terminal to. The one exception is a person who
-//! named `host = "herdr-desktop"`: then the core is asked too, so the answer can
-//! say which half is missing.
+//! nothing. The core is then asked when a window answered, when the window
+//! failed for any reason on a machine that has `herdr-app` (a timeout, an error,
+//! a non-zero exit, output that is not JSON: the core and its headless workers
+//! may well be there), or when a person named `host = "herdr-desktop"`, so the
+//! answer can say which half is missing. A machine with no `herdr-app` at all is
+//! never asked under `auto`, so a TUI-only machine never starts a stray core.
 //!
 //! # Decisions this file makes
 //!
@@ -114,6 +119,9 @@ pub struct Probe {
     pub window: bool,
     /// Why the window did not answer, when it did not.
     pub window_problem: Option<String>,
+    /// Whether `herdr-app` is there to run, so a window that did not answer is
+    /// a silent window of an installed Herdr desktop rather than none at all.
+    pub window_installed: bool,
     /// Whether the `herdr` binary is on `PATH`.
     pub herdr: bool,
     /// Whether the `tuios` binary is on `PATH`.
@@ -128,6 +136,12 @@ impl Probe {
     /// to run them.
     pub fn desktop(&self) -> bool {
         self.window && self.core.is_some()
+    }
+
+    /// Whether Herdr desktop is installed and its core answers while its window
+    /// does not: the core still runs every headless worker.
+    pub fn headless_desktop(&self) -> bool {
+        !self.window && self.window_installed && self.core.is_some()
     }
 }
 
@@ -231,6 +245,25 @@ pub fn choose(setting: HostChoice, probe: Probe) -> Resolution {
                     setting,
                     kind: HostKind::HerdrDesktop,
                     why: format!("auto picked Herdr desktop: {}", desktop_why(&probe)),
+                    fell_back: false,
+                    running: true,
+                    probe,
+                }
+            } else if probe.headless_desktop() && !probe.herdr_running {
+                // The window is silent but the core answers, and no herdr TUI
+                // server is the person's other host: the workers are headless in
+                // this core, and the herdr TUI would list none of them.
+                Resolution {
+                    setting,
+                    kind: HostKind::HerdrDesktop,
+                    why: format!(
+                        "auto picked Herdr desktop: {}, though its window did not answer ({})",
+                        desktop_why(&probe),
+                        probe
+                            .window_problem
+                            .as_deref()
+                            .unwrap_or("`herdr-app status` did not answer")
+                    ),
                     fell_back: false,
                     running: true,
                     probe,
@@ -499,17 +532,26 @@ fn load_setting(home: &Path, repo: Option<&Path>) -> HostChoice {
 
 /// Ask the machine what it has.
 ///
-/// The window first, because `herdr-app status` starts nothing; the core only
-/// when a window answered or when a person named Herdr desktop in their
-/// settings, so a shprd verb on a TUI-only machine never starts a stray core.
+/// The window first, because `herdr-app status` starts nothing; then the core
+/// as [`should_ask_core`] says: unless a person named a TUI, a slow or failing
+/// window never stops the core being asked, so it cannot hide the headless
+/// workers.
 fn probe(setting: HostChoice) -> Probe {
     let window = window();
     // One `herdr-app status` answers both "is a window there" and "why not".
-    let status = window.status();
+    // A window that is only slow (a timeout, not a refusal) is asked once
+    // more: under load "late" must not read as "not there".
+    let mut status = window.status();
+    if matches!(status, Err(shprd_mux_hc::Error::Timeout { .. })) {
+        status = window.status();
+    }
     let attached = status.is_ok();
+    let installed = window_installed(window.binary());
+    let ask_core = should_ask_core(setting, &status, installed);
     let mut probe = Probe {
         window: attached,
         window_problem: status.err().map(|error| error.to_string()),
+        window_installed: installed,
         core: None,
         core_problem: None,
         herdr: on_path("herdr"),
@@ -517,13 +559,16 @@ fn probe(setting: HostChoice) -> Probe {
         herdr_running: on_path("herdr")
             && herdr_server_answers(shprd_mux_herdr::HerdrMux::new(), HERDR_PROBE_TIMEOUT),
     };
-    let ask_core = attached || setting == HostChoice::HerdrDesktop;
+    // A window that went silent (slow, erroring, exiting non-zero, printing
+    // something odd) still has a core, and workers are headless in it: the
+    // core is asked, or the run would pick the wrong host. Asking a core starts
+    // one, so a machine without `herdr-app` is not asked under `auto`.
     if ask_core {
         let endpoint = endpoint();
         // A core that does not answer in time is asked once more with a longer
         // wait: a busy machine answers late, and "late" must not read as "not
-        // there". This branch only runs when a window is attached or the desktop
-        // was named, so no ordinary resolve pays for the longer wait.
+        // there". Only a machine with Herdr desktop installed or named pays for
+        // it.
         match ask_core_with_retry(|timeout| {
             HcHost::core_version(&endpoint, timeout).map_err(probe_error)
         }) {
@@ -531,10 +576,46 @@ fn probe(setting: HostChoice) -> Probe {
             Err(error) => probe.core_problem = Some(error.message),
         }
     } else {
-        probe.core_problem =
-            Some("no Herdr window is attached, so herdr-core was not asked".to_string());
+        probe.core_problem = Some(if installed {
+            "the host setting names a TUI, so herdr-core was not asked".to_string()
+        } else {
+            "Herdr desktop is not installed and no window answered, so herdr-core was not asked"
+                .to_string()
+        });
     }
     probe
+}
+
+/// Whether the core is asked, given the setting, what `herdr-app status`
+/// answered, and whether `herdr-app` is installed at all.
+///
+/// A window that answered asks. A person who named Herdr desktop always asks.
+/// With the automatic setting, a window that failed for any reason (a timeout,
+/// an error, a non-zero exit, output that is not JSON) asks too when Herdr
+/// desktop is installed: the window is a different program from the core, and
+/// headless workers live in the core whatever the window is doing. Asking a
+/// core starts one, so a machine with no `herdr-app` is not asked under `auto`
+/// (a TUI-only machine never starts a stray core), and a person who named a TUI
+/// is not asked either, since that choice never reads the core.
+fn should_ask_core<T>(
+    setting: HostChoice,
+    status: &Result<T, shprd_mux_hc::Error>,
+    installed: bool,
+) -> bool {
+    match setting {
+        HostChoice::HerdrDesktop => true,
+        HostChoice::Auto => status.is_ok() || installed,
+        HostChoice::Herdr | HostChoice::Tuios => status.is_ok(),
+    }
+}
+
+/// Whether the window's binary is there to run: a path that names a file, or a
+/// bare name found on `PATH`.
+fn window_installed(binary: &Path) -> bool {
+    if binary.components().count() > 1 {
+        return binary.is_file();
+    }
+    on_path(&binary.to_string_lossy())
 }
 
 /// Ask for the core's version, and once more with a longer wait when the first
@@ -659,9 +740,13 @@ mod tests {
     fn nothing() -> Probe {
         Probe {
             core: None,
-            core_problem: Some("no Herdr window is attached, so herdr-core was not asked".into()),
+            core_problem: Some(
+                "Herdr desktop is not installed and no window answered, so herdr-core was not asked"
+                    .into(),
+            ),
             window: false,
             window_problem: Some("no Herdr window at /tmp/none: No such file or directory".into()),
+            window_installed: false,
             herdr: true,
             tuios: false,
             herdr_running: true,
@@ -675,6 +760,7 @@ mod tests {
             core_problem: None,
             window: true,
             window_problem: None,
+            window_installed: true,
             herdr: true,
             tuios: true,
             herdr_running: true,
@@ -761,6 +847,85 @@ mod tests {
         assert!(!answered, "a silent herdr is not a running one");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_core_is_asked_whenever_the_window_status_fails_for_any_reason() {
+        use super::should_ask_core;
+        use shprd_mux_hc::Error;
+        let failures = || {
+            [
+                // A plain error: `herdr-app status` exited non-zero.
+                Error::Window("`herdr-app status` exited 1: no window".into()),
+                // It printed something that is not JSON.
+                Error::Window("`herdr-app status` did not print JSON".into()),
+                Error::Output("odd answer".into()),
+                Error::Unreachable("gone".into()),
+                Error::Timeout {
+                    method: "status".into(),
+                    after: std::time::Duration::from_secs(5),
+                },
+            ]
+        };
+        for setting in [HostChoice::Auto, HostChoice::HerdrDesktop] {
+            assert!(should_ask_core::<()>(setting, &Ok(()), true));
+            for failure in failures() {
+                let status: Result<(), Error> = Err(failure);
+                assert!(
+                    should_ask_core(setting, &status, true),
+                    "{setting:?}: {status:?}"
+                );
+            }
+        }
+        // Asking a core starts one: a machine with no `herdr-app` is not asked
+        // under `auto`, but is when a person named Herdr desktop.
+        let missing: Result<(), Error> = Err(Error::Window("cannot start `herdr-app`".into()));
+        assert!(!should_ask_core(HostChoice::Auto, &missing, false));
+        assert!(should_ask_core(HostChoice::HerdrDesktop, &missing, false));
+        // A person who named a TUI never has the core read.
+        for setting in [HostChoice::Herdr, HostChoice::Tuios] {
+            assert!(should_ask_core::<()>(setting, &Ok(()), true));
+            for failure in failures() {
+                assert!(!should_ask_core::<()>(setting, &Err(failure), true));
+            }
+        }
+    }
+
+    /// The S3 case: the window is slow or failing, its core answers, and the
+    /// run must land on the core where its headless workers are, not on a
+    /// herdr TUI that lists none of them.
+    #[test]
+    fn auto_picks_the_desktop_when_the_window_fails_but_its_core_answers() {
+        let mut probe = desktop();
+        probe.window = false;
+        probe.window_problem = Some("`herdr-app status` exited 1".into());
+        probe.window_installed = true;
+        probe.herdr_running = false;
+        let chosen = choose(HostChoice::Auto, probe.clone());
+        assert_eq!(chosen.kind, HostKind::HerdrDesktop, "{}", chosen.why);
+        assert!(chosen.running);
+        assert!(chosen.why.contains("exited 1"), "{}", chosen.why);
+        // A herdr TUI server that is running stays the person's host.
+        probe.herdr_running = true;
+        assert_eq!(
+            choose(HostChoice::Auto, probe.clone()).kind,
+            HostKind::Herdr
+        );
+        // A core with no Herdr desktop installed is not a desktop.
+        probe.herdr_running = false;
+        probe.window_installed = false;
+        assert_eq!(choose(HostChoice::Auto, probe).kind, HostKind::Herdr);
+    }
+
+    #[test]
+    fn a_window_binary_is_installed_only_when_it_is_there() {
+        assert!(!super::window_installed(Path::new(
+            "/private/tmp/no-such-dir-shprd/herdr-app"
+        )));
+        assert!(!super::window_installed(Path::new(
+            "no-such-herdr-app-shprd-test"
+        )));
+        assert!(super::window_installed(Path::new("/bin/sh")));
     }
 
     #[test]

@@ -445,6 +445,25 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_terminal_is_done_whatever_status_it_last_reported() {
+        let mut fold = Fold::new();
+        fold.apply(Notice::Synced {
+            seq: 300,
+            terminals: vec![terminal("t23")],
+        });
+        let mut notices = recorded();
+        notices.sort_by_key(Notice::seq);
+        // status `working` (315) ... finished (334).
+        for notice in notices {
+            fold.apply(notice);
+        }
+        let state = fold.state();
+        let terminal = state.terminal("t23").unwrap();
+        assert!(!terminal.is_live());
+        assert_eq!(terminal.agent_state(), crate::model::AgentState::Done);
+    }
+
+    #[test]
     fn a_snapshot_replaces_the_set_and_asks_for_the_documents() {
         let mut fold = Fold::new();
         let update = fold.apply(snapshot(10, &["t1", "t2"]));
