@@ -42,6 +42,9 @@ fn unix_now() -> u64 {
 }
 
 /// How long the old service has to exit after it is asked to.
+/// How long one `hc` call of the restart may run before it is killed.
+const HC_TIMEOUT: Duration = Duration::from_secs(30);
+
 const STOP_WAIT: Duration = Duration::from_secs(20);
 
 /// Runs the pipeline for one repository and prints one line per pass.
@@ -535,29 +538,29 @@ impl Machine<'_> {
     }
 
     fn start_service_with(&self, hc: &str, path: &str) -> Result<(), String> {
-        let _ = Command::new(hc)
-            .args(["kill", SERVICE_TERMINAL])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let ran = Command::new(hc)
-            .args([
-                "run",
-                "--bg",
-                "--keep",
-                "--no-parent",
-                "--name",
-                SERVICE_TERMINAL,
-            ])
-            .arg("--cwd")
-            .arg(&self.args.state_dir)
-            .args(["--", "/usr/bin/env"])
-            .arg(format!("PATH={path}"))
-            .arg(&self.args.install_path)
-            .arg("serve")
-            .stdin(Stdio::null())
-            .output();
+        // Both hc calls carry a deadline: a Herdr window that stopped answering
+        // must not hold the helper (and the machine-wide update lock) for ever.
+        // A timed-out `run` is an error, so the detached start below takes over.
+        let _ = shprd_core::spawn::output_timeout(
+            Command::new(hc).args(["kill", SERVICE_TERMINAL]),
+            HC_TIMEOUT,
+        );
+        let mut run = Command::new(hc);
+        run.args([
+            "run",
+            "--bg",
+            "--keep",
+            "--no-parent",
+            "--name",
+            SERVICE_TERMINAL,
+        ])
+        .arg("--cwd")
+        .arg(&self.args.state_dir)
+        .args(["--", "/usr/bin/env"])
+        .arg(format!("PATH={path}"))
+        .arg(&self.args.install_path)
+        .arg("serve");
+        let ran = shprd_core::spawn::output_timeout(&mut run, HC_TIMEOUT);
         match ran {
             Ok(output) if output.status.success() => Ok(()),
             other => {
