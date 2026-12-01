@@ -21,6 +21,59 @@ pub struct FileStat {
     pub binary: bool,
 }
 
+/// Whether the commits after `reviewed` up to `head` are only merges of `base`
+/// that brought in nothing of the task's own.
+///
+/// That holds when `reviewed` is an ancestor of `head`, every commit on the
+/// first-parent line from `reviewed` to `head` is a merge, and the task's diff
+/// against `base` (`base...reviewed` and `base...head`) is the same patch at both
+/// commits, ignoring line numbers and blob ids (which a merge of `base` shifts).
+/// A review of `reviewed` then says the same thing about `head`.
+///
+/// # Errors
+///
+/// Fails when git cannot read one of the commits.
+pub fn only_base_merged_since(
+    repo: &Path,
+    base: &str,
+    reviewed: &str,
+    head: &str,
+) -> Result<bool, GitError> {
+    let git = Git::new(repo);
+    if reviewed == head {
+        return Ok(true);
+    }
+    if git.run(&["merge-base", "--is-ancestor", reviewed, head]).is_err() {
+        return Ok(false);
+    }
+    let range = format!("{reviewed}..{head}");
+    let plain = git.run(&["rev-list", "--first-parent", "--no-merges", &range])?;
+    if !plain.trim().is_empty() {
+        return Ok(false);
+    }
+    let own = |rev: &str| -> Result<String, GitError> {
+        let diff = git.run(&["diff", "--no-ext-diff", "--no-color", &format!("{base}...{rev}")])?;
+        Ok(normalize_patch(&diff))
+    };
+    Ok(own(reviewed)? == own(head)?)
+}
+
+/// A patch with its blob ids and hunk line numbers removed, so two patches of
+/// the same change at different places compare equal.
+fn normalize_patch(diff: &str) -> String {
+    diff.lines()
+        .filter(|line| !line.starts_with("index "))
+        .map(|line| match line.strip_prefix("@@") {
+            Some(rest) => match rest.split_once("@@") {
+                Some((_, tail)) => format!("@@{tail}"),
+                None => line.to_string(),
+            },
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The protected paths `branch` really changes against `base` that the task's
 /// `declared` paths do not name (see [`shprd_core::gate::protected_undeclared`]).
 ///
