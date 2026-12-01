@@ -680,6 +680,11 @@ pub enum EventKind {
         task: TaskId,
         /// Attempt number.
         attempt: u32,
+        /// The settings that turned review off (for example
+        /// `tasks.review_rounds = 0` or `no reviewer configured`). Empty in a
+        /// line an older engine wrote.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        settings: String,
     },
     /// An agent was put on cooldown (rate limit, quota, auth).
     Dry {
@@ -1237,6 +1242,7 @@ mod tests {
             EventKind::ReviewSkipped {
                 task: "M1.1".to_string(),
                 attempt: 1,
+                settings: String::new(),
             },
             EventKind::ReviewRequested {
                 task: "M1.1".to_string(),

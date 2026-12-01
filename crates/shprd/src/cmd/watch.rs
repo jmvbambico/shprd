@@ -1695,6 +1695,7 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 10;
 /// watchdog up for as long as the run lasts, and `--once` is how a caller asks
 /// for a single pass.
 pub fn run_verb(ctx: &Ctx, args: &WatchArgs, home: Option<&Path>) -> Result<(), CliError> {
+    crate::cmd::drive_guard::check(ctx, &crate::ctx::resolve_home(home)?, "watch")?;
     // The claim comes first, before the watchdog reads anything: a duplicate
     // must do nothing but step aside, and a second reading of the run's state
     // is already a second watchdog's work.

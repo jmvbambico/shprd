@@ -66,6 +66,10 @@ const LOG_ENV: &str = "SHPRD_LOG";
 /// a start from the window's own launch names none and waits to be told.
 pub fn run(ctx: &Ctx, args: &ServeArgs, home: Option<&Path>, named: bool) -> Result<(), CliError> {
     let home = resolve_home(home)?;
+    // A start that names a repository must be allowed to drive it.
+    if named {
+        crate::cmd::drive_guard::check(ctx, &home, "serve")?;
+    }
     install_subscriber();
     // The host is resolved once, here, and passed down: every pass, every spawn
     // and every close of this service drives the same adapter, so a run cannot

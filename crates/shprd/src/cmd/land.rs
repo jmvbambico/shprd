@@ -1276,6 +1276,7 @@ mod tests {
             EventKind::ReviewSkipped {
                 task: "T1".to_string(),
                 attempt: 1,
+                settings: String::new(),
             },
         ));
         log.push(integrated(6, "T1"));

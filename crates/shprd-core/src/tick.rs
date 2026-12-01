@@ -2127,6 +2127,7 @@ mod tests {
             EventKind::ReviewSkipped {
                 task: "A".to_string(),
                 attempt: 1,
+                settings: String::new(),
             },
         ));
         let state = folded(&log);

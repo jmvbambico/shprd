@@ -8,6 +8,7 @@ pub mod confirm;
 pub mod dagr;
 pub mod deliver;
 pub mod doctor;
+pub mod drive_guard;
 pub mod drop;
 pub mod folder_trust;
 pub mod fullgate;

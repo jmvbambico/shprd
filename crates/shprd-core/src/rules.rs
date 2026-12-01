@@ -923,7 +923,7 @@ fn check_with(
         EventKind::TaskReopened { task, attempt } => {
             check_task_reopened(state, actor, task, *attempt, provenance)
         }
-        EventKind::ReviewSkipped { task, attempt } => {
+        EventKind::ReviewSkipped { task, attempt, .. } => {
             check_review_skipped(state, actor, task, *attempt, provenance)
         }
         EventKind::ScopeWidened { task, .. } => check_scope_widened(state, task, provenance),
@@ -5266,6 +5266,7 @@ mod tests {
             EventKind::ReviewSkipped {
                 task: id.to_string(),
                 attempt,
+                settings: String::new(),
             },
         );
         event.actor = actor;
