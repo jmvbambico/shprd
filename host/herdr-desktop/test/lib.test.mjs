@@ -402,17 +402,19 @@ test("a read that runs out of time is no answer, and a strict read says so", asy
     },
   );
 
-  // A write is not bounded by the client at all: the person pressed a button,
-  // so it waits for whatever the service says.
-  const before = bounds.length;
-  let settled = false;
-  const write = client.action({ kind: "task.status", task: "T1", msg: "x" }).then(() => {
-    settled = true;
-  });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(settled, false, "the write is still waiting, as it must be");
-  assert.equal(bounds.length, before, "and it was never handed to the wait");
-  void write;
+  // A write is bounded too (D3), at WRITE_WAIT: a POST nothing answers is a no-answer
+  // that says the outcome is unknown, so the control that sent it is free again.
+  bounds.length = 0;
+  await assert.rejects(
+    () => client.action({ kind: "task.status", task: "T1", msg: "x" }),
+    (err) => {
+      assert.equal(err.code, "no-answer");
+      assert.match(err.message, /check the row before pressing again/);
+      return true;
+    },
+  );
+  const wrote = bounds.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(wrote >= 5990 && wrote <= 6010, `a write asks for WRITE_WAIT, asked ${wrote}`);
 });
 
 test("the long poll names the sequence and the wait it wants", async () => {
