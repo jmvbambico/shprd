@@ -1187,6 +1187,7 @@ fn malformed_action(kind: &str, detail: &str) -> String {
 async fn action(
     State(state): State<AppState>,
     Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Json<ActionReply>, ApiReject> {
     let value: Value = serde_json::from_slice(&body)
@@ -1212,6 +1213,30 @@ async fn action(
     // local, and the researched design says so (M7d §4.4 rule 6).
     if action.is_destructive() {
         state.remote.require_fresh(&door).map_err(login::reject)?;
+    }
+
+    // The bearer token is readable by any process of the person's user, agents
+    // included, so on its own it must not land or override a task as the
+    // person (S34). When a web password is set, accept and override over the
+    // token door also carry it, in `X-Shprd-Password`: a second factor the
+    // agents do not hold. Sessions already proved it through the fresh rule.
+    if matches!(
+        action,
+        Action::TaskAccept { .. } | Action::TaskOverride { .. }
+    ) && matches!(door, shprd_remote::Door::Token)
+    {
+        let set = state.remote.password().is_set().unwrap_or(true);
+        if set {
+            let given = headers
+                .get("x-shprd-password")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let ok =
+                !given.is_empty() && state.remote.password().verify(given).await.unwrap_or(false);
+            if !ok {
+                return Err(ApiReject::reauth());
+            }
+        }
     }
 
     // The context borrows the service, and the work runs on a blocking thread,
