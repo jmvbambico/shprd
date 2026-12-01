@@ -274,6 +274,12 @@ struct Seen {
     /// is proof of life.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_activity_ms: Option<u64>,
+    /// The newest activity ever counted for the task, the host's live sightings
+    /// included. A pass that lost the live set (a host error, a reconnect) must
+    /// not make a long quiet-looking test read as stalled, so quiet is counted
+    /// from this and not only from the log.
+    #[serde(default)]
+    activity_ms: u64,
 }
 
 impl Seen {
@@ -302,6 +308,7 @@ impl Seen {
             stop_seen: None,
             stop_since_ms: None,
             stop_activity_ms: None,
+            activity_ms: reading.last_activity_ms,
         }
     }
 }
@@ -486,7 +493,14 @@ impl News {
     /// started and then needed the person is one line, not two; a backup's line
     /// stands apart, because a handover is its own event either way.
     pub fn observe(&mut self, now_ms: u64, snapshot: &Snapshot) {
-        for (task, reading) in snapshot {
+        for (task, raw) in snapshot {
+            // Quiet counts from the newest of the log's activity and the last
+            // time the host said the agent was there.
+            let mut counted = raw.clone();
+            if let Some(seen) = self.seen.get(task) {
+                counted.last_activity_ms = counted.last_activity_ms.max(seen.activity_ms);
+            }
+            let reading = &counted;
             let stall = stall_of(reading, now_ms);
             let Some(prev) = self.seen.get(task).cloned() else {
                 self.seen
@@ -660,13 +674,24 @@ impl News {
     /// so the lines of one moment go together (Shepherdr's `news_pass()`).
     pub fn settled(&mut self, now_ms: u64, settle_ms: u64, current: &Snapshot) -> Vec<Batch> {
         let mut contradicted: Vec<String> = Vec::new();
+        let mut stalls_dropped: Vec<String> = Vec::new();
         self.outbox.retain(|item| {
             let holds = item.holds_against(current, now_ms);
+            if !holds && matches!(item.holds, Holds::Stalled(_)) {
+                stalls_dropped.push(item.task.clone());
+            }
             if !holds && matches!(item.holds, Holds::Stopped(_) | Holds::StopQuestion { .. }) {
                 contradicted.push(item.task.clone());
             }
             holds && now_ms.saturating_sub(item.at_ms) < KEEP_MS
         });
+        for task in stalls_dropped {
+            // A stall line dropped unsent was never told, so its mark must not
+            // stick: a real stall after a false one is news again.
+            if let Some(seen) = self.seen.get_mut(&task) {
+                seen.stall = None;
+            }
+        }
         for task in contradicted {
             // The stop line is gone, so the task must be looked at afresh: a
             // later real stop is news again.
@@ -1303,6 +1328,50 @@ mod tests {
                 "the same quiet spell was told again"
             );
         }
+    }
+
+    /// A pass that lost the host's live word does not turn a long quiet-looking
+    /// test into a stall: quiet counts from the last live sighting.
+    #[test]
+    fn a_pass_without_the_live_word_does_not_make_a_live_worker_stalled() {
+        let mut live = reading("repo", DerivedStatus::Working);
+        live.last_activity_ms = NOW; // the host said: here, now
+        let mut news = after_first_look(snapshot(vec![("T1", live)]));
+        // 25 minutes later the live set was lost for one pass; the log's last
+        // event is the old one.
+        let mut lost = reading("repo", DerivedStatus::Working);
+        lost.last_activity_ms = NOW - 5 * 60_000;
+        let current = snapshot(vec![("T1", lost)]);
+        let at = NOW + 15 * 60_000;
+        news.observe(at, &current);
+        assert!(settled_at(&mut news, at + 20_000, &current).is_empty());
+    }
+
+    /// A stall line dropped unsent leaves no mark behind: a real stall of the
+    /// same quiet spell is still told.
+    #[test]
+    fn a_stall_dropped_unsent_is_told_when_it_turns_real() {
+        let mut stalled = reading("repo", DerivedStatus::Working);
+        stalled.last_activity_ms = NOW - QUIET_MS - 60_000;
+        let stalled_now = snapshot(vec![("T1", stalled.clone())]);
+        let mut news = after_first_look(snapshot(vec![(
+            "T1",
+            reading("repo", DerivedStatus::Working),
+        )]));
+        news.observe(NOW + 1_000, &stalled_now);
+        // The agent is seen live: the line is dropped unsent.
+        let mut alive = reading("repo", DerivedStatus::Working);
+        alive.last_activity_ms = NOW + 10_000;
+        let alive_now = snapshot(vec![("T1", alive)]);
+        assert!(settled_at(&mut news, NOW + 20_000, &alive_now).is_empty());
+        // It then really stalls: the log's old activity is all there is, and
+        // the host's last sighting is old too.
+        let mut dead = stalled;
+        dead.last_activity_ms = NOW + 10_000;
+        let later = NOW + 10_000 + QUIET_MS + 60_000;
+        let dead_now = snapshot(vec![("T1", dead)]);
+        news.observe(later, &dead_now);
+        assert_eq!(settled_at(&mut news, later + 20_000, &dead_now).len(), 1);
     }
 
     /// A review that fails and leaves the task needing the person is one line,
