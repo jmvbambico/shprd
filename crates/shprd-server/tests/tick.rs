@@ -38,8 +38,24 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A repository holding `events` as its run log.
+    /// A repository holding `events` as its run log, with the run's branches
+    /// seeded in git (all at one commit).
+    ///
+    /// The protected-path check reads git, and holds a landing it cannot read.
     fn new(events: Vec<Event>) -> Fixture {
+        let fixture = Fixture::plain(events);
+        let repo = &fixture.repo;
+        git_in(repo, &["init", "-b", "main"]);
+        git_in(repo, &["commit", "--allow-empty", "-m", "start"]);
+        for branch in ["integration/m8", "shprd/r1/A", "shprd/r1/B", "shprd/r1/T1"] {
+            git_in(repo, &["branch", branch]);
+        }
+        fixture
+    }
+
+    /// A repository holding `events` as its run log and no git history, for a
+    /// test that builds its own.
+    fn plain(events: Vec<Event>) -> Fixture {
         let temp = TempDir::new().expect("temp dir");
         let repo = temp.path().join("repo");
         let home = temp.path().join("home");
@@ -1078,7 +1094,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
     // Bug 2 of the M9 gate: a review that failed with a round left must send the
     // task back by itself, with the reviewer's findings in the new brief, and
     // the attempt after it lands under `auto` with no hand work at all.
-    let fixture = Fixture::new(vec![started(), added(2, "A")]);
+    let fixture = Fixture::plain(vec![started(), added(2, "A")]);
     // A repository a landing can merge into: no remote, so the run's own
     // integration worktree is where `auto` lands.
     git_in(&fixture.repo, &["init", "-b", "main"]);
@@ -1396,7 +1412,7 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
 
 #[test]
 fn the_idle_sweep_leaves_the_integration_branch_alone_while_a_landing_holds_the_lock() {
-    let fixture = Fixture::new(vec![started(), added(2, "A")]);
+    let fixture = Fixture::plain(vec![started(), added(2, "A")]);
     git_in(&fixture.repo, &["init", "-b", "main"]);
     std::fs::write(fixture.repo.join("seed.txt"), "the seed\n").expect("write the seed");
     git_in(&fixture.repo, &["add", "seed.txt"]);
@@ -3185,7 +3201,7 @@ fn a_hand_in_that_clashes_goes_back_before_its_review_and_spends_no_round() {
     // since deleted. The pass finds that before it starts a reviewer: A gets
     // the landing's failed integrate gate, no reviewer runs, and the next pass
     // redoes it without counting a review round.
-    let fixture = Fixture::new(vec![started()]);
+    let fixture = Fixture::plain(vec![started()]);
     let [(tree_a, _), _] = clashing_and_clean(&fixture);
     git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
     for event in [
@@ -3307,8 +3323,10 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
     // gate the planner sends back on (with the file named), the stale pull
     // request is closed, and an approved task that merges cleanly lands in the
     // very same pass: one task's failed landing never starves another's.
-    let fixture = Fixture::new(vec![started()]);
+    let fixture = Fixture::plain(vec![started()]);
     let [(tree_a, head_a), (tree_b, head_b)] = clashing_and_clean(&fixture);
+    // The integration branch the protected-path check diffs against.
+    git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
     let mut log = Vec::new();
     log.extend(ready_task(
         2,
@@ -3688,7 +3706,7 @@ fn a_protected_path_declared_in_scope_is_held_for_accept_then_lands_once_approve
     {
         scope.push("AGENTS.md".to_string());
     }
-    let fixture = Fixture::new(log);
+    let fixture = Fixture::plain(log);
     // The worker runs in the fixture's own repo: put the git history there.
     let fixture = {
         let target = fixture.repo.clone();
