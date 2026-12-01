@@ -625,6 +625,13 @@ impl News {
                     now.stop_activity_ms = Some(activity);
                 }
             }
+            // The saved baseline only moves forward: `reading` is counted with
+            // this pass's sighting folded in when the host saw the agent, so
+            // every sighting advances it, not only the first.
+            now.activity_ms = prev.activity_ms.max(reading.last_activity_ms);
+            if raw.live {
+                now.activity_ms = now.activity_ms.max(now_ms);
+            }
             self.seen.insert(task.clone(), now);
         }
         // A task the pass no longer has is forgotten: the run dropped it, or it
