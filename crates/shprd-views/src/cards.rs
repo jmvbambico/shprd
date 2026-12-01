@@ -820,6 +820,8 @@ mod tests {
                 rule: String::from(shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE),
                 reason: String::from("the failure is cosmetic"),
                 seq: 6,
+                attempt: None,
+                gate: None,
             },
         );
         assert!(card(&state, &escalation).is_none());

@@ -130,6 +130,8 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
                 task,
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason,
+                attempt: None,
+                gate: None,
             };
             commit(ctx, kind)
         }
@@ -765,6 +767,8 @@ fn proposal_of(
             task: task.to_string(),
             rule: subject.to_string(),
             reason,
+            attempt: None,
+            gate: None,
         },
         "readmit" => EventKind::Available {
             agent: subject.to_string(),

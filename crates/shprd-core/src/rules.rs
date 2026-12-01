@@ -14,7 +14,10 @@ use crate::event::{
 };
 use crate::gate::REVIEW_GATE;
 use crate::scope::{self, ScopeError};
-use crate::state::{AgentInfo, ResourceStatus, ReviewRequest, RunState, Task, TaskStatus};
+use crate::state::{
+    AgentInfo, GateResult, OverrideRecord, ResourceStatus, ReviewRequest, RunState, Task,
+    TaskStatus,
+};
 
 /// Why an event was refused.
 #[derive(Debug, Error)]
@@ -942,9 +945,9 @@ fn check_with(
                 Err(RuleError::UnknownNeed { seq: *need })
             }
         }
-        EventKind::Override { task, rule, reason } => {
-            check_override(state, actor, task, rule, reason, provenance)
-        }
+        EventKind::Override {
+            task, rule, reason, ..
+        } => check_override(state, actor, task, rule, reason, provenance),
         EventKind::Resource {
             action,
             kind,
@@ -1863,15 +1866,32 @@ fn check_review_requested(
 /// land. A failed task is `Failed` rather than `Passed`, so the acceptance is
 /// also what lets a landing look at the work at all.
 pub fn accepted_after_failure(task: &Task) -> bool {
-    let Some(failed) = task
-        .latest_attempt()
-        .and_then(|attempt| attempt.gates.iter().rfind(|gate| !gate.passed))
-    else {
+    let Some(attempt) = task.latest_attempt() else {
+        return false;
+    };
+    let Some(failed) = attempt.gates.iter().rfind(|gate| !gate.passed) else {
         return false;
     };
     task.overrides
         .iter()
-        .any(|record| record.rule == INTEGRATE_AFTER_FAILED_GATE && record.seq > failed.seq)
+        .any(|record| override_answers(record, attempt.n, failed))
+}
+
+/// Whether `record` accepts the failure of gate `failed` on attempt `attempt`.
+///
+/// It is an `integrate_after_failed_gate` override recorded after that failure
+/// (a failure after the decision was never decided on), and, where it names the
+/// attempt and the gate the person was asked about (a `review-out-<n>` card's
+/// answer does), those are this attempt and this gate: a card about an earlier
+/// attempt answered after a later attempt failed accepts nothing.
+fn override_answers(record: &OverrideRecord, attempt: u32, failed: &GateResult) -> bool {
+    record.rule == INTEGRATE_AFTER_FAILED_GATE
+        && record.seq > failed.seq
+        && record.attempt.is_none_or(|n| n == attempt)
+        && record
+            .gate
+            .as_deref()
+            .is_none_or(|gate| gate == failed.gate)
 }
 
 /// Rules for integrating a passed task: a failed gate needs a later override.
@@ -1884,18 +1904,16 @@ fn check_integrated(state: &RunState, task: &str, provenance: Provenance) -> Res
             found: found.status,
         });
     }
-    let failed = match found.attempts.last() {
-        Some(current) => current.gates.iter().rfind(|gate| !gate.passed),
-        None => None,
+    let Some(current) = found.attempts.last() else {
+        return Ok(());
     };
-    let failed = match failed {
-        Some(gate) => gate,
-        None => return Ok(()),
+    let Some(failed) = current.gates.iter().rfind(|gate| !gate.passed) else {
+        return Ok(());
     };
     let overridden = found
         .overrides
         .iter()
-        .any(|record| record.rule == INTEGRATE_AFTER_FAILED_GATE && record.seq > failed.seq);
+        .any(|record| override_answers(record, current.n, failed));
     if overridden {
         Ok(())
     } else {
@@ -2076,6 +2094,16 @@ pub fn may_land(task: &Task, head: &str) -> Result<(), RuleError> {
             attempt: attempt.n,
         }),
     }
+}
+
+/// Whether [`may_land`] refuses `task` at `tip` because the tip is not the
+/// commit its review saw (or the review does not say which commit it saw),
+/// rather than for a reason that has nothing to do with the tip.
+pub fn moved_after_review(task: &Task, tip: &str) -> bool {
+    matches!(
+        may_land(task, tip),
+        Err(RuleError::MovedAfterReview { .. } | RuleError::ReviewedHeadUnknown { .. })
+    )
 }
 
 /// Whether a person's approval of `task` names `head`, the commit a landing
@@ -2472,6 +2500,8 @@ mod tests {
                 task: id.to_string(),
                 rule: rule.to_string(),
                 reason: "shipping anyway".to_string(),
+                attempt: None,
+                gate: None,
             },
         );
         event.actor = Actor::Human;
@@ -3571,6 +3601,8 @@ mod tests {
             task: task.to_string(),
             rule: rule.to_string(),
             reason: "shipping anyway".to_string(),
+            attempt: None,
+            gate: None,
         }
     }
 
@@ -3621,6 +3653,8 @@ mod tests {
             task: "a".to_string(),
             rule: "accept_outside_scope".to_string(),
             reason: "paths=src/b/y.rs; why".to_string(),
+            attempt: None,
+            gate: None,
         };
         assert!(matches!(
             check_as(&passed_task(), &Actor::Human, &kind, 6_000),
@@ -4978,6 +5012,8 @@ mod tests {
                 task: "a".to_string(),
                 rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: "the reviewer was wrong about the batch".to_string(),
+                attempt: None,
+                gate: None,
             },
         ));
         let state = folded(&log);
@@ -4994,6 +5030,8 @@ mod tests {
                 task: "a".to_string(),
                 rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: "an older word".to_string(),
+                attempt: None,
+                gate: None,
             },
         ));
         early.push(ev(

@@ -291,6 +291,10 @@ pub(crate) struct LandWaits {
     /// the real diff touches a protected path the task did not declare, or its
     /// branch has commits after its review.
     pub person: std::collections::BTreeSet<String>,
+    /// Tasks that must not land at their branch tip (it is past the commit the
+    /// review saw, or unreadable), with the reason: the planner holds them and
+    /// raises a card, so they are the person's, but an Accept would be refused.
+    pub held: BTreeMap<String, String>,
     /// Tasks whose approval names their branch tip and may land there
     /// ([`shprd_core::tick::approval_matches`]): what the task card's
     /// `approved` flag says.
@@ -324,12 +328,10 @@ pub(crate) fn land_waits(
     // list and branch tips, so the board cannot disagree with the land step.
     let facts = last_facts(state).unwrap_or_else(|| {
         // No pass has run yet in this process (a restart): read the same inputs
-        // once from the repository, as a pass would. Nothing is remembered from
-        // before the restart, and no tip is assumed.
-        let local = shprd_git::git::Git::new(repo)
-            .run(&["remote"])
-            .map(|remotes| remotes.trim().is_empty())
-            .unwrap_or(true);
+        // once from the repository, as a pass would (the worker decides `local`
+        // with this same function). Nothing is remembered from before the
+        // restart, and no tip is assumed.
+        let local = shprd_git::land::lands_locally(&shprd_git::git::Git::new(repo));
         let protected = state
             .tasks
             .values()
@@ -359,10 +361,21 @@ pub(crate) fn land_waits(
             waits.approved.insert(task.id.clone());
         }
         // A task whose tip is past its review never lands by itself: the planner
-        // holds it and raises its card, so it is the person's, never Landing.
-        if facts.moved.contains(&task.id)
-            || shprd_core::tick::awaits_person_from(&config, state, &facts, task)
-        {
+        // holds it and raises its card, so it is the person's, never Landing,
+        // and the reason is what its Accept would be refused with.
+        if facts.held_at_tip(task) {
+            let reason = facts
+                .tip(&task.id)
+                .and_then(|tip| shprd_core::rules::may_land(task, tip).err())
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}'s branch tip cannot be read, so it does not land until it reads and matches the reviewed commit",
+                        task.id
+                    )
+                });
+            waits.held.insert(task.id.clone(), reason);
+        } else if shprd_core::tick::awaits_person_from(&config, state, &facts, task) {
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
@@ -382,11 +395,21 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
         // The card's `approved` is the land step's own reading of the approval,
         // at the tip the land sort just read.
         if let Some(pr) = task.pr.as_mut()
-            && (waits.person.contains(&task.id) || waits.engine.contains(&task.id))
+            && (waits.person.contains(&task.id)
+                || waits.engine.contains(&task.id)
+                || waits.held.contains_key(&task.id))
         {
             pr.approved = waits.approved.contains(&task.id);
         }
         if task.derived.status != DerivedStatusDto::Ready {
+            continue;
+        }
+        if let Some(reason) = waits.held.get(&task.id) {
+            // The person's to act on (send it back or drop it), with no Accept
+            // to press: the reason says why.
+            task.derived.for_you = true;
+            task.awaits_accept = false;
+            task.accept_blocked = Some(reason.clone());
             continue;
         }
         if waits.engine.contains(&task.id) {
@@ -860,6 +883,8 @@ mod tests {
                 task: "T1".to_string(),
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: "take it as it is".to_string(),
+                attempt: None,
+                gate: None,
             },
         });
         let run = RunState::fold(&events).expect("folds");

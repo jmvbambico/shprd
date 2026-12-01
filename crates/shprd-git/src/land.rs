@@ -791,6 +791,16 @@ pub fn gh_authed(dir: &Path, host: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Whether a landing in `git`'s repository goes to the run's integration branch
+/// locally rather than through a forge's pull request.
+///
+/// It does when no remote is at GitHub or at a host `gh` is signed in for
+/// ([`forge_expected`], [`uses_forge`]). The service's land step and the board
+/// both ask this, so they judge a task by the same branch.
+pub fn lands_locally(git: &Git) -> bool {
+    !(forge_expected(git) || uses_forge(git, |host| gh_authed(git.dir(), host)))
+}
+
 /// Whether landing in `git`'s repository goes through a forge's pull request.
 ///
 /// Only a remote at a host `authed` says a forge client can drive counts:

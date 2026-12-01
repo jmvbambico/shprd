@@ -1304,10 +1304,18 @@ async fn after_a_restart_accept_refuses_a_tip_past_its_review_and_writes_nothing
             .any(|event| matches!(&event.kind, EventKind::TaskApproved { .. })),
         "nothing was written"
     );
-    // The board agrees: the task is the person's (held), and not approved.
+    // The board agrees: the task is the person's (held), with no Accept to
+    // press, and says why.
     let state = fixture.send(Method::GET, "/api/state", None).await;
     let task = task_in(&state, "T1");
-    assert_eq!(task["awaits_accept"], json!(true), "{task}");
+    assert_eq!(task["derived"]["for_you"], json!(true), "{task}");
+    assert_eq!(task["awaits_accept"], json!(false), "{task}");
+    assert!(
+        task["accept_blocked"]
+            .as_str()
+            .is_some_and(|why| why.contains("commits after its review")),
+        "{task}"
+    );
 
     // Back at the reviewed commit, the same fresh service takes the Accept.
     git(&root, &["reset", "-q", "--hard", "HEAD~1"]);

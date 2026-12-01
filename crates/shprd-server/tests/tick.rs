@@ -3658,6 +3658,20 @@ fn checks_policy_with_a_failed_check_sends_the_task_back_naming_the_check() {
         .filter(|note| note.task.as_deref() == Some("A") && note.body.contains("test (ubuntu)"))
         .collect();
     assert_eq!(news.len(), 1, "{:?}", state.escalations);
+    // The pull request the pass closed is no longer read as open (audit S38).
+    assert!(
+        forge.calls().iter().any(|c| c.starts_with("close 1")),
+        "{:?}",
+        forge.calls()
+    );
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::TaskPrClosed { task, number: 1 } if task == "A"
+        )),
+        "the close is on the log"
+    );
+    assert!(task.pr.is_none(), "{:?}", task.pr);
 
     // The next pass sends the task back at once: a new attempt is started.
     let calls = Arc::new(Mutex::new(Vec::new()));

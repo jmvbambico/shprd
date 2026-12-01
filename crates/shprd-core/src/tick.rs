@@ -174,6 +174,19 @@ impl Facts {
         self.tips.get(task).map(String::as_str)
     }
 
+    /// Whether `task` must not land at its branch tip as this pass read it: the
+    /// tip is past the commit its review saw ([`rules::moved_after_review`]),
+    /// or it could not be read ([`Facts::moved`]).
+    ///
+    /// The planner and the board both ask this, so a task the land step would
+    /// refuse is held by both, whatever head its pull request shows.
+    pub fn held_at_tip(&self, task: &Task) -> bool {
+        self.moved.contains(&task.id)
+            || self
+                .tip(&task.id)
+                .is_some_and(|tip| rules::moved_after_review(task, tip))
+    }
+
     /// The pull request facts for `task`, if the forge could be asked.
     pub fn pr(&self, task: &str) -> Option<&PrFacts> {
         self.prs.get(task)
@@ -494,6 +507,9 @@ fn step_for(
     // moving the task. The fold clears this when a new attempt starts, so only
     // that attempt is held back.
     let nothing_to_merge = task.nothing_to_merge.is_some();
+    // The tip is past the commit the review saw (or unreadable): the land step
+    // would refuse it, so it is never planned.
+    let held = facts.held_at_tip(task);
     // Not while its agent has taken the work up again: a landing judges the
     // commit the branch is at, and an agent that is writing produces another.
     // A task that passed review at the commit it handed in is finished: a pane
@@ -501,10 +517,10 @@ fn step_for(
     // and must not hold the land. Only a worker that took the work up again — a
     // new commit (`moved`) or a new report, which leaves `Passed` — does.
     let finished = (task.status == TaskStatus::Passed || rules::accepted_after_failure(task))
-        && !facts.moved.contains(&task.id)
+        && !held
         && rules::ready_to_land(task).is_ok();
     let busy = matches!(phase, Phase::Merging)
-        || facts.moved.contains(&task.id)
+        || held
         || (!finished && (facts.is_live(&task.id) || matches!(phase, Phase::Working)));
     // A task already landed is never landed again, whatever its approvals or
     // overrides: `ready_to_land` accepts an accepted failure at any status.
@@ -514,11 +530,7 @@ fn step_for(
     // so it does not sit on the board with nobody told. A task a person accepted
     // after a failed gate is held the same way: the acceptance was of the commit
     // the review saw, not of what was written after it.
-    if !landed
-        && facts.moved.contains(&task.id)
-        && !facts.is_live(&task.id)
-        && rules::ready_to_land(task).is_ok()
-    {
+    if !landed && held && !facts.is_live(&task.id) && rules::ready_to_land(task).is_ok() {
         if already_told_moved(state, task) {
             return None;
         }
@@ -2141,6 +2153,60 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_at_the_reviewed_commit_does_not_land_a_tip_past_it() {
+        // Why the landing head is the tip and not the pull request's head: the
+        // land step force-pushes the tip and merges it. A pull request still at
+        // the reviewed commit while the tip is ahead must not land, under any
+        // policy, even when nothing else marked the task as moved.
+        let state = folded(&reviewed_at_log("A", "R-commit"));
+        let mut facts = tipped("A", "later00");
+        facts.prs.insert(
+            "A".to_string(),
+            PrFacts {
+                open: true,
+                checks: Some(true),
+                head: Some("R-commit".to_string()),
+                number: Some(4),
+                ..PrFacts::default()
+            },
+        );
+        assert!(facts.moved.is_empty());
+        for policy in [MergePolicy::Auto, MergePolicy::Checks, MergePolicy::Ask] {
+            let steps = plan_for(&state, &facts, &config(policy, 4));
+            assert!(
+                matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
+                "{policy:?}: {steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_override_accepts_only_the_attempt_and_gate_it_answered() {
+        // The person answered a card about one attempt's failed review; it
+        // accepts that failure, not a later attempt's or another gate's (S42).
+        let bound = |attempt: Option<u32>, gate: Option<&str>| {
+            let mut log = overridden_approved_log("A");
+            for event in &mut log {
+                if let EventKind::Override {
+                    attempt: a,
+                    gate: g,
+                    ..
+                } = &mut event.kind
+                {
+                    *a = attempt;
+                    *g = gate.map(str::to_string);
+                }
+            }
+            let state = folded(&log);
+            rules::accepted_after_failure(state.tasks.get("A").expect("task A"))
+        };
+        assert!(bound(None, None), "an unbound override keeps its old reach");
+        assert!(bound(Some(3), Some("review")));
+        assert!(!bound(Some(2), Some("review")), "a card about attempt 2");
+        assert!(!bound(Some(3), Some("ci")), "a card about another gate");
+    }
+
+    #[test]
     fn an_accepted_failure_does_not_land_a_tip_past_its_review() {
         // A person's acceptance of a failed review is of the commit the review
         // saw; commits written after it were never looked at (audit S42).
@@ -2474,6 +2540,8 @@ mod tests {
                 task: id.to_string(),
                 rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: String::from("take it as it is"),
+                attempt: None,
+                gate: None,
             },
         });
         log.push(Event {
@@ -2530,6 +2598,8 @@ mod tests {
                 task: "A".to_string(),
                 rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: String::from("take it as it is"),
+                attempt: None,
+                gate: None,
             },
         });
         let state = folded(&log);
