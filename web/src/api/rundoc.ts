@@ -15,6 +15,8 @@
 // `asserted` when neither did).
 
 /** A dagr task state. `state` is kept as a string on the wire, see [`taskTone`]. */
+import { STATUS_TABLE } from "../gen/statusTable";
+
 export type RunTaskState =
   | "queued"
   | "working"
@@ -217,13 +219,13 @@ export function taskTone(state: string): { word: string; tone: Tone } {
     case "queued":
       return { word: "Queued", tone: "neutral" };
     case "working":
-      return { word: "Working", tone: "sky" };
+      return { word: "Working", tone: STATUS_TABLE.working.tone };
     case "review":
-      return { word: "Review", tone: "green" };
+      return { word: "Review", tone: STATUS_TABLE.ready.tone };
     case "blocked":
-      return { word: "Blocked", tone: "red" };
+      return { word: STATUS_TABLE.needs_you.word, tone: STATUS_TABLE.needs_you.tone };
     case "done":
-      return { word: "Done", tone: "green" };
+      return { word: "Done", tone: STATUS_TABLE.done.tone };
     case "failed":
       return { word: "Failed", tone: "red" };
     case "rejected":
@@ -231,7 +233,7 @@ export function taskTone(state: string): { word: string; tone: Tone } {
     case "canceled":
       return { word: "Canceled", tone: "neutral" };
     case "settled_unverified":
-      return { word: "Unverified", tone: "amber" };
+      return { word: "Unverified", tone: STATUS_TABLE.needs_you.tone };
     default:
       // A word this build has never heard of: drawn, never hidden, and never
       // guessed at.

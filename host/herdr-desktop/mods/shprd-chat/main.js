@@ -1528,7 +1528,7 @@ export default class Chat extends View {
    * An escalation is the engine's, with the verb a person still has to run.
    */
   card(t, colors, card_) {
-    const tone_ = card_.notice ? t.muted : card_.from === "ask" || card_.from === "terminal" ? colors.red : colors.amber;
+    const tone_ = card_.notice ? t.muted : colors.amber;
     const refused = this.answerRefusal?.card === card_.id;
     const busy = this.answering === card_.id;
     const pressed = this.held().get(card_.id) ?? null;

@@ -165,11 +165,11 @@ export function GraphScreen({ client }: { client: ApiClient }) {
             </span>{" "}
             Review
           </li>
-          <li className="tone-red">
+          <li className="tone-amber">
             <span className="graph-dot" aria-hidden="true">
               ●
             </span>{" "}
-            Blocked
+            Needs you
           </li>
           <li className="tone-neutral">
             <span className="graph-dot" aria-hidden="true">
