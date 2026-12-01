@@ -31,6 +31,8 @@ export const STATUS: Record<DerivedStatusDto, { word: string; tone: Tone; glyph:
   ready: { word: "Ready", tone: "green", glyph: "tick" },
   merging: { word: "Merging", tone: "green", glyph: "spin" },
   done: { word: "Done", tone: "green", glyph: "tick" },
+  // A status a newer service added.
+  unknown: { word: "Newer status", tone: "dim", glyph: "ring" },
 };
 
 /** The eight, in the order a list groups them. */
@@ -52,6 +54,7 @@ export const NEED: Record<NeedKindDto, string> = {
   reply: "Waits for your reply",
   stopped: "Agent stopped",
   provider: "Its provider cut it off",
+  unknown: "Needs you (newer service)",
 };
 
 /** A task reference as a person reads it, capped so a row keeps its second line. */
