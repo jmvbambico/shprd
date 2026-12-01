@@ -73,14 +73,20 @@ fn first_chars(text: &str, max: usize) -> String {
 /// Returns the pattern as configured, so the caller can name the rule that
 /// fired.
 pub fn match_dry(screen: &str, patterns: &[String]) -> Option<String> {
+    // Each pattern is lowercased once per call, not once per line.
+    let lowered_patterns: Vec<(String, &String)> = patterns
+        .iter()
+        .filter(|pattern| !pattern.is_empty())
+        .map(|pattern| (pattern.to_ascii_lowercase(), pattern))
+        .collect();
     for line in tail_non_blank(screen, VERDICT_LINES) {
         if is_echo(line) {
             continue;
         }
         let lowered = line.to_ascii_lowercase();
-        for pattern in patterns {
-            if !pattern.is_empty() && lowered.contains(&pattern.to_ascii_lowercase()) {
-                return Some(pattern.clone());
+        for (needle, pattern) in &lowered_patterns {
+            if lowered.contains(needle.as_str()) {
+                return Some((*pattern).clone());
             }
         }
     }
@@ -112,20 +118,21 @@ pub fn reset_hint(screen: &str) -> Option<String> {
     None
 }
 
-/// The screen with trailing whitespace trimmed on each line and trailing blank
-/// lines dropped, so a blinking cursor or a resize's padding is not a change.
-fn normalized(screen: &str) -> String {
-    let mut lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
-}
-
-/// A hash of [`normalized`]`(screen)`: equal screens hash equal.
+/// A hash of the screen with trailing whitespace trimmed on each line and
+/// trailing blank lines dropped, so a blinking cursor or a resize's padding is
+/// not a change: equal screens hash equal.
 fn screen_hash(screen: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    normalized(screen).hash(&mut hasher);
+    // Line by line: no joined copy of the screen is built to be hashed.
+    let mut end = screen.lines().count();
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    while end > 0 && lines[end - 1].is_empty() {
+        end -= 1;
+    }
+    for line in &lines[..end] {
+        line.hash(&mut hasher);
+    }
+    end.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -135,7 +142,7 @@ pub struct Liveness {
     /// The screen differs from the last observation. The first observation
     /// counts as a change: it is what establishes the baseline.
     pub changed: bool,
-    /// Milliseconds the screen has been byte-identical (after [`normalized`])
+    /// Milliseconds the screen has been byte-identical (trailing whitespace and blank lines aside)
     /// to the last observation; zero when it just changed.
     pub unchanged_for_ms: u64,
 }

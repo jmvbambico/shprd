@@ -26,7 +26,11 @@ export type Glyph = StatusGlyph;
  * The eight words, each with its tone and glyph: the one table generated from
  * `shprd-views` (`gen/statusTable.ts`), the same the desktop reads.
  */
-export const STATUS: Record<DerivedStatusDto, { word: string; tone: Tone; glyph: Glyph }> = STATUS_TABLE;
+export const STATUS: Record<DerivedStatusDto, { word: string; tone: Tone; glyph: Glyph }> = {
+  ...STATUS_TABLE,
+  // A status a newer service added.
+  unknown: { word: "Newer status", tone: "dim", glyph: "ring" },
+};
 
 /** The eight, in the order a list groups them. */
 export const STATUS_ORDER: DerivedStatusDto[] = [
@@ -47,6 +51,7 @@ export const NEED: Record<NeedKindDto, string> = {
   reply: "Waits for your reply",
   stopped: "Agent stopped",
   provider: "Its provider cut it off",
+  unknown: "Needs you (newer service)",
 };
 
 /** A task reference as a person reads it, capped so a row keeps its second line. */

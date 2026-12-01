@@ -438,6 +438,7 @@ pub fn word(status: DerivedStatusDto) -> &'static str {
         DerivedStatusDto::Ready => "Ready",
         DerivedStatusDto::Merging => "Merging",
         DerivedStatusDto::Done => "Done",
+        DerivedStatusDto::Unknown => "Newer status",
     }
 }
 
@@ -452,6 +453,7 @@ pub fn glyph(status: DerivedStatusDto) -> char {
         DerivedStatusDto::Ready => '✓',
         DerivedStatusDto::Merging => '↻',
         DerivedStatusDto::Done => '✔',
+        DerivedStatusDto::Unknown => '?',
     }
 }
 
@@ -473,9 +475,10 @@ fn tone(task: &TaskDto) -> Tone {
         DerivedStatusDto::Working => Tone::Blue,
         DerivedStatusDto::NeedsYou => Tone::Waiting,
         DerivedStatusDto::Ready | DerivedStatusDto::Merging | DerivedStatusDto::Done => Tone::Green,
-        DerivedStatusDto::ToDo | DerivedStatusDto::Scheduled | DerivedStatusDto::Queued => {
-            Tone::Dim
-        }
+        DerivedStatusDto::ToDo
+        | DerivedStatusDto::Scheduled
+        | DerivedStatusDto::Queued
+        | DerivedStatusDto::Unknown => Tone::Dim,
     }
 }
 
@@ -487,6 +490,7 @@ pub fn need_word(need: NeedKindDto) -> &'static str {
         NeedKindDto::Reply => "Waits for your reply",
         NeedKindDto::Stopped => "Agent stopped",
         NeedKindDto::Provider => "Its provider cut it off",
+        NeedKindDto::Unknown => "Needs you (newer service)",
     }
 }
 

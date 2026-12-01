@@ -20,6 +20,7 @@ export const KIND: Record<AskKindDto | "escalation", string> = {
   question: "Question",
   permission: "Permission",
   plan: "Plan",
+  unknown: "Request",
   escalation: "Needs a decision",
 };
 

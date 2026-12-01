@@ -5,4 +5,4 @@
  *
  * It is [`shprd_views::cards::CardKind`] with a TypeScript type on it.
  */
-export type CardKindDto = "decision" | "notice";
+export type CardKindDto = "decision" | "notice" | "unknown";

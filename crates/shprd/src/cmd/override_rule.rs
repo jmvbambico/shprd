@@ -54,6 +54,8 @@ pub fn override_verb(ctx: &Ctx, args: &OverrideArgs) -> Result<(), CliError> {
         task: task.clone(),
         rule: rule.clone(),
         reason: args.reason.clone(),
+        attempt: None,
+        gate: None,
     })?;
     crate::cmd::emit(ctx, &event)?;
     if !ctx.json {
