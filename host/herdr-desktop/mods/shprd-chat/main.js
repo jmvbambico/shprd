@@ -30,12 +30,12 @@
 
 import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, terminals, theme } from "herdr";
+import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, spaces, terminals, theme } from "herdr";
 
 import { RepoCache, SEND_PROBLEM, activeFolder, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
-import { harnessIcons, iconFile, openThread, popupAt, press as clickPress } from "./lib/panel.js";
+import { harnessIcons, iconFile, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
   MENU_W,
   PICK_KEY,
@@ -83,6 +83,7 @@ import {
   when,
   withEchoes,
 } from "./lib/chat.js";
+import { herdrSpaceOf } from "./lib/tree.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { followChanges } from "./lib/watch.js";
 
@@ -952,7 +953,10 @@ export default class Chat extends View {
     if (button.action === "review") {
       this.confirming = null;
       this.mark(card, { ...button, busy: button.busy ?? "Opening\u2026" }, "busy");
-      if (button.task) openThread({ task: button.task, title: "" }, "chat");
+      if (button.task) {
+        const task = (this.state?.tasks ?? []).find((entry) => entry.id === button.task);
+        openTaskChat({ task: button.task, herdr: herdrSpaceOf(this.state, task?.space ?? null, spaces() ?? []) });
+      }
       this.mark(card, button, "chose");
       return;
     }
@@ -1524,7 +1528,7 @@ export default class Chat extends View {
    * An escalation is the engine's, with the verb a person still has to run.
    */
   card(t, colors, card_) {
-    const tone_ = card_.notice ? t.muted : card_.from === "ask" || card_.from === "terminal" ? colors.red : colors.amber;
+    const tone_ = card_.notice ? t.muted : colors.amber;
     const refused = this.answerRefusal?.card === card_.id;
     const busy = this.answering === card_.id;
     const pressed = this.held().get(card_.id) ?? null;

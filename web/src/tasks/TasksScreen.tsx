@@ -13,7 +13,7 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useCallback, useId, useState, type FormEvent } from "react";
+import { useCallback, useId, useRef, useState, type FormEvent } from "react";
 
 import type { ApiClient } from "../api/client";
 import type { TaskDto } from "../gen";
@@ -65,13 +65,16 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
   const [moreOpen, setMoreOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [olderOpen, setOlderOpen] = useState(false);
+  // A row verb in flight: a second click on the same task posts nothing.
+  const sending = useRef(new Set<string>());
 
   const tally = counts(state);
   const chips = filterChips(state);
   // A chip kept for a word nobody is in any more would show an empty list: fall back.
   const known = [...chips.primary, ...chips.more].some((c) => c.key === filter);
   const active = known ? filter : "all";
-  const view = listView(state, { query, filter: active, shut, doneOpen, allDone });
+  const view = listView(state, { query, filter: active, shut, doneOpen, allDone, olderOpen });
   const searching = query.trim() !== "";
   const nothing = view.groups.length === 0 && view.doneLine === null;
 
@@ -93,12 +96,18 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
   }
 
   async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop") {
+    if (sending.current.has(task.id)) {
+      return;
+    }
+    sending.current.add(task.id);
     setActionError(null);
     try {
       await client.action({ kind: action, task: task.id });
       await board.reload();
     } catch (failure) {
       setActionError(`${action} ${task.id}: ${reason(failure)}`);
+    } finally {
+      sending.current.delete(task.id);
     }
   }
 
@@ -109,7 +118,7 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
           Tasks
         </h1>
         {tally.needs > 0 ? (
-          <span className="count-badge" data-tone="red" aria-label={`${tally.needs} need you`}>
+          <span className="count-badge" data-tone="amber" aria-label={`${tally.needs} need you`}>
             {tally.needs}
           </span>
         ) : null}
@@ -243,6 +252,8 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                           if (isDone) {
                             setDoneOpen(false);
                             save("doneopen", false);
+                          } else if (group.key === "older") {
+                            setOlderOpen((open) => !open);
                           } else {
                             fold(group.key);
                           }

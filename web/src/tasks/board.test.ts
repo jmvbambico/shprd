@@ -14,7 +14,7 @@ import {
   secondLine,
   taskById,
 } from "./board";
-import { snapshot, task } from "./fixtures";
+import { attemptWithReport, snapshot, task } from "./fixtures";
 
 const mixed = snapshot([
   task("T1", "needs_you", { derived: { status: "needs_you", need: "asks", for_you: true } }),
@@ -217,5 +217,40 @@ describe("SHP-105: verbs follow the derived word", () => {
   it("reads Accept where the task waits on the person, else Review", () => {
     expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Accept");
     expect(rowActions(base("passed", "ready"))[0]?.label).toBe("Review");
+  });
+});
+
+describe("SHP-114 board odds and ends", () => {
+  it("a done row says its report's summary, else Done, never the agent's old line", () => {
+    const withReport = task("D1", "done", { attempts: [attemptWithReport()] });
+    expect(secondLine(withReport)).not.toBe("says D1");
+    expect(secondLine(task("D2", "done"))).toBe("Done");
+    expect(progressOf(task("D3", "done", { last_status: { message: "x", progress: 50, seq: 1 } }))).toBeUndefined();
+  });
+
+  it("lists newest first and folds not-started leftovers into Older", () => {
+    const now = 100 * 3_600_000;
+    const state = snapshot([
+      task("A", "working", { added_at_ms: 1 }),
+      task("B", "working", { added_at_ms: 5 }),
+      task("OLD", "to_do", { added_at_ms: 0, touched_at_ms: 1 }),
+      task("NEW", "to_do", { added_at_ms: 9, touched_at_ms: now - 1000 }),
+    ]);
+    const view = listView(state, { now });
+    expect(view.groups.find((g) => g.key === "working")?.tasks.map((t) => t.id)).toEqual(["B", "A"]);
+    const older = view.groups.find((g) => g.key === "older");
+    expect(older?.tasks.map((t) => t.id)).toEqual(["OLD"]);
+    expect(older?.shut).toBe(true);
+    expect(listView(state, { now, olderOpen: true }).groups.find((g) => g.key === "older")?.shut).toBe(false);
+    // A search finds the old one in place.
+    expect(listView(state, { now, query: "OLD" }).groups.some((g) => g.key === "older")).toBe(false);
+  });
+
+  it("the pull-request row stays while a search names it", () => {
+    const state = snapshot([task("T1", "working")], {
+      integration_pr: { base: "main", branch: "integration/m1", landed: 2, head: null, url: null } as never,
+    });
+    expect(listView(state, { query: "pull request" }).groups.some((g) => g.integration)).toBe(true);
+    expect(listView(state, { query: "T1" }).groups.some((g) => g.integration)).toBe(false);
   });
 });

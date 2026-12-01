@@ -40,3 +40,34 @@ test("the tokens resolve in both themes and are in tone()", () => {
     assert.equal(set.waiting, set.amber);
   }
 });
+
+test("one table: the desktop STATUS is the generated table, and its tone is its token's colour", async () => {
+  const { STATUS, STATUS_COLOR } = await import("../mods/lib/tokens.js");
+  const { STATUS_TABLE } = await import("../mods/lib/status-table.js");
+  assert.equal(STATUS, STATUS_TABLE);
+  assert.equal(STATUS.working.tone, "sky");
+  assert.equal(STATUS.needs_you.tone, "amber");
+  for (const [name, row] of Object.entries(STATUS)) {
+    const token = { sky: "working", amber: "waiting", green: "done" }[row.tone];
+    assert.equal(STATUS_COLOR[name], token, name);
+  }
+});
+
+test("a pill's counts: working is sky, needs you is amber, ready green", async () => {
+  const { pillCounts } = await import("../mods/lib/tabstrip.js");
+  const rows = [
+    { status: "working", tone: "sky" },
+    { status: "needs_you", tone: "amber" },
+    { status: "ready", tone: "green" },
+    { status: "queued", tone: "dim" },
+  ];
+  assert.deepEqual(pillCounts(rows), { total: 4, working: 1, needs: 1, ready: 1 });
+});
+
+test("isLive is not-dropped; a finished task stays drawn but is over", async () => {
+  const { isLive, isOver } = await import("../mods/lib/board.js");
+  assert.equal(isLive({ status: "dropped" }), false);
+  assert.equal(isLive({ status: "integrated", derived: { status: "done" } }), true);
+  assert.equal(isOver({ status: "integrated" }), true);
+  assert.equal(isOver({ status: "working", derived: { status: "working" } }), false);
+});

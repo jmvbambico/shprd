@@ -6,7 +6,7 @@
 // mod reads the board once as it opens, draws the rows and runs the pick:
 //
 // - a space: Herdr's `space.select`;
-// - a task: its thread in the Tasks panel (`openThread`);
+// - a task: its chat tab (`openTaskChat`);
 // - "Show N more": unfolds the group.
 //
 // Ported from Shepherdr's Jump (MIT):
@@ -31,7 +31,8 @@ import { closeOverlay, props, run, spaces, theme } from "herdr";
 
 import { attach } from "./lib/client.js";
 import { JUMP, JUMP_WORDS, jumpItems, jumpRows, jumpTarget, rowHeight } from "./lib/jump.js";
-import { openThread, statusGlyph } from "./lib/panel.js";
+import { openTaskChat, statusGlyph } from "./lib/panel.js";
+import { herdrSpaceOf } from "./lib/tree.js";
 import { RADIUS, TEXT, status as statusOf, tone } from "./lib/tokens.js";
 
 const SEARCH_ICON = "mods/shprd-jump/icons/search.svg";
@@ -102,8 +103,9 @@ export default class Jump extends View {
       run(target.command, target.args ?? {});
       return;
     }
-    // A task: its thread, Chat first.
-    openThread({ task: target.task, title: target.title ?? "" }, "chat");
+    // A task: its chat tab, the same click rule as the list, graph, agents and sidebar (D50).
+    const task = (this.state?.tasks ?? []).find((entry) => entry.id === target.task);
+    openTaskChat({ task: target.task, herdr: herdrSpaceOf(this.state, task?.space ?? null, spaces() ?? []) });
   }
 
   /** The row's leading mark: a task's status glyph, or a space's "#". */

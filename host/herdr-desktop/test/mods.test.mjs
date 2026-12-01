@@ -379,7 +379,7 @@ test("a pill says the host's state when it has one, else the task's own word", (
   const working = tabRows(space, [{ tab: rows[1].id, status: "working" }], STATE);
   assert.equal(working[1].from, "host");
   assert.equal(working[1].word, "Working");
-  assert.equal(working[1].tone, "amber");
+  assert.equal(working[1].tone, "sky");
   assert.equal(working[0].word, "Ready", "the worker's own tab is unchanged");
 
   // A blocked agent needs the person, and the pill says so.
@@ -575,9 +575,13 @@ test("a batch of events nobody acts on says nothing", () => {
   assert.deepEqual(newsItems(quiet, STATE), []);
 });
 
-test("a failed pass is a toast, filed under the pass's own time", () => {
+test("a failed pass is a toast, filed under the failure and not the pass's time", () => {
   const item = passItem(STATE);
-  assert.equal(item.id, `tick:${STATE.last_tick.at_ms}`);
+  const first = STATE.last_tick.failed[0];
+  assert.equal(item.id, `tick:${first.step}:${first.task ?? ""}:${first.error.slice(0, 80)}`);
+  // The same failure on a later pass is the same toast.
+  const later = { ...STATE, last_tick: { ...STATE.last_tick, at_ms: STATE.last_tick.at_ms + 3000 } };
+  assert.equal(passItem(later).id, item.id);
   assert.equal(item.level, "error");
   assert.equal(item.title, "The last pass failed");
   assert.match(item.body, /^land on T2: could not run git/);

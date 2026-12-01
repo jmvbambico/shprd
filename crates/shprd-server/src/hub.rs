@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::Notify;
 
@@ -22,6 +22,8 @@ use tokio::sync::Notify;
 pub struct Hub {
     last: Arc<AtomicU64>,
     notify: Arc<Notify>,
+    /// Set when the service is shutting down: long polls and sockets end.
+    closing: Arc<AtomicBool>,
     /// The state directory whose change file a publish rewrites, when the service
     /// was given one. A hub a test makes by hand touches no file.
     state_dir: Option<Arc<PathBuf>>,
@@ -41,6 +43,7 @@ impl Hub {
         Self {
             last: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(Notify::new()),
+            closing: Arc::new(AtomicBool::new(false)),
             state_dir: Some(Arc::new(state_dir.into())),
         }
     }
@@ -81,6 +84,18 @@ impl Hub {
             tracing::warn!(%err, dir = %dir.display(), "could not write the change file a watching mod reads");
         }
         self.notify.notify_waiters();
+    }
+
+    /// Marks the service as shutting down and wakes every waiter, so a long poll
+    /// answers at once instead of holding the shutdown for its whole wait.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Whether [`Hub::close`] was called.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
     }
 
     /// The last sequence anyone published through this service.
