@@ -540,6 +540,28 @@ pub fn realign_outcome(repo: &Path, branch: &str, authed: impl Fn(&str) -> bool)
     if !only_here.is_empty() {
         return Realign::Kept(only_here);
     }
+    // `git cherry` skips merge commits (they have no patch id), so a local merge
+    // whose conflict resolution exists nowhere else is invisible to it. Any
+    // merge commit the remote lacks is such a resolution, and the ref is kept.
+    let merges = git
+        .run(&["rev-list", "--merges", &format!("{tracking}..{local}")])
+        .unwrap_or_default();
+    let only_here: Vec<String> = merges
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|sha| {
+            let subject = git
+                .run(&["log", "-1", "--format=%s", sha])
+                .unwrap_or_default();
+            format!("{} {}", &sha[..sha.len().min(7)], subject.trim())
+        })
+        .collect();
+    if !only_here.is_empty() {
+        return Realign::Kept(only_here);
+    }
+    // A branch checked out in a worktree must not be moved: that would change
+    // that worktree's files under it.
     let held = git
         .run(&["worktree", "list", "--porcelain"])
         .is_ok_and(|list| list.lines().any(|line| line == format!("branch {local}")));
@@ -599,7 +621,7 @@ pub fn integrate(
             path: int.path.clone(),
         });
     }
-    let tip = git.rev_parse(&task.branch)?;
+    let tip = git.rev_parse_branch(&task.branch)?;
     let expected = commits_between(&git, &task.base_sha, &tip)?;
     if expected.is_empty() {
         return Err(IntegrateError::NothingToIntegrate {

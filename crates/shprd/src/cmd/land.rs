@@ -194,7 +194,10 @@ fn land_task(
     let worktree = PathBuf::from(&attempt.worktree);
     let branch = attempt.branch.clone();
     let git = Git::new(&worktree);
-    let head = git.head_sha().map_err(|err| {
+    // The branch's tip, not the worktree's `HEAD`: `shprd integrate` detaches a
+    // worktree between lands, and a person may leave it on another branch. Both
+    // made every landing compare one commit with another and fail as `HeadMoved`.
+    let head = land::tip_of_branch(&worktree, &branch).map_err(|err| {
         CliError::other(anyhow!(err).context(format!(
             "reading the head of {} in {}",
             attempt.branch,
@@ -207,12 +210,7 @@ fn land_task(
     let approved = task.approved_head.as_deref() == Some(head.as_str());
     // Whether the branch had work of its own, for the one case git cannot tell
     // a merged branch from one that never moved.
-    let has_work = attempt
-        .report
-        .as_ref()
-        .and_then(|report| report.commit.as_ref())
-        .is_some()
-        || task.pr.is_some();
+    let has_work = land::has_work(task);
     // A repository with no remote, or with no forge to drive, lands locally:
     // the task's branch is merged into the run's integration branch in shprd's
     // own worktree; a non-GitHub remote is then pushed to, best effort.

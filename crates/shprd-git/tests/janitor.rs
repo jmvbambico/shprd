@@ -725,6 +725,33 @@ fn removes_target_of_a_handed_in_task_and_reports_the_size() {
     assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
 }
 
+/// Build output of a task that only reported is left alone: its reviewer, or a
+/// reopened worker, may be compiling in that very worktree, and removing it
+/// mid-build is what the next cargo run then rebuilds from nothing.
+#[test]
+fn keeps_the_build_output_of_a_task_that_only_reported() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let created = create_in(&repo, "cur", "T1");
+    let target = created.path.join("target");
+    std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("out"), vec![0u8; 64]).unwrap_or_else(|e| panic!("{e}"));
+
+    // The run stops at the hand-in (its review passed): not Integrated.
+    let mut events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
+    events.retain(|e| !matches!(e.kind, EventKind::Integrated { .. }));
+    let state = fold(&events);
+    assert_eq!(state.tasks["T1"].status, shprd_core::state::TaskStatus::Passed);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::RemoveBuildOutput { .. })),
+        "{actions:?}"
+    );
+    assert!(target.exists());
+}
+
 #[test]
 fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target() {
     let repo = Repo::new();

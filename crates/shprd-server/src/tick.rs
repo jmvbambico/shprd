@@ -2820,19 +2820,14 @@ impl Worker {
             .ok_or_else(|| String::from("the run has not started"))?;
         let worktree = PathBuf::from(&attempt.worktree);
         let git = Git::new(&worktree);
-        let head = git
-            .head_sha()
+        // The branch's tip, not the worktree's `HEAD` (see `land::tip_of_branch`).
+        let head = land::tip_of_branch(&worktree, &attempt.branch)
             .map_err(|err| LandFail::at(task, "reading the branch tip", err))?;
         let approved = found
             .approved_head
             .as_deref()
             .is_some_and(|a| shprd_core::tick::same_commit(a, &head));
-        let has_work = attempt
-            .report
-            .as_ref()
-            .and_then(|report| report.commit.as_ref())
-            .is_some()
-            || found.pr.is_some();
+        let has_work = land::has_work(found);
         if self.local {
             return self.land_locally(
                 &step,

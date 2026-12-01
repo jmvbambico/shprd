@@ -582,7 +582,9 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
 /// `<root>/<repo_name>/<run>/` where `<run>` is not the current run; one with an
 /// uncommitted tracked change is listed as [`Action::KeepDirtyWorktree`] and
 /// never removed. A handed-in task (reported, passed or landed) of the current
-/// run has its `target/` removed; a retry rebuilds it.
+/// run has its `target/` removed once it landed or was dropped; a worktree
+/// whose task was only reported is left alone, because its reviewer or a
+/// reopened worker may still be compiling in it.
 pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> Vec<Action> {
     let Some(run) = &state.run else {
         return Vec::new();
@@ -649,6 +651,17 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
             )
         });
         if !handed_in || past.contains(&path) {
+            continue;
+        }
+        // A task that landed or was dropped is gone for good and nothing will
+        // compile there again. A reported one may still be reviewed in that
+        // worktree, and a reopened worker compiles there: removing its output
+        // mid-build is what the next cargo run then rebuilds from nothing.
+        let spent = matches!(
+            state.tasks.get(&task).map(|entry| entry.status),
+            Some(TaskStatus::Integrated | TaskStatus::Dropped)
+        );
+        if !spent {
             continue;
         }
         let target = path.join("target");
