@@ -482,9 +482,15 @@ fn a_failed_removal_is_retried_and_then_carded_once() {
     assert_eq!(fixture.cards().len(), 1, "it is not raised again");
     assert!(path.exists(), "still there, and still tried");
 
-    // Once the path is free the retry succeeds.
+    // Git deletes its admin folder before it fails, so what is left is a folder
+    // with a dangling `.git`: git cannot say whether it holds untracked work, so
+    // even once the path is writable again the janitor keeps it, and the card
+    // stands for the person to clear by hand.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    fixture.passes_until("the retry removes it", |_| !path.exists());
+    let before = fixture.failed_passes();
+    fixture.passes_until("another failure", |f| f.failed_passes() > before);
+    assert!(path.exists(), "an uninspectable folder is kept");
+    assert_eq!(fixture.cards().len(), 1, "and it is still one card");
 }
 
 #[test]
