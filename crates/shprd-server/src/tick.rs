@@ -1879,11 +1879,18 @@ impl Worker {
                     .map(|(_, events)| news::started_at(&events))
                     .unwrap_or_default()
             });
+        let index = shprd_views::cards::EscalationIndex::new(state);
         state
             .tasks
             .keys()
             .map(|id| {
-                let mut signal = TaskSignal::from_state(state, id).unwrap_or_default();
+                let mut signal = TaskSignal::from_state_indexed(
+                    state,
+                    &index,
+                    id,
+                    shprd_views::cards::wall_ms(),
+                )
+                .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
                 if signal.started_ms.is_none()
