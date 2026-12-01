@@ -291,11 +291,23 @@ function ScreenList({
 /** The tasks that need the person, as the desktop's needs-you list shows them. */
 function NeedsYou({ board, onOpen }: { board: ReturnType<typeof useBoard>; onOpen: (id: string) => void }) {
   const waiting = (board.state?.tasks ?? []).filter((task) => task.derived.status === "needs_you");
-  if (waiting.length === 0) {
+  const pr = board.state?.integration_pr ?? null;
+  if (waiting.length === 0 && !pr) {
     return <p className="side-note">Nothing needs you right now.</p>;
   }
   return (
     <ul className="needs-list">
+      {pr ? (
+        <li key="integration-pr">
+          {pr.url ? (
+            <a href={pr.url} target="_blank" rel="noreferrer">
+              <span className="needs-says">Review the pull request into {pr.base}</span>
+            </a>
+          ) : (
+            <span className="needs-says">Review the pull request into {pr.base}</span>
+          )}
+        </li>
+      ) : null}
       {waiting.map((task) => (
         <li key={task.id}>
           <button type="button" onClick={() => onOpen(task.id)}>

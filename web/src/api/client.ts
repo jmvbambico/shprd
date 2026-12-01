@@ -199,6 +199,8 @@ export class ApiClient {
   readonly #fetch: FetchLike;
   readonly #WebSocket: WebSocketLikeCtor | undefined;
   #repo: string | null | undefined;
+  /** The repository the page last showed (from its address), tried before the first listed. */
+  #shown: string | null = null;
   readonly #unauthorized = new Set<() => void>();
   readonly #reauth = new Set<() => void>();
 
@@ -280,8 +282,11 @@ export class ApiClient {
   // --- reads --------------------------------------------------------------
 
   /** `GET /api/state`: the whole board, folded now. */
-  state(): Promise<SnapshotDto> {
-    return this.#get<SnapshotDto>("/api/state");
+  async state(): Promise<SnapshotDto> {
+    const snapshot = await this.#get<SnapshotDto>("/api/state");
+    // The repository this board is of: what the page shows, kept for a later fallback.
+    this.#shown = snapshot?.run?.repo ?? this.#shown;
+    return snapshot;
   }
 
   /**
@@ -548,15 +553,22 @@ export class ApiClient {
     return JSON.parse(text) as T;
   }
 
-  /** The first repository `GET /api/repos` lists, kept; null when there is none. */
+  /**
+   * The repository the page was showing, else the first `GET /api/repos` lists; kept.
+   * The one the page showed is the last one a reply named (`#shown`), so a second
+   * repository registered while the page is open never moves the view.
+   */
   async #firstRepo(): Promise<string | null> {
     try {
       const response = await this.#fetch(`${this.#base}/api/repos`, {
         headers: { accept: "application/json" },
         credentials: "same-origin",
       });
-      const body = (await response.json()) as { repos?: { id: string }[] };
-      this.#repo = body.repos?.[0]?.id ?? null;
+      const body = (await response.json()) as { repos?: { id: string; folder?: string }[] };
+      const list = body.repos ?? [];
+      const shown = this.#shown;
+      const same = shown ? list.find((repo) => repo.id === shown || repo.folder === shown) : undefined;
+      this.#repo = same?.id ?? list[0]?.id ?? null;
     } catch {
       this.#repo = null;
     }
