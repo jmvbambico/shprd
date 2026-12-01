@@ -623,13 +623,13 @@ fn refuse_forbidden_commits(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError
     Ok(())
 }
 
-/// Refuses a completed hand-in whose work is not committed: a tracked change
-/// still sitting in the worktree, or a branch with no commit beyond the run's
-/// integration branch.
+/// Refuses a completed hand-in whose worktree still holds a tracked change that
+/// was never committed.
 ///
-/// Uncommitted work exists nowhere else, and a hand-in with nothing committed
-/// would otherwise be reviewed as an empty diff and settle as "nothing to
-/// merge", while the cleanup that follows deletes the only copy. Best effort,
+/// Uncommitted work exists nowhere else: it would be reviewed as an empty diff
+/// and settle as "nothing to merge", and the cleanup that follows would delete
+/// the only copy. A branch with no commit at all is still accepted: "nothing
+/// to change" is a real outcome the landing records as such. Best effort,
 /// like [`refuse_forbidden_commits`]: a worktree or branch git cannot read
 /// leaves the judging to the rules.
 fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
@@ -656,17 +656,6 @@ fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliErr
             "task {} is not handed in: its worktree has uncommitted changes to tracked \
              files. Commit them, then report again",
             args.task
-        )));
-    }
-    let range = format!("{}..{}", run.integration_branch, attempt.branch);
-    if let Ok(count) = shprd_git::git::Git::new(&ctx.root).run(&["rev-list", "--count", &range])
-        && count.trim() == "0"
-    {
-        return Err(CliError::Invalid(anyhow!(
-            "task {} is not handed in: its branch has no commit beyond {}. Commit the \
-             work, then report again",
-            args.task,
-            run.integration_branch
         )));
     }
     Ok(())
