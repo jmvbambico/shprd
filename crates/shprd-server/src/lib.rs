@@ -113,6 +113,7 @@ pub use shprd_remote::AllowedHosts;
 pub use snapshot::NO_RUN_HINT;
 pub use terminal::{TermKey, TerminalHost, TerminalPort};
 pub use tick::{
-    FactsSource, FallbackSource, FallbackSourceArc, IdleFn, LiveFacts, LiveFn, ReviewCloser,
-    ReviewSwitcher, Reviewer, SharedForge, Starter, StepReport, TickReport, Worker, WorkerCloser,
+    CheckedLiveFn, FactsSource, FallbackSource, FallbackSourceArc, IdleFn, LiveFacts, LiveFn,
+    ReviewCloser, ReviewSwitcher, Reviewer, SharedForge, Starter, StepReport, TickReport, Worker,
+    WorkerCloser,
 };

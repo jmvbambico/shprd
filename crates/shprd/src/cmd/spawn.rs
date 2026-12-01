@@ -4064,31 +4064,40 @@ pub(crate) fn write_tab_checked(path: &Path, tab: &shprd_mux::TabId) -> Result<(
 /// safe direction for the tick: a task it cannot see is a task it will not start
 /// a second attempt on.
 pub fn live_tasks(mux: &dyn Host, home: &Path, state: &RunState) -> BTreeSet<String> {
-    agent_states(mux, home, state).0
+    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(live, _)| live)
+}
+
+/// [`live_tasks`], but `None` when the host could not be asked at all, so a
+/// caller can tell "nothing is live" from "I could not look".
+pub fn live_tasks_checked(
+    mux: &dyn Host,
+    home: &Path,
+    state: &RunState,
+) -> Option<BTreeSet<String>> {
+    agent_states(mux, home, state).map(|(live, _)| live)
 }
 
 /// The tasks whose agent is there but idle: its process is up and it is not at
 /// work. A task whose agent ended its turn without handing in is one of these.
 pub fn idle_tasks(mux: &dyn Host, home: &Path, state: &RunState) -> BTreeSet<String> {
-    agent_states(mux, home, state).1
+    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(_, idle)| idle)
 }
 
 /// The live tasks and, among them, the idle ones, from one reading of the host.
+///
+/// `None` is a host that could not be asked: that is not "nothing is live", and
+/// the news pass skips its stall and stop rules on it.
 fn agent_states(
     mux: &dyn Host,
     home: &Path,
     state: &RunState,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     let mut live = BTreeSet::new();
     let mut idle = BTreeSet::new();
     let Some(run) = state.run.as_ref() else {
-        return (live, idle);
+        return Some((live, idle));
     };
-    // A host that cannot be asked reads as nothing live here; the quiet
-    // baseline in news keeps that from looking like a stall.
-    let Ok(tabs) = all_handles(mux) else {
-        return (live, idle);
-    };
+    let tabs = all_handles(mux).ok()?;
     let briefs = home.join(".shprd").join("briefs");
     for (id, task) in &state.tasks {
         // A task that cannot have an agent at work is not asked about: a long
@@ -4126,7 +4135,7 @@ fn agent_states(
             _ => {}
         }
     }
-    (live, idle)
+    Some((live, idle))
 }
 
 /// Whether this task's newest attempt is a program the host cannot report.

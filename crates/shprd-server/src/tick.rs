@@ -85,6 +85,13 @@ pub trait FactsSource: Send + Sync {
     /// The tasks that have an agent running right now.
     fn live(&self, state: &RunState) -> BTreeSet<String>;
 
+    /// [`FactsSource::live`], but `None` when the host could not be asked: an
+    /// error is not "nothing is live". The news pass skips on `None`, so a
+    /// transient host error cannot read as stopped or stalled workers.
+    fn live_checked(&self, state: &RunState) -> Option<BTreeSet<String>> {
+        Some(self.live(state))
+    }
+
     /// The live tasks whose agent is idle, each with when it was first seen
     /// idle (ms since the epoch).
     ///
@@ -107,6 +114,9 @@ pub type SharedForge = Arc<dyn Forge + Send + Sync>;
 /// Which tasks have an agent running, as the host reports it.
 pub type LiveFn = Arc<dyn Fn(&RunState) -> BTreeSet<String> + Send + Sync>;
 
+/// Which tasks have an agent running, or `None` when the host could not be asked.
+pub type CheckedLiveFn = Arc<dyn Fn(&RunState) -> Option<BTreeSet<String>> + Send + Sync>;
+
 /// Which live tasks have an agent that is idle, as the host reports it.
 pub type IdleFn = Arc<dyn Fn(&RunState) -> BTreeSet<String> + Send + Sync>;
 
@@ -119,6 +129,9 @@ pub struct LiveFacts {
     /// Which live tasks have an idle agent; `None` reads every live agent as
     /// at work.
     pub idle: Option<IdleFn>,
+    /// The live reading that says when the host could not be asked; `None`
+    /// trusts [`LiveFacts::live`] always.
+    pub checked: Option<CheckedLiveFn>,
     /// When each task was first seen idle, kept across passes.
     seen_idle: std::sync::Mutex<BTreeMap<String, u64>>,
 }
@@ -130,8 +143,15 @@ impl LiveFacts {
             forge,
             live,
             idle: None,
+            checked: None,
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The same facts with a live reading that can say "could not ask".
+    pub fn with_checked(mut self, checked: CheckedLiveFn) -> Self {
+        self.checked = Some(checked);
+        self
     }
 
     /// The same facts with the host's idle reading.
@@ -205,6 +225,13 @@ impl FactsSource for LiveFacts {
 
     fn live(&self, state: &RunState) -> BTreeSet<String> {
         (self.live)(state)
+    }
+
+    fn live_checked(&self, state: &RunState) -> Option<BTreeSet<String>> {
+        match &self.checked {
+            Some(checked) => checked(state),
+            None => Some((self.live)(state)),
+        }
     }
 
     fn idle_since(&self, state: &RunState, now_ms: u64) -> BTreeMap<String, u64> {
@@ -1663,7 +1690,12 @@ impl Worker {
             }
         };
         let now_ms = desk.clock.now_ms();
-        let live = self.facts.live(&state);
+        // A host that could not be asked is no word at all: the pass is skipped
+        // rather than reading every worker as gone.
+        let Some(live) = self.facts.live_checked(&state) else {
+            tracing::warn!("the news pass skipped: the host could not be asked");
+            return Vec::new();
+        };
         let idle = self.facts.idle_since(&state, now_ms);
         let rows = self.rows(
             &state,

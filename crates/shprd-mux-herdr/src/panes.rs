@@ -239,15 +239,19 @@ impl HerdrMux {
                     "--timeout",
                     &millis,
                 ];
-                match self.call_verb("wait", "pane", pane.as_str(), "wait for output", &args) {
-                    Ok(_) => return Ok(Outcome::matched(text)),
-                    // The slice timed out, or the host does not have the verb:
-                    // "nothing matched yet". An exit wait looks at the exit now.
-                    Err(MuxError::Command { .. } | MuxError::Unsupported(_)) => {}
-                    Err(MuxError::NotFound { .. }) => {
+                // `call_verb` cannot tell the slice timing out from herdr
+                // failing, so the answer is read here.
+                match self.answer(&args).map(|answer| answer.object()) {
+                    Ok(Ok(_)) => return Ok(Outcome::matched(text)),
+                    // The slice timed out with nothing matched yet.
+                    Ok(Err(failure)) if failure.is_wait_timeout() => {}
+                    Ok(Err(failure)) if failure.is_not_found() => {
                         return Ok(Outcome::exited(None));
                     }
-                    Err(error) => return Err(error),
+                    // A herdr that failed to run, or refused: not a timeout.
+                    Ok(Err(failure)) | Err(failure) => {
+                        return Err(failure.into_mux_error("wait for output"));
+                    }
                 }
                 if matches!(wanted, Waited::Either(_)) {
                     match self.exit_of(pane) {
@@ -594,5 +598,23 @@ mod tests {
             "the failed spawn is not promised again"
         );
         assert!(mux.capabilities().split, "the other verbs are untouched");
+    }
+
+    /// A herdr that cannot be run is an error, not an output wait that timed
+    /// out: the caller must not wait out the whole budget for it.
+    #[test]
+    fn a_herdr_that_cannot_run_is_not_a_wait_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mux = HerdrMux::with_bin(dir.path().join("no-such-herdr"));
+        let started = std::time::Instant::now();
+        let err = mux
+            .wait_in(
+                &PaneId::new("p1"),
+                &Waited::Either("ready".to_string()),
+                Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MuxError::Command { .. }), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }
