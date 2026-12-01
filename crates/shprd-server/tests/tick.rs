@@ -3060,6 +3060,78 @@ fn a_review_with_no_reviewer_left_is_one_plain_card_asked_again_once_answered() 
     assert_eq!(fixture.state().asks.len(), 2);
 }
 
+#[test]
+fn a_reviewer_that_ended_without_a_verdict_is_a_card_at_once_and_not_a_loop() {
+    let fixture = reviewer_out();
+    let mut worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    worker.switch_reviewers = Some(Arc::new(|_repo: &Path| {
+        vec![shprd_core::review::ReviewSwitch::Ended {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("pi"),
+            cut_off: false,
+        }]
+    }));
+    let now = SystemClock.now_ms();
+
+    // At once, not after half an hour, and only once while it waits.
+    worker.watch_reviews(now);
+    worker.watch_reviews(now);
+    let state = fixture.state();
+    assert_eq!(state.asks.len(), 1, "{:?}", state.asks);
+    let ask = state.asks.values().next().expect("the card");
+    assert!(
+        ask.text.contains("the reviewer finished without a verdict"),
+        "{}",
+        ask.text
+    );
+    assert!(!ask.text.contains("hung"), "{}", ask.text);
+    assert!(
+        ask.options
+            .iter()
+            .any(|choice| choice == shprd_core::review::REVIEW_AGAIN_CHOICE)
+    );
+
+    // `review again`, and the same reviewer ends the same way: the second card
+    // no longer offers the loop.
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::AskAnswered {
+            task: String::from("A"),
+            ask: shprd_core::review::stuck_ask(1, 1),
+            answer: String::from(shprd_core::review::REVIEW_AGAIN_CHOICE),
+        },
+    );
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("pi"),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    );
+    worker.watch_reviews(now);
+    let state = fixture.state();
+    assert_eq!(state.asks.len(), 2, "{:?}", state.asks);
+    let second = state
+        .asks
+        .values()
+        .find(|ask| ask.id == shprd_core::review::stuck_ask(1, 2))
+        .expect("the second card");
+    assert_eq!(
+        second.options,
+        vec![shprd_core::review::STUCK_DROP_CHOICE.to_string()]
+    );
+}
+
 /// A task added with an explicit scope.
 fn added_scoped(seq: u64, id: &str, scope: &str) -> Event {
     ev(
