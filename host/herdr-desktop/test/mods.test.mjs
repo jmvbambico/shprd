@@ -586,9 +586,13 @@ test("a standing failure is one toast across passes; a changed error is another"
   assert.notEqual(changed.id, first.id);
 });
 
-test("a failed pass is a toast, filed under its step, task and error", () => {
+test("a failed pass is a toast, filed under the failure and not the pass's time", () => {
   const item = passItem(STATE);
-  assert.match(item.id, /^tick:/);
+  const first = STATE.last_tick.failed[0];
+  assert.equal(item.id, `tick:${first.step}:${first.task ?? ""}:${first.error.slice(0, 80)}`);
+  // The same failure on a later pass is the same toast.
+  const later = { ...STATE, last_tick: { ...STATE.last_tick, at_ms: STATE.last_tick.at_ms + 3000 } };
+  assert.equal(passItem(later).id, item.id);
   assert.equal(item.level, "error");
   assert.equal(item.title, "The last pass failed");
   assert.match(item.body, /^land on T2: could not run git/);

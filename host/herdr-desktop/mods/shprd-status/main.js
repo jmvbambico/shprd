@@ -184,7 +184,11 @@ export default class Status extends View {
    * service is up. Clicking opens shprd's settings; the footer mod is what finds
    * and starts the service.
    */
-  chip(t, colors, live) {
+  chip(t, colors, ownLive) {
+    // One source for the service's state: the footer's `service.status` phase. The bar's own read
+    // is only the fallback while the footer has published nothing (D50).
+    const phase = shared(SERVICE_STATUS)?.phase;
+    const live = phase === "up" ? true : phase === "reconnecting" || phase === "starting" || phase === "failed" ? false : ownLive;
     const problem = shared(SEND_PROBLEM);
     const stuck =
       live && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(activeFolder() ?? "") ? String(problem.text).slice(0, 140) : null;

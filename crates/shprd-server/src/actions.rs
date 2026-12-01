@@ -1004,6 +1004,45 @@ fn read_error(err: ReadError) -> ApiReject {
     ApiReject::internal(err.to_string())
 }
 
+/// Records answers that were written to the queue but never logged.
+///
+/// Answering writes the answer file and then appends `AskAnswered`; a service
+/// killed between the two leaves a hook that got its answer and a card that stays
+/// open. Run when a repository's service starts and on every tick pass: each answer file whose ask the
+/// log still shows open gets its event. Returns how many were recorded.
+pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
+    let queue = shprd_core::ask::AskQueue::for_repo(repo);
+    let Ok(asks) = queue.all() else {
+        return 0;
+    };
+    let mut recorded = 0;
+    for ask in asks {
+        let Ok(Some(answer)) = queue.answer_of(&ask.task, &ask.id) else {
+            continue;
+        };
+        let Ok((state, _)) = ledger::load(repo) else {
+            return recorded;
+        };
+        let logged = state
+            .asks
+            .get(&(ask.task.clone(), ask.id.clone()))
+            .is_none_or(|record| record.answer.is_some());
+        if logged {
+            continue;
+        }
+        let kind = EventKind::AskAnswered {
+            task: ask.task.clone(),
+            ask: ask.id.clone(),
+            answer: answer.text,
+        };
+        if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Human, kind) {
+            tracing::info!(task = %ask.task, ask = %ask.id, seq = event.seq, "recorded an answer the log was missing");
+            recorded += 1;
+        }
+    }
+    recorded
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1013,6 +1052,58 @@ mod tests {
     use shprd_core::state::RunState;
 
     use super::*;
+
+    #[test]
+    fn an_answer_file_with_no_event_is_recorded_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let start = [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                ask_kind: AskKind::Question,
+                text: "which".to_string(),
+                options: Vec::new(),
+                created_at_ms: shprd_core::log::Clock::now_ms(&SystemClock),
+                expires_at_ms: None,
+            },
+        ];
+        for kind in start {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(&shprd_core::ask::Ask::new(
+                "A1",
+                "T1",
+                AskKind::Question,
+                "which",
+                1,
+            ))
+            .unwrap();
+        // The answer file is there; the event is not (a kill between the two).
+        queue.answer("T1", "A1", "yes", 2).unwrap();
+        assert_eq!(reconcile_answers(repo), 1);
+        let (state, _) = ledger::load(repo).unwrap();
+        let record = &state.asks[&("T1".to_string(), "A1".to_string())];
+        assert_eq!(record.answer.as_ref().map(|a| a.text.as_str()), Some("yes"));
+        assert_eq!(reconcile_answers(repo), 0);
+    }
 
     /// A run with task `T1` and one proposal card on it.
     fn state_with(ask: &str, text: &str, options: &[&str]) -> RunState {

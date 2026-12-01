@@ -31,7 +31,7 @@ mods_for() {
     watch.js) echo "shprd-tasks shprd-chat shprd-status shprd-spaces shprd-toasts shprd-accept shprd-task-pr shprd-agents shprd-task-view" ;;
     spaces.js) echo "shprd-status shprd-spaces shprd-toasts shprd-jump shprd-tasks shprd-accept shprd-chat shprd-pane" ;;
     newspace.js) echo "shprd-newspace" ;;
-    tree.js) echo "shprd-spaces shprd-agents shprd-tasks shprd-accept shprd-toasts shprd-task-view" ;;
+    tree.js) echo "shprd-spaces shprd-agents shprd-tasks shprd-accept shprd-toasts shprd-task-view shprd-jump shprd-chat" ;;
     accept.js) echo "shprd-accept shprd-toasts shprd-task-view" ;;
     taskpr.js) echo "shprd-task-pr" ;;
     taskview.js) echo "shprd-task-view" ;;

@@ -241,6 +241,11 @@ impl Tunnel for ChildTunnel {
         })
     }
 
+    fn child(&self) -> Option<(u32, PathBuf)> {
+        let pid = self.child.as_ref()?.id()?;
+        Some((pid, self.plan.program.clone()))
+    }
+
     fn stop(&mut self) -> BoxFuture<'_, Result<(), TunnelError>> {
         Box::pin(async move {
             if let Some(mut child) = self.child.take() {

@@ -39,6 +39,8 @@ export interface LiveOptions {
   socketRetryMs?: number;
   /** Told whenever the feed's link changes: `true` when it hears the service. */
   onLink?: (connected: boolean) => void;
+  /** Told when a later `hello` names another service version than the first: the page's bundle is old. */
+  onVersion?: (version: string) => void;
 }
 
 /** The defaults: the service's own long-poll wait, and a short retry. */
@@ -59,6 +61,8 @@ export class LiveFeed {
   readonly #socketTries: number;
   readonly #socketRetryMs: number;
   readonly #onLink: ((connected: boolean) => void) | undefined;
+  readonly #onVersion: ((version: string) => void) | undefined;
+  #version: string | null = null;
   #connected: boolean | null = null;
   #opens = 0;
   #socket: Socket | null = null;
@@ -78,6 +82,7 @@ export class LiveFeed {
     this.#socketTries = options.socketTries ?? LIVE_DEFAULTS.socketTries;
     this.#socketRetryMs = options.socketRetryMs ?? LIVE_DEFAULTS.socketRetryMs;
     this.#onLink = options.onLink;
+    this.#onVersion = options.onVersion;
   }
 
   /**
@@ -158,6 +163,12 @@ export class LiveFeed {
         },
         hello: (hello) => {
           this.#opens += 1;
+          // The service was updated under an open page: it serves a new bundle now.
+          if (this.#version === null) {
+            this.#version = hello.version;
+          } else if (hello.version !== this.#version) {
+            this.#onVersion?.(hello.version);
+          }
           const gap = this.#opens > 1 || this.#polled;
           this.seed(hello.seq);
           // A socket after the first one (or after the poll) may have missed

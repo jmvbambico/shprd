@@ -868,6 +868,11 @@ impl Service {
         // ask raised that way, so a card arrives without waiting for a client
         // to poll the file.
         registry.start_ticks(tick);
+        // A tunnel that was on before a restart (a self-update's) comes back.
+        {
+            let state = registry.base().clone();
+            tokio::spawn(async move { crate::tunnels::resume(&state).await });
+        }
         // The peer address is the kernel's, and it is what every rate limit is
         // keyed on: `X-Forwarded-For` is a header a client writes, and is ignored
         // until the tunnel task decides when it may be trusted.
@@ -877,7 +882,13 @@ impl Service {
                 .router()
                 .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown({
+            let registry = std::sync::Arc::clone(&registry);
+            async move {
+                shutdown.await;
+                registry.close_polls();
+            }
+        })
         .await;
         registry.stop_all().await;
         // The tunnel dies with the service: stopped here, so a Tailscale mapping

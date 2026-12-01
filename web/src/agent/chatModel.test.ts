@@ -107,3 +107,35 @@ describe("timeline", () => {
     ]);
   });
 });
+
+describe("SHP-114 chat rows", () => {
+  it("does not say 'Start of conversation' while earlier history is unloaded", () => {
+    const held = fold(null, page({ messages: [say("a")], older: "o1" }));
+    expect(timeline(held).some((r) => r.kind === "top")).toBe(false);
+    expect(timeline(fold(null, page({ messages: [say("a")] }))).some((r) => r.kind === "top")).toBe(true);
+  });
+
+  it("gives two tool-only messages different keys", () => {
+    const tool = (summary: string) => ({ role: "assistant", text: "", tools: [{ name: "Bash", summary }], at_ms: 1 });
+    const held = fold(null, page({ messages: [tool("ls"), tool("pwd"), tool("pwd")] }));
+    const keys = timeline(held).map((r) => r.key);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("keeps the question the agent's terminal waits on", () => {
+    const question = { id: "q", header: "Pick", question: "Which?", options: [], multi_select: false, more: 0, answerable: false };
+    expect(fold(null, page({ question })).question).toEqual(question);
+  });
+});
+
+import { normalize, prepend as prependEarlier } from "./chatModel";
+describe("prepend", () => {
+  it("puts an earlier page first and moves the older cursor", () => {
+    const held = { ...empty("coordinator"), session: "s", cursor: "c9", older: "o1", messages: [normalize({ role: "user", text: "later", tools: [], at_ms: 2 } as never)] };
+    const answer = { space: "coordinator", session: "s", messages: [{ role: "user", text: "earlier", tools: [], at_ms: 1 }], cursor: "c9", more: false, older: null, note: null, question: null, program: null } as never;
+    const next = prependEarlier(held, answer);
+    expect(next.messages.map((m) => m.text)).toEqual(["earlier", "later"]);
+    expect(next.older).toBeNull();
+    expect(next.cursor).toBe("c9");
+  });
+});

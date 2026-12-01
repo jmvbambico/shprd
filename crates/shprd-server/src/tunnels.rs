@@ -122,17 +122,97 @@ pub(crate) async fn start(
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, state.port));
     let file = state
         .tunnels
-        .start(StartRequest { provider, options }, local)
+        .start(
+            StartRequest {
+                provider,
+                options: options.clone(),
+            },
+            local,
+        )
         .await
         .map_err(tunnel_reject)?;
+    Resume::remember(&state.state_dir, provider, &options);
     let tailnet_user = None;
     Ok(Json(dto(&state, file, false, tailnet_user)))
+}
+
+/// What a service needs to put the tunnel back after a restart: the provider
+/// and the options it was started with. Written when the person starts a tunnel,
+/// removed when they stop it; a shutdown leaves it, so a self-update's restart
+/// does not end remote access.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct Resume {
+    provider: String,
+    stable: bool,
+    cloudflared_name: String,
+    cloudflared_host: String,
+}
+
+impl Resume {
+    fn path(state_dir: &std::path::Path) -> std::path::PathBuf {
+        state_dir.join("tunnel-resume.json")
+    }
+
+    fn remember(
+        state_dir: &std::path::Path,
+        provider: Provider,
+        options: &shprd_remote::tunnel::Options,
+    ) {
+        let this = Self {
+            provider: provider.word().to_owned(),
+            stable: options.stable,
+            cloudflared_name: options.cloudflared_name.clone(),
+            cloudflared_host: options.cloudflared_host.clone(),
+        };
+        let written = serde_json::to_vec(&this)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| {
+                std::fs::write(Self::path(state_dir), bytes).map_err(|err| err.to_string())
+            });
+        if let Err(why) = written {
+            tracing::warn!(%why, "could not record that the tunnel was on");
+        }
+    }
+
+    fn forget(state_dir: &std::path::Path) {
+        let _ = std::fs::remove_file(Self::path(state_dir));
+    }
+
+    fn read(state_dir: &std::path::Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(Self::path(state_dir)).ok()?).ok()
+    }
+}
+
+/// Starts the tunnel again when the last service had one up and nobody stopped
+/// it. A failure is recorded in `web.json` by the manager, as for any start.
+pub(crate) async fn resume(state: &AppState) {
+    let Some(was) = Resume::read(&state.state_dir) else {
+        return;
+    };
+    let Some(provider) = Provider::parse(&was.provider) else {
+        return;
+    };
+    let options = shprd_remote::tunnel::Options {
+        stable: was.stable,
+        cloudflared_name: was.cloudflared_name,
+        cloudflared_host: was.cloudflared_host,
+    };
+    let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, state.port));
+    match state
+        .tunnels
+        .start(StartRequest { provider, options }, local)
+        .await
+    {
+        Ok(_) => tracing::info!("the tunnel was started again after the restart"),
+        Err(err) => tracing::warn!(%err, "the tunnel could not be started again"),
+    }
 }
 
 /// `POST /api/tunnels/stop`: stop the tunnel. Stopping when none is up is fine.
 pub(crate) async fn stop(
     State(state): State<AppState>,
 ) -> Result<Json<TunnelStatusDto>, ApiReject> {
+    Resume::forget(&state.state_dir);
     let file = state
         .tunnels
         .stop(Some("stopped on request"))
