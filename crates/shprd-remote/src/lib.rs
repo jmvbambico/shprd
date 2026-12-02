@@ -24,6 +24,7 @@
 pub mod cookie;
 pub mod dto;
 pub mod gate;
+pub mod grant;
 pub mod hosts;
 pub mod limits;
 pub mod password;
@@ -36,6 +37,7 @@ mod fsutil;
 pub use error::{PasswordRefusal, RemoteError};
 pub use fsutil::secret_eq;
 pub use gate::{Door, GateError, GateRequest, Gateway, LoginOutcome};
+pub use grant::{GRANT_SECS, Grant, Grants};
 pub use hosts::AllowedHosts;
 pub use limits::{RateLimiter, Retry, StormSignal};
 pub use password::{MIN_LENGTH, PasswordStore};

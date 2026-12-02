@@ -239,15 +239,61 @@ fn with_cookie(mut response: Response, cookie: String) -> Response {
     response
 }
 
-/// `GET /api/password`: whether a web password is set, for the desktop's Accept
-/// dialog to know which line to show. The answer is a bare yes or no.
-pub(crate) async fn password_state(State(state): State<AppState>) -> Response {
+/// `GET /api/password`: whether a login password is set, and whether the accept
+/// grant the request carries (`X-Shprd-Grant`) is still live, for the desktop's
+/// Settings to say "Unlocked" or not. The answer is two bare yes-or-nos.
+pub(crate) async fn password_state(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let set = state.remote.password().is_set().unwrap_or(true);
+    let grant = headers
+        .get("x-shprd-grant")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let unlocked = state.remote.grant_ok(grant);
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "set": set })),
+        Json(serde_json::json!({ "set": set, "unlocked": unlocked })),
     )
         .into_response()
+}
+
+/// The answer that hands the desktop an accept grant: the secret, once, and how
+/// many seconds it lasts. It is `no-store`, and nothing here logs it.
+fn grant_reply(grant: &shprd_remote::Grant, now: u64) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ok": true,
+            "grant": grant.secret,
+            "expires_in": grant.until.saturating_sub(now),
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/password/unlock`: the desktop's Settings trades the login password
+/// for an accept grant, over the token door only.
+///
+/// Body `{password}`. A wrong or missing password is one plain refusal, counted
+/// against the same per-address limit as a sign-in, so a process holding only the
+/// bearer token cannot guess at speed. The grant lasts twelve hours at most and
+/// ends when the service stops or the password changes.
+pub(crate) async fn password_unlock(
+    State(state): State<AppState>,
+    Extension(door): Extension<Door>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, ApiReject> {
+    if !matches!(door, Door::Token) {
+        return Err(ApiReject::refused(
+            "the desktop is unlocked in its own Settings, not a browser",
+        ));
+    }
+    let password = body
+        .get("password")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let grant = state.remote.unlock(&password).await.map_err(reject)?;
+    Ok(grant_reply(&grant, state.remote.now()))
 }
 
 /// `POST /api/password`: the desktop's Settings sets, changes or clears the web
@@ -263,7 +309,7 @@ pub(crate) async fn password_write(
     State(state): State<AppState>,
     Extension(door): Extension<Door>,
     Json(body): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, ApiReject> {
+) -> Result<Response, ApiReject> {
     if !matches!(door, Door::Token) {
         return Err(ApiReject::refused(
             "the login password is set in the desktop's Settings, not a browser",
@@ -307,6 +353,8 @@ pub(crate) async fn password_write(
     if had && let Err(err) = state.remote.sessions().revoke_all() {
         return Err(reject(GateError::Failed(err.to_string())));
     }
+    // A grant stands for the password it was given for: a change or a clear ends them all.
+    state.remote.grants().revoke_all();
     // Every change is told to the person on the board, so a set they did not make is seen.
     // While no password is set the token door cannot tell the person from an agent, so the
     // first set is the one this notice matters most for. The notice carries no password.
@@ -333,7 +381,13 @@ pub(crate) async fn password_write(
         Ok(event) => state.hub.publish(event.seq),
         Err(err) => tracing::warn!(%err, "could not post the login password notice"),
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
+    // A set or a change was typed by the person in Settings: the desktop is unlocked
+    // for Accept at once, with a fresh grant. A clear leaves nothing to unlock.
+    if clear {
+        return Ok(Json(serde_json::json!({ "ok": true })).into_response());
+    }
+    let grant = state.remote.issue_grant().map_err(reject)?;
+    Ok(grant_reply(&grant, state.remote.now()))
 }
 
 /// `YYYY-MM-DD HH:MM UTC` for `time`, with no calendar crate: civil date from days

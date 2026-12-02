@@ -783,6 +783,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/api/password",
             get(login::password_state).post(login::password_write),
         )
+        .route("/api/password/unlock", post(login::password_unlock))
         .route("/api/sessions", get(login::sessions))
         .route("/api/sessions/{id}", delete(login::revoke))
         .route("/api/tunnels", get(tunnels::list))
@@ -1370,10 +1371,11 @@ async fn action(
 
     // The bearer token is readable by any process of the person's user, agents
     // included, so on its own it must not land or override a task as the
-    // person (S34). Accept and override over the token door also carry the web
-    // password (and are refused when none is set), in `X-Shprd-Password`: a
-    // second factor the agents do not hold. The desktop's Accept dialog asks the
-    // person for it. Sessions already proved it through the fresh rule.
+    // person (S34). Accept and override over the token door also carry proof the
+    // agents do not hold: the accept grant the desktop got by typing the login
+    // password in its Settings (`X-Shprd-Grant`), or the password itself
+    // (`X-Shprd-Password`). With no password set both are refused. Sessions
+    // already proved it through the fresh rule.
     if matches!(
         action,
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
@@ -1382,13 +1384,19 @@ async fn action(
         // Fail closed: with no password set there is no second factor, so the
         // bearer alone is refused, and so is an unreadable password file.
         let set = state.remote.password().is_set().unwrap_or(false);
-        let given = headers
-            .get("x-shprd-password")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let header_text = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let grant = header_text("x-shprd-grant");
+        let given = header_text("x-shprd-password");
         let ok = set
-            && !given.is_empty()
-            && state.remote.password().verify(given).await.unwrap_or(false);
+            && (state.remote.grant_ok(&grant)
+                || (!given.is_empty()
+                    && state.remote.password().verify(&given).await.unwrap_or(false)));
         if !ok {
             return Err(ApiReject::reauth());
         }
