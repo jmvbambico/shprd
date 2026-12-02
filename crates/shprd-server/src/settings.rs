@@ -236,9 +236,12 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
             tracing::warn!(%reason, "the coordinator's tab was not renamed");
         }
     }
+    // The answer's `yours` is read from the files as the write left them: an
+    // Everywhere write changes the very layer it reports.
+    let reread = place.load().ok();
     Ok(SettingsWriteDto {
         outcome: written.outcome.into(),
-        settings: document(state, &loaded, written.resolved),
+        settings: document(state, reread.as_ref().unwrap_or(&loaded), written.resolved),
     })
 }
 
@@ -255,6 +258,7 @@ fn document(state: &AppState, loaded: &Loaded, resolved: Resolved) -> SettingsDt
         checked.messages().to_vec(),
         not_checked,
     )
+    .with_yours(&loaded.file.you)
 }
 
 /// The harness table this service was given, or why it has none.
