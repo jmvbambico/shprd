@@ -657,7 +657,7 @@ fn every_shipped_harness_that_names_a_format_names_its_location() {
         .filter(|spec| spec.transcript.readable())
         .map(|spec| spec.id.as_str())
         .collect();
-    assert_eq!(readable, ["claude", "codex", "opencode", "pi"]);
+    assert_eq!(readable, ["claude", "codex", "kilo", "opencode", "pi"]);
 }
 
 /// A folder store whose session files are not JSON at all is no transcript rather
