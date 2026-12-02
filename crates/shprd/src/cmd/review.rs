@@ -817,6 +817,46 @@ fn reviewed_attempt(task: &Task) -> Result<&Attempt, CliError> {
     }
 }
 
+/// The attempt of a passed task that a review may look at again, or the refusal.
+///
+/// A passed task has a verdict on the commit its review saw; when its branch has
+/// moved since, that verdict no longer covers the head, so the same attempt is
+/// reviewed again at the current head. It needs the completed report a review
+/// reads.
+fn passed_attempt<'a>(env: &ReviewEnv<'_>, task: &'a Task) -> Result<&'a Attempt, CliError> {
+    let attempt = task
+        .attempts
+        .last()
+        .ok_or_else(|| CliError::Invalid(anyhow!("task {:?} has no attempt to review", task.id)))?;
+    if !matches!(
+        attempt.report.as_ref(),
+        Some(report) if report.status == ReportStatus::Completed
+    ) {
+        return Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} has no completed report: there is nothing to review again",
+            task.id,
+            attempt.n
+        )));
+    }
+    // A verdict that covers the branch's current head is final: a second review
+    // of the same commit would only spend a round. The head that cannot be read
+    // goes on to the review, whose diff reads it again and fails loudly.
+    let head = Git::new(&env.spawn.ctx.root)
+        .rev_parse(&format!("{}^{{commit}}", attempt.branch))
+        .ok();
+    if let (Some(head), Some(reviewed)) = (head, shprd_core::rules::reviewed_head(task))
+        && shprd_core::tick::same_commit(reviewed, &head)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} already has a review verdict for the branch's current head: \
+             there is nothing to review again until the branch moves",
+            task.id,
+            attempt.n
+        )));
+    }
+    Ok(attempt)
+}
+
 /// The attempt a review may restart, or the refusal saying why not.
 ///
 /// A restart is for a review that exists and is not decided: the attempt needs
@@ -1856,7 +1896,12 @@ pub fn review(
 ) -> Result<ReviewReport, CliError> {
     let state = env.spawn.ctx.state()?;
     let task = spawn::task_of(&state, &req.task)?;
-    let attempt = if req.again {
+    // A passed task whose branch moved after its review is reviewed again at its
+    // current head: the same attempt, its old verdict replaced by the new one.
+    let rereview = task.status == TaskStatus::Passed;
+    let attempt = if rereview {
+        passed_attempt(env, task)?
+    } else if req.again {
         restartable_attempt(task)?
     } else {
         let attempt = reviewed_attempt(task)?;
@@ -1884,7 +1929,7 @@ pub fn review(
     // A restart replaces the review it restarts: the old reviewer's tab is
     // closed and any findings it half-wrote are removed before the packet is
     // rebuilt, so nothing reads a stale verdict as this review's.
-    if req.again {
+    if req.again || rereview {
         // Refused before the first side effect, because a closed tab and a
         // removed file are not undone by an error on the next line.
         check_restartable_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
@@ -2287,8 +2332,7 @@ pub fn switch_exhausted(
     ctx: &Ctx,
     home: &Path,
 ) -> Vec<shprd_core::review::ReviewSwitch> {
-    use shprd_core::review::ReviewSwitch;
-    let mut out = Vec::new();
+    let out = Vec::new();
     let Ok(state) = ctx.state() else {
         return out;
     };
@@ -2308,11 +2352,44 @@ pub fn switch_exhausted(
     let Ok(env) = ReviewEnv::build(ctx, Some(home)) else {
         return out;
     };
+    switch_exhausted_in(mux, ctx, home, &env, &state, waiting, now_ms)
+}
+
+/// The body of [`switch_exhausted`] over an already built environment and the
+/// reviews it found waiting.
+fn switch_exhausted_in(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    home: &Path,
+    env: &ReviewEnv<'_>,
+    state: &shprd_core::state::RunState,
+    waiting: Vec<(String, u32, String)>,
+    now_ms: u64,
+) -> Vec<shprd_core::review::ReviewSwitch> {
+    use shprd_core::review::ReviewSwitch;
+    let mut out = Vec::new();
     for (task, attempt, reviewer) in waiting {
         // A verdict on its way is not a reviewer to move.
         let findings = findings_path(&env.reviews_dir, &env.spawn.run, &task, attempt);
         if findings.exists() {
             continue;
+        }
+        // A review that already has its stuck card is still waited on: its
+        // verdict is collected from the reviewer's record whatever its pane
+        // says, and the gate it records closes the card.
+        if shprd_core::review::stuck_card_open(state, &task)
+            && let Some(program) = env
+                .spawn
+                .programs
+                .iter()
+                .find(|program| program.spec.id == reviewer)
+        {
+            let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+            if let Some(text) = last_reviewer_text(env, &program.spec, &dir)
+                && collect_verdict(env, &task, attempt, &text)
+            {
+                continue;
+            }
         }
         let Ok(tab) = std::fs::read_to_string(tab_record_path(
             &env.spawn.briefs_dir,
@@ -2327,7 +2404,7 @@ pub fn switch_exhausted(
             // Only a host that answered without the tab says the reviewer is
             // gone; one that failed to answer says nothing.
             Ok(None) => {
-                if let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, true) {
+                if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, true) {
                     out.push(ended);
                 }
                 continue;
@@ -2354,7 +2431,7 @@ pub fn switch_exhausted(
             if matches!(
                 agent_state,
                 shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
-            ) && let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, false)
+            ) && let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false)
             {
                 out.push(ended);
             }
@@ -4353,6 +4430,60 @@ project_dirs = []
         );
     }
 
+    /// Records a passing review verdict for the newest request, as the engine does.
+    fn pass_review(ctx: &Ctx) {
+        let request = recorded_reviews(ctx)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("the review request is missing"));
+        ctx.as_actor(Actor::Engine)
+            .commit(EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: REVIEW_GATE.to_string(),
+                findings: Vec::new(),
+                source: Some(ReviewSource {
+                    reviewer: request.reviewer.clone(),
+                    findings_sha256: "ba7816bf".to_string(),
+                    request_seq: request.seq,
+                }),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// SHP-118: the card and the news offer a review of a passed task whose
+    /// branch moved; it reviews the current head of the same attempt.
+    #[test]
+    fn a_passed_task_whose_branch_moved_is_reviewed_again_at_its_new_head() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let env = scratch.review_env(&ctx, Some("codex/m1"));
+        let mux = scratch.mux();
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        pass_review(&ctx);
+        // Nothing moved: the verdict covers the head, so a plain review is refused.
+        let err = review(&mux, &env, &request(false)).expect_err("nothing moved");
+        assert!(format!("{err}").contains("already has a review verdict"));
+
+        let root = scratch.root();
+        git(root, &["checkout", "-q", "feature/t1"]);
+        std::fs::write(root.join("README.md"), "scratch\nand more change\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "t1 more work"]);
+        git(root, &["checkout", "-q", "main"]);
+        let moved = Git::new(root).rev_parse("feature/t1").unwrap();
+
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Passed);
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = &state.tasks["T1"];
+        assert_eq!(task.status, TaskStatus::Reported, "the review is out again");
+        assert_eq!(task.attempts.len(), 1, "the same attempt");
+        assert_eq!(shprd_core::rules::reviewed_head(task), Some(moved.as_str()));
+        assert_eq!(recorded_reviews(&ctx).len(), 2);
+    }
+
     /// A restart never deletes findings the reviewer finished writing.
     ///
     /// The reviewer can be ahead of the watch: the file is written and valid,
@@ -5194,6 +5325,81 @@ project_dirs = []
         assert!(!packet.join("findings.json").exists());
     }
 
+    /// A task with a pi review requested, optionally with its stuck card raised.
+    fn pi_review_waiting(scratch: &Scratch, ctx: &Ctx, stuck: bool) {
+        scratch.reported(ctx);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "pi".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        if stuck {
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: shprd_core::review::stuck_ask(1, 1),
+                ask_kind: shprd_core::ask::AskKind::Question,
+                text: "not finished after 30 minutes".to_string(),
+                options: shprd_core::review::stuck_options(),
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+
+    const FENCED_CLEAN: &str = "Done.\n```json\n[]\n```";
+
+    #[test]
+    fn a_verdict_said_after_the_stuck_card_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        let state = ctx.state().unwrap();
+        assert!(shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        let out = switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_stuck_review_with_no_verdict_yet_collects_nothing() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, "still reading the diff");
+        let state = ctx.state().unwrap();
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
     #[test]
     fn an_unfenced_json_verdict_at_the_end_of_a_message_is_collected() {
         let scratch = Scratch::new();
@@ -5208,6 +5414,33 @@ project_dirs = []
         let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
         let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
         assert_eq!(findings[0].title, "raw");
+    }
+
+    #[test]
+    fn a_verdict_said_while_the_review_is_merely_pending_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, false);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        // The reviewer's tab is recorded, and the host no longer has it.
+        let record = tab_record_path(&env.spawn.briefs_dir, "t1", "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        write_file(&record, "gone-tab\n").unwrap();
+        let state = ctx.state().unwrap();
+        assert!(!shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
     }
 
     #[test]

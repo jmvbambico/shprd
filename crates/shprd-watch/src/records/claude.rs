@@ -180,10 +180,8 @@ fn truncated_message(text: &str, error: &str, api_error: &str) -> String {
 /// The year is the UTC year of the record's own timestamp, since the text
 /// never carries one. Anything unparseable yields `None`.
 fn parse_reset(text: &str, at_ms: u64) -> Option<u64> {
-    let start = text.to_lowercase().find("resets ")? + "resets ".len();
-    let tokens: Vec<&str> = text[start..].split_whitespace().collect();
-    let month = month_number(tokens.first()?)?;
-    let day: u32 = tokens.get(1)?.trim_end_matches(',').parse().ok()?;
+    let start = text.to_ascii_lowercase().find("resets ")? + "resets ".len();
+    let tokens: Vec<&str> = text.get(start..)?.split_whitespace().collect();
     let (hour, minute) = tokens.iter().find_map(|t| parse_clock(t))?;
     let zone = tokens.iter().find_map(|t| {
         t.strip_prefix('(')?
@@ -191,7 +189,32 @@ fn parse_reset(text: &str, at_ms: u64) -> Option<u64> {
             .or_else(|| Some(t.trim_start_matches('(')))
     })?;
     let year = utc_year(Some(at_ms))?;
-    zoned_ms(zone, year, month, day, hour, minute)
+    let Some(month) = tokens.first().and_then(|t| month_number(t)) else {
+        tokens.first().and_then(|t| parse_clock(t))?;
+        // `resets 1:30am (tz)`: the next occurrence of that clock after the record.
+        let tz: chrono_tz::Tz = zone.parse().ok()?;
+        let at =
+            chrono::DateTime::from_timestamp_millis(i64::try_from(at_ms).ok()?)?.with_timezone(&tz);
+        let mut date = at.date_naive();
+        for _ in 0..3 {
+            let naive = date.and_hms_opt(hour, minute, 0)?;
+            if let Some(local) = chrono::TimeZone::from_local_datetime(&tz, &naive).earliest() {
+                let ms = u64::try_from(local.timestamp_millis()).ok()?;
+                if ms > at_ms {
+                    return Some(ms);
+                }
+            }
+            date = date.succ_opt()?;
+        }
+        return None;
+    };
+    let day: u32 = tokens.get(1)?.trim_end_matches(',').parse().ok()?;
+    let ms = zoned_ms(zone, year, month, day, hour, minute)?;
+    // The text has no year: a January reset read from a December record is next year's.
+    if ms + 86_400_000 < at_ms {
+        return zoned_ms(zone, year + 1, month, day, hour, minute);
+    }
+    Some(ms)
 }
 
 /// The 1-based month number of an English three-letter abbreviation.
@@ -387,10 +410,29 @@ mod tests {
         let at = 1_793_082_600_000;
         let text = "You've hit your weekly limit · resets Oct 27 at 12pm (Asia/Saigon)";
         assert_eq!(parse_reset(text, at), Some(1_793_077_200_000));
+        // A date a week before the record has no year in the text: next year's.
         assert_eq!(
             parse_reset("resets Oct 20 at 6pm (Asia/Saigon)", at),
-            Some(1_792_494_000_000)
+            Some(1_824_030_000_000)
         );
         assert_eq!(parse_reset("resets someday at 9:15am (UTC)", at), None);
+        // Clock only: the next 1:30am in Saigon after the record (06:30 UTC = 13:30 there).
+        assert_eq!(
+            parse_reset("5-hour limit · resets 1:30am (Asia/Saigon)", at),
+            Some(1_793_125_800_000)
+        );
+        // December record, January reset: next year.
+        let dec = 1_798_545_600_000; // 2026-12-29T12:00Z
+        assert_eq!(
+            parse_reset("resets Jan 2 at 9am (UTC)", dec),
+            Some(1_798_880_400_000)
+        );
+        // March record, January reset (more than a day back): rolls to next year.
+        let mar = 1_773_576_000_000; // 2026-03-15T12:00Z
+        assert_eq!(
+            parse_reset("resets Jan 2 at 9am (UTC)", mar),
+            Some(1_798_880_400_000)
+        );
+        assert_eq!(parse_reset("resets İ 2 at 9am (UTC)", dec), None);
     }
 }

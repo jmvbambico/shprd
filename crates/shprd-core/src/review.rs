@@ -249,6 +249,39 @@ pub fn stuck_body(task: &str, attempt: u32, reviewer: &str, minutes: u64) -> Str
     )
 }
 
+/// Extra minutes a review may take for each path the attempt changed.
+const STUCK_EXTRA_PER_PATH_MS: u64 = 2 * 60 * 1000;
+/// The most the stuck threshold grows to, whatever the diff size.
+const STUCK_MAX_MS: u64 = 3 * 60 * 60 * 1000;
+
+/// How long a review of an attempt that changed `paths` files may take before a
+/// card is raised: `base_ms`, plus two minutes per changed path, at most three
+/// hours. A big diff takes a reviewer longer to read.
+pub fn stuck_after_ms(base_ms: u64, paths: usize) -> u64 {
+    base_ms
+        .saturating_add(STUCK_EXTRA_PER_PATH_MS.saturating_mul(paths as u64))
+        .min(STUCK_MAX_MS.max(base_ms))
+}
+
+/// Whether a stuck card was raised for the task's current review request and is
+/// still open: the review is being waited on, so its verdict is still collected.
+pub fn stuck_card_open(state: &RunState, task: &str) -> bool {
+    let Some(request) = state
+        .tasks
+        .get(task)
+        .and_then(|found| found.latest_attempt())
+        .and_then(|current| current.reviews.last())
+    else {
+        return false;
+    };
+    state.asks.values().any(|ask| {
+        ask.task == task
+            && ask.id.starts_with(STUCK_ASK_PREFIX)
+            && ask.raised_seq > request.seq
+            && ask.answer.is_none()
+    })
+}
+
 /// A review that has been out too long.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StuckReview {
@@ -295,7 +328,11 @@ pub fn stuck_reviews(
             continue;
         };
         let age = now_ms.saturating_sub(asked_at);
-        if age < after_ms {
+        let paths = task
+            .latest_attempt()
+            .and_then(|current| current.report.as_ref())
+            .map_or(0, |report| report.changed_paths.len());
+        if age < stuck_after_ms(after_ms, paths) {
             continue;
         }
         let prefix = format!("{STUCK_ASK_PREFIX}{attempt}-");
@@ -706,6 +743,14 @@ pub enum FindingsError {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    #[test]
+    fn the_stuck_threshold_grows_with_the_diff_and_is_capped() {
+        let base = super::STUCK_AFTER_MS;
+        assert_eq!(super::stuck_after_ms(base, 0), base);
+        assert_eq!(super::stuck_after_ms(base, 10), base + 20 * 60 * 1000);
+        assert_eq!(super::stuck_after_ms(base, 10_000), 3 * 60 * 60 * 1000);
+    }
 
     use std::io::Write;
     use std::path::Path;

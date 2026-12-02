@@ -8,6 +8,7 @@ version.workspace = true
 
 [dependencies]
 shprd-mux = { path = "../shprd-mux" }
+shprd-agents = { path = "../shprd-agents" }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 rusqlite = { workspace = true }

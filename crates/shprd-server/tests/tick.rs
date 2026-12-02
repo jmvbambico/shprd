@@ -3020,6 +3020,43 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
 }
 
 #[test]
+fn a_verdict_after_the_stuck_card_is_recorded_and_closes_the_card() {
+    let fixture = reviewer_out();
+    let worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    let later = SystemClock.now_ms() + shprd_core::review::STUCK_AFTER_MS + 1;
+    worker.watch_reviews(later);
+    let state = fixture.state();
+    assert!(shprd_core::review::stuck_card_open(&state, "A"));
+    // The reviewer finishes after the card: the gate is recorded.
+    let request = state.tasks["A"].latest_attempt().unwrap().reviews[0].clone();
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: String::from("A"),
+            attempt: 1,
+            gate: String::from("review"),
+            findings: Vec::new(),
+            source: Some(ReviewSource {
+                reviewer: request.reviewer.clone(),
+                findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                request_seq: request.seq,
+            }),
+        },
+    );
+    let state = fixture.state();
+    assert!(!shprd_core::review::stuck_card_open(&state, "A"));
+    let ask = state.asks.values().next().expect("the card");
+    assert_eq!(
+        ask.answer.as_ref().map(|a| a.text.as_str()),
+        Some("reviewed")
+    );
+}
+
+#[test]
 fn a_review_with_no_reviewer_left_is_one_plain_card_asked_again_once_answered() {
     let fixture = reviewer_out();
     let mut worker = reviewing(
@@ -4110,4 +4147,92 @@ fn a_recorded_pull_request_the_newest_look_calls_closed_reads_as_none() {
 fn a_recorded_pull_request_the_newest_look_calls_open_is_kept() {
     let facts = live_pr_facts(false, false, Some(true));
     assert_eq!(facts.number, Some(7));
+}
+
+/// A worktree on a task branch that did its own work, and the integration branch
+/// it forked from: `(guard, path, reviewed sha)`. The test then moves it.
+fn moved_branch() -> (TempDir, String, String) {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path();
+    git_in(path, &["init", "-b", "main"]);
+    git_in(path, &["commit", "--allow-empty", "-m", "start"]);
+    git_in(path, &["branch", "integration/m8"]);
+    git_in(path, &["checkout", "-b", "task"]);
+    std::fs::write(path.join("own.txt"), "mine\n").expect("write");
+    git_in(path, &["add", "own.txt"]);
+    git_in(path, &["commit", "-m", "task work"]);
+    let reviewed = git_in(path, &["rev-parse", "HEAD"]).trim().to_string();
+    git_in(path, &["checkout", "integration/m8"]);
+    std::fs::write(path.join("other.txt"), "theirs\n").expect("write");
+    git_in(path, &["add", "other.txt"]);
+    git_in(path, &["commit", "-m", "integration moves"]);
+    git_in(path, &["checkout", "task"]);
+    let shown = path.display().to_string();
+    (dir, shown, reviewed)
+}
+
+#[test]
+fn a_merge_of_the_integration_branch_alone_re_pins_the_review_and_says_so() {
+    // SHP-118: only integration was merged in after the review, so the task's
+    // diff is the one that was reviewed: the pass moves the pin, records it, and
+    // raises no 'new commits' card.
+    let (guard, path, reviewed) = moved_branch();
+    git_in(guard.path(), &["merge", "--no-edit", "integration/m8"]);
+    let head = git_in(guard.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_ne!(reviewed, head);
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", &reviewed, &path, "task", 1));
+    let fixture = Fixture::plain(log);
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.tick().expect("the pass ran");
+    let events = fixture.events();
+    let repinned: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ReviewRepinned { from, head, .. } => Some((from.clone(), head.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repinned, vec![(reviewed, head.clone())]);
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    assert_eq!(shprd_core::rules::reviewed_head(task), Some(head.as_str()));
+    assert!(
+        !state
+            .escalations
+            .iter()
+            .any(|e| e.body.contains("new commits after its review")),
+        "no card for a merge that changed nothing"
+    );
+}
+
+#[test]
+fn a_commit_of_the_tasks_own_after_the_review_is_not_re_pinned() {
+    let (guard, path, reviewed) = moved_branch();
+    std::fs::write(guard.path().join("own.txt"), "mine, changed\n").expect("write");
+    git_in(guard.path(), &["commit", "-a", "-m", "more task work"]);
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", &reviewed, &path, "task", 1));
+    let fixture = Fixture::plain(log);
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.tick().expect("the pass ran");
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewRepinned { .. })),
+        "a new commit of the task's own needs a new review"
+    );
 }
