@@ -158,12 +158,19 @@ export function AcceptDialog({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // In the password step, Escape leaves that step and keeps the card (and
+        // what is on it); a second one closes the card (ND10).
+        if (askPassword) {
+          setAskPassword(false);
+          setPassword("");
+          return;
+        }
         onClose();
       }
     };
     globalThis.addEventListener("keydown", onKey);
     return () => globalThis.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, askPassword]);
 
   const send = useCallback(
     async (verb: Verb, extra: { reason?: string } = {}) => {
