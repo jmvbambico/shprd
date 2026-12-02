@@ -136,23 +136,47 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Drained {
     receive
 }
 
-/// Kills `child` and, on unix, the process group it leads, then reaps it.
+/// How long a child gets to clean up after `TERM` before it is killed.
+///
+/// git removes its `index.lock` and friends on `TERM`; a `KILL` leaves them.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Sends `signal` to the process group `child` leads. Best effort.
+#[cfg(unix)]
+fn signal_group(child: &Child, signal: &str) {
+    for program in ["/bin/kill", "/usr/bin/kill"] {
+        if std::path::Path::new(program).is_file() {
+            let group = format!("-{}", child.id());
+            let mut command = Command::new(program);
+            command
+                .args([signal, "--", group.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = status(&mut command);
+            break;
+        }
+    }
+}
+
+/// Stops `child` and, on unix, the process group it leads, then reaps it.
+///
+/// `TERM` first, so a child that cleans up after itself (git, with its lock
+/// files) can; after [`TERM_GRACE`] whatever is left is killed.
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        for program in ["/bin/kill", "/usr/bin/kill"] {
-            if std::path::Path::new(program).is_file() {
-                let group = format!("-{}", child.id());
-                let mut command = Command::new(program);
-                command
-                    .args(["-KILL", "--", group.as_str()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let _ = status(&mut command);
-                break;
+        signal_group(child, "-TERM");
+        let deadline = Instant::now() + TERM_GRACE;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                // The leader is gone; a descendant may not be.
+                signal_group(child, "-KILL");
+                return;
             }
+            thread::sleep(POLL);
         }
+        signal_group(child, "-KILL");
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -211,6 +235,23 @@ mod tests {
 
     use super::*;
     use std::cell::Cell;
+
+    /// A timed-out child gets `TERM` before `KILL`, so it can clean up.
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_child_is_told_to_stop_before_it_is_killed() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let marker = dir.path().join("cleaned");
+        let script = format!(
+            "trap 'touch {}; exit 0' TERM; echo ready; while true; do sleep 0.05; done",
+            marker.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", script.as_str()]);
+        let err = output_timeout(&mut command, Duration::from_millis(700)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(marker.exists(), "the child never saw TERM");
+    }
 
     /// The error the kernel returns for a file that is open for writing.
     fn busy() -> io::Error {

@@ -907,7 +907,7 @@ impl Worker {
         else {
             return;
         };
-        let Ok(Some(lock)) = integrate::try_lock_run(&self.home, &name, &run.run_id) else {
+        let Ok(Some(lock)) = integrate::try_lock_run_in(layout, &name, &run.run_id) else {
             return;
         };
         let actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state);
@@ -983,7 +983,7 @@ impl Worker {
         // exactly as they were, and look again next pass.
         let lock = match repo_name
             .as_deref()
-            .map(|name| integrate::try_lock_run(&self.home, name, &run.run_id))
+            .map(|name| integrate::try_lock_run_in(&layout, name, &run.run_id))
         {
             Some(Ok(Some(lock))) => Some(lock),
             Some(Ok(None)) | None => return,
@@ -1081,7 +1081,8 @@ impl Worker {
         else {
             return;
         };
-        let Ok(Some(_lock)) = integrate::try_lock_run(&self.home, &repo_name, &run.run_id) else {
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let Ok(Some(_lock)) = integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) else {
             return;
         };
         // The idle sweep has just let go of the worktree, so the branch is
@@ -1200,10 +1201,10 @@ impl Worker {
         else {
             return false;
         };
-        let Ok(Some(_lock)) = integrate::try_lock_run(&self.home, &repo_name, &run.run_id) else {
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let Ok(Some(_lock)) = integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) else {
             return false;
         };
-        let layout = Layout::from_settings(&self.home, &self.repo);
         let Ok(worktree) = integrate::open_integration_branch(
             &self.repo,
             &layout,
@@ -1287,7 +1288,7 @@ impl Worker {
         }
         // Held for exactly the detach: a verb that starts between the check and
         // the switch waits for it, and one already running makes this a no-op.
-        let _lock = match integrate::try_lock_run(&self.home, &repo_name, &run.run_id) {
+        let _lock = match integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) {
             Ok(Some(lock)) => lock,
             Ok(None) => {
                 tracing::debug!(run = %run.run_id, "a verb holds the integration lock, so the idle sweep left the worktree alone");
@@ -2958,8 +2959,22 @@ impl Worker {
         // One land of a task at a time across processes: a hand-run `shprd tick`
         // or `shprd land` waits here, then finds the task landed.
         let layout = Layout::from_settings(&self.home, &self.repo);
-        let _land = integrate::lock_land_in(&layout, &repo_name, task)
-            .map_err(|err| LandFail::at(task, "taking the land lock", err))?;
+        // `try_`: another lander may hold it for as long as a gate takes, and
+        // waiting would freeze the pass; the next pass finds the task landed or
+        // lands it.
+        let _land = match integrate::try_lock_land_in(&layout, &repo_name, task) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Ok(StepReport::err(
+                    "land",
+                    task,
+                    waiting_message(
+                        "another command is landing this task; landing is retried next pass",
+                    ),
+                ));
+            }
+            Err(err) => return Err(LandFail::at(task, "taking the land lock", err)),
+        };
         // What the pass planned from is older than whatever landed while this
         // one waited, so the log is read again under the lock.
         let fresh = ledger::load(&self.repo).ok().map(|(fresh, _)| fresh);
@@ -3119,7 +3134,8 @@ impl Worker {
         // there, and a second merge at the same time can rewind the first.
         // Waiting would hold the pass, so a busy lock ends this attempt and the
         // next pass lands the task.
-        let _run_lock = match integrate::try_lock_run(&self.home, &repo_name, &run.run_id) {
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let _run_lock = match integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) {
             Ok(Some(lock)) => lock,
             Ok(None) => {
                 return Ok(StepReport::failed(
@@ -3131,7 +3147,6 @@ impl Worker {
             }
             Err(err) => return Err(LandFail::at(&task.id, "taking the run lock", err)),
         };
-        let layout = Layout::from_settings(&self.home, &self.repo);
         let worktree = integrate::open_integration_branch(
             &self.repo,
             &layout,

@@ -525,6 +525,9 @@ fn one_event(events: Vec<Event>) -> Result<Event, LogError> {
     })
 }
 
+/// How long a writer waits for the log's exclusive lock before giving up.
+const LOG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The log's exclusive lock, released when dropped.
 struct Exclusive<'a> {
     file: &'a File,
@@ -535,10 +538,32 @@ struct Exclusive<'a> {
 impl<'a> Exclusive<'a> {
     /// Waits for and takes the lock on `file`.
     fn take(file: &'a File, path: &'a Path) -> Result<Self, LogError> {
-        file.lock().map_err(|source| LogError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        // Bounded: a holder that hangs must fail one append, not freeze every
+        // writer (and the service's pass) with no message.
+        let deadline = std::time::Instant::now() + LOG_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::Error(source)) => {
+                    return Err(LogError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(LogError::Io {
+                            path: path.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out waiting for the log's lock",
+                            ),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
         Ok(Self {
             file,
             path,
