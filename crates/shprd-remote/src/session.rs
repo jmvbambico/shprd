@@ -590,6 +590,19 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_stamp_further_ahead_than_the_window_counts_as_stale() {
+        let (_dir, _clock, sessions) = fixture();
+        let (_id, mut record) = sessions.create(Some(MAC), false).expect("a session");
+        let now = 1_700_000_000;
+        record.fresh_until = now + FRESH_SECS;
+        assert!(record.fresh(now), "a stamp the service writes is fresh");
+        record.fresh_until = now + FRESH_SECS + 1;
+        assert!(!record.fresh(now), "a hand-edited far-future stamp is stale");
+        record.fresh_until = now - 1;
+        assert!(!record.fresh(now), "a past stamp is stale");
+    }
+
+    #[test]
     fn a_session_is_found_by_the_id_its_cookie_carries_and_never_stored_raw() {
         let (_dir, _clock, sessions) = fixture();
         let (id, record) = sessions.create(Some(IPHONE), false).expect("a session");

@@ -728,3 +728,22 @@ async fn a_public_tunnel_over_the_token_needs_the_persons_proof() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// NS8, no-password branch: with no password set a public tunnel is refused over
+/// the token whatever proof is sent, by the manager's own rule.
+#[tokio::test]
+async fn a_public_tunnel_over_the_token_is_refused_while_no_password_is_set() {
+    let fixture = Fixture::new();
+    let start = json!({"provider": "cloudflared"});
+    for request in [
+        fixture.token_post("/api/tunnels/start", start.clone()),
+        fixture.token_post_without_proof("/api/tunnels/start", start.clone()),
+    ] {
+        let (status, body, _) = fixture.send(request).await;
+        assert!(!status.is_success(), "no tunnel without a password: {body}");
+        assert!(
+            body.to_string().contains("no login password"),
+            "the refusal says why: {body}"
+        );
+    }
+}
