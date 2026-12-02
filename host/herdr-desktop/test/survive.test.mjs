@@ -64,3 +64,27 @@ test("a press with no client finds the service instead of doing nothing", async 
   const kept = { client: { id: () => "x" } };
   assert.equal(await ensureClient(kept), kept.client);
 });
+
+test("past the hold, a pane that still holds rows says the failure above them (ND21)", async () => {
+  const { heldLine } = await import("../mods/lib/client.js");
+  assert.equal(heldLine({ state: board, holding: "Reconnecting…", failure: null }), "Reconnecting…");
+  assert.equal(heldLine({ state: board, holding: null, failure: "the service said 500" }), "the service said 500");
+  assert.equal(heldLine({ state: null, holding: null, failure: "the service said 500" }), null, "no rows: the failure stands in their place");
+  assert.equal(heldLine({ state: board, holding: null, failure: null }), null);
+  const { record, walk } = await import("gpui-kit");
+  const { default: Agents } = await import("../mods/shprd-agents/main.js");
+  const pane = new Agents();
+  pane.cx = { notify() {} };
+  pane.state = board;
+  pane.failure = "the service said 500";
+  pane.holding = null;
+  pane.icons = {};
+  record(true);
+  let text = "";
+  try {
+    text = JSON.stringify(walk(pane.render()));
+  } finally {
+    record(false);
+  }
+  assert.match(text, /the service said 500/);
+});

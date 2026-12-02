@@ -22,7 +22,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { shared, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { heldLine, adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { card as surface, cardHeader, note } from "./lib/panel.js";
 import { PR_WORDS, branchLine, openUrl, prSize, taskPr } from "./lib/taskpr.js";
@@ -53,7 +53,7 @@ export default class TaskPr extends View {
   /** The task the panel picked, from the one shared selection. */
   /** The pane's surface, with the quiet "Reconnecting…" line under the header while a read is held (D23). */
   surf(t, kids) {
-    return surface(t, this.holding ? [kids[0], note(t, this.holding), ...kids.slice(1)] : kids);
+    return surface(t, heldLine(this) ? [kids[0], note(t, heldLine(this)), ...kids.slice(1)] : kids);
   }
 
   selected() {
