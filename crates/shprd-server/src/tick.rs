@@ -911,11 +911,7 @@ impl Worker {
             match outcome.result {
                 // One action's events (an archive ref and the branch it
                 // archived) are written together.
-                Ok(kinds) => {
-                    if let Err(err) = self.commit_all(kinds) {
-                        tracing::warn!(%err, "could not record a cleanup");
-                    }
-                }
+                Ok(kinds) => self.record_cleanup(kinds, ""),
                 Err(error) => {
                     tracing::warn!(step = %outcome.action.describe(), %error, "a cleanup for space failed")
                 }
@@ -997,9 +993,7 @@ impl Worker {
                 let task = outcome.action.task().cloned().unwrap_or_default();
                 match outcome.result {
                     Ok(kinds) => {
-                        if let Err(err) = self.commit_all(kinds) {
-                            tracing::warn!(%task, %err, "could not record a cleanup");
-                        }
+                        self.record_cleanup(kinds, &task);
                         report.steps.push(StepReport::ok(
                             "clean",
                             &task,
@@ -3475,6 +3469,27 @@ impl Worker {
         let event = ledger::commit(&self.repo, &self.actor, kind).map_err(|err| err.to_string())?;
         after_write(&self.after_write, &self.repo);
         Ok(event.seq)
+    }
+
+    /// Records what one cleanup action did, after the fact.
+    ///
+    /// The action's events go in as one batch. The removal already happened, so
+    /// a batch the rules refuse is not the end of it: each event is then tried
+    /// on its own, so the ledger still learns the parts it accepts, and each
+    /// refusal is a warning.
+    fn record_cleanup(&self, kinds: Vec<EventKind>, task: &str) {
+        let Err(err) = self.commit_all(kinds.clone()) else {
+            return;
+        };
+        if kinds.len() < 2 {
+            tracing::warn!(%task, %err, "could not record a cleanup");
+            return;
+        }
+        for kind in kinds {
+            if let Err(err) = self.commit(kind) {
+                tracing::warn!(%task, %err, "could not record a cleanup");
+            }
+        }
     }
 
     /// Appends `kinds` as one batch, all or none, and answers their sequences.

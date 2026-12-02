@@ -1872,4 +1872,65 @@ mod board_cache_tests {
         assert_eq!(events.len(), 2);
         assert!(state.tasks.contains_key("SHP-1"));
     }
+
+    #[tokio::test]
+    async fn a_newer_builds_event_in_the_log_still_serves_the_board_and_its_notices() {
+        let (app, repo, _state, _home) = app();
+        let path = repo.path().join(".shprd").join("events.jsonl");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(
+            "{\"seq\":2,\"at_ms\":4070908800000,\"actor\":{\"type\":\"engine\"},\"kind\":\"from_a_newer_build\",\"what\":1}\n",
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let (state, events) = crate::ledger::load(repo.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(state.skipped.len(), 1);
+        let since = crate::ledger::read_since(repo.path(), 0).unwrap();
+        let notices = crate::ledger::notices(&since).unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[1].kind, "from_a_newer_build");
+        assert!(cached_board(&app.state).await.is_ok());
+
+        // And the run goes on after it.
+        let next = crate::ledger::commit(
+            repo.path(),
+            &Actor::Human,
+            EventKind::TaskAdded {
+                task: "SHP-1".to_string(),
+                title: "shprd test task".to_string(),
+                scope: Vec::new(),
+                acceptance: vec!["works in 2099".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(next.seq, 3);
+    }
+
+    #[test]
+    fn a_write_to_a_log_that_does_not_fold_is_a_read_error_not_a_refusal() {
+        let (_app, repo, _state, _home) = app();
+        let path = repo.path().join(".shprd").join("events.jsonl");
+        let first = std::fs::read_to_string(&path).unwrap();
+        let second = first.replacen("\"seq\":1", "\"seq\":2", 1);
+        std::fs::write(&path, format!("{first}{second}")).unwrap();
+        let err = crate::ledger::commit(
+            repo.path(),
+            &Actor::Human,
+            EventKind::RunFinished {
+                abandoned: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::ledger::CommitError::Read(crate::ledger::ReadError::Fold(_))
+            ),
+            "{err:?}"
+        );
+    }
 }

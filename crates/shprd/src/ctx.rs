@@ -225,12 +225,26 @@ impl Ctx {
         let mut log = EventLog::open(&self.log_path)
             .map_err(|err| CliError::other(anyhow!(err).context("opening the event log")))?;
         log.append_ruled(self.actor.clone(), kinds, &SystemClock)
-            .map_err(|err| match err {
-                AppendError::Refused(refused) => CliError::Refused(refused),
-                AppendError::Log(err) => {
-                    CliError::other(anyhow!(err).context("appending to the event log"))
+            .map_err(|err| self.append_error(err))
+    }
+
+    /// Maps an append's failure, telling a log that does not fold from a
+    /// refusal: the rules refuse everything on such a log, with the rule the
+    /// log broke, and that is the run's fault rather than the verb's.
+    fn append_error(&self, err: AppendError) -> CliError {
+        match err {
+            AppendError::Refused(refused) => {
+                match EventLog::load(&self.log_path).map(|snapshot| snapshot.state().err()) {
+                    Ok(Some(broken)) => {
+                        CliError::other(anyhow!(broken).context("folding the event log"))
+                    }
+                    _ => CliError::Refused(refused),
                 }
-            })
+            }
+            AppendError::Log(err) => {
+                CliError::other(anyhow!(err).context("appending to the event log"))
+            }
+        }
     }
 
     /// Appends a `TaskAdded` event, naming it the next free `<PREFIX>-<n>` (e.g. `SHP-12`) when `task`
@@ -254,12 +268,7 @@ impl Ctx {
             snapshot.state()?.check_as(&actor, &kind, now_ms)?;
             Ok(kind)
         })
-        .map_err(|err| match err {
-            AppendError::Refused(refused) => CliError::Refused(refused),
-            AppendError::Log(err) => {
-                CliError::other(anyhow!(err).context("appending to the event log"))
-            }
-        })
+        .map_err(|err| self.append_error(err))
     }
 }
 

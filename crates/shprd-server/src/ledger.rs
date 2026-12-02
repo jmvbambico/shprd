@@ -227,10 +227,24 @@ pub fn commit_batch(
     }
     let mut log = EventLog::open(&path)?;
     log.append_ruled(actor.clone(), kinds, &SystemClock)
-        .map_err(|err| match err {
-            AppendError::Refused(refused) => CommitError::Refused(refused),
-            AppendError::Log(err) => CommitError::Log(err),
-        })
+        .map_err(|err| commit_error(&path, err))
+}
+
+/// Maps an append's failure, telling a log that does not fold from a refusal.
+///
+/// The rules refuse everything on a log that does not fold, with the rule the
+/// log broke: that is the run's fault, not the caller's, so it is a read error
+/// rather than a refusal of what the caller asked for.
+fn commit_error(path: &Path, err: AppendError) -> CommitError {
+    match err {
+        AppendError::Refused(refused) => {
+            match EventLog::load(path).map(|snapshot| snapshot.state().err()) {
+                Ok(Some(broken)) => CommitError::Read(ReadError::Fold(broken)),
+                _ => CommitError::Refused(refused),
+            }
+        }
+        AppendError::Log(err) => CommitError::Log(err),
+    }
 }
 
 /// Appends a `TaskAdded` event, giving it the next free `<PREFIX>-<n>` id when `task`
@@ -252,7 +266,8 @@ pub fn commit_task_added(
     } else {
         id_prefix.to_owned()
     };
-    let mut log = EventLog::open(&log_path(repo))?;
+    let path = log_path(repo);
+    let mut log = EventLog::open(&path)?;
     let check_actor = actor.clone();
     log.append_built(actor.clone(), &SystemClock, move |snapshot, now_ms| {
         let mut kind = kind;
@@ -263,10 +278,7 @@ pub fn commit_task_added(
         snapshot.state()?.check_as(&check_actor, &kind, now_ms)?;
         Ok(kind)
     })
-    .map_err(|err| match err {
-        AppendError::Refused(refused) => CommitError::Refused(refused),
-        AppendError::Log(err) => CommitError::Log(err),
-    })
+    .map_err(|err| commit_error(&path, err))
 }
 
 #[cfg(test)]
@@ -319,7 +331,7 @@ mod perf {
         while out.len() < n {
             let task = format!("TST-{}", i % tasks);
             let kind = match i % 8 {
-                0 | 1 | 2 => EventKind::TaskStatus {
+                0..=2 => EventKind::TaskStatus {
                     task,
                     message: format!("shprd test step {i}"),
                     progress: Some(u8::try_from(i % 100).unwrap_or(0)),
@@ -443,6 +455,45 @@ mod perf {
             let clone = started.elapsed() / loads;
             println!(
                 "PERF-PARTS events={n} warm_load={warm:?} synced_append={append_only:?} state_handout={clone:?}"
+            );
+
+            // A pass holds what it read across its writes, so the next read
+            // copies the shared state and events before it adds to them.
+            let started = Instant::now();
+            for k in 0..appends {
+                let held = load(dir.path())?;
+                commit(
+                    dir.path(),
+                    &Actor::Engine,
+                    EventKind::TaskStatus {
+                        task: "TST-1".to_string(),
+                        message: format!("shprd test held {k}"),
+                        progress: None,
+                    },
+                )?;
+                let (_, events) = load(dir.path())?;
+                assert_eq!(events.len(), held.1.len() + 1);
+                drop(held);
+            }
+            let held = started.elapsed() / appends;
+
+            // A verb in a new process starts with nothing read: its first write
+            // parses and folds the whole log once.
+            let fresh = tempfile::tempdir()?;
+            fixture(fresh.path(), n)?;
+            let started = Instant::now();
+            commit(
+                fresh.path(),
+                &Actor::Engine,
+                EventKind::TaskStatus {
+                    task: "TST-0".to_string(),
+                    message: "shprd test cold".to_string(),
+                    progress: None,
+                },
+            )?;
+            let cold = started.elapsed();
+            println!(
+                "PERF-HELD events={n} held_across_append+load={held:?} cold_first_commit={cold:?}"
             );
         }
         Ok(())
