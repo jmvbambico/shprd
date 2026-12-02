@@ -137,7 +137,26 @@ def main():
         sc.say(f"button:Review -> {r}")
         time.sleep(3)
         sc.shot(e, out, "nd22-2-after-Review-accept-card-open")
-        sc.say("commands: " + sc.run(["herdr-app", "commands"], e, timeout=20).stdout[:1500])
+        # ND23: the card says "You chose: Review" for 5 s, then has its buttons back.
+        sc.app_do(e, "overlay.close")
+        time.sleep(1)
+        sc.shot(e, out, "nd23-1-card-says-you-chose-1s")
+        time.sleep(7)
+        sc.shot(e, out, "nd23-2-card-has-its-buttons-back-8s")
+        # ND21: the service is alive but answers nothing for 80 s (past the 60 s hold); the panes say so.
+        svc = json.load(open(f"{e['XDG_STATE_HOME']}/shprd/service.json"))
+        pid = int(svc["pid"])
+        sc.say(f"stopping the private service pid {pid} for 80 s")
+        os.kill(pid, 19)
+        try:
+            time.sleep(35)
+            sc.shot(e, out, "nd21-1-service-hung-35s-reconnecting")
+            time.sleep(45)
+            sc.shot(e, out, "nd21-2-service-hung-80s-past-the-hold")
+        finally:
+            os.kill(pid, 18)
+        time.sleep(8)
+        sc.shot(e, out, "nd21-3-service-back")
         if args.hold:
             open(f"{base}/env.sh", "w").write("".join(f"export {k}='{v}'\n" for k, v in e.items()))
             while not os.path.exists(f"{base}/quit"):
