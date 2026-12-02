@@ -273,11 +273,20 @@ mod tests {
 
     #[tokio::test]
     async fn capture_times_out_instead_of_hanging() {
-        let dir = tempfile::tempdir().unwrap();
-        let slow = script(dir.path(), "slow", "exec sleep 30");
-        let got = capture(&slow, &[], Duration::from_millis(300)).await;
+        // Run the real `sleep` rather than a script written just now: a script
+        // we just wrote can fail to start with "Text file busy" when another
+        // test thread forks while the file is still open for writing.
+        let started = std::time::Instant::now();
+        let got = capture(Path::new("/bin/sleep"), &["60"], Duration::from_millis(300)).await;
         assert!(!got.ok);
         assert!(got.err.contains("timed out"), "{}", got.err);
+        // The child would run for 60s; the bound only has to prove it was cut
+        // off long before that, so it holds on a slow, loaded runner.
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
