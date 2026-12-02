@@ -1133,7 +1133,11 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
         post_action(&format!("{base}/api/action"), &token, true, &added),
         Ok(200)
     );
-    let second = wait_for_change_seq(state.path(), 2, "a write through the API moves the file");
+    let second = wait_for_change_seq(
+        state.path(),
+        first["seq"].as_u64().unwrap() + 1,
+        "a write through the API moves the file",
+    );
     assert!(
         second["at_ms"].as_u64() >= first["at_ms"].as_u64(),
         "the file moves forward"
@@ -1147,14 +1151,16 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
         state.path(),
         &["task", "status", "T1", "--msg", "from the command line"],
     );
+    let before = second["seq"].as_u64().expect("a seq");
     wait_for_change_seq(
         state.path(),
-        3,
+        before + 1,
         "a write by another process reaches a watching mod",
     );
 }
 
-/// Waits (up to 60 s, polling every 50 ms) for the change file to hold `seq`,
+/// Waits (up to 60 s, polling every 50 ms) for the change file to hold `seq` or
+/// later (one write can append several events, so the file may skip a number),
 /// and returns it. A missing, half-seen or older file is not a failure yet: the
 /// file is a hint written after the ledger, and on a loaded runner the file
 /// system's notice of the other process's write can be late.
@@ -1165,7 +1171,7 @@ fn wait_for_change_seq(state: &Path, seq: u64, what: &str) -> Value {
         let path = repo_dir(state).join("changes");
         if let Ok(text) = fs::read_to_string(&path) {
             if let Ok(value) = serde_json::from_str::<Value>(&text)
-                && value["seq"].as_u64() == Some(seq)
+                && value["seq"].as_u64().is_some_and(|got| got >= seq)
             {
                 return value;
             }
@@ -1173,7 +1179,7 @@ fn wait_for_change_seq(state: &Path, seq: u64, what: &str) -> Value {
         }
         assert!(
             Instant::now() < deadline,
-            "{what}: wanted seq {seq} within 60 s, last saw {last}"
+            "{what}: wanted seq {seq} or later within 60 s, last saw {last}"
         );
         sleep(Duration::from_millis(50));
     }
