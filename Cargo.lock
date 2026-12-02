@@ -1898,6 +1898,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shprd-core",
  "shprd-mux",
  "tempfile",
  "thiserror",
@@ -1911,6 +1912,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "shprd-core",
  "shprd-mux",
  "tempfile",
  "thiserror",

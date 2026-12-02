@@ -435,6 +435,11 @@ impl Window {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
         for (key, value) in &self.environment {
             match value {
                 Some(value) => command.env(key, value),
@@ -447,47 +452,18 @@ impl Window {
                 self.binary.display()
             ))
         })?;
-        // The child is kept, so a window that stops answering is killed and
-        // reaped at the deadline instead of piling up one process and thread
-        // per attempted call.
-        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
-                }
-                let _ = sender.send(bytes);
-            });
-            receiver
-        };
-        let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-        let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-        let deadline = std::time::Instant::now() + self.timeout;
-        let outcome: std::result::Result<std::io::Result<std::process::Output>, ()> = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let grace = Duration::from_millis(500);
-                    break Ok(Ok(std::process::Output {
-                        status,
-                        stdout: out.recv_timeout(grace).unwrap_or_default(),
-                        stderr: err.recv_timeout(grace).unwrap_or_default(),
-                    }));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Ok(Err(error));
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        // The child is waited for to the call's own deadline: a window that
+        // stops answers is killed and reaped, and a call whose pipes are still
+        // open then is a timeout, never a success with empty output.
+        let outcome: std::result::Result<std::io::Result<std::process::Output>, ()> =
+            match shprd_core::spawn::collect(
+                &mut child,
+                std::time::Instant::now() + self.timeout,
+                true,
+            ) {
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(()),
+                other => Ok(other),
+            };
         let method = format!("{} {}", self.binary.display(), argv.join(" "));
         match outcome {
             Ok(Ok(output)) if output.status.success() => {

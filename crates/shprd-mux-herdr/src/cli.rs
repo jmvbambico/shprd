@@ -70,52 +70,19 @@ fn output_retrying_busy(
     command: &mut Command,
     timeout: Duration,
 ) -> io::Result<std::process::Output> {
-    use std::io::Read as _;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     let mut child = retry_busy(|| command.spawn())?;
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        let (send, receive) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buffer);
-            }
-            let _ = send.send(buffer);
-        });
-        receive
-    };
-    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<_>));
-    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<_>));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("timed out after {}s", timeout.as_secs()),
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let grace = Duration::from_millis(500);
-    Ok(std::process::Output {
-        status,
-        stdout: out.recv_timeout(grace).unwrap_or_default(),
-        stderr: err.recv_timeout(grace).unwrap_or_default(),
-    })
+    // Strict: a call whose pipes are still open at the deadline is a timeout,
+    // never a success with empty output.
+    shprd_core::spawn::collect(&mut child, Instant::now() + timeout, true)
 }
 
 /// How long one herdr call may run before it is killed.
@@ -510,6 +477,28 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// NA12: a zero exit whose pipe a descendant keeps open is a timeout, not
+    /// an empty success.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_that_never_closes_is_a_timeout_not_empty_output() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo screen; (sleep 5 &) ; exit 0"]);
+        let error = output_retrying_busy(&mut command, Duration::from_millis(700))
+            .expect_err("an unclosed pipe must not read as a finished call");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    }
+
+    /// A call that finishes normally still returns its output.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_call_returns_its_output() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo screen"]);
+        let output = output_retrying_busy(&mut command, Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "screen\n");
+    }
 
     #[test]
     fn a_screen_that_prints_an_error_object_is_still_a_screen() {
