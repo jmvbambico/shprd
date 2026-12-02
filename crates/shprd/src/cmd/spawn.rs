@@ -4759,7 +4759,9 @@ project_dirs = []
         let mut pick =
             choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
         pick.model = Some("opus --effort high".to_string());
-        let refused = refuse_bad_model(&env, &pick).expect_err("a flag-shaped model is refused");
+        let Err(refused) = refuse_bad_model(&env, &pick) else {
+            panic!("a flag-shaped model was accepted");
+        };
         assert_eq!(refused.exit_code(), 2);
         pick.model = Some("opus".to_string());
         assert!(refuse_bad_model(&env, &pick).is_ok());
