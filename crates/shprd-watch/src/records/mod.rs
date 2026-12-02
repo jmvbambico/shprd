@@ -130,6 +130,11 @@ impl Cut {
 /// as another try (Shepherdr's `NUDGE_MARK`, `provider.py:59-61`).
 pub const NUDGE_MARK: &str = "cut off by the model's provider";
 
+/// The tag shprd puts at the start of its own news and run-wide lines typed
+/// into an agent's pane. Such a line is shprd talking, not a person: it neither
+/// clears a standing cut nor zeroes the tries (NA25).
+pub const SHPRD_MARK: &str = "[from shprd]";
+
 /// The newest provider error found in a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordError {
@@ -271,14 +276,9 @@ const OVERLOADED: &[&str] = &[
 pub fn classify(text: &str) -> ErrorKind {
     let normalised = text.replace('_', " ").to_lowercase();
     let hit = |needles: &[&str]| needles.iter().any(|n| normalised.contains(n));
-    let code = |codes: &[&str]| {
-        // Tokens keep `.`, `-` and `,` inside them so "1.401s" and "req-401-abc"
-        // stay one token; only a trailing stop is trimmed ("status 401.").
-        normalised
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ',')))
-            .map(|t| t.trim_matches(|c: char| matches!(c, '.' | '-' | ',')))
-            .any(|token| codes.contains(&token))
-    };
+    // One whole-token rule for every status code, read off the original text
+    // (before `_` became a space), so `req_401_x` and "1.529s" are no status.
+    let code = |codes: &[&str]| tokens(text).any(|token| codes.contains(&token.as_str()));
     if hit(AUTH) {
         ErrorKind::Auth
     } else if hit_allowance(&normalised)
@@ -289,7 +289,7 @@ pub fn classify(text: &str) -> ErrorKind {
         ErrorKind::Auth
     } else if hit(RATE_LIMIT) || code(&["429"]) {
         ErrorKind::RateLimit
-    } else if hit(OVERLOADED) || has_5xx(&normalised) {
+    } else if hit(OVERLOADED) || has_5xx(text) {
         ErrorKind::Overloaded
     } else {
         ErrorKind::Other
@@ -359,11 +359,42 @@ pub fn classify_coded(code: &str, status: Option<u64>, text: &str) -> ErrorKind 
         _ => None,
     });
     match by_code.or(by_status) {
-        // A limit code over allowance words is the allowance.
-        Some(ErrorKind::RateLimit) if words == ErrorKind::Quota => ErrorKind::Quota,
+        // A limit code over allowance words is the allowance, and so is one
+        // that names the time the limit lifts: a passing rate limit does not
+        // print a reset clock ("reached your Opus limit · resets 3pm").
+        Some(ErrorKind::RateLimit) if words == ErrorKind::Quota || announces_reset(text) => {
+            ErrorKind::Quota
+        }
         Some(kind) => kind,
         None => words,
     }
+}
+
+/// Whether `text` says when a limit lifts: "resets" followed, within a few
+/// words, by a clock (`3pm`, `1:30am`) or a month name.
+fn announces_reset(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    let Some(at) = lowered.find("resets ") else {
+        return false;
+    };
+    lowered[at + "resets ".len()..]
+        .split_whitespace()
+        .take(4)
+        .any(|word| {
+            let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':');
+            let clock = word
+                .strip_suffix("am")
+                .or_else(|| word.strip_suffix("pm"))
+                .is_some_and(|body| {
+                    !body.is_empty() && body.chars().all(|c| c.is_ascii_digit() || c == ':')
+                });
+            let month = [
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ]
+            .iter()
+            .any(|m| word.starts_with(m) && word.len() <= 9);
+            clock || month
+        })
 }
 
 /// An HTTP status a JSON value carries as a number, under the names the CLIs
@@ -378,12 +409,27 @@ pub(crate) fn status_of(value: Option<&serde_json::Value>) -> Option<u64> {
     read(value).or_else(|| value.get("data").and_then(read))
 }
 
-/// Whether `text` carries an HTTP 5xx status as its own number.
+/// The whole tokens of `text`, lowercased: runs of letters, digits, `.`, `-`,
+/// `,` and `_`, with a trailing stop trimmed ("status 401." is `401`). A number
+/// inside a longer token ("1.529s", "req_401_x", "messages.512.content") is not
+/// a token of its own.
+fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.to_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ',' | '_')))
+        .map(|t| {
+            t.trim_matches(|c: char| matches!(c, '.' | '-' | ',' | '_'))
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Whether `text` carries an HTTP 5xx status as its own whole token.
 ///
 /// The words cover the common bodies; a bare "API error 500" has none of them,
 /// and treating it as "other" would give up on a provider that is simply down.
 fn has_5xx(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_digit()).any(|token| {
+    tokens(text).any(|token| {
         token.len() == 3 && token.starts_with('5') && token[1..].chars().all(|c| c.is_ascii_digit())
     })
 }
@@ -917,5 +963,31 @@ mod tests {
         let long = "é".repeat(500);
         assert_eq!(truncate(&long).chars().count(), 200);
         assert_eq!(truncate("short"), "short");
+    }
+
+    /// A7: a status code is a whole token, whatever sits around it.
+    #[test]
+    fn a_status_code_inside_a_longer_token_is_no_status() {
+        assert_eq!(classify("request req_401_x failed"), ErrorKind::Other);
+        assert_eq!(classify("took 1.529s then stopped"), ErrorKind::Other);
+        assert_eq!(classify("messages.512.content is invalid"), ErrorKind::Other);
+        assert_eq!(classify("status 401."), ErrorKind::Auth);
+        assert_eq!(classify("API error 503"), ErrorKind::Overloaded);
+        assert_eq!(classify("HTTP 429 slow down"), ErrorKind::RateLimit);
+    }
+
+    /// NA25: a `rate_limit` that prints when it lifts is the allowance.
+    #[test]
+    fn a_rate_limit_with_a_reset_clock_is_quota() {
+        assert_eq!(
+            classify_coded("rate_limit", None, "You've reached your Opus limit \u{b7} resets 3pm"),
+            ErrorKind::Quota
+        );
+        assert_eq!(
+            classify_coded("rate_limit", None, "slow down, try shortly"),
+            ErrorKind::RateLimit
+        );
+        // The HTTP status Claude writes is `apiErrorStatus`; a 402 is billing.
+        assert_eq!(classify_coded("", Some(402), "payment needed"), ErrorKind::Quota);
     }
 }
