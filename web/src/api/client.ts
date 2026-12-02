@@ -596,9 +596,13 @@ export class ApiClient {
       const same = shown ? list.find((repo) => repo.id === shown || repo.folder === shown) : undefined;
       this.#repo = same?.id ?? list[0]?.id ?? null;
     } catch {
-      this.#repo = null;
+      // One failed lookup must not stick: `undefined` is "not asked yet", so the
+      // next refused request asks again instead of every later one being refused
+      // until a reload (ND10).
+      this.#repo = undefined;
+      return null;
     }
-    return this.#repo;
+    return this.#repo ?? null;
   }
 
   async #send(method: string, path: string, body: unknown): Promise<Response> {
