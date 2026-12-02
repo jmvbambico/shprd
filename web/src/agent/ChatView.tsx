@@ -25,6 +25,9 @@ import type { Card } from "../tasks/asks";
 import { renderMarkdown } from "./markdown";
 import { useChat } from "./useChat";
 
+/** How long "Sent" stands before a question the record still shows waiting gets its buttons back (the window's grace). */
+export const ANSWER_GRACE_MS = 6000;
+
 /** Props of [`ChatView`]. */
 export interface ChatViewProps {
   client: ApiClient;
@@ -55,13 +58,30 @@ export function ChatView({ client, space, cards = [], onAnswered, onReview, coor
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const graceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (graceTimer.current !== null) {
+        clearTimeout(graceTimer.current);
+      }
+    },
+    [],
+  );
 
   async function answer(id: string, option: number) {
     setAnswerFailure(null);
     setAnswered(id);
+    if (graceTimer.current !== null) {
+      clearTimeout(graceTimer.current);
+    }
     try {
       await client.answerChat({ space, id, option });
       retry();
+      // The keys are pressed blind: a question the record still shows after the grace was not taken.
+      graceTimer.current = setTimeout(() => {
+        setAnswered((now) => (now === id ? null : now));
+      }, ANSWER_GRACE_MS);
     } catch (failure) {
       setAnswered(null);
       setAnswerFailure(failure instanceof Error ? failure.message : "The answer did not go through.");
@@ -74,6 +94,9 @@ export function ChatView({ client, space, cards = [], onAnswered, onReview, coor
     setAnswered(null);
     setAnswerFailure(null);
     setOpened(new Set());
+    if (graceTimer.current !== null) {
+      clearTimeout(graceTimer.current);
+    }
     pinned.current = true;
   }, [space]);
 
