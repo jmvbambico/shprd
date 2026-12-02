@@ -612,10 +612,31 @@ fn opencode_pins_a_session_by_its_creation_not_its_last_update() {
 
 #[test]
 fn a_program_with_no_transcript_section_has_nothing_to_read() {
-    let kilo = harness("kilo");
-    assert!(!kilo.transcript().readable());
+    // Every shipped program has a reader now, so the case is kilo's file with
+    // its `[transcript]` section taken out.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness/kilo.toml");
+    let text = fs::read_to_string(&path).expect("kilo.toml");
+    let start = text.find("[transcript]").expect("a transcript section");
+    let end = start + text[start..].find("[quota]").expect("the section after it");
+    let blind = format!("{}{}", &text[..start], &text[end..]);
+    let blind = Harness::parse(&path, &blind).expect("kilo without a reader still loads");
+    assert!(!blind.transcript().readable());
     assert!(
-        Transcript::locate(kilo.transcript(), Path::new("/home/you"), Path::new(CWD)).is_none()
+        Transcript::locate(blind.transcript(), Path::new("/home/you"), Path::new(CWD)).is_none()
+    );
+}
+
+#[test]
+fn kilo_is_read_from_its_own_database_as_opencode_is() {
+    let kilo = harness("kilo");
+    assert!(kilo.transcript().readable());
+    assert_eq!(
+        kilo.transcript().format,
+        Some(TranscriptFormat::OpencodeSqlite)
+    );
+    assert_eq!(
+        kilo.transcript().location.as_deref(),
+        Some("{data_home}/kilo/kilo.db")
     );
 }
 

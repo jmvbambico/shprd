@@ -1,0 +1,404 @@
+{
+ "note": "OpenCode 1.18.35, opencode/deepseek-v4.1-flash-free, live reviewer run under the engine's launch (SHP-122): it wrote findings.json with its write tool and ended on the same verdict in a fenced json block. Tool outputs and token counts trimmed; the packet path is {packet}.",
+ "rows": [
+  {
+   "table": "message",
+   "id": "msg_23496f85b0012jnQ1r61tZECKs",
+   "message_id": null,
+   "time_created": 1796178638949,
+   "time_updated": 1796179158069,
+   "data": {
+    "role": "user",
+    "time": {
+     "created": 1796178638949
+    },
+    "agent": "build",
+    "model": {
+     "providerID": "opencode",
+     "modelID": "deepseek-v4.1-flash-free"
+    },
+    "summary": {
+     "diffs": [
+      {
+       "file": ".shprd-reviews/t1/SHP-T1/1/findings.json",
+       "patch": "Index: .shprd-reviews/t1/SHP-T1/1/findings.json\n===================================================================\n--- .shprd-reviews/t1/SHP-T1/1/findings.json\t\n+++ .shprd-reviews/t1/SHP-T1/1/findings.json\t\n@@ -0,0 +1,14 @@\n+[\n+  {\n+    \"severity\": \"major\",\n+    \"title\": \"greet output is missing the trailing exclamation mark\",\n+    \"location\": \"src/lib.rs:2\",\n+    \"detail\": \"The acceptance criterion requires greet(name) to return \\\"Hello, <name>!\\\", but the format string is `format!(\\\"Hello {name}\\\")`, yielding \\\"Hello <name>\\\" with no comma and no trailing `!`. Use `format!(\\\"Hello, {name}!\\\")` so the output matches the criterion exactly.\"\n+  },\n+  {\n+    \"severity\": \"major\",\n+    \"title\": \"No unit test was added for greet\",\n+    \"location\": \"src/lib.rs:1\",\n+    \"detail\": \"The diff adds only the greet function and contains no test, so the criterion \\\"A unit test covers it\\\" is unmet. Add a #[cfg(test)] module with a test asserting greet(\\\"World\\\") == \\\"Hello, World!\\\" (and run the reported cargo test to confirm).\"\n+  }\n+]\n",
+       "additions": 14,
+       "deletions": 0,
+       "status": "added"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "table": "message",
+   "id": "msg_23496fff700150K6aViKvY5hbq",
+   "message_id": null,
+   "time_created": 1796178640891,
+   "time_updated": 1796178902425,
+   "data": {
+    "parentID": "msg_23496f85b0012jnQ1r61tZECKs",
+    "role": "assistant",
+    "mode": "build",
+    "agent": "build",
+    "cost": 0,
+    "modelID": "deepseek-v4.1-flash-free",
+    "providerID": "opencode",
+    "time": {
+     "created": 1796178640891,
+     "completed": 1796178902290
+    },
+    "finish": "tool-calls"
+   }
+  },
+  {
+   "table": "message",
+   "id": "msg_2349aff3b001E4CUtOG1X7Cbxg",
+   "message_id": null,
+   "time_created": 1796178902843,
+   "time_updated": 1796178955235,
+   "data": {
+    "parentID": "msg_23496f85b0012jnQ1r61tZECKs",
+    "role": "assistant",
+    "mode": "build",
+    "agent": "build",
+    "cost": 0,
+    "modelID": "deepseek-v4.1-flash-free",
+    "providerID": "opencode",
+    "time": {
+     "created": 1796178902843,
+     "completed": 1796178954734
+    },
+    "finish": "tool-calls"
+   }
+  },
+  {
+   "table": "message",
+   "id": "msg_2349bcdd1001uhMgfgVcUQoULQ",
+   "message_id": null,
+   "time_created": 1796178955748,
+   "time_updated": 1796179016116,
+   "data": {
+    "parentID": "msg_23496f85b0012jnQ1r61tZECKs",
+    "role": "assistant",
+    "mode": "build",
+    "agent": "build",
+    "cost": 0,
+    "modelID": "deepseek-v4.1-flash-free",
+    "providerID": "opencode",
+    "time": {
+     "created": 1796178955748,
+     "completed": 1796179016017
+    },
+    "finish": "tool-calls"
+   }
+  },
+  {
+   "table": "message",
+   "id": "msg_2349cba22001PfsIvEbuvcRr1b",
+   "message_id": null,
+   "time_created": 1796179016227,
+   "time_updated": 1796179058867,
+   "data": {
+    "parentID": "msg_23496f85b0012jnQ1r61tZECKs",
+    "role": "assistant",
+    "mode": "build",
+    "agent": "build",
+    "cost": 0,
+    "modelID": "deepseek-v4.1-flash-free",
+    "providerID": "opencode",
+    "time": {
+     "created": 1796179016227,
+     "completed": 1796179058807
+    },
+    "finish": "tool-calls"
+   }
+  },
+  {
+   "table": "message",
+   "id": "msg_2349d6375001iPx4MZe7xc452t",
+   "message_id": null,
+   "time_created": 1796179059576,
+   "time_updated": 1796179148975,
+   "data": {
+    "parentID": "msg_23496f85b0012jnQ1r61tZECKs",
+    "role": "assistant",
+    "mode": "build",
+    "agent": "build",
+    "cost": 0,
+    "modelID": "deepseek-v4.1-flash-free",
+    "providerID": "opencode",
+    "time": {
+     "created": 1796179059576,
+     "completed": 1796179148918
+    },
+    "finish": "stop"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_23496f8870015KFPBzxqcWJGe5",
+   "message_id": "msg_23496f85b0012jnQ1r61tZECKs",
+   "time_created": 1796178640247,
+   "time_updated": 1796178640279,
+   "data": {
+    "type": "text",
+    "text": "You are a shprd reviewer. Use only what your brief gives you; ignore any other tool's notes in this session.\nYou review one finished attempt's work before it can merge. Read only: never edit files, commit or push, and start no other agent. Read the files your brief lists, in that order, and nothing else: your folder is not the repository, so there is no worktree to open.\n- `contract.md` carries the task, its acceptance criteria, what the agent reported and the checks it ran, and the asks it raised with the answers the person gave. The checks listed under \"What the agent reported\" ARE the gate evidence: do not demand a separate gate file.\n- A criterion about asking (\"ask first, then use the answer\") is verified from the ask's text, options and answer, not from the diff. An ask with `answer: unanswered` never got the person's word, so a change that assumes one has not met it. A criterion about proof is checked against the proof path the worker named; a proof it did not name is not there.\n- Judge the diff against the task and its acceptance criteria: what it does wrong, what it leaves undone, and whether each change serves the task. The paths the task declared are a hint, not a limit: a file outside them is fine when the task needs it, and a change the task did not need is a finding. A protected path the contract flags needs a line saying whether the task needed it. A criterion the packet cannot verify is named in a finding, not guessed at.\n- A finding must name a defect in the diff or an unmet criterion of this task. Never raise one for: lines about how the worker operates (isolation, toolchain, cleanup, fetch), which are not acceptance criteria; a missing screenshot, which is `minor` unless the task's own criterion names one; or an unanswered review-out ask or card, which is the engine's and the coordinator's business. When a criterion's premise is false in the code (it names a verb that does not exist), say so as `minor` instead of blocking.\n- Judge the diff against the merge base with origin: files already on origin/<integration> are not the task's change.\n- Each finding is concrete: a severity, the file and line, what is wrong, and what to do instead. `critical` and `major` block integration and are for an unmet criterion or a real defect; use `minor` and `trivial` for the rest. No praise and no summary of the diff.\n- A choice the worker disclosed in its summary (a design call, a pick between two fair options) is not a defect by itself. List it under `decisions`, apart from the findings, as `{title, detail}`: the person confirms it. It becomes a finding only when it breaks a criterion or the scope.\n- Write `findings.json` once, matching the schema, and stop. With decisions to list it is the object `{\"findings\": [...], \"decisions\": [...]}`; with none, the plain array of findings is fine. Report what is wrong, never aim for an empty array: `[]` is the answer only when nothing is. Run no `shprd` command: the engine records the verdict itself, naming you and the hash of what you wrote.\n- If the packet is labelled a degraded review (you share a vendor with the agent that wrote the change), say so in your findings.\n\n# REVIEW SHP-T1 shprd test: add a greet function\n\nrun `t1`, attempt 1, reviewer `opencode` (opencode/deepseek-v4.1-flash-free)\nyour folder: `{packet}`\n\n## Files\n\nRead these, in this folder, in this order, and nothing else:\n\n1. `contract.md` \u2014 the task, what \"done\" meant, what the agent reported, and the asks it raised with the person's answers\n2. `diff.patch` \u2014 the whole change, against its merge base with the integration branch\n3. `proof/` \u2014 copies of the proof files the worker named, when it named any; `contract.md` says where each one is\n4. `findings.schema.json` \u2014 the shape of what you write\n\nWrite `findings.json` in this folder once: a JSON array of `{severity, title, location, detail}`, where severity is one of `critical`, `major`, `minor` or `trivial`. Write nothing else, and nothing outside this folder.\nIf you have no tool that writes a file, end your last message with that same JSON array in one fenced `json` block and nothing after it: the engine reads it from there and writes `findings.json` itself. "
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349ab5a3001D1gvPu820m4Xks",
+   "message_id": "msg_23496fff700150K6aViKvY5hbq",
+   "time_created": 1796178884143,
+   "time_updated": 1796178884612,
+   "data": {
+    "type": "step-start"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349ab8d90013NJyb6TLJXRJue",
+   "message_id": "msg_23496fff700150K6aViKvY5hbq",
+   "time_created": 1796178884834,
+   "time_updated": 1796178886893,
+   "data": {
+    "type": "text",
+    "text": "I'll read the files in the specified order."
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349abae2001CNpxxrOBHZiPhY",
+   "message_id": "msg_23496fff700150K6aViKvY5hbq",
+   "time_created": 1796178885359,
+   "time_updated": 1796178892508,
+   "data": {
+    "type": "tool",
+    "tool": "read",
+    "callID": "call_00_sxusuzcdit1vel74ev1cansp",
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "{packet}/contract.md"
+     },
+     "title": ".shprd-reviews/t1/SHP-T1/1/contract.md"
+    }
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349aeee8001WfKb2P20djEJCY",
+   "message_id": "msg_23496fff700150K6aViKvY5hbq",
+   "time_created": 1796178898665,
+   "time_updated": 1796178898746,
+   "data": {
+    "type": "step-finish",
+    "reason": "tool-calls"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349b4cd0001vNHGH6LR5BbSWv",
+   "message_id": "msg_2349aff3b001E4CUtOG1X7Cbxg",
+   "time_created": 1796178922727,
+   "time_updated": 1796178922806,
+   "data": {
+    "type": "step-start"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349b4d430016b8cLs1iviGsak",
+   "message_id": "msg_2349aff3b001E4CUtOG1X7Cbxg",
+   "time_created": 1796178922819,
+   "time_updated": 1796178927625,
+   "data": {
+    "type": "tool",
+    "tool": "read",
+    "callID": "call_00_ET_rus2302KZC6uwZi4SFMm7459",
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "{packet}/diff.patch"
+     },
+     "title": ".shprd-reviews/t1/SHP-T1/1/diff.patch"
+    }
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349b99d70019dOC0BBWje4Lp5",
+   "message_id": "msg_2349aff3b001E4CUtOG1X7Cbxg",
+   "time_created": 1796178942430,
+   "time_updated": 1796178942501,
+   "data": {
+    "type": "step-finish",
+    "reason": "tool-calls"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349c0e72001oL5I5sHae0j7qU",
+   "message_id": "msg_2349bcdd1001uhMgfgVcUQoULQ",
+   "time_created": 1796178972275,
+   "time_updated": 1796178972335,
+   "data": {
+    "type": "step-start"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349c0f10001RGGwnAsfj0xC3A",
+   "message_id": "msg_2349bcdd1001uhMgfgVcUQoULQ",
+   "time_created": 1796178972433,
+   "time_updated": 1796178972894,
+   "data": {
+    "type": "reasoning",
+    "text": "Diff only has greet, missing \"!\" and no test. Let me check proof dir and schema."
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349c117e0013yWCGwtlmTM62r",
+   "message_id": "msg_2349bcdd1001uhMgfgVcUQoULQ",
+   "time_created": 1796178973068,
+   "time_updated": 1796178984189,
+   "data": {
+    "type": "tool",
+    "tool": "read",
+    "callID": "call_00_jl0w9awcjecuiznk3wy2v023",
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "{packet}/findings.schema.json"
+     },
+     "title": ".shprd-reviews/t1/SHP-T1/1/findings.schema.json"
+    }
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349c2473001msboodDt3Eo38v",
+   "message_id": "msg_2349bcdd1001uhMgfgVcUQoULQ",
+   "time_created": 1796178977907,
+   "time_updated": 1796178986088,
+   "data": {
+    "type": "tool",
+    "tool": "bash",
+    "callID": "call_01_0ukzt8kt6y5ltd74yt4ghh40",
+    "state": {
+     "status": "completed",
+     "input": {
+      "command": "ls -la {packet}/proof 2>/dev/null || echo \"no proof dir\""
+     },
+     "title": "ls -la {packet}/proof 2>/dev/null || echo \"no proof dir\""
+    }
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349c5953001SphzOSvRk6AGZq",
+   "message_id": "msg_2349bcdd1001uhMgfgVcUQoULQ",
+   "time_created": 1796178991444,
+   "time_updated": 1796178991648,
+   "data": {
+    "type": "step-finish",
+    "reason": "tool-calls"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349d149d001ShH8Q11nhiFbgW",
+   "message_id": "msg_2349cba22001PfsIvEbuvcRr1b",
+   "time_created": 1796179039394,
+   "time_updated": 1796179039585,
+   "data": {
+    "type": "step-start"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349d1580001esF7ZT3loP2dbi",
+   "message_id": "msg_2349cba22001PfsIvEbuvcRr1b",
+   "time_created": 1796179039626,
+   "time_updated": 1796179040840,
+   "data": {
+    "type": "reasoning",
+    "text": "Two findings:\n1. greet missing \"!\" \u2014 critical/major. Criterion unmet. Major (blocking).\n2. No unit test \u2014 criterion unmet. Major.\n\nBoth are unmet acceptance criteria. Critical? The instructions: criti"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349d1afe001iiiudPhKbWA6x3",
+   "message_id": "msg_2349cba22001PfsIvEbuvcRr1b",
+   "time_created": 1796179041023,
+   "time_updated": 1796179050171,
+   "data": {
+    "type": "tool",
+    "tool": "write",
+    "callID": "call_00_ubv4mfirxs6va18vyd5f4m69",
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "{packet}/findings.json"
+     },
+     "title": ".shprd-reviews/t1/SHP-T1/1/findings.json"
+    }
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349d49ac001uoYCypqymIXliq",
+   "message_id": "msg_2349cba22001PfsIvEbuvcRr1b",
+   "time_created": 1796179052980,
+   "time_updated": 1796179053006,
+   "data": {
+    "type": "step-finish",
+    "reason": "tool-calls"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349d5e760016MV0qY68HjQ0Zu",
+   "message_id": "msg_2349cba22001PfsIvEbuvcRr1b",
+   "time_created": 1796179058305,
+   "time_updated": 1796179058652,
+   "data": {
+    "type": "patch"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349e2613001KFrPFG4pt3C0Gh",
+   "message_id": "msg_2349d6375001iPx4MZe7xc452t",
+   "time_created": 1796179109403,
+   "time_updated": 1796179109683,
+   "data": {
+    "type": "step-start"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349e280c001PAhPHZ623K7nvO",
+   "message_id": "msg_2349d6375001iPx4MZe7xc452t",
+   "time_created": 1796179109903,
+   "time_updated": 1796179114039,
+   "data": {
+    "type": "text",
+    "text": "```json\n[\n  {\n    \"severity\": \"major\",\n    \"title\": \"greet output is missing the trailing exclamation mark\",\n    \"location\": \"src/lib.rs:2\",\n    \"detail\": \"The acceptance criterion requires greet(name) to return \\\"Hello, <name>!\\\", but the format string is `format!(\\\"Hello {name}\\\")`, yielding \\\"Hello <name>\\\" with no comma and no trailing `!`. Use `format!(\\\"Hello, {name}!\\\")` so the output matches the criterion exactly.\"\n  },\n  {\n    \"severity\": \"major\",\n    \"title\": \"No unit test was added for greet\",\n    \"location\": \"src/lib.rs:1\",\n    \"detail\": \"The diff adds only the greet function and contains no test, so the criterion \\\"A unit test covers it\\\" is unmet. Add a #[cfg(test)] module with a test asserting greet(\\\"World\\\") == \\\"Hello, World!\\\" (and run the reported cargo test to confirm).\"\n  }\n]\n```"
+   }
+  },
+  {
+   "table": "part",
+   "id": "prt_2349ea2e80017o0JfI5Yif2yoE",
+   "message_id": "msg_2349d6375001iPx4MZe7xc452t",
+   "time_created": 1796179141363,
+   "time_updated": 1796179142192,
+   "data": {
+    "type": "step-finish",
+    "reason": "stop"
+   }
+  }
+ ]
+}
