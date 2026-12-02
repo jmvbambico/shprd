@@ -50,8 +50,18 @@ fn tail_non_blank(screen: &str, count: usize) -> Vec<&str> {
 
 /// Whether a line echoes input shprd or the user typed, which must never trip
 /// a dry pattern or a reset hint.
-fn is_echo(line: &str) -> bool {
-    line.starts_with("$ ") || line.starts_with("> ")
+///
+/// A shell prompt (`$ `) and the input boxes the agent CLIs draw: a plain
+/// `> `, Claude's `❯ `, Codex's `› `, each possibly inside a box border
+/// (`│ > `, `┃ ❯ `).
+pub fn is_echo(line: &str) -> bool {
+    let inner = line
+        .trim_start()
+        .trim_start_matches(['│', '┃', '|', '║'])
+        .trim_start();
+    ["$ ", "> ", "\u{276f} ", "\u{203a} "]
+        .iter()
+        .any(|prompt| inner.starts_with(prompt))
 }
 
 /// The first `max` characters of `text`, cut on a character boundary.
@@ -121,6 +131,11 @@ pub fn reset_hint(screen: &str) -> Option<String> {
 /// A hash of the screen with trailing whitespace trimmed on each line and
 /// trailing blank lines dropped, so a blinking cursor or a resize's padding is
 /// not a change: equal screens hash equal.
+///
+/// Digits are hashed as one placeholder each: a status line with a ticking
+/// timer or a token counter is not the agent producing anything, and must not
+/// keep a silent pane reading as busy. An agent at work moves its record and
+/// its host state, which the watch reads beside this.
 fn screen_hash(screen: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     // Line by line: no joined copy of the screen is built to be hashed.
@@ -130,7 +145,10 @@ fn screen_hash(screen: &str) -> u64 {
         end -= 1;
     }
     for line in &lines[..end] {
-        line.hash(&mut hasher);
+        for c in line.chars() {
+            if c.is_ascii_digit() { '#' } else { c }.hash(&mut hasher);
+        }
+        '\n'.hash(&mut hasher);
     }
     end.hash(&mut hasher);
     hasher.finish()
@@ -228,7 +246,43 @@ pub fn sample(
 
 #[cfg(test)]
 mod tests {
-    use super::{Sampler, VERDICT_LINES, match_dry, reset_hint, sample};
+
+    #[test]
+    fn an_input_box_line_is_an_echo() {
+        // A16: the agent CLIs draw their input inside a box.
+        for line in [
+            "$ ls",
+            "> rate limit",
+            "│ > usage limit",
+            "\u{276f} quota",
+            "┃ \u{203a} x",
+        ] {
+            assert!(is_echo(line), "{line}");
+        }
+        assert!(!is_echo("Error: usage limit reached"));
+        assert_eq!(
+            match_dry(
+                "│ > the usage limit reached text",
+                &["usage limit reached".to_string()]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_ticking_timer_is_not_a_change() {
+        // A28: a status line whose clock ticks must not read as output.
+        assert_eq!(
+            screen_hash("working\n  12s · 1.2k tokens"),
+            screen_hash("working\n  13s · 1.3k tokens")
+        );
+        assert_ne!(
+            screen_hash("working\nstep one"),
+            screen_hash("working\nstep two")
+        );
+    }
+
+    use super::{Sampler, VERDICT_LINES, is_echo, match_dry, reset_hint, sample, screen_hash};
     use shprd_mux::fake::FakeMux;
     use shprd_mux::{AgentState, PaneId};
     use std::fmt::Display;

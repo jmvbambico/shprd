@@ -1035,6 +1035,8 @@ pub(crate) fn open_agent(
         brief,
         brief_path,
     )?;
+    super::deliver::check_brief_file(pick.launch.system_prompt_args.as_deref(), brief_path)
+        .map_err(|why| CliError::other(anyhow!("cannot start the worker: {why}")))?;
     trust_launch_folder(&pick.agent, &worktree.path, &env.base_env, &mut argv);
     let mut pairs = env_pairs(launch_env(
         &env.base_env,

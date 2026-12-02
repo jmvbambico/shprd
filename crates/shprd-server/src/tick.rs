@@ -295,13 +295,17 @@ pub trait FallbackSource: Send + Sync {
     /// The programs installed on this machine.
     fn installed(&self) -> BTreeSet<String>;
 
-    /// The programs signed in on this machine.
-    fn signed_in(&self) -> BTreeSet<String>;
+    /// The programs (or whole `program/model` lines) signed in on this
+    /// machine, and those whose probe could not answer, for the ladder's
+    /// `lines`: a program whose sign-in depends on its model (pi) is probed
+    /// with each line's model.
+    fn sign_ins(&self, lines: &[String]) -> fallback::SignIns;
 
     /// Send `text` to the agent working on `task`.
     fn nudge(&self, task: &str, agent: &str, text: &str) -> Result<String, String>;
 
-    /// Start `to` in `task`'s attempt's own worktree and branch, with `brief`.
+    /// Start the line `to` (`program` or `program/model`) in `task`'s
+    /// attempt's own worktree and branch, with `brief`.
     fn backup(
         &self,
         task: &str,
@@ -1820,12 +1824,14 @@ impl Worker {
             return LadderPass::default();
         }
         let (worker_list, worker_lines) = self.worker_fallbacks();
+        let sign_ins = source.sign_ins(&worker_list);
         let config = LadderConfig {
             waits_ms: Vec::new(),
             fallbacks: BTreeMap::from([(String::from("worker"), worker_list.clone())]),
             lines: BTreeMap::from([(String::from("worker"), worker_lines)]),
             installed: source.installed(),
-            signed_in: source.signed_in(),
+            signed_in: sign_ins.signed_in,
+            unverified: sign_ins.unverified,
         };
         let actions = fallback::plan(&ladder_state(state), &agents, SystemClock.now_ms(), &config);
         let waits = config.waits().to_vec();
@@ -1994,13 +2000,22 @@ impl Worker {
                 task,
                 attempt,
                 from,
+                from_model,
                 to,
                 cut,
                 kind,
                 reason,
                 handover,
             } => self.start_backup(
-                state, task, *attempt, from, to, cut, *kind, reason, handover,
+                state,
+                task,
+                *attempt,
+                (from, from_model.as_deref()),
+                to,
+                cut,
+                *kind,
+                reason,
+                handover,
             ),
             LadderAction::GiveUp {
                 task,
@@ -2059,7 +2074,7 @@ impl Worker {
         state: &RunState,
         task: &str,
         attempt: u32,
-        from: &str,
+        (from, from_model): (&str, Option<&str>),
         to: &str,
         cut: &str,
         kind: CutKind,
@@ -2085,7 +2100,9 @@ impl Worker {
             task: task.to_string(),
             attempt,
             from_agent: from.to_string(),
-            to_agent: to.to_string(),
+            from_model: from_model.map(str::to_string),
+            to_agent: fallback::program_of(to).to_string(),
+            to_model: fallback::model_of(to).map(str::to_string),
             cut: cut.to_string(),
             class: provider_class(kind),
             reason: reason.to_string(),
@@ -3558,8 +3575,11 @@ fn ladder_state(state: &RunState) -> LadderState {
                 }
                 FallbackAction::Backup => {
                     entry.backups.push(BackupDone {
-                        from: record.agent.clone(),
-                        to: record.to_agent.clone().unwrap_or_default(),
+                        from: fallback::line_of(&record.agent, record.model.as_deref()),
+                        to: fallback::line_of(
+                            record.to_agent.as_deref().unwrap_or_default(),
+                            record.to_model.as_deref(),
+                        ),
                         started: record.started.unwrap_or(false),
                     });
                 }

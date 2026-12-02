@@ -998,13 +998,26 @@ fn check_with(
             check_not_dropped(state, task, provenance)
         }
         EventKind::Backup {
-            task, from_agent, ..
+            task,
+            from_agent,
+            from_model,
+            ..
         } => {
             check_not_dropped(state, task, provenance)?;
+            // One handover per line: a program line is the program and its
+            // model, so two lines of one program each hand over once. A record
+            // or an event without a model stands for its program's every line.
+            let same_line = |record: &crate::state::FallbackRecord| {
+                record.agent == *from_agent
+                    && match (&record.model, from_model) {
+                        (Some(kept), Some(asked)) => kept == asked,
+                        _ => true,
+                    }
+            };
             if state.tasks.get(task).is_some_and(|entry| {
                 entry.fallbacks.iter().any(|record| {
                     record.action == crate::event::FallbackAction::Backup
-                        && record.agent == *from_agent
+                        && same_line(record)
                         && record.started != Some(false)
                 })
             }) {

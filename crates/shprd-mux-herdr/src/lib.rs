@@ -83,8 +83,8 @@ pub struct HerdrMux {
     /// where herdr answers `ok`). A refusal is remembered so the capability
     /// flags stop promising something the host will not do.
     refused: std::sync::Mutex<Refused>,
-    /// What [`HerdrMux::probe`] last learned about the server.
-    probed: std::sync::Mutex<Option<Probe>>,
+    /// What [`HerdrMux::probe`] last learned about the server, and when.
+    probed: std::sync::Mutex<Option<(Probe, std::time::Instant)>>,
 }
 
 /// Which verbs a host has refused, so the capability flags can say so.

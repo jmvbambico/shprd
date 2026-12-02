@@ -1097,8 +1097,16 @@ pub enum EventKind {
         attempt: u32,
         /// The program handing the task over.
         from_agent: AgentId,
+        /// The model the program handing over ran, when known: with
+        /// `from_agent` it is the program line the task left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_model: Option<String>,
         /// The program taking it over.
         to_agent: AgentId,
+        /// The model of the line taking over, when it names one: the newcomer
+        /// starts with this model, never the outgoing program's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_model: Option<String>,
         /// The cut that ended the ladder.
         cut: String,
         /// What kind of provider trouble ended it.
@@ -1526,7 +1534,9 @@ mod tests {
                 task: "M1.1".to_string(),
                 attempt: 1,
                 from_agent: "claude".to_string(),
+                from_model: None,
                 to_agent: "codex".to_string(),
+                to_model: None,
                 cut: "cut-5".to_string(),
                 class: ProviderClass::RateLimit,
                 reason: "Rate limited, still after 5 tries".to_string(),

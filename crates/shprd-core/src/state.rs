@@ -368,8 +368,12 @@ pub struct FallbackRecord {
     pub action: FallbackAction,
     /// The program the action was about.
     pub agent: AgentId,
+    /// The model that program ran, for a backup that recorded it.
+    pub model: Option<String>,
     /// The program that took over, for a backup.
     pub to_agent: Option<AgentId>,
+    /// The model of the line that took over, for a backup that named one.
+    pub to_model: Option<String>,
     /// The cut the action answers.
     pub cut: String,
     /// What kind of provider trouble it was.
@@ -1079,6 +1083,8 @@ impl RunState {
                         action: FallbackAction::Nudged,
                         agent: agent.clone(),
                         to_agent: None,
+                        model: None,
+                        to_model: None,
                         cut: cut.clone(),
                         class: *class,
                         reason: reason.clone(),
@@ -1092,7 +1098,9 @@ impl RunState {
             EventKind::Backup {
                 task,
                 from_agent,
+                from_model,
                 to_agent,
+                to_model,
                 cut,
                 class,
                 reason,
@@ -1103,7 +1111,9 @@ impl RunState {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::Backup,
                         agent: from_agent.clone(),
+                        model: from_model.clone(),
                         to_agent: Some(to_agent.clone()),
+                        to_model: to_model.clone(),
                         cut: cut.clone(),
                         class: *class,
                         reason: reason.clone(),
@@ -1128,6 +1138,8 @@ impl RunState {
                         action: FallbackAction::GaveUp,
                         agent: agent.clone(),
                         to_agent: None,
+                        model: None,
+                        to_model: None,
                         cut: cut.clone(),
                         class: *class,
                         reason: reason.clone(),
@@ -1635,7 +1647,9 @@ mod tests {
                     task: "a".to_string(),
                     attempt: 1,
                     from_agent: "claude".to_string(),
+                    from_model: None,
                     to_agent: "codex".to_string(),
+                    to_model: None,
                     cut: "cut-2".to_string(),
                     class: ProviderClass::Quota,
                     reason: "Out of allowance".to_string(),
@@ -1681,7 +1695,9 @@ mod tests {
                     task: "a".to_string(),
                     attempt: 1,
                     from_agent: from.to_string(),
+                    from_model: None,
                     to_agent: to.to_string(),
+                    to_model: None,
                     cut: "cut-2".to_string(),
                     class: ProviderClass::Quota,
                     reason: "Out of allowance".to_string(),

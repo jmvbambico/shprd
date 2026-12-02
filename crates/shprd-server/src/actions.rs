@@ -654,6 +654,10 @@ pub(crate) fn answer_ask(
 }
 
 /// What a confirmed proposal card runs.
+///
+/// One is built per confirmed card and consumed at once, so the event is kept
+/// inline rather than boxed for the size of its largest kind.
+#[allow(clippy::large_enum_variant)]
 enum Proposal {
     /// A verb that is one event, checked by the rules before the answer.
     Event(EventKind),
