@@ -2189,11 +2189,7 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
 ///
 /// `None` for a working agent, for a cut of another kind, and for a cut whose
 /// printed reset has already passed (a stale record, not a spent account).
-pub fn spent_record(
-    cut: &shprd_watch::records::Cut,
-    working: bool,
-    now_ms: u64,
-) -> Option<Spent> {
+pub fn spent_record(cut: &shprd_watch::records::Cut, working: bool, now_ms: u64) -> Option<Spent> {
     use shprd_watch::records::ErrorKind;
     if working {
         return None;
@@ -5939,7 +5935,9 @@ project_dirs = []
         let cut = Cut {
             id: String::from("u1"),
             kind: ErrorKind::Quota,
-            message: String::from("You've hit your 5-hour limit \u{b7} resets 1:30am (Asia/Saigon)"),
+            message: String::from(
+                "You've hit your 5-hour limit \u{b7} resets 1:30am (Asia/Saigon)",
+            ),
             at_ms: 1_000,
             resets_at_ms: Some(10_000),
             tries: 1,
@@ -5949,7 +5947,13 @@ project_dirs = []
         let spent = spent_record(&cut, false, 2_000).expect("spent");
         assert!(spent.reason.starts_with("out of quota"));
         assert_eq!(spent.reset_at_ms, Some(10_000));
-        assert!(spent_record(&cut, true, 2_000).is_none(), "working is not read");
-        assert!(spent_record(&cut, false, 20_000).is_none(), "a reset that has passed is stale");
+        assert!(
+            spent_record(&cut, true, 2_000).is_none(),
+            "working is not read"
+        );
+        assert!(
+            spent_record(&cut, false, 20_000).is_none(),
+            "a reset that has passed is stale"
+        );
     }
 }

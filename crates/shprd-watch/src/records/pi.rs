@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, SHPRD_MARK, ReadError, RecordError, Scan, classify, cut_incremental, each_json_line,
-    parse_rfc3339_ms, truncate,
+    Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, classify, cut_incremental,
+    each_json_line, parse_rfc3339_ms, truncate,
 };
 
 /// Scan one pi session record for errors.

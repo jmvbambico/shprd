@@ -287,7 +287,8 @@ mod tests {
     /// is 1 % used reads 1, not 100.
     #[test]
     fn one_percent_used_is_one_percent() {
-        let body = r#"{"rate_limit":{"primary_window":{"used_percent":1,"reset_after_seconds":60}}}"#;
+        let body =
+            r#"{"rate_limit":{"primary_window":{"used_percent":1,"reset_after_seconds":60}}}"#;
         let report = parsed(body);
         assert!((report.windows[0].used_percent - 1.0).abs() < f64::EPSILON);
         assert_eq!(report.state, QuotaState::Ok);

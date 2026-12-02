@@ -16,7 +16,9 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{Cut, NUDGE_MARK, SHPRD_MARK, ReadError, RecordError, Scan, classify_coded, status_of, truncate};
+use super::{
+    Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, classify_coded, status_of, truncate,
+};
 
 /// The error name opencode uses for a user-cancelled message; not a provider
 /// fault, so it is never reported.
@@ -614,7 +616,9 @@ mod tests {
             )
             .unwrap();
         drop(connection);
-        let cut = cut_sqlite(&path, Path::new("/w")).unwrap().expect("root's cut");
+        let cut = cut_sqlite(&path, Path::new("/w"))
+            .unwrap()
+            .expect("root's cut");
         assert_eq!(cut.kind, ErrorKind::Auth);
     }
 }

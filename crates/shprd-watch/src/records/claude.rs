@@ -13,8 +13,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, SHPRD_MARK, ReadError, RecordError, Scan, classify_coded, cut_incremental, each_json_line,
-    parse_rfc3339_ms, status_of, truncate, utc_year, zoned_ms,
+    Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, classify_coded, cut_incremental,
+    each_json_line, parse_rfc3339_ms, status_of, truncate, utc_year, zoned_ms,
 };
 
 /// Scan one Claude session record for errors and usage.
@@ -42,11 +42,7 @@ pub fn scan_claude(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
         let api_error = text_of(line.get("apiError"));
         let text = message_text(line);
         let found = RecordError {
-            kind: classify_coded(
-                &error,
-                api_status(line),
-                &format!("{api_error} {text}"),
-            ),
+            kind: classify_coded(&error, api_status(line), &format!("{api_error} {text}")),
             message: truncated_message(&text, &error, &api_error),
             at_ms: Some(at),
             resets_at_ms: parse_reset(&text, at),
@@ -491,7 +487,10 @@ mod tests {
         let cut = cut_claude(&path).unwrap().expect("news leaves the cut");
         assert_eq!(cut.kind, ErrorKind::Quota);
         let (_dir, path) = fixture("s.jsonl", &[cut_line, &news, person]);
-        assert!(cut_claude(&path).unwrap().is_none(), "a person's line clears it");
+        assert!(
+            cut_claude(&path).unwrap().is_none(),
+            "a person's line clears it"
+        );
     }
 
     /// A record 00:30 UTC on Jan 1 that says "resets Dec 31 at 11pm (LA)" is

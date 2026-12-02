@@ -342,7 +342,11 @@ fn probe_all(
     check.at_ms = SystemClock.now_ms();
     check.lines = lines.iter().cloned().collect();
     let asked = |key: &str| retry.is_none_or(|keys| keys.contains(key));
-    let programs: Vec<_> = specs.iter().filter(|spec| asked(&spec.id)).cloned().collect();
+    let programs: Vec<_> = specs
+        .iter()
+        .filter(|spec| asked(&spec.id))
+        .cloned()
+        .collect();
     for found in detect::detect_all(&programs, path_env, env, &BTreeMap::new()) {
         if found.binary.is_none() {
             continue;
@@ -372,7 +376,10 @@ fn probe_all(
             .iter()
             .map(|(line, _, model, spec)| {
                 scope.spawn(move || {
-                    ((*line).clone(), detect::detect(spec, path_env, env, Some(model)).signin)
+                    (
+                        (*line).clone(),
+                        detect::detect(spec, path_env, env, Some(model)).signin,
+                    )
                 })
             })
             .collect();
@@ -606,7 +613,10 @@ mod tests {
     #[test]
     fn a_probe_is_filed_by_what_it_proved() {
         let mut check = Check::default();
-        check.note(String::from("pi"), &SignIn::Unknown(String::from("needs a model")));
+        check.note(
+            String::from("pi"),
+            &SignIn::Unknown(String::from("needs a model")),
+        );
         check.note(String::from("pi/nokey/m"), &SignIn::SignedOut);
         check.note(String::from("codex"), &SignIn::SignedIn);
         check.note(
@@ -617,7 +627,10 @@ mod tests {
         assert!(check.signed_out.contains("pi/nokey/m"));
         assert!(check.signed_in.contains("codex"));
         assert!(check.timed_out);
-        assert_eq!(check.timed_out_keys, BTreeSet::from([String::from("claude")]));
+        assert_eq!(
+            check.timed_out_keys,
+            BTreeSet::from([String::from("claude")])
+        );
         // A re-run keeps what answered and forgets only the timed-out key.
         let kept = check.without(&check.timed_out_keys);
         assert!(kept.signed_in.contains("codex") && !kept.timed_out);

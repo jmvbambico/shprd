@@ -337,7 +337,12 @@ mod tests {
             shprd_agents::spec::TranscriptFormat::PiJsonl,
             &real,
         );
-        let dir = home.path().join(".pi").join("agent").join("sessions").join(slug);
+        let dir = home
+            .path()
+            .join(".pi")
+            .join("agent")
+            .join("sessions")
+            .join(slug);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("s.jsonl"), "{}").unwrap();
         assert!(newest_record("pi", home.path(), &link).is_some());

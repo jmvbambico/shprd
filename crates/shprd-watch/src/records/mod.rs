@@ -467,11 +467,7 @@ pub(crate) fn truncate(text: &str) -> String {
 ///
 /// `None` when the record cannot be found or its format has no text to read
 /// (the SQLite readers keep no message text in the row this module reads).
-pub fn chat_tail(
-    program: &str,
-    at: &(impl locate::Where + ?Sized),
-    cwd: &Path,
-) -> Option<String> {
+pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) -> Option<String> {
     let record = locate::newest_record(program, at, cwd)?;
     let mut said: Vec<(bool, String)> = Vec::new();
     match program {
@@ -974,7 +970,10 @@ mod tests {
     fn a_status_code_inside_a_longer_token_is_no_status() {
         assert_eq!(classify("request req_401_x failed"), ErrorKind::Other);
         assert_eq!(classify("took 1.529s then stopped"), ErrorKind::Other);
-        assert_eq!(classify("messages.512.content is invalid"), ErrorKind::Other);
+        assert_eq!(
+            classify("messages.512.content is invalid"),
+            ErrorKind::Other
+        );
         assert_eq!(classify("status 401."), ErrorKind::Auth);
         assert_eq!(classify("API error 503"), ErrorKind::Overloaded);
         assert_eq!(classify("HTTP 429 slow down"), ErrorKind::RateLimit);
@@ -984,7 +983,11 @@ mod tests {
     #[test]
     fn a_rate_limit_with_a_reset_clock_is_quota() {
         assert_eq!(
-            classify_coded("rate_limit", None, "You've reached your Opus limit \u{b7} resets 3pm"),
+            classify_coded(
+                "rate_limit",
+                None,
+                "You've reached your Opus limit \u{b7} resets 3pm"
+            ),
             ErrorKind::Quota
         );
         assert_eq!(
@@ -992,6 +995,9 @@ mod tests {
             ErrorKind::RateLimit
         );
         // The HTTP status Claude writes is `apiErrorStatus`; a 402 is billing.
-        assert_eq!(classify_coded("", Some(402), "payment needed"), ErrorKind::Quota);
+        assert_eq!(
+            classify_coded("", Some(402), "payment needed"),
+            ErrorKind::Quota
+        );
     }
 }

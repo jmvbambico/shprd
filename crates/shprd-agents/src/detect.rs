@@ -455,8 +455,15 @@ pub fn model_reads_images(model: &str) -> Option<bool> {
         .collect();
     // A vision variant of a text family (`kimi-k2-vl`, `glm-4.6v`) breaks the
     // family's rule: say nothing rather than guess.
-    let digit_v = |w: &&str| w.len() > 1 && w.ends_with('v') && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit());
-    if words.iter().any(digit_v) || table.vision_words.iter().any(|w| words.contains(&w.as_str())) {
+    let digit_v = |w: &&str| {
+        w.len() > 1 && w.ends_with('v') && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
+    };
+    if words.iter().any(digit_v)
+        || table
+            .vision_words
+            .iter()
+            .any(|w| words.contains(&w.as_str()))
+    {
         return None;
     }
     // A family name matches whole words only: `gpt-5` is the words `gpt`, `5`,
@@ -601,8 +608,7 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
             // usage error (2), a missing command (127), a crash or a config
             // problem exits non-zero too, and says nothing about the account.
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if output.status.code() == Some(1) && says_signed_out(&format!("{stdout}\n{stderr}"))
-            {
+            if output.status.code() == Some(1) && says_signed_out(&format!("{stdout}\n{stderr}")) {
                 SignIn::SignedOut
             } else {
                 SignIn::Unknown(format!(
