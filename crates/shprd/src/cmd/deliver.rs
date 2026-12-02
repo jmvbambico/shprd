@@ -221,9 +221,74 @@ pub fn deliver_brief(
         Err(reason) => return Delivery::NotDelivered(reason),
     };
     match mux.write(pane, text, true) {
-        Ok(()) => Delivery::Delivered { ready },
+        Ok(()) => match confirm_taken(mux, pane, text) {
+            Ok(()) => Delivery::Delivered { ready },
+            Err(reason) => Delivery::NotDelivered(reason),
+        },
         Err(err) => Delivery::NotDelivered(format!("the host refused the prompt: {err}")),
     }
+}
+
+/// How long the confirm step waits for the kickoff to leave the input box.
+const CONFIRM_WAIT: Duration = Duration::from_millis(2000);
+
+/// How many characters of the kickoff's first line the confirm step looks for.
+const CONFIRM_SNIPPET: usize = 30;
+
+/// Confirms the program took the kickoff (A44, NA3): after the write, the
+/// kickoff's first words must not still sit in the input box at the bottom of
+/// the pane. When they do, Enter is pressed once more, and a kickoff still
+/// there after that is reported as not delivered instead of recorded as sent.
+///
+/// A kickoff the program folds into a placeholder (`[Pasted text +20 lines]`)
+/// never shows its words, so it reads as taken: this catches the lost-Enter
+/// case, not every one.
+fn confirm_taken(mux: &dyn Host, pane: &PaneId, text: &str) -> Result<(), String> {
+    let Some(snippet) = kickoff_snippet(text) else {
+        return Ok(());
+    };
+    for attempt in 0..2 {
+        let start = Instant::now();
+        loop {
+            if !in_input_box(mux, pane, &snippet) {
+                return Ok(());
+            }
+            if start.elapsed() >= CONFIRM_WAIT {
+                break;
+            }
+            std::thread::sleep(READY_POLL);
+        }
+        if attempt == 0 && mux.keys(pane, &[Key::Enter]).is_err() {
+            break;
+        }
+    }
+    Err(String::from(
+        "the kickoff was typed but is still in the input box: the program did not take it",
+    ))
+}
+
+/// The lowercased start of the kickoff's first non-empty line.
+fn kickoff_snippet(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let snippet: String = line.chars().take(CONFIRM_SNIPPET).collect();
+    Some(snippet.to_lowercase())
+}
+
+/// Whether one of the pane's last lines is an input line (`>`, `❯`, boxed or
+/// not) that holds `snippet`.
+fn in_input_box(mux: &dyn Host, pane: &PaneId, snippet: &str) -> bool {
+    let Ok(screen) = mux.read(pane, 8) else {
+        return false;
+    };
+    screen.to_lowercase().lines().rev().take(8).any(|line| {
+        let line = line
+            .trim_start()
+            .trim_start_matches(['│', '┃', '|'])
+            .trim_start();
+        line.strip_prefix('\u{276f}')
+            .or_else(|| line.strip_prefix('>'))
+            .is_some_and(|rest| rest.contains(snippet))
+    })
 }
 
 /// What the wait found: ready (and how), or a prompt waiting on a human.
@@ -527,6 +592,11 @@ pub(crate) fn blocking_prompt(
 /// on "Yes" in older ones, so the key is chosen from the screen, never assumed.
 /// `None` when no line is highlighted, which is a dialog shprd cannot read.
 fn key_for_choice(mux: &dyn Host, pane: &PaneId, choice: &str) -> Option<Key> {
+    // `key:esc` answers a dialog that has no line to choose (Claude's
+    // Autocompact dialog): Esc keeps what is set and closes it.
+    if choice.trim().eq_ignore_ascii_case("key:esc") {
+        return Some(Key::Esc);
+    }
     let screen = mux.read(pane, BLOCKING_PROMPT_LINES).ok()?.to_lowercase();
     let choice = choice.to_lowercase();
     let marked = screen.lines().find(|line| {
@@ -863,6 +933,75 @@ mod tests {
             prompts(&mux).is_empty(),
             "the brief is never typed over a dialog"
         );
+    }
+
+    fn keys_sent(mux: &shprd_mux::fake::FakeMux) -> Vec<Key> {
+        use shprd_mux::fake::Call;
+        mux.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Keys(_, keys) => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn the_autocompact_dialog_is_closed_with_esc_before_the_kickoff() {
+        // NA3. The dialog's layout is not captured from a live build, so this
+        // is an unnumbered, unhighlighted dialog: no menu key can answer it.
+        let (mux, pane) = fixture();
+        mux.set_screen_after(
+            &pane,
+            1,
+            "Autocompact\n\n  Apply the new threshold, or keep 1M context?\n  Apply     Keep 1M",
+        );
+        mux.set_screen(&pane, "claude ready\n> ");
+        mux.set_state(&pane, AgentState::Idle);
+        let patterns = vec![BlockingPrompt {
+            name: "autocompact".to_string(),
+            pattern: "autocompact".to_string(),
+            answer: Some("key:Esc".to_string()),
+        }];
+        let readiness = Readiness {
+            lines: &[],
+            prompts: &patterns,
+            own_status: true,
+        };
+        let delivery = deliver_brief(&mux, &pane, "the brief", &readiness, Duration::from_secs(5));
+        assert_eq!(keys_sent(&mux), [Key::Esc]);
+        assert!(matches!(delivery, Delivery::Delivered { .. }), "{delivery:?}");
+        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+    }
+
+    #[test]
+    fn a_kickoff_left_in_the_input_box_is_retried_then_reported() {
+        // A44: the write returned but the program never submitted it.
+        let (mux, pane) = fixture();
+        mux.set_screen(&pane, "claude ready\n\u{2502} > please do the thing now");
+        mux.set_state(&pane, AgentState::Idle);
+        let readiness = Readiness {
+            lines: &[],
+            prompts: &[],
+            own_status: true,
+        };
+        let delivery = deliver_brief(
+            &mux,
+            &pane,
+            "please do the thing now",
+            &readiness,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(delivery, Delivery::NotDelivered(_)), "{delivery:?}");
+        assert_eq!(keys_sent(&mux), [Key::Enter], "one retry, no more");
+    }
+
+    #[test]
+    fn the_claude_harness_names_the_autocompact_dialog() {
+        let text = include_str!("../../../../data/harness/claude.toml");
+        assert!(text.contains("name = \"autocompact\""));
+        assert!(text.contains("answer = \"key:Esc\""));
     }
 
     #[test]

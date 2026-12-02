@@ -42,6 +42,16 @@ pub enum ModelError {
         /// The agent string as written.
         agent: String,
     },
+    /// The model looks like command-line flags or holds stray whitespace, so
+    /// the launch would pass the CLI a model that cannot exist (`opus --effort
+    /// high` is the model `opus --effort high`, not a model and an effort).
+    #[error(
+        "`{model}` is not a model name: it looks like flags or holds a space; set the effort and the mode in their own fields"
+    )]
+    LooksLikeFlags {
+        /// The model as written.
+        model: String,
+    },
     /// The harness needs the provider in the model name and none was given.
     #[error("`{program}` needs a provider: write `{hint}`")]
     NeedsProvider {
@@ -100,6 +110,22 @@ pub enum ModelError {
 /// The effort levels a roster accepts, lowest to highest.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// Refuse a model that looks like command-line flags (a leading `-`, a ` -`
+/// inside) or holds whitespace in a program that is not provider-qualified.
+///
+/// A pi provider name may hold a space (`Command Code/...`); nothing else may.
+pub fn check_model_shape(model: &str, provider_qualified: bool) -> Result<(), ModelError> {
+    if model.trim_start().starts_with('-')
+        || model.contains(" -")
+        || (!provider_qualified && model.contains(char::is_whitespace))
+    {
+        return Err(ModelError::LooksLikeFlags {
+            model: model.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// A harness plus the model it should run, parsed from an agent string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRef {
@@ -143,6 +169,10 @@ impl AgentRef {
                 agent: s.to_owned(),
             });
         }
+        // A flag-shaped model is refused where it is typed (NA5). A space is
+        // valid only in a provider-qualified program's provider name
+        // (pi's `Command Code/...`).
+        check_model_shape(model, spec.models.provider_qualified)?;
         if spec.models.provider_qualified {
             let (provider, rest) = model.split_once('/').unwrap_or_default();
             if provider.trim().is_empty() || rest.trim().is_empty() {
@@ -1045,6 +1075,25 @@ parser = "codex_catalog""#,
     /// A script interactive shell can run, standing in for a real agent CLI.
     fn write_script(dir: &Path, name: &str, body: &str) {
         crate::scripted::write_executable(&dir.join(name), &format!("#!/bin/sh\n{body}\n"));
+    }
+
+    #[test]
+    fn a_model_that_looks_like_flags_is_refused() {
+        // `claude/opus --effort high` launched four times in the audit log.
+        for bad in [
+            "claude/opus --effort high",
+            "claude/--effort",
+            "claude/ -x",
+            "claude/opus high",
+            "opencode/a b",
+            "pi/Command Code/x --y",
+        ] {
+            let err = AgentRef::parse(bad, &specs()).unwrap_err();
+            assert!(matches!(err, ModelError::LooksLikeFlags { .. }), "{bad}");
+        }
+        // A provider name with a space stays valid.
+        assert!(AgentRef::parse("pi/Command Code/deepseek/v4", &specs()).is_ok());
+        assert!(AgentRef::parse("claude/opus", &specs()).is_ok());
     }
 
     #[test]

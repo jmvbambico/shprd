@@ -299,6 +299,7 @@ pub(crate) fn spawn_locked(
             pick.model = Some(model.value.clone());
         }
     }
+    refuse_bad_model(env, &pick)?;
     let effort = req
         .effort
         .clone()
@@ -2421,6 +2422,27 @@ fn coordinator_candidates(role: Option<&ResolvedRole>, workers: &[String]) -> Ve
     } else {
         own
     }
+}
+
+/// Refuse a pick whose model is flag-shaped or another vendor's, where it is
+/// made: a launch with either cannot work, and the CLI only fails later with
+/// "model not found" (NA5, A31).
+fn refuse_bad_model(env: &SpawnEnv<'_>, pick: &Pick) -> Result<(), CliError> {
+    let Some(model) = pick.model.as_deref() else {
+        return Ok(());
+    };
+    let program = program_of(env.programs.as_slice(), &pick.agent)?;
+    shprd_agents::models::check_model_shape(model, program.spec.models.provider_qualified)
+        .map_err(|err| CliError::Invalid(anyhow!(err)))?;
+    if let Ok(families) = env.data_dir.families()
+        && let Some(family) = families.foreign_model(&program.spec, model)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "{} cannot run `{model}`: that is a {family} model",
+            pick.agent
+        )));
+    }
+    Ok(())
 }
 
 /// Picks the agent for an attempt.
