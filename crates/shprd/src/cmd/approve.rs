@@ -78,9 +78,17 @@ fn approve_task(ctx: &Ctx, args: &ApproveArgs, task_id: &str) -> Result<(), CliE
     let attempt = task
         .latest_attempt()
         .ok_or_else(|| CliError::Invalid(anyhow!("task {task_id:?} has no attempt to approve")))?;
-    let head = Git::new(&attempt.worktree).head_sha().map_err(|err| {
+    // The branch's tip, the one commit every landing step judges and pushes: a
+    // worktree left detached or on another branch must not pin the approval to
+    // a commit the land step never reads.
+    let head = shprd_git::land::task_tip(
+        &ctx.root,
+        std::path::Path::new(&attempt.worktree),
+        &attempt.branch,
+    )
+    .map_err(|err| {
         CliError::other(anyhow!(err).context(format!(
-            "reading the head of {} in {}",
+            "reading the tip of {} in {}",
             attempt.branch, attempt.worktree
         )))
     })?;

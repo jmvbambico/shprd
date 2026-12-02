@@ -280,6 +280,9 @@ function admit(ops, { kind, ids, key, board, extra, now }) {
     phase: "pending",
     at: now,
     since: now,
+    // The log position of the board the press was made on: a later board with a larger
+    // `seq` has the approval in it, whatever time a pass left on it (ND5).
+    fromSeq: Number.isFinite(Number(board?.seq)) ? Number(board.seq) : null,
   };
 }
 
@@ -382,6 +385,24 @@ export function resolved(op, board) {
     const was = self?.from?.word;
     if (raw && was !== "needs_you" && (raw.status === "failed" || word(raw) === "needs_you") && raw.status !== self?.from?.status) {
       return "failed";
+    }
+  }
+  // The board the service sent after the approval was recorded (its log position moved past
+  // the press) already reads the task as the land step does: an approved task the engine
+  // lands reads Merging there. One that still reads as at the press is held by something
+  // else (the branch moved under the approval), and no pass time is needed to say so: a
+  // quiet board answers 304 and keeps an old pass time for ever (ND5).
+  if (op.kind === "task.accept" && op.phase === "confirmed" && op.fromSeq !== null && op.fromSeq !== undefined) {
+    const self = op.items?.[0];
+    const raw = find(board, op.tasks[0]);
+    if (
+      raw &&
+      self &&
+      Number(board?.seq) > op.fromSeq &&
+      raw.status === self.from?.status &&
+      word(raw) === self.from?.word
+    ) {
+      return "stalled";
     }
   }
   const tried = board?.last_tick;

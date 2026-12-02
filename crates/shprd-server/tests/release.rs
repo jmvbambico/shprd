@@ -45,6 +45,7 @@ impl Forge for Scripted {
             checks_passed: self.checks,
             merged: false,
             head_sha: "abc".into(),
+            checks_detail: Default::default(),
         })
     }
     fn merge(&self, _: u64, _: &str) -> Result<(), ForgeError> {

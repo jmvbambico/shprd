@@ -424,6 +424,14 @@ fn real_tip() -> (TempDir, String, String) {
     (dir, path, sha.trim().to_string())
 }
 
+/// [`real_tip`] with the task's branch at its commit: every step reads the
+/// branch ref, never the worktree's `HEAD`.
+fn real_tip_on_branch() -> (TempDir, String, String) {
+    let tip = real_tip();
+    git_in(Path::new(&tip.1), &["branch", "shprd/r1/A"]);
+    tip
+}
+
 /// Like `ready`, with the attempt's worktree and commit read from `tip`.
 fn ready_at(seq: u64, tip: &(TempDir, String, String)) -> Vec<Event> {
     ready_task(seq, "A", &tip.2, &tip.1, "shprd/r1/A", 1)
@@ -526,6 +534,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
             checks: Some(true),
             head: Some(String::from("abc123")),
             number: Some(1),
+            ..Default::default()
         },
     );
     let hub = Hub::new();
@@ -1366,7 +1375,7 @@ fn a_land_another_process_holds_is_not_waited_for_and_records_no_failure() {
     // Another process (a hand-run `shprd tick`) holds the task's land lock. The
     // pass thread must not wait for it: the step reports "retry next pass".
     let mut log = vec![started()];
-    let tip = real_tip();
+    let tip = real_tip_on_branch();
     log.extend(ready_at(2, &tip));
     let fixture = Fixture::new(log);
     let forge = Arc::new(SharedFake::new(vec![]));
@@ -1488,6 +1497,7 @@ fn a_merge_the_forge_made_is_recorded_and_never_repeated() {
             checks: Some(true),
             head: Some(String::from("abc123")),
             number: Some(1),
+            ..Default::default()
         },
     );
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1587,6 +1597,7 @@ fn a_landing_closes_the_landed_tasks_worker_tab_and_no_others() {
             checks: Some(true),
             head: Some(String::from("abc123")),
             number: Some(1),
+            ..Default::default()
         },
     );
     let closed = Arc::new(Mutex::new(Vec::new()));
@@ -2613,7 +2624,7 @@ fn the_merge_policy_is_read_from_the_settings_on_every_pass() {
     // the brief prints, and a change to it must apply on the next pass of the
     // running service, not on its next restart.
     let mut log = vec![started()];
-    let tip = real_tip();
+    let tip = real_tip_on_branch();
     log.extend(ready_at(2, &tip));
     let fixture = Fixture::new(log);
     let forge = Arc::new(SharedFake::new(vec![(
@@ -2627,6 +2638,7 @@ fn the_merge_policy_is_read_from_the_settings_on_every_pass() {
             checks_passed: Some(true),
             merged: false,
             head_sha: tip.2.clone(),
+            checks_detail: Default::default(),
         },
     )]));
     // The file layers say `auto`; the settings are the person's newer answer.
@@ -3432,6 +3444,7 @@ fn forge_with(tasks: &[(&str, u64, &str)]) -> Arc<SharedFake> {
                         checks_passed: Some(true),
                         merged: false,
                         head_sha: (*head).to_string(),
+                        checks_detail: Default::default(),
                     },
                 )
             })
@@ -3658,6 +3671,7 @@ fn checks_fixture_on(
             checks_passed: checks,
             merged: false,
             head_sha: tip.2.clone(),
+            checks_detail: Default::default(),
         },
     )]));
     forge.with(|f| {
@@ -3941,6 +3955,7 @@ fn live_pr_facts(open: bool, merged: bool, look: Option<bool>) -> PrFacts {
         checks_passed: Some(true),
         merged,
         head_sha: String::from("abc123"),
+        checks_detail: Default::default(),
     };
     let forge = SharedFake::new(Vec::new());
     forge.with(|f| {
@@ -3969,6 +3984,54 @@ fn an_open_pull_request_keeps_its_number_head_and_checks() {
     assert_eq!(facts.number, Some(7));
     assert_eq!(facts.head.as_deref(), Some("abc123"));
     assert_eq!(facts.checks, Some(true));
+}
+
+#[test]
+fn a_pull_request_without_a_checks_verdict_carries_since_when_and_why() {
+    // NS5 / NC5: the facts say how long the checks have had no verdict, which
+    // checks are unfinished, or that none exist; the clock is kept across
+    // passes and cleared once a verdict arrives.
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let pr = Pr {
+        number: 7,
+        url: String::from("https://example.invalid/pull/7"),
+        head: String::from("shprd/r1/A"),
+    };
+    let forge = SharedFake::new(Vec::new());
+    let status = |checks_passed, none_reported, unfinished: &[&str]| PrStatus {
+        approved: false,
+        checks_passed,
+        merged: false,
+        head_sha: String::from("abc123"),
+        checks_detail: shprd_git::forge::ChecksDetail {
+            none_reported,
+            unfinished: unfinished.iter().map(|name| (*name).to_string()).collect(),
+        },
+    };
+    forge.with(|f| {
+        f.add_open(pr);
+        f.set_status(7, status(None, false, &["ci"]));
+    });
+    let probe = Arc::new(forge);
+    let shared: SharedForge = probe.clone();
+    let facts = shprd_server::LiveFacts::new(shared, Arc::new(|_state| BTreeSet::new()));
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    let first = facts.pr(task, &state).expect("the forge answered");
+    let since = first.checks_since_ms.expect("the clock started");
+    assert_eq!(first.checks_unfinished, ["ci"]);
+    assert!(!first.checks_none_reported);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let second = facts.pr(task, &state).expect("the forge answered");
+    assert_eq!(second.checks_since_ms, Some(since), "kept across passes");
+    probe.with(|f| f.set_status(7, status(None, true, &[])));
+    let none = facts.pr(task, &state).expect("the forge answered");
+    assert!(none.checks_none_reported && none.checks_unfinished.is_empty());
+    probe.with(|f| f.set_status(7, status(Some(true), false, &[])));
+    let done = facts.pr(task, &state).expect("the forge answered");
+    assert_eq!(done.checks_since_ms, None, "a verdict ends the wait");
 }
 
 #[test]
@@ -4061,6 +4124,7 @@ fn a_recorded_open_pull_request_the_forge_closed_gets_a_fresh_one_with_the_appro
                 checks_passed: Some(false),
                 merged: false,
                 head_sha: remote_tip.clone(),
+                checks_detail: Default::default(),
             },
         );
         f.set_newest(PrLook {
@@ -4075,6 +4139,7 @@ fn a_recorded_open_pull_request_the_forge_closed_gets_a_fresh_one_with_the_appro
                 checks_passed: Some(true),
                 merged: false,
                 head_sha: local_tip.clone(),
+                checks_detail: Default::default(),
             },
         );
     });

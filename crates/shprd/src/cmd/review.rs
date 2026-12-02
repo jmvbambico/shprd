@@ -841,9 +841,12 @@ fn passed_attempt<'a>(env: &ReviewEnv<'_>, task: &'a Task) -> Result<&'a Attempt
     // A verdict that covers the branch's current head is final: a second review
     // of the same commit would only spend a round. The head that cannot be read
     // goes on to the review, whose diff reads it again and fails loudly.
-    let head = Git::new(&env.spawn.ctx.root)
-        .rev_parse(&format!("{}^{{commit}}", attempt.branch))
-        .ok();
+    let head = shprd_git::land::task_tip(
+        &env.spawn.ctx.root,
+        Path::new(&attempt.worktree),
+        &attempt.branch,
+    )
+    .ok();
     if let (Some(head), Some(reviewed)) = (head, shprd_core::rules::reviewed_head(task))
         && shprd_core::tick::same_commit(reviewed, &head)
     {

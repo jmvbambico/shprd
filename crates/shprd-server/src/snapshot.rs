@@ -335,6 +335,9 @@ pub(crate) struct LandWaits {
     /// ([`shprd_core::tick::approval_matches`]): what the task card's
     /// `approved` flag says.
     pub approved: std::collections::BTreeSet<String>,
+    /// What an engine-landed task is waiting for, when it waits on its pull
+    /// request's checks: the words its Merging row shows in place of "Landing".
+    pub reasons: BTreeMap<String, String>,
 }
 
 /// Sorts the tasks at the land gate into the engine's and the person's.
@@ -377,7 +380,7 @@ pub(crate) fn land_waits(
             })
             .map(|task| task.id.clone())
             .collect();
-        let tips = crate::tick::read_tips(state);
+        let tips = crate::tick::read_tips(repo, state);
         shprd_core::tick::Facts {
             local,
             protected,
@@ -415,6 +418,9 @@ pub(crate) fn land_waits(
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
+            if let Some(reason) = shprd_core::tick::land_wait_reason(&config, state, &facts, task) {
+                waits.reasons.insert(task.id.clone(), reason);
+            }
         }
     }
     waits
@@ -451,7 +457,13 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
         if waits.engine.contains(&task.id) {
             task.derived.status = DerivedStatusDto::Merging;
             task.derived.need = None;
-            task.derived.reason = Some(shprd_views::derived::LANDING.to_string());
+            task.derived.reason = Some(
+                waits
+                    .reasons
+                    .get(&task.id)
+                    .cloned()
+                    .unwrap_or_else(|| shprd_views::derived::LANDING.to_string()),
+            );
             task.derived.for_you = false;
         } else if waits.person.contains(&task.id) {
             task.derived.for_you = true;
@@ -1736,6 +1748,7 @@ mod tests {
                 checks_passed: self.checks,
                 merged: false,
                 head_sha: "feed123".into(),
+                checks_detail: Default::default(),
             })
         }
         fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {
@@ -1898,6 +1911,7 @@ mod tests {
                 checks_passed: Some(true),
                 merged: false,
                 head_sha: self.0.borrow().clone(),
+                checks_detail: Default::default(),
             })
         }
         fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {

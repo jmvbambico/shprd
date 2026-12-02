@@ -245,6 +245,7 @@ fn land_task(
         task: task_id,
         branch: &branch,
         base: &base,
+        tip: &head,
         title: &title,
         body: &body_file,
         has_work,
