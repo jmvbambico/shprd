@@ -1442,7 +1442,7 @@ async fn action(
     {
         // Fail closed: with no password set there is no second factor, so the
         // bearer alone is refused, and so is an unreadable password file.
-        let set = state.remote.password().is_set().unwrap_or(false);
+        let set = state.remote.password().is_set_closed();
         let header_text = |name: &str| {
             headers
                 .get(name)

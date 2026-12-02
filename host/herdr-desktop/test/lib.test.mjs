@@ -888,6 +888,7 @@ test("the login password rows ask for what each change needs, and the user key i
   assert.equal(passwordWord({ data: { set: false } }), "Not set");
   assert.equal(passwordWord({ data: { set: true, key: true } }), "Set");
   assert.equal(passwordWord({ data: { set: true, key: false } }), "Set · enter it once here");
+  assert.equal(passwordWord({ data: { set: false, unreadable: true, path: "/s/web-auth.json" } }), "The password file could not be read: /s/web-auth.json");
   assert.equal(passwordWord(null), null);
   // The key: <home>/.config/shprd/user.key, read fresh, trimmed, sent only for Accept and Override.
   herdr.setHome("/private/tmp/shprd-test-2099-home");

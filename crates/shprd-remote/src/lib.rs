@@ -39,6 +39,6 @@ pub use fsutil::secret_eq;
 pub use gate::{Door, GateError, GateRequest, Gateway, LoginOutcome};
 pub use hosts::AllowedHosts;
 pub use limits::{RateLimiter, Retry, StormSignal};
-pub use password::{MIN_LENGTH, PasswordStore};
+pub use password::{MIN_LENGTH, PasswordState, PasswordStore};
 pub use session::{Revoked, SessionRecord, Sessions, UaClass};
 pub use user_key::{UserKey, key_file as user_key_file};

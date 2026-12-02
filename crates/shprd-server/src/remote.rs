@@ -249,15 +249,18 @@ pub(crate) fn user_key(state: &AppState) -> Option<shprd_remote::UserKey> {
 
 /// `GET /api/password`: whether a login password is set, and whether the accept
 /// key is in place, for the desktop's Settings. Two bare yes-or-nos; the key
-/// itself is never in an answer.
+/// itself is never in an answer. An unreadable password file fails closed, the
+/// same as the Accept gate: `set` is false and `unreadable` carries the file's path.
 pub(crate) async fn password_state(State(state): State<AppState>) -> Response {
-    let set = state.remote.password().is_set().unwrap_or(true);
+    let store = state.remote.password();
+    let set = store.is_set_closed();
     let key = set && user_key(&state).is_some_and(|key| key.exists());
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "set": set, "key": key })),
-    )
-        .into_response()
+    let mut body = serde_json::json!({ "set": set, "key": key });
+    if store.state() == shprd_remote::PasswordState::Unreadable {
+        body["unreadable"] = serde_json::json!(true);
+        body["path"] = serde_json::json!(store.path().display().to_string());
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 /// `POST /api/password/unlock`: Settings' "enter it once" when a password is set
