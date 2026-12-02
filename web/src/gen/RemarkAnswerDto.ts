@@ -3,4 +3,4 @@
 /**
  * What the person may say about one finding or decision of a review.
  */
-export type RemarkAnswerDto = "accepted_as_is" | "fix_it" | "follow_up";
+export type RemarkAnswerDto = "accepted_as_is" | "fix_it" | "follow_up" | "unknown";

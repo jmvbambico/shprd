@@ -85,6 +85,7 @@ pub fn source_name(source: Option<SettingsSourceDto>) -> &'static str {
         Some(SettingsSourceDto::Legacy) => "legacy",
         Some(SettingsSourceDto::RepoFile) => "repo_file",
         Some(SettingsSourceDto::BuiltIn) => "built_in",
+        Some(SettingsSourceDto::Unknown) => "a newer layer",
         None => "unset",
     }
 }
@@ -390,6 +391,9 @@ fn outcome(outcome: SettingsOutcomeDto) -> &'static str {
         SettingsOutcomeDto::EqualToInherited => "same as what it inherits, nothing stored",
         SettingsOutcomeDto::Removed => "removed, it inherits again",
         SettingsOutcomeDto::WasUnset => "was not set there, nothing to remove",
+        SettingsOutcomeDto::Unknown => {
+            "done (the service reported a result this client does not know)"
+        }
     }
 }
 
