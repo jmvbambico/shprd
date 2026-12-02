@@ -292,15 +292,14 @@ def main():
                 break
         sc.shot(e, out, "5b-t1-landed")
         sc.say(f"T1 after: {after and after['derived']}")
-        # 6. T2: the row's Accept, one press; the popup presses it and closes, no prompt.
+        # 6. T2: its card from the row, then one press of Accept in it; no password asked.
         sc.run(["herdr-app", "do", "layout.select", "--stack", "tasks", "--child", "tasks-list"], e, timeout=20)
         time.sleep(3)
+        apx, size = open_dialog("T2", "unlocked")
+        sc.shot(e, out, "6a-t2-card-no-prompt")
         after2 = None
         for attempt in range(3):
-            p = sc.shot(e, out, f"tasks-T2-unlocked-{attempt + 1}")
-            px, size = row_action(p, "T2", "Accept")
-            assert px, "no Accept on T2's row"
-            click(px, size, f"T2 row Accept (try {attempt + 1})")
+            click(apx, size, f"T2 Accept (try {attempt + 1})")
             try:
                 after2 = sc.wait_for(lambda: moved("T2"), "T2 merging or done", 60, 2.0)
             except Exception:
