@@ -33,23 +33,38 @@ test("a tidy computed from a stale pick does not overwrite a pick made since", (
   assert.equal(s.data[PICKED], "b");
 });
 
-test("two panes picking at once: a key moved under the write is re-read, not overwritten blind", () => {
-  // Pane 2 writes "b" right after pane 1 read the key and before pane 1 wrote.
-  const s = store(null, (data) => {
-    data[PICKED] = "b";
+// A person's click always wins over an earlier click (the latest pick stands, by
+// design). What must not be lost is a person's pick against an automatic writer.
+test("a tidy and a person's pick at once lose neither", () => {
+  const live = new Set(["a", "p"]);
+  // The tidy drops a pick whose space is gone, and keeps a live one.
+  const tidy = (now) => (now !== null && !live.has(now) ? null : undefined);
+  // Tidy reads the dead pick "x"; the person picks "p" before the tidy writes.
+  const s = store("x", (data) => {
+    data[PICKED] = "p";
   });
-  const gets = [];
-  const spy = (key) => {
-    const v = s.get(key);
-    gets.push(v);
-    return v;
-  };
-  const wrote = writePick("a", s.put, spy);
-  // The compare saw the key move and retried on the new value before writing;
-  // with no compare it would have put "a" blind after a single read.
-  assert.deepEqual(gets, [null, "b", "b", "b"]);
-  assert.equal(wrote, "a");
-  assert.equal(s.data[PICKED], "a");
+  const wrote = updatePick(tidy, s.put, s.get);
+  // The compare saw the move and re-applied the tidy rule on "p": p is live, so kept.
+  assert.equal(wrote, undefined);
+  assert.equal(s.data[PICKED], "p");
+
+  // The tidy's own intent still holds when nobody picked: a dead pick is dropped.
+  const quiet = store("x");
+  assert.equal(updatePick(tidy, quiet.put, quiet.get), null);
+  assert.equal(quiet.data[PICKED], null);
+
+  // Reverse order: the tidy writes first, then the person's pick lands and stays.
+  const rev = store("x");
+  updatePick(tidy, rev.put, rev.get);
+  writePick("p", rev.put, rev.get);
+  assert.equal(rev.data[PICKED], "p");
+
+  // And a person's pick racing a tidy that already moved the key is re-read, then written.
+  const raced = store("x", (data) => {
+    data[PICKED] = null; // the tidy dropped "x" after the person read it
+  });
+  assert.equal(writePick("p", raced.put, raced.get), "p");
+  assert.equal(raced.data[PICKED], "p");
 });
 
 test("a pick that moved during the write is retried once on the new value", () => {
