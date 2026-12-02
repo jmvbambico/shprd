@@ -2385,7 +2385,7 @@ fn switch_exhausted_in(
                 .find(|program| program.spec.id == reviewer)
         {
             let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
-            if let Some(text) = last_reviewer_text(env, &program.spec, &dir)
+            if let Some(text) = last_reviewer_text(env, &program.spec, &dir, &task, attempt)
                 && collect_verdict(env, &task, attempt, &text)
             {
                 continue;
@@ -5424,9 +5424,7 @@ project_dirs = []
         let mut env = pi_env(&scratch, &ctx);
         pi_record_for(&scratch, &mut env, FENCED_CLEAN);
         // The reviewer's tab is recorded, and the host no longer has it.
-        let record = tab_record_path(&env.spawn.briefs_dir, "t1", "T1", 1);
-        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
-        write_file(&record, "gone-tab\n").unwrap();
+        request_at(&env, -3600);
         let state = ctx.state().unwrap();
         assert!(!shprd_core::review::stuck_card_open(&state, "T1"));
         let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
