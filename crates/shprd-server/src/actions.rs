@@ -587,9 +587,30 @@ pub(crate) fn answer_ask(
         }
         other => other,
     };
+    let rest: Vec<EventKind> = kinds.iter().skip(1).cloned().collect();
     let events = match ledger::commit_batch(ctx.repo, ctx.actor, kinds) {
         Ok(events) if !events.is_empty() => events,
         Ok(_) => return Err(ApiReject::internal("an answer wrote no event")),
+        // The service's own reconcile pass can log a claimed answer file in the
+        // gap between the claim and this commit. The answer is then recorded
+        // exactly as given, so it is not undone (that would delete a file a
+        // waiting caller reads) and not refused: only what it confirms, if
+        // anything, is still to write. Only that refusal is taken this way: any
+        // other failure, or a logged answer in other words, is still refused.
+        Err(CommitError::Refused(shprd_core::rules::RuleError::AskAlreadyAnswered { .. }))
+            if answer_is_logged(ctx.repo, task, ask, answer) =>
+        {
+            if rest.is_empty() {
+                Vec::new()
+            } else {
+                ledger::commit_batch(ctx.repo, ctx.actor, rest).map_err(|err| {
+                    with_prefix(
+                        commit_error(err),
+                        "your answer was recorded but what it confirms was not: ",
+                    )
+                })?
+            }
+        }
         Err(err) => {
             // Nothing was written: free the ask for another attempt.
             if let Ok(path) = queue.answer_path(task, ask) {
@@ -650,6 +671,17 @@ pub(crate) fn answer_ask(
     Ok(AskReply {
         ok: true,
         ask: asked,
+    })
+}
+
+/// Whether the log already holds exactly `answer` for the ask.
+fn answer_is_logged(repo: &std::path::Path, task: &str, ask: &str, answer: &str) -> bool {
+    ledger::load(repo).is_ok_and(|(state, _)| {
+        state
+            .asks
+            .get(&(task.to_string(), ask.to_string()))
+            .and_then(|record| record.answer.as_ref())
+            .is_some_and(|logged| logged.text == answer)
     })
 }
 
@@ -1104,6 +1136,9 @@ mod tests {
         let record = &state.asks[&("T1".to_string(), "A1".to_string())];
         assert_eq!(record.answer.as_ref().map(|a| a.text.as_str()), Some("yes"));
         assert_eq!(reconcile_answers(repo), 0);
+        // What `answer_ask` asks when reconcile logged its claimed answer first.
+        assert!(answer_is_logged(repo, "T1", "A1", "yes"));
+        assert!(!answer_is_logged(repo, "T1", "A1", "no"));
     }
 
     /// A run with task `T1` and one proposal card on it.

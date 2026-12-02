@@ -382,6 +382,18 @@ fn raised_count(repo: &Path) -> usize {
         .count()
 }
 
+/// Whether the log holds an `ask_raised` for ask `id`.
+///
+/// This is the signal a wait polls for: the named ask is there. A wait never
+/// polls for an exact count, which a line written a moment early or late (a
+/// second raise, a retry) would step past, so the wait runs to its deadline
+/// and blames the wrong thing; how many there are is asserted after the wait.
+fn raised(repo: &Path, id: &str) -> bool {
+    events(repo)
+        .iter()
+        .any(|event| event["kind"] == "ask_raised" && event["ask"] == id)
+}
+
 /// The task object `id` names, from a `status --json` or `/api/state` document.
 fn task_of(document: &str, id: &str) -> Value {
     let doc: Value = serde_json::from_str(document).expect("the document is JSON");
@@ -447,8 +459,9 @@ fn a_hook_waits_for_an_answer_a_card_posts_and_prints_it() {
     // seen a moment before the append would make `status` and the board race.
     let ask_path = repo.path().join(".shprd/asks/T1/ask-1.json");
     wait_until("the ask reaches the ledger", || {
-        raised_count(repo.path()) == 1 && ask_path.exists()
+        raised(repo.path(), "ask-1") && ask_path.exists()
     });
+    assert_eq!(raised_count(repo.path()), 1, "the hook raises the ask once");
     assert!(
         ask_path.exists(),
         "the hook wrote no ask at {}",
@@ -582,8 +595,9 @@ fn a_raise_waits_for_an_answer_a_card_posts_and_prints_it() {
     // blocking: it exits only when an answer is there.
     let ask_path = repo.path().join(".shprd/asks/T1/raise-1.json");
     wait_until("the raise reaches the ledger", || {
-        raised_count(repo.path()) == 1 && ask_path.exists()
+        raised(repo.path(), "raise-1") && ask_path.exists()
     });
+    assert_eq!(raised_count(repo.path()), 1, "the verb raises the ask once");
     match child.try_wait() {
         Ok(None) => {}
         Ok(Some(status)) => panic!("the raise exited before any answer, with {status}"),
@@ -605,7 +619,10 @@ fn a_raise_waits_for_an_answer_a_card_posts_and_prints_it() {
     assert_eq!(listed["asks"][0]["kind"], "question");
     assert_eq!(listed["asks"][0]["options"][1], "Make it variadic");
 
-    // The person answers the card through the API.
+    // The person answers the card through the API. The service's tick pass
+    // runs alongside and may log this answer itself between the card claiming
+    // the answer file and committing its event; the card's answer is still a
+    // 200, recorded once (see the API tests for that race made exact).
     let answer = serde_json::json!({
         "task": "T1",
         "ask": "raise-1",
@@ -710,7 +727,7 @@ fn two_hooks_racing_the_same_id_leave_the_ask_answerable() {
 
     let ask_path = repo.path().join(".shprd/asks/T1/dup-1.json");
     let give_up = deadline();
-    while !(ask_path.exists() && raised_count(repo.path()) == 1) {
+    while !(ask_path.exists() && raised(repo.path(), "dup-1")) {
         if Instant::now() >= give_up {
             // Say what the hooks themselves said, or the failure is only
             // "nothing happened" on a machine nobody can look at again.
@@ -1054,8 +1071,9 @@ fn a_raise_refuses_an_off_list_answer_and_takes_a_choice_or_free_text() {
         &env,
     );
     wait_until("the raise reaches the ledger", || {
-        raised_count(repo.path()) == 1
+        raised(repo.path(), "choice-1")
     });
+    assert_eq!(raised_count(repo.path()), 1, "the verb raises the ask once");
 
     let off_list = json!({"task": "T1", "ask": "choice-1", "answer": "confirm"});
     let (status, body) = post_answer(&format!("{base}/api/asks/answer"), &token, &off_list);
@@ -1099,8 +1117,13 @@ fn a_raise_refuses_an_off_list_answer_and_takes_a_choice_or_free_text() {
         &env,
     );
     wait_until("the free-text raise reaches the ledger", || {
-        raised_count(repo.path()) == 2
+        raised(repo.path(), "free-1")
     });
+    assert_eq!(
+        raised_count(repo.path()),
+        2,
+        "each verb raises its ask once"
+    );
     let free = json!({"task": "T1", "ask": "free-1", "answer": "anything at all"});
     let (status, body) = post_answer(&format!("{base}/api/asks/answer"), &token, &free);
     assert_eq!(status, 200, "{body}");
