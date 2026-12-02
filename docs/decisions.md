@@ -166,6 +166,14 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   rex, tuios and the two cross-machine spikes follow it. See
   [plan.md](plan.md#m13--audit-hardening).
 
+## 2026-12-02
+
+- **M13 is done; M13.5 is the re-audit hardening milestone, between M13 and
+  M14.** M13.5 fixes everything in the re-audit of 2026-12-02 (plan rows
+  T1-T20, tasks SHP-133 to SHP-152) on `integration/m13.5`. No milestone is
+  renumbered: v0.1.0 stays M14. See
+  [plan.md](plan.md#m135--re-audit-hardening).
+
 ## 2026-12-03
 
 - **Accept guards against accidents, not a hostile agent (audit NS2, S34).**

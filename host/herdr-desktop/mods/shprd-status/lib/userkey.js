@@ -36,6 +36,16 @@ export function needsUserKey(kind) {
 }
 
 /**
+ * The settings keys whose write is the person's own decision, so the write
+ * carries the key too: the merge mode (what lands unwatched) and a role's
+ * permission mode (what an agent may run).
+ */
+export function settingNeedsUserKey(key) {
+  if (typeof key !== "string") return false;
+  return key === "tasks.merge" || (key.startsWith("roles.") && key.endsWith(".perm"));
+}
+
+/**
  * Reads the key, or null when there is none (no password set yet, or cleared). It is
  * read fresh each time, so a key written by Settings a moment ago counts at once.
  */

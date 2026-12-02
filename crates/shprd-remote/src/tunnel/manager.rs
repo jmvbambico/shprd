@@ -389,12 +389,6 @@ impl Inner {
         self.view_mut().file = file;
     }
 
-    /// Sleeps `length`, answering false when the tunnel it watches is gone.
-    async fn wait_out(&self, length: Duration) -> bool {
-        tokio::time::sleep(length).await;
-        self.view().file.on
-    }
-
     /// Writes the off record, with `why`, and clears the view.
     fn record_off(&self, why: Option<String>) {
         let file = WebFile {
@@ -451,21 +445,30 @@ impl Inner {
 /// therefore stays up, says so in `web.json`, and resumes on its own once the
 /// longest block the limiter gives is over.
 async fn supervise(inner: Arc<Inner>, generation: u64, mut baseline: u64) {
+    // When the pause ends. Kept here and not in a sleep under the slot lock: a
+    // stop, a start and the service's shutdown all take that lock, and none of
+    // them may wait out a storm (NS6).
+    let mut paused_until: Option<tokio::time::Instant> = None;
     loop {
         tokio::time::sleep(inner.poll).await;
         let mut slot = inner.slot.lock().await;
         if slot.generation != generation {
             return;
         }
-        if inner.storm.count() > baseline {
-            tracing::warn!("a burst of failed sign-ins: pausing the tunnel");
-            inner.record_paused(Some(PAUSED_STORM.to_owned()));
-            if !inner.wait_out(inner.pause).await {
-                return;
+        match paused_until {
+            Some(until) if tokio::time::Instant::now() >= until => {
+                tracing::warn!("the pause is over: the tunnel answers again");
+                inner.record_serving(&slot);
+                baseline = inner.storm.count();
+                paused_until = None;
             }
-            tracing::warn!("the pause is over: the tunnel answers again");
-            inner.record_serving(&slot);
-            baseline = inner.storm.count();
+            Some(_) => {}
+            None if inner.storm.count() > baseline => {
+                tracing::warn!("a burst of failed sign-ins: pausing the tunnel");
+                inner.record_paused(Some(PAUSED_STORM.to_owned()));
+                paused_until = Some(tokio::time::Instant::now() + inner.pause);
+            }
+            None => {}
         }
         let Some(tunnel) = slot.tunnel.as_mut() else {
             return;
@@ -882,6 +885,26 @@ mod tests {
         assert!(file.on && file.why.is_none(), "{file:?}");
         assert!(rig.manager.edge().is_some(), "the gate keeps the edge");
         rig.manager.stop(None).await.unwrap();
+        assert_eq!(rig.log.stopped.load(Ordering::SeqCst), 1);
+    }
+
+    /// NS6: the pause used to be slept out under the slot lock, so a stop waited
+    /// for the whole pause. It must not.
+    #[tokio::test]
+    async fn a_tunnel_can_be_stopped_while_a_storm_pauses_it() {
+        let rig = rig_pausing(Duration::from_secs(3600));
+        set_password(&rig);
+        rig.manager
+            .start(request(Provider::CloudflaredQuick), local())
+            .await
+            .unwrap();
+        rig.gateway.storm().trip();
+        until(|| rig.manager.file().why.is_some()).await;
+        tokio::time::timeout(Duration::from_secs(5), rig.manager.stop(Some("stopped")))
+            .await
+            .expect("stop does not wait out the pause")
+            .unwrap();
+        assert!(!WebFile::read(rig.dir.path()).on);
         assert_eq!(rig.log.stopped.load(Ordering::SeqCst), 1);
     }
 

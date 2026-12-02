@@ -149,6 +149,9 @@ pub enum ReportStatusDto {
     Blocked,
     /// The attempt failed.
     Failed,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::event::ReportStatus> for ReportStatusDto {
@@ -174,6 +177,9 @@ pub enum SeverityDto {
     Minor,
     /// Cosmetic.
     Trivial,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::event::Severity> for SeverityDto {
@@ -333,6 +339,9 @@ pub enum PrStateDto {
     Open,
     /// It was merged: the task's work is in its base branch.
     Merged,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A task's own pull request, as its card reads it.
@@ -393,6 +402,9 @@ pub enum RowActionDto {
     /// Anything else with a button: it reads Review.
     #[default]
     Review,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `true`, for a field that an older service never sent.
@@ -538,6 +550,9 @@ pub enum RemarkAnswerDto {
     FixIt,
     /// Not for this task: a new task takes it.
     FollowUp,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::review::RemarkAnswer> for RemarkAnswerDto {
@@ -551,12 +566,16 @@ impl From<shprd_core::review::RemarkAnswer> for RemarkAnswerDto {
     }
 }
 
-impl From<RemarkAnswerDto> for shprd_core::review::RemarkAnswer {
-    fn from(answer: RemarkAnswerDto) -> Self {
+/// An answer this build does not know (a newer client's) cannot be recorded.
+impl TryFrom<RemarkAnswerDto> for shprd_core::review::RemarkAnswer {
+    type Error = String;
+
+    fn try_from(answer: RemarkAnswerDto) -> Result<Self, String> {
         match answer {
-            RemarkAnswerDto::AcceptedAsIs => Self::AcceptedAsIs,
-            RemarkAnswerDto::FixIt => Self::FixIt,
-            RemarkAnswerDto::FollowUp => Self::FollowUp,
+            RemarkAnswerDto::AcceptedAsIs => Ok(Self::AcceptedAsIs),
+            RemarkAnswerDto::FixIt => Ok(Self::FixIt),
+            RemarkAnswerDto::FollowUp => Ok(Self::FollowUp),
+            RemarkAnswerDto::Unknown => Err("that answer is not one this service knows".into()),
         }
     }
 }
@@ -1656,6 +1675,9 @@ pub enum SettingsSourceDto {
     RepoFile,
     /// The values shprd ships.
     BuiltIn,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One settings key, its value and the layer it came from.
@@ -1759,6 +1781,9 @@ pub enum PromptStateDto {
     /// The file holds the person's own words, or an older build's untracked
     /// default.
     Edited,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One prompt write: the words to store over the file.
@@ -1900,6 +1925,9 @@ pub enum ModelsSourceDto {
     Command,
     /// The program names no model list at all.
     None,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What `GET /api/roster` answers with: the programs a role may run.
@@ -2133,6 +2161,9 @@ pub enum SettingsOutcomeDto {
     Removed,
     /// The key was not in the scope's layer, so there was nothing to remove.
     WasUnset,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::settings::Source> for SettingsSourceDto {
@@ -2319,6 +2350,47 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn every_client_read_enum_survives_a_value_from_a_newer_service() {
+        let newer = "\"from_a_newer_build\"";
+        assert_eq!(
+            serde_json::from_str::<RowActionDto>(newer).unwrap(),
+            RowActionDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PrStateDto>(newer).unwrap(),
+            PrStateDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<ReportStatusDto>(newer).unwrap(),
+            ReportStatusDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<SeverityDto>(newer).unwrap(),
+            SeverityDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RemarkAnswerDto>(newer).unwrap(),
+            RemarkAnswerDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<SettingsSourceDto>(newer).unwrap(),
+            SettingsSourceDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PromptStateDto>(newer).unwrap(),
+            PromptStateDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelsSourceDto>(newer).unwrap(),
+            ModelsSourceDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<SettingsOutcomeDto>(newer).unwrap(),
+            SettingsOutcomeDto::Unknown
+        );
+    }
 
     #[test]
     fn an_enum_value_from_a_newer_service_reads_as_unknown() {

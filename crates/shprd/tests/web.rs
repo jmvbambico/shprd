@@ -161,12 +161,36 @@ fn the_cli_password_writes_a_new_user_key_and_a_clear_removes_it() {
     assert_eq!(first.trim().len(), 64, "32 random bytes as hex");
     ok(&fixture.run(
         &["web", "password", "set"],
-        &format!("{PASSWORD}\n{PASSWORD}\n"),
+        &format!("{PASSWORD}\n{PASSWORD}\n{PASSWORD}\n"),
     ));
     let second = std::fs::read_to_string(&key).expect("still there");
     assert_ne!(first, second, "a change replaces the key");
     ok(&fixture.run(&["web", "password", "clear"], ""));
     assert!(!key.exists(), "a clear removes the key");
+}
+
+/// NS2: replacing a password asks for the current one, so a process that can run
+/// the verb cannot swap the second factor for one it chose.
+#[test]
+fn changing_a_password_needs_the_current_one() {
+    let fixture = Fixture::new();
+    let key = fixture.home.path().join(".config/shprd/user.key");
+    ok(&fixture.run(
+        &["web", "password", "set"],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    ));
+    let before = std::fs::read_to_string(&key).expect("a key");
+    let auth = std::fs::read_to_string(fixture.state().join("web-auth.json")).expect("a file");
+    let refusal = refused(&fixture.run(
+        &["web", "password", "set"],
+        "not the one\nanother long password\nanother long password\n",
+    ));
+    assert!(refusal.contains("current password"), "{refusal}");
+    assert_eq!(std::fs::read_to_string(&key).expect("kept"), before);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state().join("web-auth.json")).expect("kept"),
+        auth
+    );
 }
 
 #[test]

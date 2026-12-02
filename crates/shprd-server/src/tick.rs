@@ -681,7 +681,25 @@ impl Worker {
         self.clear_scope_waits(&state);
         self.clear_disk_cards(&state);
         let planned: BTreeSet<String> = steps.iter().map(|step| step.task().to_string()).collect();
+        // A step that keeps failing the same way waits out a growing back-off
+        // rather than run, and touch the forge, every pass. It is reported
+        // with its last error, so the record of repeats carries on unchanged.
+        let previous_failures = pass::Failures::read(&self.state_dir, &self.repo);
+        let now_ms = SystemClock.now_ms();
+        let mut held: BTreeSet<(String, String)> = BTreeSet::new();
         for step in steps {
+            let hold = previous_failures
+                .as_ref()
+                .and_then(|failures| failures.held(step.task(), step.action(), now_ms));
+            if let Some(run) = hold {
+                held.insert((run.task.clone(), run.step.clone()));
+                report.steps.push(StepReport::err(
+                    step.action(),
+                    step.task(),
+                    run.error.clone(),
+                ));
+                continue;
+            }
             let result = self.run_step(&config, &state, &step, &quiet);
             report.steps.push(result);
         }
@@ -725,7 +743,7 @@ impl Worker {
             tracing::warn!(%line, "the forge is rate limited");
             self.tell_coordinator(&state, &line);
         }
-        self.record_failures(&report);
+        self.record_failures(&report, &held);
         self.record(&pass::LastPass::of(
             &report,
             &self.repo,
@@ -1004,6 +1022,11 @@ impl Worker {
                             outcome.action.describe(),
                             self.last_seq(),
                         ));
+                    }
+                    // A worktree kept on purpose (uncommitted work) is not a
+                    // failure: no card, no retry count.
+                    Err(error) if outcome.kept => {
+                        tracing::info!(%task, step = %outcome.action.describe(), %error, "a cleanup kept work in place");
                     }
                     Err(error) => {
                         tracing::warn!(%task, step = %outcome.action.describe(), %error, "a cleanup failed; it is tried again");
@@ -1422,9 +1445,15 @@ impl Worker {
     /// passes are warnings, because a host that was busy or a worktree another
     /// writer held clears itself; the third is a card, recorded once, naming the
     /// error and the verb that fixes it.
-    fn record_failures(&self, report: &TickReport) {
+    fn record_failures(&self, report: &TickReport, held: &BTreeSet<(String, String)>) {
         let previous = pass::Failures::read(&self.state_dir, &self.repo);
-        let failures = pass::Failures::next(previous.as_ref(), report, &self.repo);
+        let failures = pass::Failures::next_at(
+            previous.as_ref(),
+            report,
+            &self.repo,
+            SystemClock.now_ms(),
+            held,
+        );
         for run in &failures.runs {
             // Only on the pass that reached the count: the record carries the
             // count forward, so a card written every pass after it would bury
@@ -2207,8 +2236,9 @@ impl Worker {
             Step::Escalate {
                 task,
                 body,
+                ask,
                 default_action,
-            } => self.escalate_review(state, task, body, default_action),
+            } => self.escalate_review(state, task, body, ask, default_action),
         };
         match result {
             Ok(report) => {
@@ -2350,11 +2380,13 @@ impl Worker {
         state: &RunState,
         task: &str,
         body: &str,
+        ask: &str,
         default_action: &str,
     ) -> Result<StepReport, String> {
         let step = Step::Escalate {
             task: task.to_string(),
             body: body.to_string(),
+            ask: ask.to_string(),
             default_action: default_action.to_string(),
         };
         let found = state
@@ -2369,11 +2401,20 @@ impl Worker {
         // One card per failure: the marker names the attempt and its failed
         // rounds, and the verdict decision writes the same one, so the two
         // never make two cards.
-        let marker = shprd_core::gate::rounds_spent_prefix(
-            task,
-            attempt,
-            shprd_core::gate::failed_review_rounds(found),
-        );
+        let landing = ask.contains("-landing-");
+        let marker = if landing {
+            shprd_core::gate::landing_spent_prefix(
+                task,
+                attempt,
+                shprd_core::gate::failed_landing_rounds(found),
+            )
+        } else {
+            shprd_core::gate::rounds_spent_prefix(
+                task,
+                attempt,
+                shprd_core::gate::failed_review_rounds(found),
+            )
+        };
         let told = state.escalations.iter().any(|escalation| {
             escalation.task.as_deref() == Some(task) && escalation.body.starts_with(&marker)
         });
@@ -2389,9 +2430,11 @@ impl Worker {
         // The choices are a card the person answers through the API, which is
         // what makes the escalation something a board can act on rather than
         // read. It is raised once, by the id that names the attempt.
-        let ask = shprd_core::gate::rounds_spent_ask(attempt);
-        if !state.asks.contains_key(&(task.to_string(), ask.clone())) {
-            let seq = self.raise_rounds_card(task, &ask, body)?;
+        if !state
+            .asks
+            .contains_key(&(task.to_string(), ask.to_string()))
+        {
+            let seq = self.raise_rounds_card(found, ask, body)?;
             if seq.is_some() {
                 last = seq;
             }
@@ -2429,12 +2472,8 @@ impl Worker {
     /// what the fold, `/api/asks` and the derived status read. The card never
     /// expires, because the decision is the person's to make when they get to
     /// it, and its id names the failed attempt so one failure has one card.
-    fn raise_rounds_card(&self, task: &str, id: &str, text: &str) -> Result<Option<u64>, String> {
-        let options: Vec<String> = shprd_core::gate::ROUNDS_SPENT_OPTIONS
-            .iter()
-            .map(|choice| (*choice).to_string())
-            .collect();
-        self.raise_card(task, id, text, options)
+    fn raise_rounds_card(&self, task: &Task, id: &str, text: &str) -> Result<Option<u64>, String> {
+        self.raise_card(&task.id, id, text, shprd_core::gate::spent_options(task))
     }
 
     /// Writes an answerable card with `options`: the queue file and the event.
@@ -2607,7 +2646,8 @@ impl Worker {
         };
         // The finding names the ref the work clashed with, so the redo merges
         // the very tip it has to land on, not a stale local ref.
-        let seq = self.record_conflict(found, &clashing, &err)?;
+        let redone = self.redo_follows(state, found);
+        let seq = self.record_conflict(found, &clashing, &err, redone)?;
         after_write(&self.after_write, &self.repo);
         let step = Step::Review {
             task: task.to_string(),
@@ -3034,6 +3074,7 @@ impl Worker {
                 policy,
                 approved,
                 has_work,
+                self.redo_follows(state, found),
             );
         }
         let base = run.base_branch.clone();
@@ -3056,12 +3097,20 @@ impl Worker {
             title: &title,
             body: &body,
             has_work,
+            checks_accepted: shprd_core::rules::accepted_failed_ci(found),
         };
         let landed = match land::land(forge, &git, &landing, policy, approved) {
             Ok(landed) => landed,
             // A branch that clashes with what landed after it is closed out and
             // sent back for a fresh attempt: the planner does the sending.
             Err(err @ LandError::Conflict { .. }) => {
+                // Not a failure: the clash is recorded as the gate the planner
+                // sends the task back on, so this pass has done its job. It is
+                // recorded first: a record the rules refuse must not leave a
+                // pull request closed and nothing changed, or the next pass
+                // opens and closes another one.
+                let redone = self.redo_follows(state, found);
+                let seq = self.record_conflict(found, &base, &err, redone)?;
                 if let LandError::Conflict {
                     pr: Some(number), ..
                 } = &err
@@ -3072,15 +3121,13 @@ impl Worker {
                         self.record_pr_closed(task, *number);
                     }
                 }
-                // Not a failure: the clash is recorded as the gate the planner
-                // sends the task back on, so this pass has done its job.
-                let seq = self.record_conflict(found, &base, &err)?;
                 return Ok(StepReport::done(&step, conflict_message(task, &err), seq));
             }
             // Red CI under `checks`: the task goes back with the failing check's
             // name and log tail, as a failed `ci` gate the planner reads.
             Err(LandError::ChecksFailed { number }) => {
-                let seq = self.record_ci_failure(found, forge, number)?;
+                let redone = self.redo_follows(state, found);
+                let seq = self.record_ci_failure(found, forge, number, redone)?;
                 return Ok(StepReport::done(
                     &step,
                     format!(
@@ -3118,6 +3165,7 @@ impl Worker {
         policy: MergePolicy,
         approved: bool,
         has_work: bool,
+        redone: bool,
     ) -> Result<StepReport, LandFail> {
         let repo_name = self
             .repo
@@ -3178,7 +3226,7 @@ impl Worker {
         let landed = match result {
             Ok(landed) => landed,
             Err(err @ LandError::Conflict { .. }) => {
-                let seq = self.record_conflict(task, &run.integration_branch, &err)?;
+                let seq = self.record_conflict(task, &run.integration_branch, &err, redone)?;
                 return Ok(StepReport::done(
                     step,
                     conflict_message(&task.id, &err),
@@ -3238,6 +3286,25 @@ impl Worker {
         }
     }
 
+    /// Whether the planner will send `task` back after a landing failure
+    /// recorded now: the failure counts against the landing allowance, and a
+    /// spent allowance is a card for a person instead of a redo.
+    fn redo_follows(&self, state: &RunState, task: &Task) -> bool {
+        let (config, _) = self.pass_config();
+        let allowed = shprd_core::gate::allowance(state, task, config.review.rounds);
+        // The failure about to be recorded is one more spent landing round,
+        // unless this attempt already ended on a failed landing.
+        let counted = task.latest_attempt().is_some_and(|attempt| {
+            attempt.gates.iter().any(|gate| {
+                !gate.passed
+                    && (gate.gate == shprd_core::rules::LANDING_CONFLICT_GATE
+                        || gate.gate == shprd_core::rules::CI_FAILED_GATE)
+            })
+        });
+        let spent = shprd_core::gate::failed_landing_rounds(task) + u32::from(!counted);
+        spent < allowed
+    }
+
     /// Records a landing that clashed with the integration branch as a failed
     /// `integrate` gate.
     ///
@@ -3250,27 +3317,31 @@ impl Worker {
         task: &Task,
         base: &str,
         err: &LandError,
+        redone: bool,
     ) -> Result<Option<u64>, String> {
         let LandError::Conflict { files, .. } = err else {
             return Ok(None);
         };
         let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
-        // The failed gate and its card are one decision: written all or none,
-        // so no reader sees the failure without the card that says what to do.
-        let seqs = self.commit_all(vec![
-            EventKind::GateFailed {
-                task: task.id.clone(),
-                attempt,
-                gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
-                findings: vec![land::conflict_finding(base, files)],
-                source: None,
-            },
-            EventKind::Escalated {
+        // The failed gate and its note are one decision: written all or none,
+        // so no reader sees the failure without the note that says what is
+        // next. The note says "being redone" only when the planner will send
+        // the task back; a spent allowance gets the planner's card instead.
+        let mut events = vec![EventKind::GateFailed {
+            task: task.id.clone(),
+            attempt,
+            gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
+            findings: vec![land::conflict_finding(base, files)],
+            source: None,
+        }];
+        if redone {
+            events.push(EventKind::Escalated {
                 task: Some(task.id.clone()),
                 body: conflict_message(&task.id, err),
                 default_action: String::from("redo the task on top of the latest"),
-            },
-        ])?;
+            });
+        }
+        let seqs = self.commit_all(events)?;
         self.notify(seqs.last().copied());
         Ok(seqs.first().copied())
     }
@@ -3286,6 +3357,7 @@ impl Worker {
         task: &Task,
         forge: &dyn Forge,
         number: u64,
+        redone: bool,
     ) -> Result<Option<u64>, String> {
         let names = forge
             .failing_checks(number)
@@ -3309,24 +3381,29 @@ impl Worker {
             .collect();
         let checks = names.join(", ");
         let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
-        let failed = self.commit(EventKind::GateFailed {
+        // The failed gate and the coordinator's note are one decision: written
+        // all or none. The note ("being redone") is only written when the
+        // planner will send the task back; a spent allowance gets a card.
+        let mut events = vec![EventKind::GateFailed {
             task: task.id.clone(),
             attempt,
             gate: shprd_core::rules::CI_FAILED_GATE.to_string(),
             findings,
             source: None,
-        })?;
-        self.notify(Some(failed));
-        // The coordinator is told once: a note in the ledger, not a question.
-        let told = self.commit(EventKind::Escalated {
-            task: Some(task.id.clone()),
-            body: format!(
-                "{} pull request {number}'s CI check failed ({checks}); it is being redone with the failing log in the new attempt's brief",
-                task.id
-            ),
-            default_action: String::from("redo the task with the failing check's log"),
-        })?;
-        self.notify(Some(told));
+        }];
+        if redone {
+            events.push(EventKind::Escalated {
+                task: Some(task.id.clone()),
+                body: format!(
+                    "{} pull request {number}'s CI check failed ({checks}); it is being redone with the failing log in the new attempt's brief",
+                    task.id
+                ),
+                default_action: String::from("redo the task with the failing check's log"),
+            });
+        }
+        let seqs = self.commit_all(events)?;
+        let failed = seqs.first().copied().unwrap_or_default();
+        self.notify(seqs.last().copied());
         // Best effort: the new attempt opens its own pull request.
         let closed = forge.close(
             number,
@@ -3367,6 +3444,23 @@ impl Worker {
             let already =
                 known.is_some_and(|known| known.number == found.number && known.head == found.head);
             if !already {
+                // The pushed task branch is recorded so the janitor can delete
+                // it from `origin` once this pull request merges.
+                let live = matches!(
+                    state
+                        .resources
+                        .get(&(ResourceKind::RemoteBranch, found.head.clone()))
+                        .map(|record| record.status),
+                    Some(shprd_core::state::ResourceStatus::Live)
+                );
+                if !live {
+                    self.commit(EventKind::Resource {
+                        action: ResourceAction::Created,
+                        kind: ResourceKind::RemoteBranch,
+                        name: found.head.clone(),
+                        task: Some(task.to_string()),
+                    })?;
+                }
                 let event = self.commit(EventKind::TaskPrOpened {
                     task: task.to_string(),
                     number: found.number,
@@ -3699,6 +3793,7 @@ fn provider_class(kind: CutKind) -> ProviderClass {
         CutKind::Quota => ProviderClass::Quota,
         CutKind::Auth => ProviderClass::Auth,
         CutKind::Overloaded => ProviderClass::Overloaded,
+        CutKind::ModelNotFound => ProviderClass::ModelNotFound,
         CutKind::Other => ProviderClass::Other,
     }
 }
@@ -4053,7 +4148,7 @@ pub async fn run(
 }
 
 /// What a card's status line begins with while a step is refused.
-const WAITING_PREFIX: &str = "Waiting: ";
+pub(crate) const WAITING_PREFIX: &str = "Waiting: ";
 
 /// The status line for a step that failed with `reason`.
 fn waiting_message(reason: &str) -> String {

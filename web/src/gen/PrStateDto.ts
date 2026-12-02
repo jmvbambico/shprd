@@ -6,4 +6,4 @@
  * It is the fold's [`shprd_core::state::PrInfo::merged`] as a word: a board row
  * has room for two states and a person decides by them.
  */
-export type PrStateDto = "open" | "merged";
+export type PrStateDto = "open" | "merged" | "unknown";

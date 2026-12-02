@@ -414,8 +414,16 @@ impl GhForge {
     /// running or when it only ever has cancelled runs, and is red only on a
     /// real failure.
     fn rollup_verdict(rows: &[Value]) -> Option<bool> {
+        Self::rollup_summary(rows).0
+    }
+
+    /// The verdict of a rollup together with the names of its failed checks,
+    /// sorted and de-duplicated: the verdict and the names come from the same
+    /// rows, so a red verdict always has the names it is red for.
+    fn rollup_summary(rows: &[Value]) -> (Option<bool>, Vec<String>) {
         let mut failed = false;
         let mut pending = false;
+        let mut names: Vec<String> = Vec::new();
         // Per check: whether a run is unfinished, and the newest real result.
         type Newest = Option<(String, bool)>;
         let mut runs: Vec<(String, bool, Newest)> = Vec::new();
@@ -425,7 +433,13 @@ impl GhForge {
             let state = text("state");
             if !state.is_empty() {
                 match state {
-                    "FAILURE" | "ERROR" => failed = true,
+                    "FAILURE" | "ERROR" => {
+                        failed = true;
+                        let name = [text("context"), text("name")]
+                            .into_iter()
+                            .find(|name| !name.is_empty());
+                        names.extend(name.map(str::to_string));
+                    }
                     "PENDING" | "EXPECTED" => pending = true,
                     _ => {}
                 }
@@ -444,7 +458,8 @@ impl GhForge {
                 continue;
             }
             let conclusion = text("conclusion");
-            if conclusion == "CANCELLED" {
+            // A stale run is not a result either: `gh` reads it as pending.
+            if conclusion == "CANCELLED" || conclusion == "STALE" {
                 continue;
             }
             let bad = matches!(
@@ -460,19 +475,27 @@ impl GhForge {
                 runs[at].2 = Some((when, bad));
             }
         }
-        for (_, running, result) in &runs {
+        for (key, running, result) in &runs {
             match result {
                 _ if *running => pending = true,
                 None => pending = true,
-                Some((_, true)) => failed = true,
+                Some((_, true)) => {
+                    failed = true;
+                    if let Some(name) = key.split('\u{0}').nth(1) {
+                        names.push(name.to_string());
+                    }
+                }
                 Some((_, false)) => {}
             }
         }
-        if rows.is_empty() || pending {
+        names.sort();
+        names.dedup();
+        let verdict = if rows.is_empty() || pending {
             None
         } else {
             Some(!failed)
-        }
+        };
+        (verdict, names)
     }
 
     /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
@@ -590,7 +613,7 @@ impl GhForge {
 
     /// The names in the rows of `gh pr checks` output whose state is a failure.
     fn failed_rows(stdout: &str) -> Vec<String> {
-        stdout
+        let mut names: Vec<String> = stdout
             .lines()
             .filter_map(|line| {
                 let mut cells = line.split('\t');
@@ -602,7 +625,11 @@ impl GhForge {
                         .any(|bad| state.eq_ignore_ascii_case(bad)))
                 .then(|| name.to_string())
             })
-            .collect()
+            .collect();
+        // One check with two runs is one failure, not two.
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Parses one JSON answer, naming what it was for.
@@ -775,6 +802,23 @@ impl Forge for GhForge {
     }
 
     fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        // The names come from the same rollup the verdict was read from, so a
+        // red verdict is not left with "none was named"; `gh pr checks` is the
+        // fallback for a reply without a rollup.
+        let text = self.run(&[
+            "pr".to_string(),
+            "view".to_string(),
+            number.to_string(),
+            "--json".to_string(),
+            "statusCheckRollup".to_string(),
+        ])?;
+        let value: Value = self.parse(&text, "pr view")?;
+        if let Some(rows) = value.get("statusCheckRollup").and_then(Value::as_array) {
+            let names = Self::rollup_summary(rows).1;
+            if !names.is_empty() {
+                return Ok(names);
+            }
+        }
         Ok(self.checks(number)?.1)
     }
 
@@ -1483,6 +1527,34 @@ mod tests {
                 head_sha: "abc1234".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn a_check_with_two_failed_runs_is_named_once_and_stale_is_pending() {
+        let row = |name: &str, conclusion: &str, at: &str| {
+            serde_json::json!({
+                "workflowName": "ci", "name": name, "status": "COMPLETED",
+                "conclusion": conclusion, "completedAt": at,
+            })
+        };
+        // Two runs of the same check: only the newest counts, and the name is
+        // listed once; the verdict and the names come from the same rows.
+        let (verdict, names) = GhForge::rollup_summary(&[
+            row("lint", "FAILURE", "2099-01-01T00:00:00Z"),
+            row("lint", "FAILURE", "2099-01-01T00:05:00Z"),
+            row("test", "SUCCESS", "2099-01-01T00:01:00Z"),
+        ]);
+        assert_eq!(verdict, Some(false));
+        assert_eq!(names, vec!["lint".to_string()]);
+        // A newer pass clears the older failure.
+        let (verdict, names) = GhForge::rollup_summary(&[
+            row("lint", "FAILURE", "2099-01-01T00:00:00Z"),
+            row("lint", "SUCCESS", "2099-01-01T00:05:00Z"),
+        ]);
+        assert_eq!((verdict, names), (Some(true), Vec::new()));
+        // A stale run is no result: it is pending, as `gh` reads it.
+        let (verdict, _) = GhForge::rollup_summary(&[row("lint", "STALE", "2099-01-01T00:00:00Z")]);
+        assert_eq!(verdict, None);
     }
 
     #[test]

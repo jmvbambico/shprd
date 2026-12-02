@@ -239,6 +239,38 @@ fn with_cookie(mut response: Response, cookie: String) -> Response {
     response
 }
 
+/// The proof that the person, and not a process holding only the bearer token,
+/// is behind a token-door request: the user key (`X-Shprd-User-Key`) or the
+/// login password (`X-Shprd-Password`), which goes through the rate-limited
+/// [`shprd_remote::Gateway::check_password`] so it is no guessing oracle (NS9).
+/// Fail closed: with no password set, or an unreadable file, there is no second
+/// factor and the answer is the reauth refusal.
+pub(crate) async fn require_person(state: &AppState, headers: &HeaderMap) -> Result<(), ApiReject> {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    if !state.remote.password().is_set_closed() {
+        return Err(ApiReject::reauth());
+    }
+    let key = text("x-shprd-user-key");
+    if !key.is_empty() && user_key(state).is_some_and(|k| k.matches(&key)) {
+        return Ok(());
+    }
+    let given = text("x-shprd-password");
+    if given.is_empty() {
+        return Err(ApiReject::reauth());
+    }
+    match state.remote.check_password(&given).await {
+        Ok(()) => Ok(()),
+        Err(GateError::Unauthorized) => Err(ApiReject::reauth()),
+        Err(other) => Err(reject(other)),
+    }
+}
+
 /// The user key file for this service's person, when it knows its home.
 pub(crate) fn user_key(state: &AppState) -> Option<shprd_remote::UserKey> {
     state
@@ -251,14 +283,21 @@ pub(crate) fn user_key(state: &AppState) -> Option<shprd_remote::UserKey> {
 /// key is in place, for the desktop's Settings. Two bare yes-or-nos; the key
 /// itself is never in an answer. An unreadable password file fails closed, the
 /// same as the Accept gate: `set` is false and `unreadable` carries the file's path.
-pub(crate) async fn password_state(State(state): State<AppState>) -> Response {
+pub(crate) async fn password_state(
+    State(state): State<AppState>,
+    Extension(door): Extension<Door>,
+) -> Response {
     let store = state.remote.password();
     let set = store.is_set_closed();
     let key = set && user_key(&state).is_some_and(|key| key.exists());
     let mut body = serde_json::json!({ "set": set, "key": key });
     if store.state() == shprd_remote::PasswordState::Unreadable {
         body["unreadable"] = serde_json::json!(true);
-        body["path"] = serde_json::json!(store.path().display().to_string());
+        // The file's path is for the person at the desktop (the token door), not
+        // for a browser session (NS32).
+        if matches!(door, Door::Token) {
+            body["path"] = serde_json::json!(store.path().display().to_string());
+        }
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
@@ -324,13 +363,28 @@ pub(crate) async fn password_write(
             .to_string()
     };
     let store = state.remote.password().clone();
+    // An unreadable file is neither set nor unset: the page offers no "Current"
+    // box for it, so asking for one could never be answered. Say what is wrong
+    // and where, and change nothing (ND16).
+    if store.state() == shprd_remote::PasswordState::Unreadable {
+        return Err(ApiReject::refused(format!(
+            "the password file could not be read: fix or remove {} and try again",
+            store.path().display()
+        )));
+    }
     let had = store.is_set().unwrap_or(true);
     if had {
         let current = text("current");
-        if current.is_empty() || !store.verify(&current).await.unwrap_or(false) {
-            return Err(ApiReject::refused(
-                "the current password is needed to change or clear it, and that one is not right",
-            ));
+        // Through the rate-limited check: a process with only the token must not
+        // guess the current password at argon2 speed (NS9).
+        match state.remote.check_password(&current).await {
+            Ok(()) => {}
+            Err(GateError::Unauthorized) => {
+                return Err(ApiReject::refused(
+                    "the current password is needed to change or clear it, and that one is not right",
+                ));
+            }
+            Err(other) => return Err(reject(other)),
         }
     }
     let clear = body
@@ -342,6 +396,13 @@ pub(crate) async fn password_write(
     if !clear && password.trim().is_empty() {
         return Err(ApiReject::bad_request("the password cannot be empty"));
     }
+    // The key goes first: a step that fails after this leaves no key, which is
+    // recoverable ("enter it once"), and never a key from before the change that
+    // still passes (NS23).
+    let key = user_key(&state)
+        .ok_or_else(|| ApiReject::internal("this service does not know the person's home"))?;
+    key.remove()
+        .map_err(|err| ApiReject::internal(err.to_string()))?;
     let result = tokio::task::spawn_blocking(move || {
         if clear {
             store.clear()
@@ -357,10 +418,10 @@ pub(crate) async fn password_write(
     }
     // The user key stands for the password: a set or a change writes a new one, so
     // Accept and Override work in the desktop at once; a clear removes it.
-    let key = user_key(&state)
-        .ok_or_else(|| ApiReject::internal("this service does not know the person's home"))?;
-    if clear { key.remove() } else { key.renew() }
-        .map_err(|err| ApiReject::internal(err.to_string()))?;
+    if !clear {
+        key.renew()
+            .map_err(|err| ApiReject::internal(err.to_string()))?;
+    }
     // Every change is told to the person on the board, so a set they did not make is seen.
     // While no password is set the token door cannot tell the person from an agent, so the
     // first set is the one this notice matters most for. The notice carries no password.
@@ -371,10 +432,19 @@ pub(crate) async fn password_write(
     } else {
         "set"
     };
-    let body = format!(
-        "The login password was {what} from the desktop (the local token door), at {}",
-        clock_text(std::time::SystemTime::now())
+    notify(
+        &state,
+        format!(
+            "The login password was {what} from the desktop (the local token door), at {}",
+            clock_text(std::time::SystemTime::now())
+        ),
     );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Posts a notice on the board (a run-wide escalation with no default action).
+/// It never carries a password, a key or an address.
+pub(crate) fn notify(state: &AppState, body: String) {
     match crate::ledger::commit(
         &state.repo,
         &state.actor,
@@ -385,14 +455,13 @@ pub(crate) async fn password_write(
         },
     ) {
         Ok(event) => state.hub.publish(event.seq),
-        Err(err) => tracing::warn!(%err, "could not post the login password notice"),
+        Err(err) => tracing::warn!(%err, "could not post a notice"),
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// `YYYY-MM-DD HH:MM UTC` for `time`, with no calendar crate: civil date from days
 /// since the epoch (Howard Hinnant's algorithm).
-fn clock_text(time: std::time::SystemTime) -> String {
+pub(crate) fn clock_text(time: std::time::SystemTime) -> String {
     let secs = time
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

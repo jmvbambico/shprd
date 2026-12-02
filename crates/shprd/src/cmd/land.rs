@@ -248,6 +248,7 @@ fn land_task(
         title: &title,
         body: &body_file,
         has_work,
+        checks_accepted: rules::accepted_failed_ci(task),
     };
     let forge = forge(&worktree, &gh_user(&home, &ctx.root))?;
     let policy = config.land.policy_for(&base);
@@ -256,6 +257,9 @@ fn land_task(
         // A branch that clashes with what landed after it is closed out and
         // sent back for a fresh attempt: the planner does the sending.
         Err(err @ land::LandError::Conflict { pr, .. }) => {
+            // Recorded first: a record the rules refuse must not leave the pull
+            // request closed with nothing changed.
+            record_conflict(ctx, task, task_id, &base, &err)?;
             if let Some(number) = pr {
                 // Best effort: a pull request that cannot be closed is left for
                 // a human, and the new attempt opens its own.
@@ -268,7 +272,6 @@ fn land_task(
                     });
                 }
             }
-            record_conflict(ctx, task, task_id, &base, &err)?;
             return Err(CliError::Invalid(anyhow!(conflict_message(task_id, &err))));
         }
         // These three leave the pull request where a human can look at it, and
@@ -518,6 +521,22 @@ fn record_landing(
     base: &str,
     landed: &land::Landed,
 ) -> Result<(), CliError> {
+    // A pull request record that fails to commit must not stop the landing
+    // from being recorded: the merge already happened on the forge, and
+    // without `TaskLanded` the task would never read as landed. The first
+    // error is returned after both were tried.
+    let pr_recorded = record_task_pr(ctx, events, task_id, landed);
+    record_task_landed(ctx, events, task_id, base, landed)?;
+    pr_recorded
+}
+
+/// Records the task's pull request, once per number and head.
+fn record_task_pr(
+    ctx: &Ctx,
+    events: &[Event],
+    task_id: &str,
+    landed: &land::Landed,
+) -> Result<(), CliError> {
     if let Some(pr) = landed.pr() {
         let known = events.iter().any(|event| {
             matches!(
@@ -527,6 +546,26 @@ fn record_landing(
             )
         });
         if !known {
+            // The pull request exists because the task branch was pushed:
+            // record that remote branch so the janitor can delete it once the
+            // pull request merges (it was never recorded, and piled up).
+            let live = RunState::fold(events).ok().is_some_and(|state| {
+                matches!(
+                    state
+                        .resources
+                        .get(&(ResourceKind::RemoteBranch, pr.head.clone()))
+                        .map(|record| record.status),
+                    Some(shprd_core::state::ResourceStatus::Live)
+                )
+            });
+            if !live {
+                ctx.commit(EventKind::Resource {
+                    action: ResourceAction::Created,
+                    kind: ResourceKind::RemoteBranch,
+                    name: pr.head.clone(),
+                    task: Some(task_id.to_string()),
+                })?;
+            }
             let event = ctx.commit(EventKind::TaskPrOpened {
                 task: task_id.to_string(),
                 number: pr.number,
@@ -536,6 +575,17 @@ fn record_landing(
             crate::cmd::emit(ctx, &event)?;
         }
     }
+    Ok(())
+}
+
+/// Records the task's landing outcome, once per head and outcome.
+fn record_task_landed(
+    ctx: &Ctx,
+    events: &[Event],
+    task_id: &str,
+    base: &str,
+    landed: &land::Landed,
+) -> Result<(), CliError> {
     let Some(outcome) = landed.outcome() else {
         return Ok(());
     };

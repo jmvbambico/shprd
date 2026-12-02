@@ -881,3 +881,71 @@ async fn an_unreadable_password_file_reads_the_same_in_settings_and_at_accept() 
         .await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
 }
+
+/// NS32: the password file's path is shown to the token door (the desktop), never
+/// to a browser session.
+#[tokio::test]
+async fn the_password_file_path_is_not_told_to_a_browser_session() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    // Now the file becomes unreadable (a directory in its place).
+    let file = PasswordStore::new(fixture.state.path())
+        .path()
+        .to_path_buf();
+    std::fs::remove_file(&file).expect("the file goes");
+    std::fs::create_dir(&file).expect("a directory in the file's place");
+
+    let token = fixture
+        .send(Call::get("/api/password").with_token(&fixture.token))
+        .await;
+    assert_eq!(token.json()["unreadable"], json!(true), "{:?}", token.body);
+    assert!(token.json().get("path").is_some(), "{:?}", token.body);
+
+    let session = fixture
+        .send(Call::get("/api/password").with_cookie(&Fixture::cookie(&id)))
+        .await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    assert_eq!(session.json()["unreadable"], json!(true));
+    assert!(
+        session.json().get("path").is_none(),
+        "a browser is not told the path: {:?}",
+        session.body
+    );
+}
+
+/// NS10 (rest of S32): a stale session may not chat, answer an ask or add a
+/// task; entering the password again lets it.
+#[tokio::test]
+async fn a_stale_session_cannot_chat_answer_or_add_a_task() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let calls = || {
+        [
+            ("/api/chat", json!({"text": "hello"})),
+            (
+                "/api/asks/answer",
+                json!({"task": "T1", "ask": "A1", "answer": "yes"}),
+            ),
+            ("/api/tasks", json!({"title": "shprd test"})),
+        ]
+    };
+    fixture.clock.advance(5 * 60 + 1);
+    for (uri, body) in calls() {
+        let stale = fixture
+            .send(
+                Call::post(uri, body)
+                    .with_cookie(&cookie)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.json()["code"], json!("reauth"), "{uri}");
+    }
+}

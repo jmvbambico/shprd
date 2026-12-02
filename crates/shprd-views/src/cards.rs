@@ -381,8 +381,11 @@ fn is_update_failure(escalation: &Escalation) -> bool {
 }
 
 /// Whether `body` is the engine's "ready to land" notice.
+///
+/// The words are the core's own prefix, read from it rather than copied, as
+/// `derived.rs` does, so rewording the notice cannot leave this reader behind.
 fn is_ready_to_land(body: &str) -> bool {
-    body.contains(" is ready to land")
+    body.contains(&shprd_core::tick::needs_you_prefix(""))
 }
 
 /// A line naming each failing check of the task's latest attempt that failed no

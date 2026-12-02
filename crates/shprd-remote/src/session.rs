@@ -157,7 +157,9 @@ impl SessionRecord {
     /// Whether the password was entered recently enough for a destructive
     /// action, at `now`.
     pub fn fresh(&self, now: u64) -> bool {
-        now <= self.fresh_until
+        // A stamp further ahead than the window can ever be is not one the
+        // service wrote (a hand-edited sessions file): it counts as stale (NS2).
+        now <= self.fresh_until && self.fresh_until <= now.saturating_add(FRESH_SECS)
     }
 
     /// The first twelve hex digits of the hash: what a list shows, what a
@@ -585,6 +587,22 @@ mod tests {
         let clock = FakeClock::at(1_700_000_000);
         let sessions = Sessions::new(dir.path(), clock.clone());
         (dir, clock, sessions)
+    }
+
+    #[test]
+    fn a_fresh_stamp_further_ahead_than_the_window_counts_as_stale() {
+        let (_dir, _clock, sessions) = fixture();
+        let (_id, mut record) = sessions.create(Some(MAC), false).expect("a session");
+        let now = 1_700_000_000;
+        record.fresh_until = now + FRESH_SECS;
+        assert!(record.fresh(now), "a stamp the service writes is fresh");
+        record.fresh_until = now + FRESH_SECS + 1;
+        assert!(
+            !record.fresh(now),
+            "a hand-edited far-future stamp is stale"
+        );
+        record.fresh_until = now - 1;
+        assert!(!record.fresh(now), "a past stamp is stale");
     }
 
     #[test]

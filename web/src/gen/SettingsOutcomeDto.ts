@@ -3,4 +3,4 @@
 /**
  * What one write did to the key it named.
  */
-export type SettingsOutcomeDto = "stored" | "equal_to_inherited" | "removed" | "was_unset";
+export type SettingsOutcomeDto = "stored" | "equal_to_inherited" | "removed" | "was_unset" | "unknown";

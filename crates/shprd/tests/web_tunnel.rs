@@ -61,6 +61,10 @@ impl Fixture {
         PasswordStore::new(&self.state())
             .set_with_cost("a long enough password", 8, 1, 1)
             .unwrap();
+        // The person's user key, which `shprd web up` sends with a public tunnel.
+        shprd_remote::UserKey::new(shprd_remote::user_key_file(self.home.path()))
+            .renew()
+            .unwrap();
     }
 
     /// Starts a service over the fixture's state directory.
@@ -70,6 +74,8 @@ impl Fixture {
         std::fs::create_dir_all(&repo).unwrap();
         let mut config = Config::new(repo, self.state());
         config.path_env = Some(self.bin.path().display().to_string());
+        // The person's home, where the service finds the user key a start carries.
+        config.home = Some(self.home.path().to_path_buf());
         let service = Service::start(config).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {

@@ -270,6 +270,10 @@ pub struct Outcome {
     /// The ledger events to append, in order, or the reason nothing was
     /// appended.
     pub result: Result<Vec<EventKind>, String>,
+    /// True when the step deliberately left work in place (a worktree with
+    /// uncommitted changes, or the branch it holds). The `Err` carries the
+    /// reason, but it is not a failure and is not retried as one.
+    pub kept: bool,
 }
 
 /// Plans the janitor's work. Pure: no git, no filesystem, no clock.
@@ -303,7 +307,11 @@ pub fn plan(
     let mut per_task: BTreeMap<TaskId, DueResources> = BTreeMap::new();
     let mut stale: Vec<Action> = Vec::new();
     for ((kind, name), record) in &state.resources {
-        if record.status != ResourceStatus::Live {
+        // An archived branch stays plannable for its deletion: a kept worktree
+        // held it back, and once that worktree is gone nothing else would.
+        let archived_branch =
+            *kind == ResourceKind::Branch && record.status == ResourceStatus::Archived;
+        if record.status != ResourceStatus::Live && !archived_branch {
             continue;
         }
         let Some(task) = record.task.clone() else {
@@ -322,6 +330,23 @@ pub fn plan(
             }
             ResourceKind::Branch => {
                 if !cleanup_due(state, &task) || !layout.owns_branch(name) {
+                    continue;
+                }
+                if archived_branch {
+                    // Held only while a live worktree of the task still has it
+                    // checked out; otherwise the archive is done and it can go.
+                    let held = state.resources.iter().any(|((kind, _), other)| {
+                        *kind == ResourceKind::Worktree
+                            && other.status == ResourceStatus::Live
+                            && other.task.as_ref() == Some(&task)
+                    });
+                    if !held {
+                        per_task
+                            .entry(task)
+                            .or_default()
+                            .archived_branches
+                            .push(name.clone());
+                    }
                     continue;
                 }
                 per_task
@@ -371,7 +396,7 @@ pub fn plan(
                 spent,
             });
         }
-        for branch in due.branches {
+        for branch in due.branches.into_iter().chain(due.archived_branches) {
             actions.push(Action::DeleteBranch {
                 task: task.clone(),
                 branch,
@@ -495,6 +520,9 @@ struct DueResources {
     worktree: Option<PathBuf>,
     /// The branches shprd created for it, inside the namespace.
     branches: Vec<String>,
+    /// Branches already archived whose worktree is gone: deleted, not archived
+    /// again.
+    archived_branches: Vec<String>,
 }
 
 /// Executes `actions` against the repository at `repo`, one at a time.
@@ -512,6 +540,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
     let mut unarchived_tasks: Vec<TaskId> = Vec::new();
     let mut kept_tasks: Vec<TaskId> = Vec::new();
     for action in actions {
+        let mut kept = false;
         let result = match action {
             // The ref the plan named is the one written, so the archive and the
             // event it records can never disagree. A failed archive skips the
@@ -540,6 +569,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                 }),
             Action::DeleteBranch { task, branch } => {
                 if kept_tasks.contains(task) && !failed_archive.contains(branch) {
+                    kept = true;
                     Err(format!("skipped: worktree of {task} was kept"))
                 } else if failed_archive.contains(branch) {
                     Err(format!("skipped: no archive ref for {branch}"))
@@ -556,6 +586,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                     outcomes.push(Outcome {
                         action: action.clone(),
                         result: Err(format!("{}: kept, its archive failed", path.display())),
+                        kept: false,
                     });
                     continue;
                 }
@@ -565,6 +596,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                 // worktree that is not spent keeps it and the step reports why.
                 match has_uncommitted(path) {
                     Ok(true) if !*spent => {
+                        kept = true;
                         kept_tasks.push(task.clone());
                         Err(format!(
                             "{}: kept, it has uncommitted changes or untracked files",
@@ -636,6 +668,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
         outcomes.push(Outcome {
             action: action.clone(),
             result,
+            kept,
         });
     }
     outcomes

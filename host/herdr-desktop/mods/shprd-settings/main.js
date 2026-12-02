@@ -227,9 +227,13 @@ export default class Settings extends View {
     // The Login password row's masked boxes are made here: a state cannot be made while drawing.
     this.pwBoxes = new Map();
     // No placeholder: each box's label sits above it, so the words are not said twice.
+    // A binding that cannot mask would show a typed password in clear, so the boxes
+    // are not drawn at all then (ND16).
+    this.canMask = true;
     for (const name of ["unlock", "current", "next", "again"]) {
       const state = InputState.new({ value: "", placeholder: "" });
-      state.set_masked?.(true);
+      if (typeof state.set_masked === "function") state.set_masked(true);
+      else this.canMask = false;
       this.pwBoxes.set(name, state);
     }
     this.sessionRead = null;
@@ -983,7 +987,7 @@ export default class Settings extends View {
       const view = tunnelView(this.tunnelRead?.data, this.provider);
       const reply =
         kind === "start"
-          ? await this.client.call("POST", "/api/tunnels/start", { body: { provider: view?.provider } })
+          ? await this.client.startTunnel(view?.provider)
           : await this.client.call("POST", "/api/tunnels/stop", { body: {} });
       this.tunnelRead = { data: reply };
       this.revealed = false;
@@ -1010,7 +1014,10 @@ export default class Settings extends View {
     const set = this.passwordRead?.data?.set === true;
     const value = (name) => this.pwBox(name).value?.() ?? "";
     const current = mode === "unlock" ? value("unlock") : value("current");
-    const asked = passwordRequest({ set, mode, current, next: value("next"), again: value("again") });
+    const unreadable = this.passwordRead?.data?.unreadable === true;
+    const asked = this.canMask
+      ? passwordRequest({ set, mode, current, next: value("next"), again: value("again"), unreadable })
+      : { error: "This version of Herdr cannot hide what is typed, so the password boxes are off." };
     this.refusal = null;
     this.passwordSaid = null;
     if (asked.error) {
@@ -2288,6 +2295,28 @@ export default class Settings extends View {
     const missing = this.remoteNote(t, colors, read, "the login password");
     const blocks = [this.heading(t, "Login password")];
     if (missing) return v_flex().w_full().children([...blocks, missing]);
+    if (read.data.unreadable === true) {
+      // Neither set nor unset: no boxes (a set could never succeed), and the path as
+      // wrapped text so it never runs off the row.
+      return v_flex()
+        .w_full()
+        .children([
+          ...blocks,
+          this.row(t, {
+            title: "The password file could not be read",
+            about: `Fix or remove ${read.data.path ?? "the file"} to set a password again.`,
+            status: null,
+          }),
+        ]);
+    }
+    if (!this.canMask) {
+      return v_flex()
+        .w_full()
+        .children([
+          ...blocks,
+          note(t, "This version of Herdr cannot hide what is typed, so the password boxes are not shown. Use `shprd web password set` in a terminal."),
+        ]);
+    }
     const set = read.data.set === true;
     // Set, but the user key is not written here (another machine set it, or it was removed).
     const enter = set && read.data.key !== true;

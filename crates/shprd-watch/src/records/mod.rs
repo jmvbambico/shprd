@@ -46,6 +46,10 @@ pub enum ErrorKind {
     Auth,
     /// The provider is down or overloaded (529, 5xx, timeouts, dropped streams).
     Overloaded,
+    /// The model named in the launch does not exist for this provider
+    /// (`model_not_found`, a 404 on the model): a typo or a mis-split flag.
+    /// Waiting cannot fix it and neither can a nudge.
+    ModelNotFound,
     /// Anything else the reader could not classify.
     Other,
 }
@@ -65,7 +69,7 @@ impl ErrorKind {
     pub fn verdict(self) -> Verdict {
         match self {
             Self::RateLimit | Self::Overloaded => Verdict::Passing,
-            Self::Quota | Self::Auth | Self::Other => Verdict::Lasting,
+            Self::Quota | Self::Auth | Self::ModelNotFound | Self::Other => Verdict::Lasting,
         }
     }
 
@@ -80,6 +84,7 @@ impl ErrorKind {
             Self::Quota => "Out of allowance",
             Self::Auth => "Signed out",
             Self::Overloaded => "Provider overloaded",
+            Self::ModelNotFound => "Model not found",
             Self::Other => "Provider error",
         }
     }
@@ -305,6 +310,7 @@ const CODES: &[(&str, ErrorKind)] = &[
     ("permissionerror", ErrorKind::Auth),
     ("oauthorgnotallowed", ErrorKind::Auth),
     ("providerautherror", ErrorKind::Auth),
+    ("modelnotfound", ErrorKind::ModelNotFound),
     ("unauthorized", ErrorKind::Auth),
     ("billingerror", ErrorKind::Quota),
     ("insufficientquota", ErrorKind::Quota),
@@ -345,6 +351,9 @@ pub fn classify_coded(code: &str, status: Option<u64>, text: &str) -> ErrorKind 
     let by_status = status.and_then(|status| match status {
         401 | 403 => Some(ErrorKind::Auth),
         402 => Some(ErrorKind::Quota),
+        // A 404 on a provider call is the model (or the route) not existing;
+        // the code field decides first when there is one.
+        404 => Some(ErrorKind::ModelNotFound),
         429 => Some(ErrorKind::RateLimit),
         500..=599 => Some(ErrorKind::Overloaded),
         _ => None,
@@ -705,6 +714,22 @@ pub(crate) fn utc_year(at_ms: Option<u64>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    #[test]
+    fn model_not_found_is_its_own_class_not_provider_error() {
+        // Seq 1727-1741 of the 2026-12-02 audit: Claude's record for a launch
+        // with the model `opus --effort high`.
+        let text = "There's an issue with the selected model (opus --effort high). It may not exist or you may not have access to it.";
+        let kind = classify_coded("model_not_found", Some(404), text);
+        assert_eq!(kind, ErrorKind::ModelNotFound);
+        assert_eq!(kind.reason(), "Model not found");
+        assert_eq!(kind.verdict(), Verdict::Lasting);
+        // The status alone, with no code, is enough.
+        assert_eq!(
+            classify_coded("", Some(404), "not found"),
+            ErrorKind::ModelNotFound
+        );
+    }
 
     #[test]
     fn a_structured_code_decides_before_the_words() {

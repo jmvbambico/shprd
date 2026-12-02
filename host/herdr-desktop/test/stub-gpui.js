@@ -185,6 +185,11 @@ export function inputState(options = {}) {
       handlers.set(event, handler);
       return true;
     },
+    /** Whether the retained text is drawn as dots, as a password box asks. */
+    masked: false,
+    set_masked(on) {
+      this.masked = Boolean(on);
+    },
     focus: () => {},
     release: () => true,
     /** What a test calls to press Enter. */

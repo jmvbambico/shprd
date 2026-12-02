@@ -36,7 +36,7 @@ pub fn run(cmd: &WebCommand, home: Option<&Path>, json: bool) -> Result<(), CliE
         WebCommand::Password { cmd } => password(cmd, &dir, &resolve_home(home)?, json),
         WebCommand::Token { cmd } => token(cmd, &dir, json),
         WebCommand::Sessions(args) => sessions(args, &dir, json),
-        WebCommand::Up(args) => super::web_tunnel::up(args, &dir, json),
+        WebCommand::Up(args) => super::web_tunnel::up(args, &dir, &resolve_home(home)?, json),
         WebCommand::Down => super::web_tunnel::down(&dir, json),
         WebCommand::Status(args) => super::web_tunnel::status(args, &dir, json),
     }
@@ -59,6 +59,19 @@ fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Resul
     let user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home));
     match cmd {
         PasswordCommand::Set => {
+            // Replacing a password asks for the one in place first: a process that
+            // can run this verb (an agent) must not be able to swap the second
+            // factor for one it chose (NS2). The first set asks for none.
+            if store.is_set_closed() {
+                let current = ask_hidden("Current password: ")?;
+                let right =
+                    !current.is_empty() && store.verify_blocking(&current).map_err(failed)?;
+                if !right {
+                    return Err(CliError::Invalid(anyhow!(
+                        "the current password is needed to change it, and that one is not right; nothing was changed"
+                    )));
+                }
+            }
             let first = ask_hidden("New password: ")?;
             let again = ask_hidden("Again: ")?;
             if first != again {
@@ -68,12 +81,15 @@ fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Resul
             }
             PasswordStore::check_rules(&first, shprd_remote::password::hostname().as_deref())
                 .map_err(|refusal| CliError::Invalid(anyhow!(refusal)))?;
+            // The key goes first, so a step that fails leaves none and never one
+            // from before the change that still passes (NS23).
+            user_key.remove().map_err(failed)?;
             store.set(&first).map_err(failed)?;
-            user_key.renew().map_err(failed)?;
             // Every session trusted the old password. A change that left them
             // alive would keep a stolen cookie working, which is the one thing a
             // password change is for.
             let revoked = sessions_store(dir).revoke_all().map_err(failed)?;
+            user_key.renew().map_err(failed)?;
             if json {
                 print_json(json!({"ok": true, "password": "set", "revoked": revoked}))?;
             } else {
@@ -85,8 +101,8 @@ fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Resul
             Ok(())
         }
         PasswordCommand::Clear => {
-            store.clear().map_err(failed)?;
             user_key.remove().map_err(failed)?;
+            store.clear().map_err(failed)?;
             let revoked = sessions_store(dir).revoke_all().map_err(failed)?;
             if json {
                 print_json(json!({"ok": true, "password": "cleared", "revoked": revoked}))?;

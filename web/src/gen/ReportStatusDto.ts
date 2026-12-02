@@ -3,4 +3,4 @@
 /**
  * What an agent reported about an attempt.
  */
-export type ReportStatusDto = "completed" | "blocked" | "failed";
+export type ReportStatusDto = "completed" | "blocked" | "failed" | "unknown";

@@ -945,9 +945,17 @@ fn check_with(
             check_verdict(provenance, state, actor, task, *attempt, gate, source)
         }
         EventKind::ReviewRequested { task, attempt, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a review request")?;
+            }
             check_review_requested(state, task, *attempt, provenance)
         }
         EventKind::ReviewRepinned { task, attempt, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a review re-pin")?;
+            }
             check_review_repinned(state, task, *attempt, provenance)
         }
         EventKind::Integrated { task, .. } => check_integrated(state, task, provenance),
@@ -1077,7 +1085,12 @@ fn check_with(
         }
         // Closing is a fact the forge already holds: it is recorded even for a
         // task a person has since dropped.
-        EventKind::TaskPrClosed { .. } => Ok(()),
+        EventKind::TaskPrClosed { .. } => {
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a task's pull request closing")?;
+            }
+            Ok(())
+        }
         EventKind::TaskApproved {
             task,
             number,
@@ -1093,6 +1106,12 @@ fn check_with(
                     .tasks
                     .get(task)
                     .is_some_and(|entry| entry.pr.as_ref().is_some_and(|pr| pr.merged))
+                    // A local landing, or an adoption with no pull request
+                    // number, leaves the task `Integrated` and nothing else.
+                    || state
+                        .tasks
+                        .get(task)
+                        .is_some_and(|entry| entry.status == TaskStatus::Integrated)
                     || state
                         .tasks
                         .get(task)
@@ -1117,11 +1136,15 @@ fn check_with(
     }
 }
 
-/// Refuses an id that could leave its folder or hide: only `[A-Za-z0-9._-]`,
-/// not empty, no leading dot.
+/// Refuses an id that could leave its folder, hide, or break a git ref: only
+/// `[A-Za-z0-9._-]`, not empty, no leading dot or dash, no `..`, no `.lock`
+/// ending (git refuses the last two as ref names).
 fn check_id(what: &'static str, id: &str) -> Result<(), RuleError> {
     let ok = !id.is_empty()
         && !id.starts_with('.')
+        && !id.starts_with('-')
+        && !id.contains("..")
+        && !id.ends_with(".lock")
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
@@ -1154,10 +1177,12 @@ fn check_landing_gate_once(state: &RunState, task: &str, attempt: u32) -> Result
         .get(task)
         .and_then(|found| found.attempts.iter().find(|current| current.n == attempt))
         .is_some_and(|current| {
+            // The attempt's newest gate: a clash recorded and then followed by
+            // another gate result is a new fact, not a repeat of the first.
             current
                 .gates
-                .iter()
-                .any(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
+                .last()
+                .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
         });
     if ended_on_it {
         Err(RuleError::LandingGateAlreadyFailed {
@@ -2109,6 +2134,18 @@ pub fn accepted_after_failure(task: &Task) -> bool {
         .any(|record| override_answers(record, attempt.n, failed))
 }
 
+/// Whether a person accepted a failed CI check on the newest attempt.
+///
+/// Such a landing merges at the reviewed head under `checks` without waiting
+/// for the checks to pass.
+pub fn accepted_failed_ci(task: &Task) -> bool {
+    accepted_after_failure(task)
+        && task
+            .latest_attempt()
+            .and_then(|attempt| attempt.gates.iter().rfind(|gate| !gate.passed))
+            .is_some_and(|gate| gate.gate == CI_FAILED_GATE)
+}
+
 /// Whether `record` accepts the failure of gate `failed` on attempt `attempt`.
 ///
 /// It is an `integrate_after_failed_gate` override recorded after that failure
@@ -2117,7 +2154,11 @@ pub fn accepted_after_failure(task: &Task) -> bool {
 /// answer does), those are this attempt and this gate: a card about an earlier
 /// attempt answered after a later attempt failed accepts nothing.
 fn override_answers(record: &OverrideRecord, attempt: u32, failed: &GateResult) -> bool {
-    record.rule == INTEGRATE_AFTER_FAILED_GATE
+    // A clash cannot be taken as it is: the branch does not merge, so an
+    // acceptance would only make the landing open and close a pull request
+    // every pass. The task goes back (or to a card) instead.
+    failed.gate != LANDING_CONFLICT_GATE
+        && record.rule == INTEGRATE_AFTER_FAILED_GATE
         && record.seq > failed.seq
         && record.attempt.is_none_or(|n| n == attempt)
         && record
@@ -3054,7 +3095,9 @@ mod tests {
 
     #[test]
     fn a_new_task_id_must_be_a_safe_path_component() {
-        for bad in ["../../x", "M1/6", ".hidden", "", "a b"] {
+        for bad in [
+            "../../x", "M1/6", ".hidden", "", "a b", "-rf", "a..b", "x.lock",
+        ] {
             let err = refused_append(&[started(1), added(2, bad, &["src"], &[])]);
             assert!(matches!(err, RuleError::BadId { .. }), "{bad:?}: {err:?}");
         }
@@ -5306,6 +5349,66 @@ mod tests {
     }
 
     #[test]
+    fn a_clash_cannot_be_taken_as_it_is() {
+        // NC2: an override after a failed `integrate` gate accepts nothing, so
+        // the landing never opens and closes a pull request for it.
+        let mut log = reviewable();
+        log.push(ev(
+            6,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: LANDING_CONFLICT_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        log.push(by(
+            7,
+            Actor::Human,
+            EventKind::Override {
+                task: "a".to_string(),
+                rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "take it".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        ));
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert!(!accepted_after_failure(task));
+        assert!(!accepted_failed_ci(task));
+    }
+
+    #[test]
+    fn an_accepted_ci_failure_is_recognised() {
+        let mut log = reviewable();
+        log.push(ev(
+            6,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: CI_FAILED_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        log.push(by(
+            7,
+            Actor::Human,
+            EventKind::Override {
+                task: "a".to_string(),
+                rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "flaky".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        ));
+        let state = folded(&log);
+        assert!(accepted_failed_ci(state.tasks.get("a").expect("task a")));
+    }
+
+    #[test]
     fn a_human_who_accepted_a_failed_review_lets_it_land() {
         // "Take it as it is", the second choice a spent review's card offers:
         // the override is the person's recorded word that the failure may land,
@@ -5582,6 +5685,49 @@ mod tests {
         assert!(attempt.gates.iter().all(|gate| gate.gate != REVIEW_GATE));
         log.push(passed_review(10, "a", 1, 9));
         assert_eq!(status(&folded(&log), "a"), TaskStatus::Passed);
+    }
+
+    /// SHP-133 (NC11): an agent cannot record a re-pin, a review request or a
+    /// pull request closing; the engine can.
+    #[test]
+    fn an_agent_cannot_record_a_repin_a_review_request_or_a_pr_closing() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        let agent = Actor::Agent {
+            id: "w".to_string(),
+        };
+        let kinds = [
+            EventKind::ReviewRepinned {
+                task: "a".to_string(),
+                attempt: 1,
+                from: "old".to_string(),
+                head: "mine".to_string(),
+            },
+            EventKind::TaskPrClosed {
+                task: "a".to_string(),
+                number: 3,
+            },
+        ];
+        for kind in &kinds {
+            assert!(
+                state.check_as(&agent, kind, 9_000).is_err(),
+                "an agent was allowed {kind:?}"
+            );
+            assert!(
+                state.check_as(&Actor::Engine, kind, 9_000).is_ok(),
+                "the engine was refused {kind:?}"
+            );
+            assert!(
+                state.check_as(&Actor::Human, kind, 9_000).is_ok(),
+                "a person was refused {kind:?}"
+            );
+        }
+        let request = review_requested(9, "a", 1, "codex/m1", false).kind;
+        let reported = folded(&reviewable());
+        assert!(reported.check_as(&agent, &request, 9_000).is_err());
+        assert!(reported.check_as(&Actor::Engine, &request, 9_000).is_ok());
+        assert!(reported.check_as(&Actor::Human, &request, 9_000).is_ok());
     }
 
     /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed

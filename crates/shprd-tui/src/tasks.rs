@@ -271,6 +271,9 @@ fn walk<'a>(
     }
 }
 
+/// The least time between the two presses of a confirmed key.
+const REPEAT_GUARD: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// The panel: the view, the filter and the selection are the person's.
 pub struct TasksPanel {
     mode: Mode,
@@ -279,7 +282,10 @@ pub struct TasksPanel {
     selected: Option<String>,
     open: Option<String>,
     /// A key awaiting its second press: the letter and the task it was on.
-    confirm: Option<(char, String)>,
+    confirm: Option<(char, String, std::time::Instant)>,
+    /// How long after the first press the second one counts: a held key
+    /// repeats faster than a person decides.
+    guard: std::time::Duration,
     /// The row first shown with no cursor of the person's: keys keep acting on
     /// it when a refresh puts another task on top.
     pinned: std::cell::RefCell<Option<String>>,
@@ -301,6 +307,7 @@ impl TasksPanel {
             selected: None,
             open: None,
             confirm: None,
+            guard: REPEAT_GUARD,
             pinned: std::cell::RefCell::new(None),
         }
     }
@@ -457,17 +464,39 @@ impl Panel for TasksPanel {
                     return Keyed::default();
                 };
                 // Accept, stop and drop cannot be undone: the same key twice.
-                if matches!(letter, 'a' | 'x' | 'd') {
-                    let sure = confirming.as_ref() == Some(&(letter, row.id.clone()));
-                    if !sure {
+                if matches!(letter, 'a' | 'x' | 'd' | 's' | 't' | 'o') {
+                    let armed = confirming
+                        .as_ref()
+                        .filter(|(l, id, _)| *l == letter && *id == row.id);
+                    // A key held down repeats at once: that is not a second
+                    // press. It keeps the first one armed and does nothing.
+                    if let Some((_, _, at)) = armed
+                        && at.elapsed() < self.guard
+                    {
+                        self.confirm = confirming;
+                        return Keyed::handled();
+                    }
+                    if armed.is_none() {
                         let id = row.id.clone();
                         let word = match letter {
                             'a' => "accept",
                             'x' => "stop",
+                            's' => "start",
+                            't' => "retry",
+                            'o' => "reopen",
                             _ => "drop",
                         };
-                        self.confirm = Some((letter, id.clone()));
-                        return Keyed::note(format!("press {letter} again to {word} {id}"));
+                        self.confirm = Some((letter, id.clone(), std::time::Instant::now()));
+                        // An accept that touches protected paths says so where
+                        // the person confirms it, not only on the card.
+                        let flag = (letter == 'a')
+                            .then(|| view.protected.get(&id))
+                            .flatten()
+                            .map(|paths| {
+                                format!(" (Touches protected paths: {})", paths.join(", "))
+                            })
+                            .unwrap_or_default();
+                        return Keyed::note(format!("press {letter} again to {word} {id}{flag}"));
                     }
                 }
                 if letter == 'd' {
@@ -823,6 +852,40 @@ mod tests {
         )
     }
 
+    /// A panel whose second press counts at once.
+    fn quick() -> TasksPanel {
+        let mut panel = TasksPanel::new();
+        panel.guard = std::time::Duration::ZERO;
+        panel
+    }
+
+    #[test]
+    fn a_repeated_key_is_not_the_second_press() {
+        let mut panel = TasksPanel::new();
+        let v = view();
+        assert!(press(&mut panel, &v, KeyCode::Char('d')).action.is_none());
+        // Auto-repeat arrives at once: still waiting, nothing dropped.
+        assert!(press(&mut panel, &v, KeyCode::Char('d')).action.is_none());
+        panel.guard = std::time::Duration::from_millis(5);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(press(&mut panel, &v, KeyCode::Char('d')).action.is_some());
+    }
+
+    #[test]
+    fn an_accept_names_the_protected_paths_where_it_is_confirmed() {
+        let mut panel = quick();
+        let mut v = view();
+        press(&mut panel, &v, KeyCode::Char('j'));
+        v.protected
+            .insert("T2".to_owned(), vec!["AGENTS.md".to_owned()]);
+        let first = press(&mut panel, &v, KeyCode::Char('a'));
+        let note = first.note.expect("a confirm line");
+        assert!(
+            note.contains("Touches protected paths: AGENTS.md"),
+            "{note}"
+        );
+    }
+
     fn typed(panel: &mut TasksPanel, view: &View, text: &str) {
         for c in text.chars() {
             press(panel, view, KeyCode::Char(c));
@@ -1014,7 +1077,7 @@ mod tests {
 
     #[test]
     fn keys_post_the_existing_action_kinds_for_the_row_under_the_cursor() {
-        let mut panel = TasksPanel::new();
+        let mut panel = quick();
         let v = view();
         let kind = |keyed: Keyed| {
             let (what, action) = keyed.action.expect("an action");
@@ -1028,7 +1091,10 @@ mod tests {
             ("accept T2", Some("task.accept"))
         );
         assert_eq!(
-            kind(press(&mut panel, &v, KeyCode::Char('s'))).1,
+            {
+                press(&mut panel, &v, KeyCode::Char('s'));
+                kind(press(&mut panel, &v, KeyCode::Char('s'))).1
+            },
             "task.start"
         );
         assert_eq!(
@@ -1039,11 +1105,17 @@ mod tests {
             "task.stop"
         );
         assert_eq!(
-            kind(press(&mut panel, &v, KeyCode::Char('t'))).1,
+            {
+                press(&mut panel, &v, KeyCode::Char('t'));
+                kind(press(&mut panel, &v, KeyCode::Char('t'))).1
+            },
             "task.retry"
         );
         assert_eq!(
-            kind(press(&mut panel, &v, KeyCode::Char('o'))).1,
+            {
+                press(&mut panel, &v, KeyCode::Char('o'));
+                kind(press(&mut panel, &v, KeyCode::Char('o'))).1
+            },
             "task.reopen"
         );
         assert!(press(&mut panel, &v, KeyCode::Char('z')).action.is_none());
@@ -1051,7 +1123,7 @@ mod tests {
 
     #[test]
     fn a_drop_asks_twice() {
-        let mut panel = TasksPanel::new();
+        let mut panel = quick();
         let v = view();
         let first = press(&mut panel, &v, KeyCode::Char('d'));
         assert!(first.action.is_none());

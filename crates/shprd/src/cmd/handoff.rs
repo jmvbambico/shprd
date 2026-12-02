@@ -304,7 +304,11 @@ fn stage_but_secrets(git: &Git) -> Result<(), shprd_git::git::GitError> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if shprd_git::changed::looks_secret(path) {
+        // By name, and by what the file holds (S37).
+        let holds = std::fs::read(git.dir().join(path))
+            .map(|bytes| shprd_git::changed::holds_secret(&bytes))
+            .unwrap_or(false);
+        if shprd_git::changed::looks_secret(path) || holds {
             git.run(&["rm", "--cached", "--quiet", "--ignore-unmatch", path])?;
         }
     }

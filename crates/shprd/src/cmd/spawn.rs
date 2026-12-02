@@ -299,6 +299,7 @@ pub(crate) fn spawn_locked(
             pick.model = Some(model.value.clone());
         }
     }
+    refuse_bad_model(env, &pick)?;
     let effort = req
         .effort
         .clone()
@@ -2001,21 +2002,28 @@ fn snapshot_dirty_tree(
     path: &Path,
     branch: &str,
     ref_name: &str,
-) -> Result<(), shprd_git::git::GitError> {
+) -> Result<(), String> {
     if !path.is_dir() {
         return Ok(());
     }
     let tree = Git::new(path);
-    if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
-        return Ok(());
-    }
-    let dirty = tree.run(&["status", "--porcelain", "--untracked-files=all"])?;
+    let dirty = tree
+        .run(&["status", "--porcelain", "--untracked-files=all"])
+        .map_err(|err| err.to_string())?;
     if dirty.trim().is_empty() {
         return Ok(());
     }
+    // A worktree off its branch cannot be snapshotted onto the branch's
+    // archive ref, and it is about to be force-removed: refuse instead.
+    if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
+        return Err(format!(
+            "{} is not on {branch} and holds uncommitted work; commit or move it first",
+            path.display()
+        ));
+    }
     // `stash create` skips untracked files, so stage them (intent-to-add is not
     // enough: they must be in the index) before snapshotting, then unstage.
-    tree.run(&["add", "-A"])?;
+    tree.run(&["add", "-A"]).map_err(|err| err.to_string())?;
     let snapshot = tree.run(&[
         "-c",
         "user.name=shprd",
@@ -2026,12 +2034,14 @@ fn snapshot_dirty_tree(
         "shprd: uncommitted work of a replaced attempt",
     ]);
     let _ = tree.run(&["reset", "--quiet"]);
-    let snapshot = snapshot?;
+    let snapshot = snapshot.map_err(|err| err.to_string())?;
     let snapshot = snapshot.trim();
     if snapshot.is_empty() {
         return Ok(());
     }
-    Git::new(&env.ctx.root).run(&["update-ref", ref_name, snapshot])?;
+    Git::new(&env.ctx.root)
+        .run(&["update-ref", ref_name, snapshot])
+        .map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -2421,6 +2431,30 @@ fn coordinator_candidates(role: Option<&ResolvedRole>, workers: &[String]) -> Ve
     } else {
         own
     }
+}
+
+/// Refuse a pick whose model is flag-shaped or another vendor's, where it is
+/// made: a launch with either cannot work, and the CLI only fails later with
+/// "model not found" (NA5, A31).
+fn refuse_bad_model(env: &SpawnEnv<'_>, pick: &Pick) -> Result<(), CliError> {
+    let Some(model) = pick.model.as_deref() else {
+        return Ok(());
+    };
+    let program = program_of(env.programs.as_slice(), &pick.agent)?;
+    shprd_agents::models::check_model_shape(model, program.spec.models.provider_qualified)
+        .map_err(|err| CliError::Invalid(anyhow!(err)))?;
+    let families = env.data_dir.families().map_err(|err| {
+        CliError::Invalid(anyhow!(
+            "cannot check `{model}` against the model families: {err}"
+        ))
+    })?;
+    if let Some(family) = families.foreign_model(&program.spec, model) {
+        return Err(CliError::Invalid(anyhow!(
+            "{} cannot run `{model}`: that is a {family} model",
+            pick.agent
+        )));
+    }
+    Ok(())
 }
 
 /// Picks the agent for an attempt.
@@ -4542,6 +4576,7 @@ mod flow_tests {
 id = "{id}"
 name = "Fake {id}"
 vendor = "pi"
+multi_model = {provider_qualified}
 verified_version = "1.0.0"
 dry_patterns = []
 
@@ -4594,6 +4629,13 @@ project_dirs = []
             git(repo.path(), &["add", "."]);
             git(repo.path(), &["commit", "-q", "-m", "first"]);
             git(repo.path(), &["branch", "integration/m4"]);
+            // The data dir is a named one here, so it holds the family table.
+            std::fs::create_dir_all(home.path().join("models")).unwrap_or_default();
+            std::fs::write(
+                home.path().join("models").join("families.toml"),
+                include_str!("../../../../data/models/families.toml"),
+            )
+            .unwrap_or_default();
             Scratch { repo, home }
         }
 
@@ -4726,6 +4768,52 @@ project_dirs = []
         let text = refused.to_string();
         assert!(text.contains("needs a provider"), "{text}");
         assert!(text.contains("pi/<provider>/deepseek-x"), "{text}");
+    }
+
+    #[test]
+    fn a_launch_with_a_flag_shaped_model_is_refused_at_spawn() {
+        // NA5: `opus --effort high` as one model string reached the CLI.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mut pick =
+            choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
+        pick.model = Some("opus --effort high".to_string());
+        let Err(refused) = refuse_bad_model(&env, &pick) else {
+            panic!("a flag-shaped model was accepted");
+        };
+        assert_eq!(refused.exit_code(), 2);
+        pick.model = Some("opus".to_string());
+        assert!(refuse_bad_model(&env, &pick).is_ok());
+    }
+
+    #[test]
+    fn a_launch_with_another_vendors_model_is_refused_at_spawn() {
+        // A31: a single-vendor CLI handed a model of another family.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mut pick =
+            choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
+        pick.model = Some("gpt-5-codex".to_string());
+        let Err(refused) = refuse_bad_model(&env, &pick) else {
+            panic!("a foreign model was accepted");
+        };
+        assert_eq!(refused.exit_code(), 2);
+        assert!(refused.to_string().contains("openai"), "{refused}");
+    }
+
+    #[test]
+    fn an_unreadable_families_file_is_reported_not_skipped() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let path = env.data_dir.path("models/families.toml");
+        std::fs::write(&path, "not [valid").unwrap_or_else(|err| panic!("{err}"));
+        let mut pick =
+            choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
+        pick.model = Some("gpt-5-codex".to_string());
+        assert!(refuse_bad_model(&env, &pick).is_err());
     }
 
     #[test]
@@ -5122,7 +5210,7 @@ project_dirs = []
             "[roles.worker]\nagent = \"pi\"\nmodel = \"Command Code/deepseek/x\"\neffort = \"high\"\n",
         );
         env.programs.push(Program {
-            spec: fake_spec("pi"),
+            spec: fake_spec_with("pi", true),
             installed: true,
         });
         let catalog = Catalog {
