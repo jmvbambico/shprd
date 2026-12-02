@@ -29,6 +29,10 @@ pub struct Hub {
     state_dir: Option<Arc<PathBuf>>,
     /// How many transcript pokes there have been.
     chat: Arc<AtomicU64>,
+    /// The `stamp` of the last write that was not a transcript poke, held here so a
+    /// poke never has to read it back (a file that cannot be read must not turn a
+    /// poke into a settings change).
+    stamp: Arc<AtomicU64>,
 }
 
 impl Hub {
@@ -42,12 +46,18 @@ impl Hub {
     /// The service builds its hub this way: the file is what makes a Herdr mod's
     /// `watchFolder` arm work at all, since that runtime has no stream to read.
     pub fn touching(state_dir: impl Into<PathBuf>) -> Self {
+        let state_dir = state_dir.into();
+        let initial_stamp = crate::changes::Touch::read(&state_dir).map_or_else(
+            || shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+            |held| held.stamp.unwrap_or(held.at_ms),
+        );
         Self {
             last: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(Notify::new()),
             closing: Arc::new(AtomicBool::new(false)),
-            state_dir: Some(Arc::new(state_dir.into())),
+            state_dir: Some(Arc::new(state_dir)),
             chat: Arc::new(AtomicU64::new(0)),
+            stamp: Arc::new(AtomicU64::new(initial_stamp)),
         }
     }
 
@@ -65,7 +75,10 @@ impl Hub {
     pub fn publish(&self, seq: u64) {
         self.last.fetch_max(seq, Ordering::SeqCst);
         if let Some(dir) = self.change_dir()
-            && let Err(err) = crate::changes::touch(dir, seq)
+            && let Err(err) = crate::changes::touch(dir, seq).map(|t| {
+                self.stamp
+                    .store(t.stamp.unwrap_or(t.at_ms), Ordering::SeqCst);
+            })
         {
             tracing::warn!(
                 %err,
@@ -82,7 +95,10 @@ impl Hub {
     pub fn poke(&self) {
         let seq = self.last();
         if let Some(dir) = self.change_dir()
-            && let Err(err) = crate::changes::touch(dir, seq)
+            && let Err(err) = crate::changes::touch(dir, seq).map(|t| {
+                self.stamp
+                    .store(t.stamp.unwrap_or(t.at_ms), Ordering::SeqCst);
+            })
         {
             tracing::warn!(%err, dir = %dir.display(), "could not write the change file a watching mod reads");
         }
@@ -96,7 +112,8 @@ impl Hub {
         let seq = self.last();
         let chat = self.chat.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(dir) = self.change_dir()
-            && let Err(err) = crate::changes::touch_transcript(dir, seq, chat)
+            && let Err(err) =
+                crate::changes::touch_transcript(dir, seq, self.stamp.load(Ordering::SeqCst), chat)
         {
             tracing::warn!(%err, dir = %dir.display(), "could not write the change file a watching mod reads");
         }
@@ -176,5 +193,19 @@ mod tests {
         hub.publish(12);
         assert!(!state.exists());
         assert!(crate::changes::Touch::read(&state).is_none());
+    }
+
+    #[test]
+    fn a_transcript_poke_keeps_the_stamp_even_when_the_file_is_unreadable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = Hub::touching(dir.path());
+        hub.publish(5);
+        let held = crate::changes::Touch::read(dir.path()).expect("file").stamp;
+        std::fs::write(crate::changes::path(dir.path()), "garbage").expect("corrupt");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        hub.poke_transcript();
+        let after = crate::changes::Touch::read(dir.path()).expect("file");
+        assert_eq!(after.stamp, held, "a poke is no settings change");
+        assert_eq!(after.chat, Some(1));
     }
 }

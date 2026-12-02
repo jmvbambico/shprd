@@ -113,11 +113,10 @@ pub fn touch_at(state_dir: &Path, seq: u64, now_ms: u64) -> io::Result<Touch> {
 
 /// Writes the change file for a transcript that grew (see [`Touch::transcript`]).
 ///
-/// The `stamp` is the one the file already holds (any write by any process moved it
-/// last), so a transcript poke never moves it.
-pub fn touch_transcript(state_dir: &Path, seq: u64, chat: u64) -> io::Result<Touch> {
+/// The `stamp` is the one the caller holds (the last non-transcript write), so a
+/// transcript poke never moves it, even when the file cannot be read back.
+pub fn touch_transcript(state_dir: &Path, seq: u64, stamp: u64, chat: u64) -> io::Result<Touch> {
     let now_ms = SystemClock.now_ms();
-    let stamp = Touch::read(state_dir).map_or(now_ms, |held| held.stamp.unwrap_or(held.at_ms));
     write(state_dir, Touch::transcript(seq, now_ms, stamp, chat))
 }
 
@@ -157,7 +156,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = dir.path().join("shprd");
         let first = touch_at(&state, 7, 1000).expect("write");
-        let poke = touch_transcript(&state, 7, 3).expect("write");
+        let poke = touch_transcript(&state, 7, first.stamp.expect("stamp"), 3).expect("write");
         assert_eq!(poke.stamp, first.stamp);
         assert_eq!(poke.chat, Some(3));
         assert_eq!(Touch::read(&state), Some(poke));
