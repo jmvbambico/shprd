@@ -518,6 +518,22 @@ fn record_landing(
     base: &str,
     landed: &land::Landed,
 ) -> Result<(), CliError> {
+    // A pull request record that fails to commit must not stop the landing
+    // from being recorded: the merge already happened on the forge, and
+    // without `TaskLanded` the task would never read as landed. The first
+    // error is returned after both were tried.
+    let pr_recorded = record_task_pr(ctx, events, task_id, landed);
+    record_task_landed(ctx, events, task_id, base, landed)?;
+    pr_recorded
+}
+
+/// Records the task's pull request, once per number and head.
+fn record_task_pr(
+    ctx: &Ctx,
+    events: &[Event],
+    task_id: &str,
+    landed: &land::Landed,
+) -> Result<(), CliError> {
     if let Some(pr) = landed.pr() {
         let known = events.iter().any(|event| {
             matches!(
@@ -556,6 +572,17 @@ fn record_landing(
             crate::cmd::emit(ctx, &event)?;
         }
     }
+    Ok(())
+}
+
+/// Records the task's landing outcome, once per head and outcome.
+fn record_task_landed(
+    ctx: &Ctx,
+    events: &[Event],
+    task_id: &str,
+    base: &str,
+    landed: &land::Landed,
+) -> Result<(), CliError> {
     let Some(outcome) = landed.outcome() else {
         return Ok(());
     };
