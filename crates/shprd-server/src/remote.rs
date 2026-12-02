@@ -248,7 +248,13 @@ pub(crate) async fn password_state(State(state): State<AppState>, headers: Heade
         .get("x-shprd-grant")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let unlocked = state.remote.grant_ok(grant);
+    // Settings opened by an Accept popup asks about that popup's pairing (its hash).
+    let pair = headers
+        .get("x-shprd-pair")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let unlocked = state.remote.grant_ok(grant)
+        || (set && !pair.is_empty() && state.remote.grants().has_hash(pair, state.remote.now()));
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "set": set, "unlocked": unlocked })),
@@ -273,7 +279,9 @@ fn grant_reply(grant: &shprd_remote::Grant, now: u64) -> Response {
 /// `POST /api/password/unlock`: the desktop's Settings trades the login password
 /// for an accept grant, over the token door only.
 ///
-/// Body `{password}`. A wrong or missing password is one plain refusal, counted
+/// Body `{password, pair?}`: `pair` is the SHA-256 of a secret the Accept popup
+/// that opened Settings keeps in memory, which becomes a grant too, so that
+/// popup's Accept goes straight through. A wrong or missing password is one plain refusal, counted
 /// against the same per-address limit as a sign-in, so a process holding only the
 /// bearer token cannot guess at speed. The grant lasts twelve hours at most and
 /// ends when the service stops or the password changes.
@@ -292,7 +300,9 @@ pub(crate) async fn password_unlock(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .to_string();
-    let grant = state.remote.unlock(&password).await.map_err(reject)?;
+    // The Accept popup that opened Settings: the hash of the secret it holds.
+    let pair = body.get("pair").and_then(serde_json::Value::as_str);
+    let grant = state.remote.unlock(&password, pair).await.map_err(reject)?;
     Ok(grant_reply(&grant, state.remote.now()))
 }
 
@@ -321,6 +331,11 @@ pub(crate) async fn password_write(
             .unwrap_or("")
             .to_string()
     };
+    // The Accept popup that opened Settings: the hash of the secret it holds.
+    let pair = body
+        .get("pair")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     let store = state.remote.password().clone();
     let had = store.is_set().unwrap_or(true);
     if had {
@@ -387,6 +402,9 @@ pub(crate) async fn password_write(
         return Ok(Json(serde_json::json!({ "ok": true })).into_response());
     }
     let grant = state.remote.issue_grant().map_err(reject)?;
+    if let Some(hash) = pair {
+        state.remote.grants().pair(&hash, state.remote.now());
+    }
     Ok(grant_reply(&grant, state.remote.now()))
 }
 

@@ -48,7 +48,9 @@ pub struct Grant {
     pub until: u64,
 }
 
-fn digest(secret: &str) -> String {
+/// The SHA-256 of `secret` as 64 lowercase hex: how a grant is kept, and what a
+/// pair is (the Accept popup computes the same in JavaScript).
+pub fn digest(secret: &str) -> String {
     hex(&Sha256::digest(secret.as_bytes()))
 }
 
@@ -74,6 +76,25 @@ impl Grants {
         Ok(Grant { secret, until })
     }
 
+    /// Makes a grant of a secret the desktop holds and this service never sees:
+    /// `hash` is its SHA-256 (64 lowercase hex). The Accept popup keeps the secret
+    /// in its own memory and hands only the hash to Settings, which sends it with
+    /// the password. Anything that is not such a hash is refused (`false`).
+    pub fn pair(&self, hash: &str, now: u64) -> bool {
+        let ok = hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if ok {
+            let until = now.saturating_add(GRANT_SECS);
+            self.with(|live| {
+                live.retain(|_, end| *end > now);
+                live.insert(hash.to_string(), until);
+            });
+        }
+        ok
+    }
+
     /// Whether `secret` is a grant still within its time at `now`.
     pub fn check(&self, secret: &str, now: u64) -> bool {
         if secret.is_empty() {
@@ -85,6 +106,11 @@ impl Grants {
             live.iter()
                 .any(|(hash, _)| crate::secret_eq(hash.as_bytes(), wanted.as_bytes()))
         })
+    }
+
+    /// Whether `hash` (a pairing) is a grant still within its time at `now`.
+    pub fn has_hash(&self, hash: &str, now: u64) -> bool {
+        self.with(|live| live.get(hash).is_some_and(|end| *end > now))
     }
 
     /// Ends every grant (the password changed or was cleared).
@@ -109,6 +135,22 @@ mod tests {
         assert!(!grants.check(&grant.secret, 1_000 + GRANT_SECS));
         assert!(!grants.check("", 1_000));
         assert!(!grants.check("not a grant", 1_000));
+    }
+
+    #[test]
+    fn a_paired_hash_makes_its_secret_a_grant_and_nothing_else_is_paired() {
+        let grants = Grants::new();
+        let secret = "the popup's own secret";
+        assert!(grants.pair(&digest(secret), 5));
+        assert!(grants.check(secret, 5));
+        assert!(
+            !grants.check(&digest(secret), 5),
+            "the hash itself is no grant"
+        );
+        assert!(!grants.pair("short", 5));
+        assert!(!grants.pair(&"Z".repeat(64), 5));
+        grants.revoke_all();
+        assert!(!grants.check(secret, 5));
     }
 
     #[test]

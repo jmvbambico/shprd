@@ -90,7 +90,7 @@ import {
   removeRoleWrites,
   workflowRows,
 } from "./lib/settings.js";
-import { forget as forgetGrant, grantHeader, remember as rememberGrant, unlockedUntil } from "./lib/grant.js";
+import { forget as forgetGrant, grantHeader, isPairHash, remember as rememberGrant, unlockedUntil } from "./lib/grant.js";
 import {
   badge,
   button,
@@ -250,7 +250,10 @@ export default class Settings extends View {
     // renews it, and `close()` (the app's, below) forgets it.
     this.window_ = props()?.overlay ?? null;
     settingsWindowOpened(this.window_, this.page);
-    // Opened from a refused Accept: the cursor waits in the Unlock box of the Login password row.
+    // Opened from a refused Accept: the cursor waits in the Unlock box of the Login password row,
+    // and the popup's pairing hash (never its secret) goes with the password, so that
+    // popup's Accept goes straight through once this is unlocked.
+    this.pair = isPairHash(p.pair) ? p.pair : null;
     if (p.focus === "password") this.pwBoxes.get("unlock")?.focus?.();
     this.refresh();
     this.schedule();
@@ -935,7 +938,7 @@ export default class Settings extends View {
     const one = async (path) => {
       try {
         // The password's read carries the grant, so "Unlocked" is the service's word too.
-        const headers = path === "/api/password" ? grantHeader() : null;
+        const headers = path === "/api/password" ? { ...(grantHeader() ?? {}), ...(this.pair ? { "x-shprd-pair": this.pair } : {}) } : null;
         return { data: await this.client.call("GET", path, { strict: true, headers }) };
       } catch (err) {
         return err?.status === 404 ? { unavailable: true } : { error: reason(err) };
@@ -1004,12 +1007,19 @@ export default class Settings extends View {
     this.remoteBusy = "password";
     this.cx.notify();
     try {
-      const reply = await this.client.call("POST", asked.path, { body: asked.body });
+      const body = this.pair && mode !== "clear" ? { ...asked.body, pair: this.pair } : asked.body;
+      const reply = await this.client.call("POST", asked.path, { body });
       for (const name of ["unlock", "current", "next", "again"]) this.pwBox(name).set_value?.("");
       if (mode === "clear") forgetGrant();
       else rememberGrant(reply?.grant, reply?.expires_in);
       this.passwordSaid =
-        mode === "clear" ? "Password cleared" : mode === "unlock" ? "Unlocked: Accept goes straight through" : "Password saved; Accept is unlocked";
+        mode === "clear"
+          ? "Password cleared"
+          : this.pair
+            ? "Unlocked: Accept goes straight through"
+            : mode === "unlock"
+              ? "Unlocked"
+              : "Password saved";
     } catch (err) {
       this.refusal =
         mode === "unlock" && (err?.status === 401 || err?.code === "unauthorized")

@@ -17,7 +17,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { openOverlay, panes, run, setShared, shared, spaces } from "herdr";
+import { closeOverlay, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
 import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
@@ -446,7 +446,12 @@ export function settingsWindowClosed(id) {
  */
 export function openSettings(p = {}) {
   const open = settingsWindow();
-  if (open !== null) return open.id;
+  // Opened with a pairing (from a refused Accept), an open window is reopened so it
+  // gets these props: a window's props are read once, when it opens.
+  if (open !== null && p.pair) {
+    closeOverlay(open.id);
+    settingsWindowClosed(open.id);
+  } else if (open !== null) return open.id;
   const id = openOverlay({
     mod: "shprd-settings",
     kind: "dialog",
@@ -757,7 +762,7 @@ export function openAccept(p) {
     height: 640,
     // `snapshot`: the task as the panel has it, so the dialog draws it at once and
     // refreshes from the service in place instead of starting empty.
-    props: { task: p.task, title: p.title ?? "", ...(p.drop ? { drop: true } : {}), ...(p.locked ? { locked: true } : {}), ...(p.snapshot ? { snapshot: p.snapshot } : {}) },
+    props: { task: p.task, title: p.title ?? "", ...(p.drop ? { drop: true } : {}), ...(p.press ? { press: p.press } : {}), ...(p.snapshot ? { snapshot: p.snapshot } : {}) },
   });
 }
 

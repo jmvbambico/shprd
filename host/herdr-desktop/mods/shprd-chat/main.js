@@ -35,7 +35,7 @@ import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setSh
 import { RepoCache, SEND_PROBLEM, activeFolder, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
-import { grantHeader, needsGrant } from "./lib/grant.js";
+import { needsGrant } from "./lib/grant.js";
 import { harnessIcons, iconFile, openAccept, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
   MENU_W,
@@ -1140,10 +1140,11 @@ export default class Chat extends View {
   async act(card, button = null) {
     const payload = button?.payload ?? card.action;
     if (!payload || this.answering !== null) return;
-    // Override and Accept carry the accept grant from Settings; with none held here
-    // the Accept popup opens on the line that says to unlock in Settings.
-    if (needsGrant(payload.kind) && payload.task && grantHeader() === null) {
-      openAccept({ task: payload.task, title: "", locked: true });
+    // Override and Accept carry the accept grant, which the Accept popup holds: the
+    // card opens it (an Accept is pressed there at once; unlocked, it goes straight
+    // through, or the popup says to unlock in Settings).
+    if (needsGrant(payload.kind) && payload.task) {
+      openAccept({ task: payload.task, title: "", ...(payload.kind === "task.accept" ? { press: "task.accept" } : {}) });
       return;
     }
     this.answering = card.id;

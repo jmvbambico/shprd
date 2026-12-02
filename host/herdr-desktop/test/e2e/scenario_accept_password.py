@@ -224,6 +224,12 @@ def main():
                 click(rx, size, "Settings > Remote")
                 time.sleep(3)
             p = sc.shot(e, out, "3a-settings-from-popup")
+        # The Remote page reads the service first ("Reading the login password…"): wait for the row.
+        def row_up():
+            q = sc.shot(e, out, "3a-settings-from-popup")
+            return q if rc.find(q, "New") else None
+
+        p = sc.wait_for(row_up, "the Login password row", 120, 3.0)
         ws, size = rc.words(p)
         px1 = rc.find(p, "New")  # the "New password" label; its masked box sits just below it
         assert px1, "no first password box on the Login password row"
@@ -272,22 +278,33 @@ def main():
         # 5. Back in the popup (still open on T1): Accept goes straight through, no prompt.
         p = sc.shot(e, out, "5a-popup-after-unlock")
         apx, size = dialog_accept(p)
-        if not apx:
-            sc.run(["herdr-app", "do", "overlay.close"], e, timeout=20)
-            time.sleep(2)
-            sc.run(["herdr-app", "do", "layout.select", "--stack", "tasks", "--child", "tasks-list"], e, timeout=20)
-            time.sleep(3)
-            apx, size = open_dialog("T1", "again")
-        click(apx, size, "T1 Accept (unlocked)")
-        after = sc.wait_for(lambda: moved("T1"), "T1 merging or done", 240, 2.0)
+        assert apx, "the popup is still open on T1 with its Accept"
+        after = None
+        for attempt in range(3):  # the first click after an overlay closes may only focus the window
+            click(apx, size, f"T1 Accept (unlocked, try {attempt + 1})")
+            try:
+                after = sc.wait_for(lambda: moved("T1"), "T1 merging or done", 60, 2.0)
+            except Exception:
+                after = None
+            if after:
+                break
         sc.shot(e, out, "5b-t1-landed")
         sc.say(f"T1 after: {after and after['derived']}")
-        # 6. T2: one press from the row's card, no prompt.
+        # 6. T2: the row's Accept, one press; the popup presses it and closes, no prompt.
         sc.run(["herdr-app", "do", "layout.select", "--stack", "tasks", "--child", "tasks-list"], e, timeout=20)
         time.sleep(3)
-        apx, size = open_dialog("T2", "unlocked")
-        click(apx, size, "T2 Accept")
-        after2 = sc.wait_for(lambda: moved("T2"), "T2 merging or done", 240, 2.0)
+        after2 = None
+        for attempt in range(3):
+            p = sc.shot(e, out, f"tasks-T2-unlocked-{attempt + 1}")
+            px, size = row_action(p, "T2", "Accept")
+            assert px, "no Accept on T2's row"
+            click(px, size, f"T2 row Accept (try {attempt + 1})")
+            try:
+                after2 = sc.wait_for(lambda: moved("T2"), "T2 merging or done", 60, 2.0)
+            except Exception:
+                after2 = None
+            if after2:
+                break
         sc.shot(e, out, "6-t2-landed-no-prompt")
         sc.say(f"T2 after: {after2 and after2['derived']}")
         # No browser was opened by any of it.

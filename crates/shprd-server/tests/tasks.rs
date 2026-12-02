@@ -1964,6 +1964,30 @@ async fn unlocking_trades_the_password_for_a_grant_that_accepts_with_no_prompt()
             reply.body
         );
     }
+    // A pair: the popup's secret is never sent to unlock, only its SHA-256; then the secret accepts.
+    let secret = "a popup's own secret, 2099";
+    let hash = shprd_remote::grant::digest(secret);
+    let refused = fixture
+        .act_with(accept.clone(), &[("x-shprd-grant", secret.to_string())])
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "not paired yet");
+    let paired = fixture
+        .act_with_path(
+            "/api/password/unlock",
+            json!({"password": "shprd test password", "pair": hash}),
+            "POST",
+        )
+        .await;
+    assert_eq!(paired.status, StatusCode::OK, "{:?}", paired.body);
+    let with_secret = fixture
+        .act_with(accept.clone(), &[("x-shprd-grant", secret.to_string())])
+        .await;
+    assert_eq!(
+        with_secret.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        with_secret.body
+    );
     // With no password set the grant stands for nothing.
     shprd_remote::PasswordStore::new(fixture._state.path())
         .clear()

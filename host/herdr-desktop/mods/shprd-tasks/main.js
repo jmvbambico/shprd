@@ -47,7 +47,7 @@ import {
   integrationUrl,
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
-import { grantHeader, needsGrant } from "./lib/grant.js";
+import { needsGrant } from "./lib/grant.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
@@ -485,12 +485,12 @@ export default class Tasks extends View {
    * status the engine's own pass would give it.
    */
   async verb(task, action, act = null) {
-    // Accept and Override are the person's decision: they carry the accept grant
-    // Settings got for the login password. With none held here, the press opens the
-    // Accept popup showing the one line that says to unlock in Settings, and posts
-    // nothing the service would refuse.
-    if (needsGrant(action) && grantHeader() === null) {
-      openAccept({ task: task.id, title: task.title, snapshot: task, locked: true });
+    // Accept and Override are the person's decision and carry the accept grant, which
+    // the Accept popup holds (each mod has its own memory). So the press opens the
+    // popup: an Accept is pressed there at once and goes straight through when the
+    // desktop is unlocked, or shows the one line that says to unlock in Settings.
+    if (needsGrant(action)) {
+      openAccept({ task: task.id, title: task.title, snapshot: task, ...(action === "task.accept" ? { press: "task.accept" } : {}) });
       return;
     }
     // A press while the pane has no client looks for the service first (D2).

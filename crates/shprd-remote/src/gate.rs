@@ -284,7 +284,11 @@ impl Gateway {
     /// It goes through the same per-address limit as a sign-in from loopback, so
     /// a process holding only the bearer token cannot guess the password at
     /// speed; a wrong password is [`GateError::Unauthorized`] with no other word.
-    pub async fn unlock(&self, password: &str) -> Result<crate::grant::Grant, GateError> {
+    pub async fn unlock(
+        &self,
+        password: &str,
+        pair: Option<&str>,
+    ) -> Result<crate::grant::Grant, GateError> {
         let ip = IpAddr::from([127, 0, 0, 1]);
         let ticket = self
             .limits
@@ -302,6 +306,9 @@ impl Gateway {
             return Err(GateError::Unauthorized);
         }
         self.limits.login_succeeded(ip, ticket);
+        if let Some(hash) = pair {
+            self.grants.pair(hash, self.now());
+        }
         self.issue_grant()
     }
 

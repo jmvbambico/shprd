@@ -57,7 +57,7 @@ import {
   words,
 } from "./lib/accept.js";
 import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
-import { forget, needsGrant } from "./lib/grant.js";
+import { forget, forgetPairing, needsGrant, pairing } from "./lib/grant.js";
 import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
 import { H, RADIUS, TEXT, ref, tone } from "./lib/tokens.js";
@@ -125,7 +125,9 @@ export default class Accept extends View {
     this.error = null;
     // Set when Accept or Override was refused for want of the login password: the
     // footer says, in one line, to set or enter it in Settings, with a button there.
-    this.locked = props()?.locked === true;
+    this.locked = false;
+    // Opened by a row's or the chat's Accept: the press happens here, once the task is read.
+    this.pressOnOpen = props()?.press === "task.accept" ? "task.accept" : null;
     this.refresh();
     cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
     // The head answers the thread's commands by name (`run("shprd-accept.view-term")`,
@@ -210,6 +212,12 @@ export default class Accept extends View {
       this.readAt = Date.now();
       this.holding = null;
       this.failure = null;
+      // A row's or the chat's Accept opened this popup to press it: once, now the task is read.
+      if (this.pressOnOpen && !this.headCopy && this.selected()) {
+        const action = this.pressOnOpen;
+        this.pressOnOpen = null;
+        void this.verb(action);
+      }
       // Only the dialog needs the merge policy and the branch's changes: the head
       // would otherwise make a git read at the service for numbers it never draws.
       if (!this.headCopy) {
@@ -334,6 +342,7 @@ export default class Accept extends View {
           if (err?.code === "reauth" && needsGrant(action)) {
             // The grant is gone or never was: forget it, and say where to unlock.
             forget();
+            forgetPairing();
             this.locked = true;
           }
           throw err;
@@ -1052,7 +1061,8 @@ export default class Accept extends View {
       .child(
         panelButton(t, "locked-settings", WORDS.openSettings, {
           kind: "secondary",
-          onClick: () => openSettings({ page: "remote", focus: "password" }),
+          // Only the hash of this popup's secret goes to Settings; the secret stays here.
+          onClick: () => openSettings({ page: "remote", focus: "password", pair: pairing().hash }),
         }),
       );
   }
