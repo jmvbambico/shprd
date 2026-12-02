@@ -566,8 +566,26 @@ export function openTaskChat(p, { card = false } = {}) {
   });
   const tab = typeof made?.tab === "string" ? made.tab : typeof made === "string" ? made : null;
   // Remembered even when the app does not name the tab: it marks a tab opened here, which may auto-close.
-  setShared(TASK_TABS_KEY, { ...(shared(TASK_TABS_KEY) ?? {}), [task]: tab ?? "" });
+  editTaskTabs((table) => ({ ...table, [task]: tab ?? "" }));
   return tab;
+}
+
+/**
+ * Writes `edit(table)` as the task-tab table: read, edit, write, then read back,
+ * and once more from the table as it then stands when another pane's write landed
+ * in between (D24), so two panes acting in one beat both keep their entries.
+ * `edit` answers null to leave the table as it is.
+ */
+export function editTaskTabs(edit, put = setShared, get = shared) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const table = get(TASK_TABS_KEY) ?? {};
+    const next = edit(table);
+    if (next === null) return;
+    const text = JSON.stringify(next);
+    if (text === JSON.stringify(table)) return;
+    put(TASK_TABS_KEY, next);
+    if (JSON.stringify(get(TASK_TABS_KEY) ?? {}) === text) return;
+  }
 }
 
 /**
@@ -645,20 +663,21 @@ export function sweepTaskTabs(state, { startup = false } = {}) {
   // The table keeps a key per task ever opened, which lived in `shared.json`
   // and was never pruned (D22): a key whose tab the window no longer has, or
   // whose task left the board, is history.
-  const remembered = shared(TASK_TABS_KEY) ?? {};
   const tabsNow = allTabs();
   const alive = new Set(tabsNow.map((tab) => tab?.id));
   const spaceOf = new Map(tabsNow.map((tab) => [tab?.id, tab?.space]));
   const onBoard = new Set((state?.tasks ?? []).map((task) => task?.id));
   // A task that is not on this board is history only when its tab is this
   // board's own (or gone): another repository's tab is its board's to judge (D1).
-  const kept = Object.fromEntries(
-    Object.entries(remembered).filter(
-      ([task, tab]) =>
-        (tab === "" || alive.has(tab)) && (onBoard.has(task) || (tab !== "" && !own(spaceOf.get(tab)))),
-    ),
-  );
-  if (Object.keys(kept).length !== Object.keys(remembered).length) setShared(TASK_TABS_KEY, kept);
+  editTaskTabs((remembered) => {
+    const kept = Object.fromEntries(
+      Object.entries(remembered).filter(
+        ([task, tab]) =>
+          (tab === "" || alive.has(tab)) && (onBoard.has(task) || (tab !== "" && !own(spaceOf.get(tab)))),
+      ),
+    );
+    return Object.keys(kept).length !== Object.keys(remembered).length ? kept : null;
+  });
   return closing.map((entry) => entry.task);
 }
 
