@@ -25,7 +25,8 @@
 //! service prepared without one reads only the shipped static catalogs, so a
 //! test never starts a program on this machine.
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use shprd_agents::data::DataDir;
 use shprd_agents::detect::{find_binary, vendor_name};
@@ -42,6 +43,50 @@ use crate::dto::{ModelChoiceDto, ModelsSourceDto, PermissionDto, ProgramDto, Ros
 /// note saying so. The listings run at once, so this is the whole answer's
 /// bound, not one program's share of it.
 const LIST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long an answer that started programs is served again before they are asked
+/// again.
+///
+/// Every `GET /api/roster` used to run `codex debug models`, `kilo models`,
+/// `opencode models` and `pi --list-models`, and an open Settings window asked
+/// every 10 s (audit D45). The models a CLI offers change when it is upgraded or
+/// signed in, not between two looks at a menu, so one listing a minute is plenty;
+/// a request in that minute costs a clone.
+pub(crate) const ROSTER_TTL: Duration = Duration::from_secs(60);
+
+/// The last answer that ran programs: what it was read with, when, and the answer.
+type Cached = (String, String, Instant, RosterDto);
+
+/// The roster, from the cache when the same data and `PATH` were read less than
+/// [`ROSTER_TTL`] ago.
+///
+/// Only an answer that started programs is kept: a service told no `PATH` reads
+/// the shipped files alone, which is cheap, and a test's answer never leaks into
+/// another test's. Requests that arrive while a listing runs wait for it instead
+/// of starting their own.
+pub(crate) fn cached(data: Option<&DataDir>, path_env: Option<&str>) -> RosterDto {
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let (Some(dir), Some(env)) = (data, path_env) else {
+        return read(data, path_env);
+    };
+    let label = dir.label();
+    let Ok(mut slot) = CACHE.lock() else {
+        return read(data, path_env);
+    };
+    if let Some((was_label, was_env, at, roster)) = slot.as_ref()
+        && *was_label == label
+        && was_env == env
+        && at.elapsed() < ROSTER_TTL
+    {
+        return roster.clone();
+    }
+    let roster = read(data, path_env);
+    // A table that could not be read is not kept: the next look reads it again.
+    if !roster.programs.is_empty() {
+        *slot = Some((label, env.to_owned(), Instant::now(), roster.clone()));
+    }
+    roster
+}
 
 /// Every program this machine's harness table defines, in the table's order.
 ///
@@ -241,6 +286,34 @@ mod tests {
             .canonicalize()
             .expect("the shipped data directory");
         DataDir::resolve(Some(&path), None)
+    }
+
+    /// A program that lists its own models is asked once per [`ROSTER_TTL`], not
+    /// once per request (D45): a stand-in `opencode` counts its starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_look_within_the_ttl_starts_no_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let count = bin.path().join("starts");
+        let script = bin.path().join("opencode");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho start >> '{}'\necho 'shprd-test/model-2099'\n",
+                count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = bin.path().display().to_string();
+        let data = shipped();
+        let first = cached(Some(&data), Some(&env));
+        let again = cached(Some(&data), Some(&env));
+        assert_eq!(first, again);
+        let starts = std::fs::read_to_string(&count).unwrap_or_default();
+        assert_eq!(starts.lines().count(), 1, "one listing for two looks");
+        assert!(program_of(&first, "opencode").installed);
     }
 
     /// The entry called `id`.
