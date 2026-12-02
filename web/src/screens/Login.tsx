@@ -77,7 +77,7 @@ export function Login({ client, onSignedIn, reauth = false }: LoginProps) {
       <p className="login-note">
         {reauth
           ? "That action needs a fresh password. Nothing was done."
-          : "This machine's shprd service. One password, the one you set with `shprd web password set`."}
+          : "This machine's shprd service. One password, the one set in the Herdr desktop’s Settings."}
       </p>
 
       <label className="field" htmlFor={passwordId}>

@@ -285,7 +285,7 @@ function TunnelBody({
       ) : null}
       {!status.on && needsPassword ? (
         <p className="snote">
-          A public tunnel needs a login password first: run `shprd web password set`.
+          A public tunnel needs a login password first. Set it in the Herdr desktop’s Settings (a browser cannot set it, by design).
         </p>
       ) : null}
       {refusal !== null ? <Refusal text={refusal} /> : null}

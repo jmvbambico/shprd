@@ -43,6 +43,20 @@ function open(tasks = [task("T1", "needs_you")], extra = {}, routeExtra: Record<
   return { ...s, props };
 }
 
+describe("TaskThread: a reviewer on a reported task", () => {
+  it("reads as an agent being up when the host lists one for the task", () => {
+    const { api } = scripted(routes());
+    const state = snapshot([task("T1", "ready")], {
+      live_agents: [
+        { id: "a1", space: "T1", task: "T1", role: "reviewer", program: "claude", state: "working", terminal: "t1" },
+      ],
+    });
+    render(<TaskThread client={api} board={board(state)} taskId="T1" onBack={vi.fn()} onReview={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+    expect(screen.getByText("The agent is working.")).toBeDefined();
+  });
+});
+
 describe("TaskThread", () => {
   it("opens on the chat, with the agent's conversation and the head's words", async () => {
     open([task("T1", "working", { last_status: { message: "wiring", progress: 40, seq: 2 } })]);

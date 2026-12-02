@@ -13,9 +13,9 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import type { TaskDto } from "../gen";
 import { counts, filterChips, isLive, listView, look, newTask, progressOf, ref, rowActions, secondLine } from "./board";
 import { Glyph } from "./Glyph";
@@ -33,6 +33,8 @@ export interface TasksScreenProps {
   onReview: (id: string) => void;
   /** Opens the card on its Drop step. */
   onDrop?: (id: string) => void;
+  /** Counts the passwords entered again: a row verb the service refused for a stale one is sent once more on each. */
+  reauthed?: number;
 }
 
 /** Reads one remembered value; storage may be missing or throw. */
@@ -55,7 +57,7 @@ function save(key: string, value: unknown): void {
 }
 
 /** The Tasks screen. */
-export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksScreenProps) {
+export function TasksScreen({ client, board, onOpen, onReview, onDrop, reauthed = 0 }: TasksScreenProps) {
   const { state } = board;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<string>(() => load("filter", "all"));
@@ -100,6 +102,24 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
     save("filter", key);
   }
 
+  // The verb the service refused for a stale password: sent again once the person
+  // has entered it, so the tap they made is not lost.
+  const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.stop" } | null>(null);
+  const seen = useRef(reauthed);
+  useEffect(() => {
+    if (reauthed === seen.current) {
+      return;
+    }
+    seen.current = reauthed;
+    const again = refused.current;
+    refused.current = null;
+    if (again) {
+      void verb(again.task, again.action);
+    }
+    // `verb` closes over the board only through `reload`; the count is the trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reauthed]);
+
   async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop") {
     if (sending.current.has(task.id)) {
       return;
@@ -110,6 +130,9 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
       await client.action({ kind: action, task: task.id });
       await board.reload();
     } catch (failure) {
+      if (failure instanceof ApiError && failure.code === "reauth") {
+        refused.current = { task, action };
+      }
       setActionError(`${action} ${task.id}: ${reason(failure)}`);
     } finally {
       sending.current.delete(task.id);
