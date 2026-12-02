@@ -181,7 +181,6 @@ pub struct Gateway {
     sessions: Sessions,
     limits: RateLimiter,
     hosts: AllowedHosts,
-    grants: crate::grant::Grants,
     clock: Arc<dyn Clock + Send + Sync>,
     token: Option<String>,
     /// The file the token lives in. When set, it is re-read for each bearer
@@ -209,7 +208,6 @@ impl Gateway {
             sessions: Sessions::new(state_dir, clock.clone()),
             limits: RateLimiter::new(clock.clone()),
             hosts: AllowedHosts::loopback_only(),
-            grants: crate::grant::Grants::new(),
             clock,
             token: None,
             token_file: None,
@@ -261,34 +259,12 @@ impl Gateway {
         &self.sessions
     }
 
-    /// The accept grants handed to the desktop (held in memory only).
-    pub fn grants(&self) -> &crate::grant::Grants {
-        &self.grants
-    }
-
-    /// Whether `secret` is a live accept grant now. With no password set there is
-    /// no grant either: a grant only stands for a password that still exists.
-    pub fn grant_ok(&self, secret: &str) -> bool {
-        self.password.is_set().unwrap_or(false) && self.grants.check(secret, self.now())
-    }
-
-    /// A new accept grant, from now.
-    pub fn issue_grant(&self) -> Result<crate::grant::Grant, GateError> {
-        self.grants
-            .issue(self.now())
-            .map_err(|err| GateError::Failed(err.to_string()))
-    }
-
-    /// The desktop's unlock: the login password for an accept grant.
+    /// The desktop's check of the login password (Settings' "enter it once").
     ///
     /// It goes through the same per-address limit as a sign-in from loopback, so
     /// a process holding only the bearer token cannot guess the password at
     /// speed; a wrong password is [`GateError::Unauthorized`] with no other word.
-    pub async fn unlock(
-        &self,
-        password: &str,
-        pair: Option<&str>,
-    ) -> Result<crate::grant::Grant, GateError> {
+    pub async fn check_password(&self, password: &str) -> Result<(), GateError> {
         let ip = IpAddr::from([127, 0, 0, 1]);
         let ticket = self
             .limits
@@ -306,10 +282,7 @@ impl Gateway {
             return Err(GateError::Unauthorized);
         }
         self.limits.login_succeeded(ip, ticket);
-        if let Some(hash) = pair {
-            self.grants.pair(hash, self.now());
-        }
-        self.issue_grant()
+        Ok(())
     }
 
     /// Reports the sign-in limits that mean "someone is guessing" to `storm`.

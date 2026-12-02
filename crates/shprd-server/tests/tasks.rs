@@ -1788,11 +1788,18 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     let fixture = Fixture::new();
     let store = shprd_remote::PasswordStore::new(fixture._state.path());
     store.clear().expect("clears");
+    let key_file = shprd_remote::accept_key_file(fixture.home.path());
+    let read_key = || {
+        fs::read_to_string(&key_file)
+            .map(|k| k.trim().to_string())
+            .ok()
+    };
     let state = fixture
         .act_with_path("/api/password", json!({}), "GET")
         .await;
     assert_eq!(state.json()["set"], false);
-    // First set needs no current password; the answer never carries it.
+    assert_eq!(state.json()["key"], false);
+    // First set needs no current password; the answer never carries it or the key.
     let set = fixture
         .act_with_path(
             "/api/password",
@@ -1802,12 +1809,31 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         .await;
     assert_eq!(set.status, StatusCode::OK, "{:?}", set.body);
     assert!(!format!("{:?}", set.body).contains("passphrase"));
-    // The set hands the desktop an accept grant, and Accept takes it in place of the password.
-    let first_grant = set.json()["grant"].as_str().expect("a grant").to_string();
-    assert!(set.json()["expires_in"].as_u64().expect("its life") <= 12 * 60 * 60);
+    // The set writes the accept key in the person's shprd config, 0600, and Accept takes it.
+    let first_key = read_key().expect("the set writes the accept key");
+    assert_eq!(first_key.len(), 64);
+    assert!(
+        !format!("{:?}", set.body).contains(&first_key),
+        "never in an answer"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&key_file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(
+        !fixture.repo.path().join(".config").exists(),
+        "never under the repository"
+    );
+    let state = fixture
+        .act_with_path("/api/password", json!({}), "GET")
+        .await;
+    assert_eq!(state.json()["key"], true);
+    assert!(!format!("{:?}", state.body).contains(&first_key));
     let accept = json!({"kind": "task.accept", "task": "T9"});
     let with_first = fixture
-        .act_with(accept.clone(), &[("x-shprd-grant", first_grant.clone())])
+        .act_with(accept.clone(), &[("x-shprd-accept-key", first_key.clone())])
         .await;
     assert_eq!(
         with_first.status,
@@ -1825,12 +1851,13 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
         assert!(!format!("{:?}", refused.body).contains("passphrase"));
     }
+    assert_eq!(read_key().as_deref(), Some(first_key.as_str()));
     assert!(
         store
             .verify_blocking("first long passphrase")
             .expect("verify")
     );
-    // With the current one it changes; clearing needs it too.
+    // With the current one it changes, and the key is replaced.
     let changed = fixture
         .act_with_path(
             "/api/password",
@@ -1839,24 +1866,25 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         )
         .await;
     assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
-    // A change ends the old grant and hands a new one.
-    let second_grant = changed.json()["grant"]
-        .as_str()
-        .expect("a grant")
-        .to_string();
-    let old_one = fixture
-        .act_with(accept.clone(), &[("x-shprd-grant", first_grant.clone())])
-        .await;
-    assert_eq!(old_one.status, StatusCode::UNAUTHORIZED);
-    let new_one = fixture
-        .act_with(accept.clone(), &[("x-shprd-grant", second_grant.clone())])
-        .await;
-    assert_eq!(new_one.status, StatusCode::NOT_FOUND, "{:?}", new_one.body);
     assert!(
         store
             .verify_blocking("second long passphrase")
             .expect("verify")
     );
+    let second_key = read_key().expect("a new key");
+    assert_ne!(second_key, first_key);
+    let old_one = fixture
+        .act_with(accept.clone(), &[("x-shprd-accept-key", first_key.clone())])
+        .await;
+    assert_eq!(old_one.status, StatusCode::UNAUTHORIZED);
+    let new_one = fixture
+        .act_with(
+            accept.clone(),
+            &[("x-shprd-accept-key", second_key.clone())],
+        )
+        .await;
+    assert_eq!(new_one.status, StatusCode::NOT_FOUND, "{:?}", new_one.body);
+    // Clearing needs the current one too, and removes the key.
     let no_clear = fixture
         .act_with_path("/api/password", json!({"clear": true}), "POST")
         .await;
@@ -1870,10 +1898,9 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         .await;
     assert_eq!(cleared.status, StatusCode::OK);
     assert!(!store.is_set().expect("is_set"));
-    assert!(cleared.json().get("grant").is_none());
-    // A clear ends every grant: the token never accepts on its own.
+    assert!(read_key().is_none(), "a clear removes the key");
     let after_clear = fixture
-        .act_with(accept.clone(), &[("x-shprd-grant", second_grant)])
+        .act_with(accept.clone(), &[("x-shprd-accept-key", second_key)])
         .await;
     assert_eq!(after_clear.status, StatusCode::UNAUTHORIZED);
     // Each set, change and clear is told on the board, and no notice carries a password.
@@ -1912,26 +1939,27 @@ async fn a_blank_password_is_refused_with_a_400_and_nothing_is_stored() {
 }
 
 #[tokio::test]
-async fn unlocking_trades_the_password_for_a_grant_that_accepts_with_no_prompt() {
+async fn the_accept_key_lands_a_task_and_without_it_the_token_never_does() {
     let fixture = Fixture::new();
+    let key_file = shprd_remote::accept_key_file(fixture.home.path());
     let accept = json!({"kind": "task.accept", "task": "T9"});
-    // No grant, or a made-up one: refused as the token alone (S34).
-    for grant in ["", "made up"] {
+    // No key, or a made-up one: refused as the token alone (S34).
+    for key in ["", "made up"] {
         let refused = fixture
-            .act_with(accept.clone(), &[("x-shprd-grant", grant.to_string())])
+            .act_with(accept.clone(), &[("x-shprd-accept-key", key.to_string())])
             .await;
-        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{grant:?}");
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{key:?}");
         assert_eq!(refused.json()["code"], "reauth");
     }
-    // A wrong or empty password unlocks nothing and says no more than that.
+    // Entering the password once (a password set with the CLI, no key yet): a wrong or
+    // empty one writes nothing and says no more than that.
     for wrong in ["", "not it"] {
         let reply = fixture
             .act_with_path("/api/password/unlock", json!({"password": wrong}), "POST")
             .await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{wrong:?}");
-        assert!(reply.json().get("grant").is_none());
+        assert!(!key_file.exists());
     }
-    // The right one hands a grant, once, no-store; the reply never carries the password.
     let unlocked = fixture
         .act_with_path(
             "/api/password/unlock",
@@ -1940,20 +1968,33 @@ async fn unlocking_trades_the_password_for_a_grant_that_accepts_with_no_prompt()
         )
         .await;
     assert_eq!(unlocked.status, StatusCode::OK, "{:?}", unlocked.body);
-    assert!(!format!("{:?}", unlocked.body).contains("shprd test password"));
-    let grant = unlocked.json()["grant"]
-        .as_str()
-        .expect("a grant")
+    let key = fs::read_to_string(&key_file)
+        .expect("the key is written")
+        .trim()
         .to_string();
-    let life = unlocked.json()["expires_in"].as_u64().expect("its life");
-    assert!(life > 11 * 60 * 60 && life <= 12 * 60 * 60, "{life}");
-    // Accept and Override now pass the second factor with the grant alone.
+    assert!(
+        !format!("{:?}", unlocked.body).contains(&key),
+        "never in an answer"
+    );
+    // Entering it again keeps the same key (the desktop already reads it).
+    fixture
+        .act_with_path(
+            "/api/password/unlock",
+            json!({"password": "shprd test password"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(
+        fs::read_to_string(&key_file).expect("still there").trim(),
+        key
+    );
+    // Accept and Override now pass the second factor with the key alone.
     for body in [
         accept.clone(),
         json!({"kind": "task.override", "task": "T9", "reason": "r"}),
     ] {
         let reply = fixture
-            .act_with(body.clone(), &[("x-shprd-grant", grant.clone())])
+            .act_with(body.clone(), &[("x-shprd-accept-key", key.clone())])
             .await;
         // Past the second factor: the engine answers that T9 is not on the board.
         assert_ne!(reply.status, StatusCode::UNAUTHORIZED, "{body}");
@@ -1964,43 +2005,12 @@ async fn unlocking_trades_the_password_for_a_grant_that_accepts_with_no_prompt()
             reply.body
         );
     }
-    // A pair: the popup's secret is never sent to unlock, only its SHA-256; then the secret accepts.
-    let secret = "a popup's own secret, 2099";
-    let hash = shprd_remote::grant::digest(secret);
-    let refused = fixture
-        .act_with(accept.clone(), &[("x-shprd-grant", secret.to_string())])
-        .await;
-    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "not paired yet");
-    let paired = fixture
-        .act_with_path(
-            "/api/password/unlock",
-            json!({"password": "shprd test password", "pair": hash}),
-            "POST",
-        )
-        .await;
-    assert_eq!(paired.status, StatusCode::OK, "{:?}", paired.body);
-    let with_secret = fixture
-        .act_with(accept.clone(), &[("x-shprd-grant", secret.to_string())])
-        .await;
-    assert_eq!(
-        with_secret.status,
-        StatusCode::NOT_FOUND,
-        "{:?}",
-        with_secret.body
-    );
-    // Lock ends the pairing: the popup's secret is refused again.
-    let locked = fixture
-        .act_with_path("/api/password/lock", json!({"pair": hash}), "POST")
-        .await;
-    assert_eq!(locked.status, StatusCode::OK);
-    let after_lock = fixture
-        .act_with(accept.clone(), &[("x-shprd-grant", secret.to_string())])
-        .await;
-    assert_eq!(after_lock.status, StatusCode::UNAUTHORIZED);
-    // With no password set the grant stands for nothing.
+    // With no password set the key stands for nothing.
     shprd_remote::PasswordStore::new(fixture._state.path())
         .clear()
         .expect("clears");
-    let none = fixture.act_with(accept, &[("x-shprd-grant", grant)]).await;
+    let none = fixture
+        .act_with(accept, &[("x-shprd-accept-key", key)])
+        .await;
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 }

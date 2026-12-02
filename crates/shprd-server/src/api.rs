@@ -784,7 +784,6 @@ pub(crate) fn router(state: AppState) -> Router {
             get(login::password_state).post(login::password_write),
         )
         .route("/api/password/unlock", post(login::password_unlock))
-        .route("/api/password/lock", post(login::password_lock))
         .route("/api/sessions", get(login::sessions))
         .route("/api/sessions/{id}", delete(login::revoke))
         .route("/api/tunnels", get(tunnels::list))
@@ -1381,10 +1380,10 @@ async fn action(
     // The bearer token is readable by any process of the person's user, agents
     // included, so on its own it must not land or override a task as the
     // person (S34). Accept and override over the token door also carry proof the
-    // agents do not hold: the accept grant the desktop got by typing the login
-    // password in its Settings (`X-Shprd-Grant`), or the password itself
-    // (`X-Shprd-Password`). With no password set both are refused. Sessions
-    // already proved it through the fresh rule.
+    // agents are not handed: the accept key the service wrote when the person set
+    // the login password in the desktop's Settings (`X-Shprd-Accept-Key`), or the
+    // password itself (`X-Shprd-Password`). With no password set both are refused.
+    // Sessions already proved it through the fresh rule.
     if matches!(
         action,
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
@@ -1400,10 +1399,11 @@ async fn action(
                 .unwrap_or("")
                 .to_string()
         };
-        let grant = header_text("x-shprd-grant");
+        let key = header_text("x-shprd-accept-key");
         let given = header_text("x-shprd-password");
+        let key_ok = !key.is_empty() && login::accept_key(&state).is_some_and(|k| k.matches(&key));
         let ok = set
-            && (state.remote.grant_ok(&grant)
+            && (key_ok
                 || (!given.is_empty()
                     && state
                         .remote
