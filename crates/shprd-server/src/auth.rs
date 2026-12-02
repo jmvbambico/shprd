@@ -124,8 +124,14 @@ pub(crate) async fn require(
     request: Request,
     next: Next,
 ) -> Response {
-    let gate = gate_request(&request);
-    let decision = state.remote.decide(&gate);
+    // A session's check reads the sessions file and takes its lock: file work,
+    // so the decision runs on a blocking thread, not on the reactor.
+    let owned = OwnedGate::of(&gate_request(&request));
+    let remote = state.remote.clone();
+    let decision = match tokio::task::spawn_blocking(move || remote.decide(&owned.view())).await {
+        Ok(decision) => decision,
+        Err(err) => Err(shprd_remote::GateError::Failed(err.to_string())),
+    };
     match decision {
         Ok(door) => {
             let mut request = request;
@@ -133,6 +139,51 @@ pub(crate) async fn require(
             next.run(request).await
         }
         Err(err) => crate::remote::reject(err).into_response(),
+    }
+}
+
+/// A [`GateRequest`] that owns its strings, so it can cross to another thread.
+struct OwnedGate {
+    host: Option<String>,
+    method: String,
+    origin: Option<String>,
+    bearer: Option<String>,
+    cookies: Option<String>,
+    write_header: bool,
+    upgrade: bool,
+    peer: IpAddr,
+    local: bool,
+}
+
+impl OwnedGate {
+    /// Copies what the gate reads out of a borrowed request.
+    fn of(gate: &GateRequest<'_>) -> Self {
+        Self {
+            host: gate.host.map(str::to_string),
+            method: gate.method.to_string(),
+            origin: gate.origin.map(str::to_string),
+            bearer: gate.bearer.map(str::to_string),
+            cookies: gate.cookies.map(str::to_string),
+            write_header: gate.write_header,
+            upgrade: gate.upgrade,
+            peer: gate.peer,
+            local: gate.local,
+        }
+    }
+
+    /// The request as the gate takes it.
+    fn view(&self) -> GateRequest<'_> {
+        GateRequest {
+            host: self.host.as_deref(),
+            method: &self.method,
+            origin: self.origin.as_deref(),
+            bearer: self.bearer.as_deref(),
+            cookies: self.cookies.as_deref(),
+            write_header: self.write_header,
+            upgrade: self.upgrade,
+            peer: self.peer,
+            local: self.local,
+        }
     }
 }
 

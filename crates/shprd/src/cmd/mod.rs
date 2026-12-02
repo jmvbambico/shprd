@@ -323,6 +323,7 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::Backup { .. } => "backup",
         EventKind::ProviderGaveUp { .. } => "provider_gave_up",
         EventKind::RunFinished { .. } => "run_finished",
+        EventKind::Unknown { .. } => "unknown",
     }
 }
 

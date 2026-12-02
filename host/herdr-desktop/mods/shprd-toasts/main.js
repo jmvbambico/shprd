@@ -27,7 +27,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, setShared, spaces, theme } from "herdr";
+import { run, spaces, theme } from "herdr";
 
 import { UNCHANGED, activeFolder, attach, alive, singleFlight, POLL_WAIT } from "./lib/client.js";
 import { canReview } from "./lib/accept.js";
@@ -69,6 +69,14 @@ export default class Toasts extends View {
     this.hovered = null;
     this.frozen = null;
     this.since = null;
+    // The cursor of each repository (by its directory): kept across a failed
+    // read, a restart and a switch of space, so the news written meanwhile is
+    // still told (the ledger's sequence is continuous across a restart).
+    this.cursors = new Map();
+    // The id of the standing pass failure already told (see `absorb`).
+    this.passTold = null;
+    this.dir = null;
+    this.checked = null;
     this.shown = "";
     this.run();
     cx.timer.every(EXPIRE_MS, (cx) => this.expire(cx));
@@ -96,18 +104,30 @@ export default class Toasts extends View {
           const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
           if (!next.client) {
             this.client = null;
-            this.since = null;
             await cx.sleep(RETRY_MS);
             continue;
           }
           if (next.restarted) this.forget();
           this.client = next.client;
+          this.switchRepo(this.client.dir);
+          if (this.since !== null && this.checked !== this.client) {
+            // A cursor kept from before: a service that answers with a lower
+            // sequence than it names does not know it, and it starts again from
+            // that service's own board. Otherwise the events since it are told.
+            const first = await this.client.state();
+            this.state = first;
+            if (Number.isInteger(first?.seq) && first.seq < this.since) this.since = first.seq;
+            this.checked = this.client;
+            this.absorb([], this.state);
+            cx.notify();
+          }
           if (this.since === null) {
             // What happened before the window opened is the board's to tell, not
             // a toast's: the list starts at the sequence this reading is at.
             const first = await this.client.state();
             this.state = first;
             this.since = Number.isInteger(first?.seq) ? first.seq : 0;
+            this.checked = this.client;
             this.absorb([], this.state);
             cx.notify();
           }
@@ -129,14 +149,12 @@ export default class Toasts extends View {
             // or a port that has gone away, and only one of those is worth
             // waiting on: ask the handshake, and start again when it fails.
             this.client = null;
-            this.since = null;
             await cx.sleep(RETRY_MS);
           }
         } catch {
           // A service that restarted answers with another id, so the next look
           // finds the new port instead of dialling a dead one.
           this.client = null;
-          this.since = null;
           await cx.sleep(RETRY_MS);
         }
       }
@@ -152,7 +170,17 @@ export default class Toasts extends View {
    */
   forget() {
     this.state = null;
-    this.since = null;
+    this.checked = null;
+  }
+
+  /** Keeps the cursor of the repository left and takes up the one arrived at. */
+  switchRepo(dir) {
+    if (this.dir === dir) return;
+    if (this.dir !== null && this.since !== null) this.cursors.set(this.dir, this.since);
+    this.dir = dir;
+    this.since = this.cursors.get(dir) ?? null;
+    this.state = null;
+    this.checked = null;
   }
 
   /** Reads the board again when the reader's token names one this copy does not hold. */
@@ -187,7 +215,6 @@ export default class Toasts extends View {
           cx.notify();
         } catch {
           this.client = null;
-          this.since = null;
         }
       }),
     );
@@ -197,7 +224,16 @@ export default class Toasts extends View {
   absorb(events, state) {
     const items = newsItems(events, state);
     const pass = passItem(state);
-    if (pass) items.push(pass);
+    // A standing failure is told once (D7). Its item leaves the list after
+    // KEEP_MS or behind newer news, and the next board read would otherwise add
+    // it again as new; only a different failure, or the same one after a pass
+    // that failed nothing, is told again.
+    if (!pass) {
+      if (state?.last_tick) this.passTold = null;
+    } else if (pass.id !== this.passTold) {
+      this.passTold = pass.id;
+      items.push(pass);
+    }
     if (items.length === 0) return;
     this.items = mergeNews(this.items, items);
   }

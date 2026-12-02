@@ -487,7 +487,7 @@ fn card_is_current(task: &shprd_core::state::Task, body: &str) -> bool {
 /// A hook that timed out leaves its ask behind; it is no longer open, so it must
 /// not appear here, or the two endpoints would disagree and a card would offer an
 /// ask that answers with `Expired`.
-fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
+pub(crate) fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
     let mut asks: Vec<&shprd_core::state::AskRecord> = state
         .asks
         .values()
@@ -1289,6 +1289,9 @@ mod tests {
         let answered = snapshot(&state, NOW);
         assert!(answered.needs.is_empty(), "{:?}", answered.needs);
         assert!(answered.asks.is_empty(), "{:?}", answered.asks);
+        // `GET /api/asks` lists through the same function (S7), so it drops the
+        // card too and the two endpoints cannot disagree.
+        assert!(super::open_asks(&state, NOW).is_empty());
     }
 
     #[test]

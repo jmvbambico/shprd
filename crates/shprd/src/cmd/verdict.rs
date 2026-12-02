@@ -109,19 +109,17 @@ pub fn submit_verdict(
         .events
         .iter()
         .any(|kind| matches!(kind, EventKind::Escalated { .. }));
-    let mut recorded = 0;
-    for kind in decided.events {
-        match record(ctx, kind) {
-            Ok(()) => recorded += 1,
-            // Another decider got there first: the service's pass, a second
-            // watch, or a person. The log is the truth and the review is
-            // decided, so this caller has nothing left to record.
-            Err(CliError::Refused(RuleError::ReviewAlreadyDecided { .. })) if recorded == 0 => {
-                close_reviewer(mux, ctx, &home, task, attempt);
-                return Ok(Outcome::AlreadyDecided);
-            }
-            Err(err) => return Err(err),
+    // The verdict and its card are one decision, written all or none.
+    match record(ctx, decided.events) {
+        Ok(()) => {}
+        // Another decider got there first: the service's pass, a second
+        // watch, or a person. The log is the truth and the review is
+        // decided, so this caller has nothing left to record.
+        Err(CliError::Refused(RuleError::ReviewAlreadyDecided { .. })) => {
+            close_reviewer(mux, ctx, &home, task, attempt);
+            return Ok(Outcome::AlreadyDecided);
         }
+        Err(err) => return Err(err),
     }
     // The verdict is the review's last word, so the reviewer's tab is done. It
     // is closed before the caller prints anything, so the tab's life is tied to
@@ -235,9 +233,10 @@ fn reviewed_task(ctx: &Ctx, id: &str) -> Result<shprd_core::state::Task, CliErro
         .ok_or_else(|| CliError::Invalid(anyhow!("no such task: {id}")))
 }
 
-/// Appends one event, then rewrites the dagr document, warning on failure.
-fn record(ctx: &Ctx, kind: EventKind) -> Result<(), CliError> {
-    ctx.commit(kind)?;
+/// Appends events as one batch, then rewrites the dagr document, warning on
+/// a failed rewrite.
+fn record(ctx: &Ctx, kinds: Vec<EventKind>) -> Result<(), CliError> {
+    ctx.commit_batch(kinds)?;
     if !ctx.no_dagr
         && let Err(err) = crate::cmd::dagr::sync(ctx)
     {
@@ -322,7 +321,7 @@ fn note_unjudged_images(
         body,
         default_action: "land on the review as it stands".to_string(),
     };
-    if let Err(err) = record(ctx, kind) {
+    if let Err(err) = record(ctx, vec![kind]) {
         eprintln!("warning: could not record the degraded review: {err}");
     }
 }
@@ -347,14 +346,14 @@ pub fn record_reviewer_crash(
     let tail = lines[lines.len().saturating_sub(10)..].join("\n");
     record(
         ctx,
-        EventKind::Escalated {
+        vec![EventKind::Escalated {
             task: Some(task.to_string()),
             body: format!(
                 "{} Last output:\n{tail}",
                 reviewer_crash_marker(task, attempt, tab)
             ),
             default_action: "wait for the person".to_string(),
-        },
+        }],
     )
 }
 

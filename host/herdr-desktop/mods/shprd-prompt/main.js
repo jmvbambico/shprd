@@ -20,6 +20,7 @@ import { Input, InputState, v_flex } from "gpui-base";
 import { closeOverlay, props, run, theme } from "herdr";
 
 import { dialogFooter } from "./lib/panel.js";
+import { reservedTabName } from "./lib/menu.js";
 import { H, RADIUS, TEXT } from "./lib/tokens.js";
 
 export default class Prompt extends View {
@@ -30,7 +31,10 @@ export default class Prompt extends View {
       placeholder: props()?.placeholder ?? "",
     });
     if (this.text) this.input.set_selected_range?.({ start: 0, end: this.text.length });
+    this.cx = cx;
+    this.refused = null;
     this.input.on("change", (_event, cx) => {
+      this.refused = null;
       this.text = this.input.value();
       cx?.notify?.();
     });
@@ -59,6 +63,13 @@ export default class Prompt extends View {
   /** Runs the command with the typed name, trimmed; an empty name is Herdr's. */
   submit() {
     const wired = props();
+    // A name shprd finds its own tabs by is not one to give: the tab would be
+    // taken for the coordinator's or a task's.
+    if (wired?.command?.name === "tab.rename" && reservedTabName(this.text)) {
+      this.refused = "That name is reserved. Pick another.";
+      this.cx?.notify?.();
+      return;
+    }
     closeOverlay(wired?.overlay);
     if (!wired?.command?.name) return;
     run(wired.command.name, { ...(wired.command.args ?? {}), name: `${wired.prefix ?? ""}${this.text.trim()}` });
@@ -109,8 +120,8 @@ export default class Prompt extends View {
           .h(20)
           .pt(4)
           .text_size(TEXT.label)
-          .text_color(t.dim)
-          .child(wired.hint ?? ""),
+          .text_color(this.refused ? t.blocked : t.dim)
+          .child(this.refused ?? wired.hint ?? ""),
       )
       .child(div().flex_1().min_h(12))
       .child(

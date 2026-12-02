@@ -37,6 +37,12 @@ import {
   encodeLine,
   selectionLabel,
   selectionWrites,
+  roleWrites,
+  sendWrites,
+  switchFailure,
+  LEVEL,
+  SCOPES,
+  scopeOf,
   newLine,
   defaultModel,
   withLine,
@@ -619,4 +625,141 @@ test("a program that needs a provider is added with a model of a vendor the othe
   const doc = withRows([["roles.worker.agent", "claude"], ["roles.worker.model", null]]);
   assert.equal(newLine(doc, roster, "reviewer").agent, "pi");
   assert.equal(newLine(doc, roster, "reviewer").model, "Command Code/deepseek/deepseek-v4.1-flash");
+});
+
+test("in this repo's scope a switch that would keep an inherited model is not written", () => {
+  const document = {
+    values: [
+      { key: "roles.worker.agent", value: "claude", source: "you" },
+      { key: "roles.worker.model", value: "opus", source: "you" },
+    ],
+  };
+  const before = { agent: "claude", model: "opus", effort: null, fast: false, perm: null };
+  const after = { agent: "pi", model: null, effort: null, fast: false, perm: null };
+  const repo = roleWrites(document, "worker", before, after, true);
+  assert.deepEqual(repo.writes, []);
+  assert.match(repo.blocked, /model it inherits from Everywhere/);
+  // The refusal sends the person to a control the window draws: the switch is
+  // labelled LEVEL.label and its choices are SCOPES' words, which is what the
+  // dropdown shows (shprd-settings levelBar reads the same list).
+  assert.ok(repo.blocked.includes(`“${LEVEL.label}” to “${scopeOf("you").word}”`), repo.blocked);
+  for (const word of repo.blocked.match(/“([^”]+)”/g).map((q) => q.slice(1, -1))) {
+    assert.ok(
+      word === LEVEL.label || SCOPES.some((scope) => scope.word === word),
+      `“${word}” is a word the settings window shows`,
+    );
+  }
+  // Everywhere clears it where it lives, so the switch goes through.
+  const you = roleWrites(document, "worker", before, after, false);
+  assert.equal(you.blocked, null);
+  assert.ok(you.writes.some((w) => w.key === "roles.worker.agent"));
+  // The repo's own value is its to clear; a new model chosen replaces the inherited one.
+  const own = { values: [{ key: "roles.worker.model", value: "opus", source: "repo_entry" }] };
+  assert.equal(roleWrites(own, "worker", before, after, true).blocked, null);
+  // The repo's own value with the person's own one beneath it: clearing the
+  // repo's lets the inherited one through, so the switch is not sent either.
+  const shadowed = {
+    values: [
+      { key: "roles.worker.agent", value: "claude", source: "repo_entry" },
+      { key: "roles.worker.model", value: "sonnet", source: "repo_entry", yours: "opus" },
+    ],
+  };
+  const stacked = roleWrites(shadowed, "worker", before, after, true);
+  assert.deepEqual(stacked.writes, []);
+  assert.match(stacked.blocked, /model it inherits from Everywhere/);
+  // Everywhere clears the person's own value where it lives.
+  assert.equal(roleWrites(shadowed, "worker", before, after, false).blocked, null);
+  // A false speed beneath is nothing inherited.
+  const slow = { values: [{ key: "roles.worker.fast", value: true, source: "repo_entry", yours: false }] };
+  assert.equal(roleWrites(slow, "worker", { ...before, fast: true }, after, true).blocked, null);
+  const picked = { ...after, model: "glm" };
+  assert.equal(roleWrites(document, "worker", before, picked, true).blocked, null);
+});
+
+test("the level dropdown draws the scope words a refusal names, and offers the same two", async () => {
+  const { tree } = await drawn("agents", { scope: "repo" });
+  const level = walk(tree()).find((node) => node.idv === "level");
+  assert.ok(level, "the agents page has the level switch");
+  const words = (node) => [
+    ...node.kids.filter((kid) => typeof kid === "string"),
+    ...node.kids.flatMap((kid) => (kid?.__node ? words(kid.__node) : [])),
+  ];
+  assert.ok(words(level).includes(scopeOf("repo").word), "the switch shows This repo");
+  click(tree(), "level");
+  const opened = herdr.OVERLAYS.at(-1);
+  assert.equal(opened?.props?.key, "scope");
+  assert.deepEqual(
+    opened.props.options.map((option) => option.label),
+    SCOPES.map((scope) => scope.word),
+    "the choices are SCOPES' words: Everywhere and This repo",
+  );
+});
+
+test("a switch whose later write is refused puts back what it wrote, newest first", async () => {
+  const document = {
+    values: [
+      { key: "roles.coordinator.agent", value: "claude", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "opus", source: "repo_entry" },
+      { key: "roles.coordinator.effort", value: "high", source: "you" },
+    ],
+  };
+  const writes = [
+    { key: "roles.coordinator.model", value: null },
+    { key: "roles.coordinator.effort", value: null },
+    { key: "roles.coordinator.agent", value: "pi" },
+  ];
+  const calls = [];
+  const refusing = async (key, value, forRepo) => {
+    calls.push([key, value, forRepo]);
+    if (key === "roles.coordinator.agent" && value === "pi") {
+      throw Object.assign(new Error("they are both anthropic"), { code: "refused" });
+    }
+  };
+  const sent = await sendWrites(refusing, document, writes, true);
+  assert.equal(sent.error.message, "they are both anthropic");
+  assert.equal(sent.noAnswer, false);
+  assert.deepEqual(sent.stuck, []);
+  assert.deepEqual(calls, [
+    ["roles.coordinator.model", null, true],
+    ["roles.coordinator.effort", null, true],
+    ["roles.coordinator.agent", "pi", true],
+    // Undone newest first, each to what this repo's layer held: the effort was
+    // the person's own, so the repo's layer held nothing for it.
+    ["roles.coordinator.effort", null, true],
+    ["roles.coordinator.model", "opus", true],
+  ]);
+  assert.equal(switchFailure(sent, "they are both anthropic"), "they are both anthropic");
+});
+
+test("a switch that gets no answer undoes nothing against a service that is not there", async () => {
+  const calls = [];
+  const silent = async (key, value) => {
+    calls.push(key);
+    if (value === "pi") throw Object.assign(new Error("No answer from shprd"), { code: "no-answer" });
+  };
+  const writes = [
+    { key: "roles.coordinator.model", value: null },
+    { key: "roles.coordinator.agent", value: "pi" },
+  ];
+  const sent = await sendWrites(silent, { values: [] }, writes, true);
+  assert.equal(sent.noAnswer, true);
+  assert.deepEqual(calls, ["roles.coordinator.model", "roles.coordinator.agent"], "no undo is sent");
+  assert.match(switchFailure(sent, "No answer from shprd."), /may have been saved/);
+});
+
+test("a putting back that is refused too is named in the failure line", async () => {
+  const document = { values: [{ key: "roles.coordinator.model", value: "opus", source: "repo_entry" }] };
+  const put = async (key, value) => {
+    if (value === "pi" || value === "opus") throw Object.assign(new Error("no"), { code: "refused" });
+  };
+  const writes = [
+    { key: "roles.coordinator.model", value: null },
+    { key: "roles.coordinator.agent", value: "pi" },
+  ];
+  const sent = await sendWrites(put, document, writes, true);
+  assert.deepEqual(sent.stuck, ["roles.coordinator.model"]);
+  assert.match(switchFailure(sent, "no"), /putting roles\.coordinator\.model back was refused too/);
+  // A write that all goes through is no failure.
+  const ok = await sendWrites(async () => {}, document, writes, true);
+  assert.equal(ok.error, null);
 });

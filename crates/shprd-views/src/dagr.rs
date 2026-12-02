@@ -551,6 +551,8 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::Backup { .. } => "backup",
         EventKind::ProviderGaveUp { .. } => "provider_gave_up",
         EventKind::RunFinished { .. } => "run_finished",
+        // A newer build's event: its own kind is not a static name here.
+        EventKind::Unknown { .. } => "unknown",
     }
 }
 
