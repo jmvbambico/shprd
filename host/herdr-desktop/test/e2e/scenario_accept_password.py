@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scenario as sc  # noqa: E402
@@ -248,8 +249,12 @@ def main():
         sc.wait_for(lambda: (sc.api(e, "GET", "/api/password", folder) or {}).get("set"), "the password is set", 300, 3.0)
         time.sleep(4)
         p = sc.shot(e, out, "3d-settings-set")
-        key_file = f"{env.shprd_home}/.config/shprd/user.key"
-        sc.wait_for(lambda: os.path.exists(key_file), "the user key is written in the shprd config", 60, 1.0)
+        # The service names its key file in service.json (the path only), as the mods read it.
+        record = json.load(open(f"{e['XDG_STATE_HOME']}/shprd/service.json"))
+        key_file = record.get("user_key") or ""
+        assert key_file.endswith("/.config/shprd/user.key") and key_file.startswith(base), f"service.json names {key_file!r}"
+        assert sc.wait_for(lambda: os.path.exists(key_file), "the user key is written in the shprd config", 60, 1.0), "no user key file"
+        assert "user_key\": \"" not in open(key_file).read() and open(key_file).read().strip() not in json.dumps(record), "the key is never in service.json"
         mode = os.stat(key_file).st_mode & 0o777
         sc.say(f"user key file: {key_file} mode {oct(mode)}")
         assert mode == 0o600, f"the user key file is {oct(mode)}"
