@@ -1140,9 +1140,34 @@ async fn asks(State(state): State<AppState>) -> Result<Json<AskListDto>, ApiReje
 }
 
 /// `POST /api/asks/answer`: answer one ask, exactly once.
-async fn answer(State(state): State<AppState>, body: Bytes) -> Result<Json<AskReply>, ApiReject> {
+///
+/// An answer is an instruction to an agent, so a stale session may not give one
+/// (NS10). An answer that also records what a person alone may decide (an
+/// override, a drop, a proposal's verb) passes the check `/api/action` applies
+/// to the same event: a fresh session, or the token with the user key or the
+/// password (NS1). The bare token is refused for those.
+async fn answer(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Json<AskReply>, ApiReject> {
     let body: AnswerAsk = serde_json::from_slice(&body)
         .map_err(|err| ApiReject::bad_request(format!("the body is not an answer: {err}")))?;
+    state.remote.require_fresh(&door).map_err(login::reject)?;
+    if matches!(door, shprd_remote::Door::Token) {
+        let (repo, task, ask, text) = (
+            state.repo.clone(),
+            body.task.clone(),
+            body.ask.clone(),
+            body.answer.clone(),
+        );
+        let confirms =
+            blocking(move || actions::answer_confirms(&repo, &task, &ask, &text)).await?;
+        if confirms {
+            login::require_person(&state, &headers).await?;
+        }
+    }
     let repo = state.repo.clone();
     let actor = state.actor.clone();
     let hub = state.hub.clone();
@@ -1258,6 +1283,8 @@ async fn chat_send(
     // `attachments[].path` names a file on this machine: only the local token
     // door may use it (a session has no business copying the service's files).
     let paths_ok = matches!(door, shprd_remote::Door::Token);
+    // A stale session may not instruct the coordinator (NS10).
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || chat::send(&state, &body, paths_ok)).await?;
     Ok(Json(answer?))
 }
@@ -1470,8 +1497,11 @@ async fn action(
 /// subordinate, and the same rules check it either way.
 async fn add_task(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ActionReply>, ApiReject> {
+    // A stale session may not queue work for agents (NS10).
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let hub = state.hub.clone();
     let after_write = state.after_write.clone();
     let reply = blocking(move || tasks::add(&state, &hub, after_write.as_ref(), &body)).await?;

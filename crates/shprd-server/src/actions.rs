@@ -126,12 +126,27 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
         Action::TaskReviewAgain { task } => review_again(ctx, &task),
         Action::NeedDismiss { seq } => commit(ctx, EventKind::NeedDismissed { need: seq }),
         Action::TaskOverride { task, reason } => {
+            // Name the attempt and the failed gate the override accepts (S42),
+            // so it cannot be read as covering a later attempt's failure.
+            let (attempt, gate) = ledger::load(ctx.repo)
+                .ok()
+                .and_then(|(state, _)| {
+                    let found = state.tasks.get(&task)?;
+                    let latest = found.latest_attempt()?;
+                    let gate = latest
+                        .gates
+                        .iter()
+                        .rfind(|gate| !gate.passed)
+                        .map(|gate| gate.gate.clone());
+                    Some((Some(latest.n), gate))
+                })
+                .unwrap_or((None, None));
             let kind = EventKind::Override {
                 task,
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason,
-                attempt: None,
-                gate: None,
+                attempt,
+                gate,
             };
             commit(ctx, kind)
         }
@@ -513,6 +528,22 @@ pub(crate) fn list_asks(repo: &Path, now_ms: u64) -> Result<AskListDto, ApiRejec
     })
 }
 
+/// Whether answering `ask` with `answer` also records something only a person
+/// may decide: an override, a drop, a reopen, a readmit, a sync or a run close.
+///
+/// The answer route asks this before it accepts a bare token (NS1).
+pub(crate) fn answer_confirms(repo: &Path, task: &str, ask: &str, answer: &str) -> bool {
+    let Ok((state, _)) = ledger::load(repo) else {
+        // Unreadable: treat it as the stricter case.
+        return true;
+    };
+    let followup = state
+        .tasks
+        .get(task)
+        .and_then(|found| shprd_core::gate::rounds_spent_followup(found, ask, answer));
+    followup.is_some() || !matches!(proposal_of(&state, task, ask, answer), Ok(None))
+}
+
 /// Answers one ask, exactly once, and records it in the log.
 ///
 /// The queue file is claimed first: its atomic create-new answer is what makes
@@ -567,8 +598,19 @@ pub(crate) fn answer_ask(
     };
     let queue = shprd_core::ask::AskQueue::for_repo(ctx.repo);
     let now_ms = SystemClock.now_ms();
-    let answered: shprd_core::ask::Ask =
-        queue.answer(task, ask, answer, now_ms).map_err(ask_error)?;
+    // An answer file the log never recorded, with these very words, is what a
+    // reconcile left open for the person (NS12): this answer takes it over.
+    let reclaimed = queue
+        .answer_of(task, ask)
+        .ok()
+        .flatten()
+        .is_some_and(|file| file.text == answer)
+        && !answer_is_logged(ctx.repo, task, ask, answer);
+    let answered: shprd_core::ask::Ask = if reclaimed {
+        queue.read(task, ask).map_err(ask_error)?
+    } else {
+        queue.answer(task, ask, answer, now_ms).map_err(ask_error)?
+    };
     // The answer and what it confirms are one decision: the card's answer is
     // the person's confirmation, so what it chose (the override `take it as it
     // is` means, a drop, the verb a proposal names) is recorded as theirs in
@@ -1063,12 +1105,24 @@ pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
         if logged {
             continue;
         }
+        // An answer that also records what only a person may decide (an
+        // override, a drop, a proposal's verb) is left open: the file may be
+        // one an agent wrote by hand, and logging it as the person's would
+        // forge their decision. The card's own route takes the same answer
+        // again, behind the person check, and records it with what it confirms
+        // (NS12).
+        if answer_confirms(repo, &ask.task, &ask.id, &answer.text) {
+            tracing::warn!(task = %ask.task, ask = %ask.id, "an answer file whose card confirms a decision is left open until the person answers it");
+            continue;
+        }
         let kind = EventKind::AskAnswered {
             task: ask.task.clone(),
             ask: ask.id.clone(),
             answer: answer.text,
         };
-        if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Human, kind) {
+        // Recorded by the engine, never as the person: the file's writer is
+        // not known.
+        if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Engine, kind) {
             tracing::info!(task = %ask.task, ask = %ask.id, seq = event.seq, "recorded an answer the log was missing");
             recorded += 1;
         }
@@ -1135,10 +1189,73 @@ mod tests {
         let (state, _) = ledger::load(repo).unwrap();
         let record = &state.asks[&("T1".to_string(), "A1".to_string())];
         assert_eq!(record.answer.as_ref().map(|a| a.text.as_str()), Some("yes"));
+        // NS12: a file of unknown origin is never logged as the person.
+        let log = shprd_core::log::EventLog::read_all(&repo.join(".shprd").join("events.jsonl"))
+            .unwrap()
+            .events;
+        let logged = log
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::AskAnswered { .. }))
+            .unwrap();
+        assert_eq!(logged.actor, Actor::Engine);
         assert_eq!(reconcile_answers(repo), 0);
         // What `answer_ask` asks when reconcile logged its claimed answer first.
         assert!(answer_is_logged(repo, "T1", "A1", "yes"));
         assert!(!answer_is_logged(repo, "T1", "A1", "no"));
+    }
+
+    /// NS12: an answer file whose card confirms a person-only decision is never
+    /// logged by reconcile; the card stays open for the person.
+    #[test]
+    fn reconcile_leaves_a_confirming_answer_file_open() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let text = "T1: run `drop`?\nreason: stuck";
+        let options = vec!["confirm drop".to_string(), "leave it".to_string()];
+        let start = [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "propose-drop-1".to_string(),
+                ask_kind: AskKind::Question,
+                text: text.to_string(),
+                options: options.clone(),
+                created_at_ms: shprd_core::log::Clock::now_ms(&SystemClock),
+                expires_at_ms: None,
+            },
+        ];
+        for kind in start {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(
+                &shprd_core::ask::Ask::new("propose-drop-1", "T1", AskKind::Question, text, 1)
+                    .with_options(options),
+            )
+            .unwrap();
+        // A hand-written answer that confirms the drop.
+        queue
+            .answer("T1", "propose-drop-1", "confirm drop", 2)
+            .unwrap();
+        assert_eq!(reconcile_answers(repo), 0);
+        let (state, _) = ledger::load(repo).unwrap();
+        let record = &state.asks[&("T1".to_string(), "propose-drop-1".to_string())];
+        assert!(record.answer.is_none(), "the card stays open");
     }
 
     /// A run with task `T1` and one proposal card on it.

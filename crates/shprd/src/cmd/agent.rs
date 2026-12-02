@@ -462,7 +462,14 @@ fn record_attempt_only(ctx: &Ctx, home: &Path, task: &str) -> Result<String, Str
             .branch_exists(&previous.branch)
             .unwrap_or(false)
         {
-            let _ = shprd_git::archive::archive_to(&ctx.root, &previous.branch, &archive);
+            let archived =
+                shprd_git::archive::free_attempt_ref(&ctx.root, &previous.branch, &archive)
+                    .and_then(|free| {
+                        shprd_git::archive::archive_attempt(&ctx.root, &previous.branch, &free)
+                    });
+            if let Err(err) = archived {
+                return Err(format!("the previous attempt could not be archived: {err}"));
+            }
         }
         let _ = shprd_git::worktree::remove_worktree_only(&ctx.root, &layout, &path, true);
         let _ = shprd_git::worktree::delete_branch(&ctx.root, &layout, &previous.branch);
@@ -674,8 +681,8 @@ fn refuse_forbidden_commits(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError
     Ok(())
 }
 
-/// Refuses a completed hand-in whose worktree still holds a tracked change that
-/// was never committed.
+/// Refuses a completed hand-in whose worktree still holds a tracked change or a
+/// new (not ignored) file that was never committed.
 ///
 /// Uncommitted work exists nowhere else: it would be reviewed as an empty diff
 /// and settle as "nothing to merge", and the cleanup that follows would delete
@@ -695,18 +702,22 @@ fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliErr
         return Ok(());
     };
     let tree = Path::new(&attempt.worktree);
-    if tree.is_dir()
-        && let Ok(dirty) =
-            shprd_git::git::Git::new(tree).run(&["status", "--porcelain", "--untracked-files=no"])
-        && !dirty.trim().is_empty()
-    {
+    if tree.is_dir() && has_unrecorded_work(tree) {
         return Err(CliError::Invalid(anyhow!(
-            "task {} is not handed in: its worktree has uncommitted changes to tracked \
-             files. Commit them, then report again",
+            "task {} is not handed in: its worktree has uncommitted changes or new \
+             files that were never committed. Commit them, then report again",
             args.task
         )));
     }
     Ok(())
+}
+
+/// True when the worktree holds a tracked change or a new file that git does
+/// not ignore (`.shprd/` and build output are ignored, so they never count).
+fn has_unrecorded_work(tree: &Path) -> bool {
+    shprd_git::git::Git::new(tree)
+        .run(&["status", "--porcelain", "--untracked-files=normal"])
+        .is_ok_and(|dirty| !dirty.trim().is_empty())
 }
 
 /// The proofs a hand-in records, refused when one is outside the worktree.
@@ -979,7 +990,42 @@ fn override_rule(ctx: &Ctx, args: &OverrideArgs) -> Result<(), CliError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{NoteSend, deliver_notes_with, overlap_warning, parse_check, scope_warnings};
+    use super::{
+        NoteSend, deliver_notes_with, has_unrecorded_work, overlap_warning, parse_check,
+        scope_warnings,
+    };
+
+    #[test]
+    fn an_untracked_new_file_counts_as_unrecorded_work_but_an_ignored_one_does_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), ".shprd/\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        assert!(!has_unrecorded_work(dir.path()));
+        std::fs::create_dir_all(dir.path().join(".shprd/proof")).unwrap();
+        std::fs::write(dir.path().join(".shprd/proof/a.png"), "x").unwrap();
+        assert!(!has_unrecorded_work(dir.path()), "ignored proof");
+        std::fs::write(dir.path().join("new.rs"), "fn main() {}").unwrap();
+        assert!(has_unrecorded_work(dir.path()), "never-added file");
+    }
 
     #[test]
     fn overlapping_paths_without_a_dependency_warn_once() {

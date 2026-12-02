@@ -912,3 +912,40 @@ async fn the_password_file_path_is_not_told_to_a_browser_session() {
         session.body
     );
 }
+
+/// NS10 (rest of S32): a stale session may not chat, answer an ask or add a
+/// task; entering the password again lets it.
+#[tokio::test]
+async fn a_stale_session_cannot_chat_answer_or_add_a_task() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let calls = || {
+        [
+            ("/api/chat", json!({"text": "hello"})),
+            (
+                "/api/asks/answer",
+                json!({"task": "T1", "ask": "A1", "answer": "yes"}),
+            ),
+            ("/api/tasks", json!({"title": "shprd test"})),
+        ]
+    };
+    fixture.clock.advance(5 * 60 + 1);
+    for (uri, body) in calls() {
+        let stale = fixture
+            .send(
+                Call::post(uri, body)
+                    .with_cookie(&cookie)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.json()["code"], json!("reauth"), "{uri}");
+    }
+}
