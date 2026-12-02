@@ -337,10 +337,13 @@ impl EventLog {
     /// write.
     ///
     /// For a decision that is more than one event (a failed gate and its card,
-    /// an archive ref and the branch it archived): a reader never sees the first
-    /// without the second from a refusal or another writer between them, and a
-    /// write that fails part-way is cut back to where it started. A crash
-    /// mid-write leaves at most a torn final line, which is never an event.
+    /// an archive ref and the branch it archived): the events are checked and
+    /// written under one lock in one `write`, so no refusal and no other writer
+    /// can come between them, and a write that fails is cut back to where it
+    /// started. What a crash in the middle of that `write` leaves is what the
+    /// file system kept of it: whole lines are events, and a torn final line
+    /// is not. A reader racing the write may see its first lines before the
+    /// rest, as it would two single appends.
     pub fn append_batch<F>(
         &mut self,
         actor: Actor,
@@ -509,10 +512,8 @@ pub fn last_seq(path: &Path) -> Result<u64, LogError> {
         None => 0,
     };
     let line = bytes_at(&file, start, end.saturating_sub(start), path)?;
-    let parsed: SeqOnly = serde_json::from_slice(&line).map_err(|source| LogError::Corrupt {
-        line: 0,
-        source,
-    })?;
+    let parsed: SeqOnly =
+        serde_json::from_slice(&line).map_err(|source| LogError::Corrupt { line: 0, source })?;
     Ok(parsed.seq)
 }
 
@@ -670,7 +671,11 @@ fn catch_up(cached: &mut Cached, file: &File, path: &Path) -> Result<Snapshot, L
     let mut parsed = Vec::new();
     let mut first: Option<&[u8]> = None;
     let mut last: &[u8] = &[];
-    for raw in fresh.get(..complete).unwrap_or(&[]).split_inclusive(|byte| *byte == b'\n') {
+    for raw in fresh
+        .get(..complete)
+        .unwrap_or(&[])
+        .split_inclusive(|byte| *byte == b'\n')
+    {
         let line = before.saturating_add(parsed.len()).saturating_add(1);
         let text = raw.get(..raw.len().saturating_sub(1)).unwrap_or(&[]);
         let event = parse_line(text, line)?;

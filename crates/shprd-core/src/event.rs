@@ -1715,7 +1715,8 @@ mod tests {
         let text = "{\"severity\":\"minor\",\"title\":\"t\",\"location\":null,\
                     \"detail\":\"d\",\"extra\":1}";
         assert!(serde_json::from_str::<Finding>(text).is_ok());
-        let step = r#"{"command":"cargo test","exit_code":0,"duration_ms":1,"output_tail":"","new":true}"#;
+        let step =
+            r#"{"command":"cargo test","exit_code":0,"duration_ms":1,"output_tail":"","new":true}"#;
         assert!(serde_json::from_str::<GateStep>(step).is_ok());
         let check = r#"{"gate":"tests","command":"cargo test","exit_code":0,"new":"x"}"#;
         assert!(serde_json::from_str::<CheckReport>(check).is_ok());

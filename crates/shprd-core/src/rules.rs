@@ -4016,7 +4016,10 @@ mod tests {
             dried(3, "agent-1", Some(5000)),
             spawned(4, "a", 1, "agent-1"),
         ];
-        assert!(matches!(refused_append(&blocked), RuleError::AgentDry { .. }));
+        assert!(matches!(
+            refused_append(&blocked),
+            RuleError::AgentDry { .. }
+        ));
         // A spawn already in the log is history: the clock it was checked
         // against is not the reader's.
         assert!(RunState::fold(&blocked).is_ok());
@@ -5701,10 +5704,7 @@ mod tests {
         let mut answered = ask_answered(4, "a", "q1");
         answered.at_ms = 5_000;
         let log = vec![started(1), added(2, "a", &["src/a"], &[]), raised, answered];
-        assert!(matches!(
-            refused_append(&log),
-            RuleError::AskExpired { .. }
-        ));
+        assert!(matches!(refused_append(&log), RuleError::AskExpired { .. }));
         // A writer that checked just before the expiry and stamped at it left
         // a log every reader must still fold.
         let state = folded(&log);
@@ -5775,18 +5775,21 @@ mod tests {
             created(4),
         ];
         let state = folded(&log);
-        let record = &state.resources[&(ResourceKind::ArchiveRef, "refs/shprd/archive/a".to_string())];
+        let record =
+            &state.resources[&(ResourceKind::ArchiveRef, "refs/shprd/archive/a".to_string())];
         assert_eq!(record.created_seq, 3, "the first creation is kept");
         // For another task, or once archived, it is still a clash.
         let mut other = created(4);
         if let EventKind::Resource { task, .. } = &mut other.kind {
             *task = None;
         }
-        let clash = vec![started(1), added(2, "a", &["src/a"], &[]), created(3), other];
-        assert!(matches!(
-            refused(&clash),
-            RuleError::ResourceExists { .. }
-        ));
+        let clash = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            created(3),
+            other,
+        ];
+        assert!(matches!(refused(&clash), RuleError::ResourceExists { .. }));
     }
 
     #[test]
