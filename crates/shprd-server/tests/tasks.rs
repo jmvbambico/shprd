@@ -1849,16 +1849,17 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         .events()
         .into_iter()
         .filter_map(|event| match event.kind {
-            shprd_core::event::EventKind::Escalated { task: None, body, .. }
-                if body.contains("login password") =>
-            {
-                Some(body)
-            }
+            shprd_core::event::EventKind::Escalated {
+                task: None, body, ..
+            } if body.contains("login password") => Some(body),
             _ => None,
         })
         .collect();
     assert_eq!(notices.len(), 3, "{notices:?}");
-    for (notice, what) in notices.iter().zip(["was set", "was changed", "was cleared"]) {
+    for (notice, what) in notices
+        .iter()
+        .zip(["was set", "was changed", "was cleared"])
+    {
         assert!(notice.contains(what), "{notice}");
         assert!(!notice.contains("passphrase"), "{notice}");
     }
