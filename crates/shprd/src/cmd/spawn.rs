@@ -756,7 +756,7 @@ fn effective_effort(
 /// machine the map is empty, and only the program the spawn picked is asked,
 /// with [`CATALOG_TIMEOUT`]; a listing that cannot be read is `None`, because
 /// this only ever feeds a warning.
-fn catalog_for(env: &SpawnEnv<'_>, program: &str) -> Option<Catalog> {
+pub(crate) fn catalog_for(env: &SpawnEnv<'_>, program: &str) -> Option<Catalog> {
     if let Some(catalog) = env.catalogs.get(program) {
         return Some(catalog.clone());
     }
@@ -5220,6 +5220,7 @@ project_dirs = []
                 efforts: Vec::new(),
                 default_effort: None,
                 fast: false,
+                images: None,
             }],
             efforts: vec!["off".to_string(), "low".to_string(), "high".to_string()],
         };

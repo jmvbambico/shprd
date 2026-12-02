@@ -41,6 +41,13 @@ pub struct HarnessSpec {
     /// the model. Defaults to `false`, the single-vendor CLI.
     #[serde(default)]
     pub multi_model: bool,
+    /// The model families this single-vendor CLI also runs, because it is
+    /// pointed at a gateway that speaks its API (`claude` behind an
+    /// Anthropic-compatible endpoint serving `glm-5`): a person's override of
+    /// the spec names them, e.g. `["zhipu"]`. Empty by default, so the shipped
+    /// `claude` refuses a model of another vendor's (NA23).
+    #[serde(default)]
+    pub gateway_families: Vec<String>,
     /// The CLI version the facts in this spec were checked against.
     pub verified_version: String,
     /// How to find the CLI and tell whether it is signed in.

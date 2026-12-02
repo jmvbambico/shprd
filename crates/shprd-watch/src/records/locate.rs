@@ -14,35 +14,65 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use shprd_agents::transcript::Roots;
+
 use super::{Cut, ReadError, claude::cut_claude, codex::cut_codex, pi::cut_pi, sqlite::cut_sqlite};
 
+/// Where a CLI's records live: the roots its own environment resolves.
+///
+/// A bare home directory is every default under it; [`Roots`] also carries
+/// `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, which the CLIs honour.
+pub trait Where {
+    /// The roots these records are looked for under.
+    fn roots(&self) -> Roots;
+}
+
+impl Where for Path {
+    fn roots(&self) -> Roots {
+        Roots::at(self)
+    }
+}
+
+impl Where for PathBuf {
+    fn roots(&self) -> Roots {
+        Roots::at(self)
+    }
+}
+
+impl Where for Roots {
+    fn roots(&self) -> Roots {
+        self.clone()
+    }
+}
+
 /// The newest record `program` wrote for `cwd`, or `None` when there is none.
-pub fn newest_record(program: &str, home: &Path, cwd: &Path) -> Option<PathBuf> {
+pub fn newest_record(program: &str, at: &(impl Where + ?Sized), cwd: &Path) -> Option<PathBuf> {
+    let roots = at.roots();
+    let home = roots.home.as_path();
     match program {
         "claude" => {
             let slug = shprd_agents::transcript::cwd_slug(
                 shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
                 cwd,
             );
-            newest_with_extension(&home.join(".claude").join("projects").join(slug), "jsonl")
+            newest_with_extension(&roots.claude_dir().join("projects").join(slug), "jsonl")
         }
         "pi" => {
-            let slug = cwd
-                .to_string_lossy()
-                .trim_start_matches('/')
-                .replace('/', "-");
+            // The one slug function, with symlinks resolved (NA26): a worktree
+            // under `/tmp` is the `/private/tmp` folder pi named.
+            let slug = shprd_agents::transcript::cwd_slug(
+                shprd_agents::spec::TranscriptFormat::PiJsonl,
+                cwd,
+            );
             newest_with_extension(
-                &home
-                    .join(".pi")
-                    .join("agent")
-                    .join("sessions")
-                    .join(format!("--{slug}--")),
+                &home.join(".pi").join("agent").join("sessions").join(slug),
                 "jsonl",
             )
         }
         "codex" => {
-            let root = home.join(".codex").join("sessions");
+            let root = roots.codex_dir().join("sessions");
             let mut found: Option<(SystemTime, PathBuf)> = None;
+            let wanted = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             each_file(&root, &mut |path| {
                 if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
                     || !path
@@ -52,7 +82,12 @@ pub fn newest_record(program: &str, home: &Path, cwd: &Path) -> Option<PathBuf> 
                 {
                     return;
                 }
-                if !codex_cwd(path).is_some_and(|recorded| recorded == cwd) {
+                // Compared as resolved paths: the rollout names `/private/tmp/x`
+                // where the service may hold `/tmp/x`.
+                if !codex_cwd(path).is_some_and(|recorded| {
+                    recorded == cwd
+                        || std::fs::canonicalize(&recorded).is_ok_and(|real| real == wanted)
+                }) {
                     return;
                 }
                 let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) else {
@@ -65,19 +100,11 @@ pub fn newest_record(program: &str, home: &Path, cwd: &Path) -> Option<PathBuf> 
             found.map(|(_, path)| path)
         }
         "opencode" => {
-            let db = home
-                .join(".local")
-                .join("share")
-                .join("opencode")
-                .join("opencode.db");
+            let db = roots.data_home.join("opencode").join("opencode.db");
             db.is_file().then_some(db)
         }
         "kilo" => {
-            let db = home
-                .join(".local")
-                .join("share")
-                .join("kilo")
-                .join("kilo.db");
+            let db = roots.data_home.join("kilo").join("kilo.db");
             db.is_file().then_some(db)
         }
         _ => None,
@@ -88,8 +115,8 @@ pub fn newest_record(program: &str, home: &Path, cwd: &Path) -> Option<PathBuf> 
 ///
 /// A record that cannot be read is not a cut: the caller must not act on an
 /// unreadable transcript, just as it does not act on a missing one.
-pub fn cut(program: &str, home: &Path, cwd: &Path) -> Option<Cut> {
-    cut_since(program, home, cwd, None)
+pub fn cut(program: &str, at: &(impl Where + ?Sized), cwd: &Path) -> Option<Cut> {
+    cut_since(program, at, cwd, None)
 }
 
 /// [`cut`], ignoring a cut older than `since_ms`, when the caller knows when
@@ -99,8 +126,13 @@ pub fn cut(program: &str, home: &Path, cwd: &Path) -> Option<Cut> {
 /// service that restarted, a task re-spawned in a kept worktree, or a hand-off
 /// back to the same program before the newcomer wrote its own record. A cut
 /// that ended that older session is not this agent's.
-pub fn cut_since(program: &str, home: &Path, cwd: &Path, since_ms: Option<u64>) -> Option<Cut> {
-    let found = cut_any(program, home, cwd)?;
+pub fn cut_since(
+    program: &str,
+    at: &(impl Where + ?Sized),
+    cwd: &Path,
+    since_ms: Option<u64>,
+) -> Option<Cut> {
+    let found = cut_any(program, at, cwd)?;
     match since_ms {
         Some(since) if found.at_ms < since => None,
         _ => Some(found),
@@ -108,8 +140,8 @@ pub fn cut_since(program: &str, home: &Path, cwd: &Path, since_ms: Option<u64>) 
 }
 
 /// The cut the newest record ends on, whenever it happened.
-fn cut_any(program: &str, home: &Path, cwd: &Path) -> Option<Cut> {
-    let record = newest_record(program, home, cwd)?;
+fn cut_any(program: &str, at: &(impl Where + ?Sized), cwd: &Path) -> Option<Cut> {
+    let record = newest_record(program, at, cwd)?;
     let found: Result<Option<Cut>, ReadError> = match program {
         "claude" => cut_claude(&record),
         "codex" => cut_codex(&record),
@@ -264,5 +296,68 @@ mod tests {
         assert!(cut_since("claude", home.path(), cwd, Some(at + 1)).is_none());
         assert!(cut_since("claude", home.path(), cwd, Some(at)).is_some());
         assert!(cut_since("claude", home.path(), cwd, None).is_some());
+    }
+
+    /// NA10: a CLI that ran with `CLAUDE_CONFIG_DIR` wrote its record there.
+    #[test]
+    fn claude_config_dir_and_codex_home_are_honoured() {
+        let home = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/tmp/worktree");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
+        let dir = config.path().join("projects").join(slug);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("s.jsonl"), "{}").unwrap();
+        assert!(newest_record("claude", home.path(), cwd).is_none());
+        let env = std::collections::BTreeMap::from([
+            (String::from("HOME"), home.path().display().to_string()),
+            (
+                String::from("CLAUDE_CONFIG_DIR"),
+                config.path().display().to_string(),
+            ),
+        ]);
+        let roots = Roots::for_launch(&env);
+        assert!(newest_record("claude", &roots, cwd).is_some());
+    }
+
+    /// NA26: a pi worktree under a symlink (`/tmp` on macOS) is found by its
+    /// resolved folder name, and a codex rollout by its resolved cwd.
+    #[test]
+    fn a_symlinked_worktree_is_found_for_pi_and_codex() {
+        let base = tempfile::tempdir().unwrap();
+        let real = base.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::PiJsonl,
+            &real,
+        );
+        let dir = home
+            .path()
+            .join(".pi")
+            .join("agent")
+            .join("sessions")
+            .join(slug);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("s.jsonl"), "{}").unwrap();
+        assert!(newest_record("pi", home.path(), &link).is_some());
+
+        let sessions = home.path().join(".codex").join("sessions").join("2026");
+        fs::create_dir_all(&sessions).unwrap();
+        let canonical = fs::canonicalize(&real).unwrap();
+        fs::write(
+            sessions.join("rollout-a.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "session_meta", "payload": {"cwd": canonical}})
+            ),
+        )
+        .unwrap();
+        assert!(newest_record("codex", home.path(), &link).is_some());
     }
 }
