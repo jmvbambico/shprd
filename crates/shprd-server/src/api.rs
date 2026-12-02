@@ -1015,10 +1015,18 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     if snapshot.integration_pr.is_some() {
         let repo = state.repo.clone();
         let release = crate::release::settings(state.home.as_deref(), &repo);
+        // The account the repository is pinned to, as the tick pins it: asked as
+        // whichever account is active, a repository it cannot see looks empty.
+        let gh_user = state
+            .home
+            .as_deref()
+            .and_then(|home| shprd_core::settings::Loaded::read(home, Some(&repo)).ok())
+            .map(|loaded| loaded.resolve(None).tasks().gh_user)
+            .unwrap_or_default();
         snapshot = blocking(move || {
             // The tick's own cache: the card and the land step share answers.
             let forge = shprd_git::forge_cache::CachingForge::new(
-                shprd_git::forge::GhForge::new(&repo),
+                shprd_git::forge::GhForge::new(&repo).with_user(&gh_user),
                 shprd_git::forge_cache::shared_cache(&repo),
             );
             crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &release, &forge);
@@ -1053,7 +1061,7 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
 async fn graph(State(state): State<AppState>) -> Result<Json<GraphDto>, ApiReject> {
     let repo = state.repo.clone();
     let dagr = state.dagr.clone();
-    let run = blocking(move || ledger::load(&repo).map(|(state, _)| state.run))
+    let run = blocking(move || ledger::load(&repo).map(|(state, _)| state.run.clone()))
         .await?
         .map_err(|err| ApiReject::internal(err.to_string()))?
         .map(|run| run.run_id);
@@ -1634,9 +1642,11 @@ async fn pump(mut socket: WebSocket, state: AppState) {
         return;
     }
 
-    // Anything published between reading the log and the hello above is still
-    // delivered: the socket starts from the furthest of the two watermarks.
-    let mut since = seq.max(state.hub.last());
+    // The socket starts from what the hello told the client, not from the
+    // hub's watermark: an event published between the read and the hello is
+    // after `seq`, so the first read below delivers it. Starting from the hub
+    // would skip it while the client believes it is at `seq`.
+    let mut since = seq;
     let opened = Instant::now();
     let mut heard = opened;
     let mut ping_at = opened + limits.ping;
@@ -1851,5 +1861,103 @@ mod board_cache_tests {
         // And is cached in its turn.
         let hit = cached_board(&app.state).await.unwrap();
         assert!(Arc::ptr_eq(&renamed, &hit));
+    }
+
+    #[tokio::test]
+    async fn an_event_another_writer_appends_moves_the_board_version() {
+        let (app, repo, _state, _home) = app();
+        let first = cached_board(&app.state).await.unwrap();
+        // A second handle, as another process (a worker's verb) would write:
+        // the board's read is incremental, and must still see it.
+        let mut other = EventLog::open(&repo.path().join(".shprd").join("events.jsonl")).unwrap();
+        other
+            .append(
+                Actor::Human,
+                EventKind::TaskAdded {
+                    task: "SHP-1".to_string(),
+                    title: "shprd test task".to_string(),
+                    scope: Vec::new(),
+                    acceptance: vec!["works in 2099".to_string()],
+                    tags: Vec::new(),
+                    skills: Vec::new(),
+                    deps: Vec::new(),
+                },
+                &SystemClock,
+            )
+            .unwrap();
+        let after = cached_board(&app.state).await.unwrap();
+        assert_ne!(
+            after.version, first.version,
+            "a new event moves the version"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&after.body).unwrap();
+        assert!(
+            body.to_string().contains("shprd test task"),
+            "the new task is on the board"
+        );
+        let (state, events) = crate::ledger::load(repo.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(state.tasks.contains_key("SHP-1"));
+    }
+
+    #[tokio::test]
+    async fn a_newer_builds_event_in_the_log_still_serves_the_board_and_its_notices() {
+        let (app, repo, _state, _home) = app();
+        let path = repo.path().join(".shprd").join("events.jsonl");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(
+            "{\"seq\":2,\"at_ms\":4070908800000,\"actor\":{\"type\":\"engine\"},\"kind\":\"from_a_newer_build\",\"what\":1}\n",
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let (state, events) = crate::ledger::load(repo.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(state.skipped.len(), 1);
+        let since = crate::ledger::read_since(repo.path(), 0).unwrap();
+        let notices = crate::ledger::notices(&since).unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[1].kind, "from_a_newer_build");
+        assert!(cached_board(&app.state).await.is_ok());
+
+        // And the run goes on after it.
+        let next = crate::ledger::commit(
+            repo.path(),
+            &Actor::Human,
+            EventKind::TaskAdded {
+                task: "SHP-1".to_string(),
+                title: "shprd test task".to_string(),
+                scope: Vec::new(),
+                acceptance: vec!["works in 2099".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(next.seq, 3);
+    }
+
+    #[test]
+    fn a_write_to_a_log_that_does_not_fold_is_a_read_error_not_a_refusal() {
+        let (_app, repo, _state, _home) = app();
+        let path = repo.path().join(".shprd").join("events.jsonl");
+        let first = std::fs::read_to_string(&path).unwrap();
+        let second = first.replacen("\"seq\":1", "\"seq\":2", 1);
+        std::fs::write(&path, format!("{first}{second}")).unwrap();
+        let err = crate::ledger::commit(
+            repo.path(),
+            &Actor::Human,
+            EventKind::RunFinished {
+                abandoned: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::ledger::CommitError::Read(crate::ledger::ReadError::Fold(_))
+            ),
+            "{err:?}"
+        );
     }
 }

@@ -115,6 +115,11 @@ pub trait Forge {
         Ok(None)
     }
 
+    /// Tells the forge the branch `head` was just pushed, so anything it
+    /// remembers about that branch's pull request is stale. A forge that
+    /// remembers nothing ignores it.
+    fn invalidate(&self, _head: &str) {}
+
     /// When the forge's rate limit resets, in seconds since the Unix epoch, for
     /// a forge that can say. `None` when it does not know.
     fn rate_limit_reset(&self) -> Option<u64> {
@@ -252,6 +257,10 @@ impl std::fmt::Debug for Token {
     }
 }
 
+/// What `gh pr view` answers: approved, merged, head, and the checks verdict
+/// when the reply carried the rollup.
+type PrView = (bool, bool, String, Option<Option<bool>>);
+
 impl GhForge {
     /// A forge that runs `gh` in `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -373,20 +382,60 @@ impl GhForge {
     }
 
     /// `gh pr view <n> --json reviewDecision,state,headRefOid`, parsed.
-    fn view(&self, number: u64) -> Result<(bool, bool, String), ForgeError> {
+    fn view(&self, number: u64) -> Result<PrView, ForgeError> {
         let args = vec![
             "pr".to_string(),
             "view".to_string(),
             number.to_string(),
             "--json".to_string(),
-            "reviewDecision,state,headRefOid".to_string(),
+            "reviewDecision,state,headRefOid,statusCheckRollup".to_string(),
         ];
         let text = self.run(&args)?;
         let value: Value = self.parse(&text, "pr view")?;
         let approved = matches!(value.get("reviewDecision"), Some(Value::String(decision)) if decision == "APPROVED");
         let merged = matches!(value.get("state"), Some(Value::String(state)) if state == "MERGED");
         let head_sha = self.text(&value, "headRefOid")?;
-        Ok((approved, merged, head_sha))
+        // One call answers the checks too; a reply without the rollup (an old
+        // `gh`) leaves them to `gh pr checks`.
+        let verdict = value
+            .get("statusCheckRollup")
+            .and_then(Value::as_array)
+            .map(|rows| Self::rollup_verdict(rows));
+        Ok((approved, merged, head_sha, verdict))
+    }
+
+    /// The verdict of a `statusCheckRollup`, as `gh pr checks` would give it:
+    /// red only once every check has finished, `None` while any runs or when
+    /// there are none.
+    fn rollup_verdict(rows: &[Value]) -> Option<bool> {
+        let mut failed = false;
+        let mut pending = false;
+        for row in rows {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            // A check run has a status and a conclusion; a commit status a state.
+            let state = text("state");
+            if !state.is_empty() {
+                match state {
+                    "FAILURE" | "ERROR" => failed = true,
+                    "PENDING" | "EXPECTED" => pending = true,
+                    _ => {}
+                }
+                continue;
+            }
+            if text("status") != "COMPLETED" {
+                pending = true;
+            } else if matches!(
+                text("conclusion"),
+                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
+            ) {
+                failed = true;
+            }
+        }
+        if rows.is_empty() || pending {
+            None
+        } else {
+            Some(!failed)
+        }
     }
 
     /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
@@ -613,10 +662,13 @@ impl Forge for GhForge {
     }
 
     fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
-        let (approved, merged, head_sha) = self.view(number)?;
+        let (approved, merged, head_sha, rollup) = self.view(number)?;
         Ok(PrStatus {
             approved,
-            checks_passed: self.checks(number)?.0,
+            checks_passed: match rollup {
+                Some(verdict) => verdict,
+                None => self.checks(number)?.0,
+            },
             merged,
             head_sha,
         })
@@ -703,8 +755,17 @@ impl Forge for GhForge {
 }
 
 /// Whether a forge client's complaint says GitHub's API rate limit is spent.
+///
+/// Recognised from the words "rate limit", an HTTP 429, "too many requests",
+/// abuse detection, or an HTTP 403 that talks of a limit or a retry.
 pub fn is_rate_limited(stderr: &str) -> bool {
-    stderr.to_ascii_lowercase().contains("rate limit")
+    let s = stderr.to_ascii_lowercase();
+    s.contains("rate limit")
+        || s.contains("http 429")
+        || s.contains("too many requests")
+        || s.contains("abuse detection")
+        || (s.contains("http 403")
+            && (s.contains("limit") || s.contains("abuse") || s.contains("retry")))
 }
 
 /// A forge that records what it was asked and answers from a script.
@@ -751,6 +812,8 @@ struct FakeState {
     /// `create`: `create` then fails as the forge does ("already exists") and
     /// the pull request is open from then on.
     rival: Option<Pr>,
+    /// The branches `invalidate` was told were pushed.
+    invalidated: Vec<String>,
 }
 
 impl Default for FakeState {
@@ -767,6 +830,7 @@ impl Default for FakeState {
             failing: BTreeMap::new(),
             newest: None,
             rival: None,
+            invalidated: Vec::new(),
         }
     }
 }
@@ -871,7 +935,12 @@ impl FakeForge {
         }
     }
 
-    /// The calls made so far, in order.
+    /// The branches `invalidate` was told about, in order.
+    pub fn invalidated(&self) -> Vec<String> {
+        self.state.borrow().invalidated.clone()
+    }
+
+    /// Every call made so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.state.borrow().calls.clone()
     }
@@ -938,6 +1007,10 @@ impl Default for FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn invalidate(&self, head: &str) {
+        self.state.borrow_mut().invalidated.push(head.to_string());
+    }
+
     fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
         // Not journaled: it is a look, and the landing's call sequence is the
         // thing the tests read.
@@ -1097,6 +1170,17 @@ impl Forge for FakeForge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_limit_is_read_from_http_429_and_403_text() {
+        assert!(is_rate_limited("API rate limit exceeded"));
+        assert!(is_rate_limited("gh: HTTP 429: Too Many Requests"));
+        assert!(is_rate_limited(
+            "HTTP 403: You have exceeded a secondary limit"
+        ));
+        assert!(!is_rate_limited("HTTP 403: Resource not accessible"));
+        assert!(!is_rate_limited("no checks reported"));
+    }
 
     /// A directory holding a fake `gh` and the files that script its answers.
     struct Script {

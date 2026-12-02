@@ -331,6 +331,40 @@ impl Transcript {
         }
     }
 
+    /// When the session was last written, in ms since the epoch: the file's
+    /// modification time, or for a database session the newest `time_updated`
+    /// of its message and part rows. `None` when it cannot be told (a folder
+    /// store, a file or database that cannot be read).
+    ///
+    /// A reader that wants a session's final word waits until this is a while
+    /// ago: a record still being written is a turn still under way.
+    pub fn last_written_ms(&self) -> Option<u64> {
+        match &self.source {
+            Source::File(path) => std::fs::metadata(path)
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok()),
+            Source::Database { path, session } => {
+                let connection = open_ro(path)?;
+                let newest: Option<i64> = connection
+                    .query_row(
+                        "SELECT MAX(t) FROM (\
+                         SELECT MAX(time_updated) AS t FROM message WHERE session_id = ?1 \
+                         UNION ALL \
+                         SELECT MAX(time_updated) AS t FROM part WHERE session_id = ?1)",
+                        (session,),
+                        |row| row.get(0),
+                    )
+                    .ok()?;
+                newest.and_then(|ms| u64::try_from(ms).ok())
+            }
+            Source::Store { .. } => None,
+        }
+    }
+
     /// Find the newest session `format`/`location` describes for `cwd`.
     ///
     /// A program whose files for this directory are not there answers `None`:
@@ -1719,6 +1753,15 @@ fn fold_opencode(header: &Value, parts: &[Value]) -> Option<Message> {
     for part in parts {
         apply_part(part, &mut texts, &mut tools);
     }
+    // A turn the provider refused (a rejected login, a spent quota) writes no
+    // part at all, only `error` on the header: its words are the turn's last
+    // word, so a reader sees why the agent stopped instead of nothing.
+    if texts.is_empty()
+        && tools.is_empty()
+        && let Some(error) = opencode_error(header)
+    {
+        texts.push(error);
+    }
     let message = Message {
         role,
         text: texts.join("\n\n"),
@@ -1726,6 +1769,19 @@ fn fold_opencode(header: &Value, parts: &[Value]) -> Option<Message> {
         at_ms,
     };
     (!message.is_empty()).then_some(message)
+}
+
+/// The words of the error an OpenCode (or Kilo) message header ended on:
+/// `error.data.message`, else the error's name.
+fn opencode_error(header: &Value) -> Option<String> {
+    let error = header.get("error")?;
+    let text = error
+        .get("data")
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| error.get("name").and_then(Value::as_str))?
+        .trim();
+    (!text.is_empty()).then(|| format!("error: {text}"))
 }
 
 /// One OpenCode message, joined with the parts of which it is made.

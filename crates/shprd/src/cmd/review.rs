@@ -2182,6 +2182,11 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
 /// taken for its final word.
 const RECORD_SETTLE: Duration = Duration::from_secs(10);
 
+/// [`RECORD_SETTLE`] in milliseconds.
+fn settle_ms() -> u64 {
+    u64::try_from(RECORD_SETTLE.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The text of the last thing a reviewer said, from its session record, when
 /// the record has settled, looking from the newest session begun after the
 /// request back to the oldest for one that holds a verdict. `None` when there is no record, it is still being
@@ -2215,13 +2220,15 @@ fn last_reviewer_text(
     let mut newest = true;
     let mut fallback: Option<String> = None;
     for transcript in sessions {
-        let settled = match transcript.path() {
-            Some(path) => std::fs::metadata(path)
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|at| at.elapsed().ok())
-                .is_some_and(|age| age >= RECORD_SETTLE),
-            None => true,
+        // A file's last write is its modification time; an OpenCode or Kilo
+        // session's is the newest row of its database. A folder store says
+        // nothing and is taken as settled; a file that cannot be read is not.
+        let settled = match transcript.last_written_ms() {
+            Some(at_ms) => {
+                let now_ms = shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock);
+                now_ms.saturating_sub(at_ms) >= settle_ms()
+            }
+            None => transcript.path().is_none(),
         };
         // The newest session still being written is the reviewer's live one:
         // its final word is not in yet, and an older one is not its answer.
@@ -2260,7 +2267,10 @@ fn last_reviewer_text(
 /// came from. True when it wrote a verdict.
 ///
 /// A pi reviewer in read-only mode has no tool that writes a file; the engine
-/// writes the verdict it said instead, and records that it did.
+/// writes the verdict it said instead, and records that it did. OpenCode and
+/// Kilo reviewers write `findings.json` themselves (checked live in SHP-122),
+/// and this is their fallback when one only says its verdict: their session
+/// record is their program's database, read the same way.
 fn collect_verdict(env: &ReviewEnv<'_>, task: &str, attempt: u32, text: &str) -> bool {
     let Some(json) = shprd_core::review::extract_verdict_json(text) else {
         return false;
@@ -2965,7 +2975,8 @@ project_dirs = []
     fn escalations(ctx: &Ctx) -> Vec<(Option<String>, String, String)> {
         let (_, events) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
         events
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|event| match event.kind {
                 EventKind::Escalated {
                     task,
@@ -5512,6 +5523,282 @@ project_dirs = []
             note.contains("passed over") && note.contains("read-only"),
             "{note}"
         );
+    }
+
+    /// Loads a session recorded from a live OpenCode or Kilo reviewer (SHP-122,
+    /// `tests/fixtures/review-records`) into `<data home>/<program>/<program>.db`,
+    /// the database the program's `[transcript]` names, with the packet folder
+    /// as the session's directory. `last_text` replaces the words of the last
+    /// text part (an adapted record); `fresh` stamps the last row as written now.
+    fn recorded_db_session(
+        scratch: &Scratch,
+        env: &mut ReviewEnv<'_>,
+        program: &str,
+        fixture: &str,
+        last_text: Option<&str>,
+        fresh: bool,
+    ) {
+        use shprd_agents::transcript::Roots;
+        env.spawn.transcript_roots = Roots::at(scratch.home.path());
+        let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
+        std::fs::create_dir_all(&packet).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/review-records")
+            .join(fixture);
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut rows = recorded["rows"].as_array().unwrap().clone();
+        if let Some(text) = last_text {
+            let last = rows
+                .iter_mut()
+                .rev()
+                .find(|row| row["table"] == "part" && row["data"]["type"] == "text")
+                .unwrap();
+            last["data"]["text"] = serde_json::Value::String(text.to_string());
+        }
+        let now = i64::try_from(shprd_core::log::Clock::now_ms(
+            &shprd_core::log::SystemClock,
+        ))
+        .unwrap();
+        if fresh {
+            rows.last_mut().unwrap()["time_updated"] = serde_json::json!(now);
+        }
+        let dir = scratch.home.path().join(".local/share").join(program);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join(format!("{program}.db"))).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL,
+                title TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        let created = rows
+            .iter()
+            .filter_map(|row| row["time_created"].as_i64())
+            .min()
+            .unwrap();
+        let updated = rows
+            .iter()
+            .filter_map(|row| row["time_updated"].as_i64())
+            .max()
+            .unwrap();
+        let directory = packet.display().to_string();
+        db.execute(
+            "INSERT INTO session VALUES ('ses_fixture', 'proj', NULL, 'review', ?1, 'review', \
+             '1', ?2, ?3)",
+            (&directory, created, updated),
+        )
+        .unwrap();
+        for row in &rows {
+            let data = row["data"].to_string().replace("{packet}", &directory);
+            let id = row["id"].as_str().unwrap();
+            let times = (
+                row["time_created"].as_i64().unwrap(),
+                row["time_updated"].as_i64().unwrap(),
+            );
+            if row["table"] == "message" {
+                db.execute(
+                    "INSERT INTO message VALUES (?1, 'ses_fixture', ?2, ?3, ?4)",
+                    (id, times.0, times.1, &data),
+                )
+                .unwrap();
+            } else {
+                db.execute(
+                    "INSERT INTO part VALUES (?1, ?2, 'ses_fixture', ?3, ?4, ?5)",
+                    (
+                        id,
+                        row["message_id"].as_str().unwrap(),
+                        times.0,
+                        times.1,
+                        &data,
+                    ),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn program_env<'a>(scratch: &Scratch, ctx: &'a Ctx, program: &str) -> ReviewEnv<'a> {
+        scratch.review_env_with(
+            ctx,
+            Some(program),
+            vec![Program {
+                spec: shipped_spec(program),
+                installed: true,
+            }],
+        )
+    }
+
+    /// The live finding for both programs: under the engine's launch they write
+    /// `findings.json` with their own write tool. The pass leaves such a verdict
+    /// alone and writes no `findings.collected` beside it.
+    #[test]
+    fn opencode_and_kilo_reviewers_write_findings_themselves_and_are_left_alone() {
+        for (program, fixture) in [
+            ("opencode", "opencode-wrote-findings.json"),
+            ("kilo", "kilo-wrote-findings.json"),
+        ] {
+            let recorded = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/review-records")
+                    .join(fixture),
+            )
+            .unwrap();
+            let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+            assert!(
+                recorded["rows"].as_array().unwrap().iter().any(|row| {
+                    row["data"]["tool"] == "write"
+                        && row["data"]["state"]["input"]["filePath"]
+                            .as_str()
+                            .is_some_and(|path| path.ends_with("/findings.json"))
+                }),
+                "{program}: the recorded reviewer wrote findings.json itself"
+            );
+            let scratch = Scratch::new();
+            let ctx = scratch.ctx();
+            scratch.reported(&ctx);
+            let mut env = program_env(&scratch, &ctx, program);
+            recorded_db_session(&scratch, &mut env, program, fixture, None, false);
+            let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+            let written = "[{\"severity\":\"major\",\"title\":\"own\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n";
+            std::fs::write(packet.join("findings.json"), written).unwrap();
+            let state = ctx.state().unwrap();
+            let out = switch_exhausted_in(
+                &FakeMux::default(),
+                &ctx,
+                scratch.home.path(),
+                &env,
+                &state,
+                vec![("T1".to_string(), 1, program.to_string())],
+                0,
+            );
+            assert!(out.is_empty(), "{program}: {out:?}");
+            assert_eq!(
+                std::fs::read_to_string(packet.join("findings.json")).unwrap(),
+                written,
+                "{program}: its own verdict is kept as written"
+            );
+            assert!(!packet.join("findings.collected").exists(), "{program}");
+        }
+    }
+
+    #[test]
+    fn an_opencode_reviewer_that_only_said_its_verdict_has_it_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "opencode");
+        // The live record ends on the verdict in a fenced json block.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "opencode",
+            "opencode-wrote-findings.json",
+            None,
+            false,
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "opencode", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json"))
+            .expect("the engine wrote findings.json from the record");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(
+            findings[0].title,
+            "greet output is missing the trailing exclamation mark"
+        );
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_kilo_reviewer_that_only_said_its_verdict_has_it_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "kilo");
+        // Adapted: the live Kilo reviewer wrote the file, so its last words are
+        // replaced by a verdict said in an unfenced object.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "kilo",
+            "kilo-wrote-findings.json",
+            Some(
+                "Review done.\n{\"findings\": [{\"severity\":\"major\",\"title\":\"said\",\"location\":\"src/lib.rs:2\",\"detail\":\"d\"}]}",
+            ),
+            false,
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "kilo", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
+        assert_eq!(findings[0].title, "said");
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_kilo_reviewer_that_ended_on_prose_with_no_file_has_ended() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "kilo");
+        // The live record's last words name no JSON; with no findings.json in
+        // the packet the review has ended, and says so at once.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "kilo",
+            "kilo-wrote-findings.json",
+            None,
+            false,
+        );
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "kilo", false),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: false, .. })
+        ));
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn a_kilo_reviewer_its_provider_refused_has_ended() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "kilo");
+        // The turn ended on an error with no parts: that error is its last word.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "kilo",
+            "kilo-provider-refused.json",
+            None,
+            false,
+        );
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "kilo", false),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: false, .. })
+        ));
+    }
+
+    #[test]
+    fn a_database_session_still_being_written_is_not_read_yet() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "opencode");
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "opencode",
+            "opencode-wrote-findings.json",
+            None,
+            true,
+        );
+        // Its last row was written just now: not its final word yet, so neither
+        // a verdict nor an ended review.
+        assert!(reviewer_ended(&env, "T1", 1, "opencode", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
     }
 
     #[test]
