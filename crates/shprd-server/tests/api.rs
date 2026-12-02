@@ -1642,7 +1642,14 @@ async fn answer_spent_card(answer: &str) -> (Fixture, shprd_core::state::RunStat
 }
 
 #[tokio::test]
-async fn taking_a_spent_review_as_it_is_records_the_override_that_lets_it_land() {
+async fn taking_a_spent_review_as_it_is_with_the_bare_token_is_refused() {
+    let (status, state) = answer_spent_card_bare("take it as it is").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(state.tasks.get("T7").expect("T7").overrides.is_empty());
+}
+
+#[tokio::test]
+async fn taking_a_spent_review_as_it_is_with_the_person_records_the_override_that_lets_it_land() {
     let (_fixture, state) = answer_spent_card("take it as it is").await;
     let task = state.tasks.get("T7").expect("T7");
     assert!(

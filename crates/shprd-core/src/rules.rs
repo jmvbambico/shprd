@@ -5628,11 +5628,16 @@ mod tests {
                 state.check_as(&Actor::Engine, kind, 9_000).is_ok(),
                 "the engine was refused {kind:?}"
             );
+            assert!(
+                state.check_as(&Actor::Human, kind, 9_000).is_ok(),
+                "a person was refused {kind:?}"
+            );
         }
         let request = review_requested(9, "a", 1, "codex/m1", false).kind;
         let reported = folded(&reviewable());
         assert!(reported.check_as(&agent, &request, 9_000).is_err());
         assert!(reported.check_as(&Actor::Engine, &request, 9_000).is_ok());
+        assert!(reported.check_as(&Actor::Human, &request, 9_000).is_ok());
     }
 
     /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed
