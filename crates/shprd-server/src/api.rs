@@ -952,15 +952,7 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
     #[cfg(test)]
     BOARD_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    let clean_pass = snapshot
-        .last_tick
-        .as_ref()
-        .is_some_and(|tick| tick.failed.is_empty());
-    let version = if clean_pass {
-        content_version(&without_tick_time(&body))
-    } else {
-        content_version(&body)
-    };
+    let version = snapshot_version(&mut snapshot, &body)?;
     let body = with_version(body, &version);
     let board = Arc::new(Board {
         version: version.into(),
@@ -986,25 +978,26 @@ fn content_version(body: &[u8]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// `body` with the last pass's time (`last_tick.at_ms`) cut out, for the version only.
+/// The version of a built snapshot, whose serialization is `body`.
 ///
-/// A pass that did nothing moves that time every tick, which gave an idle board a
-/// new version (and a full body read for every client) every pass. A pass that
-/// failed keeps its time in the version: a client toasts each failed pass.
-fn without_tick_time(body: &[u8]) -> Vec<u8> {
-    const KEY: &[u8] = b"\"last_tick\":{\"at_ms\":";
-    let Some(at) = body.windows(KEY.len()).position(|window| window == KEY) else {
-        return body.to_vec();
-    };
-    let start = at + KEY.len();
-    let digits = body[start..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    let mut out = Vec::with_capacity(body.len());
-    out.extend_from_slice(&body[..start]);
-    out.extend_from_slice(&body[start + digits..]);
-    out
+/// A clean pass moves its time (`last_tick.at_ms`) every tick, which gave an idle
+/// board a new version (and a full body read for every client) every pass. So the
+/// time is zeroed on the struct and the snapshot serialized again for the hash. A
+/// pass that failed keeps its time in the version: a client toasts each failed pass.
+fn snapshot_version(snapshot: &mut SnapshotDto, body: &[u8]) -> Result<String, ApiReject> {
+    let clean_pass = snapshot
+        .last_tick
+        .as_ref()
+        .is_some_and(|tick| tick.failed.is_empty());
+    if !clean_pass {
+        return Ok(content_version(body));
+    }
+    if let Some(tick) = snapshot.last_tick.as_mut() {
+        tick.at_ms = 0;
+    }
+    let timeless =
+        serde_json::to_vec(&*snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
+    Ok(content_version(&timeless))
 }
 
 /// `body` (a snapshot's JSON object, serialized with no `version`) with
@@ -1911,14 +1904,43 @@ mod board_cache_tests {
 
     #[test]
     fn the_last_pass_time_is_cut_from_the_version_and_a_huge_lines_value_is_clamped() {
-        let a = br#"{"seq":0,"last_tick":{"at_ms":1796188560062,"steps":0,"failed":[]},"x":1}"#;
-        let b = br#"{"seq":0,"last_tick":{"at_ms":1796188575067,"steps":0,"failed":[]},"x":1}"#;
+        use shprd_api::dto::{FailedStepDto, LastTickDto};
+        let tick = |at_ms: u64, failed: Vec<FailedStepDto>| LastTickDto {
+            at_ms,
+            steps: 0,
+            failed,
+        };
+        // The server's real serialization of a snapshot, with the tick on it.
+        let build = |tick: LastTickDto, seq: u64| {
+            let mut snapshot =
+                crate::snapshot::snapshot(&shprd_core::state::RunState::default(), 0);
+            snapshot.seq = seq;
+            snapshot.last_tick = Some(tick);
+            let body = serde_json::to_vec(&snapshot).unwrap();
+            super::snapshot_version(&mut snapshot, &body).unwrap()
+        };
         assert_eq!(
-            super::content_version(&super::without_tick_time(a)),
-            super::content_version(&super::without_tick_time(b)),
+            build(tick(1_796_188_560_062, vec![]), 0),
+            build(tick(1_796_188_575_067, vec![]), 0),
             "an idle pass moves nothing"
         );
-        assert_ne!(super::content_version(a), super::content_version(b));
+        assert_ne!(
+            build(tick(1, vec![]), 0),
+            build(tick(1, vec![]), 1),
+            "a real change still moves the version"
+        );
+        let failed = || {
+            vec![FailedStepDto {
+                task: "SHP-1".to_string(),
+                step: "tick".to_string(),
+                error: "boom".to_string(),
+            }]
+        };
+        assert_ne!(
+            build(tick(1, failed()), 0),
+            build(tick(2, failed()), 0),
+            "a failed pass keeps its time in the version"
+        );
         assert_eq!(
             super::clamp_output_lines(usize::MAX),
             super::MAX_OUTPUT_LINES

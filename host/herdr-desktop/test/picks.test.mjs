@@ -33,11 +33,23 @@ test("a tidy computed from a stale pick does not overwrite a pick made since", (
   assert.equal(s.data[PICKED], "b");
 });
 
-test("two panes picking at once both land: the later one wins, neither is torn", () => {
-  const s = store(null);
-  writePick("a", s.put, s.get);
-  writePick("b", s.put, s.get);
-  assert.equal(s.data[PICKED], "b");
+test("two panes picking at once: a key moved under the write is re-read, not overwritten blind", () => {
+  // Pane 2 writes "b" right after pane 1 read the key and before pane 1 wrote.
+  const s = store(null, (data) => {
+    data[PICKED] = "b";
+  });
+  const gets = [];
+  const spy = (key) => {
+    const v = s.get(key);
+    gets.push(v);
+    return v;
+  };
+  const wrote = writePick("a", s.put, spy);
+  // The compare saw the key move and retried on the new value before writing;
+  // with no compare it would have put "a" blind after a single read.
+  assert.deepEqual(gets, [null, "b", "b", "b"]);
+  assert.equal(wrote, "a");
+  assert.equal(s.data[PICKED], "a");
 });
 
 test("a pick that moved during the write is retried once on the new value", () => {
