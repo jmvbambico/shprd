@@ -38,6 +38,8 @@ import {
   selectionLabel,
   selectionWrites,
   roleWrites,
+  sendWrites,
+  switchFailure,
   LEVEL,
   SCOPES,
   scopeOf,
@@ -689,4 +691,73 @@ test("the level dropdown draws the scope words a refusal names, and offers the s
     SCOPES.map((scope) => scope.word),
     "the choices are SCOPES' words: Everywhere and This repo",
   );
+});
+
+test("a switch whose later write is refused puts back what it wrote, newest first", async () => {
+  const document = {
+    values: [
+      { key: "roles.coordinator.agent", value: "claude", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "opus", source: "repo_entry" },
+      { key: "roles.coordinator.effort", value: "high", source: "you" },
+    ],
+  };
+  const writes = [
+    { key: "roles.coordinator.model", value: null },
+    { key: "roles.coordinator.effort", value: null },
+    { key: "roles.coordinator.agent", value: "pi" },
+  ];
+  const calls = [];
+  const refusing = async (key, value, forRepo) => {
+    calls.push([key, value, forRepo]);
+    if (key === "roles.coordinator.agent" && value === "pi") {
+      throw Object.assign(new Error("they are both anthropic"), { code: "refused" });
+    }
+  };
+  const sent = await sendWrites(refusing, document, writes, true);
+  assert.equal(sent.error.message, "they are both anthropic");
+  assert.equal(sent.noAnswer, false);
+  assert.deepEqual(sent.stuck, []);
+  assert.deepEqual(calls, [
+    ["roles.coordinator.model", null, true],
+    ["roles.coordinator.effort", null, true],
+    ["roles.coordinator.agent", "pi", true],
+    // Undone newest first, each to what this repo's layer held: the effort was
+    // the person's own, so the repo's layer held nothing for it.
+    ["roles.coordinator.effort", null, true],
+    ["roles.coordinator.model", "opus", true],
+  ]);
+  assert.equal(switchFailure(sent, "they are both anthropic"), "they are both anthropic");
+});
+
+test("a switch that gets no answer undoes nothing against a service that is not there", async () => {
+  const calls = [];
+  const silent = async (key, value) => {
+    calls.push(key);
+    if (value === "pi") throw Object.assign(new Error("No answer from shprd"), { code: "no-answer" });
+  };
+  const writes = [
+    { key: "roles.coordinator.model", value: null },
+    { key: "roles.coordinator.agent", value: "pi" },
+  ];
+  const sent = await sendWrites(silent, { values: [] }, writes, true);
+  assert.equal(sent.noAnswer, true);
+  assert.deepEqual(calls, ["roles.coordinator.model", "roles.coordinator.agent"], "no undo is sent");
+  assert.match(switchFailure(sent, "No answer from shprd."), /may have been saved/);
+});
+
+test("a putting back that is refused too is named in the failure line", async () => {
+  const document = { values: [{ key: "roles.coordinator.model", value: "opus", source: "repo_entry" }] };
+  const put = async (key, value) => {
+    if (value === "pi" || value === "opus") throw Object.assign(new Error("no"), { code: "refused" });
+  };
+  const writes = [
+    { key: "roles.coordinator.model", value: null },
+    { key: "roles.coordinator.agent", value: "pi" },
+  ];
+  const sent = await sendWrites(put, document, writes, true);
+  assert.deepEqual(sent.stuck, ["roles.coordinator.model"]);
+  assert.match(switchFailure(sent, "no"), /putting roles\.coordinator\.model back was refused too/);
+  // A write that all goes through is no failure.
+  const ok = await sendWrites(async () => {}, document, writes, true);
+  assert.equal(ok.error, null);
 });

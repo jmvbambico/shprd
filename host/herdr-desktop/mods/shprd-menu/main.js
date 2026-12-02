@@ -49,7 +49,7 @@ import {
 } from "./lib/menu.js";
 import { menuRow, openAddTask, openNewSpace, openSettings } from "./lib/panel.js";
 import { parseTabName } from "./lib/tabstrip.js";
-import { roleWrites } from "./lib/settings.js";
+import { roleWrites, sendWrites, switchFailure } from "./lib/settings.js";
 import { RADIUS, TEXT } from "./lib/tokens.js";
 
 /**
@@ -289,8 +289,18 @@ export default class Menu extends View {
         this.cx?.notify?.();
         return;
       }
-      for (const write of plan.writes) {
-        await this.client.putSetting(write.key, write.value, true);
+      // A refused write puts back what the switch had already written; no answer
+      // undoes nothing against a service that is not there.
+      const sent = await sendWrites(
+        (key, value, forRepo) => this.client.putSetting(key, value, forRepo),
+        settings,
+        plan.writes,
+        true,
+      );
+      if (sent.error) {
+        this.failure = switchFailure(sent, reason(sent.error));
+        this.cx?.notify?.();
+        return;
       }
       this.current = program;
       this.failure = null;

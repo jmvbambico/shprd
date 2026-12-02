@@ -1426,6 +1426,62 @@ export function priorInScope(document, key, forRepo) {
 }
 
 /**
+ * Sends one choice's writes in order through `put(key, value, forRepo)`, and puts
+ * back what was already written when a later write is refused, newest first, so
+ * a role is never left half switched (a program changed under its old model).
+ *
+ * The prior values come from `document`, the settings as read before the batch
+ * (`priorInScope`). A write that got no answer (`code: "no-answer"`) is not a
+ * refusal: its outcome is unknown and the service is probably restarting, so
+ * nothing is sent back against it.
+ *
+ * @returns {Promise<{ error: Error|null, noAnswer: boolean, stuck: string[] }>}
+ *   `stuck` names the keys whose putting back failed: they hold the new value.
+ */
+export async function sendWrites(put, document, writes, forRepo) {
+  const sent = [];
+  for (const write of writes) {
+    try {
+      await put(write.key, write.value, forRepo);
+      sent.push(write);
+    } catch (error) {
+      if (error?.code === "no-answer") return { error, noAnswer: true, stuck: [] };
+      const stuck = [];
+      let dead = false;
+      for (const done of sent.reverse()) {
+        if (dead) {
+          stuck.push(done.key);
+          continue;
+        }
+        try {
+          await put(done.key, priorInScope(document, done.key, forRepo), forRepo);
+        } catch (undo) {
+          stuck.push(done.key);
+          dead = undo?.code === "no-answer";
+        }
+      }
+      return { error, noAnswer: false, stuck };
+    }
+  }
+  return { error: null, noAnswer: false, stuck: [] };
+}
+
+/**
+ * The line a failed `sendWrites` draws under the rows: the service's own words,
+ * then what that leaves. No answer may have written part of the switch; a
+ * putting back that failed names the keys still holding the new value.
+ */
+export function switchFailure(sent, why) {
+  if (sent.noAnswer) {
+    return `${why} Part of the switch may have been saved: check the program in Settings once the service is back.`;
+  }
+  if (sent.stuck.length > 0) {
+    return `${why} (and putting ${sent.stuck.join(", ")} back was refused too; it still holds the new value)`;
+  }
+  return why;
+}
+
+/**
  * The program a Reviewer's "Use other CLI" switches to: an installed program of
  * another vendor than the worker's, the first the roster lists; null when the
  * reviewer already is one or there is none (the button is then not drawn).
