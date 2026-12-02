@@ -835,7 +835,7 @@ impl HcHost {
     }
 
     /// Read the `herdr-app` document, take it into the fold, and answer it.
-    fn refresh_layout(&self) -> Result<State> {
+    fn refresh_layout(&self) -> Result<Arc<State>> {
         let value = self
             .inner
             .driver
@@ -859,7 +859,7 @@ impl HcHost {
 
     /// Every space the layout holds, as the full model.
     fn spaces(&self) -> Result<Vec<placement::Space>> {
-        Ok(self.refresh_layout()?.spaces)
+        Ok(self.refresh_layout()?.spaces.clone())
     }
 
     /// Write `body` as the core document `document`, compare-and-set, retrying

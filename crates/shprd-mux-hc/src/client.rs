@@ -491,8 +491,10 @@ impl HcClient {
     }
 
     /// The store the fold keeps, as of now.
-    pub fn state(&self) -> State {
-        self.inner.changed.borrow().as_ref().clone()
+    ///
+    /// Shared with every other reader of the channel: nothing is copied (A23).
+    pub fn state(&self) -> Arc<State> {
+        Arc::clone(&self.inner.changed.borrow())
     }
 
     /// A watch channel carrying the fold; `changed()` on it resolves whenever

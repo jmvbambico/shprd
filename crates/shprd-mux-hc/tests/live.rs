@@ -187,7 +187,7 @@ async fn a_private_core_lists_its_spaces_and_places_a_labelled_terminal() {
 }
 
 /// Wait for the fold, or give up after a few seconds.
-async fn wait_for(client: &HcClient, mut until: impl FnMut(&State) -> bool) -> State {
+async fn wait_for(client: &HcClient, mut until: impl FnMut(&State) -> bool) -> std::sync::Arc<State> {
     for _ in 0..200 {
         let state = client.state();
         if until(&state) {
