@@ -88,4 +88,28 @@ describe("useBoard", () => {
     await waitFor(() => expect(result.current.phase).toBe("ready"));
     expect(result.current.toasts).toEqual([]);
   });
+
+  it("tells a standing pass failure once, and again if it comes back after a fix (ND10)", async () => {
+    const { client, answers } = fakeClient();
+    const failing = (version: string, seq: number) =>
+      ({ ...board(version, seq), last_tick: { at_ms: seq, failed: [{ step: "land", task: "T1", error: "boom" }] } }) as unknown as SnapshotDto;
+    const { result } = renderHook(() => useBoard(client));
+    await act(async () => answers[0]?.(failing("v1", 1)));
+    await waitFor(() => expect(result.current.toasts).toHaveLength(1));
+    const id = result.current.toasts[0]!.id;
+    // The toast ages out of the list (as it does after two minutes) and a later read must not bring it back.
+    act(() => result.current.dismissToast(id));
+    await act(async () => void result.current.reload());
+    await act(async () => answers[1]?.(failing("v2", 2)));
+    await waitFor(() => expect(result.current.state?.version).toBe("v2"));
+    expect(result.current.toasts).toEqual([]);
+    // Fixed, then failing again: that is news, although the first was dismissed.
+    await act(async () => void result.current.reload());
+    await act(async () => answers[2]?.(board("v3", 3)));
+    await waitFor(() => expect(result.current.state?.version).toBe("v3"));
+    await act(async () => void result.current.reload());
+    await act(async () => answers[3]?.(failing("v4", 4)));
+    await waitFor(() => expect(result.current.toasts).toHaveLength(1));
+    expect(result.current.dismissed.has(id)).toBe(false);
+  });
 });
