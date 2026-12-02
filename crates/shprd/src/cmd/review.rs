@@ -1663,7 +1663,25 @@ fn open_reviewer(
             Err(err) if tries < LAUNCH_BACKOFF_MS.len() => {
                 std::thread::sleep(std::time::Duration::from_millis(LAUNCH_BACKOFF_MS[tries]));
                 tries += 1;
-                let _ = err;
+                // A launch the host answered too late can have started the
+                // reviewer all the same: retrying blind would put a second one
+                // on the same findings file (NS18). Adopt the one that is up,
+                // close any more, and only launch again when none is.
+                if err.may_have_taken_effect() {
+                    let mut up = spawn::unrecorded_agents(
+                        mux,
+                        &env.spawn,
+                        task,
+                        shprd_mux::AgentRole::Reviewer,
+                    );
+                    if !up.is_empty() {
+                        let adopted = up.remove(0);
+                        for extra in up {
+                            spawn::close_tab(mux, &extra.id);
+                        }
+                        break adopted;
+                    }
+                }
             }
             Err(err) => {
                 return Err(CliError::other(

@@ -2065,6 +2065,11 @@ fn core_error(method: &str, error: Error) -> MuxError {
                 MuxError::command(format!("herdr-core `{method}` ({kind})"), detail)
             }
         }
+        // A call the core did not answer, or a link that was buried under it:
+        // the request may have been carried out all the same.
+        Error::Timeout { .. } | Error::Unreachable(_) => {
+            MuxError::timeout(format!("herdr-core `{method}`"), error.to_string())
+        }
         other => MuxError::command(format!("herdr-core `{method}`"), other.to_string()),
     }
 }
@@ -2448,5 +2453,28 @@ mod tests {
             agent_label(&own, ROLE_LABEL).map(String::as_str),
             Some("coordinator")
         );
+    }
+
+    /// NA21: a call the core did not answer, or a link buried under it, is a
+    /// typed timeout, whatever words its text uses.
+    #[test]
+    fn an_unanswered_call_is_a_typed_timeout() {
+        use crate::Error;
+        use crate::host::core_error;
+        let late = core_error(
+            "terminal.run",
+            Error::Timeout {
+                method: "terminal.run".into(),
+                after: std::time::Duration::from_secs(15),
+            },
+        );
+        assert!(late.may_have_taken_effect(), "{late:?}");
+        let buried = core_error(
+            "terminal.run",
+            Error::Unreachable("stopped answering".into()),
+        );
+        assert!(buried.may_have_taken_effect(), "{buried:?}");
+        let refused = core_error("terminal.run", Error::Output("no".into()));
+        assert!(!refused.may_have_taken_effect(), "{refused:?}");
     }
 }

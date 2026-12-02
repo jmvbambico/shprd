@@ -286,6 +286,17 @@ test("a confirmed Accept that a later pass did not merge steps aside with that p
   assert.equal(opt.errorLine(opt.overlay(landed, FOLDER, opt.read().ops)), null);
 });
 
+test("a spawn verb is not called unanswered while its spawn can still be running (ND1)", () => {
+  const raw = board();
+  const now = Date.now();
+  const start = opt.begin({ kind: "task.start", tasks: ["B"], board: raw, folder: FOLDER, now: now - 30_000 });
+  assert.ok(start);
+  assert.ok(opt.SPAWN_WRITE_MS > 60_000, "the spawn's own readiness wait is up to 60 s");
+  assert.equal(opt.sweep(now), 0, "30 s into a start is not a failure");
+  assert.equal(opt.read().ops.find((entry) => entry.id === start.id).phase, "pending");
+  assert.equal(opt.sweep(now + 45_000), 1, "past the write's own deadline any pane ends it");
+});
+
 test("any pane ends a press nobody answered once it is past the write deadline", () => {
   const raw = board();
   const now = Date.now();

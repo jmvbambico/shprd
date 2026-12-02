@@ -645,8 +645,9 @@ fn adopt_live_worker(
     let Some(tab) = found else {
         return Ok(None);
     };
+    let state = mux.agent_state(&tab.root_pane);
     if !matches!(
-        mux.agent_state(&tab.root_pane),
+        state,
         Ok(AgentState::Working | AgentState::Blocked | AgentState::Idle | AgentState::Unknown)
     ) {
         return Ok(None);
@@ -663,12 +664,56 @@ fn adopt_live_worker(
     env.ctx.check(&kind)?;
     record_attempt(env, &task.id, attempt, pick, &created, true)?;
     write_tab(&record, &tab.id);
-    // Nothing says how this window's brief went, so the spawn record says the
-    // host cannot vouch for it, the safe direction for the live set.
+    // A start that died during the readiness wait left a program at an empty
+    // prompt, and nothing else will hand it the brief (NS19). An agent that is
+    // idle has not taken a turn the way a working or blocked one has, so it is
+    // pointed at the brief file (already on disk: it was written before the
+    // launch); a working one has its brief already.
+    let brief_file = brief_path(&env.briefs_dir, &env.run, &task.id, attempt);
+    let mut ready = None;
+    if matches!(state, Ok(AgentState::Idle)) && brief_file.exists() {
+        let text = format!(
+            "Your brief is in {}. Read it and start now.",
+            brief_file.display()
+        );
+        let delivery = super::deliver::deliver_brief(
+            mux,
+            &tab.root_pane,
+            &text,
+            &pick.readiness(),
+            env.ready_wait,
+        );
+        match delivery.reason() {
+            None => ready = delivery.ready(),
+            Some(reason) => {
+                eprintln!(
+                    "warning: brief not delivered to {}: {reason}; resend with: shprd agent prompt --task {} \"$(cat {})\"",
+                    tab.title,
+                    task.id,
+                    brief_file.display()
+                );
+                let escalation = EventKind::Escalated {
+                    task: Some(task.id.clone()),
+                    body: shprd_views::cards::BRIEF_LOST.to_string(),
+                    default_action: match delivery.blocked_by(&pick.agent) {
+                        Some(cause) => {
+                            format!("{cause}: answer it in the tab, then resend the brief")
+                        }
+                        None => "resend the brief".to_string(),
+                    },
+                };
+                if let Err(err) = env.ctx.commit(escalation) {
+                    eprintln!("warning: could not record the escalation: {err}");
+                }
+            }
+        }
+    }
+    // A window nobody handed a brief to here is one the host cannot vouch for,
+    // the safe direction for the live set.
     write_spawn_record(
         &spawn_record_path(&env.briefs_dir, &env.run, &task.id, attempt),
         pick,
-        None,
+        ready,
     );
     Ok(Some(SpawnReport {
         task: task.id.clone(),
@@ -1130,26 +1175,52 @@ pub(crate) fn open_agent(
 /// True when `err` is a host that did not answer in time: the launch may have
 /// started the agent all the same (the hc client words it "did not answer").
 fn launch_may_have_started(err: &shprd_mux::MuxError) -> bool {
-    matches!(err, shprd_mux::MuxError::Command { detail, .. }
-        if detail.contains("did not answer") || detail.contains("timed out"))
+    err.may_have_taken_effect()
+}
+
+/// How long a launch that timed out is watched for an agent that shows up late.
+const LATE_LAUNCH_ROUNDS: u32 = 4;
+
+/// The gap between two looks for an agent a timed-out launch started late.
+const LATE_LAUNCH_GAP: Duration = Duration::from_millis(500);
+
+/// The live agents of `role` for `task` that no attempt's tab record names: what
+/// a launch the host answered too late left up. A handle an earlier attempt owns
+/// (a hand-off's outgoing worker) is not one. A host that cannot be listed
+/// answers nothing.
+pub(crate) fn unrecorded_agents(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    task: &str,
+    role: shprd_mux::AgentRole,
+) -> Vec<shprd_mux::Tab> {
+    let Ok(agents) = mux.list_agents() else {
+        return Vec::new();
+    };
+    let known = recorded_tab_ids(&env.briefs_dir, &env.run, task);
+    agents
+        .into_iter()
+        .filter(|agent| {
+            agent.task.as_deref() == Some(task)
+                && agent.role == role
+                && !known.iter().any(|id| id == agent.tab.id.as_str())
+        })
+        .map(|agent| agent.tab)
+        .collect()
 }
 
 /// Closes the worker agent of `task` a timed-out launch left up.
 ///
-/// Only an agent for this task that no attempt's tab record names is closed: a
-/// handle an earlier attempt owns (a hand-off's outgoing worker) is left alone.
-/// A host that cannot be listed leaves nothing to close.
+/// The host is looked at several times over a couple of seconds, not once: a
+/// launch it answered late can start its agent after the first look (S12).
 fn close_leftover_launch(mux: &dyn Host, env: &SpawnEnv<'_>, task: &str) {
-    let Ok(agents) = mux.list_agents() else {
-        return;
-    };
-    let known = recorded_tab_ids(&env.briefs_dir, &env.run, task);
-    for agent in agents.iter().filter(|agent| {
-        agent.task.as_deref() == Some(task)
-            && agent.role == shprd_mux::AgentRole::Worker
-            && !known.iter().any(|id| id == agent.tab.id.as_str())
-    }) {
-        close_tab(mux, &agent.tab.id);
+    for round in 0..LATE_LAUNCH_ROUNDS {
+        if round > 0 {
+            std::thread::sleep(LATE_LAUNCH_GAP);
+        }
+        for tab in unrecorded_agents(mux, env, task, shprd_mux::AgentRole::Worker) {
+            close_tab(mux, &tab.id);
+        }
     }
 }
 
@@ -3796,7 +3867,14 @@ const START_WATCH: Duration = Duration::from_millis(2500);
 fn exited_at_start(mux: &dyn Host, pane: &PaneId, wait: Duration) -> Option<String> {
     let deadline = std::time::Instant::now() + wait.min(START_WATCH);
     loop {
-        if let Ok(Some(outcome)) = mux.exit_of(pane) {
+        // A pane the host no longer knows has ended all the same.
+        let ended = mux.exit_of(pane);
+        if let Err(err) = &ended
+            && err.is_gone()
+        {
+            return Some("the pane closed".to_owned());
+        }
+        if let Ok(Some(outcome)) = ended {
             let screen = mux.read(pane, 40).unwrap_or_default();
             let said = screen
                 .lines()
@@ -7626,7 +7704,12 @@ project_dirs = []
 
     #[test]
     fn only_a_timed_out_launch_closes_a_leftover_and_never_an_earlier_attempts_tab() {
-        assert!(launch_may_have_started(&shprd_mux::MuxError::command(
+        // NA21: the type says a call timed out, not the words of its text.
+        assert!(launch_may_have_started(&shprd_mux::MuxError::timeout(
+            "spawn",
+            "herdr-core stopped answering"
+        )));
+        assert!(!launch_may_have_started(&shprd_mux::MuxError::command(
             "spawn",
             "herdr-core did not answer `agent.spawn` within 15s"
         )));
@@ -7668,6 +7751,41 @@ project_dirs = []
             .collect();
         assert!(left.contains(&earlier.id.as_str().to_string()), "{left:?}");
         assert!(!left.contains(&stray.id.as_str().to_string()), "{left:?}");
+    }
+
+    #[test]
+    fn a_leftover_reviewer_is_found_by_role_and_an_earlier_one_is_left_alone() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let space = mux
+            .create_space("s", scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let launch = |role| shprd_mux::AgentLaunch {
+            space: &space.id,
+            title: "sh-T1-review",
+            argv: &[],
+            env: &[],
+            cwd: scratch.root(),
+            role,
+            task: Some("T1"),
+            program: "sh",
+            parent: None,
+        };
+        let earlier = mux
+            .spawn_agent(&launch(shprd_mux::AgentRole::Reviewer))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let stray = mux
+            .spawn_agent(&launch(shprd_mux::AgentRole::Reviewer))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let worker = mux
+            .spawn_agent(&launch(shprd_mux::AgentRole::Worker))
+            .unwrap_or_else(|err| panic!("{err}"));
+        write_tab(&tab_path(&env.briefs_dir, &env.run, "T1", 1), &earlier.id);
+        let found = unrecorded_agents(&mux, &env, "T1", shprd_mux::AgentRole::Reviewer);
+        let ids: Vec<&str> = found.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids, vec![stray.id.as_str()], "worker {:?}", worker.id);
     }
 
     #[test]
