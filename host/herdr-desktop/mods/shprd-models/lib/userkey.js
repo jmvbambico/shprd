@@ -20,7 +20,12 @@ import { home, readTextFile } from "herdr";
 /** The header that carries the key. */
 export const USER_KEY_HEADER = "x-shprd-user-key";
 
-/** Where the key is under a home folder: `<home>/.config/shprd/user.key`. */
+/**
+ * Where the key is under a home folder: `<home>/.config/shprd/user.key`. The client
+ * prefers the path the service names in `service.json` (`user_key`), which is the
+ * same file under the service's own home (`SHPRD_HOME` or `HOME`); this is the
+ * fallback for a service too old to name it.
+ */
 export function userKeyFile(dir = home()) {
   return `${dir}/.config/shprd/user.key`;
 }

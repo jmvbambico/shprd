@@ -97,7 +97,12 @@ test("service.json is accepted only with a usable port and an id", async () => {
   const good = '{"port": 7788, "id": "abc", "pid": 12, "version": "0.1.0"}';
   assert.deepEqual(
     await readServiceRecord("/f", async () => good),
-    { port: 7788, id: "abc", pid: 12, version: "0.1.0", root: "" },
+    { port: 7788, id: "abc", pid: 12, version: "0.1.0", root: "", userKey: "" },
+  );
+  // A service names where it keeps the user key (the path, never the key).
+  assert.equal(
+    (await readServiceRecord("/f", async () => '{"port": 7788, "id": "abc", "user_key": "/h/.config/shprd/user.key"}')).userKey,
+    "/h/.config/shprd/user.key",
   );
 
   const read = (text) => async () => text;

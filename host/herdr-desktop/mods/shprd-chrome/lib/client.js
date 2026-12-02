@@ -58,7 +58,7 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
-import { needsUserKey, userKeyHeader } from "./userkey.js";
+import { needsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
 
 /** The first look at a service gives up after this many ms. */
@@ -223,11 +223,13 @@ export function parseServiceRecord(text) {
     pid: Number.isInteger(record.pid) ? record.pid : 0,
     version: typeof record.version === "string" ? record.version : "",
     root: typeof record.root === "string" ? record.root : "",
+    // Where the service keeps the person's user key (the path only; `userkey.js`).
+    userKey: typeof record.user_key === "string" ? record.user_key : "",
   };
 }
 
 /**
- * Reads and checks `service.json`: `{port, id, pid, version, root}` or null.
+ * Reads and checks `service.json`: `{port, id, pid, version, root, userKey}` or null.
  *
  * `read` is injected so a test can drive it without Herdr (`readTextFile`
  * otherwise).
@@ -1068,7 +1070,7 @@ export class Client {
     // Accept and override are the person's own decision: over this token the service
     // also wants the user key Settings had it write when the login password was set
     // (`userkey.js`). It is read fresh and sent in a header, never in the body.
-    const headers = needsUserKey(payload?.kind) ? await userKeyHeader() : null;
+    const headers = needsUserKey(payload?.kind) ? await userKeyHeader(this.record?.userKey || userKeyFile()) : null;
     return this.call("POST", "/api/action", { body: payload, headers });
   }
 

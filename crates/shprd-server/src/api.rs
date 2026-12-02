@@ -275,6 +275,10 @@ impl Shared {
             Some(root) => ServiceFiles::prepare(state_dir)?.with_root(root),
             None => ServiceFiles::prepare(state_dir)?,
         };
+        let files = match &paths.home {
+            Some(home) => files.with_user_key(&shprd_remote::user_key_file(home)),
+            None => files,
+        };
         // The gate is prepared before the record, so a client that finds the
         // record finds a service that can already answer it.
         let gateway = shprd_remote::Gateway::new(state_dir, Arc::new(SystemClock))

@@ -1857,7 +1857,8 @@ test("the integration pull request is the one card For you adds once every task 
 async function keyService({ password = "shprd test 2099" } = {}) {
   const http = await import("node:http");
   // The key file lives in the stub's home, which is where the mods read it, as on a real machine.
-  const keyPath = () => `${herdr.home()}/.config/shprd/user.key`;
+  const keyFile = `${herdr.home()}/.config/shprd/user.key`;
+  const keyPath = () => keyFile;
   const keyNow = () => herdr.FILES.get(keyPath()) ?? null;
   const writeKey = () => herdr.putFile(keyPath(), `k-${Date.now()}-${Math.random().toString(16).slice(2)}\n`);
   const seen = { actions: [], landed: [], passwordsInActions: 0, bodiesWithKey: 0 };
@@ -1984,7 +1985,10 @@ test("protected-path Accept, end to end: refused with no user key shows one Sett
   // Each mod's own copy of the client, as the host loads them.
   const { Client } = await import("../mods/shprd-accept/lib/client.js");
   const { Client: SettingsClient } = await import("../mods/shprd-settings/lib/client.js");
-  const discovered = { base: `http://127.0.0.1:${service.port}`, dir: "/x", record: { port: service.port, id: "f" }, token: "t-2099" };
+  // The service names its key file in service.json; here it is under its own home
+  // (SHPRD_HOME), not the desktop's, and that is the file the mods read.
+  const discovered = { base: `http://127.0.0.1:${service.port}`, dir: "/x", record: { port: service.port, id: "f", userKey: service.keyPath() }, token: "t-2099" };
+  herdr.setHome("/private/tmp/shprd-test-2099-desktop-home");
   const client = new Client(discovered, { fetch: httpFetch });
   const settingsClient = new SettingsClient(discovered, { fetch: httpFetch });
   record(true);
