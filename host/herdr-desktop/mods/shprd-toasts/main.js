@@ -29,7 +29,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, setShared, spaces, theme } from "herdr";
 
-import { attach, alive, singleFlight, POLL_WAIT } from "./lib/client.js";
+import { UNCHANGED, activeFolder, attach, alive, singleFlight, POLL_WAIT } from "./lib/client.js";
 import { canReview } from "./lib/accept.js";
 import { icon, openAccept, openTaskChat } from "./lib/panel.js";
 import { herdrSpaceOf } from "./lib/tree.js";
@@ -47,7 +47,7 @@ import {
   visible,
 } from "./lib/toasts.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { BEAT_MS, keyOf, readFeed } from "./lib/feed.js";
 
 /** The body's line height, so three lines are a known height. */
 const LINE = 18;
@@ -70,9 +70,12 @@ export default class Toasts extends View {
     this.frozen = null;
     this.since = null;
     this.shown = "";
-    this.watching = false;
     this.run();
     cx.timer.every(EXPIRE_MS, (cx) => this.expire(cx));
+    // A pass's failure is on the board, not in an event: the board is read again when
+    // the window's one reader says it moved (`lib/feed.js`, D17), not on every bump of
+    // the change file by a watcher of this copy's own.
+    cx.timer.every(BEAT_MS, (cx) => this.look(cx));
   }
 
   /**
@@ -99,8 +102,6 @@ export default class Toasts extends View {
           }
           if (next.restarted) this.forget();
           this.client = next.client;
-          // The change file is watched only once there is a client to follow.
-          this.follow();
           if (this.since === null) {
             // What happened before the window opened is the board's to tell, not
             // a toast's: the list starts at the sequence this reading is at.
@@ -116,8 +117,10 @@ export default class Toasts extends View {
             this.since = Math.max(this.since, ahead);
             const events = change.events ?? [];
             if (events.length > 0) {
-              // The events say what happened; the snapshot says in whose words.
-              this.state = await this.client.state();
+              // The events say what happened; the snapshot says in whose words. The
+              // board held is sent as `since`: one the reader already brought is a 304.
+              const answer = await this.client.state(this.state?.version ?? null);
+              if (answer !== UNCHANGED) this.state = answer;
               this.absorb(events, this.state);
               cx.notify();
             }
@@ -152,20 +155,17 @@ export default class Toasts extends View {
     this.since = null;
   }
 
-  /** Follows the service's change file, so a poll that died is woken anyway. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      // One watcher for the life of this copy: it used to be re-armed on every
-      // change, which left a new followChanges loop (and its host reads)
-      // outstanding per ledger write until the runtime's 1024-task limit.
-      await followChanges(dir, () => this.reload(cx), { stop: () => this.watching !== dir });
-    });
+  /** Reads the board again when the reader's token names one this copy does not hold. */
+  look(cx) {
+    if (!this.client || this.since === null) return;
+    const feed = readFeed();
+    const key = keyOf(this.client.folder ?? activeFolder());
+    const entry = feed?.boards?.[key] ?? null;
+    if (!entry || feed.sid !== this.client.id() || entry.v === (this.state?.version ?? null)) return;
+    const stamp = `${feed.sid}|${key}|${entry.v}`;
+    if (stamp === this.feedSeen) return;
+    this.feedSeen = stamp;
+    this.reload(cx);
   }
 
   /** Re-reads the board once, without waiting for the long poll to answer. */
@@ -180,7 +180,9 @@ export default class Toasts extends View {
       singleFlight(this, async () => {
         try {
           if (!this.client) return;
-          this.state = await this.client.state();
+          const answer = await this.client.state(this.state?.version ?? null);
+          if (answer === UNCHANGED) return;
+          this.state = answer;
           this.absorb([], this.state);
           cx.notify();
         } catch {

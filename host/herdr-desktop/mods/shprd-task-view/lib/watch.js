@@ -82,19 +82,26 @@ export async function readChange(dir, read = readTextFile) {
 /**
  * Follows the change file for as long as the copy lives.
  *
- * `onChange(change)` is called whenever the file really moved. The loop ends when
- * the copy is closed and the runtime stops its `cx` uses, which is how every
- * Herdr mod task ends; a watch that rejects (a tree too large, a folder not made
- * yet) ends the loop rather than the panel, since the timer is the floor.
+ * `onChange(change)` is called whenever the file really moved. The file's content
+ * when the loop starts is its baseline, not a change: the caller has just read
+ * whatever it shows (D21: every attach used to read the board twice). The loop ends
+ * when `io.stop()` says so, when the copy is closed and the runtime stops its `cx`
+ * uses, or when a watch rejects (a tree too large, a folder not made yet), since the
+ * timer is the floor. `io.onWatch(handle)` is given each pending watch, so whoever
+ * stops the loop can cancel the wait it is parked on rather than leave it to the
+ * folder's next change.
  */
 export async function followChanges(dir, onChange, io = {}) {
   const read = io.read ?? readTextFile;
   const watch = io.watch ?? watchFolder;
   let last = await readChange(dir, read);
-  if (last !== null) onChange(last);
+  if (io.initial && last !== null) onChange(last);
   try {
     for (;;) {
-      const paths = await watch(dir);
+      if (io.stop?.()) return;
+      const pending = watch(dir);
+      io.onWatch?.(pending);
+      const paths = await pending;
       if (io.stop?.()) return;
       if (!changeMatters(paths, dir)) continue;
       const change = await readChange(dir, read);
@@ -105,4 +112,46 @@ export async function followChanges(dir, onChange, io = {}) {
   } catch {
     return;
   }
+}
+
+/**
+ * Follows `dir`'s change file for `owner`, one loop at a time (D21).
+ *
+ * Each loop holds a token of its own, not the directory: after a round trip
+ * between spaces (A, B, A) the first A loop used to read as current again and live
+ * on beside a second one, each holding a `watchFolder` and reading on every bump.
+ * A new folder ends the old loop at once by cancelling the watch it waits on.
+ * Answers false when `dir` is already followed.
+ */
+export function followDir(owner, dir, onChange, io = {}) {
+  const current = owner.__follow ?? null;
+  if (current !== null && current.dir === dir) return false;
+  current?.cancel();
+  const token = {
+    dir,
+    pending: null,
+    cancel() {
+      try {
+        this.pending?.cancel?.();
+      } catch {
+        // A watch that already settled has nothing to cancel.
+      }
+    },
+  };
+  owner.__follow = token;
+  const loop = followChanges(dir, onChange, {
+    ...io,
+    stop: () => owner.__follow !== token,
+    onWatch: (pending) => {
+      token.pending = pending;
+    },
+  });
+  return io.spawn ? io.spawn(() => loop) : loop;
+}
+
+/** Ends `owner`'s change-file loop, if it has one. */
+export function stopFollowing(owner) {
+  const current = owner.__follow ?? null;
+  owner.__follow = null;
+  current?.cancel();
 }

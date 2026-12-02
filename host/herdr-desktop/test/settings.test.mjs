@@ -716,14 +716,16 @@ test("opening the window again keeps the one copy that is up", async () => {
   assert.equal(herdr.OVERLAYS.length, 2);
 });
 
-test("a window that stopped saying it is open is believed for twenty seconds only", () => {
+test("a window that stopped saying it is open is believed for a few minutes only", () => {
   herdr.reset();
   const id = openSettings();
   assert.equal(settingsWindow().id, id);
   // The record the dialog renews on every read is stamped: one older than half a
   // minute is a window that went away without saying so, and it does not shut the
   // settings out of the rest of the app's run.
-  herdr.setShared("shprd.settings.window", { id: "overlay-9", at: Date.now() - 21_000 });
+  // It is renewed once a minute (each renewal repaints every mod, D45), so it is
+  // believed for two and a half.
+  herdr.setShared("shprd.settings.window", { id: "overlay-9", at: Date.now() - 151_000 });
   assert.equal(settingsWindow(), null);
   openSettings();
   assert.equal(herdr.OVERLAYS.length, 2);
@@ -824,7 +826,7 @@ test("a window whose service is down still renews its place", async () => {
   // stacked a second window.
   const { view } = await settled();
   assert.equal(settingsWindow().id, "ov-1");
-  herdr.setShared("shprd.settings.window", { id: "ov-1", at: Date.now() - 9_000 });
+  herdr.setShared("shprd.settings.window", { id: "ov-1", at: Date.now() - 61_000 });
   await view.refresh();
   assert.ok(Date.now() - settingsWindow().at < 1_000, "the failed read renewed it anyway");
 

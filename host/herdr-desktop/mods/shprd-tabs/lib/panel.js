@@ -386,15 +386,17 @@ export const SETTINGS_WINDOW = "shprd.settings.window";
 /**
  * How long a window's word that it is open is believed, in ms.
  *
- * A live window renews it on its reads of the service (every ten seconds), so it
- * is never doubted; a copy that went away without saying so — the app was
- * killed, an overlay was closed by something that never told it — is forgotten
- * within twenty seconds instead of shutting the settings out for the app's run.
+ * A live window renews it on its reads of the service, so it is never doubted; a
+ * copy that went away without saying so — the app was killed, an overlay was
+ * closed by something that never told it — is forgotten within a few minutes
+ * instead of shutting the settings out for the app's run. The record is shared,
+ * so every renewal repaints every mod: it is renewed once a minute, not on each of
+ * the window's ten-second reads (D45).
  */
-const ALIVE_MS = 20_000;
+const ALIVE_MS = 150_000;
 
 /** How stale the record may be before a read of the service renews it. */
-const RENEW_MS = 8_000;
+const RENEW_MS = 60_000;
 
 /** The settings window that is on screen, as `{ id, page, at }`, or null. */
 export function settingsWindow() {
