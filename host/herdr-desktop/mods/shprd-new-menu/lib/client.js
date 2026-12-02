@@ -58,7 +58,7 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
-import { needsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
+import { needsUserKey, settingNeedsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
 
 /** The first look at a service gives up after this many ms. */
@@ -1178,11 +1178,25 @@ export class Client {
   }
 
   /** `PUT /api/settings`: write one key, and answer the settings as they now are. */
-  putSetting(key, value, forRepo = null) {
+  async putSetting(key, value, forRepo = null) {
     const body = { key };
     if (value !== null && value !== undefined) body.value = value;
     if (forRepo) body.for_repo = forRepo;
-    return this.call("PUT", "/api/settings", { body });
+    // The merge mode and a role's permission are the person's own decision: over
+    // the token the service also wants the user key (`userkey.js`).
+    const headers = settingNeedsUserKey(key) ? await this.userKeyHeader() : null;
+    return this.call("PUT", "/api/settings", { body, headers });
+  }
+
+  /** The user key as a header, read fresh, or null with none. */
+  userKeyHeader() {
+    return userKeyHeader(this.record?.userKey || userKeyFile());
+  }
+
+  /** `POST /api/tunnels/start`: over the token a public tunnel carries the user key. */
+  async startTunnel(provider) {
+    const headers = await this.userKeyHeader();
+    return this.call("POST", "/api/tunnels/start", { body: { provider }, headers });
   }
 
   /**

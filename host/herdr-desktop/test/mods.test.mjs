@@ -1965,8 +1965,9 @@ async function settingsView(client) {
   view.focusPassword = false;
   const box = () => {
     let v = "";
-    return { value: () => v, set_value: (x) => (v = x) };
+    return { value: () => v, set_value: (x) => (v = x), set_masked() {} };
   };
+  view.canMask = true;
   view.pwBoxes = new Map(["unlock", "current", "next", "again"].map((n) => [n, box()]));
   await view.readRemote();
   return view;

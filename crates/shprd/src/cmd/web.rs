@@ -36,7 +36,7 @@ pub fn run(cmd: &WebCommand, home: Option<&Path>, json: bool) -> Result<(), CliE
         WebCommand::Password { cmd } => password(cmd, &dir, &resolve_home(home)?, json),
         WebCommand::Token { cmd } => token(cmd, &dir, json),
         WebCommand::Sessions(args) => sessions(args, &dir, json),
-        WebCommand::Up(args) => super::web_tunnel::up(args, &dir, json),
+        WebCommand::Up(args) => super::web_tunnel::up(args, &dir, &resolve_home(home)?, json),
         WebCommand::Down => super::web_tunnel::down(&dir, json),
         WebCommand::Status(args) => super::web_tunnel::status(args, &dir, json),
     }

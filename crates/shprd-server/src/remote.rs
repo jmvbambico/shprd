@@ -426,10 +426,19 @@ pub(crate) async fn password_write(
     } else {
         "set"
     };
-    let body = format!(
-        "The login password was {what} from the desktop (the local token door), at {}",
-        clock_text(std::time::SystemTime::now())
+    notify(
+        &state,
+        format!(
+            "The login password was {what} from the desktop (the local token door), at {}",
+            clock_text(std::time::SystemTime::now())
+        ),
     );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Posts a notice on the board (a run-wide escalation with no default action).
+/// It never carries a password, a key or an address.
+pub(crate) fn notify(state: &AppState, body: String) {
     match crate::ledger::commit(
         &state.repo,
         &state.actor,
@@ -440,14 +449,13 @@ pub(crate) async fn password_write(
         },
     ) {
         Ok(event) => state.hub.publish(event.seq),
-        Err(err) => tracing::warn!(%err, "could not post the login password notice"),
+        Err(err) => tracing::warn!(%err, "could not post a notice"),
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// `YYYY-MM-DD HH:MM UTC` for `time`, with no calendar crate: civil date from days
 /// since the epoch (Howard Hinnant's algorithm).
-fn clock_text(time: std::time::SystemTime) -> String {
+pub(crate) fn clock_text(time: std::time::SystemTime) -> String {
     let secs = time
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

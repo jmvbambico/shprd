@@ -35,7 +35,7 @@ mod error;
 mod fsutil;
 
 pub use error::{PasswordRefusal, RemoteError};
-pub use fsutil::secret_eq;
+pub use fsutil::{secret_eq, write_private_atomic};
 pub use gate::{Door, GateError, GateRequest, Gateway, LoginOutcome};
 pub use hosts::AllowedHosts;
 pub use limits::{RateLimiter, Retry, StormSignal};

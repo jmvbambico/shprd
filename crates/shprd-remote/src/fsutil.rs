@@ -38,7 +38,7 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<(), RemoteError> {
 /// A reader either sees the old file or the new one, never a half-written
 /// one — which matters for `sessions.json`, read by a running service while
 /// the CLI revokes a session in another process.
-pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), RemoteError> {
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), RemoteError> {
     if let Some(parent) = path.parent() {
         create_private_dir(parent)?;
     }

@@ -94,6 +94,7 @@ pub(crate) async fn list(
 pub(crate) async fn start(
     State(state): State<AppState>,
     Extension(door): Extension<Door>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<TunnelStatusDto>, ApiReject> {
     state.remote.require_fresh(&door).map_err(reject)?;
@@ -119,6 +120,14 @@ pub(crate) async fn start(
     if let Some(stable) = body.stable {
         options.stable = stable;
     }
+    // A tunnel on the public internet opened over the bearer token carries the
+    // person's proof, as Accept does: a process holding only the token must not
+    // be able to put this machine on a public address (NS8). A session already
+    // proved itself through the fresh rule above.
+    let from_token = matches!(door, Door::Token);
+    if from_token && provider.public_internet() {
+        crate::remote::require_person(&state, &headers).await?;
+    }
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, state.port));
     let file = state
         .tunnels
@@ -132,6 +141,16 @@ pub(crate) async fn start(
         .await
         .map_err(tunnel_reject)?;
     Resume::remember(&state.state_dir, provider, &options);
+    if from_token {
+        crate::remote::notify(
+            &state,
+            format!(
+                "A {} tunnel was started from the desktop (the local token door), at {}",
+                provider.word(),
+                crate::remote::clock_text(std::time::SystemTime::now())
+            ),
+        );
+    }
     let tailnet_user = None;
     Ok(Json(dto(&state, file, false, tailnet_user)))
 }
@@ -164,10 +183,13 @@ impl Resume {
             cloudflared_name: options.cloudflared_name.clone(),
             cloudflared_host: options.cloudflared_host.clone(),
         };
+        // Private and whole: a reader never sees half a file, and the file says
+        // which provider this machine opens to the internet (NS32).
         let written = serde_json::to_vec(&this)
             .map_err(|err| err.to_string())
             .and_then(|bytes| {
-                std::fs::write(Self::path(state_dir), bytes).map_err(|err| err.to_string())
+                shprd_remote::write_private_atomic(&Self::path(state_dir), &bytes)
+                    .map_err(|err| err.to_string())
             });
         if let Err(why) = written {
             tracing::warn!(%why, "could not record that the tunnel was on");
@@ -183,13 +205,60 @@ impl Resume {
     }
 }
 
-/// Starts the tunnel again when the last service had one up and nobody stopped
-/// it. A failure is recorded in `web.json` by the manager, as for any start.
+/// The file the self-update helper writes (a unix time in seconds) just before
+/// it stops the service to replace its binary, and removes once the new one
+/// answers. It is the one reason a tunnel may come back unasked.
+const RESTARTING: &str = "restarting";
+
+/// How old the restart mark may be for a tunnel to come back after it.
+const RESTART_MARK_MAX_AGE_SECS: u64 = 180;
+
+/// Whether the self-update helper is restarting the service right now.
+fn restarting(state_dir: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(state_dir.join(RESTARTING)) else {
+        return false;
+    };
+    let Ok(at) = text.trim().parse::<u64>() else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(at) <= RESTART_MARK_MAX_AGE_SECS
+}
+
+/// What the service does with the resume file as it stops: a tunnel that is
+/// still up comes back only after the self-update's restart; a clean stop on
+/// any other day, or a tunnel that already ended, forgets it (NS7), so no start
+/// opens a public tunnel nobody asked for.
+pub(crate) fn settle_on_shutdown(state: &AppState) {
+    if !state.tunnels.file().on || !restarting(&state.state_dir) {
+        Resume::forget(&state.state_dir);
+    }
+}
+
+/// How many times a resume tries, and how long it waits between tries.
+const RESUME_TRIES: u32 = 3;
+const RESUME_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Starts the tunnel again when the last service had one up and was replaced by
+/// the self-update's restart. Any other start forgets the file and opens nothing.
+/// A failed start is tried again a few times; a failure is recorded in `web.json`
+/// by the manager, as for any start. A tunnel that comes back says so on the
+/// board (without its address: the log never holds one), because a quick tunnel
+/// returns on a new one.
 pub(crate) async fn resume(state: &AppState) {
     let Some(was) = Resume::read(&state.state_dir) else {
         return;
     };
+    if !restarting(&state.state_dir) {
+        tracing::info!("not putting the tunnel back: this start is not a self-update's restart");
+        Resume::forget(&state.state_dir);
+        return;
+    }
     let Some(provider) = Provider::parse(&was.provider) else {
+        Resume::forget(&state.state_dir);
         return;
     };
     let options = shprd_remote::tunnel::Options {
@@ -198,14 +267,46 @@ pub(crate) async fn resume(state: &AppState) {
         cloudflared_host: was.cloudflared_host,
     };
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, state.port));
-    match state
-        .tunnels
-        .start(StartRequest { provider, options }, local)
-        .await
-    {
-        Ok(_) => tracing::info!("the tunnel was started again after the restart"),
-        Err(err) => tracing::warn!(%err, "the tunnel could not be started again"),
+    for attempt in 1..=RESUME_TRIES {
+        match state
+            .tunnels
+            .start(
+                StartRequest {
+                    provider,
+                    options: options.clone(),
+                },
+                local,
+            )
+            .await
+        {
+            Ok(_) => {
+                tracing::info!("the tunnel was started again after the restart");
+                notify_resumed(state, provider);
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(%err, attempt, "the tunnel could not be started again");
+                if attempt < RESUME_TRIES {
+                    tokio::time::sleep(RESUME_PAUSE).await;
+                }
+            }
+        }
     }
+    // Out of tries: it is not remembered any longer, so it does not come back
+    // on some later start nobody expects.
+    Resume::forget(&state.state_dir);
+}
+
+/// Tells the person on the board that the tunnel is up again, so a new link
+/// (a quick tunnel's) is looked for in Settings.
+fn notify_resumed(state: &AppState, provider: Provider) {
+    crate::remote::notify(
+        state,
+        format!(
+            "The {} tunnel was started again after shprd restarted. Its link may have changed: open Settings > Remote to read it.",
+            provider.word()
+        ),
+    );
 }
 
 /// `POST /api/tunnels/stop`: stop the tunnel. Stopping when none is up is fine.

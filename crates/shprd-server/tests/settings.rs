@@ -112,7 +112,47 @@ impl Fixture {
 
     /// `PUT /api/settings` with one body.
     async fn put(&self, body: Value) -> (StatusCode, Value) {
-        self.send(Method::PUT, "/api/settings", Some(body)).await
+        self.put_as(body, true).await
+    }
+
+    /// `PUT /api/settings`, as the desktop sends it: with the person's user key
+    /// when `with_key`, which the merge mode and a role's permission need (NS2).
+    async fn put_as(&self, body: Value, with_key: bool) -> (StatusCode, Value) {
+        let key_file = shprd_remote::user_key_file(self.home.path());
+        if with_key && !key_file.exists() {
+            let (status, reply) = self
+                .send(
+                    Method::POST,
+                    "/api/password",
+                    Some(json!({"password": "a long enough password"})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "the fixture's password: {reply}");
+        }
+        let mut request = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header(header::CONTENT_TYPE, "application/json");
+        if with_key && let Ok(key) = fs::read_to_string(&key_file) {
+            request = request.header("x-shprd-user-key", key.trim());
+        }
+        let response = self
+            .app
+            .router()
+            .oneshot(request.body(Body::from(body.to_string())).expect("the request"))
+            .await
+            .expect("an answer");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.expect("body").to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("the body is JSON")
+        };
+        (status, body)
     }
 
     /// The person's settings file.
@@ -654,4 +694,29 @@ async fn every_harness_is_accepted_in_every_slot() {
         "harness x role x position: {accepted} writes accepted, {cross_vendor} refused as cross-vendor"
     );
     assert!(accepted > 40, "{accepted}");
+}
+
+/// NS2: over the token door the merge mode and a role's permission need the
+/// person's proof, so an agent holding only the token cannot skip Accept.
+#[tokio::test]
+async fn the_merge_mode_and_a_role_permission_need_the_user_key() {
+    let fixture = Fixture::new();
+    for body in [
+        json!({"key": "tasks.merge", "value": "auto"}),
+        json!({"key": "roles.worker.perm", "value": "auto"}),
+    ] {
+        let (status, reply) = fixture.put_as(body.clone(), false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {reply}");
+    }
+    assert!(!fixture.settings_file().exists(), "nothing was written");
+    // A setting that is not the person's own decision still goes through.
+    let (status, reply) = fixture
+        .put_as(json!({"key": "roles.worker.title", "value": "Builder"}), false)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // With the key the merge mode is written.
+    let (status, reply) = fixture
+        .put(json!({"key": "tasks.merge", "value": "auto"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
 }
