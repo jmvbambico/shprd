@@ -527,6 +527,26 @@ fn record_landing(
             )
         });
         if !known {
+            // The pull request exists because the task branch was pushed:
+            // record that remote branch so the janitor can delete it once the
+            // pull request merges (it was never recorded, and piled up).
+            let live = RunState::fold(events).ok().is_some_and(|state| {
+                matches!(
+                    state
+                        .resources
+                        .get(&(ResourceKind::RemoteBranch, pr.head.clone()))
+                        .map(|record| record.status),
+                    Some(shprd_core::state::ResourceStatus::Live)
+                )
+            });
+            if !live {
+                ctx.commit(EventKind::Resource {
+                    action: ResourceAction::Created,
+                    kind: ResourceKind::RemoteBranch,
+                    name: pr.head.clone(),
+                    task: Some(task_id.to_string()),
+                })?;
+            }
             let event = ctx.commit(EventKind::TaskPrOpened {
                 task: task_id.to_string(),
                 number: pr.number,

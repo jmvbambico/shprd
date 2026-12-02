@@ -3372,6 +3372,23 @@ impl Worker {
             let already =
                 known.is_some_and(|known| known.number == found.number && known.head == found.head);
             if !already {
+                // The pushed task branch is recorded so the janitor can delete
+                // it from `origin` once this pull request merges.
+                let live = matches!(
+                    state
+                        .resources
+                        .get(&(ResourceKind::RemoteBranch, found.head.clone()))
+                        .map(|record| record.status),
+                    Some(shprd_core::state::ResourceStatus::Live)
+                );
+                if !live {
+                    self.commit(EventKind::Resource {
+                        action: ResourceAction::Created,
+                        kind: ResourceKind::RemoteBranch,
+                        name: found.head.clone(),
+                        task: Some(task.to_string()),
+                    })?;
+                }
                 let event = self.commit(EventKind::TaskPrOpened {
                     task: task.to_string(),
                     number: found.number,
