@@ -320,10 +320,7 @@ pub fn stuck_reviews(
         else {
             continue;
         };
-        let Some(asked_at) = events
-            .iter()
-            .find(|event| event.seq == request.seq)
-            .map(|event| event.at_ms)
+        let Some(asked_at) = crate::event::by_seq(events, request.seq).map(|event| event.at_ms)
         else {
             continue;
         };
@@ -461,28 +458,44 @@ pub fn parse_report(bytes: &[u8], path: &Path) -> Result<ReviewReport, FindingsE
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Shape {
-        Bare(Vec<Finding>),
+        Bare(Vec<StrictFinding>),
         Report(StrictReport),
     }
     // The object form must carry `findings`: `{}` is a reviewer that wrote
     // nothing, not one that found nothing.
     #[derive(Deserialize)]
     struct StrictReport {
-        findings: Vec<Finding>,
+        findings: Vec<StrictFinding>,
         #[serde(default)]
         decisions: Vec<Decision>,
     }
+    // The file is the reviewer's, so a field it misspells is refused rather
+    // than dropped; [`Finding`] itself is lenient because the log holds it.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictFinding {
+        severity: crate::event::Severity,
+        title: String,
+        location: Option<String>,
+        detail: String,
+    }
+    let finding = |strict: StrictFinding| Finding {
+        severity: strict.severity,
+        title: strict.title,
+        location: strict.location,
+        detail: strict.detail,
+    };
     let shape: Shape = serde_json::from_slice(bytes).map_err(|source| FindingsError::Parse {
         path: path.to_path_buf(),
         source,
     })?;
     Ok(match shape {
         Shape::Bare(findings) => ReviewReport {
-            findings,
+            findings: findings.into_iter().map(finding).collect(),
             decisions: Vec::new(),
         },
         Shape::Report(report) => ReviewReport {
-            findings: report.findings,
+            findings: report.findings.into_iter().map(finding).collect(),
             decisions: report.decisions,
         },
     })
@@ -806,6 +819,22 @@ mod tests {
                 .expect("an extra key still parses")
                 .findings
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_finding_in_the_reviewers_file_refuses_an_unknown_field() {
+        let path = std::path::Path::new("findings.json");
+        let finding = r#"{"severity":"minor","title":"t","location":null,"detail":"d","extra":1}"#;
+        assert!(parse_report(format!("[{finding}]").as_bytes(), path).is_err());
+        assert!(parse_report(format!(r#"{{"findings":[{finding}]}}"#).as_bytes(), path).is_err());
+        let clean = r#"[{"severity":"minor","title":"t","location":null,"detail":"d"}]"#;
+        assert_eq!(
+            parse_report(clean.as_bytes(), path)
+                .expect("a clean finding reads")
+                .findings
+                .len(),
+            1
         );
     }
 
