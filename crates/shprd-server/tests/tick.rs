@@ -1777,6 +1777,7 @@ impl FallbackSource for ScriptedFallback {
         shprd_watch::fallback::SignIns {
             signed_in: self.signed_in.clone(),
             unverified: BTreeSet::new(),
+            signed_out: BTreeSet::new(),
         }
     }
 
