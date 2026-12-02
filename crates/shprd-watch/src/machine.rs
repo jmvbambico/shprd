@@ -445,7 +445,7 @@ impl Watch {
     /// said nothing for too long, then silence. An exit hands the attempt on
     /// without drying anything; every other verdict dries the agent except the
     /// idle ceiling, which escalates: a stopped agent proves nothing about its
-    /// program, so nothing is marked dry on its account. While already dry only
+    /// program, so nothing is marked dry on its account. While already dry only an exit and
     /// the canary is considered, and while escalated nothing is.
     ///
     /// The screen pattern is the fallback, not a peer of the others: a harness
@@ -453,6 +453,12 @@ impl Watch {
     /// the screen decides only for a stopped agent, from the bottom lines of
     /// its pane. Anything else lets a file the agent reads dry its program.
     pub fn step(&mut self, i: &Inputs, p: &Policy) -> Vec<Action> {
+        // A worker that exited is handed on even while its program is dry: the
+        // exit is checked before the canary wait, or a dead worker would sit
+        // there until the retry time.
+        if matches!(self.health, Health::Dry { .. }) && i.process_exited {
+            return self.on_exit(i.now_ms, p);
+        }
         if let Health::Dry {
             retry_at_ms,
             canary_sent,
@@ -1246,6 +1252,19 @@ mod tests {
     /// Drive `w` into a dry verdict through a screen pattern.
     fn go_dry(w: &mut Watch, p: &Policy) {
         w.step(&dry_screen(NOW), p);
+    }
+
+    #[test]
+    fn a_worker_that_exits_while_dry_is_handed_on() {
+        let p = Policy::default();
+        let mut w = Watch::new();
+        go_dry(&mut w, &p);
+        let mut exited = inputs(NOW + 1_000);
+        exited.process_exited = true;
+        assert!(matches!(
+            w.step(&exited, &p).as_slice(),
+            [Action::HandOff { dry: false, .. }]
+        ));
     }
 
     #[test]

@@ -120,14 +120,16 @@ pub enum AppendError {
 
 /// A log read up to its last complete line, and folded.
 ///
-/// Cloning one is cheap: the events and the state are shared. The fold is
-/// all-or-nothing, as [`RunState::fold`] is: once the rules refuse an event,
-/// [`Snapshot::state`] answers that refusal for this log from then on.
+/// Cloning one is cheap: the events and the state are shared. An event the
+/// rules refuse at replay (a build with other rules wrote it) is skipped and
+/// listed in [`Snapshot::skipped`]; the events after it still fold, so one
+/// such event does not make every later read fail. A refused event changes
+/// nothing in the state ([`RunState::apply`] checks before it mutates).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     events: Arc<Vec<Event>>,
     state: Arc<RunState>,
-    refused: Option<RuleError>,
+    skipped: Vec<(u64, RuleError)>,
     truncated_tail: bool,
 }
 
@@ -137,12 +139,17 @@ impl Snapshot {
         &self.events
     }
 
-    /// The folded state, or the rule that refused an event of the log.
+    /// The folded state. Events the rules refused at replay are left out of it
+    /// (see [`Snapshot::skipped`]); the error arm is kept for callers and is
+    /// never produced.
     pub fn state(&self) -> Result<&Arc<RunState>, RuleError> {
-        match &self.refused {
-            None => Ok(&self.state),
-            Some(refused) => Err(refused.clone()),
-        }
+        Ok(&self.state)
+    }
+
+    /// The `seq` and refusal of every event the fold skipped because the
+    /// rules refuse it, in log order.
+    pub fn skipped(&self) -> &[(u64, RuleError)] {
+        &self.skipped
     }
 
     /// True when the file ended mid-line (see [`ReadOutcome::truncated_tail`]).
@@ -730,10 +737,11 @@ fn catch_up(cached: &mut Cached, file: &File, path: &Path) -> Result<Snapshot, L
         let events = Arc::make_mut(&mut snapshot.events);
         events.reserve(parsed.len());
         for event in parsed {
-            if snapshot.refused.is_none()
-                && let Err(refused) = state.apply(&event)
-            {
-                snapshot.refused = Some(refused);
+            if let Err(refused) = state.apply(&event) {
+                // Nothing was changed by the refused event; its place in the
+                // sequence is still taken.
+                state.last_seq = event.seq;
+                snapshot.skipped.push((event.seq, refused));
             }
             events.push(event);
         }
@@ -803,6 +811,16 @@ fn parse_line(text: &[u8], line: usize) -> Result<Event, LogError> {
         Ok(event) => Ok(event),
         Err(source) => match serde_json::from_slice::<Envelope>(text) {
             Ok(envelope) if !crate::event::is_known_kind(&envelope.kind) => Ok(Event {
+                seq: envelope.seq,
+                at_ms: envelope.at_ms,
+                actor: envelope.actor,
+                kind: EventKind::Unknown {
+                    name: envelope.kind,
+                },
+            }),
+            // A known kind carrying a value this build does not know (a new
+            // enum case in a field) is a newer build's event as well.
+            Ok(envelope) if source.to_string().contains("unknown variant") => Ok(Event {
                 seq: envelope.seq,
                 at_ms: envelope.at_ms,
                 actor: envelope.actor,
@@ -1341,17 +1359,63 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_does_not_fold_says_so_on_every_load() {
+    fn a_refused_event_is_skipped_and_later_reads_still_fold() {
         let dir = tempdir();
         let mut log = open_log(dir.path());
         append(&mut log, started());
         append(&mut log, started());
         let first = load(log.path());
-        assert!(matches!(first.state(), Err(RuleError::RunAlreadyStarted)));
-        append(&mut log, finished());
+        assert!(first.state().is_ok());
+        assert!(matches!(
+            first.skipped(),
+            [(2, RuleError::RunAlreadyStarted)]
+        ));
+        append(&mut log, task_added("T1"));
         let second = load(log.path());
         assert_eq!(second.events().len(), 3, "the events still read");
-        assert!(matches!(second.state(), Err(RuleError::RunAlreadyStarted)));
+        assert!(folded(&second).tasks.contains_key("T1"));
+        assert_eq!(folded(&second).last_seq, 3);
+        assert_eq!(second.skipped().len(), 1);
+    }
+
+    #[test]
+    fn a_new_enum_value_inside_a_known_kind_is_skipped_not_corrupt() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, task_added("T1"));
+        let reported = Event {
+            seq: 3,
+            at_ms: 4_070_908_800_000,
+            actor: Actor::Engine,
+            kind: reported(),
+        };
+        let line = line_of(&reported);
+        let mut value: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(err) => panic!("parse: {err}"),
+        };
+        value["status"] = serde_json::json!("from_a_newer_build");
+        let mut text = match std::fs::read_to_string(log.path()) {
+            Ok(text) => text,
+            Err(err) => panic!("read failed: {err}"),
+        };
+        text.push_str(&format!("{value}\n"));
+        write_raw(log.path(), &text);
+        let snapshot = load(log.path());
+        assert_eq!(snapshot.events().len(), 3);
+        assert!(matches!(
+            snapshot.events()[2].kind,
+            EventKind::Unknown { .. }
+        ));
+        // A body that is simply broken stays corrupt.
+        value["status"] = serde_json::json!(5);
+        text.push_str(&format!("{value}\n"));
+        write_raw(log.path(), &text);
+        assert!(matches!(
+            EventLog::load(log.path()),
+            Err(LogError::Corrupt { .. })
+        ));
     }
 
     #[test]

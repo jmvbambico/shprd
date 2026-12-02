@@ -3,4 +3,4 @@
 /**
  * The word on a task's review button (`TaskDto::row_action`).
  */
-export type RowActionDto = "accept" | "review";
+export type RowActionDto = "accept" | "review" | "unknown";

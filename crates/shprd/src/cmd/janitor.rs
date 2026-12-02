@@ -94,6 +94,10 @@ pub fn plan_verb(
                     }
                 }
             }
+            // A deliberate keep is a note, not a failure.
+            Err(err) if outcome.kept => {
+                eprintln!("kept: {}: {err}", outcome.action.describe());
+            }
             Err(err) => {
                 failures = failures.saturating_add(1);
                 eprintln!("error: {}: {err}", outcome.action.describe());

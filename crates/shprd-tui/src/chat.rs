@@ -150,6 +150,13 @@ pub struct ChatState {
     /// The ask a `!` line was started against, fixed when the `!` was typed.
     bang_ask: Option<String>,
     wrapped: RefCell<Option<(WrapKey, Vec<Line<'static>>)>>,
+    /// How many of the newest messages are wrapped: [`HISTORY_CAP`], grown by
+    /// every older page the person scrolls up to, so a page that was fetched
+    /// is a page that shows.
+    window: usize,
+    /// Bumped by every page applied, so the wrap cache cannot keep lines that
+    /// were built from other content of the same length.
+    revision: u64,
 }
 
 /// What the wrapped conversation was built from; equal keys mean equal lines.
@@ -161,6 +168,8 @@ struct WrapKey {
     notice: Option<String>,
     note: Option<String>,
     loaded: bool,
+    window: usize,
+    revision: u64,
 }
 
 impl Default for ChatState {
@@ -188,6 +197,8 @@ impl Default for ChatState {
             last_sent: None,
             bang_ask: None,
             wrapped: RefCell::new(None),
+            window: HISTORY_CAP,
+            revision: 0,
         }
     }
 }
@@ -284,6 +295,7 @@ impl ChatState {
                     return;
                 }
                 self.in_flight = false;
+                self.revision = self.revision.wrapping_add(1);
                 self.error = None;
                 self.program = page.program.clone().or(self.program.take());
                 self.note = page.note.clone();
@@ -291,11 +303,13 @@ impl ChatState {
                 match kind {
                     PageKind::Older => {
                         let mut merged = page.messages;
+                        self.window = self.window.saturating_add(merged.len());
                         merged.append(&mut self.messages);
                         self.messages = merged;
                         self.older = page.older;
                     }
                     PageKind::Newest => {
+                        self.window = HISTORY_CAP;
                         self.messages = page.messages;
                         self.older = page.older;
                         self.cursor = page.cursor;
@@ -485,6 +499,8 @@ impl ChatState {
             notice: self.notice.clone(),
             note: self.note.clone(),
             loaded: self.loaded,
+            window: self.window,
+            revision: self.revision,
         };
         if let Some((cached, lines)) = &*self.wrapped.borrow()
             && *cached == key
@@ -516,7 +532,7 @@ impl ChatState {
             )));
         }
         // Only the newest messages are wrapped: a long history costs no more.
-        let from = self.messages.len().saturating_sub(HISTORY_CAP);
+        let from = self.messages.len().saturating_sub(self.window);
         for message in &self.messages[from..] {
             let (label, color) = if message.role == "user" {
                 ("you   ", Color::LightCyan)
@@ -1007,6 +1023,35 @@ mod tests {
         assert_eq!(state.messages[1].text, "late");
         assert!(state.older.is_none());
         assert_eq!(state.cursor, "c9", "an older page leaves the cursor alone");
+    }
+
+    #[test]
+    fn an_older_page_past_the_cap_is_wrapped_and_shown() {
+        let many: Vec<_> = (0..HISTORY_CAP)
+            .map(|n| msg("user", &format!("late {n}")))
+            .collect();
+        let mut newest = page(COORDINATOR, many, "c9");
+        newest.older = Some("o1".to_owned());
+        let mut state = ChatState::default();
+        state.due(0).unwrap();
+        state.apply(ChatEvent::Page {
+            kind: PageKind::Newest,
+            page: Box::new(newest),
+            generation: 0,
+        });
+        let before = state.lines(60);
+        assert!(!before.iter().any(|l| l.to_string().contains("earliest")));
+        let early = page(COORDINATOR, vec![msg("user", "earliest")], "ignored");
+        state.apply(ChatEvent::Page {
+            kind: PageKind::Older,
+            page: Box::new(early),
+            generation: 0,
+        });
+        let after = state.lines(60);
+        assert!(
+            after.iter().any(|l| l.to_string().contains("earliest")),
+            "a fetched older page must show"
+        );
     }
 
     #[test]

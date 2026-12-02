@@ -875,6 +875,11 @@ fn a_worktree_with_a_tracked_edit_is_kept_unless_the_task_landed_with_a_merge() 
         outcomes[1].result.is_err(),
         "its branch stays: {outcomes:?}"
     );
+    assert!(
+        outcomes[0].kept && outcomes[1].kept,
+        "a deliberate keep is not a failure: {outcomes:?}"
+    );
+    assert!(!outcomes[2].kept, "{outcomes:?}");
     assert!(outcomes[2].result.is_ok(), "{outcomes:?}");
     assert!(kept.path.join("tracked.txt").exists());
     assert!(!spent.path.exists());
@@ -931,4 +936,69 @@ fn a_folder_git_cannot_inspect_is_kept_missing_unreadable_or_dangling_gitfile() 
         assert!(past.join("notes.txt").exists(), "{how}: past kept");
         assert!(current.join("notes.txt").exists(), "{how}: current kept");
     }
+}
+
+/// Pushes one ledger event onto `events`.
+fn push_resource(
+    events: &[Event],
+    action: ResourceAction,
+    kind: ResourceKind,
+    name: &str,
+) -> Vec<Event> {
+    let mut all = events.to_vec();
+    let seq = all.len() as u64 + 1;
+    let at_ms = all.last().map(|event| event.at_ms).unwrap_or(0);
+    all.push(event(
+        seq,
+        at_ms,
+        EventKind::Resource {
+            action,
+            kind,
+            name: name.to_string(),
+            task: Some("T1".to_string()),
+        },
+    ));
+    all
+}
+
+#[test]
+fn an_archived_branch_is_deleted_once_its_worktree_is_gone() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let wt = repo.path.join("wt-gone");
+    let events = integrated_run("r1", "T1", "shprd/r1/T1", &wt, 1_000);
+    // First pass: the archive is done and the worktree was kept.
+    let archived = push_resource(
+        &events,
+        ResourceAction::Archived,
+        ResourceKind::Branch,
+        "shprd/r1/T1",
+    );
+    let held = janitor::plan(&fold(&archived), &archived, &layout, 2_000, DAYS);
+    assert!(
+        !held
+            .iter()
+            .any(|a| matches!(a, Action::DeleteBranch { .. } | Action::ArchiveRef { .. })),
+        "a live worktree still holds the branch: {held:?}"
+    );
+    // The worktree is gone: only the deletion is planned, no second archive.
+    let gone = push_resource(
+        &archived,
+        ResourceAction::Removed,
+        ResourceKind::Worktree,
+        &wt.display().to_string(),
+    );
+    let actions = janitor::plan(&fold(&gone), &gone, &layout, 2_000, DAYS);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::DeleteBranch { branch, .. } if branch == "shprd/r1/T1")),
+        "{actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::ArchiveRef { .. })),
+        "{actions:?}"
+    );
 }

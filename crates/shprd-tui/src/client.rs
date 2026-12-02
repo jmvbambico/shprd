@@ -60,6 +60,9 @@ pub struct Client {
     token: String,
     repo: Option<String>,
     agent: ureq::Agent,
+    /// The service's version from the handshake, to tell an older client
+    /// from an answer that is simply broken.
+    version: String,
 }
 
 impl Client {
@@ -76,7 +79,7 @@ impl Client {
             .build()
             .into();
         let base = format!("http://127.0.0.1:{}", record.port);
-        let health: HealthDto = get_json(&agent, &format!("{base}/api/health"), None)?;
+        let health: HealthDto = get_json(&agent, &format!("{base}/api/health"), None, None)?;
         if health.id.as_deref() != Some(record.id.as_str()) {
             return Err(ClientError::WrongService);
         }
@@ -93,6 +96,7 @@ impl Client {
             token,
             repo,
             agent,
+            version: health.version,
         })
     }
 
@@ -111,7 +115,12 @@ impl Client {
 
     /// `GET /api/health`.
     pub fn health(&self) -> Result<HealthDto, ClientError> {
-        get_json(&self.agent, &format!("{}/api/health", self.base), None)
+        get_json(
+            &self.agent,
+            &format!("{}/api/health", self.base),
+            None,
+            Some(&self.version),
+        )
     }
 
     /// `GET /api/state`: the whole board.
@@ -121,7 +130,7 @@ impl Client {
             url.push_str("?repo=");
             url.push_str(&encode(repo));
         }
-        get_json(&self.agent, &url, Some(&self.token))
+        get_json(&self.agent, &url, Some(&self.token), Some(&self.version))
     }
 
     /// `GET /api/tasks/{id}/changes`: what a task changed, protected paths included.
@@ -131,7 +140,7 @@ impl Client {
             url.push_str("?repo=");
             url.push_str(&encode(repo));
         }
-        get_json(&self.agent, &url, Some(&self.token))
+        get_json(&self.agent, &url, Some(&self.token), Some(&self.version))
     }
 }
 
@@ -153,7 +162,7 @@ impl Client {
             url.push_str("&before=");
             url.push_str(&encode(before));
         }
-        get_json(&self.agent, &url, Some(&self.token))
+        get_json(&self.agent, &url, Some(&self.token), Some(&self.version))
     }
 
     /// `POST /api/chat`: one line of the person's input.
@@ -190,6 +199,7 @@ impl Client {
             &self.agent,
             &format!("{}/api/settings", self.base),
             Some(&self.token),
+            Some(&self.version),
         )
     }
 
@@ -231,7 +241,8 @@ impl Client {
             .read_to_string()
             .map_err(|err| ClientError::Request(err.to_string()))?;
         if ok {
-            serde_json::from_str(&text).map_err(|err| ClientError::Request(older_client(&err)))
+            serde_json::from_str(&text)
+                .map_err(|err| ClientError::Request(older_client(&err, Some(&self.version))))
         } else {
             let reason = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
@@ -257,6 +268,7 @@ fn get_json<T: serde::de::DeserializeOwned>(
     agent: &ureq::Agent,
     url: &str,
     token: Option<&str>,
+    version: Option<&str>,
 ) -> Result<T, ClientError> {
     let mut request = agent.get(url);
     if let Some(token) = token {
@@ -269,13 +281,37 @@ fn get_json<T: serde::de::DeserializeOwned>(
         .body_mut()
         .read_to_string()
         .map_err(|err| ClientError::Request(err.to_string()))?;
-    serde_json::from_str(&text).map_err(|err| ClientError::Request(older_client(&err)))
+    serde_json::from_str(&text).map_err(|err| ClientError::Request(older_client(&err, version)))
 }
 
 /// The line shown when the service's answer parses to nothing this build knows:
 /// a newer service that added a status or a card kind is not an outage.
-fn older_client(err: &serde_json::Error) -> String {
-    format!("this client is older than the service; update shprd ({err})")
+///
+/// Only a service of another version than this client is blamed on the
+/// client's age; the same version answering something unreadable is a bug.
+fn older_client(err: &serde_json::Error, service_version: Option<&str>) -> String {
+    match service_version {
+        Some(env!("CARGO_PKG_VERSION")) => {
+            format!("the service answered something this client could not read ({err})")
+        }
+        _ => format!("this client is older than the service; update shprd ({err})"),
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::older_client;
+
+    #[test]
+    fn only_another_version_is_blamed_on_the_client() {
+        let err = serde_json::from_str::<u8>("x").unwrap_err();
+        let same = older_client(&err, Some(env!("CARGO_PKG_VERSION")));
+        assert!(!same.contains("older"), "{same}");
+        assert!(older_client(&err, Some("0.0.0-other")).contains("older"));
+        assert!(older_client(&err, None).contains("older"));
+    }
 }
 
 /// Percent-encodes a query value.
@@ -337,6 +373,7 @@ mod tests {
             token: "abc".to_owned(),
             repo: None,
             agent: ureq::Agent::config_builder().build().into(),
+            version: String::new(),
         };
         assert_eq!(client.socket_url(), "ws://127.0.0.1:18080/api/ws?token=abc");
     }

@@ -3,4 +3,4 @@
 /**
  * Where a program's model list came from.
  */
-export type ModelsSourceDto = "static" | "command" | "none";
+export type ModelsSourceDto = "static" | "command" | "none" | "unknown";

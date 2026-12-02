@@ -872,7 +872,8 @@ pub(crate) fn answer_remark(
 ) -> Result<AskReply, ApiReject> {
     use shprd_core::review::{self, RemarkAnswer};
     let remark = request.remark();
-    let answer: RemarkAnswer = request.answer.into();
+    let answer: RemarkAnswer =
+        RemarkAnswer::try_from(request.answer).map_err(ApiReject::refused)?;
     let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
     if !state.tasks.contains_key(task) {
         return Err(ApiReject::unknown_task(task));

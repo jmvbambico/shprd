@@ -3,4 +3,4 @@
 /**
  * How bad a gate finding is.
  */
-export type SeverityDto = "critical" | "major" | "minor" | "trivial";
+export type SeverityDto = "critical" | "major" | "minor" | "trivial" | "unknown";

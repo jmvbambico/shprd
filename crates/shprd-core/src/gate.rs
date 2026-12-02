@@ -426,26 +426,46 @@ pub fn protected_line(paths: &[String]) -> Option<String> {
 /// A small glob: `*` matches within a segment, `**` across segments, and a
 /// pattern ending in `/` matches everything under it.
 fn glob_matches(glob: &str, path: &str) -> bool {
-    fn go(pattern: &[u8], text: &[u8]) -> bool {
-        match pattern.split_first() {
-            None => text.is_empty(),
-            Some((b'*', rest)) if rest.first() == Some(&b'*') => {
-                let rest = &rest[1..];
-                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-                (0..=text.len()).any(|at| go(rest, &text[at..]))
-            }
-            Some((b'*', rest)) => {
-                let end = text.iter().position(|c| *c == b'/').unwrap_or(text.len());
-                (0..=end).any(|at| go(rest, &text[at..]))
-            }
-            Some((c, rest)) => text.first() == Some(c) && go(rest, &text[1..]),
+    // Memoised on (pattern offset, text offset): a failed state is never
+    // explored twice, so several `**` cost O(pattern * text), not exponential.
+    fn go(
+        pattern: &[u8],
+        text: &[u8],
+        at: (usize, usize),
+        dead: &mut std::collections::HashSet<(usize, usize)>,
+    ) -> bool {
+        let (pi, ti) = at;
+        if dead.contains(&at) {
+            return false;
         }
+        let (pat, txt) = (&pattern[pi..], &text[ti..]);
+        let hit = match pat.split_first() {
+            None => txt.is_empty(),
+            Some((b'*', rest)) if rest.first() == Some(&b'*') => {
+                let after = if rest.get(1) == Some(&b'/') { 2 } else { 1 };
+                (0..=txt.len()).any(|k| go(pattern, text, (pi + 1 + after, ti + k), dead))
+            }
+            Some((b'*', _)) => {
+                let end = txt.iter().position(|c| *c == b'/').unwrap_or(txt.len());
+                (0..=end).any(|k| go(pattern, text, (pi + 1, ti + k), dead))
+            }
+            Some((c, _)) => txt.first() == Some(c) && go(pattern, text, (pi + 1, ti + 1), dead),
+        };
+        if !hit {
+            dead.insert(at);
+        }
+        hit
     }
     let glob = glob.trim().trim_start_matches("./");
     if let Some(dir) = glob.strip_suffix('/') {
         return path.starts_with(&format!("{dir}/"));
     }
-    go(glob.as_bytes(), path.as_bytes())
+    go(
+        glob.as_bytes(),
+        path.as_bytes(),
+        (0, 0),
+        &mut std::collections::HashSet::new(),
+    )
 }
 
 /// The `high_risk_paths` globs of an `.agents/orchestration.yaml` text.
@@ -793,8 +813,8 @@ mod tests {
     use super::{
         ESCALATION_ACTION, Next, REVIEW_GATE, ROUNDS_SPENT_OPTIONS, after_failure,
         answer_leaves_a_verb, answered_rounds_body, card_attempt, decide, failed_review_rounds,
-        high_risk_globs_from_yaml, latest_failed_review, protected_line, protected_undeclared,
-        provenance, rounds_spent_answer, rounds_spent_ask, rounds_spent_body,
+        glob_matches, high_risk_globs_from_yaml, latest_failed_review, protected_line,
+        protected_undeclared, provenance, rounds_spent_answer, rounds_spent_ask, rounds_spent_body,
         rounds_spent_followup, rounds_spent_prefix, rounds_spent_verb_ran,
         send_back_failure_prefix, verdict,
     };
@@ -802,6 +822,18 @@ mod tests {
     use crate::event::{EventKind, Finding, ReviewSource, Severity};
     use crate::rules::INTEGRATE_AFTER_FAILED_GATE;
     use crate::state::{Attempt, GateResult, RunState, Task, TaskStatus};
+
+    #[test]
+    fn several_double_stars_do_not_backtrack_exponentially() {
+        let glob = "**/**/**/**/**/**/**/**/**/**/**/**/z.rs";
+        let path = "a/".repeat(40) + "y.rs";
+        let started = std::time::Instant::now();
+        assert!(!glob_matches(glob, &path));
+        assert!(glob_matches(glob, &("a/".repeat(40) + "z.rs")));
+        assert!(glob_matches("src/**/*.rs", "src/a/b/c.rs"));
+        assert!(glob_matches("**/x", "x"));
+        assert!(started.elapsed().as_secs() < 2);
+    }
 
     /// A finding of a given severity with placeholder text.
     fn finding(severity: Severity) -> Finding {
