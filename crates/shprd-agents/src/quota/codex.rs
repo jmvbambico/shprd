@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::quota::{
-    ProbeContext, QuotaError, QuotaReport, Tier, Window, first, pct, state_from_windows,
+    ProbeContext, QuotaError, QuotaReport, Tier, Window, first, pct_exact, state_from_windows,
     timestamp_ms,
 };
 
@@ -93,7 +93,7 @@ pub fn parse(body: &str, now_ms: u64) -> Result<QuotaReport, QuotaError> {
             continue;
         };
         let Some(used) =
-            first(window, &["used_percent", "used_percentage", "percent_used"]).and_then(pct)
+            first(window, &["used_percent", "used_percentage", "percent_used"]).and_then(pct_exact)
         else {
             continue;
         };
@@ -198,12 +198,13 @@ mod tests {
     }
 
     #[test]
-    fn fraction_and_millisecond_shapes_are_accepted() {
+    fn a_percentage_field_is_taken_as_is_and_seconds_are_a_reset() {
         let report = parsed(
             r#"{"rate_limit": {"primary_window": {"used_percentage": 0.5, "reset_after_seconds": 90}},
                 "credits": {"unlimited": true}}"#,
         );
-        assert_eq!(report.windows[0].used_percent, 50.0);
+        // The field is a percentage: 0.5 is half a percent (A42).
+        assert_eq!(report.windows[0].used_percent, 0.5);
         assert_eq!(report.reset_at_ms, Some(NOW + 90_000));
         assert!(report.detail.contains("credits unlimited"));
     }
@@ -280,5 +281,15 @@ mod tests {
             probe(&ctx(dir.path(), FakeHttp::new(500, ""), NOW)),
             Err(QuotaError::Http(500))
         );
+    }
+
+    /// A42: every codex field here is already a percentage, so a window that
+    /// is 1 % used reads 1, not 100.
+    #[test]
+    fn one_percent_used_is_one_percent() {
+        let body = r#"{"rate_limit":{"primary_window":{"used_percent":1,"reset_after_seconds":60}}}"#;
+        let report = parsed(body);
+        assert!((report.windows[0].used_percent - 1.0).abs() < f64::EPSILON);
+        assert_eq!(report.state, QuotaState::Ok);
     }
 }

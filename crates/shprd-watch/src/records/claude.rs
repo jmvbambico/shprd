@@ -472,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn apiErrorStatus_is_read_as_the_status() {
+    fn api_error_status_is_read_as_the_status() {
         let line = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"assistant","uuid":"u1","isApiErrorMessage":true,"error":"unknown","apiErrorStatus":404,"message":{"content":[{"type":"text","text":"There's an issue with the selected model"}]}}"#;
         let (_dir, path) = fixture("s.jsonl", &[line]);
         let cut = cut_claude(&path).unwrap().expect("a cut");
