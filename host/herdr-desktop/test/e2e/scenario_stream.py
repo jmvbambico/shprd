@@ -137,7 +137,14 @@ def main():
 
         # ---- an agent streams: 10 transcript lines a second for 20 s ----
         state_dir = f"{env.dirs['state']}/shprd"
-        changes = f"{state_dir}/changes"
+        import glob
+
+        def find_changes():
+            hits = glob.glob(f"{state_dir}/**/changes", recursive=True)
+            return hits[0] if hits else f"{state_dir}/changes"
+
+        changes = find_changes()
+        sc.say(f"change file: {changes}")
         transcript = os.path.join(slug_dir, "fake-session.jsonl")
 
         def held():
