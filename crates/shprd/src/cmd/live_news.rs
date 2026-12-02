@@ -38,7 +38,8 @@ fn now_ms() -> u64 {
 
 /// Why the coordinator should not be typed into, when its record ends on a
 /// provider cut that waiting on this pass cannot fix: an allowance, a rate
-/// limit or a sign-in cut whose reset (when it names one) is still ahead.
+/// limit or a sign-in cut whose reset is still ahead (or, naming none, that is
+/// less than the stale window old).
 pub(crate) fn held_by_limit(
     roots: &shprd_agents::transcript::Roots,
     repo: &Path,
@@ -50,7 +51,13 @@ pub(crate) fn held_by_limit(
         cut.kind,
         ErrorKind::Quota | ErrorKind::RateLimit | ErrorKind::Auth
     );
-    (limited && cut.resets_at_ms.is_none_or(|at| at > now_ms)).then(|| {
+    let holds = match cut.resets_at_ms {
+        Some(at) => at > now_ms,
+        // No reset named: hold only while the cut is fresh, so a recovered
+        // coordinator whose last cut still stands is not shut out for good.
+        None => now_ms.saturating_sub(cut.at_ms) <= shprd_watch::fallback::STALE_CUT_MS,
+    };
+    (limited && holds).then(|| {
         format!(
             "the coordinator is limited ({}): the line waits",
             cut.reason()
