@@ -597,7 +597,10 @@ mod tests {
         record.fresh_until = now + FRESH_SECS;
         assert!(record.fresh(now), "a stamp the service writes is fresh");
         record.fresh_until = now + FRESH_SECS + 1;
-        assert!(!record.fresh(now), "a hand-edited far-future stamp is stale");
+        assert!(
+            !record.fresh(now),
+            "a hand-edited far-future stamp is stale"
+        );
         record.fresh_until = now - 1;
         assert!(!record.fresh(now), "a past stamp is stale");
     }
