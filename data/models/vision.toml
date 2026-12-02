@@ -1,0 +1,13 @@
+# Which models read images, by name, for the few the catalogs do not say.
+#
+# A pi catalog's `images` column wins when there is one; this table is the
+# fallback, and it is deliberately short: a model nothing here names is unknown,
+# never guessed. An entry is a run of whole words of the model's name (the
+# words of `gpt-5` are `gpt` and `5`), so it never matches inside a longer word.
+# `sees` is read before `blind`, so a vision model of a blind family is listed in
+# `sees` (`kimi-k2.5`). A name holding one of `vision_words`, or a `<digit>v`
+# word (`glm-4.6v`), is a vision variant of a text family and reads as unknown.
+schema = 1
+vision_words = ["vl", "vision", "omni"]
+sees = ["claude", "gpt-5", "gpt-4o", "gemini", "codex", "kimi-k2-5"]
+blind = ["deepseek", "glm", "minimax", "qwen3-coder", "kimi-k2"]

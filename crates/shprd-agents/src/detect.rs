@@ -416,33 +416,58 @@ fn exit_word(status: &std::process::ExitStatus) -> String {
 /// The version probe's budget, for callers outside this module.
 pub const PREFLIGHT_TIMEOUT: Duration = VERSION_TIMEOUT;
 
+/// The vision table, `data/models/vision.toml`, compiled in.
+#[derive(Debug, serde::Deserialize)]
+struct VisionTable {
+    #[serde(default)]
+    vision_words: Vec<String>,
+    #[serde(default)]
+    sees: Vec<String>,
+    #[serde(default)]
+    blind: Vec<String>,
+}
+
+/// The parsed table; an unreadable one is empty (every model unknown).
+fn vision_table() -> &'static VisionTable {
+    static TABLE: std::sync::OnceLock<VisionTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        toml::from_str(include_str!("../../../data/models/vision.toml")).unwrap_or(VisionTable {
+            vision_words: Vec::new(),
+            sees: Vec::new(),
+            blind: Vec::new(),
+        })
+    })
+}
+
 /// Whether a model can read images: `Some(true)`, `Some(false)`, or [`None`]
 /// when nothing here knows.
 ///
-/// A name-based table, because no catalog column carries it. It is deliberately
-/// short: an unlisted model is unknown, never guessed.
+/// A name-based table (`data/models/vision.toml`), for a model no catalog
+/// column answers for ([`crate::models::CatalogModel::images`] is read first by
+/// a caller that has the catalog). It is deliberately short: an unlisted model
+/// is unknown, never guessed.
 pub fn model_reads_images(model: &str) -> Option<bool> {
+    let table = vision_table();
     let name = model.to_ascii_lowercase();
-    // A vision variant of a text family (`kimi-k2-vl`) breaks the family's
-    // rule: say nothing rather than guess.
     let words: Vec<&str> = name
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    if ["vl", "vision", "omni"].iter().any(|w| words.contains(w)) {
+    // A vision variant of a text family (`kimi-k2-vl`, `glm-4.6v`) breaks the
+    // family's rule: say nothing rather than guess.
+    let digit_v = |w: &&str| w.len() > 1 && w.ends_with('v') && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit());
+    if words.iter().any(digit_v) || table.vision_words.iter().any(|w| words.contains(&w.as_str())) {
         return None;
     }
-    const SEES: [&str; 5] = ["claude", "gpt-5", "gpt-4o", "gemini", "codex"];
-    const BLIND: [&str; 5] = ["deepseek", "glm", "minimax", "qwen3-coder", "kimi-k2"];
     // A family name matches whole words only: `gpt-5` is the words `gpt`, `5`,
     // so it never matches inside a longer, unrelated word.
-    let has = |family: &str| {
+    let has = |family: &String| {
         let parts: Vec<&str> = family.split('-').collect();
         words.windows(parts.len()).any(|w| w == parts.as_slice())
     };
-    if SEES.iter().any(|word| has(word)) {
+    if table.sees.iter().any(has) {
         Some(true)
-    } else if BLIND.iter().any(|word| has(word)) {
+    } else if table.blind.iter().any(has) {
         Some(false)
     } else {
         None
@@ -896,6 +921,10 @@ mod tests {
         assert_eq!(model_reads_images("DeepSeek-V4"), Some(false));
         assert_eq!(model_reads_images("mystery-1"), None);
         assert_eq!(model_reads_images("kimi-k2-vl"), None);
+        // NA24: a vision model inside a blind family is not withheld from.
+        assert_eq!(model_reads_images("glm-4.6v"), None);
+        assert_eq!(model_reads_images("kimi-k2.5"), Some(true));
+        assert_eq!(model_reads_images("kimi-k2-instruct"), Some(false));
         assert_eq!(model_reads_images("gpt-5.2-codex"), Some(true));
         assert_eq!(model_reads_images("glm-5"), Some(false));
         // Whole words only: a name that merely contains a family is unknown.
