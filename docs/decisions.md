@@ -173,3 +173,17 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   T1-T20, tasks SHP-133 to SHP-152) on `integration/m13.5`. No milestone is
   renumbered: v0.1.0 stays M14. See
   [plan.md](plan.md#m135--re-audit-hardening).
+
+## 2026-12-03
+
+- **Accept guards against accidents, not a hostile agent (audit NS2, S34).**
+  The person chose this threat model: ask 1796249273168.92737.0 (SHP-144, asked again
+  in attempt 2) was answered "(a) Accidents only". The first ask,
+  1796229249988.46327.0, expired unanswered. The user key stays a `0600` file in
+  `~/.config/shprd`; it keeps an agent that only holds the bearer token, or that
+  acts by mistake, from landing a task. It is not a control against an agent
+  running as the same user that reads the key or the other state files. Not
+  chosen, and still open if the threat changes: the key in the macOS keychain
+  behind user presence (Touch ID or password), or agents under a separate uid
+  or a sandbox profile that denies `~/.config/shprd`. See
+  [remote.md](remote.md#what-accept-guards-against).
