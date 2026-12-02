@@ -419,6 +419,41 @@ impl Transcript {
         }
     }
 
+    /// Every session `spec` describes for `cwd` that began at `since_ms` or
+    /// later, newest first (by last write). Only the JSONL programs keep one
+    /// file a session; the others answer their single [`Transcript::locate_since`].
+    pub fn locate_all_since(
+        spec: &TranscriptSpec,
+        roots: &Roots,
+        cwd: &Path,
+        since_ms: Option<u64>,
+    ) -> Vec<Transcript> {
+        let (Some(format), Some(location)) = (spec.format, spec.location.as_deref()) else {
+            return Vec::new();
+        };
+        if matches!(
+            format,
+            TranscriptFormat::OpencodeStorage | TranscriptFormat::OpencodeSqlite
+        ) {
+            return Self::locate_since(spec, roots, cwd, since_ms)
+                .into_iter()
+                .collect();
+        }
+        let mut files = collect_files(format, location, roots, cwd, since_ms);
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        files
+            .into_iter()
+            .filter_map(|(_, path)| {
+                let session = path.file_stem()?.to_str()?.to_owned();
+                Some(Transcript {
+                    format,
+                    session,
+                    source: Source::File(path),
+                })
+            })
+            .collect()
+    }
+
     /// Read what the record gained since `since`.
     ///
     /// A cursor from another session — a program that started a new one, a task
@@ -1506,6 +1541,44 @@ fn remember_located(key: LocateKey, found: &Transcript) {
         let over = kept.len().saturating_sub(LOCATED_KEPT);
         kept.drain(..over);
     }
+}
+
+/// Every file a pattern names that began at `since_ms` or later, as
+/// `(last write, path)`, in no order.
+fn collect_files(
+    format: TranscriptFormat,
+    location: &str,
+    roots: &Roots,
+    cwd: &Path,
+    since_ms: Option<u64>,
+) -> Vec<(SystemTime, PathBuf)> {
+    let mut out = Vec::new();
+    let Some((root, components)) = pattern_parts(location, roots, cwd, format) else {
+        return out;
+    };
+    let since = since_ms.map(|ms| {
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.saturating_sub(1_000))
+    });
+    // Times first, the cheap part; a codex rollout is opened (once, then
+    // remembered) only when its times qualify (audit A49).
+    let here = (format == TranscriptFormat::CodexJsonl).then(|| Here::of(cwd));
+    walk(&root, &components, 0, &mut |path| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let Ok(modified) = meta.modified() else {
+            return;
+        };
+        let began = meta.created().unwrap_or(modified);
+        if since.is_some_and(|since| began < since) {
+            return;
+        }
+        if here.as_ref().is_some_and(|here| !codex_belongs(path, here)) {
+            return;
+        }
+        out.push((modified, path.to_path_buf()));
+    });
+    out
 }
 
 /// The newest file a pattern names, for the JSONL programs.
