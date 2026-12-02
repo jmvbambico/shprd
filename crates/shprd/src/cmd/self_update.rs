@@ -835,7 +835,12 @@ impl Steps for Machine<'_> {
             return;
         };
         let (_, host) = crate::host::select();
-        let news = crate::cmd::live_news::LiveNews::new(host, &self.args.home_dir, &self.args.repo);
+        let news = crate::cmd::live_news::LiveNews::new(
+            host,
+            &self.args.home_dir,
+            &self.args.repo,
+            crate::cmd::tick::agent_roots(&self.args.home_dir),
+        );
         use shprd_server::Coordinator;
         if let Some(pane) = news.pane(&state)
             && let Err(why) = news.tell(&pane, line)

@@ -80,6 +80,7 @@ pub const PANE_PHRASES: &[&str] = &[
     "rate limit reached",
     "rate limit exceeded",
     "hit your limit",
+    "5-hour limit",
     "weekly limit",
     "monthly limit",
     "too many requests",

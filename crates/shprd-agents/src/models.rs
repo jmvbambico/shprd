@@ -291,6 +291,9 @@ pub struct CatalogModel {
     pub default_effort: Option<String>,
     /// Whether the model has a speed tier of its own, so a role may ask for fast.
     pub fast: bool,
+    /// Whether the catalog says the model reads images (pi's `images` column);
+    /// `None` when the catalog has no such column.
+    pub images: Option<bool>,
 }
 
 /// A program's models and effort levels, as its catalog describes them.
@@ -323,6 +326,14 @@ pub enum EffortFit {
 }
 
 impl Catalog {
+    /// Whether the model `id` reads images: the catalog's own column first, the
+    /// name table ([`crate::detect::model_reads_images`]) when it has none.
+    pub fn reads_images(&self, id: &str) -> Option<bool> {
+        self.model(id)
+            .and_then(|model| model.images)
+            .or_else(|| crate::detect::model_reads_images(id))
+    }
+
     /// The model called `id`, if the catalog names one.
     pub fn model(&self, id: &str) -> Option<&CatalogModel> {
         self.models.iter().find(|model| model.id == id)
@@ -407,6 +418,7 @@ impl Catalog {
                 },
                 default_effort: model.default_effort.clone(),
                 fast: model.fast,
+                images: None,
             })
             .collect();
         Catalog {
@@ -475,6 +487,7 @@ fn first_token_models(text: &str, levels: &[String]) -> Vec<CatalogModel> {
             efforts: levels.to_vec(),
             default_effort: None,
             fast: false,
+            images: None,
             id,
         })
         .collect()
@@ -548,6 +561,7 @@ fn pi_table_models(spec: &HarnessSpec, text: &str) -> Result<Vec<CatalogModel>, 
         let provider = PiColumns::slice(line, columns.provider, columns.model);
         let model = PiColumns::slice(line, columns.model, columns.context);
         let thinking = PiColumns::slice(line, columns.thinking, columns.images);
+        let images = PiColumns::slice(line, columns.images, line.len());
         if provider.is_empty() || model.is_empty() {
             continue;
         }
@@ -564,6 +578,11 @@ fn pi_table_models(spec: &HarnessSpec, text: &str) -> Result<Vec<CatalogModel>, 
             },
             default_effort: None,
             fast: false,
+            images: match images.to_ascii_lowercase().as_str() {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            },
             id,
         });
     }
@@ -628,6 +647,7 @@ fn codex_catalog_models(spec: &HarnessSpec, text: &str) -> Result<Vec<CatalogMod
                 },
                 default_effort: model.default_reasoning_level,
                 fast: !model.service_tiers.is_empty(),
+                images: None,
                 id: model.slug,
             }
         })
@@ -938,6 +958,13 @@ levels = ["off", "low", "high"]"#,
             ["off", "low", "high"]
         );
         assert!(catalog.efforts_for("local/tiny").is_empty());
+        // NA24: the images column is the catalog's own word, read before any name.
+        assert_eq!(catalog.reads_images("local/tiny"), Some(false));
+        assert_eq!(
+            catalog.reads_images("anthropic/claude-opus-4-8"),
+            Some(true)
+        );
+        assert_eq!(catalog.reads_images("not/listed-1"), None);
     }
 
     #[test]

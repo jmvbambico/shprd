@@ -411,33 +411,65 @@ fn exit_word(status: &std::process::ExitStatus) -> String {
 /// The version probe's budget, for callers outside this module.
 pub const PREFLIGHT_TIMEOUT: Duration = VERSION_TIMEOUT;
 
+/// The vision table, `data/models/vision.toml`, compiled in.
+#[derive(Debug, serde::Deserialize)]
+struct VisionTable {
+    #[serde(default)]
+    vision_words: Vec<String>,
+    #[serde(default)]
+    sees: Vec<String>,
+    #[serde(default)]
+    blind: Vec<String>,
+}
+
+/// The parsed table; an unreadable one is empty (every model unknown).
+fn vision_table() -> &'static VisionTable {
+    static TABLE: std::sync::OnceLock<VisionTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        toml::from_str(include_str!("../../../data/models/vision.toml")).unwrap_or(VisionTable {
+            vision_words: Vec::new(),
+            sees: Vec::new(),
+            blind: Vec::new(),
+        })
+    })
+}
+
 /// Whether a model can read images: `Some(true)`, `Some(false)`, or [`None`]
 /// when nothing here knows.
 ///
-/// A name-based table, because no catalog column carries it. It is deliberately
-/// short: an unlisted model is unknown, never guessed.
+/// A name-based table (`data/models/vision.toml`), for a model no catalog
+/// column answers for ([`crate::models::CatalogModel::images`] is read first by
+/// a caller that has the catalog). It is deliberately short: an unlisted model
+/// is unknown, never guessed.
 pub fn model_reads_images(model: &str) -> Option<bool> {
+    let table = vision_table();
     let name = model.to_ascii_lowercase();
-    // A vision variant of a text family (`kimi-k2-vl`) breaks the family's
-    // rule: say nothing rather than guess.
     let words: Vec<&str> = name
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    if ["vl", "vision", "omni"].iter().any(|w| words.contains(w)) {
+    // A vision variant of a text family (`kimi-k2-vl`, `glm-4.6v`) breaks the
+    // family's rule: say nothing rather than guess.
+    let digit_v = |w: &&str| {
+        w.len() > 1 && w.ends_with('v') && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
+    };
+    if words.iter().any(digit_v)
+        || table
+            .vision_words
+            .iter()
+            .any(|w| words.contains(&w.as_str()))
+    {
         return None;
     }
-    const SEES: [&str; 5] = ["claude", "gpt-5", "gpt-4o", "gemini", "codex"];
-    const BLIND: [&str; 5] = ["deepseek", "glm", "minimax", "qwen3-coder", "kimi-k2"];
     // A family name matches whole words only: `gpt-5` is the words `gpt`, `5`,
     // so it never matches inside a longer, unrelated word.
-    let has = |family: &str| {
+    let has = |family: &String| {
         let parts: Vec<&str> = family.split('-').collect();
         words.windows(parts.len()).any(|w| w == parts.as_slice())
     };
-    if SEES.iter().any(|word| has(word)) {
+    if table.sees.iter().any(has) {
         Some(true)
-    } else if BLIND.iter().any(|word| has(word)) {
+    } else if table.blind.iter().any(has) {
         Some(false)
     } else {
         None
@@ -566,7 +598,23 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
     let stdout = String::from_utf8_lossy(&output.stdout);
     match how {
         SigninOutput::ExitCode if output.status.success() => SignIn::SignedIn,
-        SigninOutput::ExitCode => SignIn::SignedOut,
+        SigninOutput::ExitCode => {
+            // A non-zero exit is "signed out" only when the CLI says so: a
+            // usage error (2), a missing command (127), a crash or a config
+            // problem exits non-zero too, and says nothing about the account.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.code() == Some(1) && says_signed_out(&format!("{stdout}\n{stderr}")) {
+                SignIn::SignedOut
+            } else {
+                SignIn::Unknown(format!(
+                    "the probe exited with {} without saying the account is signed out",
+                    output
+                        .status
+                        .code()
+                        .map_or_else(|| String::from("no status"), |code| code.to_string())
+                ))
+            }
+        }
         SigninOutput::PiJson => pi_signin(&stdout),
         SigninOutput::ProviderList => {
             // The box is drawn on stdout by 1.x; stderr is read too, so a build
@@ -575,6 +623,24 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
             provider_list_signin(&format!("{stdout}\n{stderr}"))
         }
     }
+}
+
+/// Whether a probe's words say the account is signed out: `claude auth status`
+/// prints `"loggedIn": false`, `codex login status` prints "Not logged in".
+fn says_signed_out(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    let squeezed: String = lowered.split_whitespace().collect();
+    squeezed.contains("\"loggedin\":false")
+        || [
+            "not logged in",
+            "not signed in",
+            "logged out",
+            "not authenticated",
+            "no credentials",
+            "login required",
+        ]
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
 }
 
 /// `pi auth check --json`: `{"status":"ready"|"not_ready"|"invalid", ...}`
@@ -856,6 +922,10 @@ mod tests {
         assert_eq!(model_reads_images("DeepSeek-V4"), Some(false));
         assert_eq!(model_reads_images("mystery-1"), None);
         assert_eq!(model_reads_images("kimi-k2-vl"), None);
+        // NA24: a vision model inside a blind family is not withheld from.
+        assert_eq!(model_reads_images("glm-4.6v"), None);
+        assert_eq!(model_reads_images("kimi-k2.5"), Some(true));
+        assert_eq!(model_reads_images("kimi-k2-instruct"), Some(false));
         assert_eq!(model_reads_images("gpt-5.2-codex"), Some(true));
         assert_eq!(model_reads_images("glm-5"), Some(false));
         // Whole words only: a name that merely contains a family is unknown.
@@ -969,12 +1039,36 @@ project_dirs = []
         write_script(
             dir.path(),
             "fake",
-            "case \"$1\" in\n  auth) exit 1 ;;\nesac",
+            "case \"$1\" in\n  auth) echo '{\"loggedIn\": false}'; exit 1 ;;\nesac",
         );
         let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
         let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.version, None);
         assert_eq!(found.signin, SignIn::SignedOut);
+    }
+
+    /// A53: a bare non-zero exit, or one that is a usage error, is not proof of
+    /// a signed-out account.
+    #[test]
+    fn a_failing_probe_that_does_not_say_signed_out_is_unknown() {
+        for body in [
+            "exit 1",
+            "echo 'error: unrecognized subcommand' >&2; exit 2",
+            "exit 127",
+        ] {
+            let dir = match TempDir::new() {
+                Ok(dir) => dir,
+                Err(error) => panic!("tempdir failed: {error}"),
+            };
+            write_script(dir.path(), "fake", body);
+            let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
+            let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
+            assert!(
+                matches!(found.signin, SignIn::Unknown(_)),
+                "{body}: {:?}",
+                found.signin
+            );
+        }
     }
 
     #[test]

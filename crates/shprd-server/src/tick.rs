@@ -276,6 +276,31 @@ impl FactsSource for LiveFacts {
     }
 }
 
+/// The coordinator cuts a nudge was already sent for, by repository and cut.
+fn coordinator_nudges() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static NUDGED: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    NUDGED.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
+}
+
+/// Whether the coordinator was already nudged for `cut` in `repo`.
+fn coordinator_nudged(repo: &Path, cut: &str) -> bool {
+    coordinator_nudges()
+        .lock()
+        .is_ok_and(|set| set.contains(&format!("{}|{cut}", repo.display())))
+}
+
+/// Remembers that the coordinator was nudged for `cut` in `repo`.
+fn remember_coordinator_nudge(repo: &Path, cut: &str) {
+    if let Ok(mut set) = coordinator_nudges().lock() {
+        // A newer cut replaces the repository's older ones: the set holds one
+        // entry per repository, so it never grows with the service's life.
+        let prefix = format!("{}|", repo.display());
+        set.retain(|entry| !entry.starts_with(&prefix));
+        set.insert(format!("{prefix}{cut}"));
+    }
+}
+
 /// A fallback host, shared with the pass that runs it.
 pub type FallbackSourceArc = Arc<dyn FallbackSource>;
 
@@ -300,6 +325,15 @@ pub trait FallbackSource: Send + Sync {
     /// `lines`: a program whose sign-in depends on its model (pi) is probed
     /// with each line's model.
     fn sign_ins(&self, lines: &[String]) -> fallback::SignIns;
+
+    /// What a backup of `task` needs to know about the work so far.
+    ///
+    /// Built when a backup is planned, not on every pass a cut stands: it reads
+    /// git and the whole record (NA18). The default is empty, for a source whose
+    /// facts already carry a handover.
+    fn handover(&self, _state: &RunState, _task: &str) -> fallback::Handover {
+        fallback::Handover::default()
+    }
 
     /// Send `text` to the agent working on `task`.
     fn nudge(&self, task: &str, agent: &str, text: &str) -> Result<String, String>;
@@ -1862,13 +1896,29 @@ impl Worker {
             installed: source.installed(),
             signed_in: sign_ins.signed_in,
             unverified: sign_ins.unverified,
+            signed_out: sign_ins.signed_out,
         };
-        let actions = fallback::plan(&ladder_state(state), &agents, SystemClock.now_ms(), &config);
+        let mut actions =
+            fallback::plan(&ladder_state(state), &agents, SystemClock.now_ms(), &config);
+        // The coordinator is planned with the rest, and answered apart: its
+        // nudge is remembered here (it is no task with a ledger entry), and a
+        // cut from before this pass's window is old news, not a card.
+        actions.retain(|action| {
+            if action.task() != fallback::COORDINATOR_TASK {
+                return true;
+            }
+            match action {
+                LadderAction::Nudge { cut, .. } => !coordinator_nudged(&self.repo, cut),
+                LadderAction::GiveUp { reason, .. } => !fallback::is_stale_give_up(reason),
+                LadderAction::Backup { .. } => false,
+            }
+        });
         let waits = config.waits().to_vec();
         let mut retries = BTreeMap::new();
         for agent in &agents {
-            // A reviewer is never retried, so its cut is not the task's status.
-            if agent.role == Role::Reviewer {
+            // A reviewer is never retried, so its cut is not the task's status;
+            // and the coordinator is no task of the run.
+            if matches!(agent.role, Role::Reviewer | Role::Coordinator) {
                 continue;
             }
             let Some(cut) = &agent.cut else {
@@ -2018,6 +2068,9 @@ impl Worker {
 
     /// Runs one ladder action, recording its event and publishing it.
     fn run_ladder(&self, state: &RunState, action: &LadderAction) -> StepReport {
+        if action.task() == fallback::COORDINATOR_TASK {
+            return self.run_coordinator_action(state, action);
+        }
         let result = match action {
             LadderAction::Nudge {
                 task,
@@ -2065,6 +2118,57 @@ impl Worker {
             Err(reason) => {
                 tracing::warn!(action = action.name(), task = action.task(), %reason, "ladder action failed");
                 StepReport::err(action.name(), action.task(), reason)
+            }
+        }
+    }
+
+    /// The ladder's answer to a cut on the coordinator's own record (NA16): a
+    /// passing cut is nudged once when its wait is due, and a lasting one is a
+    /// card on the board, once. The coordinator is never replaced.
+    fn run_coordinator_action(&self, state: &RunState, action: &LadderAction) -> StepReport {
+        let task = fallback::COORDINATOR_TASK;
+        let Some(source) = &self.fallback else {
+            return StepReport::err(action.name(), task, "no fallback source is wired");
+        };
+        match action {
+            LadderAction::Nudge {
+                agent, text, cut, ..
+            } => match source.nudge(task, agent, text) {
+                Ok(detail) => {
+                    remember_coordinator_nudge(&self.repo, cut);
+                    StepReport::ok("nudge", task, detail, None)
+                }
+                Err(reason) => {
+                    tracing::warn!(%reason, "the coordinator could not be nudged");
+                    StepReport::err("nudge", task, reason)
+                }
+            },
+            LadderAction::GiveUp { reason, .. } => {
+                let body = format!("The coordinator can't answer: {reason}");
+                if state
+                    .escalations
+                    .iter()
+                    .any(|card| card.task.is_none() && card.body == body)
+                {
+                    return StepReport::ok("give_up", task, body, None);
+                }
+                let result = self.commit(EventKind::Escalated {
+                    task: None,
+                    body: body.clone(),
+                    default_action: String::from(
+                        "wait for the limit to lift, or move the coordinator to another program",
+                    ),
+                });
+                match result {
+                    Ok(seq) => {
+                        self.notify(Some(seq));
+                        StepReport::ok("give_up", task, body, Some(seq))
+                    }
+                    Err(reason) => StepReport::err("give_up", task, reason),
+                }
+            }
+            LadderAction::Backup { .. } => {
+                StepReport::err("backup", task, "the coordinator is never replaced")
             }
         }
     }
@@ -2123,6 +2227,14 @@ impl Worker {
             .get(task)
             .and_then(|task| task.latest_attempt())
             .ok_or_else(|| format!("task {task:?} has no attempt to continue"))?;
+        // A planned backup with no handover in its facts builds it now, once.
+        let built;
+        let handover = if *handover == fallback::Handover::default() {
+            built = source.handover(state, task);
+            &built
+        } else {
+            handover
+        };
         let brief = fallback::handover_brief(task, from, to, reason, handover);
         let started = source.backup(task, attempt, from, to, &brief);
         let (started, detail) = match started {
@@ -4402,6 +4514,30 @@ pub fn backdate_bad_findings(path: &Path, by: std::time::Duration) {
         && let Some(earlier) = entry.1.checked_sub(by)
     {
         entry.1 = earlier;
+    }
+}
+
+#[cfg(test)]
+mod coordinator_nudge_tests {
+    use super::*;
+
+    #[test]
+    fn the_nudge_memory_keeps_one_cut_per_repository() {
+        let repo = Path::new("/private/tmp/shprd-nudge-prune-test-repo");
+        for n in 0..50 {
+            remember_coordinator_nudge(repo, &format!("cut-{n}"));
+        }
+        assert!(coordinator_nudged(repo, "cut-49"));
+        assert!(!coordinator_nudged(repo, "cut-0"), "an older cut is pruned");
+        let held = coordinator_nudges()
+            .lock()
+            .map(|set| {
+                set.iter()
+                    .filter(|entry| entry.starts_with("/private/tmp/shprd-nudge-prune-test-repo|"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(held, 1);
     }
 }
 

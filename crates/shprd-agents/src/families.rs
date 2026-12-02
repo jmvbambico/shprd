@@ -183,17 +183,27 @@ impl Families {
     /// as anthropic and `gpt-5-codex` as openai. [`None`] means the table knows
     /// the model no better than chance.
     pub fn family_of(&self, model: &str) -> Option<&str> {
-        model
+        let segments: Vec<&str> = model
             .split('/')
             .map(str::trim)
             .filter(|segment| !segment.is_empty())
+            .collect();
+        let last = segments.len().saturating_sub(1);
+        // The last segment is the model's own name, so a prefix of it is a
+        // match. The ones before it name a provider or a router, and only the
+        // provider's whole name counts: `openai-compatible` is a gateway to
+        // anyone's model, not OpenAI's (NA23).
+        segments
+            .iter()
+            .enumerate()
             .rev()
-            .find_map(|segment| self.match_segment(segment))
+            .find_map(|(at, segment)| self.match_segment(segment, at != last))
     }
 
-    /// The first family one of whose prefixes a word of `segment` starts with:
-    /// the whole segment first, then its `.`-separated words, last first.
-    fn match_segment(&self, segment: &str) -> Option<&str> {
+    /// The first family one of whose prefixes a word of `segment` starts with
+    /// (or equals, for a `provider` segment): the whole segment first, then its
+    /// `.`-separated words, last first.
+    fn match_segment(&self, segment: &str, provider: bool) -> Option<&str> {
         let lowered = segment.to_ascii_lowercase();
         std::iter::once(lowered.as_str())
             .chain(lowered.split('.').rev().filter(|word| !word.is_empty()))
@@ -201,10 +211,13 @@ impl Families {
                 self.families
                     .iter()
                     .find(|family| {
-                        family
-                            .prefixes
-                            .iter()
-                            .any(|prefix| word.starts_with(prefix.as_str()))
+                        family.prefixes.iter().any(|prefix| {
+                            if provider {
+                                word == prefix.as_str()
+                            } else {
+                                word.starts_with(prefix.as_str())
+                            }
+                        })
                     })
                     .map(|family| family.name.as_str())
             })
@@ -224,7 +237,8 @@ impl Families {
         }
         let own = vendor_name(spec.vendor);
         let family = self.family_of(model)?;
-        (family != own).then(|| family.to_owned())
+        (family != own && !spec.gateway_families.iter().any(|name| name == family))
+            .then(|| family.to_owned())
     }
 }
 
@@ -254,6 +268,14 @@ pub fn agent_vendor(
             && families.foreign_model(spec, model).is_some()
         {
             return None;
+        }
+        // A gateway family the spec declares is what answers, so a review of
+        // `claude/glm-5` counts as zhipu's, not anthropic's.
+        if let Some(model) = agent.model.as_deref()
+            && let Some(family) = families.family_of(model)
+            && spec.gateway_families.iter().any(|name| name == family)
+        {
+            return Some(family.to_owned());
         }
         return Some(vendor_name(spec.vendor).to_owned());
     }
@@ -322,6 +344,58 @@ mod tests {
             Ok(parsed) => parsed,
             Err(error) => panic!("`{agent}` should parse: {error}"),
         }
+    }
+
+    /// The `claude` harness spec, which the shipped table must hold.
+    fn claude_spec(specs: &[HarnessSpec]) -> &HarnessSpec {
+        match specs.iter().find(|spec| spec.id == "claude") {
+            Some(spec) => spec,
+            None => panic!("the shipped specs hold claude"),
+        }
+    }
+
+    /// NA23: a provider segment counts by its whole name, never by prefix.
+    #[test]
+    fn a_gateway_provider_is_not_a_vendor() {
+        let families = shipped();
+        assert_eq!(families.family_of("openai-compatible/my-local-model"), None);
+        assert_eq!(families.family_of("openai/gpt-5"), Some("openai"));
+        assert_eq!(
+            families.family_of("openrouter/anthropic/claude-opus-5-5"),
+            Some("anthropic")
+        );
+        // A model name is still matched by prefix, and a Bedrock id by its word.
+        assert_eq!(
+            families.family_of("us.anthropic.claude-x"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            families.family_of("openai-compatible/qwen3-coder"),
+            Some("alibaba")
+        );
+    }
+
+    /// NA23: a harness may declare the families a gateway lets it run.
+    #[test]
+    fn a_harness_may_declare_a_gateway_family() {
+        let families = shipped();
+        let mut specs = harness_specs();
+        let agent = parse("claude/glm-5", &specs);
+        // Shipped: refused, no vendor.
+        let claude = claude_spec(&specs);
+        assert!(families.foreign_model(claude, "glm-5").is_some());
+        assert_eq!(agent_vendor(&agent, &specs, &families), None);
+        // Declared: run, and counted as the gateway family's.
+        for spec in specs.iter_mut().filter(|spec| spec.id == "claude") {
+            spec.gateway_families = vec!["zhipu".to_owned()];
+        }
+        let claude = claude_spec(&specs);
+        assert!(families.foreign_model(claude, "glm-5").is_none());
+        assert!(families.foreign_model(claude, "deepseek-v4").is_some());
+        assert_eq!(
+            agent_vendor(&agent, &specs, &families).as_deref(),
+            Some("zhipu")
+        );
     }
 
     #[test]
