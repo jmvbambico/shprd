@@ -196,12 +196,13 @@ export function feedBeat(owner, cx, options = {}) {
     owner.feedSeen = stamp;
     const mine = owner.client?.id?.() ?? null;
     const c = entry.c ?? null;
-    const moved = owner.feedStamp !== undefined && c !== owner.feedStamp;
     if (feed.sid !== mine || entry.v !== heldVersion(owner)) {
+      // The board moved: a pass or a ledger write, which bump the change file too.
+      // That is not a settings write, so `onStamp` is not told (each engine pass
+      // re-read the settings in two panes, D45).
       owner.feedTried = now;
       owner.feedStamp = c;
       owner.refresh(cx);
-      if (moved) onStamp?.(cx);
       return "read";
     }
     if (owner.feedStamp === undefined) owner.feedStamp = c;

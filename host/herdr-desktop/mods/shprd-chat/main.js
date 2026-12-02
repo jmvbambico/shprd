@@ -95,6 +95,13 @@ const FLOOR_MS = 3000;
 /** The longest one read of the service may take before the chat says so, ms. */
 const READ_MS = 20000;
 
+/**
+ * How often the timer reads the conversation while the window's reader is live, ms.
+ * The service pokes the change file when the agent's record grows, and that poke
+ * reads it at once; this floor covers a record the service is not watching yet.
+ */
+const LINKED_FLOOR_MS = 15_000;
+
 /** The longest "Loading…" is drawn for a conversation, ms: after it, the empty chat or the reason. */
 const LOADING_MS = 4000;
 
@@ -267,7 +274,7 @@ export default class Chat extends View {
     // The conversation's own floor: an agent's transcript moves with no ledger write, so
     // the chat page is read on it. The board and its asks are not (D18): they are read
     // when the window's one reader says the board moved (`lib/feed.js`), on [`beat`].
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx, "floor"));
     cx.timer.every(BEAT_MS, (cx) => this.beat(cx));
     // The app's way into a focusable mod (`herdr-app do shprd-chat.<command>`, the palette, a
     // key): one command at a time. A live check has no pointer or keyboard for the window, so
@@ -387,7 +394,10 @@ export default class Chat extends View {
    * bug 5). A read that answers nothing is a failure, so a dead port is looked
    * for again rather than kept.
    */
-  refresh(cx = this.cx) {
+  refresh(cx = this.cx, why = "ask") {
+    // Anything but the timer, a paint or the reader's token (a send, a switch, an
+    // answer) reads the conversation whatever its floor says.
+    if (why === "ask") this.chatDue = true;
     // One read at a time: a refresh asked for while another runs is folded into
     // one more run after it, never started beside it.
     return singleFlight(this, () => this.bounded(cx));
@@ -458,8 +468,16 @@ export default class Chat extends View {
       // its answer another conversation's, which is not folded into this one.
       if (this.slot !== undefined && this.slotKey() !== this.slot) this.forget(false);
       const slot = this.slot;
-      const boardOnly = this.boardOnly === true && this.chat !== null && this.loaded?.has(slot);
+      const chatDue = this.chatDue === true;
+      this.chatDue = false;
+      // With the reader's token live, the record's growth arrives as a poke (above):
+      // the timer's own look at the conversation is a slow floor then, not every 3 s.
+      const linked = readFeed()?.sid === this.client.id();
+      const floorDue = Date.now() - (this.chatAt ?? 0) >= (linked ? LINKED_FLOOR_MS : FLOOR_MS) - 100;
+      const held = this.chat !== null && this.loaded?.has(slot);
+      const boardOnly = held && !chatDue && (this.boardOnly === true || !floorDue);
       this.boardOnly = false;
+      if (!boardOnly) this.chatAt = Date.now();
       // The conversation first: it is what the person is looking at. The board,
       // the asks and the model are read beside each other afterwards, not in series.
       if (space !== null && !boardOnly) {
@@ -661,13 +679,19 @@ export default class Chat extends View {
     // A settings write touches the change file without moving the board: the
     // coordinator's model button reads them again then, and only then.
     const moved = !first && (entry.c ?? null) !== (this.feedStamp ?? null);
-    if (moved) this.settingsDue = true;
     this.feedStamp = entry.c ?? null;
-    // Only the board moved (a pass's stamp, an agent that started): the conversation
-    // is not re-read for it, the timer and a change-file bump do that. A bump (the
-    // service pokes it when the agent's record grows) reads the conversation at once.
-    if (this.boardDue && !moved && !first) this.boardOnly = true;
-    if (this.boardDue || this.settingsDue) this.refresh(cx);
+    // Every pass and every ledger write moves the board and bumps the change file
+    // together: that is the board's news, read alone, and neither the conversation
+    // nor the settings are read for it. The change file moving with the board held
+    // is the service's poke for something the board does not carry: the agent's
+    // record grew (`hub.poke` in the service's transcript watch) or a settings
+    // write. Then the conversation and the settings are read at once (D18, D45).
+    if (this.boardDue && !first) this.boardOnly = true;
+    else if (moved) {
+      this.settingsDue = true;
+      this.chatDue = true;
+    }
+    if (this.boardDue || this.settingsDue || this.chatDue) this.refresh(cx, "feed");
   }
 
   /**
@@ -1278,7 +1302,7 @@ export default class Chat extends View {
     // timer's read used to queue a second one after it (D18).
     if (this.loading || this.__flight || Date.now() - this.loadedAt < FLOOR_MS) return;
     this.loading = true;
-    this.refresh().finally(() => {
+    this.refresh(this.cx, "floor").finally(() => {
       this.loading = false;
       this.loadedAt = Date.now();
     });
