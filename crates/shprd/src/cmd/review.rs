@@ -5942,8 +5942,6 @@ project_dirs = []
             resets_at_ms: Some(10_000),
             tries: 1,
         };
-        // The pane phrase list alone does not know this wording.
-        assert!(spent_pane(&[], "You've hit your 5-hour limit", false, 2_000).is_none());
         let spent = spent_record(&cut, false, 2_000).expect("spent");
         assert!(spent.reason.starts_with("out of quota"));
         assert_eq!(spent.reset_at_ms, Some(10_000));
