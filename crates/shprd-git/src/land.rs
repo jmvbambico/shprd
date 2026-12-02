@@ -536,7 +536,11 @@ pub fn land(
         // the forge) already merged this very commit: adopt it, open nothing.
         return Ok(Landed::AlreadyMerged { pr: Some(pr), head });
     }
-    push(git, landing.branch)?;
+    if push(git, landing.branch)? {
+        // The branch moved: what the forge remembered about its pull request
+        // (a status at the old tip) is stale and would read as `HeadMoved`.
+        forge.invalidate(landing.branch);
+    }
     let pr = open_or_refresh(forge, landing)?;
     let status = forge.status(pr.number)?;
     if status.merged {
@@ -780,7 +784,30 @@ pub fn tip_of_branch(dir: &Path, branch: &str) -> Result<String, GitError> {
 /// in a local worktree, which moves the local integration ref apart from the
 /// remote's.
 pub fn forge_expected(git: &Git) -> bool {
-    forge_expected_with(git, |host| gh_authed(git.dir(), host))
+    /// How long an answer for one repository holds: a remote or a sign-in does
+    /// not change within a pass, and a pass asks this several times.
+    const TTL: std::time::Duration = std::time::Duration::from_secs(20);
+    type Memo = std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Instant, bool)>>;
+    static MEMO: Memo = std::sync::Mutex::new(Vec::new());
+    let key = git.dir().to_path_buf();
+    let fresh = |memo: &Memo| {
+        let memo = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.iter()
+            .find(|(dir, at, _)| *dir == key && at.elapsed() < TTL)
+            .map(|(_, _, answer)| *answer)
+    };
+    if let Some(answer) = fresh(&MEMO) {
+        return answer;
+    }
+    let answer = forge_expected_with(git, |host| gh_authed(git.dir(), host));
+    let mut memo = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    memo.retain(|(dir, at, _)| *dir != key && at.elapsed() < TTL);
+    memo.push((key, std::time::Instant::now(), answer));
+    answer
 }
 
 /// [`forge_expected`] with the forge-client check given: a GitHub remote always
@@ -1020,20 +1047,18 @@ fn base_revision(git: &Git, base: &str) -> String {
 /// the remote's own hooks. The push itself may rewrite a branch whose attempt
 /// was replaced, so it is a lease: another writer's commits are never
 /// overwritten silently.
-fn push(git: &Git, branch: &str) -> Result<(), GitError> {
+fn push(git: &Git, branch: &str) -> Result<bool, GitError> {
     let head = git.head_sha()?;
     let remote = remote_of(git).unwrap_or_else(|| DEFAULT_REMOTE.to_string());
+    // The tracking ref our own last push (or fetch) left: no network round
+    // trip. A branch moved by another writer is caught by the lease below
+    // whenever the tip differs.
     let there = git
-        .run(&["ls-remote", &remote, &format!("refs/heads/{branch}")])
-        .ok()
-        .and_then(|out| {
-            out.split_whitespace()
-                .next()
-                .map(|sha| sha == head.as_str())
-        })
+        .rev_parse(&format!("refs/remotes/{remote}/{branch}"))
+        .map(|sha| sha == head)
         .unwrap_or(false);
     if there {
-        return Ok(());
+        return Ok(false);
     }
     git.run(&[
         "push",
@@ -1042,7 +1067,7 @@ fn push(git: &Git, branch: &str) -> Result<(), GitError> {
         &remote,
         branch,
     ])
-    .map(|_| ())
+    .map(|_| true)
 }
 
 /// The task's open pull request, with its body refreshed, or a new one.
@@ -1371,6 +1396,21 @@ mod tests {
             &["rev-parse", "refs/remotes/origin/shprd/r1/T1"],
         );
         assert_eq!(pushed, fixture.head);
+    }
+
+    #[test]
+    fn a_branch_advanced_on_an_existing_remote_branch_drops_the_cached_status() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = fixture.forge(Some(true));
+        let _ = land_with(&fixture, &forge, MergePolicy::Ask, false);
+        let first = forge.invalidated().len();
+        // The remote branch now exists; the worker pushes a newer tip.
+        fixture.git_in(
+            &fixture.worktree.clone(),
+            &["commit", "--allow-empty", "-m", "more"],
+        );
+        let _ = land_with(&fixture, &forge, MergePolicy::Ask, false);
+        assert!(forge.invalidated().len() > first);
     }
 
     #[test]

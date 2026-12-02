@@ -35,6 +35,7 @@ toml_edit.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 ratatui.workspace = true
 shprd-tui = { path = "../shprd-tui" }
 sha2.workspace = true
