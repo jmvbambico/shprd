@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SHP-124: Accept finishes in the desktop once Settings is unlocked with the login password, by REAL clicks and keys.
+"""SHP-124: Accept finishes in the desktop once the login password is set in Settings, by REAL clicks and keys.
 
     python3 test/e2e/scenario_accept_password.py --shprd target/debug/shprd --mods host/herdr-desktop --out DIR
 
@@ -7,9 +7,9 @@ ONE private Herdr window with a private HOME (so no real agent CLI, credential o
 harness names are stand-ins that print a line and sleep), a fresh app home, and a temp repository with two ready
 tasks that each change a protected path (.github/workflows/*.yml) under `merge = "auto"`, so the engine waits for
 the person. Shots: the Tasks pane with the decision card; the Accept popup's one Settings line when no password is set
-(no password field); Settings opened from it, the password set (both boxes masked), locked, then unlocked
-(masked); the same Accept going straight through; T2 accepted with one press. No browser is opened and no
-model is called. The window is torn down by recorded pid.
+(no password field); Settings opened from it and the password set (both boxes masked), which writes the user key
+(~/.config/shprd/user.key, 0600); a desktop restart; T1's Accept then going straight through with no prompt; T2
+accepted with one press. No browser is opened and no model is called. The window is torn down by recorded pid.
 """
 import argparse
 import os
@@ -247,55 +247,49 @@ def main():
         # A debug build hashes slowly (argon2): wait for the service to say it is set.
         sc.wait_for(lambda: (sc.api(e, "GET", "/api/password", folder) or {}).get("set"), "the password is set", 300, 3.0)
         time.sleep(4)
-        p = sc.shot(e, out, "3d-settings-set-unlocked")
+        p = sc.shot(e, out, "3d-settings-set")
+        key_file = f"{env.shprd_home}/.config/shprd/user.key"
+        sc.wait_for(lambda: os.path.exists(key_file), "the user key is written in the shprd config", 60, 1.0)
+        mode = os.stat(key_file).st_mode & 0o777
+        sc.say(f"user key file: {key_file} mode {oct(mode)}")
+        assert mode == 0o600, f"the user key file is {oct(mode)}"
+        assert not key_file.startswith(folder), "the key is never under the repository"
 
-        # 4. Lock, then unlock by typing the password once (masked) in the Unlock box.
-        lk = rc.find(p, "Lock", nth=-1)
-        if lk:
-            click(lk, size, "Lock")
-            time.sleep(2)
-        else:
-            sc.say("no Lock button (the Set's answer came after the desktop stopped waiting); unlocking anyway")
-        p = sc.shot(e, out, "4a-settings-locked")
-        ws, size = rc.words(p)
-        logins = [w for w in ws if w[4].strip(".,:") == "Login"]
-        logins.sort(key=lambda w: (w[1], w[0]))
-        assert len(logins) >= 2, "no Unlock box label"
-        lb = logins[1]
-        click((lb[0] + lb[2] / 2, lb[1] + lb[3] / 2 + 28), size, "Unlock box")
-        rc.type_text(pids, PASSWORD, log=sc.say)
-        p = sc.shot(e, out, "4b-settings-unlock-masked")
-        ub = rc.find(p, "Unlock", nth=-1)
-        assert ub, "no Unlock button"
-        click(ub, size, "Unlock")
-
-        def unlocked():
-            q = sc.shot(e, out, "4c-settings-unlocked")
-            return any(w[4] == "Unlocked" for w in rc.words(q)[0])
-
-        sc.wait_for(unlocked, "Settings says Unlocked", 300, 4.0)
-        sc.run(["herdr-app", "do", "overlay.close"], e, timeout=20)
+        # 4. Restart the desktop: the window goes and comes back; nothing is kept in a mod's memory.
+        sc.stop_window(env)
+        sc.say("desktop stopped")
         time.sleep(3)
+        e = sc.start_window(env, binary_dir)
+        assert e, "the window came back"
+        pids = rc.window_pid(env.window.pid)
+        sc.app_do(e, "layout.switch", name="shprd")
+        time.sleep(3)
+        if not sc.service(e):
+            sc.app_do(e, "space.new", folder=folder, name="shop")
+        sc.wait_for(lambda: sc.service(e), "service up after the restart", 120)
+        sc.wait_for(lambda: (lambda st: st if len(st.get("tasks", [])) >= 2 else None)(sc.api(e, "GET", "/api/state", folder)), "T1,T2 on the board again", 90, 2.0)
+        sc.run(["herdr-app", "do", "layout.select", "--stack", "tasks", "--child", "tasks-list"], e, timeout=20)
+        time.sleep(5)
+        sc.shot(e, out, "4-after-restart")
 
-        # 5. Back in the popup (still open on T1): Accept goes straight through, no prompt.
-        p = sc.shot(e, out, "5a-popup-after-unlock")
-        apx, size = dialog_accept(p)
-        assert apx, "the popup is still open on T1 with its Accept"
+        # 5. T1 again, after the restart: the card's Accept goes straight through, no prompt.
         after = None
-        for attempt in range(3):  # the first click after an overlay closes may only focus the window
-            click(apx, size, f"T1 Accept (unlocked, try {attempt + 1})")
+        for attempt in range(3):  # the first click after a window comes up may only focus it
+            apx, size = open_dialog("T1", f"after-restart-{attempt + 1}")
+            sc.shot(e, out, "5a-t1-popup-after-restart")
+            click(apx, size, f"T1 Accept (after restart, try {attempt + 1})")
             try:
                 after = sc.wait_for(lambda: moved("T1"), "T1 merging or done", 60, 2.0)
             except Exception:
                 after = None
             if after:
                 break
-        sc.shot(e, out, "5b-t1-landed")
+        sc.shot(e, out, "5b-t1-landed-after-restart")
         sc.say(f"T1 after: {after and after['derived']}")
         # 6. T2: its card from the row, then one press of Accept in it; no password asked.
         sc.run(["herdr-app", "do", "layout.select", "--stack", "tasks", "--child", "tasks-list"], e, timeout=20)
         time.sleep(3)
-        apx, size = open_dialog("T2", "unlocked")
+        apx, size = open_dialog("T2", "set")
         sc.shot(e, out, "6a-t2-card-no-prompt")
         after2 = None
         for attempt in range(3):
