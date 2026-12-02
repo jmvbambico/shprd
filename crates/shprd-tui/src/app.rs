@@ -331,6 +331,7 @@ mod tests {
         model.snapshot(
             SnapshotDto {
                 seq: 0,
+                version: None,
                 run: None,
                 last_tick: None,
                 hint: Some("no tasks yet: say what you want in the chat".to_owned()),
