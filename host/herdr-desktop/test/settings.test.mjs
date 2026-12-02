@@ -1405,3 +1405,15 @@ test("a write to every repository that this repo overrides says so, in the switc
   assert.match(view.refusal.text, /this repo sets its own value/);
   assert.ok(view.refusal.text.includes(`“${LEVEL.label}” to “${scopeOf("repo").word}”`), view.refusal.text);
 });
+
+// -- SHP-125: Settings in a narrow pane ---------------------------------------------
+
+test("the window keeps a narrow pane usable: the page list shrinks, rows wrap by word", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-settings/main.js", import.meta.url)), "utf8");
+  const num = (name) => Number(new RegExp(`const ${name} = (\\d+);`).exec(src)?.[1]);
+  assert.ok(num("NAV_MIN_W") < num("NAV_W"), "the page list can shrink to a rail");
+  assert.ok(num("PAGE_MIN_W") >= 240, "the page keeps a readable column");
+  assert.ok(num("TEXT_MIN_W") >= 120, "a row's words keep a floor, so the control wraps under them instead");
+  assert.ok(src.includes(".min_w(PAGE_MIN_W)") && src.includes(".min_w(NAV_MIN_W)"));
+  assert.equal((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 2, true, "role rows and the generic row wrap");
+});
