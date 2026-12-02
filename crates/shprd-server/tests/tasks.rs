@@ -1809,7 +1809,12 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     let with_first = fixture
         .act_with(accept.clone(), &[("x-shprd-grant", first_grant.clone())])
         .await;
-    assert_eq!(with_first.status, StatusCode::NOT_FOUND, "{:?}", with_first.body);
+    assert_eq!(
+        with_first.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        with_first.body
+    );
     // A change without, or with a wrong, current password is refused and changes nothing.
     for current in [None, Some("wrong one")] {
         let mut body = json!({"password": "second long passphrase"});
@@ -1835,7 +1840,10 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         .await;
     assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
     // A change ends the old grant and hands a new one.
-    let second_grant = changed.json()["grant"].as_str().expect("a grant").to_string();
+    let second_grant = changed.json()["grant"]
+        .as_str()
+        .expect("a grant")
+        .to_string();
     let old_one = fixture
         .act_with(accept.clone(), &[("x-shprd-grant", first_grant.clone())])
         .await;
@@ -1933,7 +1941,10 @@ async fn unlocking_trades_the_password_for_a_grant_that_accepts_with_no_prompt()
         .await;
     assert_eq!(unlocked.status, StatusCode::OK, "{:?}", unlocked.body);
     assert!(!format!("{:?}", unlocked.body).contains("shprd test password"));
-    let grant = unlocked.json()["grant"].as_str().expect("a grant").to_string();
+    let grant = unlocked.json()["grant"]
+        .as_str()
+        .expect("a grant")
+        .to_string();
     let life = unlocked.json()["expires_in"].as_u64().expect("its life");
     assert!(life > 11 * 60 * 60 && life <= 12 * 60 * 60, "{life}");
     // Accept and Override now pass the second factor with the grant alone.
@@ -1957,8 +1968,6 @@ async fn unlocking_trades_the_password_for_a_grant_that_accepts_with_no_prompt()
     shprd_remote::PasswordStore::new(fixture._state.path())
         .clear()
         .expect("clears");
-    let none = fixture
-        .act_with(accept, &[("x-shprd-grant", grant)])
-        .await;
+    let none = fixture.act_with(accept, &[("x-shprd-grant", grant)]).await;
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 }

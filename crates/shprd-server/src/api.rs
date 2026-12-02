@@ -1396,7 +1396,12 @@ async fn action(
         let ok = set
             && (state.remote.grant_ok(&grant)
                 || (!given.is_empty()
-                    && state.remote.password().verify(&given).await.unwrap_or(false)));
+                    && state
+                        .remote
+                        .password()
+                        .verify(&given)
+                        .await
+                        .unwrap_or(false)));
         if !ok {
             return Err(ApiReject::reauth());
         }
