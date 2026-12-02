@@ -961,8 +961,10 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
     #[cfg(test)]
     BOARD_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    let version = content_version(&body);
+    let body = with_version(body, &version);
     let board = Arc::new(Board {
-        version: content_version(&body).into(),
+        version: version.into(),
         body: Bytes::from(body),
         built: Instant::now(),
         key: key.clone().unwrap_or_default(),
@@ -983,6 +985,29 @@ fn content_version(body: &[u8]) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// `body` (a snapshot's JSON object, serialized with no `version`) with
+/// `"version":"<version>"` as its first member.
+///
+/// The version is the hash of the body without it, so it cannot be serialized
+/// in the first pass; it is spliced in after the opening brace instead of
+/// serializing the board twice. A client that cannot read the `ETag` header (a
+/// Herdr mod's `fetch` has no headers) reads it here and sends it back as
+/// `?since=`.
+fn with_version(body: Vec<u8>, version: &str) -> Vec<u8> {
+    let Some((&b'{', rest)) = body.split_first() else {
+        return body;
+    };
+    let member = format!("\"version\":\"{version}\"");
+    let mut out = Vec::with_capacity(body.len() + member.len() + 1);
+    out.push(b'{');
+    out.extend_from_slice(member.as_bytes());
+    if rest.first() != Some(&b'}') {
+        out.push(b',');
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 /// How long a built board is served when the log has not changed.
@@ -1548,10 +1573,12 @@ async fn agent_attach(
 ///
 /// It is a read of the shipped tables, except for a program that lists its own
 /// models: that listing is a process, so it runs on a blocking thread and with
-/// the `PATH` the binary passed in ([`AppState::path_env`]).
+/// the `PATH` the binary passed in ([`AppState::path_env`]), and its answer is
+/// served again for [`roster_api::ROSTER_TTL`] ([`roster_api::cached`]).
 async fn roster(State(state): State<AppState>) -> Result<Json<RosterDto>, ApiReject> {
     let answer =
-        blocking(move || roster_api::read(state.data.as_ref(), state.path_env.as_deref())).await?;
+        blocking(move || roster_api::cached(state.data.as_ref(), state.path_env.as_deref()))
+            .await?;
     Ok(Json(answer))
 }
 

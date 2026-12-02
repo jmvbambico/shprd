@@ -1307,3 +1307,153 @@ fn the_same_words_sent_twice_both_show() {
     assert_eq!(asked(&transcript.read("").unwrap()), 2);
     assert_eq!(asked(&transcript.read_tail().unwrap()), 2);
 }
+
+/// OpenCode's database is paged in SQL (audit A49): a session of 450 messages
+/// reads as a 200-message tail, then back to the start and forward again, every
+/// message once, each with its own parts.
+#[test]
+fn a_long_opencode_session_pages_in_sql_with_nothing_lost_or_repeated() {
+    let (_dir, home) = recorded("opencode");
+    let transcript = locate("opencode", &home);
+    let db = home.join(".local/share/opencode/opencode.db");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let base: i64 = connection
+        .query_row("SELECT MAX(time_created) FROM message", (), |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let before = transcript.read("").unwrap().messages.len();
+    for n in 0..450i64 {
+        let id = format!("msg_page_{n:04}");
+        let header = serde_json::json!({"id": id, "role": "user", "sessionID": "ses_fixture", "time": {"created": base + 1 + n}});
+        connection
+            .execute(
+                "INSERT INTO message VALUES (?1, 'ses_fixture', ?2, ?2, ?3)",
+                (&id, base + 1 + n, header.to_string()),
+            )
+            .unwrap();
+        let part = serde_json::json!({"type": "text", "text": format!("page {n}")});
+        connection
+            .execute(
+                "INSERT INTO part VALUES (?1, ?2, 'ses_fixture', ?3, ?3, ?4)",
+                (
+                    format!("prt_page_{n:04}"),
+                    &id,
+                    base + 1 + n,
+                    part.to_string(),
+                ),
+            )
+            .unwrap();
+    }
+    let total = before + 450;
+    let tail = transcript.read_tail().unwrap();
+    assert_eq!(tail.messages.len(), shprd_agents::transcript::MAX_MESSAGES);
+    assert_eq!(tail.messages.last().unwrap().text, "page 449");
+    assert_eq!(tail.cursor, format!("ses_fixture@{total}"));
+    let mut pages = vec![tail.messages.clone()];
+    let mut older = tail.older.clone();
+    while let Some(cursor) = older {
+        let page = transcript.read_before(&cursor).unwrap();
+        older = page.older.clone();
+        pages.push(page.messages);
+    }
+    let backwards: Vec<String> = pages
+        .iter()
+        .rev()
+        .flatten()
+        .map(|m| m.text.clone())
+        .collect();
+    let mut forwards = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let page = transcript.read(&cursor).unwrap();
+        forwards.extend(page.messages.iter().map(|m| m.text.clone()));
+        cursor = page.cursor;
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(backwards, forwards);
+    let paged: Vec<String> = forwards.into_iter().skip(before).collect();
+    assert_eq!(
+        paged,
+        (0..450).map(|n| format!("page {n}")).collect::<Vec<_>>()
+    );
+    assert!(transcript.read(&cursor).unwrap().messages.is_empty());
+}
+
+/// The question a record waits on is parsed once per change of the record, and
+/// a record that grows is read again (audit A49).
+#[test]
+fn a_pending_question_follows_the_record_as_it_grows() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join(".claude/projects/-work-repo");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("ask-2099.jsonl");
+    let ask = serde_json::json!({
+        "type": "assistant", "isSidechain": false, "timestamp": "2099-01-01T00:00:00.000Z",
+        "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_2099", "name": "AskUserQuestion",
+            "input": {"questions": [{"question": "shprd test question?", "header": "Test", "multiSelect": false,
+                "options": [{"label": "Yes", "description": "y"}, {"label": "No", "description": "n"}]}]}}]},
+    });
+    fs::write(&path, format!("{ask}\n")).unwrap();
+    let transcript =
+        Transcript::locate(harness("claude").transcript(), home.path(), Path::new(CWD)).unwrap();
+    let first = transcript
+        .pending_question()
+        .unwrap()
+        .expect("a question waits");
+    assert_eq!(first.id, "toolu_2099");
+    assert_eq!(transcript.pending_question().unwrap(), Some(first));
+    let answer = serde_json::json!({
+        "type": "user", "isSidechain": false, "timestamp": "2099-01-01T00:00:05.000Z",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2099", "content": "Yes"}]},
+    });
+    append_line(&path, &answer.to_string());
+    assert_eq!(
+        transcript.pending_question().unwrap(),
+        None,
+        "the answered question is gone"
+    );
+}
+
+/// Codex's rollouts are judged by time first and only the best are opened, and
+/// an agent's own rollout is remembered once found (audit A49): a later look
+/// finds the same one, a newer rollout of another directory never wins.
+#[test]
+fn codex_finds_its_own_rollout_among_others_and_keeps_it() {
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join(".codex/sessions/2099/01/01");
+    fs::create_dir_all(&day).unwrap();
+    let rollout = |name: &str, cwd: &str| {
+        let path = day.join(format!("rollout-{name}.jsonl"));
+        let meta = serde_json::json!({"type": "session_meta", "payload": {"id": name, "cwd": cwd}});
+        fs::write(&path, format!("{meta}\n")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        path
+    };
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    rollout("2099-a-other", "/work/other");
+    let mine = rollout("2099-b-mine", CWD);
+    rollout("2099-c-other", "/work/other");
+    let spec = harness("codex");
+    let roots = shprd_agents::transcript::Roots::at(home.path());
+    let newest = Transcript::locate_in(spec.transcript(), &roots, Path::new(CWD)).unwrap();
+    assert_eq!(
+        newest.path(),
+        Some(mine.as_path()),
+        "the newest of this directory's"
+    );
+    let since = Some(start);
+    let own = Transcript::locate_since(spec.transcript(), &roots, Path::new(CWD), since).unwrap();
+    assert_eq!(own.path(), Some(mine.as_path()));
+    rollout("2099-d-mine-later", CWD);
+    let again = Transcript::locate_since(spec.transcript(), &roots, Path::new(CWD), since).unwrap();
+    assert_eq!(
+        again, own,
+        "the first begun since the start stays the agent's own"
+    );
+}

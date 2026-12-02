@@ -59,6 +59,7 @@ import {
   stateHome,
   terminalName,
 } from "./lib/client.js";
+import { BoardReader } from "./lib/feed.js";
 import { icon, openSettings } from "./lib/panel.js";
 import { SPACE, TEXT } from "./lib/tokens.js";
 
@@ -84,7 +85,13 @@ export default class Chrome extends View {
     this.folder = activeFolder();
     this.synced = "";
     this.cleaned = false;
+    this.published = null;
     this.look();
+    // The window's one board reader (D17): the footer is always mounted and already owns
+    // the service, so it reads the board for every pane and publishes a small token
+    // (`lib/feed.js`); the panes read only when that token names a board they lack.
+    this.reader = new BoardReader();
+    this.reader.start(cx);
     cx.timer.every(FLOOR_MS, (cx) => this.look(cx));
     cx.timer.every(WATCH_MS, (cx) => {
       // A switch of space is a repaint of the footer's words and, when the
@@ -157,8 +164,10 @@ export default class Chrome extends View {
       this.service = null;
     }
     if (this.service && this.service.record.id !== before) this.synced = "";
+    // No repaint of its own: the footer's rows never change with the service, and a
+    // redraw of one mod is a redraw of the window (D19). `publish` repaints the panes
+    // that show the service's state, and only when it moved.
     this.publish();
-    cx.notify();
     if (this.service === null && !this.reconnecting && !this.starting) {
       if (this.failedAt == null || Date.now() - this.failedAt > RETRY_MS) await this.start();
     }
@@ -216,17 +225,24 @@ export default class Chrome extends View {
     }
   }
 
-  /** Tells the other panels how the service is doing. */
+  /**
+   * Tells the other panels how the service is doing, only when that changed: a shared
+   * write repaints every mod, and the look runs every 8 s (D19).
+   */
   publish() {
     const folder = this.folder;
     const phase = this.service ? "up" : this.reconnecting ? "reconnecting" : this.starting ? "starting" : this.failure ? "failed" : "none";
-    setShared(SERVICE_STATUS, {
+    const status = {
       folder,
       repo: repoName(folder ?? ""),
       phase,
       reason: this.failure,
       port: this.service?.record.port ?? null,
-    });
+    };
+    const text = JSON.stringify(status);
+    if (text === this.published && JSON.stringify(shared(SERVICE_STATUS) ?? null) === text) return;
+    this.published = text;
+    setShared(SERVICE_STATUS, status);
   }
 
   /**

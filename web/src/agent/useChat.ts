@@ -6,8 +6,17 @@ import { ApiError, type ApiClient } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
 import { empty, fold, outgoing, prepend, type Chat } from "./chatModel";
 
-/** How often the chat reads when nothing woke it, ms (the window's floor). */
+/** How often the chat reads when the change feed cannot hear the service, ms. */
 export const FLOOR_MS = 3000;
+
+/**
+ * How often the chat reads while the feed hears the service, ms.
+ *
+ * The service pokes the feed when the agent's record grows, so a notice is what
+ * wakes the chat; this slow floor only covers a record it is not watching yet.
+ * A hidden page reads on neither (audit D44: it polled every 3 s, seen or not).
+ */
+export const LINKED_FLOOR_MS = 15_000;
 
 /** How many pages one look takes before leaving the rest to the next. */
 const PAGES = 4;
@@ -53,6 +62,9 @@ export function useChat(client: ApiClient, space: string): ChatState {
   // space starts a new generation and never clears a read still running for the old one.
   const generation = useRef(0);
   const busy = useRef(-1);
+  // Whether the change feed hears the service, and when the last read began.
+  const linked = useRef(false);
+  const lastRead = useRef(0);
 
   const refresh = useCallback(async () => {
     const mine = generation.current;
@@ -60,6 +72,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
       return;
     }
     busy.current = mine;
+    lastRead.current = Date.now();
     const asked = current.current;
     try {
       for (let page = 0; page < PAGES; page += 1) {
@@ -102,11 +115,33 @@ export function useChat(client: ApiClient, space: string): ChatState {
   }, [space, refresh]);
 
   useEffect(() => {
-    const timer = setInterval(() => void refresh(), FLOOR_MS);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      const floor = linked.current ? LINKED_FLOOR_MS : FLOOR_MS;
+      if (Date.now() - lastRead.current >= floor - 50) {
+        void refresh();
+      }
+    }, FLOOR_MS);
+    // A page that comes back into view catches up at once.
+    const onShow = () => {
+      if (document.visibilityState === "visible") {
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onShow);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onShow);
+    };
   }, [refresh]);
 
-  useLiveRefresh(client, () => void refresh());
+  useLiveRefresh(client, () => void refresh(), {
+    onLink: (connected) => {
+      linked.current = connected;
+    },
+  });
 
   const send = useCallback(
     async (text: string) => {

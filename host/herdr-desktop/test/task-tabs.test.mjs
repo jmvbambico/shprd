@@ -9,7 +9,7 @@ import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 import * as herdr from "herdr";
-import { activeTaskId, openTaskChat, openNeeds, openThread, sweepTaskTabs, taskTabOf } from "../mods/lib/panel.js";
+import { activeTaskId, editTaskTabs, openTaskChat, openNeeds, openThread, sweepTaskTabs, taskTabOf } from "../mods/lib/panel.js";
 import { herdrSpaceOf } from "../mods/lib/tree.js";
 import { tabRows } from "../mods/lib/tabstrip.js";
 
@@ -227,4 +227,25 @@ test("a task tab selects on click, even when tabs shifted between press and rele
   // The tab pressed closed meanwhile (an ended tab swept): a click, not a move.
   assert.deepEqual(pillRelease({ id: "gone", index: 1 }, rows[1], rows), { select: "tab-t34" });
   assert.deepEqual(pillRelease(rows[0], rows[1], rows), { move: "coord", index: 2 }, "a real drag still moves");
+});
+
+test("two panes adding a task tab in one beat both keep their entry (D24)", () => {
+  // Another pane writes its entry between this pane's write and its read-back.
+  let table = { T0: "tab-0" };
+  let raced = false;
+  const get = () => table;
+  const put = (_key, next) => {
+    table = next;
+    if (!raced) {
+      raced = true;
+      table = { T0: "tab-0", T2: "tab-2" };
+    }
+  };
+  editTaskTabs((t) => ({ ...t, T1: "tab-1" }), put, get);
+  assert.deepEqual(table, { T0: "tab-0", T2: "tab-2", T1: "tab-1" });
+  // An edit that changes nothing writes nothing.
+  let writes = 0;
+  editTaskTabs((t) => ({ ...t }), () => (writes += 1), get);
+  editTaskTabs(() => null, () => (writes += 1), get);
+  assert.equal(writes, 0);
 });

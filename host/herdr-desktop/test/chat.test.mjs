@@ -1103,3 +1103,48 @@ test("Show terminal in a pane fixed to a task opens that task's terminal in the 
   view.showTerminal();
   assert.equal(herdr.SHARED.get("shprd.pane.terminal").space, COORDINATOR, "the coordinator still asks its own pane");
 });
+
+// -- reads on change (SHP-104: D18, D45) ---------------------------------------
+
+test("a pass moves only the board: the chat reads the board, not its conversation or settings", async () => {
+  const { view, calls, cx } = panel([page()]);
+  view.loaded = new Set();
+  let boards = 0;
+  view.client.state = async () => {
+    boards += 1;
+    return { version: "v1", tasks: [], asks: [] };
+  };
+  await view.refresh();
+  const chats = () => calls.filter((call) => call.method === "GET" && call.path.startsWith("/api/chat")).length;
+  assert.equal(chats(), 1);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const token = (v, c) => herdr.setShared("board.feed", { sid: "abc", boards: { "": { v, c } } });
+
+  token("v1", "1:1");
+  view.beat(cx);
+  await settle();
+  assert.equal(chats(), 1, "the first look at the token is no reason to read");
+
+  // A pass: the board's version and the change file move together.
+  token("v2", "2:2");
+  view.beat(cx);
+  await settle();
+  assert.equal(chats(), 1, "the conversation is not read for a pass");
+  assert.ok(!view.settingsDue, "nor the settings");
+  assert.ok(boards >= 2, "the board is");
+
+  // The change file alone: the agent's record grew (the service's poke) or a settings write.
+  view.client.state = async () => ({ version: "v2", tasks: [], asks: [] });
+  view.state = { version: "v2", tasks: [], asks: [] };
+  token("v2", "3:3");
+  view.beat(cx);
+  await settle();
+  assert.equal(chats(), 2, "a poke reads the conversation at once");
+
+  // The timer inside the slow floor reads no conversation while the reader is live.
+  await view.refresh(cx, "floor");
+  assert.equal(chats(), 2);
+  // A send or a switch reads it whatever the floor.
+  await view.refresh();
+  assert.equal(chats(), 3);
+});

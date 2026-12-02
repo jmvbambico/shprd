@@ -26,7 +26,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
-import { RepoCache, activeFolder, attach, ensureClient, normalizeFolder, downNotice, onNoService, onReadError, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, ensureClient, normalizeFolder, downNotice, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
 import {
   counts,
@@ -51,10 +51,7 @@ import { needsUserKey } from "./lib/userkey.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
-
-/** How often the panel reads the board when the change file says nothing. */
-const FLOOR_MS = 4000;
+import { followFeed } from "./lib/feed.js";
 
 /** The reason "Clear old tasks" records when the person types none. */
 const CLEAR_REASON = "Old tasks from an earlier session";
@@ -86,7 +83,6 @@ export default class Tasks extends View {
     // The verb each row is waiting on (`{id, label}` by task id): its pill is busy
     // from the press until the board has been read again.
     this.busy = new Map();
-    this.watching = false;
     // The add-task form: closed until the header's `+` is pressed, then its three
     // fields are state that lives as long as the form is open.
     this.adding = false;
@@ -128,10 +124,9 @@ export default class Tasks extends View {
       cx.notify();
     });
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => {
-      this.refresh(cx);
-      if (Date.now() - this.countsAt > COUNTS_MS) this.readCounts(cx);
-    });
+    // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
+    // only when the reader's token names a board it does not hold, and on its own slow floor.
+    followFeed(this, cx);
     // New task from anywhere (`openAddTask` in `lib/panel.js`) is a shared request,
     // because this mod's commands do not exist while it is not the shown child.
     this.takeAdd(cx);
@@ -140,6 +135,9 @@ export default class Tasks extends View {
       this.takeAdd(cx);
       this.takeFocus(cx);
       this.takeChoice();
+      // The pick is kept true here, never from `render`: a shared write repaints every mod (D19).
+      this.tidyPick();
+      if (Date.now() - this.countsAt > COUNTS_MS) this.readCounts(cx);
       // A switch of space is noticed on this beat: the cached board is drawn at
       // once and read again now, not at the next 4 s floor.
       if (this.cache.key() !== this.shownKey) {
@@ -227,17 +225,15 @@ export default class Tasks extends View {
       }
       if (next.restarted) this.forget();
       this.client = next.client;
-      this.follow();
-      const folder = this.client.folder ?? null;
-      const board = await this.client.state();
+      const quiet = this.failure === null && !this.holding;
       // Kept under the repository it was read for; what is shown is whichever one
       // the window shows now, so a read that finished after a switch is not drawn.
-      this.cache.set(folder, board);
-      this.readAt = Date.now();
-      this.holding = null;
-      this.sync();
+      // A 304 keeps the board held, the same object, and repaints nothing (D17, D19).
+      const changed = await readBoard(this);
       this.failure = null;
       if (this.countsAt === 0) this.readCounts(cx);
+      if (!changed && quiet) return;
+      this.sync();
     } catch (err) {
       onReadError(this, err);
     }
@@ -291,7 +287,6 @@ export default class Tasks extends View {
    * repository nothing was read for gives null: the pane says it is loading.
    */
   sync() {
-    this.tidyPick();
     const key = this.cache.key();
     if (key !== this.shownKey) {
       this.shownKey = key;
@@ -324,19 +319,6 @@ export default class Tasks extends View {
   /** The picked space's id after [`tidyPick`], or null for "All spaces". */
   picked() {
     return shared("spaces.picked") ?? null;
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   /**
@@ -723,6 +705,10 @@ export default class Tasks extends View {
 
   render() {
     this.sync();
+    // Worked out once per paint, not once per row (D19): the active tab's task and the
+    // tasks by id, for the list's and the Graph's rows.
+    this.activeId = activeTaskId(this.state?.tasks);
+    this.byId = new Map((this.state?.tasks ?? []).map((task) => [task.id, task]));
     const t = theme();
     const colors = tone(t);
     // The picked space (`spaces.picked`) narrows the list and the Graph; the
@@ -872,7 +858,7 @@ export default class Tasks extends View {
     // The state word takes the shared status colour; queued and waiting-on-a-dep stay grey.
     const word = colors[row.color] ?? (row.waits || row.status === "done" ? t.dim : t.muted);
     // The same act pill as the list's row.
-    const task = (this.state?.tasks ?? []).find((entry) => entry.id === row.id);
+    const task = this.byId?.get(row.id) ?? null;
     const acts = task ? rowActions(task, this.state) : [];
     return h_flex()
       .id(`graph-${row.id}`)
@@ -884,8 +870,8 @@ export default class Tasks extends View {
       .rounded(RADIUS.control)
       .cursor_pointer()
       .hover((style) => style.bg(t.hover))
-      .when(activeTaskId(this.state?.tasks) === row.id, (el) => el.bg(t.selected ?? t.raised))
-      .on_click(() => this.openChat((this.state?.tasks ?? []).find((entry) => entry.id === row.id) ?? { id: row.id, title: row.title }))
+      .when(this.activeId === row.id, (el) => el.bg(t.selected ?? t.raised))
+      .on_click(() => this.openChat(task ?? { id: row.id, title: row.title }))
       .text_size(TEXT.label)
       .child(div().flex_none().font_family(MONO).text_color(t.border).whitespace_nowrap().child(`  ${row.guide}`))
       .child(statusGlyph(t, row, colors, 12))
@@ -1279,7 +1265,7 @@ export default class Tasks extends View {
         el.id(`tasks-row-${task.id}-lit`).border_1().border_color(t.selected ?? t.ring ?? t.foreground),
       )
       .hover((style) => style.bg(t.hover))
-      .when(activeTaskId(this.state?.tasks) === task.id, (el) => el.bg(t.selected ?? t.raised))
+      .when(this.activeId === task.id, (el) => el.bg(t.selected ?? t.raised))
       .on_click(() => this.openChat(task))
       .child(
         v_flex()

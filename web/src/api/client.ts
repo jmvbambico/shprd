@@ -140,6 +140,9 @@ export type WebSocketLikeCtor = new (url: string) => WebSocketLike;
 /** What `GET /api/changes` answers with when nothing changed, as `null`. */
 const NO_CHANGE = 204;
 
+/** A conditional read's "what you hold is current". */
+const NOT_MODIFIED = 304;
+
 /** How long a change long-poll waits when the caller says nothing. */
 export const DEFAULT_CHANGE_WAIT_MS = 10_000;
 
@@ -285,6 +288,22 @@ export class ApiClient {
   async state(): Promise<SnapshotDto> {
     const snapshot = await this.#get<SnapshotDto>("/api/state");
     // The repository this board is of: what the page shows, kept for a later fallback.
+    this.#shown = snapshot?.run?.repo ?? this.#shown;
+    return snapshot;
+  }
+
+  /**
+   * `GET /api/state?since=<version>`: the board, or `null` when the board held
+   * (`since`, a snapshot's `version`) is still the board (`304`, no body).
+   */
+  async stateSince(since: string | null | undefined): Promise<SnapshotDto | null> {
+    if (!since) {
+      return this.state();
+    }
+    const snapshot = await this.#get<SnapshotDto | undefined>(`/api/state?since=${encodeURIComponent(since)}`);
+    if (snapshot === undefined) {
+      return null;
+    }
     this.#shown = snapshot?.run?.repo ?? this.#shown;
     return snapshot;
   }
@@ -543,6 +562,10 @@ export class ApiClient {
     options: { body?: unknown; signOut?: boolean } = {},
   ): Promise<T> {
     const response = await this.#send(method, path, options.body);
+    // A conditional read whose answer is the one held: no body.
+    if (response.status === NOT_MODIFIED) {
+      return undefined as T;
+    }
     if (!response.ok) {
       throw await this.#failure(response, options.signOut ?? true);
     }

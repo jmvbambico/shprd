@@ -34,7 +34,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, knownAgents, openOverlay, props, shared, theme } from "herdr";
 
-import { ServiceError, attach, downNotice, reason, singleFlight } from "./lib/client.js";
+import { ServiceError, UNCHANGED, attach, downNotice, reason, singleFlight } from "./lib/client.js";
 import {
   CHANGED_HERE,
   MENU_W,
@@ -154,6 +154,7 @@ export default class Settings extends View {
     this.scope = scopeOf(p.scope).id;
     this.settings = null;
     this.roster = null;
+    this.live = null;
     this.restarting = null;
     this.prompts = null;
     this.failure = null;
@@ -317,10 +318,20 @@ export default class Settings extends View {
       // The roster and the template list are each the window's to do without: a
       // listing that timed out leaves the pickers' menus empty and the page
       // drawn, never the whole window blank.
-      const roster = await this.client.roster().catch(() => null);
-      if (roster) this.roster = roster;
-      const live = await this.client.state().catch(() => null);
-      this.coordRunning = coordinatorRunning(live);
+      //
+      // The roster once per service (a restart forgets it) and again when a model menu
+      // opens: each read may start every program's own model listing at the service,
+      // and a window that asked on every beat started them every ten seconds (D45).
+      if (this.roster === null || this.rosterDue) {
+        this.rosterDue = false;
+        const roster = await this.client.roster().catch(() => null);
+        if (roster) this.roster = roster;
+      }
+      // One boolean from the board (is the coordinator running): a conditional read, so
+      // a board that did not move costs a 304 and no body (D45, D17).
+      const live = await this.client.state(this.live?.version ?? null).catch(() => null);
+      if (live && live !== UNCHANGED) this.live = live;
+      this.coordRunning = coordinatorRunning(this.live ?? null);
       await this.readIcons();
       const prompts = await this.client.prompts().catch(() => null);
       if (prompts) this.prompts = prompts;
@@ -357,6 +368,7 @@ export default class Settings extends View {
   forget() {
     this.settings = null;
     this.roster = null;
+    this.live = null;
     this.prompts = null;
     this.refusal = null;
     // A prompt's words are the person's until they are stored. A restarted service is
@@ -778,6 +790,9 @@ export default class Settings extends View {
    */
   openModelMenu(at, key, current, opts = {}) {
     this.closePopup();
+    // The menu opens on the roster held; it is read again now for the next one (D45).
+    this.rosterDue = true;
+    this.refresh();
     const menus = menusOf(this.roster);
     const MENU_H = menuHeight(menus, { light: opts.light === true, none: opts.allowNone === true });
     const place = popupAt(at, MENU_W, MENU_H);

@@ -22,15 +22,13 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { shared, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { card as surface, cardHeader, note } from "./lib/panel.js";
 import { PR_WORDS, branchLine, openUrl, prSize, taskPr } from "./lib/taskpr.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
 
-/** How often the card reads the board when the change file says nothing. */
-const FLOOR_MS = 4000;
 /** How old the branch's changes may be before they are read again, ms. */
 const CHANGES_MS = 20_000;
 
@@ -41,13 +39,14 @@ export default class TaskPr extends View {
     adoptCache(this);
     this.client = null;
     this.failure = null;
-    this.watching = false;
     this.changes = null;
     this.changesFor = null;
     // The link last copied, so its button says "Copied" until another task opens.
     this.copied = null;
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
+    // only when the reader's token names a board it does not hold, and on its own slow floor.
+    followFeed(this, cx);
     watchSwitch(this, cx);
   }
 
@@ -86,9 +85,11 @@ export default class TaskPr extends View {
         return;
       }
       this.client = next.client;
-      this.follow();
-      remember(this, this.client, await this.client.state());
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.failure = null;
+      // A 304 is the board this pane already draws: no repaint (D19).
+      if (!changed && quiet) return;
       await this.readChanges();
     } catch (err) {
       // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
@@ -124,19 +125,6 @@ export default class TaskPr extends View {
       // The size and the base are extras: a pull request is still shown without them.
       this.changes = null;
     }
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   render() {

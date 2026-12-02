@@ -311,6 +311,18 @@ async fn the_board_answers_a_conditional_read_with_not_modified() {
         .await;
     assert_eq!(first.status, StatusCode::OK);
     let tag = first.etag.clone().expect("the board carries a version");
+    // The body names the same version, for a client that cannot read headers (a
+    // Herdr mod's `fetch`), and it is still the board.
+    let body = first.body.clone().expect("a body");
+    assert_eq!(
+        body["version"].as_str(),
+        Some(tag.trim_matches('"')),
+        "the body's version is the ETag"
+    );
+    assert!(body["tasks"].is_array());
+    let typed: shprd_server::dto::SnapshotDto =
+        serde_json::from_value(body).expect("the board still reads as a snapshot");
+    assert_eq!(typed.version.as_deref(), Some(tag.trim_matches('"')));
 
     // Nothing changed: no body.
     let same = fixture

@@ -43,15 +43,13 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
 
-/** How often the sidebar reads the board when the change file says nothing. */
-const FLOOR_MS = 5000;
 /** The face shprd's ids are set in. */
 const MONO = "JetBrains Mono";
 /** The close confirm's size: Shepherdr's `closeSpace` asks in a 400×168 dialog. */
@@ -108,14 +106,15 @@ export default class Spaces extends View {
     adoptCache(this);
     this.failure = null;
     this.client = null;
-    this.watching = false;
     // The picked space is shared (`spaces.picked`: the Tasks list and the Graph
     // follow it; none is "All spaces"). The folded ones are this copy's own state.
     // Per space: what its chevron or name last chose (open or shut), keyed by the
     // stable service id, so a repaint or another pick never forgets it.
     this.opened = new Map();
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
+    // only when the reader's token names a board it does not hold, and on its own slow floor.
+    followFeed(this, cx);
     watchSwitch(this, cx);
     // Commands, for a key, the palette or a script: `pick:<space id>` and
     // `fold` act as their clicks do.
@@ -160,27 +159,16 @@ export default class Spaces extends View {
         return;
       }
       this.client = next.client;
-      this.follow();
-      remember(this, this.client, await this.client.state());
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.failure = null;
+      // A 304 is the board this pane already draws: no repaint (D19).
+      if (!changed && quiet) return;
     } catch (err) {
       // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
       onReadError(this, err);
     }
     cx.notify();
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   /** The picked space's id, or null for "All spaces". */

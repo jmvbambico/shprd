@@ -1,0 +1,202 @@
+// SHP-104 (D17, D19, D21): one board reader for the window's mods, a token in shared
+// state, conditional reads, and change-file loops that never pile up.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import * as herdr from "herdr";
+import {
+  Client,
+  RepoCache,
+  UNCHANGED,
+  forgetRegistered,
+  forgetWoken,
+  heldVersion,
+  readBoard,
+  remember,
+  serviceFile,
+  stateDir,
+  tokenFile,
+} from "../mods/lib/client.js";
+import { BoardReader, FEED, PANE_FLOOR_MS, RETRY_MS, feedBeat, publish, readFeed } from "../mods/lib/feed.js";
+import { followDir, stopFollowing } from "../mods/lib/watch.js";
+
+test.beforeEach(() => {
+  herdr.reset();
+  forgetRegistered();
+  forgetWoken();
+});
+
+/** A fetch that answers `/api/state` with `board` (or a 304 when `since` names its version). */
+function boardFetch(state) {
+  const calls = [];
+  const doFetch = async (url, init = {}) => {
+    const parsed = new URL(url);
+    calls.push(`${init.method ?? "GET"} ${parsed.pathname}${parsed.search}`);
+    let status = 200;
+    let body = {};
+    if (parsed.pathname === "/api/health") body = { id: state.id ?? "id-one" };
+    else if (parsed.pathname === "/api/repos") body = { id: "shop-hash", root: "/work/shop", dir: "/s/shprd/repos/shop-hash" };
+    else if (parsed.pathname === "/api/state") {
+      if (parsed.searchParams.get("since") === state.board.version) status = 304;
+      else body = state.board;
+    }
+    const text = status === 304 ? "" : JSON.stringify(body);
+    return { ok: status >= 200 && status < 300, status, text: async () => text, json: async () => JSON.parse(text) };
+  };
+  doFetch.calls = calls;
+  return doFetch;
+}
+
+function makeClient(doFetch) {
+  return new Client(
+    { base: "http://127.0.0.1:7001", dir: "/s/shprd", repoDir: "/s/shprd/repos/shop-hash", repoId: "shop-hash", record: { port: 7001, id: "id-one" }, token: "t", folder: "/work/shop" },
+    { fetch: doFetch },
+  );
+}
+
+test("a board read names the version held and a 304 keeps the very board drawn", async () => {
+  const state = { board: { seq: 3, version: "v1", tasks: [{ id: "T1" }] } };
+  const doFetch = boardFetch(state);
+  const client = makeClient(doFetch);
+  const owner = { client, cache: new RepoCache() };
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/shop" }]);
+  owner.shownKey = owner.cache.key();
+  assert.equal(await readBoard(owner), true, "the first read is a board");
+  assert.equal(heldVersion(owner), "v1");
+  const drawn = owner.cache.raw("/work/shop");
+  owner.readAt = 0;
+  assert.equal(await readBoard(owner), false, "the second is a 304");
+  assert.ok(doFetch.calls.at(-1).includes("since=v1"), doFetch.calls.at(-1));
+  assert.equal(owner.cache.raw("/work/shop"), drawn, "the same object: nothing drawn from it is rebuilt");
+  assert.ok(Date.now() - owner.readAt < 1000, "an answered 304 still counts as a read (a held board may be drawn)");
+  assert.equal(remember(owner, client, UNCHANGED), false);
+});
+
+test("the token is written only when the board or the change file moved", () => {
+  const sid = "id-one";
+  assert.equal(publish({ sid, key: "/work/shop", v: "v1", c: null }), true);
+  assert.equal(publish({ sid, key: "/work/shop", v: "v1", c: null }), false, "the same token is no write (every write repaints every mod)");
+  assert.equal(publish({ sid, key: "/work/shop", v: "v1", c: "2:20" }), true, "a settings write moves the stamp");
+  assert.equal(publish({ sid, key: "/work/pad", v: "w1" }), true);
+  assert.deepEqual(Object.keys(readFeed().boards), ["/work/shop", "/work/pad"]);
+  publish({ sid: "id-two", key: "/work/shop", v: "v9" });
+  assert.deepEqual(readFeed(), { sid: "id-two", boards: { "/work/shop": { v: "v9", c: null } } }, "a new service starts a new token");
+});
+
+test("a pane reads when the token names a board it lacks, and otherwise only on its slow floor", () => {
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/shop" }]);
+  const reads = [];
+  const stamps = [];
+  const cache = new RepoCache();
+  const owner = {
+    client: { id: () => "id-one", folder: "/work/shop" },
+    cache,
+    failure: null,
+    holding: null,
+    readAt: 1_000,
+    refresh: () => reads.push(Date.now()),
+  };
+  cache.set("/work/shop", { version: "v1" });
+  const opts = { onStamp: () => stamps.push(1) };
+  // Nothing published yet: nothing to do until the floor.
+  assert.equal(feedBeat(owner, null, { ...opts, now: 2_000 }), "idle");
+  herdr.setShared(FEED, { sid: "id-one", boards: { "/work/shop": { v: "v1", c: null } } });
+  assert.equal(feedBeat(owner, null, { ...opts, now: 2_300 }), "seen", "the board held is the board published");
+  assert.equal(feedBeat(owner, null, { ...opts, now: 2_600 }), "idle");
+  herdr.setShared(FEED, { sid: "id-one", boards: { "/work/shop": { v: "v2", c: null } } });
+  assert.equal(feedBeat(owner, null, { ...opts, now: 2_900 }), "read");
+  assert.equal(reads.length, 1);
+  assert.equal(feedBeat(owner, null, { ...opts, now: 3_200 }), "idle", "one read per token, not one per beat");
+  cache.set("/work/shop", { version: "v2" });
+  herdr.setShared(FEED, { sid: "id-one", boards: { "/work/shop": { v: "v2", c: "7:70" } } });
+  assert.equal(feedBeat(owner, null, { ...opts, now: 3_500 }), "stamp", "the change file moved, the board did not");
+  assert.equal(stamps.length, 1);
+  assert.equal(reads.length, 1);
+  owner.readAt = 3_500;
+  assert.equal(feedBeat(owner, null, { ...opts, now: 3_500 + PANE_FLOOR_MS - 1 }), "idle");
+  assert.equal(feedBeat(owner, null, { ...opts, now: 3_500 + PANE_FLOOR_MS }), "floor", "the pane's own floor, for a window with no reader");
+  // A pane whose read failed looks again soon, but not on every beat.
+  owner.failure = "down";
+  const t0 = 3_500 + PANE_FLOOR_MS;
+  assert.equal(feedBeat(owner, null, { ...opts, now: t0 + 300 }), "idle");
+  assert.equal(feedBeat(owner, null, { ...opts, now: t0 + RETRY_MS }), "floor");
+  assert.equal(feedBeat(owner, null, { ...opts, now: t0 + RETRY_MS + 300 }), "idle");
+  // Another service: read, whatever the version says.
+  owner.failure = null;
+  herdr.setShared(FEED, { sid: "id-two", boards: { "/work/shop": { v: "v2", c: "7:70" } } });
+  assert.equal(feedBeat(owner, null, { ...opts, now: t0 + RETRY_MS + 600 }), "read");
+});
+
+test("the one reader reads conditionally, publishes once per change and wakes a coordinator once", async () => {
+  const dir = stateDir("/home/ana", {});
+  herdr.setHome("/home/ana");
+  herdr.putFile(serviceFile(dir), JSON.stringify({ port: 7001, id: "id-one", pid: 1 }));
+  herdr.putFile(tokenFile(dir), "t\n");
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/shop" }]);
+  const state = { board: { seq: 1, version: "v1", tasks: [], live_agents: [] } };
+  const doFetch = boardFetch(state);
+  const writes = [];
+  const io = {
+    fetch: doFetch,
+    get: herdr.shared,
+    put: (key, value) => {
+      writes.push(value);
+      herdr.setShared(key, value);
+    },
+    watchIo: { read: async () => null, watch: () => new Promise(() => {}) },
+  };
+  const reader = new BoardReader(io);
+  const cx = { sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))), spawn: (work) => work(cx), timer: { every() {} } };
+  await reader.read(cx);
+  await reader.read(cx);
+  await reader.read(cx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const reads = doFetch.calls.filter((call) => call.startsWith("GET /api/state"));
+  assert.equal(reads.length, 3);
+  assert.ok(reads[1].includes("since=v1") && reads[2].includes("since=v1"), reads.join("\n"));
+  assert.equal(writes.length, 1, "one token for one board, however often it is read");
+  assert.deepEqual(readFeed().boards["/work/shop"], { v: "v1", c: null });
+  assert.equal(doFetch.calls.filter((call) => call === "POST /api/repos").length, 2, "one registration plus one wake, not one per read");
+  state.board = { seq: 2, version: "v2", tasks: [{ id: "T1" }], live_agents: [{ role: "coordinator" }] };
+  await reader.read(cx);
+  assert.equal(writes.length, 2);
+  assert.equal(readFeed().boards["/work/shop"].v, "v2");
+});
+
+test("a change-file loop is one per owner: a round trip between spaces leaves one, and the old wait is cancelled", async () => {
+  const owner = {};
+  const pending = [];
+  const cancelled = [];
+  const io = {
+    read: async () => '{"seq": 1, "at_ms": 1}',
+    watch: (dir) => {
+      let settle;
+      const wait = new Promise((resolve) => {
+        settle = resolve;
+      });
+      wait.cancel = () => {
+        cancelled.push(dir);
+        settle([]);
+      };
+      pending.push(dir);
+      return wait;
+    },
+  };
+  const seen = [];
+  const loops = [];
+  loops.push(followDir(owner, "/a", () => seen.push("a"), io));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(followDir(owner, "/a", () => seen.push("a2"), io), false, "the same folder is already followed");
+  loops.push(followDir(owner, "/b", () => seen.push("b"), io));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  loops.push(followDir(owner, "/a", () => seen.push("a3"), io));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(cancelled, ["/a", "/b"], "each switch ends the loop it leaves at once");
+  // The first two loops have ended; only the newest is still waiting.
+  const ended = await Promise.race([Promise.all(loops.slice(0, 2)).then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 20))]);
+  assert.equal(ended, true, "the loops left behind are over, not parked");
+  stopFollowing(owner);
+  assert.deepEqual(cancelled, ["/a", "/b", "/a"]);
+  assert.deepEqual(seen, [], "no loop reported its baseline");
+});

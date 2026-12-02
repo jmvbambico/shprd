@@ -161,6 +161,8 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             onView={setScreen}
             space={agentSpace}
             onSpace={setAgentSpace}
+            board={board.state}
+            onReload={board.reload}
           />
         ) : screen === "tasks" ? (
           thread !== null && layout !== "phone" ? (
@@ -241,6 +243,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
           client={client}
           onClose={() => setSelected(under)}
           onSignedOut={onSignedOut}
+          board={board.state}
         />
       ) : null}
 

@@ -30,7 +30,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, focused, layout, nextCommand, props, run, setShared, shared, terminals, theme } from "herdr";
 
-import { RepoCache, activeFolder, attach, downNotice, ensureClient, onNoService, onReadError, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, downNotice, ensureClient, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { finishReview, startReview } from "./lib/optimistic.js";
 import { actionBody, extraActions as more, rowVerb } from "./lib/board.js";
 import {
@@ -61,12 +61,12 @@ import { needsUserKey } from "./lib/userkey.js";
 import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
 import { H, RADIUS, TEXT, ref, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
 
-/** How often the card reads the board when the change file says nothing. */
-const FLOOR_MS = 4000;
 /** How old the branch's changes may be before they are read again, ms. */
 const CHANGES_MS = 20_000;
+/** How often the head repaints for the ages it shows when nothing it draws moved, ms. */
+const HEAD_AGES_MS = 10_000;
 /** How long a merge policy is trusted before it is asked for again, ms. */
 const POLICY_MS = 60_000;
 
@@ -107,7 +107,6 @@ export default class Accept extends View {
     // The folder this dialog's task belongs to, kept for when its client is gone (D15).
     this.folder = activeFolder();
     this.failure = null;
-    this.watching = false;
     this.policy = null;
     this.policyAt = 0;
     this.policyRead = false;
@@ -129,7 +128,8 @@ export default class Accept extends View {
     // Opened by a row's or the chat's Accept: the press happens here, once the task is read.
     this.pressOnOpen = props()?.press === "task.accept" ? "task.accept" : null;
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17).
+    followFeed(this, cx);
     // The head answers the thread's commands by name (`run("shprd-accept.view-term")`,
     // the palette, a key): the switcher's four words and Review, for whoever has no
     // pointer to hand. Only the head listens; the dialog has no commands.
@@ -143,9 +143,19 @@ export default class Accept extends View {
       // second for as long as the Terminal view was shown, even after the person
       // clicked into another agent (D10): the focus now happens once when the
       // view is entered, or when the task's own agent changes.
+      //
+      // And it repaints only when what the head draws moved (D19): the task, the shown
+      // view and the task's agent, or every few seconds for the ages it shows.
       cx.timer.every(500, (cx) => {
         this.settle();
-        cx.notify();
+        const task = this.selected();
+        const agent = task ? threadAgent(this.state, task.id) : null;
+        const look = `${task?.id ?? ""}|${this.shownChild()}|${agent?.id ?? ""}|${agent?.terminal ?? ""}`;
+        if (look !== this.headLook || Date.now() - (this.headAt ?? 0) >= HEAD_AGES_MS) {
+          this.headLook = look;
+          this.headAt = Date.now();
+          cx.notify();
+        }
       });
       cx.spawn(async () => {
         for (;;) {
@@ -205,12 +215,9 @@ export default class Accept extends View {
       if (next.restarted) this.forget();
       this.client = next.client;
       this.folder = this.client.folder ?? this.folder;
-      this.follow();
-      const board = await this.client.state();
-      this.cache.set(this.client.folder ?? null, board);
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.state = this.cache.get();
-      this.readAt = Date.now();
-      this.holding = null;
       this.failure = null;
       // A row's or the chat's Accept opened this popup to press it: once, now the task is read.
       if (this.pressOnOpen && !this.headCopy && this.selected()) {
@@ -218,6 +225,8 @@ export default class Accept extends View {
         this.pressOnOpen = null;
         void this.verb(action);
       }
+      // A 304 on the head is the board it already draws: no repaint (D19).
+      if (this.headCopy && !changed && quiet) return;
       // Only the dialog needs the merge policy and the branch's changes: the head
       // would otherwise make a git read at the service for numbers it never draws.
       if (!this.headCopy) {
@@ -241,19 +250,6 @@ export default class Accept extends View {
     this.changes = null;
     this.changesFor = null;
     this.changesError = null;
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   /**
