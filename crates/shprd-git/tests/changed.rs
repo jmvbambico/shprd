@@ -227,7 +227,11 @@ fn mixed_repo() -> Repo {
     repo.commit("old.txt", "rename me\n", "add old");
     repo.git(&["checkout", "-b", "t1"]);
     repo.commit("edited.txt", "two\n", "edit");
-    repo.commit("same-as-main.txt", "landed\n", "write a file main lands too");
+    repo.commit(
+        "same-as-main.txt",
+        "landed\n",
+        "write a file main lands too",
+    );
     repo.commit("same-as-origin.txt", "pushed\n", "write a file origin has");
     repo.commit("mine.txt", "mine\n", "own file");
     repo.git(&["rm", "--quiet", "deleted.txt"]);

@@ -918,17 +918,14 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     // requests wait for the one build instead of each running their own. A hit
     // costs a few `stat`s and a reference count: no fold, no settings read, no
     // clone and no serialization.
-    static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>> =
-        std::sync::Mutex::new(Vec::new());
+    static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>> = std::sync::Mutex::new(Vec::new());
     static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let fresh = |key: &BoardKey| {
         CACHE.lock().ok().and_then(|cache| {
             cache
                 .iter()
                 .find(|(repo, board)| {
-                    *repo == state.repo
-                        && board.key == *key
-                        && board.built.elapsed() < SNAPSHOT_TTL
+                    *repo == state.repo && board.key == *key && board.built.elapsed() < SNAPSHOT_TTL
                 })
                 .map(|(_, board)| board.clone())
         })
