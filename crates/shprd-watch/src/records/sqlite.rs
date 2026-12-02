@@ -64,13 +64,14 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
     let connection = open_read_only(db)?;
     let directory = session_dir.to_string_lossy().to_string();
     let mut messages = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT m.id, m.data, m.time_created FROM message m \
              JOIN session s ON m.session_id = s.id \
-             WHERE s.id = (SELECT id FROM session WHERE directory = ?1 \
+             WHERE s.id = (SELECT id FROM session WHERE directory = ?1{} \
                            ORDER BY time_updated DESC LIMIT 1) \
              ORDER BY m.time_created, m.id",
-        )
+            root_only(&connection)
+        ))
         .map_err(|e| ReadError::storage(db, e))?;
     let rows = messages
         .query_map((&directory,), |row| {
@@ -152,13 +153,14 @@ pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadErr
     let connection = open_read_only(db)?;
     let directory = session_dir.to_string_lossy().to_string();
     let mut messages = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT m.id, m.data FROM message m \
              JOIN session s ON m.session_id = s.id \
-             WHERE s.id = (SELECT id FROM session WHERE directory = ?1 \
+             WHERE s.id = (SELECT id FROM session WHERE directory = ?1{} \
                            ORDER BY time_updated DESC LIMIT 1) \
              ORDER BY m.time_created, m.id",
-        )
+            root_only(&connection)
+        ))
         .map_err(|e| ReadError::storage(db, e))?;
     let rows = messages
         .query_map((&directory,), |row| {
@@ -209,6 +211,21 @@ fn part_text(connection: &Connection, message_id: &str) -> String {
 }
 
 /// Open `db` read-only, refusing to create or migrate anything.
+/// The SQL that keeps a session query to root sessions: a sub-agent's session
+/// (opencode and kilo set `parent_id` on it) may be the newest in a directory
+/// without being the conversation. A database without the column has none.
+fn root_only(connection: &Connection) -> &'static str {
+    let has_parent = connection
+        .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'parent_id'")
+        .and_then(|mut stmt| stmt.exists(()))
+        .unwrap_or(false);
+    if has_parent {
+        " AND parent_id IS NULL"
+    } else {
+        ""
+    }
+}
+
 fn open_read_only(db: &Path) -> Result<Connection, ReadError> {
     // `%`, `?` and `#` in a path would end or garble the URI: escape them.
     let escaped = db
@@ -572,5 +589,32 @@ mod tests {
             scan_sqlite(&missing, dir.path(), 0),
             Err(ReadError::Io { .. })
         ));
+    }
+
+    /// NA26: the newest session of a directory may be a sub-agent's; the cut is
+    /// read from the root session.
+    #[test]
+    fn a_sub_agents_session_is_not_the_conversation() {
+        let error = assistant(1_793_073_600_000, Some(("APIError", "401 invalid api key")));
+        let (_dir, path) = fixture("opencode.db", &[("root", "/w", 1_793_073_600_000, &error)]);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("ALTER TABLE session ADD COLUMN parent_id TEXT;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session (id, directory, time_updated, parent_id) VALUES ('sub', '/w', 1793073700000, 'root')",
+                (),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('ms', 'sub', 1793073700000, 1793073700000, ?1)",
+                (r#"{"role":"assistant","time":{"created":1793073700000}}"#,),
+            )
+            .unwrap();
+        drop(connection);
+        let cut = cut_sqlite(&path, Path::new("/w")).unwrap().expect("root's cut");
+        assert_eq!(cut.kind, ErrorKind::Auth);
     }
 }
