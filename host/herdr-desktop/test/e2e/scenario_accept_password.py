@@ -186,9 +186,9 @@ def main():
                 break
         # Fill: click the first masked box (placeholder "Password"), type, Tab-free: click the second ("Type it again").
         ws, size = rc.words(p)
-        px1 = rc.find(p, "New")  # the first masked box's placeholder, "New password"
+        px1 = rc.find(p, "New")  # the "New password" label; its masked box sits just below it
         assert px1, "no first password box on the Login password row"
-        click(px1, size, "first password box")
+        click((px1[0], px1[1] + 28), size, "first password box")
         rc.type_text(pids, PASSWORD, log=sc.say)
         p = sc.shot(e, out, "2c-settings-typed-first")
         ag = rc.find(p, "again")
@@ -196,7 +196,7 @@ def main():
         click((ag[0], ag[1] + 28), size, "second password box")
         rc.type_text(pids, PASSWORD, log=sc.say)
         p = sc.shot(e, out, "2d-settings-masked-row")
-        st = rc.find(p, "Set")
+        st = rc.find(p, "Set", nth=-1)  # the button, below the row title "Set one"
         assert st, "no Set button"
         click(st, size, "Set")
         # A debug build hashes slowly (argon2): wait for the service to say it is set.
