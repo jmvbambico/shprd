@@ -403,6 +403,61 @@ pub fn looks_secret(path: &str) -> bool {
         || lower.contains("service_account")
 }
 
+/// Whether a file's own text holds a credential, whatever it is called: a PEM
+/// private key block or a well-known token prefix (AWS access key id, GitHub,
+/// Anthropic, OpenAI and Slack tokens). It reads the first 256 KiB of a file as
+/// text, and a binary file is not judged. A match is a reason to keep the file
+/// out of a commit made without asking, not a promise that nothing else leaks.
+pub fn holds_secret(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(256 * 1024)];
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    const PREFIXES: [(&str, usize); 8] = [
+        ("AKIA", 16),
+        ("ghp_", 30),
+        ("github_pat_", 30),
+        ("sk-ant-", 20),
+        ("sk-proj-", 20),
+        ("xoxb-", 20),
+        ("xoxp-", 20),
+        ("glpat-", 18),
+    ];
+    PREFIXES.iter().any(|(prefix, need)| {
+        text.match_indices(prefix).any(|(at, _)| {
+            text[at + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .count()
+                >= *need
+        })
+    })
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::holds_secret;
+
+    #[test]
+    fn a_private_key_or_a_token_in_a_file_is_a_secret_and_ordinary_text_is_not() {
+        assert!(holds_secret(
+            b"x\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+        ));
+        assert!(holds_secret(b"aws = AKIAIOSFODNN7EXAMPLE"));
+        assert!(holds_secret(
+            b"token: ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        ));
+        assert!(!holds_secret(
+            b"AKIA is a prefix, and ghp_ alone is nothing"
+        ));
+        assert!(!holds_secret(b"fn main() { println!(\"hello\"); }"));
+        assert!(!holds_secret(&[0xff, 0xfe, 0x00]));
+    }
+}
+
 #[cfg(test)]
 mod secret_tests {
     use super::*;

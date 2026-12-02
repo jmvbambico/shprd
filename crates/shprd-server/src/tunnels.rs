@@ -125,7 +125,9 @@ pub(crate) async fn start(
     // be able to put this machine on a public address (NS8). A session already
     // proved itself through the fresh rule above.
     let from_token = matches!(door, Door::Token);
-    if from_token && provider.public_internet() {
+    // With no password set the manager refuses a public tunnel in its own words,
+    // so the proof is asked only when there is a second factor to check.
+    if from_token && provider.public_internet() && state.remote.password().is_set_closed() {
         crate::remote::require_person(&state, &headers).await?;
     }
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, state.port));
@@ -333,5 +335,51 @@ pub(crate) fn tunnel_reject(err: TunnelError) -> ApiReject {
             ApiReject::new(StatusCode::BAD_GATEWAY, ErrorCode::Internal, message)
         }
         other => ApiReject::refused(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// NS7: only a fresh restart mark brings a tunnel back.
+    #[test]
+    fn only_a_fresh_restart_mark_lets_the_tunnel_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!restarting(dir.path()), "no mark");
+        std::fs::write(dir.path().join(RESTARTING), now().to_string()).unwrap();
+        assert!(restarting(dir.path()), "a fresh mark");
+        std::fs::write(dir.path().join(RESTARTING), (now() - 3600).to_string()).unwrap();
+        assert!(!restarting(dir.path()), "a mark from an hour ago");
+        std::fs::write(dir.path().join(RESTARTING), "1").unwrap();
+        assert!(!restarting(dir.path()), "an old stamp");
+    }
+
+    #[test]
+    fn the_resume_file_is_private_whole_and_forgettable() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = shprd_remote::tunnel::Options::default();
+        Resume::remember(dir.path(), Provider::CloudflaredQuick, &options);
+        let read = Resume::read(dir.path()).expect("written");
+        assert_eq!(read.provider, Provider::CloudflaredQuick.word());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(Resume::path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        Resume::forget(dir.path());
+        assert!(Resume::read(dir.path()).is_none());
     }
 }

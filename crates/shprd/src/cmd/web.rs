@@ -64,7 +64,8 @@ fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Resul
             // factor for one it chose (NS2). The first set asks for none.
             if store.is_set_closed() {
                 let current = ask_hidden("Current password: ")?;
-                let right = !current.is_empty() && store.verify_blocking(&current).map_err(failed)?;
+                let right =
+                    !current.is_empty() && store.verify_blocking(&current).map_err(failed)?;
                 if !right {
                     return Err(CliError::Invalid(anyhow!(
                         "the current password is needed to change it, and that one is not right; nothing was changed"

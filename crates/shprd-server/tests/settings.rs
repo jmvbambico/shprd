@@ -119,7 +119,12 @@ impl Fixture {
     /// when `with_key`, which the merge mode and a role's permission need (NS2).
     async fn put_as(&self, body: Value, with_key: bool) -> (StatusCode, Value) {
         let key_file = shprd_remote::user_key_file(self.home.path());
-        if with_key && !key_file.exists() {
+        // Only the writes the person alone may make carry the key, so only they
+        // pay for the password's hash.
+        let name = body["key"].as_str().unwrap_or_default();
+        let needs =
+            name == "tasks.merge" || (name.starts_with("roles.") && name.ends_with(".perm"));
+        if with_key && needs && !key_file.exists() {
             let (status, reply) = self
                 .send(
                     Method::POST,
@@ -136,17 +141,29 @@ impl Fixture {
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header("x-shprd", "1")
             .header(header::CONTENT_TYPE, "application/json");
-        if with_key && let Ok(key) = fs::read_to_string(&key_file) {
+        if with_key
+            && needs
+            && let Ok(key) = fs::read_to_string(&key_file)
+        {
             request = request.header("x-shprd-user-key", key.trim());
         }
         let response = self
             .app
             .router()
-            .oneshot(request.body(Body::from(body.to_string())).expect("the request"))
+            .oneshot(
+                request
+                    .body(Body::from(body.to_string()))
+                    .expect("the request"),
+            )
             .await
             .expect("an answer");
         let status = response.status();
-        let bytes = response.into_body().collect().await.expect("body").to_bytes();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
         let body = if bytes.is_empty() {
             Value::Null
         } else {
@@ -711,7 +728,10 @@ async fn the_merge_mode_and_a_role_permission_need_the_user_key() {
     assert!(!fixture.settings_file().exists(), "nothing was written");
     // A setting that is not the person's own decision still goes through.
     let (status, reply) = fixture
-        .put_as(json!({"key": "roles.worker.title", "value": "Builder"}), false)
+        .put_as(
+            json!({"key": "roles.worker.title", "value": "Builder"}),
+            false,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     // With the key the merge mode is written.
@@ -719,4 +739,56 @@ async fn the_merge_mode_and_a_role_permission_need_the_user_key() {
         .put(json!({"key": "tasks.merge", "value": "auto"}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+/// ND16: a password file that cannot be read is refused in words that name it,
+/// not with a demand for a "current" password the page has no box for.
+#[tokio::test]
+async fn an_unreadable_password_file_is_refused_in_words_that_name_it() {
+    let fixture = Fixture::new();
+    let file = fixture._state.path().join("web-auth.json");
+    fs::write(&file, "{ not json").expect("a broken password file");
+    let (status, reply) = fixture
+        .send(
+            Method::POST,
+            "/api/password",
+            Some(json!({"password": "a long enough password"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    let message = reply["message"].as_str().unwrap_or_default();
+    assert!(message.contains("could not be read"), "{message}");
+    assert!(message.contains("web-auth.json"), "{message}");
+    assert!(!message.contains("current password"), "{message}");
+}
+
+/// NS9: the "current password" check on `POST /api/password` goes through the
+/// rate-limited check, so a process with only the token cannot guess at speed.
+#[tokio::test]
+async fn guessing_the_current_password_with_the_token_is_rate_limited() {
+    let fixture = Fixture::new();
+    let (status, reply) = fixture
+        .send(
+            Method::POST,
+            "/api/password",
+            Some(json!({"password": "a long enough password"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut limited = false;
+    for _ in 0..12 {
+        let (status, _) = fixture
+            .send(
+                Method::POST,
+                "/api/password",
+                Some(json!({"password": "another long password", "current": "wrong guess"})),
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    assert!(limited, "twelve wrong guesses must hit the limit");
 }

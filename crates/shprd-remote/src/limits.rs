@@ -529,7 +529,10 @@ mod tests {
         for _ in 0..LOGIN_PER_IP + 1 {
             let _ = limits.login(ip(1), false);
         }
-        assert!(limits.login(ip(1), false).is_err(), "the visitor is blocked");
+        assert!(
+            limits.login(ip(1), false).is_err(),
+            "the visitor is blocked"
+        );
         assert!(limits.login(ip(1), true).is_ok(), "the owner is not");
     }
 

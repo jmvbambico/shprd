@@ -245,10 +245,7 @@ fn with_cookie(mut response: Response, cookie: String) -> Response {
 /// [`shprd_remote::Gateway::check_password`] so it is no guessing oracle (NS9).
 /// Fail closed: with no password set, or an unreadable file, there is no second
 /// factor and the answer is the reauth refusal.
-pub(crate) async fn require_person(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(), ApiReject> {
+pub(crate) async fn require_person(state: &AppState, headers: &HeaderMap) -> Result<(), ApiReject> {
     let text = |name: &str| {
         headers
             .get(name)
@@ -366,6 +363,15 @@ pub(crate) async fn password_write(
             .to_string()
     };
     let store = state.remote.password().clone();
+    // An unreadable file is neither set nor unset: the page offers no "Current"
+    // box for it, so asking for one could never be answered. Say what is wrong
+    // and where, and change nothing (ND16).
+    if store.state() == shprd_remote::PasswordState::Unreadable {
+        return Err(ApiReject::refused(format!(
+            "the password file could not be read: fix or remove {} and try again",
+            store.path().display()
+        )));
+    }
     let had = store.is_set().unwrap_or(true);
     if had {
         let current = text("current");
