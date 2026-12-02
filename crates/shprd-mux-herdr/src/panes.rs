@@ -99,6 +99,11 @@ impl HerdrMux {
     /// submit is keystroke-level work, so it is `pane send-text` and nothing
     /// else.
     ///
+    /// The text is the last argument with no `--` in front of it: herdr 0.9.5
+    /// takes a text that starts with `-` (even `--wait`) as the text, and
+    /// refuses `--` itself in `agent prompt` ("unknown option"), checked
+    /// against the 0.9.5 binary with no server running.
+    ///
     /// # Why `agent prompt` is not used for everything
     ///
     /// `agent prompt` only answers for a pane herdr has *detected* as an agent;
@@ -120,7 +125,10 @@ impl HerdrMux {
             Ok(_) => Ok(()),
             Err(MuxError::NotFound { .. }) => {
                 // No agent detected here: a shell line, or a CLI still starting.
-                self.type_text(pane, text)?;
+                // A text of several lines goes as one bracketed paste, so the
+                // newlines inside it are part of the text and not Enter presses
+                // that submit a brief line by line (A16).
+                self.type_text(pane, &as_paste(text))?;
                 self.press_keys(pane, &[Key::Enter])
             }
             Err(error) => Err(error),
@@ -616,5 +624,30 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MuxError::Command { .. }), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}
+
+/// `text` as one bracketed paste when it holds a newline, unchanged otherwise.
+///
+/// Typed raw, each newline is an Enter: a shell runs the brief line by line and
+/// an agent CLI submits its first line alone. Inside `ESC [200~ ... ESC [201~`
+/// the terminal program reads the whole text as one paste.
+pub(crate) fn as_paste(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\n') {
+        std::borrow::Cow::Owned(format!("\u{1b}[200~{text}\u{1b}[201~"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    #[test]
+    fn a_text_of_several_lines_is_one_paste() {
+        assert_eq!(super::as_paste("one line"), "one line");
+        assert_eq!(
+            super::as_paste("line one\nline two"),
+            "\u{1b}[200~line one\nline two\u{1b}[201~"
+        );
     }
 }

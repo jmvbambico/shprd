@@ -223,11 +223,9 @@ fn models_of(catalog: &Catalog, spec: &HarnessSpec, families: &Families) -> Vec<
         .iter()
         .map(|model| ModelChoiceDto {
             vendor: if spec.multi_model {
-                let body = match (spec.models.provider_qualified, model.id.split_once('/')) {
-                    (true, Some((_, rest))) => rest,
-                    _ => model.id.as_str(),
-                };
-                families.family_of(body).map(str::to_owned)
+                // Every segment is read, the provider's too, as
+                // `shprd_agents::families::agent_vendor` reads it.
+                families.family_of(&model.id).map(str::to_owned)
             } else {
                 Some(vendor_name(spec.vendor).to_owned())
             },

@@ -40,6 +40,14 @@ fn idle_limit_ms(p: &Policy) -> u64 {
 /// why, so a human reading the log can tell this apart from a quota or a crash.
 pub const IDLE_ESCALATION_REASON: &str = "idle, no report";
 
+/// The reason an agent the host cannot place, whose screen and record both
+/// stopped moving, is escalated with.
+///
+/// Silence is not a verdict about the program: a quiet build, a long test run
+/// or a prompt nobody answered all look the same. So it asks a person, and
+/// never marks anything dry.
+pub const SILENCE_ESCALATION_REASON: &str = "no output for too long";
+
 /// Why a worker's process ending hands its attempt on.
 ///
 /// The one spelling of the reason a `HandedOff` event carries, so the exit
@@ -113,7 +121,8 @@ fn exit_escalation_reason(exits: usize) -> String {
 ///
 /// A worker's process exiting is deliberately not one of these: the agent may
 /// be perfectly usable, so an exit hands the attempt on instead of drying
-/// anything.
+/// anything. Neither is silence: it escalates
+/// ([`SILENCE_ESCALATION_REASON`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// A provider error record in the session's transcript.
@@ -122,8 +131,6 @@ pub enum Source {
     Serve,
     /// The pane's screen matched a configured dry pattern.
     Screen,
-    /// The agent stopped producing output for too long.
-    Silence,
 }
 
 /// What the watchdog currently believes about one agent.
@@ -205,6 +212,14 @@ pub struct Inputs {
     pub screen: Option<ScreenSignal>,
     /// Whether the agent's process has ended.
     pub process_exited: bool,
+    /// The newest activity the agent's own record shows, in epoch
+    /// milliseconds, when the caller could read one.
+    ///
+    /// A record that moves is an agent at work even when its screen is still
+    /// (a static TUI over a long tool call), so it counts as liveness. The same
+    /// rule as [`Inputs::report_or_gate_ms`]: leave out a time this clock
+    /// cannot compare with `now_ms`.
+    pub record_activity_ms: Option<u64>,
     /// When this attempt last reported or recorded a gate result, in epoch
     /// milliseconds, if it ever did.
     ///
@@ -451,9 +466,24 @@ impl Watch {
             return vec![Action::Canary];
         }
 
-        if matches!(self.health, Health::Escalated { .. }) {
-            // Nothing more is decided here: the task is a human's now.
-            return Vec::new();
+        if let Health::Escalated { since_ms, reason } = &self.health {
+            // An escalation for silence or for an idle agent is lifted by the
+            // attempt itself speaking again: a report or a gate result, a record
+            // that moved, or (for silence) a screen that moved. Anything else -
+            // a parking, a worker that keeps dying - is a human's now.
+            let since_ms = *since_ms;
+            let quiet = reason == IDLE_ESCALATION_REASON || reason == SILENCE_ESCALATION_REASON;
+            let spoke = i.report_or_gate_ms.is_some_and(|at| at > since_ms)
+                || (reason == SILENCE_ESCALATION_REASON
+                    && (i.record_activity_ms.is_some_and(|at| at > since_ms)
+                        || i.screen
+                            .as_ref()
+                            .is_some_and(|screen| screen.liveness.changed)));
+            if !(quiet && spoke) {
+                return Vec::new();
+            }
+            self.health = Health::Working;
+            self.idle_since_ms = None;
         }
 
         if i.process_exited {
@@ -543,19 +573,44 @@ impl Watch {
             self.transient_since_ms = None;
         }
 
+        // The host says the agent is at work or waiting on a prompt: a static
+        // screen over a long build, a test run or a permission prompt is not
+        // silence, and nothing is decided from it.
+        if matches!(
+            screen.agent_state,
+            AgentState::Working | AgentState::Blocked
+        ) {
+            self.health = Health::Working;
+            return Vec::new();
+        }
+
+        // Only an agent the host cannot place is judged by silence, and a
+        // record that moved after the screen last did is the agent at work.
+        let screen_still_since = i.now_ms.saturating_sub(screen.liveness.unchanged_for_ms);
+        let record_moved = i
+            .record_activity_ms
+            .is_some_and(|at| at > screen_still_since && at <= i.now_ms);
+        let moving = screen.liveness.changed || record_moved;
+
         let suspect_since = match &self.health {
             Health::Suspect { since_ms } => Some(*since_ms),
             _ => None,
         };
 
         if let Some(since_ms) = suspect_since {
-            if screen.liveness.changed {
+            if moving {
                 self.health = Health::Working;
             } else if i.now_ms.saturating_sub(since_ms) >= p.dry_after_suspect_ms {
-                let reason = String::from("no output for too long");
-                return self.go_dry(i.now_ms, Source::Silence, reason, None, p);
+                // Silence escalates: it says nothing about the program, so the
+                // program is never marked dry and the task is not handed on.
+                let reason = String::from(SILENCE_ESCALATION_REASON);
+                self.health = Health::Escalated {
+                    since_ms: i.now_ms,
+                    reason: reason.clone(),
+                };
+                return vec![Action::Escalate { reason }];
             }
-        } else if screen.liveness.unchanged_for_ms >= p.suspect_after_ms {
+        } else if !moving && screen.liveness.unchanged_for_ms >= p.suspect_after_ms {
             self.health = Health::Suspect { since_ms: i.now_ms };
         }
 
@@ -588,11 +643,13 @@ impl Watch {
 }
 
 /// Whether an error is one the agent cannot retry past by itself.
+///
+/// A rate limit is not one: it passes by itself ([`ErrorKind::verdict`] calls
+/// it passing), and the provider ladder nudges it at 1, 2, 4 and 8 minutes
+/// before any handover. Drying the program on the first 429 would hand off
+/// before the ladder's first nudge was due.
 fn is_unretryable(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Auth
-    )
+    matches!(kind, ErrorKind::Quota | ErrorKind::Auth)
 }
 
 #[cfg(test)]
@@ -611,6 +668,7 @@ mod tests {
             serve: None,
             screen: None,
             process_exited: false,
+            record_activity_ms: None,
             report_or_gate_ms: None,
         }
     }
@@ -628,16 +686,17 @@ mod tests {
         }
     }
 
-    /// A working pane that has produced nothing for `unchanged_for_ms`.
+    /// A pane the host cannot place that has produced nothing for
+    /// `unchanged_for_ms`: the one state silence is judged in.
     fn silence(now_ms: u64, unchanged_for_ms: u64) -> Inputs {
         Inputs {
-            screen: Some(still(AgentState::Working, unchanged_for_ms)),
+            screen: Some(still(AgentState::Unknown, unchanged_for_ms)),
             ..inputs(now_ms)
         }
     }
 
     #[test]
-    fn silence_goes_suspect_then_dry() {
+    fn silence_goes_suspect_then_escalates_and_never_dries() {
         let p = Policy::default();
         let mut w = Watch::new();
 
@@ -655,29 +714,81 @@ mod tests {
 
         assert_eq!(w.step(&silence(NOW + 270_000, 270_000), &p), Vec::new());
         let acts = w.step(&silence(NOW + 300_000, 300_000), &p);
+        // A5: no dry mark and no hand-off, a person is asked.
         assert_eq!(
             acts,
-            vec![
-                Action::MarkDry {
-                    reason: String::from("no output for too long"),
-                    reset_at_ms: Some(NOW + 300_000 + 900_000),
-                },
-                Action::HandOff {
-                    reason: String::from("no output for too long"),
-                    dry: true,
-                },
-            ]
+            vec![Action::Escalate {
+                reason: String::from(SILENCE_ESCALATION_REASON),
+            }]
         );
-        assert_eq!(
-            w.health,
-            Health::Dry {
-                since_ms: NOW + 300_000,
-                reason: String::from("no output for too long"),
-                retry_at_ms: NOW + 300_000 + 900_000,
-                source: Source::Silence,
-                canary_sent: false,
+        assert!(matches!(w.health, Health::Escalated { .. }));
+        // The screen moving again lifts it (A29).
+        let moved = Inputs {
+            screen: Some(ScreenSignal {
+                liveness: Liveness {
+                    changed: true,
+                    unchanged_for_ms: 0,
+                },
+                ..still(AgentState::Unknown, 0)
+            }),
+            ..inputs(NOW + 400_000)
+        };
+        assert_eq!(w.step(&moved, &p), Vec::new());
+        assert_eq!(w.health, Health::Working);
+    }
+
+    #[test]
+    fn a_working_or_blocked_agent_is_never_judged_by_silence() {
+        // A5: `cargo test --workspace` behind a static screen, or a permission
+        // prompt nobody answered yet.
+        let p = Policy::default();
+        for state in [AgentState::Working, AgentState::Blocked] {
+            let mut w = Watch::new();
+            for minutes in [3u64, 5, 10, 60] {
+                let at = NOW + minutes * 60_000;
+                let i = Inputs {
+                    screen: Some(still(state, minutes * 60_000)),
+                    ..inputs(at)
+                };
+                assert_eq!(w.step(&i, &p), Vec::new(), "{state:?} at {minutes} min");
+                assert_eq!(w.health, Health::Working);
             }
-        );
+        }
+    }
+
+    #[test]
+    fn a_record_that_moved_is_liveness_behind_a_still_screen() {
+        let p = Policy::default();
+        let mut w = Watch::new();
+        for minutes in [3u64, 5, 10] {
+            let at = NOW + minutes * 60_000;
+            let i = Inputs {
+                // The screen has not moved for ten minutes, the record wrote a
+                // minute ago.
+                record_activity_ms: Some(at - 60_000),
+                ..silence(at, 600_000)
+            };
+            assert_eq!(w.step(&i, &p), Vec::new());
+            assert_eq!(w.health, Health::Working);
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_in_the_record_does_not_dry_the_program() {
+        // A6: one 429 passes by itself; the ladder nudges it first.
+        let p = Policy::default();
+        let mut w = Watch::new();
+        let i = Inputs {
+            record_error: Some(RecordError {
+                kind: ErrorKind::RateLimit,
+                message: String::from("429 Too Many Requests"),
+                at_ms: Some(NOW),
+                resets_at_ms: None,
+            }),
+            ..inputs(NOW)
+        };
+        assert_eq!(w.step(&i, &p), Vec::new());
+        assert_eq!(w.health, Health::Working);
     }
 
     #[test]
@@ -922,6 +1033,15 @@ mod tests {
 
         // One escalation, not one per tick.
         assert_eq!(w.step(&idling(escalated_at + 1_000, None), &p), Vec::new());
+
+        // A29: the worker reports after all, and the escalation is lifted by
+        // the attempt itself, not left for a person.
+        let reported = escalated_at + 2_000;
+        assert_eq!(
+            w.step(&idling(reported + 1, Some(reported)), &p),
+            Vec::new()
+        );
+        assert_eq!(w.health, Health::Working);
     }
 
     /// A report or a gate result after the pane stopped is the attempt saying

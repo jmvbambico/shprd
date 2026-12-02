@@ -439,11 +439,36 @@ pub fn handoff(
         .role(spawn::BRIEF_ROLE)
         .map(|role| role.lines())
         .unwrap_or_default();
-    let to_line = worker_lines.iter().find(|line| line.agent == to.agent);
+    // The line is the program and its model: a `to` that names a model is
+    // that model's line, so two lines of one program keep their own settings.
+    let to_line = worker_lines
+        .iter()
+        .find(|line| {
+            line.agent == to.agent
+                && to
+                    .model
+                    .as_ref()
+                    .is_none_or(|model| line.model.as_ref() == Some(model))
+        })
+        .or_else(|| worker_lines.iter().find(|line| line.agent == to.agent));
     if to.model.is_none()
         && let Some(line) = to_line
     {
         to.model = line.model.clone();
+    }
+    // A model of another vendor's on a single-vendor program (the outgoing
+    // program's model carried over) is refused here, at the hand-off, not at
+    // the launch or the review (A31).
+    if let Some(model) = to.model.as_deref()
+        && let Ok(families) = env.data_dir.families()
+        && let Ok(program) = spawn::program_of(env.programs.as_slice(), &to.agent)
+        && let Some(family) = families.foreign_model(&program.spec, model)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "{} cannot run `{model}`: that is a {family} model, so {:?} cannot be handed to it",
+            to.agent,
+            task.id
+        )));
     }
     // Refuse before any effect: a refused hand-off must leave nothing behind.
     let handed_off = EventKind::HandedOff {

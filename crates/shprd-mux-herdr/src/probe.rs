@@ -20,6 +20,12 @@ use crate::HerdrMux;
 /// How long the socket may take to answer a ping.
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long a probe's answer is trusted before it is asked again.
+///
+/// herdr is upgraded under a running service; a capability learned once at
+/// start must not outlive the server it was learned from (A28).
+const PROBE_TTL: Duration = Duration::from_secs(10 * 60);
+
 /// What the probe learned about one herdr server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
@@ -170,18 +176,39 @@ impl HerdrMux {
             .call_text("read herdr api schema", &["api", "schema", "--json"])
             .map_err(|error| ProbeError::Unreachable(error.to_string()))?;
         let probe = build(version, protocol, &parse_methods(&schema)?);
+        let at = std::time::Instant::now();
         match self.probed.lock() {
-            Ok(mut slot) => *slot = Some(probe.clone()),
-            Err(poisoned) => *poisoned.into_inner() = Some(probe.clone()),
+            Ok(mut slot) => *slot = Some((probe.clone(), at)),
+            Err(poisoned) => *poisoned.into_inner() = Some((probe.clone(), at)),
         }
         Ok(probe)
     }
 
-    /// The last successful probe, if any.
+    /// The last successful probe, if any, asked again once it is older than
+    /// [`PROBE_TTL`]: a herdr upgraded under a running service gets its new
+    /// capabilities read. A server that does not answer the new probe keeps
+    /// the last answer it gave.
     pub fn detected(&self) -> Option<Probe> {
-        match self.probed.lock() {
+        let kept = match self.probed.lock() {
             Ok(slot) => slot.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let (probe, at) = kept?;
+        if at.elapsed() < PROBE_TTL {
+            return Some(probe);
+        }
+        match self.probe() {
+            Ok(fresh) => Some(fresh),
+            Err(_) => {
+                // Kept for another window, so a silent server is not asked on
+                // every call.
+                let at = std::time::Instant::now();
+                match self.probed.lock() {
+                    Ok(mut slot) => *slot = Some((probe.clone(), at)),
+                    Err(poisoned) => *poisoned.into_inner() = Some((probe.clone(), at)),
+                }
+                Some(probe)
+            }
         }
     }
 }
