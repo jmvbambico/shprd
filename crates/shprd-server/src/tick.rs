@@ -1005,6 +1005,11 @@ impl Worker {
                             self.last_seq(),
                         ));
                     }
+                    // A worktree kept on purpose (uncommitted work) is not a
+                    // failure: no card, no retry count.
+                    Err(error) if outcome.kept => {
+                        tracing::info!(%task, step = %outcome.action.describe(), %error, "a cleanup kept work in place");
+                    }
                     Err(error) => {
                         tracing::warn!(%task, step = %outcome.action.describe(), %error, "a cleanup failed; it is tried again");
                         failed.push((task, outcome.action.describe(), error));

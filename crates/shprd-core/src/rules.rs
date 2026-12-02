@@ -1130,11 +1130,15 @@ fn check_with(
     }
 }
 
-/// Refuses an id that could leave its folder or hide: only `[A-Za-z0-9._-]`,
-/// not empty, no leading dot.
+/// Refuses an id that could leave its folder, hide, or break a git ref: only
+/// `[A-Za-z0-9._-]`, not empty, no leading dot or dash, no `..`, no `.lock`
+/// ending (git refuses the last two as ref names).
 fn check_id(what: &'static str, id: &str) -> Result<(), RuleError> {
     let ok = !id.is_empty()
         && !id.starts_with('.')
+        && !id.starts_with('-')
+        && !id.contains("..")
+        && !id.ends_with(".lock")
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
@@ -3067,7 +3071,9 @@ mod tests {
 
     #[test]
     fn a_new_task_id_must_be_a_safe_path_component() {
-        for bad in ["../../x", "M1/6", ".hidden", "", "a b"] {
+        for bad in [
+            "../../x", "M1/6", ".hidden", "", "a b", "-rf", "a..b", "x.lock",
+        ] {
             let err = refused_append(&[started(1), added(2, bad, &["src"], &[])]);
             assert!(matches!(err, RuleError::BadId { .. }), "{bad:?}: {err:?}");
         }
