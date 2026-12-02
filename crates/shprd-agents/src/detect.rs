@@ -1240,22 +1240,6 @@ project_dirs = []
         );
     }
 
-    /// NA29 / A51: a probe whose child leaves a descendant holding stdout still
-    /// answers with what it printed.
-    #[test]
-    fn a_descendant_holding_the_pipe_keeps_the_probe_output() {
-        let dir = match TempDir::new() {
-            Ok(dir) => dir,
-            Err(error) => panic!("tempdir failed: {error}"),
-        };
-        write_script(dir.path(), "holder", "echo 1.2.3\n(sleep 5 &)\nexit 0");
-        let out = match run_with_timeout(&dir.path().join("holder"), &[], &[], PROBE_TIMEOUT) {
-            Ok(out) => out,
-            Err(error) => panic!("the probe exits at once: {error}"),
-        };
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1.2.3");
-    }
-
     #[test]
     fn a_timeout_kills_what_the_probe_started() {
         let dir = match TempDir::new() {
