@@ -575,6 +575,24 @@ export function withRole(document, id) {
   return [...order, wanted];
 }
 
+/**
+ * The writes that take a role the person made out of the settings: every key the
+ * document shows for it from a layer a write can clear, in that layer, then the
+ * order. A role exists while a layer names one of its fields, so only the order
+ * written would leave it standing and it would come straight back.
+ */
+export function removeRoleWrites(document, id) {
+  const writes = [];
+  for (const row of document?.values ?? []) {
+    const found = roleOf(row.key);
+    if (!found || found.id !== id) continue;
+    if (row.source === "you") writes.push({ key: row.key, value: null, for_repo: false });
+    else if (row.source === "repo_entry") writes.push({ key: row.key, value: null, for_repo: true });
+  }
+  writes.push({ key: "roles.order", value: withoutRole(document, id) });
+  return writes;
+}
+
 /** The order `roles.order` would have without `id`. */
 export function withoutRole(document, id) {
   return roleIds(document).filter((role) => role !== id);
@@ -695,13 +713,15 @@ export const TITLE = "Settings";
 /**
  * Where a write goes: your own settings, or this repository's entry.
  *
- * It is Shepherdr's level switch with shprd's two layers: `You` is the person's
- * own file (every repository, unless one sets its own), and `This repo` is the
- * entry for the repository this service serves. `for_repo` is what the write
- * sends, so the words and the write can never disagree.
+ * It is Shepherdr's level switch with shprd's two layers: `Everywhere` is the
+ * person's own file (every repository, unless one sets its own), and `This repo`
+ * is the entry for the repository this service serves. `word` is what the
+ * window's dropdown draws and what every sentence about a scope names, and
+ * `for_repo` is what the write sends, so the words, the control and the write
+ * can never disagree.
  */
 export const SCOPES = [
-  { id: "you", word: "You", for_repo: false },
+  { id: "you", word: "Everywhere", for_repo: false },
   { id: "repo", word: "This repo", for_repo: true },
 ];
 
@@ -1132,12 +1152,14 @@ export const TITLE_MAX = 24;
  * built-in one".
  */
 export function cleanTitle(text) {
-  return String(text ?? "")
+  const words = String(text ?? "")
     .split(/\s+/)
     .filter(Boolean)
     .join(" ")
-    .slice(0, TITLE_MAX)
     .trimEnd();
+  // Cut by code point: a cut in the middle of an emoji's pair of units is a name
+  // the service refuses, and it would be refused again on every read.
+  return Array.from(words).slice(0, TITLE_MAX).join("").trimEnd();
 }
 
 /**
@@ -1357,6 +1379,43 @@ export function selectionWrites(roleId, before, after) {
 }
 
 /**
+ * The role writes for one choice in one scope, and the reason they cannot all
+ * take effect there.
+ *
+ * In "This repo" scope a cleared model, level, speed or access mode only removes
+ * the repo's own override: a value inherited from the person's own layer stays
+ * (whether it answers the row now or sits under the repo's value, `yours`), and the
+ * service would refuse the pair (or store a mismatch) with the new program. When
+ * the program changes and such an inherited value would survive, nothing is sent
+ * and `blocked` says which, so the row can say it instead of storing half a switch.
+ *
+ * @returns {{ writes: object[], blocked: string|null }}
+ */
+export function roleWrites(document, roleId, before, after, repo) {
+  const writes = selectionWrites(roleId, before, after);
+  if (!repo || (after.agent ?? null) === (before.agent ?? null)) return { writes, blocked: null };
+  const rows = document?.values ?? [];
+  const inherited = [];
+  for (const field of ["model", "effort", "fast", "perm"]) {
+    const clears = writes.some((w) => w.key === `roles.${roleId}.${field}` && (w.value === null || w.value === false));
+    const kept = writes.some(
+      (w) => w.key === `roles.${roleId}.${field}` && w.value !== null && w.value !== false,
+    );
+    const row = rows.find((entry) => entry.key === `roles.${roleId}.${field}`);
+    const set = (value) => value !== null && value !== undefined && value !== false;
+    // What clearing leaves: the person's own value, whether it answers the row
+    // now or sits under the repo's own one (the service's `yours`).
+    const left = row?.source === "you" ? row.value : row?.source === "repo_entry" ? row.yours : null;
+    if (clears && !kept && set(left)) inherited.push(field);
+  }
+  if (inherited.length === 0) return { writes, blocked: null };
+  return {
+    writes: [],
+    blocked: `${scopeOf("repo").word} would keep the ${inherited.join(", ")} it inherits from ${scopeOf("you").word}, which the new program may not accept. Switch “${LEVEL.label}” to “${scopeOf("you").word}” to change the program.`,
+  };
+}
+
+/**
  * What a write put back would be to leave a scope's layer as it was: the value the
  * layer itself held, or `null` (take the key out) when the value came from another
  * layer or nothing set it. Used to undo the writes of a choice whose later write
@@ -1366,6 +1425,62 @@ export function priorInScope(document, key, forRepo) {
   const row = (document?.values ?? []).find((entry) => entry.key === key);
   const mine = forRepo ? "repo_entry" : "you";
   return row && row.source === mine ? (row.value ?? null) : null;
+}
+
+/**
+ * Sends one choice's writes in order through `put(key, value, forRepo)`, and puts
+ * back what was already written when a later write is refused, newest first, so
+ * a role is never left half switched (a program changed under its old model).
+ *
+ * The prior values come from `document`, the settings as read before the batch
+ * (`priorInScope`). A write that got no answer (`code: "no-answer"`) is not a
+ * refusal: its outcome is unknown and the service is probably restarting, so
+ * nothing is sent back against it.
+ *
+ * @returns {Promise<{ error: Error|null, noAnswer: boolean, stuck: string[] }>}
+ *   `stuck` names the keys whose putting back failed: they hold the new value.
+ */
+export async function sendWrites(put, document, writes, forRepo) {
+  const sent = [];
+  for (const write of writes) {
+    try {
+      await put(write.key, write.value, forRepo);
+      sent.push(write);
+    } catch (error) {
+      if (error?.code === "no-answer") return { error, noAnswer: true, stuck: [] };
+      const stuck = [];
+      let dead = false;
+      for (const done of sent.reverse()) {
+        if (dead) {
+          stuck.push(done.key);
+          continue;
+        }
+        try {
+          await put(done.key, priorInScope(document, done.key, forRepo), forRepo);
+        } catch (undo) {
+          stuck.push(done.key);
+          dead = undo?.code === "no-answer";
+        }
+      }
+      return { error, noAnswer: false, stuck };
+    }
+  }
+  return { error: null, noAnswer: false, stuck: [] };
+}
+
+/**
+ * The line a failed `sendWrites` draws under the rows: the service's own words,
+ * then what that leaves. No answer may have written part of the switch; a
+ * putting back that failed names the keys still holding the new value.
+ */
+export function switchFailure(sent, why) {
+  if (sent.noAnswer) {
+    return `${why} Part of the switch may have been saved: check the program in Settings once the service is back.`;
+  }
+  if (sent.stuck.length > 0) {
+    return `${why} (and putting ${sent.stuck.join(", ")} back was refused too; it still holds the new value)`;
+  }
+  return why;
 }
 
 /**

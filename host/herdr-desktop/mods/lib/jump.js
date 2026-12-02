@@ -140,8 +140,8 @@ export function rowHeight(row) {
 /**
  * What a pick does, as data the mod runs: `{more}` unfolds a group;
  * `{command, args}` is a Herdr command (a space is shown); `{task, title}` opens
- * the task's thread in the Tasks panel (`openThread`), whether or not it has a
- * space of its own: an agent is reached through its task, not through a tab.
+ * the task's own chat tab (`openTaskChat`), the same click rule as every other
+ * task click, whether or not it has a space of its own.
  */
 export function jumpTarget(row) {
   if (!row || row.kind === "head") return null;

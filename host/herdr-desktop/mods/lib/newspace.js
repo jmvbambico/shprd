@@ -58,6 +58,9 @@ export const base = (path) => String(path ?? "").split("/").filter(Boolean).pop(
 export function pathOf(text, home) {
   const field = String(text ?? "").trim();
   if (!/^[~/]/.test(field)) return null;
+  // `~name/…` is another user's home, which this does not expand: a literal
+  // directory called `~name` is never what was meant.
+  if (/^~[^/]/.test(field)) return null;
   return untilde(field.length > 1 ? field.replace(/\/+$/, "") : field, home);
 }
 

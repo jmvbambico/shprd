@@ -20,7 +20,7 @@ import * as herdr from "herdr";
 import { NEW_REPO, WORDS, assistantTabArgs, base, madeOf, offersRepo, pathOf, spaceNewArgs, tilde } from "./lib/newspace.js";
 import { H, RADIUS, TEXT } from "./lib/tokens.js";
 
-const { closeOverlay, exec, home, props, theme } = herdr;
+const { closeOverlay, exec, home, props, run, spaces, theme } = herdr;
 
 export default class NewSpace extends View {
   init(_props, cx) {
@@ -38,7 +38,11 @@ export default class NewSpace extends View {
       if (value === this.text) return;
       this.text = value;
       this.error = "";
-      this.check(cx);
+      // One look a moment after typing stops, not a process or two per key.
+      const typed = value;
+      cx.timer.after(250, (next) => {
+        if (this.text === typed) this.check(next);
+      });
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => this.create(cx));
@@ -51,7 +55,9 @@ export default class NewSpace extends View {
   /** The folder the field names, once it is known whether it exists. */
   folder() {
     const path = pathOf(this.text, this.home);
-    return path && typeof this.exists.get(path) === "boolean" ? path : null;
+    // Known to exist or not, and known to be a repo or not: Enter before git has
+    // answered would make no repository although the box says so.
+    return path && typeof this.exists.get(path) === "boolean" && this.repo.get(path) !== undefined ? path : null;
   }
 
   /** Asks once per path whether the folder exists and is inside a git repo. */
@@ -93,6 +99,12 @@ export default class NewSpace extends View {
     closeOverlay(props()?.overlay);
   }
 
+  /** Cancel and Esc: not while Create is working, which would leave a half-made folder. */
+  cancel() {
+    if (this.busy) return;
+    this.close();
+  }
+
   /** Makes the folder and the repo when asked to, then the space; closes on success. */
   create(cx) {
     const folder = this.folder();
@@ -113,6 +125,14 @@ export default class NewSpace extends View {
             if (done.code !== 0) throw new Error(WORDS.cantRepo(done.stderr.trim().split("\n").pop()));
           }
           this.repo.set(folder, true);
+        }
+        // A folder that already has a space is selected, not given a second one.
+        const same = (path) => String(path ?? "").replace(/\/+$/, "") === folder;
+        const have = (spaces?.() ?? []).find((space) => same(space?.folder));
+        if (have?.id) {
+          run("space.select", { id: have.id });
+          this.close();
+          return;
         }
         const out = await exec("herdr-app", spaceNewArgs(folder));
         let answer = {};
@@ -201,7 +221,7 @@ export default class NewSpace extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;
-        this.close();
+        this.cancel();
         cx.stop_propagation();
       })
       .size_full()
@@ -244,7 +264,7 @@ export default class NewSpace extends View {
           .gap(8)
           .items_center()
           .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.red ?? "#e5484d").child(this.error))
-          .child(this.button(t, "dialog-cancel", WORDS.cancel, { onClick: () => this.close() }))
+          .child(this.button(t, "dialog-cancel", WORDS.cancel, { onClick: () => this.cancel() }))
           .child(
             this.button(t, "dialog-primary", this.busy ? WORDS.creating : WORDS.create, {
               primary: true,

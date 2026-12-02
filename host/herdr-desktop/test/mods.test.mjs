@@ -575,6 +575,17 @@ test("a batch of events nobody acts on says nothing", () => {
   assert.deepEqual(newsItems(quiet, STATE), []);
 });
 
+test("a standing failure is one toast across passes; a changed error is another", () => {
+  const first = passItem(STATE);
+  const later = passItem({ ...STATE, last_tick: { ...STATE.last_tick, at_ms: STATE.last_tick.at_ms + 5000 } });
+  assert.equal(later.id, first.id);
+  const changed = passItem({
+    ...STATE,
+    last_tick: { ...STATE.last_tick, failed: [{ ...STATE.last_tick.failed[0], error: "another error" }] },
+  });
+  assert.notEqual(changed.id, first.id);
+});
+
 test("a failed pass is a toast, filed under the failure and not the pass's time", () => {
   const item = passItem(STATE);
   const first = STATE.last_tick.failed[0];
