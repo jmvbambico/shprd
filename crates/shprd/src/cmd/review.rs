@@ -2199,7 +2199,9 @@ fn corroborates(
 
 /// The quota probe's word on `program`, for a program that has one.
 fn quota_state(program: &str, home: &Path, now_ms: u64) -> Option<shprd_agents::quota::QuotaState> {
-    if !matches!(program, "claude" | "codex" | "kilo") {
+    // A test never asks a real usage endpoint or the real keychain; the probe
+    // caches its answer, so a phrase that stays on screen asks once per window.
+    if cfg!(test) || !matches!(program, "claude" | "codex" | "kilo") {
         return None;
     }
     let mut ctx = shprd_agents::quota::ProbeContext::new(home.to_path_buf());

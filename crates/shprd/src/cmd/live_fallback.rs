@@ -13,8 +13,8 @@
 //! - the sign-in check is cached for fifteen minutes, as Shepherdr's
 //!   `cli-check.json` is (`takeover.py:14-96`), because a probe is a process
 //!   launch and a pass runs every fifteen seconds. A check in which a probe
-//!   timed out is not kept: one slow probe under load must not remove a
-//!   program for fifteen minutes. A probe that could not answer leaves its
+//!   timed out is kept for thirty seconds only: one slow probe under load must
+//!   not remove a program for fifteen minutes. A probe that could not answer leaves its
 //!   program eligible but unverified, and a program whose probe needs a model
 //!   (pi) is probed once per worker line, with that line's model.
 
@@ -36,6 +36,11 @@ use crate::ctx::Ctx;
 /// How long a sign-in check is reused, as Shepherdr's `CHECK_EVERY`
 /// (`takeover.py:23`).
 const CHECK_EVERY_MS: u64 = 15 * 60_000;
+
+/// How long a check in which a probe timed out is kept: long enough that one
+/// ladder pass (which asks for sign-ins and then for installs) probes once,
+/// short enough that the next pass asks again.
+const TIMED_OUT_CHECK_MS: u64 = 30_000;
 
 /// The programs this machine can run, and which are signed in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -183,7 +188,12 @@ impl LiveFallback {
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(check) = guard.as_ref()
-            && SystemClock.now_ms().saturating_sub(check.at_ms) < CHECK_EVERY_MS
+            && SystemClock.now_ms().saturating_sub(check.at_ms)
+                < if check.timed_out {
+                    TIMED_OUT_CHECK_MS
+                } else {
+                    CHECK_EVERY_MS
+                }
             && lines.iter().all(|line| check.lines.contains(line))
         {
             return check.clone();
@@ -196,10 +206,10 @@ impl LiveFallback {
             .map(|(key, value)| (key, Some(value)))
             .collect();
         let check = probe_all(&specs, &path_env, &env, lines);
-        // A check holding a timeout is used for this pass and not kept: the
-        // next pass asks again instead of excluding the program for fifteen
-        // minutes on one slow probe.
-        *guard = (!check.timed_out).then(|| check.clone());
+        // A check holding a timeout is kept for this pass only
+        // (`TIMED_OUT_CHECK_MS`): the next pass asks again instead of
+        // excluding the program for fifteen minutes on one slow probe.
+        *guard = Some(check.clone());
         check
     }
 }
@@ -355,22 +365,8 @@ impl shprd_server::FallbackSource for LiveFallback {
         if tabs.is_empty() {
             return Err(format!("no space for {}", self.repo.display()));
         }
-        // Only the attempt the ledger is on: a record an older attempt left
-        // behind names a tab that is not this task's agent any more.
-        let state = Ctx::new(self.repo.clone(), Actor::Engine, false, false)
-            .with_home(Some(self.home.clone()))
-            .state()
-            .map_err(|err| err.to_string())?;
-        let attempt = state
-            .tasks
-            .get(task)
-            .and_then(|found| found.latest_attempt())
-            .map(|attempt| attempt.n)
-            .ok_or_else(|| format!("{task} has no attempt"))?;
-        let record = spawn::tab_path(&self.briefs(), &self.run, task, attempt);
-        if !record.is_file() {
-            return Err(format!("no tab record for {task}'s attempt {attempt}"));
-        }
+        let record = spawn::latest_tab_record(&self.briefs(), &self.run, task)
+            .ok_or_else(|| format!("no tab record for {task}"))?;
         let wanted = std::fs::read_to_string(record).map_err(|err| err.to_string())?;
         let wanted = wanted.trim();
         let tab = tabs
