@@ -200,6 +200,19 @@ describe("AcceptDialog", () => {
     expect(onUnauthorized).not.toHaveBeenCalled();
   });
 
+  it("Esc in the password step leaves the step and keeps the card (ND10)", async () => {
+    const { api } = scripted(routes({ "POST /api/action": () => refusal(401, "reauth", "enter your password again") }));
+    const onClose = vi.fn();
+    render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await screen.findByLabelText("Your password");
+    fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
+    expect(screen.queryByLabelText("Your password")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("Esc and × close it without doing anything", () => {
     const { api, calls } = scripted(routes());
     const onClose = vi.fn();
