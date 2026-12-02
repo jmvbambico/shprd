@@ -2001,21 +2001,28 @@ fn snapshot_dirty_tree(
     path: &Path,
     branch: &str,
     ref_name: &str,
-) -> Result<(), shprd_git::git::GitError> {
+) -> Result<(), String> {
     if !path.is_dir() {
         return Ok(());
     }
     let tree = Git::new(path);
-    if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
-        return Ok(());
-    }
-    let dirty = tree.run(&["status", "--porcelain", "--untracked-files=all"])?;
+    let dirty = tree
+        .run(&["status", "--porcelain", "--untracked-files=all"])
+        .map_err(|err| err.to_string())?;
     if dirty.trim().is_empty() {
         return Ok(());
     }
+    // A worktree off its branch cannot be snapshotted onto the branch's
+    // archive ref, and it is about to be force-removed: refuse instead.
+    if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
+        return Err(format!(
+            "{} is not on {branch} and holds uncommitted work; commit or move it first",
+            path.display()
+        ));
+    }
     // `stash create` skips untracked files, so stage them (intent-to-add is not
     // enough: they must be in the index) before snapshotting, then unstage.
-    tree.run(&["add", "-A"])?;
+    tree.run(&["add", "-A"]).map_err(|err| err.to_string())?;
     let snapshot = tree.run(&[
         "-c",
         "user.name=shprd",
@@ -2026,12 +2033,14 @@ fn snapshot_dirty_tree(
         "shprd: uncommitted work of a replaced attempt",
     ]);
     let _ = tree.run(&["reset", "--quiet"]);
-    let snapshot = snapshot?;
+    let snapshot = snapshot.map_err(|err| err.to_string())?;
     let snapshot = snapshot.trim();
     if snapshot.is_empty() {
         return Ok(());
     }
-    Git::new(&env.ctx.root).run(&["update-ref", ref_name, snapshot])?;
+    Git::new(&env.ctx.root)
+        .run(&["update-ref", ref_name, snapshot])
+        .map_err(|err| err.to_string())?;
     Ok(())
 }
 
