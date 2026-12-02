@@ -77,8 +77,6 @@ pub struct LiveFallback {
     repo: PathBuf,
     /// The home shprd's own files live under.
     home: PathBuf,
-    /// The run's id.
-    run: String,
     /// The multiplexer the task's tabs live in.
     mux: Arc<dyn shprd_mux::Host>,
     /// The last sign-in check, kept across passes.
@@ -86,15 +84,23 @@ pub struct LiveFallback {
 }
 
 impl LiveFallback {
-    /// A host over one repository, its home and its run.
-    pub fn new(repo: &Path, home: &Path, run: &str) -> Self {
+    /// A host over one repository and its home. The run is resolved on each
+    /// call, so a run started after the service began is the one served.
+    pub fn new(repo: &Path, home: &Path) -> Self {
         Self {
             repo: repo.to_path_buf(),
             home: home.to_path_buf(),
-            run: run.to_string(),
             mux: Arc::new(spawn::real_mux()),
             check: Mutex::new(None),
         }
+    }
+
+    /// The id of the repository's current run, read now; `None` before one starts.
+    fn current_run(&self) -> Option<String> {
+        Ctx::new(self.repo.clone(), Actor::Engine, false, true)
+            .state()
+            .ok()
+            .and_then(|state| state.run.map(|run| run.run_id))
     }
 
     /// The directory briefs and tab records are written under.
@@ -109,12 +115,13 @@ impl LiveFallback {
     /// and the host still knows the tab.
     fn pane(
         &self,
+        run: &str,
         tabs: &[shprd_mux::Tab],
         task: &str,
         attempt: u32,
         review: bool,
     ) -> Option<shprd_mux::PaneId> {
-        let record = self.tab_record(task, attempt, review);
+        let record = self.tab_record(run, task, attempt, review);
         let wanted = std::fs::read_to_string(record).ok()?;
         let wanted = wanted.trim();
         tabs.iter()
@@ -123,13 +130,13 @@ impl LiveFallback {
     }
 
     /// The tab record of a task attempt's worker or reviewer.
-    fn tab_record(&self, task: &str, attempt: u32, review: bool) -> PathBuf {
+    fn tab_record(&self, run: &str, task: &str, attempt: u32, review: bool) -> PathBuf {
         if review {
             self.briefs()
-                .join(&self.run)
+                .join(run)
                 .join(format!("{task}-a{attempt}{}", spawn::REVIEW_TAB_SUFFIX))
         } else {
-            spawn::tab_path(&self.briefs(), &self.run, task, attempt)
+            spawn::tab_path(&self.briefs(), run, task, attempt)
         }
     }
 
@@ -138,8 +145,8 @@ impl LiveFallback {
     ///
     /// A cut older than this belongs to an earlier session in the same
     /// directory, not to this agent.
-    fn started_ms(&self, task: &str, attempt: u32, review: bool) -> Option<u64> {
-        let modified = std::fs::metadata(self.tab_record(task, attempt, review))
+    fn started_ms(&self, run: &str, task: &str, attempt: u32, review: bool) -> Option<u64> {
+        let modified = std::fs::metadata(self.tab_record(run, task, attempt, review))
             .and_then(|meta| meta.modified())
             .ok()?;
         let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -275,6 +282,10 @@ impl shprd_server::FallbackSource for LiveFallback {
         if tabs.is_empty() {
             return Vec::new();
         }
+        let Some(run) = state.run.as_ref().map(|run| run.run_id.clone()) else {
+            return Vec::new();
+        };
+        let run = run.as_str();
         let mut facts = Vec::new();
         for task in state.tasks.values() {
             if task.status != TaskStatus::Working {
@@ -283,13 +294,13 @@ impl shprd_server::FallbackSource for LiveFallback {
             let Some(attempt) = task.latest_attempt() else {
                 continue;
             };
-            if let Some(pane) = self.pane(&tabs, &task.id, attempt.n, false) {
+            if let Some(pane) = self.pane(run, &tabs, &task.id, attempt.n, false) {
                 let worktree = PathBuf::from(&attempt.worktree);
                 let cut = records::locate::cut_since(
                     &attempt.agent,
                     &self.home,
                     &worktree,
-                    self.started_ms(&task.id, attempt.n, false),
+                    self.started_ms(run, &task.id, attempt.n, false),
                 );
                 // The handover reads git and the whole transcript, so it is
                 // only built for the one case that could need it.
@@ -318,12 +329,12 @@ impl shprd_server::FallbackSource for LiveFallback {
             let Some(review) = attempt.reviews.last() else {
                 continue;
             };
-            let Some(pane) = self.pane(&tabs, &task.id, attempt.n, true) else {
+            let Some(pane) = self.pane(run, &tabs, &task.id, attempt.n, true) else {
                 continue;
             };
             let reviews =
                 shprd_git::worktree::Layout::from_settings(&self.home, &self.repo).reviews_root();
-            let packet = review::packet_dir(&reviews, &self.run, &task.id, attempt.n);
+            let packet = review::packet_dir(&reviews, run, &task.id, attempt.n);
             facts.push(AgentFacts {
                 task: task.id.clone(),
                 attempt: attempt.n,
@@ -338,7 +349,7 @@ impl shprd_server::FallbackSource for LiveFallback {
                     shprd_watch::fallback::program_of(&review.reviewer),
                     &self.home,
                     &packet,
-                    self.started_ms(&task.id, attempt.n, true),
+                    self.started_ms(run, &task.id, attempt.n, true),
                 ),
                 handover: Handover::default(),
             });
@@ -365,7 +376,10 @@ impl shprd_server::FallbackSource for LiveFallback {
         if tabs.is_empty() {
             return Err(format!("no space for {}", self.repo.display()));
         }
-        let record = spawn::latest_tab_record(&self.briefs(), &self.run, task)
+        let run = self
+            .current_run()
+            .ok_or_else(|| String::from("the run has not started"))?;
+        let record = spawn::latest_tab_record(&self.briefs(), &run, task)
             .ok_or_else(|| format!("no tab record for {task}"))?;
         let wanted = std::fs::read_to_string(record).map_err(|err| err.to_string())?;
         let wanted = wanted.trim();

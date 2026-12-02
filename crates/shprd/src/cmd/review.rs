@@ -3010,7 +3010,8 @@ project_dirs = []
     fn escalations(ctx: &Ctx) -> Vec<(Option<String>, String, String)> {
         let (_, events) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
         events
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|event| match event.kind {
                 EventKind::Escalated {
                     task,

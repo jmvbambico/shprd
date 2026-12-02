@@ -2286,7 +2286,7 @@ project_dirs = []
 
     /// The events the run log holds now.
     fn events(ctx: &Ctx) -> Vec<Event> {
-        ctx.load().unwrap_or_else(|err| panic!("{err}")).1
+        ctx.load().unwrap_or_else(|err| panic!("{err}")).1.to_vec()
     }
 
     /// True when `fresh` holds an event matching `wanted`.

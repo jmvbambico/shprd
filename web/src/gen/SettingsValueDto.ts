@@ -20,4 +20,13 @@ value: string | number | boolean | Array<string> | null,
 /**
  * The layer that set it, or `null`.
  */
-source: SettingsSourceDto | null, };
+source: SettingsSourceDto | null, 
+/**
+ * On a row this repository's entry sets, the person's own value for the
+ * key underneath it, when they set one.
+ *
+ * Clearing the repository's value lets this one through, so a client that
+ * clears a key in "this repo" (a program switch clearing the old program's
+ * model) can tell the key will not be left unset.
+ */
+yours?: string | number | boolean | Array<string>, };

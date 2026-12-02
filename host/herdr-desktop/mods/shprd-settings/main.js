@@ -49,7 +49,7 @@ import {
   restartNotice,
   roleSelection,
   selectionLabel,
-  selectionWrites,
+  roleWrites,
   cleanTitle,
   needsCoordinatorRestart,
   sessionRows,
@@ -85,6 +85,7 @@ import {
   stepped,
   withRole,
   withoutRole,
+  removeRoleWrites,
   workflowRows,
 } from "./lib/settings.js";
 import {
@@ -189,6 +190,7 @@ export default class Settings extends View {
     this.refusal = null;
     /** What the last write or reset did, in words. */
     this.saved = null;
+    this.writes = 0;
     this.savedAt = 0;
     /** The prompt the editor is showing, and its retained text. */
     this.prompt = null;
@@ -197,6 +199,8 @@ export default class Settings extends View {
     this.editorSaved = "";
     this.editorGen = 0;
     this.promptWrite = null;
+    this.promptReset = null;
+    this.confirmClose = false;
     this.promptSavedAt = 0;
     /** Whether the last leave could not store the words, so `Esc` may close instead. */
     this.promptSaveFailed = false;
@@ -275,7 +279,16 @@ export default class Settings extends View {
       }
       if (next.restarted) this.forget();
       this.client = next.client;
-      this.settings = await this.client.call("GET", "/api/settings", { strict: true });
+      const wrote = this.writes;
+      const read = await this.client.call("GET", "/api/settings", { strict: true });
+      // A read that was sent before a write and answered after it is older than
+      // the document the write returned: it is dropped, and read again.
+      if (this.settings !== null && (this.writes !== wrote || this.writing !== null)) {
+        queueMicrotask(() => this.refresh());
+        cx.notify();
+        return;
+      }
+      this.settings = read;
       // The service answered, so the window is not down. The roles are drawn
       // before the roster is asked: its pickers fill in when the programs
       // answer, and a page that waited on four model listings to show a table it
@@ -393,14 +406,19 @@ export default class Settings extends View {
    * write of a batch the rest of that batch is dropped, so a role is never left
    * half switched and shown as saved.
    */
-  applyBatch(writes) {
+  applyBatch(writes, scope = this.scope) {
     this.batchId += 1;
     const batch = this.batchId;
-    const repo = forRepo(this.scope);
     for (const write of writes) {
+      // A write may name its own layer (removing a role clears both); the rest go
+      // to the scope the person chose when they chose it, not when it is sent.
+      const repo = write.for_repo === undefined ? forRepo(scope) : write.for_repo;
       // What this scope's layer held before, so a refused later write can undo the earlier ones.
       const prior = priorInScope(this.settings, write.key, repo);
-      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior });
+      // The repository a repo-scope write was meant for: a switch of space must
+      // not carry it to another.
+      const dir = repo ? (this.client?.dir ?? null) : null;
+      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir });
     }
     return this.pump();
   }
@@ -438,9 +456,22 @@ export default class Settings extends View {
         this.cx.notify();
         return;
       }
+      if (next.for_repo && next.dir && this.client.dir && next.dir !== this.client.dir) {
+        // The window moved to another repository since this was typed: sending it
+        // would change that one's settings.
+        this.refusal = {
+          key: next.key,
+          text: "A change for another repository was not sent: the window moved to a different one.",
+        };
+        this.queue = this.queue.filter((write) => write.batch !== next.batch);
+        continue;
+      }
       try {
+        this.writes += 1;
         const reply = await this.client.putSetting(next.key, next.value, next.for_repo);
+        this.writes += 1;
         if (reply?.settings) this.settings = reply.settings;
+        this.notePut(next, reply);
         this.saved = outcomeOf(reply);
         this.savedAt = Date.now();
         if (needsCoordinatorRestart(next.key) && this.coordRunning) this.coordChanged = true;
@@ -451,11 +482,28 @@ export default class Settings extends View {
         this.markSaved(next.key, next.value);
         if (!next.undo) (this.batchDone[next.batch] ??= []).push(next);
       } catch (err) {
+        this.writes += 1;
+        if (err?.code === "no-answer") {
+          // No answer is not a refusal: the outcome is unknown and the service is
+          // probably restarting. Nothing is undone against a dead client; this
+          // write and the rest of its choice wait, and the next read that gets
+          // an answer sends them again.
+          this.queue.unshift(next);
+          this.client = null;
+          this.refusal = refused(next.key, err);
+          this.writing = null;
+          this.cx.notify();
+          return;
+        }
         // A refusal is the service's sentence, shown as it was sent: the person has
         // to read *why* ("they are both anthropic"), not a summary of it. The words
         // stay in the box, unsaved, and the person can try again.
         if (!next.undo) {
           this.refusal = refused(next.key, err);
+          // Those words are not sent again until they change: a refusal, a read
+          // and a rewrite would otherwise go round for ever.
+          const box = this.boxes.get(next.key);
+          if (box && typeof next.value === "string") box.refused = next.value;
         } else {
           // Putting a write back was refused too: say so, so the person knows the role
           // is still half switched and which key to look at.
@@ -486,6 +534,28 @@ export default class Settings extends View {
   }
 
   /**
+   * What an accepted write leaves behind besides "saved": a Reset puts the
+   * inherited words back in the box at once, and a write to every repository that this
+   * repository overrides says so, since nothing changes on screen.
+   */
+  notePut(write, reply) {
+    const row = (reply?.settings?.values ?? []).find((entry) => entry.key === write.key);
+    const box = this.boxes.get(write.key);
+    if (write.value === null && box && typeof row?.value === "string") {
+      box.wrote = undefined;
+      box.refused = undefined;
+      box.saved = row.value;
+      box.state.set_value?.(row.value);
+    }
+    if (!write.for_repo && write.value !== null && row?.source === "repo_entry") {
+      this.refusal = {
+        key: write.key,
+        text: `Saved for every repository, but this repo sets its own value, so nothing changes here. Switch “${LEVEL.label}” to “${scopeOf("repo").word}” to change it.`,
+      };
+    }
+  }
+
+  /**
    * Records that the words of one key are stored, on the box or the editor that
    * held them.
    *
@@ -496,6 +566,7 @@ export default class Settings extends View {
   markSaved(key, value) {
     const box = this.boxes.get(key);
     if (box && typeof value === "string") {
+      box.refused = undefined;
       box.saved = value;
       box.savedAt = Date.now();
       box.wrote = value;
@@ -532,6 +603,8 @@ export default class Settings extends View {
     const box = { state, saved: text, gen: 0, savedAt: 0, rows };
     state.on?.("change", (_event, cx) => {
       box.gen += 1;
+      // The words belong to the scope that was shown when they were typed.
+      box.scope ??= this.scope;
       const gen = box.gen;
       if (rows > 1) {
         cx.timer.after(NOTE_MS, (next) => {
@@ -623,6 +696,8 @@ export default class Settings extends View {
     // takes the stored form back when the write lands.
     const text = key.startsWith("roles.") && key.endsWith(".title") ? cleanTitle(typed) : typed;
     if (text === box.saved) return;
+    // The service refused these very words: they wait for a change.
+    if (text === box.refused) return;
     // A branch name git would refuse is refused here, in a sentence, before it is stored.
     const problem = boxProblem(key, text);
     if (problem !== null) {
@@ -633,7 +708,9 @@ export default class Settings extends View {
     // The debounce that called this is the one that saves: bump the counter so a
     // timer armed a moment later does not write the same words again.
     box.gen += 1;
-    await this.apply(key, text);
+    const scope = box.scope ?? this.scope;
+    box.scope = undefined;
+    await this.applyBatch([{ key, value: text }], scope);
     cx.notify();
     cx.timer.after(SAVED_MS, (next) => next.notify());
   }
@@ -753,8 +830,7 @@ export default class Settings extends View {
     }
     if (kind === "role" && reply.field === "selection") {
       const before = roleSelection(this.settings, id);
-      const writes = selectionWrites(id, before, reply.value ?? before);
-      if (writes.length > 0) this.applyBatch(writes);
+      this.applySelection(id, before, reply.value ?? before);
       return;
     }
     // One of the worker's program lines was chosen: the whole list is written.
@@ -828,7 +904,7 @@ export default class Settings extends View {
 
   /** Takes a role the person made out of `roles.order`. */
   removeRole(role) {
-    return this.apply("roles.order", withoutRole(this.settings, role.id));
+    return this.applyBatch(removeRoleWrites(this.settings, role.id));
   }
 
   // -- remote ----------------------------------------------------------------
@@ -958,6 +1034,14 @@ export default class Settings extends View {
    */
   savePrompt(cx = this.cx) {
     if (this.promptWrite) return this.promptWrite;
+    if (this.promptReset) {
+      // A reset is under way: wait for its own answer, never spin on the flag.
+      this.promptWrite = this.promptReset.then(() => {
+        this.promptWrite = null;
+        return this.savePrompt(cx);
+      });
+      return this.promptWrite;
+    }
     if (this.writing !== null) {
       // A settings write is in flight: the editor's words go right after it.
       this.promptWrite = (this.inFlight ?? Promise.resolve())
@@ -1001,6 +1085,7 @@ export default class Settings extends View {
       const saved = await this.client.putPrompt(id, text);
       if (saved) this.prompt = saved;
       this.editorSaved = text;
+      this.promptSaveFailed = false;
       this.saved = { outcome: "stored", text: "Saved: your words are what an agent is told." };
       this.savedAt = Date.now();
       this.promptSavedAt = this.savedAt;
@@ -1045,8 +1130,12 @@ export default class Settings extends View {
     // close. (The save's own answer replaces the prompt it wrote, so the two are
     // compared by id and not by identity.)
     if (this.prompt?.id !== prompt.id) return;
+    // A refusal whose words are no longer unsaved (the box was put back to what is
+    // stored, or an undo ran behind the refused save) has nothing left to guard:
+    // it must not keep "‹ Prompts" stuck on the editor.
+    const unsaved = (this.editor?.value?.() ?? "") !== this.editorSaved;
     const refusedHere =
-      this.refusal !== null && String(this.refusal.key ?? "") === `prompts.${prompt.id}`;
+      unsaved && this.refusal !== null && String(this.refusal.key ?? "") === `prompts.${prompt.id}`;
     if (refusedHere) {
       // The words are still only in the box: the editor stays with the service's
       // reason over it, and the next `Esc` closes the window instead (see
@@ -1061,7 +1150,18 @@ export default class Settings extends View {
   }
 
   /** Puts the default words back over the open prompt. */
-  async resetPrompt() {
+  resetPrompt() {
+    if (this.promptReset) return this.promptReset;
+    this.promptReset = this.doResetPrompt()
+      .catch(() => {})
+      .finally(() => {
+        this.promptReset = null;
+      });
+    return this.promptReset;
+  }
+
+  /** The write behind [`resetPrompt`]. */
+  async doResetPrompt() {
     const prompt = this.prompt;
     if (!this.client || !prompt || this.writing !== null) return;
     const id = prompt.id;
@@ -1110,7 +1210,9 @@ export default class Settings extends View {
       // refused keeps the editor — with its reason — and leaves the next `Esc` to
       // close the window.
       if (this.promptSaveFailed) {
+        // The reason is already on screen: this press is the person's answer.
         this.promptSaveFailed = false;
+        this.confirmClose = true;
         return this.dismiss();
       }
       return this.leavePrompt();
@@ -1128,8 +1230,29 @@ export default class Settings extends View {
   async dismiss() {
     this.closePopup();
     await this.flush();
+    // Words the service did not take (it is down, or it refused them) are not
+    // closed over without a word: the first press says so, the next closes.
+    if (!this.confirmClose && this.unsaved()) {
+      this.confirmClose = true;
+      this.refusal = {
+        key: "",
+        text: "Some words are not saved yet. Press Esc again to close and lose them.",
+      };
+      this.cx.notify();
+      return;
+    }
     settingsWindowClosed(this.window_);
     closeOverlay(props()?.overlay);
+  }
+
+  /** Whether words typed here have not reached the service. */
+  unsaved() {
+    if (this.queue.length > 0) return true;
+    if (this.prompt !== null && (this.editor?.value?.() ?? this.editorSaved) !== this.editorSaved) return true;
+    for (const box of this.boxes.values()) {
+      if (box.saved !== null && (box.state.value?.() ?? "") !== box.saved) return true;
+    }
+    return false;
   }
 
   /**
@@ -1376,10 +1499,11 @@ export default class Settings extends View {
         .child(LEVEL.one);
     }
     const repository = this.settings?.repo ?? null;
-    const word = this.scope === "repo" ? "This repo" : "Everywhere";
+    // The words come from SCOPES, the same list a refusal names a scope from.
+    const word = scopeOf(this.scope).word;
     const options = [
-      { id: "you", label: "Everywhere", icon: "globe" },
-      { id: "repo", label: "This repo", hint: repository ?? undefined, icon: "branch" },
+      { id: "you", label: scopeOf("you").word, icon: "globe" },
+      { id: "repo", label: scopeOf("repo").word, hint: repository ?? undefined, icon: "branch" },
     ];
     const rec = this.rec("scope");
     return v_flex()
@@ -1779,7 +1903,18 @@ export default class Settings extends View {
   useOtherCli(role, program) {
     const before = roleSelection(this.settings, role.id);
     const after = { agent: program, model: null, effort: null, fast: false, perm: null };
-    this.applyBatch(selectionWrites(role.id, before, after));
+    this.applySelection(role.id, before, after);
+  }
+
+  /** One role choice in the shown scope; a pair this scope cannot hold is said, not stored. */
+  applySelection(roleId, before, after) {
+    const { writes, blocked } = roleWrites(this.settings, roleId, before, after, forRepo(this.scope));
+    if (blocked) {
+      this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
+      this.cx.notify();
+      return;
+    }
+    if (writes.length > 0) this.applyBatch(writes);
   }
 
   /** The one row that makes a new role. */
@@ -2098,7 +2233,7 @@ export default class Settings extends View {
     if (this.prompt !== null) return [this.promptEditor(t, colors)];
     const rows = promptRows(this.prompts);
     if (rows.length === 0) {
-      return [this.title(t, "Prompts"), note(t, "No prompts yet.")];
+      return [this.title(t, "Prompts"), note(t, this.prompts === null ? "Loading prompts…" : "No prompts yet.")];
     }
     return [
       this.title(t, "Prompts"),

@@ -508,37 +508,8 @@ fn head_of(repo: &Path, task: &Task) -> Result<String, ApiReject> {
 /// Every ask still open for the run's tasks at `now_ms`, oldest first.
 pub(crate) fn list_asks(repo: &Path, now_ms: u64) -> Result<AskListDto, ApiReject> {
     let (state, _) = ledger::load(repo).map_err(read_error)?;
-    let mut asks: Vec<&shprd_core::state::AskRecord> = state
-        .asks
-        .values()
-        .filter(|ask| ask.is_open_at(now_ms))
-        .filter(|ask| {
-            state.tasks.get(&ask.task).is_none_or(|task| {
-                !matches!(
-                    task.status,
-                    shprd_core::state::TaskStatus::Integrated
-                        | shprd_core::state::TaskStatus::Dropped
-                )
-            })
-        })
-        .filter(|ask| {
-            state
-                .tasks
-                .get(&ask.task)
-                .is_none_or(|task| !ask.is_retired_by_newer_attempt(task))
-        })
-        // A scope card an older build raised is moot: declared paths are a
-        // hint now, so no client draws one.
-        .filter(|ask| !shprd_core::ask::is_scope_card(&ask.id))
-        .collect();
-    asks.sort_by(|left, right| {
-        left.created_at_ms
-            .cmp(&right.created_at_ms)
-            .then_with(|| left.task.cmp(&right.task))
-            .then_with(|| left.id.cmp(&right.id))
-    });
     Ok(AskListDto {
-        asks: asks.into_iter().map(snapshot::ask).collect(),
+        asks: snapshot::open_asks(&state, now_ms),
     })
 }
 
@@ -598,13 +569,27 @@ pub(crate) fn answer_ask(
     let now_ms = SystemClock.now_ms();
     let answered: shprd_core::ask::Ask =
         queue.answer(task, ask, answer, now_ms).map_err(ask_error)?;
-    let kind = EventKind::AskAnswered {
+    // The answer and what it confirms are one decision: the card's answer is
+    // the person's confirmation, so what it chose (the override `take it as it
+    // is` means, a drop, the verb a proposal names) is recorded as theirs in
+    // the same write, all or none. A card is never left answered with its
+    // consequence missing.
+    let mut kinds = vec![EventKind::AskAnswered {
         task: task.to_string(),
         ask: ask.to_string(),
         answer: answer.to_string(),
+    }];
+    kinds.extend(followup);
+    let proposal = match proposal {
+        Some(Proposal::Event(kind)) => {
+            kinds.push(kind);
+            None
+        }
+        other => other,
     };
-    let event = match ledger::commit(ctx.repo, ctx.actor, kind) {
-        Ok(event) => event,
+    let events = match ledger::commit_batch(ctx.repo, ctx.actor, kinds) {
+        Ok(events) if !events.is_empty() => events,
+        Ok(_) => return Err(ApiReject::internal("an answer wrote no event")),
         Err(err) => {
             // Nothing was written: free the ask for another attempt.
             if let Ok(path) = queue.answer_path(task, ask) {
@@ -616,19 +601,12 @@ pub(crate) fn answer_ask(
             ));
         }
     };
-    ctx.hub.publish(event.seq);
-    // The card's answer is the person's confirmation, so what it chose is
-    // recorded as theirs: the override `take it as it is` means (the tick lands
-    // the task on its own policy afterwards) or the drop.
-    if let Some(kind) = followup {
-        let acted = ledger::commit(ctx.repo, ctx.actor, kind).map_err(after_answer)?;
-        ctx.hub.publish(acted.seq);
+    for written in &events {
+        ctx.hub.publish(written.seq);
     }
     match proposal {
-        Some(Proposal::Event(kind)) => {
-            let acted = ledger::commit(ctx.repo, ctx.actor, kind).map_err(after_answer)?;
-            ctx.hub.publish(acted.seq);
-        }
+        // Written with the answer above.
+        Some(Proposal::Event(_)) | None => {}
         Some(Proposal::Sync) => {
             run_a_verb(ctx, "sync")?;
             // The verb wrote its own event from its own process.
@@ -644,7 +622,6 @@ pub(crate) fn answer_ask(
                 ctx.hub.publish(state.last_seq);
             }
         }
-        None => {}
     }
     if review_again && let Some(engine) = ctx.engine {
         // The answer is the person's word that the old reviewer is gone, so
@@ -1014,15 +991,6 @@ fn commit_error(err: CommitError) -> ApiReject {
         CommitError::Read(read) => read_error(read),
         CommitError::Log(log) => ApiReject::from(log),
     }
-}
-
-/// A refusal of a step that follows a recorded answer: the answer stands, so
-/// the person is told that and why the step it asked for did not happen.
-fn after_answer(err: CommitError) -> ApiReject {
-    with_prefix(
-        commit_error(err),
-        "your answer was recorded, but what it asked for was refused: ",
-    )
 }
 
 /// The same refusal with `prefix` before its words.

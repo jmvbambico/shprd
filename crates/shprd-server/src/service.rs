@@ -910,10 +910,19 @@ pub(crate) async fn watch_log(repo: std::path::PathBuf, hub: crate::hub::Hub) {
     let mut seen: Option<crate::ledger::Stamp> = None;
     let mut last = 0;
     loop {
-        let current = crate::ledger::stamp(&repo).ok().flatten();
-        if current != seen {
+        // The stat and the read are file work, so they run off the reactor.
+        let watched = repo.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let current = crate::ledger::stamp(&watched).ok().flatten();
+            let seq = (current != seen)
+                .then(|| crate::ledger::last_seq(&watched).ok())
+                .flatten();
+            (current, seq)
+        })
+        .await;
+        if let Ok((current, seq)) = read {
             seen = current;
-            if let Ok(seq) = crate::ledger::last_seq(&repo)
+            if let Some(seq) = seq
                 && seq > last
             {
                 last = seq;

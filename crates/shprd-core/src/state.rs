@@ -111,6 +111,9 @@ pub struct RunState {
     pub notified_up_to_seq: Option<u64>,
     /// Sequence number of the last applied event, 0 before the first.
     pub last_seq: u64,
+    /// Events of a kind this build does not know, as `(seq, kind)`: a newer
+    /// build wrote them, and the fold skipped them. A reader warns about them.
+    pub skipped: Vec<(u64, String)>,
 }
 
 /// What the log knows about one pull request: the run's, or a task's own.
@@ -199,15 +202,26 @@ pub const CLOSED_OVERRIDDEN: &str = "overridden";
 pub const CLOSED_RETRIED: &str = "retried";
 
 impl RunState {
+    /// The unanswered asks of `task`.
+    ///
+    /// The asks are keyed by task first, so this is a range of the map rather
+    /// than a walk of every ask the run ever raised: the fold calls it on
+    /// every report, verdict, landing and override.
+    fn open_asks_mut<'a>(&'a mut self, task: &'a str) -> impl Iterator<Item = &'a mut AskRecord> {
+        self.asks
+            .range_mut((task.to_string(), String::new())..)
+            .take_while(move |((owner, _), _)| owner == task)
+            .map(|(_, record)| record)
+            .filter(|record| record.answer.is_none())
+    }
+
     /// Closes every open ask and escalation of `task`, recording `reason`.
     fn close_task_cards(&mut self, task: &str, reason: &str, seq: u64) {
-        for record in self.asks.values_mut() {
-            if record.task == task && record.answer.is_none() {
-                record.answer = Some(AskAnswerRecord {
-                    text: reason.to_string(),
-                    seq,
-                });
-            }
+        for record in self.open_asks_mut(task) {
+            record.answer = Some(AskAnswerRecord {
+                text: reason.to_string(),
+                seq,
+            });
         }
         for escalation in &self.escalations {
             if escalation.task.as_deref() == Some(task)
@@ -222,11 +236,9 @@ impl RunState {
     /// Closes the open out-of-rounds and stuck-review asks of `task`: the
     /// situation they ask about was answered another way.
     fn close_review_asks(&mut self, task: &str, reason: &str, seq: u64) {
-        for record in self.asks.values_mut() {
-            if record.task == task
-                && record.answer.is_none()
-                && (record.id.starts_with(crate::gate::ROUNDS_SPENT_ASK_PREFIX)
-                    || record.id.starts_with(crate::review::STUCK_ASK_PREFIX))
+        for record in self.open_asks_mut(task) {
+            if record.id.starts_with(crate::gate::ROUNDS_SPENT_ASK_PREFIX)
+                || record.id.starts_with(crate::review::STUCK_ASK_PREFIX)
             {
                 record.answer = Some(AskAnswerRecord {
                     text: reason.to_string(),
@@ -752,12 +764,10 @@ impl RunState {
                 // A hand-in the engine took answers the cards its refused
                 // attempts left open.
                 let seq = event.seq;
-                for record in self.asks.values_mut() {
-                    if record.task == *task
-                        && record.answer.is_none()
-                        && record
-                            .id
-                            .starts_with(crate::gate::HAND_IN_REFUSED_ASK_PREFIX)
+                for record in self.open_asks_mut(task) {
+                    if record
+                        .id
+                        .starts_with(crate::gate::HAND_IN_REFUSED_ASK_PREFIX)
                     {
                         record.answer = Some(AskAnswerRecord {
                             text: String::from("handed in"),
@@ -859,11 +869,8 @@ impl RunState {
                 if gate == crate::gate::REVIEW_GATE {
                     // A verdict answers the card a review that ran long put up.
                     let seq = event.seq;
-                    for record in self.asks.values_mut() {
-                        if record.task == *task
-                            && record.answer.is_none()
-                            && record.id.starts_with(crate::review::STUCK_ASK_PREFIX)
-                        {
+                    for record in self.open_asks_mut(task) {
+                        if record.id.starts_with(crate::review::STUCK_ASK_PREFIX) {
                             record.answer = Some(AskAnswerRecord {
                                 text: String::from("reviewed"),
                                 seq,
@@ -1194,6 +1201,12 @@ impl RunState {
             } => {
                 let key = (*kind, name.clone());
                 match action {
+                    // A repeat of a live resource's creation keeps the record
+                    // it has, first sequence included.
+                    ResourceAction::Created
+                        if self.resources.get(&key).is_some_and(|record| {
+                            record.status == ResourceStatus::Live && record.task == *task
+                        }) => {}
                     ResourceAction::Created => {
                         self.resources.insert(
                             key,
@@ -1376,6 +1389,9 @@ impl RunState {
             EventKind::RunFinished { abandoned } => {
                 self.finished = true;
                 self.abandoned = abandoned.clone();
+            }
+            EventKind::Unknown { name } => {
+                self.skipped.push((event.seq, name.clone()));
             }
         }
     }

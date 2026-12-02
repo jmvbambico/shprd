@@ -202,8 +202,23 @@ pub(crate) fn settle_integration_pr(
     forge: &dyn shprd_git::forge::Forge,
 ) {
     type Key = (std::path::PathBuf, String, String);
-    type Entry = (Key, std::time::Instant, PrVerdict, Option<(String, String)>);
+    /// What was stored: the verdict, the head it was checked at and whether it
+    /// stands in for an answer the forge could not give.
+    type Entry = (
+        Key,
+        std::time::Instant,
+        PrVerdict,
+        Option<(String, String)>,
+        bool,
+    );
+    /// How long a stand-in answer is served before the forge is asked again.
+    const UNKNOWN_TTL: std::time::Duration = std::time::Duration::from_secs(15);
     static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    /// The last definite verdict (`Open` or `Held`) per key, kept whatever the
+    /// TTL entry later says.
+    #[allow(clippy::type_complexity)]
+    static LAST_DEFINITE: std::sync::Mutex<Vec<(Key, PrVerdict, Option<(String, String)>)>> =
+        std::sync::Mutex::new(Vec::new());
     let Some(pr) = snapshot.integration_pr.as_mut() else {
         return;
     };
@@ -224,18 +239,19 @@ pub(crate) fn settle_integration_pr(
     let cached = CACHE.lock().ok().and_then(|cache| {
         cache
             .iter()
-            .find(|(k, at, _, _)| *k == key && at.elapsed() < PR_LOOK_TTL)
-            .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
+            .find(|(k, at, _, _, fallback)| {
+                *k == key && at.elapsed() < if *fallback { UNKNOWN_TTL } else { PR_LOOK_TTL }
+            })
+            .map(|(_, _, verdict, head, fallback)| (verdict.clone(), head.clone(), *fallback))
     });
-    // The last Open answer, however old: what stands while the forge is down.
-    let last_open = CACHE.lock().ok().and_then(|cache| {
-        cache
-            .iter()
-            .find(|(k, _, v, _)| *k == key && matches!(v, PrVerdict::Open { .. }))
-            .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
+    // The last definite answer, however old: what stands while the forge is down.
+    let last_definite = LAST_DEFINITE.lock().ok().and_then(|last| {
+        last.iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, verdict, head)| (verdict.clone(), head.clone()))
     });
-    let cached = cached.and_then(|(verdict, head)| {
-        if verdict == PrVerdict::Gone {
+    let cached = cached.and_then(|(verdict, head, fallback)| {
+        if fallback || verdict == PrVerdict::Gone {
             return Some(verdict);
         }
         head.as_ref()?;
@@ -248,14 +264,18 @@ pub(crate) fn settle_integration_pr(
     });
     let verdict = cached.unwrap_or_else(|| {
         let head = head_now(&pr.branch);
-        let verdict = match judge_integration_pr(repo, &pr.base, &pr.branch, release, forge) {
-            // A forge that cannot answer (a spent rate limit, a network blip)
-            // must take a card away or keep it from showing: git already says
-            // the branch has something to merge, so with no earlier answer the
-            // card shows without a URL (checking), and the next look asks the
-            // forge again (no head is kept, so nothing is served from cache).
-            PrVerdict::Unknown => match &last_open {
-                Some((open, _)) => open.clone(),
+        let judged = judge_integration_pr(repo, &pr.base, &pr.branch, release, forge);
+        // A stand-in is kept for a short while, so a forge that is down is not
+        // asked again by every request.
+        let unknown = judged == PrVerdict::Unknown;
+        let fallback = unknown;
+        let verdict = match judged {
+            // A forge that cannot answer (a spent rate limit, a network blip,
+            // the wrong account) must not turn a held pull request into a card:
+            // the last definite verdict stands. With none, git already says the
+            // branch has something to merge, so the card shows without a URL.
+            PrVerdict::Unknown => match &last_definite {
+                Some((definite, _)) => definite.clone(),
                 None => PrVerdict::Open {
                     url: None,
                     head: None,
@@ -263,15 +283,27 @@ pub(crate) fn settle_integration_pr(
             },
             verdict => verdict,
         };
-        let head = if matches!(verdict, PrVerdict::Open { .. }) && head.is_none() {
-            // Keep the head it was checked at, so the next look re-asks.
-            last_open.and_then(|(_, h)| h)
+        let head = if unknown {
+            last_definite.and_then(|(_, h)| h)
         } else {
             head
         };
+        if !unknown
+            && matches!(verdict, PrVerdict::Open { .. } | PrVerdict::Held)
+            && let Ok(mut last) = LAST_DEFINITE.lock()
+        {
+            last.retain(|(k, _, _)| *k != key);
+            last.push((key.clone(), verdict.clone(), head.clone()));
+        }
         if let Ok(mut cache) = CACHE.lock() {
-            cache.retain(|(k, _, _, _)| *k != key);
-            cache.push((key, std::time::Instant::now(), verdict.clone(), head));
+            cache.retain(|(k, _, _, _, _)| *k != key);
+            cache.push((
+                key,
+                std::time::Instant::now(),
+                verdict.clone(),
+                head,
+                fallback,
+            ));
         }
         verdict
     });
@@ -486,7 +518,7 @@ fn card_is_current(task: &shprd_core::state::Task, body: &str) -> bool {
 /// A hook that timed out leaves its ask behind; it is no longer open, so it must
 /// not appear here, or the two endpoints would disagree and a card would offer an
 /// ask that answers with `Expired`.
-fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
+pub(crate) fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
     let mut asks: Vec<&shprd_core::state::AskRecord> = state
         .asks
         .values()
@@ -1288,6 +1320,9 @@ mod tests {
         let answered = snapshot(&state, NOW);
         assert!(answered.needs.is_empty(), "{:?}", answered.needs);
         assert!(answered.asks.is_empty(), "{:?}", answered.asks);
+        // `GET /api/asks` lists through the same function (S7), so it drops the
+        // card too and the two endpoints cannot disagree.
+        assert!(super::open_asks(&state, NOW).is_empty());
     }
 
     #[test]
@@ -2079,11 +2114,12 @@ mod tests {
             snap.integration_pr.is_some(),
             "no forge answer yet is not a held card"
         );
-        // The forge comes back: the next look judges it for real.
+        // The forge comes back, but the stand-in is kept for a short while:
+        // a forge that is down is not asked again by every request.
         forge.1.set(false);
         crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
         let pr = snap.integration_pr.expect("still shown");
-        assert_eq!(pr.head.as_deref(), Some("aaa111"));
+        assert_eq!(pr.head, None, "served from the short-lived stand-in");
     }
 
     #[test]

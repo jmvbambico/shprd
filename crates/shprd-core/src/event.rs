@@ -328,7 +328,6 @@ pub fn output_tail(text: &str) -> String {
 /// of trusting the summary. A hand-in that names no check is refused, and so is
 /// one whose check did not pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CheckReport {
     /// Gate name, e.g. `format`, `lint`, `tests`.
     pub gate: String,
@@ -378,8 +377,12 @@ pub enum Severity {
 }
 
 /// One finding reported by a gate.
+///
+/// Unknown fields are ignored here, as on every type the log holds, so a field
+/// a newer build adds does not make the log unreadable to an older one. The
+/// reviewer's findings file is a file an agent writes and is parsed strictly
+/// ([`crate::review::parse_report`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Finding {
     /// How bad it is.
     pub severity: Severity,
@@ -397,7 +400,6 @@ pub struct Finding {
 /// without the machine that ran it: the command string, its exit code (`None`
 /// when a timeout killed it) and the tail of what it printed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GateStep {
     /// The command, as the config spelled it.
     pub command: String,
@@ -1148,6 +1150,44 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         abandoned: Vec<TaskId>,
     },
+    /// An event whose kind this build does not know: a newer build wrote it.
+    ///
+    /// The log reader keeps such a line as this opaque event instead of failing
+    /// the whole read, and the fold skips it (the rules refuse it as a new
+    /// event), so rolling back after an update does not lock a person out of
+    /// their run. It is never deserialized from the log by serde and cannot be
+    /// serialized, so it is never written.
+    #[serde(skip)]
+    Unknown {
+        /// The `kind` the line carried.
+        name: String,
+    },
+}
+
+/// The event with sequence `seq` in a log read in order.
+///
+/// A log's `seq` is its 1-based position (the reader refuses a log where it is
+/// not), so this is an index, not a search; a slice that is not a whole log
+/// falls back to one.
+pub fn by_seq(events: &[Event], seq: u64) -> Option<&Event> {
+    let index = usize::try_from(seq).ok()?.checked_sub(1)?;
+    match events.get(index) {
+        Some(event) if event.seq == seq => Some(event),
+        _ => events.iter().find(|event| event.seq == seq),
+    }
+}
+
+/// Whether `name` is the `kind` of an event this build knows.
+///
+/// Asked of serde rather than a list, so it cannot drift from [`EventKind`]: a
+/// known kind with no fields fails for a missing field, an unknown one for its
+/// name.
+pub fn is_known_kind(name: &str) -> bool {
+    let probe = serde_json::json!({ "kind": name });
+    match serde_json::from_value::<EventKind>(probe) {
+        Ok(_) => true,
+        Err(err) => !err.to_string().starts_with("unknown variant"),
+    }
 }
 
 impl EventKind {
@@ -1681,9 +1721,45 @@ mod tests {
     }
 
     #[test]
-    fn finding_rejects_unknown_fields() {
+    fn a_log_type_reads_a_field_a_newer_build_added() {
         let text = "{\"severity\":\"minor\",\"title\":\"t\",\"location\":null,\
                     \"detail\":\"d\",\"extra\":1}";
-        assert!(serde_json::from_str::<Finding>(text).is_err());
+        assert!(serde_json::from_str::<Finding>(text).is_ok());
+        let step =
+            r#"{"command":"cargo test","exit_code":0,"duration_ms":1,"output_tail":"","new":true}"#;
+        assert!(serde_json::from_str::<GateStep>(step).is_ok());
+        let check = r#"{"gate":"tests","command":"cargo test","exit_code":0,"new":"x"}"#;
+        assert!(serde_json::from_str::<CheckReport>(check).is_ok());
+    }
+
+    #[test]
+    fn an_event_kind_is_known_or_not_by_its_name() {
+        assert!(is_known_kind("run_finished"));
+        assert!(is_known_kind("task_added"));
+        assert!(!is_known_kind("from_a_newer_build"));
+        assert!(!is_known_kind("unknown"), "the opaque kind is never read");
+    }
+
+    #[test]
+    fn the_opaque_kind_is_never_written() {
+        let event = Event {
+            seq: 1,
+            at_ms: 1,
+            actor: Actor::Engine,
+            kind: EventKind::Unknown {
+                name: "from_a_newer_build".to_string(),
+            },
+        };
+        assert!(serde_json::to_string(&event).is_err());
+    }
+
+    #[test]
+    fn an_event_is_found_by_its_seq() {
+        let log = [added(1, "T1"), added(2, "T2"), added(3, "T3")];
+        assert_eq!(by_seq(&log, 2).map(|event| event.seq), Some(2));
+        assert!(by_seq(&log, 0).is_none());
+        assert!(by_seq(&log, 4).is_none());
+        // A slice that does not start at seq 1 is searched.
+        assert_eq!(by_seq(&log[1..], 3).map(|event| event.seq), Some(3));
     }
 }

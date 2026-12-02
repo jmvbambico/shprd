@@ -233,6 +233,13 @@ export const ScrollHandle = {
   }),
 };
 
+/** The virtual list and its scrollbar (Jump): nothing drawn, the handle remembers nothing. */
+export const VirtualListScrollHandle = {
+  new: () => ({ scroll_to_item: () => {}, release: () => true }),
+};
+export const v_virtual_list = () => element();
+export const Scrollbar = { vertical: () => element(), new: () => element() };
+
 /** The window's text view, drawing nothing: a test reads what a mod handed it. */
 export const TextView = {
   markdown: (id, text) => {
@@ -253,6 +260,9 @@ export default {
   svg,
   image,
   ScrollHandle,
+  VirtualListScrollHandle,
+  v_virtual_list,
+  Scrollbar,
   TextView,
   InputState,
   Input,

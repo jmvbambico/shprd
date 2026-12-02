@@ -1019,10 +1019,7 @@ fn cleanup_due(state: &RunState, task: &TaskId) -> bool {
 /// was removed and created again is aged from the re-creation rather than from
 /// the first time it existed.
 fn created_at(events: &[Event], seq: u64) -> Option<u64> {
-    events
-        .iter()
-        .find(|event| event.seq == seq)
-        .map(|event| event.at_ms)
+    shprd_core::event::by_seq(events, seq).map(|event| event.at_ms)
 }
 
 /// True when an archive ref created at `created_ms` has outlived

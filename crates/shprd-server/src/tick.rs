@@ -913,13 +913,9 @@ impl Worker {
         let actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state);
         for outcome in shprd_git::janitor::execute(&self.repo, layout, &actions) {
             match outcome.result {
-                Ok(kinds) => {
-                    for kind in kinds {
-                        if let Err(err) = self.commit(kind) {
-                            tracing::warn!(%err, "could not record a cleanup");
-                        }
-                    }
-                }
+                // One action's events (an archive ref and the branch it
+                // archived) are written together.
+                Ok(kinds) => self.record_cleanup(kinds, ""),
                 Err(error) => {
                     tracing::warn!(step = %outcome.action.describe(), %error, "a cleanup for space failed")
                 }
@@ -1001,11 +997,7 @@ impl Worker {
                 let task = outcome.action.task().cloned().unwrap_or_default();
                 match outcome.result {
                     Ok(kinds) => {
-                        for kind in kinds {
-                            if let Err(err) = self.commit(kind) {
-                                tracing::warn!(%task, %err, "could not record a cleanup");
-                            }
-                        }
+                        self.record_cleanup(kinds, &task);
                         report.steps.push(StepReport::ok(
                             "clean",
                             &task,
@@ -2738,29 +2730,27 @@ impl Worker {
             must_fix: config.review.must_fix,
         };
         let decided = gate::decide(found, attempt, findings, source, policy);
-        let mut last = None;
-        for kind in decided.events {
-            match self.commit_verdict(kind) {
-                Ok(Some(seq)) => {
-                    last = Some(seq);
-                    self.notify(Some(seq));
-                }
-                // A `shprd watch`, or another process, decided this attempt's
-                // review between this pass reading the log and appending the
-                // verdict. The rules refuse a second verdict for one attempt, so
-                // the loop stops here; closing the tab is still right, and the
-                // run is in the state this step wanted.
-                Ok(None) => {
-                    self.close_reviewer_task(task, attempt);
-                    return Ok(StepReport::done(
-                        &step,
-                        format!("{task}'s review was already decided"),
-                        self.last_seq(),
-                    ));
-                }
-                Err(reason) => return Err(reason),
+        // The verdict and its card are one decision, written all or none.
+        let last = match self.commit_verdict(decided.events) {
+            Ok(Some(seq)) => {
+                self.notify(Some(seq));
+                Some(seq)
             }
-        }
+            // A `shprd watch`, or another process, decided this attempt's
+            // review between this pass reading the log and appending the
+            // verdict. The rules refuse a second verdict for one attempt, so
+            // nothing is written; closing the tab is still right, and the run
+            // is in the state this step wanted.
+            Ok(None) => {
+                self.close_reviewer_task(task, attempt);
+                return Ok(StepReport::done(
+                    &step,
+                    format!("{task}'s review was already decided"),
+                    self.last_seq(),
+                ));
+            }
+            Err(reason) => return Err(reason),
+        };
         self.close_reviewer_task(task, attempt);
         let detail = if decided.passed {
             format!("{task}'s review passed")
@@ -2773,16 +2763,17 @@ impl Worker {
         Ok(StepReport::done(&step, detail, last))
     }
 
-    /// Appends one verdict event, folding "already decided" into `Ok(None)`.
+    /// Appends a verdict's events as one batch, folding "already decided" into
+    /// `Ok(None)`; the answer is the last event's sequence.
     ///
     /// The log refuses a second review verdict for one attempt, and that refusal
     /// is news about the run rather than a failure of this pass: another decider
     /// got there first.
-    fn commit_verdict(&self, kind: EventKind) -> Result<Option<u64>, String> {
-        match ledger::commit(&self.repo, &self.actor, kind) {
-            Ok(event) => {
+    fn commit_verdict(&self, kinds: Vec<EventKind>) -> Result<Option<u64>, String> {
+        match ledger::commit_batch(&self.repo, &self.actor, kinds) {
+            Ok(events) => {
                 after_write(&self.after_write, &self.repo);
-                Ok(Some(event.seq))
+                Ok(events.last().map(|event| event.seq))
             }
             Err(ledger::CommitError::Refused(RuleError::ReviewAlreadyDecided { .. })) => Ok(None),
             Err(err) => Err(err.to_string()),
@@ -2972,7 +2963,7 @@ impl Worker {
         // What the pass planned from is older than whatever landed while this
         // one waited, so the log is read again under the lock.
         let fresh = ledger::load(&self.repo).ok().map(|(fresh, _)| fresh);
-        self.land_task_locked(fresh.as_ref().unwrap_or(state), task, policy)
+        self.land_task_locked(fresh.as_deref().unwrap_or(state), task, policy)
     }
 
     /// The landing itself, run with the task's land lock held and `state` read
@@ -3249,21 +3240,24 @@ impl Worker {
             return Ok(None);
         };
         let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
-        let failed = self.commit(EventKind::GateFailed {
-            task: task.id.clone(),
-            attempt,
-            gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
-            findings: vec![land::conflict_finding(base, files)],
-            source: None,
-        })?;
-        self.notify(Some(failed));
-        let escalated = self.commit(EventKind::Escalated {
-            task: Some(task.id.clone()),
-            body: conflict_message(&task.id, err),
-            default_action: String::from("redo the task on top of the latest"),
-        })?;
-        self.notify(Some(escalated));
-        Ok(Some(failed))
+        // The failed gate and its card are one decision: written all or none,
+        // so no reader sees the failure without the card that says what to do.
+        let seqs = self.commit_all(vec![
+            EventKind::GateFailed {
+                task: task.id.clone(),
+                attempt,
+                gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
+                findings: vec![land::conflict_finding(base, files)],
+                source: None,
+            },
+            EventKind::Escalated {
+                task: Some(task.id.clone()),
+                body: conflict_message(&task.id, err),
+                default_action: String::from("redo the task on top of the latest"),
+            },
+        ])?;
+        self.notify(seqs.last().copied());
+        Ok(seqs.first().copied())
     }
 
     /// Records red CI as a failed `ci` gate whose findings name each failing
@@ -3492,6 +3486,38 @@ impl Worker {
         let event = ledger::commit(&self.repo, &self.actor, kind).map_err(|err| err.to_string())?;
         after_write(&self.after_write, &self.repo);
         Ok(event.seq)
+    }
+
+    /// Records what one cleanup action did, after the fact.
+    ///
+    /// The action's events go in as one batch. The removal already happened, so
+    /// a batch the rules refuse is not the end of it: each event is then tried
+    /// on its own, so the ledger still learns the parts it accepts, and each
+    /// refusal is a warning.
+    fn record_cleanup(&self, kinds: Vec<EventKind>, task: &str) {
+        let Err(err) = self.commit_all(kinds.clone()) else {
+            return;
+        };
+        if kinds.len() < 2 {
+            tracing::warn!(%task, %err, "could not record a cleanup");
+            return;
+        }
+        for kind in kinds {
+            if let Err(err) = self.commit(kind) {
+                tracing::warn!(%task, %err, "could not record a cleanup");
+            }
+        }
+    }
+
+    /// Appends `kinds` as one batch, all or none, and answers their sequences.
+    fn commit_all(&self, kinds: Vec<EventKind>) -> Result<Vec<u64>, String> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let events =
+            ledger::commit_batch(&self.repo, &self.actor, kinds).map_err(|err| err.to_string())?;
+        after_write(&self.after_write, &self.repo);
+        Ok(events.iter().map(|event| event.seq).collect())
     }
 
     /// The forge a landing drives.
