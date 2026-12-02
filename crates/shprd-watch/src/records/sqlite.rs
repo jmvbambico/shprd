@@ -16,7 +16,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify, truncate};
+use super::{Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify_coded, status_of, truncate};
 
 /// The error name opencode uses for a user-cancelled message; not a provider
 /// fault, so it is never reported.
@@ -117,7 +117,7 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
                     .unwrap_or(name);
                 cut = Some(Cut {
                     id: id.clone(),
-                    kind: classify(&format!("{name} {detail}")),
+                    kind: classify_coded(name, status_of(Some(error)), detail),
                     message: truncate(detail),
                     at_ms: at,
                     resets_at_ms: None,
@@ -263,7 +263,7 @@ fn apply_message(scan: &mut Scan, data: &str, created: i64) {
         .and_then(|v| v.as_str())
         .unwrap_or(name);
     scan.last_error = Some(RecordError {
-        kind: classify(&format!("{name} {detail}")),
+        kind: classify_coded(name, status_of(Some(error)), detail),
         message: truncate(detail),
         at_ms: Some(at),
         resets_at_ms: None,

@@ -12,7 +12,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::spec::{HarnessSpec, Values, Vendor, render_args};
+use crate::spec::{HarnessSpec, SigninOutput, Values, Vendor, render_args};
 
 /// How long the version probe may run.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,12 +76,38 @@ pub enum DetectError {
 /// Whether a CLI believes the user is signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignIn {
-    /// The probe exited 0.
+    /// The probe said so: exit 0, or the output its spec reads says so.
     SignedIn,
-    /// The probe exited non-zero.
+    /// The probe said the user is not signed in.
     SignedOut,
     /// The CLI cannot be asked, so the answer is unknown and the reason says why.
     Unknown(String),
+}
+
+/// The opening words of the reason a probe that ran out of time gives.
+pub const TIMED_OUT: &str = "timed out";
+
+/// The reason a CLI that is not on `PATH` gives.
+pub const NOT_INSTALLED: &str = "not installed";
+
+impl SignIn {
+    /// Whether the probe ran out of time: an answer that says nothing about
+    /// the CLI, and one a cache must not keep.
+    pub fn timed_out(&self) -> bool {
+        matches!(self, Self::Unknown(reason) if reason.starts_with(TIMED_OUT))
+    }
+
+    /// Whether the CLI may be chosen to take work: signed in, or installed and
+    /// not proven signed out (unverified). A probe that timed out under load, a
+    /// probe that needs a model nobody gave, or one killed by a signal says
+    /// nothing about the account, so it must not remove the program.
+    pub fn eligible(&self) -> bool {
+        match self {
+            Self::SignedIn => true,
+            Self::SignedOut => false,
+            Self::Unknown(reason) => reason != NOT_INSTALLED,
+        }
+    }
 }
 
 /// What one harness lookup found on this machine.
@@ -522,9 +548,83 @@ fn detect_signin(
         Err(error) => return SignIn::Unknown(error.to_string()),
     };
     match run_with_timeout(binary, &args, env, timeout) {
-        Ok(output) if output.status.success() => SignIn::SignedIn,
-        Ok(_) => SignIn::SignedOut,
+        Ok(output) => read_signin(spec.detect.signin_output, &output),
+        Err(error @ DetectError::Timeout { .. }) => {
+            SignIn::Unknown(format!("{TIMED_OUT}: {error}"))
+        }
         Err(error) => SignIn::Unknown(error.to_string()),
+    }
+}
+
+/// What a finished sign-in probe says, read the way its spec says.
+///
+/// A probe killed by a signal (a crash, an OOM kill, a person's Ctrl-C) never
+/// answered, so it is [`SignIn::Unknown`] whatever the spec reads.
+fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = output.status.signal() {
+            return SignIn::Unknown(format!("the probe was killed by signal {signal}"));
+        }
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match how {
+        SigninOutput::ExitCode if output.status.success() => SignIn::SignedIn,
+        SigninOutput::ExitCode => SignIn::SignedOut,
+        SigninOutput::PiJson => pi_signin(&stdout),
+        SigninOutput::ProviderList => {
+            // The box is drawn on stdout by 1.x; stderr is read too, so a build
+            // that moves it is still read.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            provider_list_signin(&format!("{stdout}\n{stderr}"))
+        }
+    }
+}
+
+/// `pi auth check --json`: `{"status":"ready"|"not_ready"|"invalid", ...}`
+/// (1.4.0's `checkProviderAuth`). `invalid` is pi's own state being unreadable,
+/// which says nothing about the account; anything else unreadable is unknown.
+pub fn pi_signin(stdout: &str) -> SignIn {
+    let status = stdout.lines().rev().find_map(|line| {
+        serde_json::from_str::<serde_json::Value>(line.trim())
+            .ok()
+            .and_then(|value| value.get("status")?.as_str().map(str::to_owned))
+    });
+    match status.as_deref() {
+        Some("ready") => SignIn::SignedIn,
+        Some("not_ready") => SignIn::SignedOut,
+        Some(other) => SignIn::Unknown(format!("pi says its auth state is {other}")),
+        None => SignIn::Unknown(String::from("pi's auth check printed no status")),
+    }
+}
+
+/// `opencode auth list` / `kilo auth list`: signed in when the stored
+/// credentials or the provider environment variables number more than zero,
+/// signed out when every count it prints is zero. No count at all is a listing
+/// this does not know, so it is unknown rather than guessed.
+pub fn provider_list_signin(text: &str) -> SignIn {
+    let mut counts = Vec::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        for pair in words.windows(2) {
+            let Ok(count) = pair[0].parse::<u64>() else {
+                continue;
+            };
+            if matches!(pair[1], "credential" | "credentials" | "environment") {
+                counts.push(count);
+            }
+        }
+    }
+    if counts.is_empty() {
+        SignIn::Unknown(String::from("the provider list printed no count"))
+    } else if counts.iter().any(|count| *count > 0) {
+        SignIn::SignedIn
+    } else {
+        SignIn::SignedOut
     }
 }
 
@@ -577,7 +677,7 @@ fn detect_with(
             vendor: spec.vendor,
             binary: None,
             version: None,
-            signin: SignIn::Unknown("not installed".to_owned()),
+            signin: SignIn::Unknown(NOT_INSTALLED.to_owned()),
         };
     };
     let version = detect_version(&binary, &spec.detect.version_args, env, timeouts.version);
@@ -892,12 +992,88 @@ project_dirs = []
         let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
         let binary = dir.path().join("fake");
         let signin = detect_signin(&spec, &binary, &[], None, Duration::from_millis(250));
-        match signin {
+        match &signin {
             SignIn::Unknown(reason) => {
                 assert!(reason.contains("did not finish"), "reason: {reason}");
             }
             other => panic!("expected unknown, got {other:?}"),
         }
+        // A timeout is one a cache must not keep, and it does not remove the
+        // program from the backups (A30).
+        assert!(signin.timed_out());
+        assert!(signin.eligible());
+    }
+
+    #[test]
+    fn a_probe_killed_by_a_signal_is_unknown_not_signed_out() {
+        let dir = match TempDir::new() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        write_script(dir.path(), "fake", "kill -9 $$");
+        let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
+        let binary = dir.path().join("fake");
+        let signin = detect_signin(&spec, &binary, &[], None, Duration::from_secs(10));
+        assert!(
+            matches!(&signin, SignIn::Unknown(reason) if reason.contains("signal")),
+            "{signin:?}"
+        );
+        assert!(signin.eligible() && !signin.timed_out());
+    }
+
+    #[test]
+    fn pis_json_and_a_provider_list_are_read_not_their_exit_code() {
+        assert_eq!(
+            pi_signin("{\"status\":\"ready\",\"provider\":\"anthropic\",\"authType\":\"oauth\"}\n"),
+            SignIn::SignedIn
+        );
+        assert_eq!(
+            pi_signin(
+                "{\"status\":\"not_ready\",\"provider\":\"x\",\"reason\":\"credentials_not_configured\"}"
+            ),
+            SignIn::SignedOut
+        );
+        assert!(matches!(
+            pi_signin("{\"status\":\"invalid\",\"reason\":\"invalid_state\"}"),
+            SignIn::Unknown(_)
+        ));
+        assert!(matches!(pi_signin("Error: boom"), SignIn::Unknown(_)));
+        // `opencode auth list` on a home with no credentials exits 0 (A53).
+        let empty = "\u{1b}[0m\n\u{250c}  Credentials ~/.local/share/opencode/auth.json\n\u{2502}\n\u{2514}  0 credentials\n";
+        assert_eq!(provider_list_signin(empty), SignIn::SignedOut);
+        let env_only = format!(
+            "{empty}\n\u{250c}  Environment\n\u{2502}\n\u{25cf}  Anthropic ANTHROPIC_API_KEY\n\u{2514}  1 environment variable\n"
+        );
+        assert_eq!(provider_list_signin(&env_only), SignIn::SignedIn);
+        assert_eq!(
+            provider_list_signin("\u{2514}  2 credentials\n"),
+            SignIn::SignedIn
+        );
+        assert!(matches!(
+            provider_list_signin("usage: opencode"),
+            SignIn::Unknown(_)
+        ));
+        assert!(!SignIn::Unknown(NOT_INSTALLED.to_owned()).eligible());
+        assert!(!SignIn::SignedOut.eligible());
+    }
+
+    #[test]
+    fn the_shipped_probes_read_their_output() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness");
+        let specs = match crate::spec::load_dir(&dir) {
+            Ok(specs) => specs,
+            Err(error) => panic!("the shipped harness table must load: {error}"),
+        };
+        let how = |id: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.id == id)
+                .map(|spec| spec.detect.signin_output)
+        };
+        assert_eq!(how("pi"), Some(SigninOutput::PiJson));
+        assert_eq!(how("opencode"), Some(SigninOutput::ProviderList));
+        assert_eq!(how("kilo"), Some(SigninOutput::ProviderList));
+        assert_eq!(how("claude"), Some(SigninOutput::ExitCode));
     }
 
     #[test]

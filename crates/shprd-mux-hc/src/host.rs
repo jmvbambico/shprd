@@ -1770,7 +1770,18 @@ impl HcHost {
             .seen
             .lock()
             .map_err(|_| MuxError::command("reading the event fold", "it is poisoned"))?;
+        Ok(diff_seen(&mut seen, now))
+    }
+}
+
+/// What changed between `seen` (the last report) and `now`, with `seen` moved on.
+fn diff_seen(seen: &mut Seen, now: &State) -> Vec<MuxEvent> {
+    {
         let mut events = Vec::new();
+        // A lost connection empties the fold until a fresh subscription answers
+        // (`Fold::reset`): that is no news about any terminal, so nothing is
+        // reported exited until the core says what is there again.
+        let reset = now.seq == 0 && now.terminals.is_empty();
         for terminal in now.terminals() {
             let address = terminal.bare_address().to_string();
             let state = reported_state(terminal);
@@ -1791,7 +1802,7 @@ impl HcHost {
         let gone: Vec<String> = seen
             .terminals
             .keys()
-            .filter(|address| now.terminal(address).is_none())
+            .filter(|address| !reset && now.terminal(address).is_none())
             .cloned()
             .collect();
         for address in gone {
@@ -1811,7 +1822,7 @@ impl HcHost {
         let closed: Vec<String> = seen
             .spaces
             .iter()
-            .filter(|id| !now.spaces.iter().any(|space| &space.id == *id))
+            .filter(|id| !reset && !now.spaces.iter().any(|space| &space.id == *id))
             .cloned()
             .collect();
         for id in closed {
@@ -1821,7 +1832,7 @@ impl HcHost {
                 created: false,
             });
         }
-        Ok(events)
+        events
     }
 }
 
@@ -2167,6 +2178,45 @@ mod tests {
     use crate::model::Terminal;
     use crate::placement::spaces_from_document;
     use serde_json::{Value, json};
+
+    #[test]
+    fn a_lost_connection_reports_no_terminal_exited() {
+        use super::{Seen, diff_seen};
+        use crate::events::State;
+        use shprd_mux::MuxEvent;
+        let terminal: Terminal = serde_json::from_value(json!({
+            "id": "t1", "address": "t1", "state": "running"
+        }))
+        .unwrap();
+        let mut live = State {
+            seq: 4,
+            ..State::default()
+        };
+        live.terminals.insert("t1".into(), terminal);
+        let mut seen = Seen::default();
+        let _ = diff_seen(&mut seen, &live);
+        // The fold after `Fold::reset`: empty, sequence 0, documents pending.
+        let reset = State::default();
+        let events = diff_seen(&mut seen, &reset);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, MuxEvent::PaneExited { .. })),
+            "{events:?}"
+        );
+        // Once the core answers again without the terminal, it is gone.
+        let after = State {
+            seq: 5,
+            ..State::default()
+        };
+        let events = diff_seen(&mut seen, &after);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, MuxEvent::PaneExited { .. })),
+            "{events:?}"
+        );
+    }
 
     #[test]
     fn a_mark_lives_in_a_core_document_not_on_a_terminal() {

@@ -70,9 +70,15 @@ pub fn exhausted(patterns: &[String], text: &str) -> Option<String> {
 /// Whole phrases a CLI's own error says when its account is spent, safe to read
 /// off a pane: unlike the short words in the table above, ordinary text a
 /// reviewer reads does not contain them.
+///
+/// Bare "rate limit" is not one: a reviewer that ends its turn with "the change
+/// adds a rate limit to the API" is not out of anything. Even these phrases are
+/// only one signal; a caller that marks a program dry wants a second (the
+/// program's own record, or its quota probe).
 pub const PANE_PHRASES: &[&str] = &[
     "usage limit",
-    "rate limit",
+    "rate limit reached",
+    "rate limit exceeded",
     "hit your limit",
     "weekly limit",
     "monthly limit",

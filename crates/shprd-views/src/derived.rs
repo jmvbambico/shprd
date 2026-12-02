@@ -972,8 +972,12 @@ pub fn derive_from_fold(signal: &TaskSignal, now_ms: u64) -> Derived {
 
 /// Whether a card's body is the engine's "ready to land" notice, the one it
 /// raises when a reviewed task waits for the person's approval.
+///
+/// The words are the core's own prefix ([`shprd_core::tick::needs_you_prefix`]),
+/// read from it rather than copied, so rewording the notice cannot leave this
+/// reader behind (A28).
 fn is_ready_to_land(body: &str) -> bool {
-    body.contains(" is ready to land")
+    body.contains(&shprd_core::tick::needs_you_prefix(""))
 }
 
 /// The first ask still open at `now_ms`, if one is.
