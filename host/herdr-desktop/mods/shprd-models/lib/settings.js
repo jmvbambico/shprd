@@ -1164,13 +1164,16 @@ function clockOf(ms) {
 }
 
 /**
- * The Login password row's status word: Not set, Locked, or Unlocked until a time.
- * `until` is when the desktop's accept grant ends (ms), or null with none.
+ * The Login password row's status word: Not set, Locked, or Unlocked (until a time
+ * when this window holds the grant). `until` is when Settings' own grant ends (ms),
+ * or null; `read.data.unlocked` is the service's word for the grant or pairing asked about.
  */
 export function passwordWord(read, until = null) {
   if (!read?.data) return null;
   if (read.data.set !== true) return "Not set";
-  return until !== null && read.data.unlocked !== false ? `Unlocked until ${clockOf(until)}` : "Locked";
+  if (read.data.unlocked === false) return "Locked";
+  if (until !== null) return `Unlocked until ${clockOf(until)}`;
+  return read.data.unlocked === true ? "Unlocked" : "Locked";
 }
 
 /** The signed-in devices, one row each, with this one marked. */

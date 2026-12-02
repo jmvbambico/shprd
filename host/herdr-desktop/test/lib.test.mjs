@@ -863,6 +863,8 @@ test("the login password rows ask for what each change needs, and the grant laps
   assert.match(passwordRequest({ set: false, mode: "unlock", current: "c" }).error, /Set a password/);
   assert.equal(passwordWord({ data: { set: false } }), "Not set");
   assert.equal(passwordWord({ data: { set: true } }, null), "Locked");
+  assert.equal(passwordWord({ data: { set: true, unlocked: true } }, null), "Unlocked", "the service's word for the popup's pairing");
+  assert.equal(passwordWord({ data: { set: true, unlocked: false } }, Date.now()), "Locked");
   assert.match(passwordWord({ data: { set: true, unlocked: true } }, Date.now()), /^Unlocked until \d\d:\d\d$/);
   // The service says 12 hours; it is never kept longer than that, and it lapses on time.
   remember("g1", 43200, 1000);
