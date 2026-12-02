@@ -36,7 +36,7 @@ import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNo
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
 import { needsUserKey } from "./lib/userkey.js";
-import { harnessIcons, iconFile, openAccept, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
+import { harnessIcons, iconFile, openAccept, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
   MENU_W,
   PICK_KEY,
@@ -86,7 +86,6 @@ import {
   when,
   withEchoes,
 } from "./lib/chat.js";
-import { herdrSpaceOf } from "./lib/tree.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { BEAT_MS, PANE_FLOOR_MS, keyOf, readFeed } from "./lib/feed.js";
 import { followDir } from "./lib/watch.js";
@@ -146,6 +145,8 @@ const QUESTION_WAITING = "A question is waiting above: answer it, and your messa
 
 /** How long a just-answered terminal question stays hidden while the record catches up. */
 const ANSWER_GRACE_MS = 6000;
+/** How long a card says "You chose: …" before a card the service still lists draws its buttons again, ms (ND23). */
+const CHOSE_HOLD_MS = 5000;
 
 /** What an answered terminal question's card says once the record should have caught up but has not. */
 const ANSWER_WAITING = "Sent, waiting for the agent: this dialog is not answered twice.";
@@ -1115,9 +1116,31 @@ export default class Chat extends View {
   }
 
   /** Shows what a pressed button is doing on its card: its busy word, then what was chosen. */
-  mark(card, button, phase) {
-    this.held().set(card.id, { label: button?.chose ?? button?.label ?? "", busy: button?.busy ?? "Working\u2026", phase });
+  mark(card, button, phase, { sticky = false } = {}) {
+    const at = Date.now();
+    this.held().set(card.id, { label: button?.chose ?? button?.label ?? "", busy: button?.busy ?? "Working\u2026", phase, at, sticky });
     this.cx.notify();
+    // A card the service still lists after its button was pressed gets its
+    // buttons back (ND23): "You chose" is a short word for a press that retires
+    // the card. The terminal question has its own grace (`answered`).
+    if (phase === "chose" && !sticky) {
+      this.cx.timer?.after?.(CHOSE_HOLD_MS, () => {
+        if (this.held().get(card.id)?.at === at) {
+          this.held().delete(card.id);
+          this.cx.notify();
+        }
+      });
+    }
+  }
+
+  /** What a card's pressed button shows now: a "chose" word older than `CHOSE_HOLD_MS` has lapsed, so the card draws its buttons again. */
+  pressOf(id) {
+    const entry = this.held().get(id) ?? null;
+    if (entry && entry.phase === "chose" && !entry.sticky && Date.now() - (entry.at ?? 0) >= CHOSE_HOLD_MS) {
+      this.held().delete(id);
+      return null;
+    }
+    return entry;
   }
 
   /** A refusal puts the card back as it was, with the reason under it. */
@@ -1139,7 +1162,9 @@ export default class Chat extends View {
       this.mark(card, { ...button, busy: button.busy ?? "Opening\u2026" }, "busy");
       if (button.task) {
         const task = (this.state?.tasks ?? []).find((entry) => entry.id === button.task);
-        openTaskChat({ task: button.task, herdr: herdrSpaceOf(this.state, task?.space ?? null, spaces() ?? []) });
+        // The Accept card is where a task is reviewed (the row's Review and the
+        // task head's do the same); the tab this card sits in is already shown (ND22).
+        openAccept({ task: button.task, title: task?.title ?? "", ...(task ? { snapshot: task } : {}) });
       }
       this.mark(card, button, "chose");
       return;
@@ -1222,7 +1247,7 @@ export default class Chat extends View {
       this.typing = null;
       this.draft?.set_value?.("");
       this.answering = null;
-      this.mark(card, button ?? { chose: said }, "chose");
+      this.mark(card, button ?? { chose: said }, "chose", { sticky: true });
       // The card closes now; the record catches up on the next read.
       this.chat = { ...this.chat, question: null };
       this.cx.notify();
@@ -1731,7 +1756,7 @@ export default class Chat extends View {
     // the record catches up: a second press would type its keys blind (D12).
     const sent = Boolean(card_.question) && this.answeredQ === card_.question;
     const busy = this.answering === card_.id || sent;
-    const pressed = this.held().get(card_.id) ?? null;
+    const pressed = this.pressOf(card_.id);
     const buttons = card_.buttons ?? [];
     const line = footer(card_);
     const lit = Date.now() < this.litUntil;
