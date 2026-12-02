@@ -1809,8 +1809,7 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
             body["current"] = json!(current);
         }
         let refused = fixture.act_with_path("/api/password", body, "POST").await;
-        assert_eq!(refused.status, StatusCode::BAD_REQUEST.max(refused.status));
-        assert_ne!(refused.status, StatusCode::OK);
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
         assert!(!format!("{:?}", refused.body).contains("passphrase"));
     }
     assert!(
@@ -1835,7 +1834,7 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     let no_clear = fixture
         .act_with_path("/api/password", json!({"clear": true}), "POST")
         .await;
-    assert_ne!(no_clear.status, StatusCode::OK);
+    assert_eq!(no_clear.status, StatusCode::CONFLICT, "{:?}", no_clear.body);
     let cleared = fixture
         .act_with_path(
             "/api/password",
@@ -1845,6 +1844,24 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         .await;
     assert_eq!(cleared.status, StatusCode::OK);
     assert!(!store.is_set().expect("is_set"));
+    // Each set, change and clear is told on the board, and no notice carries a password.
+    let notices: Vec<String> = fixture
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            shprd_core::event::EventKind::Escalated { task: None, body, .. }
+                if body.contains("login password") =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    for (notice, what) in notices.iter().zip(["was set", "was changed", "was cleared"]) {
+        assert!(notice.contains(what), "{notice}");
+        assert!(!notice.contains("passphrase"), "{notice}");
+    }
 }
 
 #[tokio::test]

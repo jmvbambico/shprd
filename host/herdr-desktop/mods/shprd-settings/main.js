@@ -2123,15 +2123,15 @@ export default class Settings extends View {
         );
     blocks.push(
       this.row(t, {
-        title: set ? "Password" : "No password yet",
+        title: set ? "Change or clear" : "Set one",
         about: set
           ? "Asked for when you Accept a task and when the web app signs in. Type the current one to change or clear it."
-          : "Not set yet. Set one to Accept tasks here and to sign in on the web.",
+          : "Accept asks for it here, and the web app signs in with it.",
         status: passwordWord(read),
         below: v_flex()
           .gap(8)
           .when(set, (el) => el.child(box("current", "Current password")))
-          .child(box("next", set ? "New password" : "Password"))
+          .child(box("next", "New password"))
           .child(box("again", "Type it again"))
           .child(
             h_flex()

@@ -857,7 +857,7 @@ export default class Accept extends View {
       );
   }
 
-  /** Checks: the gates the hand-in ran, with the state each ended in. */
+  /** Checks: the gates the hand-in ran, by name ("Passed tests", never "Passed true"), with the state each ended in. */
   checksBody(t, colors, task) {
     const checked = checks(task);
     return v_flex()
@@ -875,7 +875,7 @@ export default class Accept extends View {
                 .text_color(row.state === "passed" ? colors.green : row.state === "failed" ? colors.red : t.dim)
                 .child(row.word),
             )
-            .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.foreground).child(row.command))
+            .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.foreground).child(row.name))
             .when(row.detail !== "", (el) => el.child(div().flex_none().text_size(TEXT.id).text_color(t.dim).child(row.detail))),
         ),
         ...(checked.rows.length === 0
