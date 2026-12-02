@@ -1362,9 +1362,9 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
 /// while the branch never moved — a task recorded as landed with its work
 /// missing from the integration branch.
 #[test]
-fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure() {
-    // A pass planned the landing from a log that is about to move: another
-    // process (a hand-run `shprd tick`) holds the task's land lock and lands it.
+fn a_land_another_process_holds_is_not_waited_for_and_records_no_failure() {
+    // Another process (a hand-run `shprd tick`) holds the task's land lock. The
+    // pass thread must not wait for it: the step reports "retry next pass".
     let mut log = vec![started()];
     let tip = real_tip();
     log.extend(ready_at(2, &tip));
@@ -1383,42 +1383,24 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
         .expect("the repo has a name");
     let layout = shprd_git::worktree::Layout::from_settings(&fixture.home, &fixture.repo);
     let held = shprd_git::integrate::lock_land_in(&layout, &repo_name, "A").expect("lock");
-    let report = std::thread::scope(|scope| {
-        let pass = scope.spawn(|| worker.tick().expect("the pass ran"));
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(
-            !pass.is_finished(),
-            "the second land must wait for the lock"
-        );
-        append(
-            &fixture,
-            Actor::Engine,
-            EventKind::TaskLanded {
-                task: String::from("A"),
-                base: String::from("main"),
-                head: tip.2.clone(),
-                number: Some(1),
-                outcome: shprd_core::event::LandOutcome::Merged,
-            },
-        );
-        drop(held);
-        pass.join().expect("the pass finished")
-    });
+    let started_at = std::time::Instant::now();
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        started_at.elapsed() < std::time::Duration::from_secs(30),
+        "the pass must not wait for the land lock"
+    );
+    drop(held);
     let lands: Vec<_> = report.steps.iter().filter(|s| s.action == "land").collect();
     assert_eq!(lands.len(), 1, "{:?}", report.steps);
-    assert!(
-        lands[0].ok,
-        "a waited land is not a failure: {:?}",
-        lands[0]
-    );
+    assert!(!lands[0].ok, "{:?}", lands[0]);
     assert!(forge.calls().is_empty(), "{:?}", forge.calls());
-    let events = fixture.events();
     assert_eq!(
-        events
+        fixture
+            .events()
             .iter()
             .filter(|e| matches!(e.kind, EventKind::TaskLanded { .. }))
             .count(),
-        1
+        0
     );
 }
 
@@ -1461,8 +1443,12 @@ fn the_idle_sweep_leaves_the_integration_branch_alone_while_a_landing_holds_the_
 
     // A landing (or a sync, a gate, an approval) is in flight: it holds the
     // run's integration lock while it works.
-    let held = shprd_git::integrate::lock_run(&fixture.home, &repo_name, "r1")
-        .expect("take the run's integration lock");
+    let held = shprd_git::integrate::lock_run_in(
+        &shprd_git::worktree::Layout::from_settings(&fixture.home, &fixture.repo),
+        &repo_name,
+        "r1",
+    )
+    .expect("take the run's integration lock");
     let _ = worker
         .tick()
         .expect("the pass ran with a verb holding the lock");

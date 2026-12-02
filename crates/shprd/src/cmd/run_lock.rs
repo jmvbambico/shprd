@@ -129,16 +129,38 @@ mod tests {
     /// The lock is named for the repo and the run, so runs cannot collide.
     #[test]
     fn the_lock_file_is_named_for_the_repo_and_the_run() {
-        let (_temp, home) = home();
-        let first = shprd_git::integrate::lock_path(&home, "repo", "r1");
-        let other_run = shprd_git::integrate::lock_path(&home, "repo", "r2");
-        let other_repo = shprd_git::integrate::lock_path(&home, "other", "r1");
+        let layout = shprd_git::worktree::Layout::default_for_home("/home");
+        let first = shprd_git::integrate::lock_path_for(&layout, "repo", "r1");
+        let other_run = shprd_git::integrate::lock_path_for(&layout, "repo", "r2");
+        let other_repo = shprd_git::integrate::lock_path_for(&layout, "other", "r1");
         assert_ne!(first, other_run, "two runs must not share a lock");
         assert_ne!(first, other_repo, "two repos must not share a lock");
-        assert_eq!(
-            first,
-            home.join(".shprd").join("locks").join("repo-r1-int.lock")
-        );
+    }
+
+    /// The CLI's lock and the service's `try_` lock are one file: a verb that
+    /// holds the lock keeps the service's sweep out, and the lock frees on drop.
+    #[test]
+    fn the_cli_lock_keeps_the_services_try_lock_out() {
+        let (_temp, home) = home();
+        let repo = home.join("repo");
+        let held = match lock_run_in(&home, &repo, "repo", "r1") {
+            Ok(lock) => lock,
+            Err(err) => panic!("cli lock: {err:#}"),
+        };
+        // The service builds its layout exactly this way.
+        let layout = shprd_git::worktree::Layout::from_settings(&home, &repo);
+        match shprd_git::integrate::try_lock_run_in(&layout, "repo", "r1") {
+            Ok(None) => {}
+            other => panic!(
+                "the service took a lock the CLI holds: {:?}",
+                other.map(|o| o.is_some())
+            ),
+        }
+        drop(held);
+        match shprd_git::integrate::try_lock_run_in(&layout, "repo", "r1") {
+            Ok(Some(_)) => {}
+            other => panic!("the lock stayed held: {:?}", other.map(|o| o.is_some())),
+        }
     }
 
     /// The start lock is not the integration lock: a start must not hold up a
@@ -149,7 +171,7 @@ mod tests {
         let start = shprd_git::integrate::locks_dir(&layout).join("repo-r1-start.lock");
         assert_ne!(
             start,
-            shprd_git::integrate::lock_path(&PathBuf::from("/home"), "repo", "r1")
+            shprd_git::integrate::lock_path_for(&layout, "repo", "r1")
         );
     }
 
