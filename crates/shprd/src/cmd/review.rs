@@ -2183,6 +2183,35 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
     })
 }
 
+/// What a reviewer's own record says when it ends on an allowance or a rate
+/// limit: the account is spent whatever the pane shows, and the record's reset
+/// time (when it names one) is when the reviewer may be asked again.
+///
+/// `None` for a working agent, for a cut of another kind, and for a cut whose
+/// printed reset has already passed (a stale record, not a spent account).
+pub fn spent_record(
+    cut: &shprd_watch::records::Cut,
+    working: bool,
+    now_ms: u64,
+) -> Option<Spent> {
+    use shprd_watch::records::ErrorKind;
+    if working {
+        return None;
+    }
+    let (state, cooldown) = match cut.kind {
+        ErrorKind::Quota => ("out of quota", QUOTA_COOLDOWN_MS),
+        ErrorKind::RateLimit => ("rate-limited", RATE_COOLDOWN_MS),
+        _ => return None,
+    };
+    if cut.resets_at_ms.is_some_and(|at| at <= now_ms) {
+        return None;
+    }
+    Some(Spent {
+        reason: format!("{state}: {}", cut.message.trim()),
+        reset_at_ms: cut.resets_at_ms.or(Some(now_ms + cooldown)),
+    })
+}
+
 /// Whether a second signal agrees with a spent pane: the reviewer's own record
 /// ends on an allowance, rate-limit or sign-in error, or its quota probe says
 /// the account is spent.
@@ -2470,16 +2499,25 @@ fn switch_exhausted_in(
         // "the change adds a rate limit" is not out of anything. Its program is
         // only stopped and remembered as dry when its own record or its quota
         // probe says so too (A50).
-        let spent = spent_pane(&patterns, &screen, working, now_ms).filter(|_| {
-            let program = shprd_watch::fallback::program_of(&reviewer);
-            let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
-            let home = &env.spawn.transcript_roots.home;
-            let record =
-                shprd_watch::records::locate::cut(program, home, &packet).map(|cut| cut.kind);
-            // The record answers first; the probe (a network call) only when
-            // the record says nothing.
-            corroborates(record, None) || corroborates(record, quota_state(program, home, now_ms))
-        });
+        let program = shprd_watch::fallback::program_of(&reviewer);
+        let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+        let roots = &env.spawn.transcript_roots;
+        let cut = shprd_watch::records::locate::cut(program, roots, &packet);
+        // The record decides first: Claude's own words ("You've hit your 5-hour
+        // limit · resets 1:30am (Asia/Saigon)") match no pane phrase, and the
+        // record has the reset (NA6). The pane is read only when the record
+        // says nothing, and then still wants a second signal (A50).
+        let spent = cut
+            .as_ref()
+            .and_then(|cut| spent_record(cut, working, now_ms))
+            .or_else(|| {
+                spent_pane(&patterns, &screen, working, now_ms).filter(|_| {
+                    let record = cut.as_ref().map(|cut| cut.kind);
+                    // The probe (a network call) only when the record says nothing.
+                    corroborates(record, None)
+                        || corroborates(record, quota_state(program, &roots.home, now_ms))
+                })
+            });
         let Some(spent) = spent else {
             // A reviewer that stopped without a verdict is not hung: it is
             // finished, and a card says so at once.
@@ -5891,5 +5929,27 @@ project_dirs = []
             text.contains("cannot see") || text.contains("does not read images"),
             "{text}"
         );
+    }
+
+    /// NA6: Claude's own limit wording matches no pane phrase; the record's cut
+    /// says the reviewer is spent, with the reset it printed.
+    #[test]
+    fn a_claude_five_hour_limit_in_the_record_is_spent() {
+        use shprd_watch::records::{Cut, ErrorKind};
+        let cut = Cut {
+            id: String::from("u1"),
+            kind: ErrorKind::Quota,
+            message: String::from("You've hit your 5-hour limit \u{b7} resets 1:30am (Asia/Saigon)"),
+            at_ms: 1_000,
+            resets_at_ms: Some(10_000),
+            tries: 1,
+        };
+        // The pane phrase list alone does not know this wording.
+        assert!(spent_pane(&[], "You've hit your 5-hour limit", false, 2_000).is_none());
+        let spent = spent_record(&cut, false, 2_000).expect("spent");
+        assert!(spent.reason.starts_with("out of quota"));
+        assert_eq!(spent.reset_at_ms, Some(10_000));
+        assert!(spent_record(&cut, true, 2_000).is_none(), "working is not read");
+        assert!(spent_record(&cut, false, 20_000).is_none(), "a reset that has passed is stale");
     }
 }

@@ -31,6 +31,29 @@ pub fn stops_contradicted(repo: &Path) -> u32 {
         .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// The clock, in epoch milliseconds.
+fn now_ms() -> u64 {
+    shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock)
+}
+
+/// Why the coordinator should not be typed into, when its record ends on a
+/// provider cut that waiting on this pass cannot fix: an allowance, a rate
+/// limit or a sign-in cut whose reset (when it names one) is still ahead.
+pub(crate) fn held_by_limit(
+    roots: &shprd_agents::transcript::Roots,
+    repo: &Path,
+    now_ms: u64,
+) -> Option<String> {
+    use shprd_watch::records::ErrorKind;
+    let (_, cut) = crate::cmd::live_fallback::coordinator_cut_in(roots, repo)?;
+    let limited = matches!(
+        cut.kind,
+        ErrorKind::Quota | ErrorKind::RateLimit | ErrorKind::Auth
+    );
+    (limited && cut.resets_at_ms.is_none_or(|at| at > now_ms))
+        .then(|| format!("the coordinator is limited ({}): the line waits", cut.reason()))
+}
+
 /// The mux seam the news is delivered through.
 pub struct LiveNews {
     /// The host the coordinator's pane lives in.
@@ -39,15 +62,24 @@ pub struct LiveNews {
     home: PathBuf,
     /// The repository whose space label names the coordinator's tab.
     repo: PathBuf,
+    /// The roots the coordinator's CLI writes its record under, which say
+    /// whether it is cut off at its limit (NA16).
+    roots: shprd_agents::transcript::Roots,
 }
 
 impl LiveNews {
     /// A seam over the host adapter the binary drives.
-    pub fn new(mux: Box<dyn Host>, home: &Path, repo: &Path) -> Self {
+    pub fn new(
+        mux: Box<dyn Host>,
+        home: &Path,
+        repo: &Path,
+        roots: shprd_agents::transcript::Roots,
+    ) -> Self {
         Self {
             mux,
             home: home.to_path_buf(),
             repo: repo.to_path_buf(),
+            roots,
         }
     }
 }
@@ -78,6 +110,12 @@ impl Coordinator for LiveNews {
     }
 
     fn tell(&self, pane: &str, text: &str) -> Result<(), String> {
+        // A coordinator whose record ends on its limit would take a line as a
+        // new turn and fail it again: the news waits (it is kept and told on a
+        // later pass), and the ladder nudges or raises a card (NA16).
+        if let Some(why) = held_by_limit(&self.roots, &self.repo, now_ms()) {
+            return Err(why);
+        }
         // Marked as shprd's own, so the agent's record does not read it as a
         // person writing (which would clear a standing provider cut).
         let text = format!("{} {text}", shprd_watch::records::SHPRD_MARK);
@@ -122,7 +160,12 @@ mod tests {
         )
         .expect("recording the pane");
 
-        let news = LiveNews::new(Box::new(mux), home.path(), repo.path());
+        let news = LiveNews::new(
+            Box::new(mux),
+            home.path(),
+            repo.path(),
+            shprd_agents::transcript::Roots::at(home.path()),
+        );
         assert_eq!(
             news.pane(&RunState::default()).as_deref(),
             Some(recorded.as_str()),
@@ -141,7 +184,12 @@ mod tests {
         );
         let _ = mux.create_space(&name, repo.path()).expect("the space");
 
-        let news = LiveNews::new(Box::new(mux), home.path(), repo.path());
+        let news = LiveNews::new(
+            Box::new(mux),
+            home.path(),
+            repo.path(),
+            shprd_agents::transcript::Roots::at(home.path()),
+        );
         assert_eq!(
             news.pane(&RunState::default()),
             None,

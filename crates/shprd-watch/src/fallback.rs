@@ -58,6 +58,10 @@ pub const STALE_CUT_MS: u64 = 30 * 60_000;
 pub const NUDGE: &str = "Your last turn was cut off by the model's provider ({}). \
 Carry on where you left off within your existing authorization.";
 
+/// The task id a coordinator's facts are filed under: the coordinator is not a
+/// task of the run, so its nudge and card are never events of a task.
+pub const COORDINATOR_TASK: &str = "coordinator";
+
 /// The role an agent fills. Only a worker's or coordinator's cut is retried.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Role {

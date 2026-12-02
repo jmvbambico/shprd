@@ -5220,6 +5220,7 @@ project_dirs = []
                 efforts: Vec::new(),
                 default_effort: None,
                 fast: false,
+                images: None,
             }],
             efforts: vec!["off".to_string(), "low".to_string(), "high".to_string()],
         };
