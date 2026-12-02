@@ -1177,3 +1177,22 @@ test("a growing transcript reads the chat alone: the chat follows the change fil
   herdr.setWatch(() => new Promise(() => {}));
   stopFollowing(view);
 });
+
+test("a paint starts no read and works out no conversation: that is the beat's (D19)", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  const calls = [];
+  for (const name of ["follow_space", "refresh", "forget"]) view[name] = () => {
+    calls.push(name);
+    return Promise.resolve();
+  };
+  view.render();
+  view.render();
+  assert.deepEqual(calls, [], "render calls none of follow_space, refresh, forget");
+  view.beat(view.cx);
+  assert.ok(calls.includes("follow_space"), "the beat is where the thread follows the open task");
+  assert.ok(calls.includes("refresh"), "and where a stale chat catches up");
+});

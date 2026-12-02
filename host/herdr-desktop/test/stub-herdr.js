@@ -272,6 +272,11 @@ export function keys() {
   return [];
 }
 
+/** Herdr's own settings, as `settings()` answers: a test has none. */
+export function settings() {
+  return {};
+}
+
 /** `window()`: the window's facts; the platform is not macOS here. */
 export function window() {
   return { platform: "linux", fullscreen: false };

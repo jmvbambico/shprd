@@ -445,3 +445,23 @@ test("gitBranch reads HEAD in a folder, a parent, a worktree's .git file, and a 
   assert.equal(await gitBranch("/d", read), "0123456");
   assert.equal(await gitBranch("/none", read), null);
 });
+
+test("the tab bar's paint sweeps no tab and puts back no panel: its own beat does (D19)", async () => {
+  const { default: Tabs } = await import("../mods/shprd-tabs/main.js");
+  herdr.reset();
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/repo/demo", tabs: [{ id: "t1", name: "zsh", active: true, panes: 1 }] }]);
+  const bar = new Tabs();
+  bar.cx = context().cx;
+  bar.state = null;
+  bar.settings = null;
+  bar.icons = {};
+  const calls = [];
+  bar.syncPanel = () => calls.push("syncPanel");
+  const before = herdr.HC_CALLS.length;
+  bar.render();
+  bar.render();
+  assert.deepEqual(calls, [], "render does not sync the panel");
+  assert.equal(herdr.HC_CALLS.length, before, "render runs no command");
+  bar.look();
+  assert.deepEqual(calls, ["syncPanel"], "the beat's look does");
+});

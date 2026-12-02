@@ -696,6 +696,8 @@ export default class Chat extends View {
     // Which conversation is shown is worked out here, not in `render`, which a read
     // must not start from (D19): the task the panel opened, or another repository's space.
     if (this.thread || this.fixed === null) this.follow_space();
+    // A stale chat catches up here, not from a paint (D19).
+    this.revalidate();
     // Another repository's space: its conversation as last read is drawn now and
     // the read adds what is new (the same service, so its cursors still hold).
     if (this.slot !== undefined && this.slotKey() !== this.slot) {
@@ -1336,11 +1338,11 @@ export default class Chat extends View {
   }
 
   /**
-   * Reads again when the chat is drawn with an old answer.
+   * Reads again when the chat's answer is old, from the beat (never from a paint, D19).
    *
    * A block that is hidden in a stack (the thread's chat, while its terminal is
-   * shown) is not guaranteed to keep the timer `init` started, so being drawn is
-   * also when a stale chat catches up. `loading` keeps one read in flight and the
+   * shown) is not guaranteed to keep the timer `init` started, so the beat of a
+   * shown chat is also when a stale chat catches up. `loading` keeps one read in flight and the
    * floor keeps a repaint from becoming a poll.
    */
   revalidate() {
@@ -1355,7 +1357,6 @@ export default class Chat extends View {
   }
 
   render() {
-    this.revalidate();
     const t = theme();
     const colors = tone(t);
     // What the person just pressed shows at once: the board with the pending actions
