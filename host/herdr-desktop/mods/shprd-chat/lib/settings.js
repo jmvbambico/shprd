@@ -1381,7 +1381,8 @@ export function selectionWrites(roleId, before, after) {
  * take effect there.
  *
  * In "This repo" scope a cleared model, level, speed or access mode only removes
- * the repo's own override: a value inherited from the person's own layer stays, and the
+ * the repo's own override: a value inherited from the person's own layer stays
+ * (whether it answers the row now or sits under the repo's value, `yours`), and the
  * service would refuse the pair (or store a mismatch) with the new program. When
  * the program changes and such an inherited value would survive, nothing is sent
  * and `blocked` says which, so the row can say it instead of storing half a switch.
@@ -1399,7 +1400,11 @@ export function roleWrites(document, roleId, before, after, repo) {
       (w) => w.key === `roles.${roleId}.${field}` && w.value !== null && w.value !== false,
     );
     const row = rows.find((entry) => entry.key === `roles.${roleId}.${field}`);
-    if (clears && !kept && row?.source === "you" && row.value !== null && row.value !== false) inherited.push(field);
+    const set = (value) => value !== null && value !== undefined && value !== false;
+    // What clearing leaves: the person's own value, whether it answers the row
+    // now or sits under the repo's own one (the service's `yours`).
+    const left = row?.source === "you" ? row.value : row?.source === "repo_entry" ? row.yours : null;
+    if (clears && !kept && set(left)) inherited.push(field);
   }
   if (inherited.length === 0) return { writes, blocked: null };
   return {

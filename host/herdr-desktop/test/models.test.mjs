@@ -652,6 +652,22 @@ test("in this repo's scope a switch that would keep an inherited model is not wr
   // The repo's own value is its to clear; a new model chosen replaces the inherited one.
   const own = { values: [{ key: "roles.worker.model", value: "opus", source: "repo_entry" }] };
   assert.equal(roleWrites(own, "worker", before, after, true).blocked, null);
+  // The repo's own value with the person's own one beneath it: clearing the
+  // repo's lets the inherited one through, so the switch is not sent either.
+  const shadowed = {
+    values: [
+      { key: "roles.worker.agent", value: "claude", source: "repo_entry" },
+      { key: "roles.worker.model", value: "sonnet", source: "repo_entry", yours: "opus" },
+    ],
+  };
+  const stacked = roleWrites(shadowed, "worker", before, after, true);
+  assert.deepEqual(stacked.writes, []);
+  assert.match(stacked.blocked, /model it inherits from Everywhere/);
+  // Everywhere clears the person's own value where it lives.
+  assert.equal(roleWrites(shadowed, "worker", before, after, false).blocked, null);
+  // A false speed beneath is nothing inherited.
+  const slow = { values: [{ key: "roles.worker.fast", value: true, source: "repo_entry", yours: false }] };
+  assert.equal(roleWrites(slow, "worker", { ...before, fast: true }, after, true).blocked, null);
   const picked = { ...after, model: "glm" };
   assert.equal(roleWrites(document, "worker", before, picked, true).blocked, null);
 });
