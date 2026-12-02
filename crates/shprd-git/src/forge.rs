@@ -417,7 +417,8 @@ impl GhForge {
         let mut failed = false;
         let mut pending = false;
         // Per check: whether a run is unfinished, and the newest real result.
-        let mut runs: Vec<(String, bool, Option<(String, bool)>)> = Vec::new();
+        type Newest = Option<(String, bool)>;
+        let mut runs: Vec<(String, bool, Newest)> = Vec::new();
         for row in rows {
             let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
             // A check run has a status and a conclusion; a commit status a state.
