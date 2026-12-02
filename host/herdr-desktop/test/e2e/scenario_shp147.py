@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -143,18 +144,26 @@ def main():
         sc.shot(e, out, "nd23-1-card-says-you-chose-1s")
         time.sleep(7)
         sc.shot(e, out, "nd23-2-card-has-its-buttons-back-8s")
-        # ND21: the service is alive but answers nothing for 80 s (past the 60 s hold); the panes say so.
+        # ND21: the service is alive but answers nothing for ~150 s (past the 60 s hold); the panes say so.
         svc = json.load(open(f"{e['XDG_STATE_HOME']}/shprd/service.json"))
         pid = int(svc["pid"])
-        sc.say(f"stopping the private service pid {pid} for 80 s")
-        os.kill(pid, 19)
+        sc.say(f"stopping the private service pid {pid} for ~150 s")
+        os.kill(pid, signal.SIGSTOP)
         try:
-            time.sleep(35)
+            time.sleep(3)
+            try:
+                sc.api(e, "GET", "/api/state", folder)
+                sc.say("PROBE: the stopped service ANSWERED")
+            except Exception as exc:  # noqa: BLE001
+                sc.say(f"PROBE: the stopped service did not answer: {str(exc)[:120]}")
+            time.sleep(32)
             sc.shot(e, out, "nd21-1-service-hung-35s-reconnecting")
-            time.sleep(45)
+            time.sleep(30)
             sc.shot(e, out, "nd21-2-service-hung-80s-past-the-hold")
+            time.sleep(40)
+            sc.shot(e, out, "nd21-2b-service-hung-150s")
         finally:
-            os.kill(pid, 18)
+            os.kill(pid, signal.SIGCONT)
         time.sleep(8)
         sc.shot(e, out, "nd21-3-service-back")
         if args.hold:
