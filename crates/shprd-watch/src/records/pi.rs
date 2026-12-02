@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify, cut_incremental, each_json_line,
+    Cut, NUDGE_MARK, SHPRD_MARK, ReadError, RecordError, Scan, classify, cut_incremental, each_json_line,
     parse_rfc3339_ms, truncate,
 };
 
@@ -108,6 +108,9 @@ pub fn cut_pi(path: &Path) -> Result<Option<Cut>, ReadError> {
             }
             Some("user") => {
                 let words = content_text(message.get("content"));
+                if words.contains(SHPRD_MARK) {
+                    return;
+                }
                 *cut = None;
                 if !words.contains(NUDGE_MARK) {
                     *tries = 0;

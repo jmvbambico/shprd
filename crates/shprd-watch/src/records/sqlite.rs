@@ -16,7 +16,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify_coded, status_of, truncate};
+use super::{Cut, NUDGE_MARK, SHPRD_MARK, ReadError, RecordError, Scan, classify_coded, status_of, truncate};
 
 /// The error name opencode uses for a user-cancelled message; not a provider
 /// fault, so it is never reported.
@@ -126,6 +126,9 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
             }
             Some("user") => {
                 let words = part_text(&connection, &id);
+                if words.contains(SHPRD_MARK) {
+                    continue;
+                }
                 cut = None;
                 if !words.contains(NUDGE_MARK) {
                     tries = 0;

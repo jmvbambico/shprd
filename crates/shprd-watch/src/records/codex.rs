@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded,
+    Cut, NUDGE_MARK, SHPRD_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded,
     cut_incremental, each_json_line, parse_rfc3339_ms, secs_to_ms, status_of, truncate,
 };
 
@@ -154,6 +154,9 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
+                if words.contains(SHPRD_MARK) {
+                    return;
+                }
                 *cut = None;
                 if !words.contains(NUDGE_MARK) {
                     *tries = 0;
