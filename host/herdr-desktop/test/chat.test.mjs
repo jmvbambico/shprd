@@ -1219,3 +1219,14 @@ test("a card's Review opens the Accept card, and a chose word lapses so the card
     Date.now = real;
   }
 });
+
+test("the `button:<label>` command presses the shown card's button as a click does (live proof hook)", async () => {
+  herdr.OVERLAYS.length = 0;
+  const { view } = panel();
+  view.state = { tasks: [{ id: "T8", title: "eight", status: "ready" }] };
+  const card = { id: "need:8", title: "Ready", text: "t", buttons: [{ label: "Review", action: "review", task: "T8" }] };
+  view.shown = [card];
+  view.command("button:Review", null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(herdr.OVERLAYS.length, 1, "the Accept card opened");
+});
