@@ -27,6 +27,7 @@
 import { setShared, shared } from "herdr";
 
 import { UNCHANGED, activeFolder, attach, heldVersion, isMiss, normalizeFolder, singleFlight } from "./client.js";
+import { sweep } from "./optimistic.js";
 import { followDir } from "./watch.js";
 
 /** The shared key the reader publishes its token under. */
@@ -178,6 +179,15 @@ export function followFeed(owner, cx, options = {}) {
  */
 export function feedBeat(owner, cx, options = {}) {
   const { floor = PANE_FLOOR_MS, retry = RETRY_MS, onStamp = null, get = shared, now = Date.now() } = options;
+  // A press whose pane closed before the answer is nobody's to confirm: any pane ends
+  // it once it is past the write deadline (D24).
+  if (options.sweep !== false) {
+    try {
+      sweep(now, { get });
+    } catch {
+      // A window with no shared state yet has nothing to sweep.
+    }
+  }
   const feed = readFeed(get);
   const key = owner.cache ? owner.cache.key() : keyOf(options.folder ?? owner.client?.folder ?? activeFolder());
   const entry = feed?.boards?.[key] ?? null;
