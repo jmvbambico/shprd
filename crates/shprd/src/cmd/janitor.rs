@@ -74,8 +74,24 @@ pub fn plan_verb(
             // One action's events (an archive ref and the branch it archived)
             // are written together.
             Ok(kinds) => {
-                for event in ctx.commit_batch(kinds.clone())? {
-                    emit(ctx, &event)?;
+                // A failed record must not stop the rest: the git change is
+                // already made, and the later actions' records still count.
+                match ctx.commit_batch(kinds.clone()) {
+                    Ok(events) => {
+                        for event in events {
+                            if let Err(err) = emit(ctx, &event) {
+                                failures = failures.saturating_add(1);
+                                eprintln!("error: {}: {err}", outcome.action.describe());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        failures = failures.saturating_add(1);
+                        eprintln!(
+                            "error: {}: recording failed: {err}",
+                            outcome.action.describe()
+                        );
+                    }
                 }
             }
             Err(err) => {
