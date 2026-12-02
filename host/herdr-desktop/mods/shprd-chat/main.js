@@ -458,9 +458,11 @@ export default class Chat extends View {
       // its answer another conversation's, which is not folded into this one.
       if (this.slot !== undefined && this.slotKey() !== this.slot) this.forget(false);
       const slot = this.slot;
+      const boardOnly = this.boardOnly === true && this.chat !== null && this.loaded?.has(slot);
+      this.boardOnly = false;
       // The conversation first: it is what the person is looking at. The board,
       // the asks and the model are read beside each other afterwards, not in series.
-      if (space !== null) {
+      if (space !== null && !boardOnly) {
         // `more` means the page filled up: a long conversation arrives over a few
         // calls rather than one slow one, and the next timer catches any left over.
         for (let page = 0; page < PAGES; page += 1) {
@@ -658,8 +660,13 @@ export default class Chat extends View {
     if (entry.v !== (this.state?.version ?? null) || feed.sid !== (this.client?.id?.() ?? null)) this.boardDue = true;
     // A settings write touches the change file without moving the board: the
     // coordinator's model button reads them again then, and only then.
-    if (!first && (entry.c ?? null) !== (this.feedStamp ?? null)) this.settingsDue = true;
+    const moved = !first && (entry.c ?? null) !== (this.feedStamp ?? null);
+    if (moved) this.settingsDue = true;
     this.feedStamp = entry.c ?? null;
+    // Only the board moved (a pass's stamp, an agent that started): the conversation
+    // is not re-read for it, the timer and a change-file bump do that. A bump (the
+    // service pokes it when the agent's record grows) reads the conversation at once.
+    if (this.boardDue && !moved && !first) this.boardOnly = true;
     if (this.boardDue || this.settingsDue) this.refresh(cx);
   }
 
