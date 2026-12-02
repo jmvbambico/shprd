@@ -58,7 +58,7 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
-import { needsPassword, recall } from "./grant.js";
+import { grantHeader, needsGrant } from "./grant.js";
 import * as optimistic from "./optimistic.js";
 
 /** The first look at a service gives up after this many ms. */
@@ -1066,12 +1066,11 @@ export class Client {
   /** `POST /api/action`: one of the person's actions on a task. */
   action(payload) {
     // Accept and override are the person's own decision: over this token the service
-    // also wants the login password, which the Accept dialog asked for and `grant.js`
-    // holds in memory for a while. It is sent in a header, never in the body.
-    const password = needsPassword(payload?.kind) ? recall() : null;
+    // also wants the accept grant Settings got for the login password (`grant.js`,
+    // memory only). It is sent in a header, never in the body.
     return this.call("POST", "/api/action", {
       body: payload,
-      headers: password ? { "x-shprd-password": password } : null,
+      headers: needsGrant(payload?.kind) ? grantHeader() : null,
     });
   }
 

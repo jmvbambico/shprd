@@ -1133,28 +1133,44 @@ export function tunnelView(status, picked = null) {
 }
 
 /**
- * What the Login password row may send, or the one line that says why not.
+ * What the Login password rows may send, or the one line that says why not.
  *
  * `set` is whether a password exists. Setting the first one needs the new one twice;
- * changing needs the current one too; clearing needs only the current one. The
- * password goes in the request body to the service and nowhere else.
+ * changing needs the current one too; clearing needs only the current one; unlocking
+ * needs the password once (`current`). The password goes in the request body to the
+ * service and nowhere else. `path` is the route it goes to.
  */
 export function passwordRequest({ set, mode, current = "", next = "", again = "" }) {
+  if (mode === "unlock") {
+    if (!set) return { error: "Set a password first." };
+    if (current === "") return { error: "Type the login password to unlock." };
+    return { path: "/api/password/unlock", body: { password: current } };
+  }
   if (mode === "clear") {
     if (!set) return { error: "No password is set." };
     if (current === "") return { error: "Type the current password to clear it." };
-    return { body: { clear: true, current } };
+    return { path: "/api/password", body: { clear: true, current } };
   }
-  if (next === "") return { error: "Type the new password." };
+  if (next.trim() === "") return { error: "Type the new password." };
   if (next !== again) return { error: "The two new passwords are not the same." };
   if (set && current === "") return { error: "Type the current password to change it." };
-  return { body: set ? { password: next, current } : { password: next } };
+  return { path: "/api/password", body: set ? { password: next, current } : { password: next } };
 }
 
-/** The Login password row's status word. */
-export function passwordWord(read) {
+/** `HH:MM` for a time in ms, on the person's clock. */
+function clockOf(ms) {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * The Login password row's status word: Not set, Locked, or Unlocked until a time.
+ * `until` is when the desktop's accept grant ends (ms), or null with none.
+ */
+export function passwordWord(read, until = null) {
   if (!read?.data) return null;
-  return read.data.set === true ? "Set" : "Not set";
+  if (read.data.set !== true) return "Not set";
+  return until !== null && read.data.unlocked !== false ? `Unlocked until ${clockOf(until)}` : "Locked";
 }
 
 /** The signed-in devices, one row each, with this one marked. */

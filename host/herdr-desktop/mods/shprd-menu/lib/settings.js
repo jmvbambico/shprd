@@ -1128,8 +1128,49 @@ export function tunnelView(status, picked = null) {
     why: status.on ? null : (status.why ?? null),
     tailnetUser: status.tailnet_user ?? null,
     needsPassword,
-    note: needsPassword ? "A public tunnel needs a login password first: run `shprd web password set`." : null,
+    note: needsPassword ? "A public tunnel needs a login password first: set one in the Login password row below." : null,
   };
+}
+
+/**
+ * What the Login password rows may send, or the one line that says why not.
+ *
+ * `set` is whether a password exists. Setting the first one needs the new one twice;
+ * changing needs the current one too; clearing needs only the current one; unlocking
+ * needs the password once (`current`). The password goes in the request body to the
+ * service and nowhere else. `path` is the route it goes to.
+ */
+export function passwordRequest({ set, mode, current = "", next = "", again = "" }) {
+  if (mode === "unlock") {
+    if (!set) return { error: "Set a password first." };
+    if (current === "") return { error: "Type the login password to unlock." };
+    return { path: "/api/password/unlock", body: { password: current } };
+  }
+  if (mode === "clear") {
+    if (!set) return { error: "No password is set." };
+    if (current === "") return { error: "Type the current password to clear it." };
+    return { path: "/api/password", body: { clear: true, current } };
+  }
+  if (next.trim() === "") return { error: "Type the new password." };
+  if (next !== again) return { error: "The two new passwords are not the same." };
+  if (set && current === "") return { error: "Type the current password to change it." };
+  return { path: "/api/password", body: set ? { password: next, current } : { password: next } };
+}
+
+/** `HH:MM` for a time in ms, on the person's clock. */
+function clockOf(ms) {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * The Login password row's status word: Not set, Locked, or Unlocked until a time.
+ * `until` is when the desktop's accept grant ends (ms), or null with none.
+ */
+export function passwordWord(read, until = null) {
+  if (!read?.data) return null;
+  if (read.data.set !== true) return "Not set";
+  return until !== null && read.data.unlocked !== false ? `Unlocked until ${clockOf(until)}` : "Locked";
 }
 
 /** The signed-in devices, one row each, with this one marked. */

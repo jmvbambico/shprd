@@ -47,6 +47,7 @@ import {
   integrationUrl,
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
+import { grantHeader, needsGrant } from "./lib/grant.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
@@ -484,11 +485,12 @@ export default class Tasks extends View {
    * status the engine's own pass would give it.
    */
   async verb(task, action, act = null) {
-    // Accept and Override are the person's decision, and the service wants the login
-    // password for them: the dialog is where it is asked (and kept for a while), so a
-    // press here opens it instead of posting a verb the service would refuse.
-    if (action === "task.accept" || action === "task.override") {
-      openAccept({ task: task.id, title: task.title, snapshot: task });
+    // Accept and Override are the person's decision: they carry the accept grant
+    // Settings got for the login password. With none held here, the press opens the
+    // Accept popup showing the one line that says to unlock in Settings, and posts
+    // nothing the service would refuse.
+    if (needsGrant(action) && grantHeader() === null) {
+      openAccept({ task: task.id, title: task.title, snapshot: task, locked: true });
       return;
     }
     // A press while the pane has no client looks for the service first (D2).

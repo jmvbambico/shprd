@@ -90,6 +90,7 @@ import {
   removeRoleWrites,
   workflowRows,
 } from "./lib/settings.js";
+import { forget as forgetGrant, grantHeader, remember as rememberGrant, unlockedUntil } from "./lib/grant.js";
 import {
   badge,
   button,
@@ -220,8 +221,9 @@ export default class Settings extends View {
     this.passwordSaid = null;
     // The Login password row's masked boxes are made here: a state cannot be made while drawing.
     this.pwBoxes = new Map();
-    for (const [name, hint] of [["current", "Current password"], ["next", "New password"], ["again", "Type it again"]]) {
-      const state = InputState.new({ value: "", placeholder: hint });
+    // No placeholder: each box's label sits above it, so the words are not said twice.
+    for (const name of ["unlock", "current", "next", "again"]) {
+      const state = InputState.new({ value: "", placeholder: "" });
       state.set_masked?.(true);
       this.pwBoxes.set(name, state);
     }
@@ -248,6 +250,8 @@ export default class Settings extends View {
     // renews it, and `close()` (the app's, below) forgets it.
     this.window_ = props()?.overlay ?? null;
     settingsWindowOpened(this.window_, this.page);
+    // Opened from a refused Accept: the cursor waits in the Unlock box of the Login password row.
+    if (p.focus === "password") this.pwBoxes.get("unlock")?.focus?.();
     this.refresh();
     this.schedule();
     // No `nextCommand()` loop: a window has no key of its own. Shepherdr's settings
@@ -930,12 +934,16 @@ export default class Settings extends View {
     if (!this.client) return;
     const one = async (path) => {
       try {
-        return { data: await this.client.call("GET", path, { strict: true }) };
+        // The password's read carries the grant, so "Unlocked" is the service's word too.
+        const headers = path === "/api/password" ? grantHeader() : null;
+        return { data: await this.client.call("GET", path, { strict: true, headers }) };
       } catch (err) {
         return err?.status === 404 ? { unavailable: true } : { error: reason(err) };
       }
     };
     const [tunnel, sessions, password] = await Promise.all([one("/api/tunnels"), one("/api/sessions"), one("/api/password")]);
+    // A grant the service no longer knows (it restarted, or the password changed) is dropped.
+    if (password?.data?.unlocked === false) forgetGrant();
     this.passwordRead = password;
     this.tunnelRead = tunnel;
     this.sessionRead = sessions;
@@ -968,12 +976,24 @@ export default class Settings extends View {
     return this.pwBoxes.get(name);
   }
 
-  /** Sets, changes or clears the login password; the service's own sentence is shown if it refuses. */
+  /**
+   * Sets, changes, clears or unlocks with the login password; the service's own
+   * sentence is shown if it refuses. A set, a change or an unlock hands back an
+   * accept grant, kept in memory only (`grant.js`), so Accept and Override go
+   * straight through; a clear forgets it.
+   */
   async passwordCall(mode) {
     if (!this.client || this.remoteBusy !== null) return;
+    if (mode === "lock") {
+      forgetGrant();
+      this.passwordSaid = "Locked";
+      this.cx.notify();
+      return;
+    }
     const set = this.passwordRead?.data?.set === true;
     const value = (name) => this.pwBox(name).value?.() ?? "";
-    const asked = passwordRequest({ set, mode, current: value("current"), next: value("next"), again: value("again") });
+    const current = mode === "unlock" ? value("unlock") : value("current");
+    const asked = passwordRequest({ set, mode, current, next: value("next"), again: value("again") });
     this.refusal = null;
     this.passwordSaid = null;
     if (asked.error) {
@@ -984,11 +1004,17 @@ export default class Settings extends View {
     this.remoteBusy = "password";
     this.cx.notify();
     try {
-      await this.client.call("POST", "/api/password", { body: asked.body });
-      for (const name of ["current", "next", "again"]) this.pwBox(name).set_value?.("");
-      this.passwordSaid = mode === "clear" ? "Password cleared" : "Password saved";
+      const reply = await this.client.call("POST", asked.path, { body: asked.body });
+      for (const name of ["unlock", "current", "next", "again"]) this.pwBox(name).set_value?.("");
+      if (mode === "clear") forgetGrant();
+      else rememberGrant(reply?.grant, reply?.expires_in);
+      this.passwordSaid =
+        mode === "clear" ? "Password cleared" : mode === "unlock" ? "Unlocked: Accept goes straight through" : "Password saved; Accept is unlocked";
     } catch (err) {
-      this.refusal = refused("password", err);
+      this.refusal =
+        mode === "unlock" && (err?.status === 401 || err?.code === "unauthorized")
+          ? { key: "password", text: "That password did not work." }
+          : refused("password", err);
     }
     this.remoteBusy = null;
     await this.readRemote();
@@ -2229,9 +2255,10 @@ export default class Settings extends View {
   }
 
   /**
-   * The Login password: the one password Accept and the web app ask for. Masked
-   * boxes, the new one typed twice; changing or clearing also needs the current one.
-   * The password is only ever in these boxes and the request to the service.
+   * The Login password: the one password the web app signs in with, and the one
+   * that unlocks Accept and Override in this desktop. Typed only here, in masked
+   * boxes: once to unlock, the new one twice to set, the current one to change or
+   * clear. The Accept popup never asks for it.
    */
   passwordSection(t, colors) {
     const read = this.passwordRead ?? null;
@@ -2240,6 +2267,7 @@ export default class Settings extends View {
     if (missing) return v_flex().w_full().children([...blocks, missing]);
     const set = read.data.set === true;
     const busy = this.remoteBusy !== null;
+    const until = set ? unlockedUntil() : null;
     const box = (name, label) =>
       v_flex()
         .gap(3)
@@ -2256,13 +2284,45 @@ export default class Settings extends View {
             .text_size(TEXT.body)
             .text_color(t.foreground),
         );
+    const said = () =>
+      div()
+        .text_size(TEXT.label)
+        .text_color(this.refusal?.key === "password" ? colors.red : t.dim)
+        .child(this.refusal?.key === "password" ? this.refusal.text : (this.passwordSaid ?? ""));
+    if (set) {
+      blocks.push(
+        this.row(t, {
+          title: "Unlock Accept",
+          about: "Type it once and Accept and Override go straight through in this desktop, until it restarts or 12 hours pass.",
+          status: passwordWord(read, until),
+          below: v_flex()
+            .gap(8)
+            .child(box("unlock", "Login password"))
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  button(t, "password-unlock", this.remoteBusy === "password" ? "Checking…" : "Unlock", {
+                    disabled: busy,
+                    onClick: () => this.passwordCall("unlock"),
+                  }),
+                )
+                .when(until !== null, (el) =>
+                  el.child(button(t, "password-lock", "Lock", { disabled: busy, onClick: () => this.passwordCall("lock") })),
+                )
+                .child(said()),
+            ),
+        }),
+      );
+    }
     blocks.push(
       this.row(t, {
         title: set ? "Change or clear" : "Set one",
         about: set
-          ? "Asked for when you Accept a task and when the web app signs in. Type the current one to change or clear it."
-          : "Accept asks for it here, and the web app signs in with it.",
-        status: passwordWord(read),
+          ? "The web app signs in with it too. Type the current one to change or clear it."
+          : "Accept and Override in this desktop need it, and the web app signs in with it.",
+        status: set ? null : passwordWord(read, until),
         below: v_flex()
           .gap(8)
           .when(set, (el) => el.child(box("current", "Current password")))
@@ -2281,12 +2341,7 @@ export default class Settings extends View {
               .when(set, (el) =>
                 el.child(button(t, "password-clear", "Clear", { disabled: busy, onClick: () => this.passwordCall("clear") })),
               )
-              .child(
-                div()
-                  .text_size(TEXT.label)
-                  .text_color(this.refusal?.key === "password" ? colors.red : t.dim)
-                  .child(this.refusal?.key === "password" ? this.refusal.text : (this.passwordSaid ?? "")),
-              ),
+              .when(!set, (el) => el.child(said())),
           ),
       }),
     );

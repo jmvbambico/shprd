@@ -1848,102 +1848,230 @@ test("the integration pull request is the one card For you adds once every task 
   assert.equal(integrationRow({ ...state, integration_pr: undefined }), null);
 });
 
-// SHP-124: Accept over the token wants the login password; the dialog asks for it in place.
-test("a refused Accept asks for the password in the dialog, sends the same Accept with it, and the next Accept needs none", async () => {
-  const { record, walk } = await import("gpui-kit");
-  const { default: Accept } = await import("../mods/shprd-accept/main.js");
-  const { forget, recall } = await import("../mods/shprd-accept/lib/grant.js");
-  forget();
-  const sent = [];
-  const set = { value: true };
-  const client = {
-    folder: null,
-    call: async (_m, path) => (path === "/api/password" ? { set: set.value } : null),
-    action: async (body) => {
-      const password = recall();
-      sent.push({ kind: body.kind, password });
-      if (password !== "right horse") {
-        const err = new Error("enter your password again to do this");
-        err.code = "reauth";
-        throw err;
-      }
-      return { ok: true, seq: 5 };
+// SHP-124: Accept and Override over the token carry the accept grant Settings got for the
+// login password; the popup never asks for the password. End to end against a fake service
+// that keeps S34 (the token alone never accepts), with a task that touches a protected path.
+
+/** Host-style `sessionStorage`: one store every mod of the window reads, held in memory. */
+function hostSession() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    get length() {
+      return map.size;
     },
+    map,
   };
+}
+
+/** A stand-in for `shprd serve` over real HTTP: password, unlock, grants and S34 on actions. */
+async function grantService({ password = "shprd test 2099" } = {}) {
+  const http = await import("node:http");
+  const grants = new Set();
+  const seen = { actions: [], landed: [], passwordsInActions: 0 };
+  let set = password !== null;
+  let current = password;
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    const path = new URL(req.url, "http://x").pathname;
+    const send = (code, value) => {
+      res.writeHead(code, { "content-type": "application/json" });
+      res.end(JSON.stringify(value));
+    };
+    if (req.headers.authorization !== "Bearer t-2099") return send(401, { code: "unauthorized", message: "no" });
+    const grant = req.headers["x-shprd-grant"] ?? "";
+    if (path === "/api/password" && req.method === "GET") return send(200, { set, unlocked: set && grants.has(grant) });
+    if (path === "/api/password" && req.method === "POST") {
+      if (set && body.current !== current) return send(409, { code: "refused", message: "the current password is needed" });
+      if (body.clear) {
+        set = false;
+        current = null;
+        grants.clear();
+        return send(200, { ok: true });
+      }
+      if (String(body.password ?? "").trim() === "") return send(400, { code: "bad_request", message: "the password cannot be empty" });
+      set = true;
+      current = body.password;
+      grants.clear();
+      const g = `g-${grants.size + 1}-${Date.now()}`;
+      grants.add(g);
+      return send(200, { ok: true, grant: g, expires_in: 43200 });
+    }
+    if (path === "/api/password/unlock") {
+      if (!set || body.password !== current) return send(401, { code: "unauthorized", message: "that password did not work" });
+      const g = `u-${Date.now()}-${Math.random()}`;
+      grants.add(g);
+      return send(200, { ok: true, grant: g, expires_in: 43200 });
+    }
+    if (path === "/api/action") {
+      seen.actions.push({ kind: body.kind, task: body.task, grant });
+      if (req.headers["x-shprd-password"]) seen.passwordsInActions += 1;
+      if ((body.kind === "task.accept" || body.kind === "task.override") && !(set && grants.has(grant))) {
+        return send(401, { code: "reauth", message: "enter your password again to do this" });
+      }
+      seen.landed.push(body.task);
+      return send(200, { ok: true, seq: 9 });
+    }
+    return send(404, { code: "not_found", message: "no such route" });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  return { server, port, seen, grants, close: () => new Promise((r) => server.close(r)) };
+}
+
+/** A plain HTTP fetch for the fake service, independent of any global stub another test left. */
+async function httpFetch(url, init = {}) {
+  const http = await import("node:http");
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method: init.method ?? "GET", headers: init.headers ?? {} }, (res) => {
+      let text = "";
+      res.on("data", (c) => (text += c));
+      res.on("end", () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, text: async () => text }));
+    });
+    req.on("error", reject);
+    if (init.body) req.write(init.body);
+    req.end();
+  });
+}
+
+const PROTECTED_TASK = (id) => ({
+  id,
+  title: `Change ci.yml (${id})`,
+  status: "reported",
+  derived: { status: "ready", need: "asks", for_you: true, reason: "Touches protected paths: .github/workflows/ci.yml" },
+  attempts: [],
+});
+
+async function acceptView(client, task) {
+  const { default: Accept } = await import("../mods/shprd-accept/main.js");
   const view = new Accept();
-  view.cx = { notify() {}, timer: { after() {} } };
-  view.taskId = "T1";
-  view.state = { tasks: [{ id: "T1", title: "One", status: "reported", derived: { status: "ready" }, attempts: [] }] };
+  view.cx = { notify() {}, timer: { after() {}, every() {} } };
+  view.taskId = task.id;
+  view.state = { tasks: [task] };
   view.handle = { focus() {} };
   view.client = client;
   view.selected = () => view.state.tasks[0];
   view.busy = null;
-  let closed = 0;
+  view.locked = false;
+  view.closed = 0;
   view.close = () => {
-    closed += 1;
+    view.closed += 1;
   };
+  return view;
+}
+
+async function settingsView(client) {
+  const { default: Settings } = await import("../mods/shprd-settings/main.js");
+  const view = new Settings();
+  view.cx = { notify() {} };
+  view.client = client;
+  view.remoteBusy = null;
+  view.refusal = null;
+  view.passwordSaid = null;
+  const box = () => {
+    let v = "";
+    return { value: () => v, set_value: (x) => (v = x) };
+  };
+  view.pwBoxes = new Map(["unlock", "current", "next", "again"].map((n) => [n, box()]));
+  await view.readRemote();
+  return view;
+}
+
+const texts = async (root) => {
+  const { walk } = await import("gpui-kit");
+  return walk(root).flatMap((n) => n.kids.filter((k) => typeof k === "string"));
+};
+
+test("protected-path Accept, end to end: refused with no grant shows one Settings line; Settings unlock; Accept goes straight through", async () => {
+  const { record } = await import("gpui-kit");
+  const { Client } = await import("../mods/lib/client.js");
+  herdr.reset();
+  const service = await grantService();
+  const saved = globalThis.sessionStorage;
+  globalThis.sessionStorage = hostSession();
+  const client = new Client({ base: `http://127.0.0.1:${service.port}`, dir: "/x", record: { port: service.port, id: "f" }, token: "t-2099" }, { fetch: httpFetch });
   record(true);
   try {
-    await view.verb("task.accept");
-    assert.ok(view.pw, "the password step is up");
-    assert.equal(closed, 0, "nothing was done");
-    assert.equal(view.error, null, "no error line: the step asks");
-    const labels = (root) => walk(root).flatMap((n) => n.kids.filter((k) => typeof k === "string"));
-    assert.ok(labels(view.render({})).includes("Enter your login password to go ahead"));
-    // A wrong password stays in the step, marked.
-    view.pwInput.set_value("wrong");
-    await view.submitPassword();
-    assert.equal(view.pw.wrong, true);
-    assert.equal(recall(), null, "a refused password is forgotten");
-    assert.equal(view.pwInput.value(), "", "the box is emptied");
-    // The right one finishes the same Accept at once.
-    view.pwInput.set_value("right horse");
-    await view.submitPassword();
-    assert.equal(closed, 1, "the Accept went through");
-    assert.equal(view.pw, null);
-    assert.deepEqual(sent.at(-1), { kind: "task.accept", password: "right horse" });
-    // A second Accept (another task) in the window sends the kept password: no step, one click.
-    view.state = { tasks: [{ id: "T2", title: "Two", status: "reported", derived: { status: "ready" }, attempts: [] }] };
-    view.busy = null;
-    await view.verb("task.accept");
-    assert.equal(view.pw, null);
-    assert.equal(closed, 2);
-    assert.equal(sent.at(-1).password, "right horse");
+    // 1. No grant: Accept is refused by the service (S34) and the popup shows one plain line,
+    //    with a button to Settings. No password field, nothing landed.
+    const t1 = PROTECTED_TASK("G124-1");
+    const popup = await acceptView(client, t1);
+    await popup.verb("task.accept");
+    assert.equal(popup.closed, 0);
+    assert.equal(popup.locked, true, `refused for want of a grant, not: ${popup.error}`);
+    assert.equal(popup.error, null, "the Settings line, not the service's refusal");
+    assert.deepEqual(service.seen.landed, []);
+    const first = await texts(popup.render({}));
+    assert.ok(first.includes("In this desktop, a login password must be set or entered in Settings first to accept or override tasks."));
+    assert.ok(first.includes("Open Settings"));
+    assert.ok(!first.some((x) => /web|browser|forge|log ?in to|enter your password again/i.test(x)), `no web, forge or login words: ${first}`);
+    assert.ok(!first.some((x) => /Continue|Enter your login password/.test(x)), "no password form in the popup");
+    // The button opens Settings > Remote at the Login password row.
+    const before = herdr.OVERLAYS.length;
+    const { openSettings } = await import("../mods/shprd-accept/lib/panel.js");
+    openSettings({ page: "remote", focus: "password" });
+    const spec = herdr.OVERLAYS.at(-1);
+    assert.equal(herdr.OVERLAYS.length, before + 1);
+    assert.equal(spec.mod, "shprd-settings");
+    assert.equal(spec.props.page, "remote");
+    assert.equal(spec.props.focus, "password");
+
+    // 2. Settings: a wrong password unlocks nothing; the right one unlocks, masked boxes emptied.
+    const settings = await settingsView(client);
+    assert.equal(settings.passwordRead.data.set, true);
+    settings.pwBox("unlock").set_value("not it");
+    await settings.passwordCall("unlock");
+    assert.equal(settings.refusal?.text, "That password did not work.");
+    settings.pwBox("unlock").set_value("shprd test 2099");
+    await settings.passwordCall("unlock");
+    assert.equal(settings.refusal, null);
+    assert.equal(settings.pwBox("unlock").value(), "", "the box is emptied");
+    assert.equal(settings.passwordRead.data.unlocked, true, "the service agrees it is unlocked");
+    assert.ok(!globalThis.sessionStorage.map.size || ![...globalThis.sessionStorage.map.values()].some((v) => v.includes("shprd test 2099")), "the password is never stored");
+
+    // 3. The same popup (another mod) now lands the task with one press, no prompt.
+    await popup.verb("task.accept");
+    assert.equal(popup.closed, 1, "Accept went straight through");
+    assert.equal(popup.locked, false);
+    assert.deepEqual(service.seen.landed, ["G124-1"]);
+    assert.equal(service.seen.passwordsInActions, 0, "no password ever rides on an action");
+    // 4. A second task in the same desktop: one press again.
+    const popup2 = await acceptView(client, PROTECTED_TASK("G124-2"));
+    await popup2.verb("task.accept");
+    assert.equal(popup2.closed, 1);
+    assert.deepEqual(service.seen.landed, ["G124-1", "G124-2"]);
+    // 5. Clearing the password in Settings ends the grant: the next Accept shows the line again.
+    settings.pwBox("current").set_value("shprd test 2099");
+    await settings.passwordCall("clear");
+    const popup3 = await acceptView(client, PROTECTED_TASK("G124-3"));
+    await popup3.verb("task.accept");
+    assert.equal(popup3.locked, true);
+    assert.deepEqual(service.seen.landed, ["G124-1", "G124-2"]);
   } finally {
     record(false);
-    forget();
+    globalThis.sessionStorage = saved;
+    await service.close();
   }
 });
 
-test("with no login password set the Accept dialog says so in one line and offers Settings", async () => {
-  const { record, walk } = await import("gpui-kit");
-  const { default: Accept } = await import("../mods/shprd-accept/main.js");
-  const { forget } = await import("../mods/shprd-accept/lib/grant.js");
+test("with no grant the row's Accept opens the popup on the Settings line and posts nothing", async () => {
+  const { forget } = await import("../mods/shprd-tasks/lib/grant.js");
   forget();
-  const view = new Accept();
-  view.cx = { notify() {}, timer: { after() {} } };
-  view.taskId = "T3";
-  view.state = { tasks: [{ id: "T3", title: "One", status: "reported", derived: { status: "ready" }, attempts: [] }] };
-  view.handle = { focus() {} };
-  view.client = {
-    folder: null,
-    call: async () => ({ set: false }),
-    action: async () => {
-      const err = new Error("enter your password again to do this");
-      err.code = "reauth";
-      throw err;
-    },
-  };
-  view.selected = () => view.state.tasks[0];
-  view.busy = null;
-  record(true);
-  try {
-    await view.verb("task.accept");
-    const texts = walk(view.render({})).flatMap((n) => n.kids.filter((k) => typeof k === "string"));
-    assert.ok(texts.includes("No login password is set yet"));
-    assert.ok(texts.includes("Open Settings"));
-    assert.ok(!texts.some((x) => /web|browser|forge|shprd web/i.test(x)), "no word of the web or a command");
-  } finally {
-    record(false);
-  }
+  const { default: Tasks } = await import("../mods/shprd-tasks/main.js");
+  herdr.reset();
+  const view = new Tasks();
+  let posted = 0;
+  view.client = { action: async () => (posted += 1) };
+  view.cx = { notify() {} };
+  const before = herdr.OVERLAYS.length;
+  await view.verb(PROTECTED_TASK("G124-4"), "task.accept");
+  assert.equal(posted, 0);
+  const spec = herdr.OVERLAYS.at(-1);
+  assert.equal(herdr.OVERLAYS.length, before + 1);
+  assert.equal(spec.mod, "shprd-accept");
+  assert.equal(spec.props.locked, true);
 });

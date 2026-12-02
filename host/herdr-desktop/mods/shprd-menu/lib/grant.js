@@ -1,36 +1,102 @@
-// The login password a person typed in the Accept dialog, kept for a while so the
-// next Accept is one click.
+// The accept grant: what Accept and Override carry so they go straight through.
 //
-// It lives in this module's memory only: never on disk, never in shared state, never
-// in a message, a toast or a log. It is gone when the mod's runtime is, and after
-// `GRANT_MS` it is gone anyway. A password the service refused is forgotten at once.
+// The person types the login password in Settings > Remote > Login password (to set
+// it, change it, or unlock), and the service answers with a grant: a random secret
+// that stands for "the person was here" for at most twelve hours. Accept and Override
+// send it in `X-Shprd-Grant`; the bearer token on its own never lands a task (S34).
+//
+// Where it lives: the host's `sessionStorage`, which is memory held by the desktop
+// process and gone when it exits (never a file, never `shared.json`). Every mod of
+// the window reads the same one, so Settings can unlock and the Accept popup use it.
+// It is never put in shared state, a message, a toast or a log. A grant the service
+// refused is forgotten at once.
+//
+// Shared: the source is `mods/lib/grant.js`; `bin/sync-shared` copies it into every
+// mod folder as `lib/grant.js`. Edit the source, never a copy.
 
-/** How long a typed password is kept: thirty minutes. */
-export const GRANT_MS = 30 * 60 * 1000;
+/** The longest a grant is kept here: twelve hours, as the service caps it. */
+export const GRANT_MS = 12 * 60 * 60 * 1000;
 
-let held = null;
+/** The `sessionStorage` key. */
+const KEY = "shprd.accept-grant";
 
-/** Keeps `password` until `now + GRANT_MS`. */
-export function remember(password, now = Date.now()) {
-  held = typeof password === "string" && password !== "" ? { password, until: now + GRANT_MS } : null;
-}
+// Where no host storage exists (a test run), the module's own memory stands in.
+let fallback = null;
 
-/** The password still within its window, or null. */
-export function recall(now = Date.now()) {
-  if (held === null) return null;
-  if (now >= held.until) {
-    held = null;
+function storage() {
+  try {
+    return globalThis.sessionStorage ?? null;
+  } catch {
     return null;
   }
-  return held.password;
 }
 
-/** Drops it now. */
+function read() {
+  const store = storage();
+  if (store === null) return fallback;
+  try {
+    const text = store.getItem(KEY);
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return null;
+  }
+}
+
+function write(value) {
+  const store = storage();
+  if (store === null) {
+    fallback = value;
+    return;
+  }
+  try {
+    if (value === null) store.removeItem(KEY);
+    else store.setItem(KEY, JSON.stringify(value));
+  } catch {
+    fallback = value;
+  }
+}
+
+/**
+ * Keeps `grant` for `expiresIn` seconds (as the service said), never past
+ * [`GRANT_MS`]. Anything that is not a grant clears it.
+ */
+export function remember(grant, expiresIn = GRANT_MS / 1000, now = Date.now()) {
+  if (typeof grant !== "string" || grant === "") {
+    write(null);
+    return;
+  }
+  const life = Math.min(GRANT_MS, Math.max(0, Number(expiresIn) || 0) * 1000);
+  write({ grant, until: now + life });
+}
+
+/** The grant still within its time, or null. */
+export function recall(now = Date.now()) {
+  const held = read();
+  if (!held || typeof held.grant !== "string") return null;
+  if (now >= Number(held.until)) {
+    write(null);
+    return null;
+  }
+  return held.grant;
+}
+
+/** When the held grant ends (ms since the epoch), or null with none. */
+export function unlockedUntil(now = Date.now()) {
+  return recall(now) === null ? null : Number(read().until);
+}
+
+/** Drops it now (a refusal, a cleared password, or Lock). */
 export function forget() {
-  held = null;
+  write(null);
 }
 
-/** The verbs that are the person's own decision, and so carry the password over the token door. */
-export function needsPassword(kind) {
+/** The verbs that are the person's own decision, and so carry the grant over the token door. */
+export function needsGrant(kind) {
   return kind === "task.accept" || kind === "task.override";
+}
+
+/** The header that carries the grant, when one is held. */
+export function grantHeader(now = Date.now()) {
+  const grant = recall(now);
+  return grant ? { "x-shprd-grant": grant } : null;
 }

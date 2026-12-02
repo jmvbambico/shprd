@@ -848,20 +848,32 @@ test("a prefixed task id (SHP-12) reads as it is, and an attempt label keeps its
   assert.equal(ref("SHP-12·a2"), "SHP-12·a2");
 });
 
-test("the login password row asks for what each change needs and the kept password lapses after 30 minutes", async () => {
-  const { passwordRequest } = await import("../mods/lib/settings.js");
-  const { remember, recall, forget, GRANT_MS } = await import("../mods/lib/grant.js");
+test("the login password rows ask for what each change needs, and the grant lapses after its time", async () => {
+  const { passwordRequest, passwordWord } = await import("../mods/lib/settings.js");
+  const { remember, recall, forget, unlockedUntil, grantHeader, GRANT_MS } = await import("../mods/lib/grant.js");
   assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a", again: "a" }).body, { password: "a" });
+  assert.match(passwordRequest({ set: false, mode: "set", next: "  ", again: "  " }).error, /new password/);
   assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "b" }).error, /not the same/);
   assert.match(passwordRequest({ set: true, mode: "set", next: "a", again: "a" }).error, /current/);
   assert.deepEqual(passwordRequest({ set: true, mode: "set", current: "c", next: "a", again: "a" }).body, { password: "a", current: "c" });
   assert.match(passwordRequest({ set: true, mode: "clear" }).error, /current/);
   assert.deepEqual(passwordRequest({ set: true, mode: "clear", current: "c" }).body, { clear: true, current: "c" });
-  remember("pw", 1000);
-  assert.equal(recall(1000 + GRANT_MS - 1), "pw");
+  assert.deepEqual(passwordRequest({ set: true, mode: "unlock", current: "c" }), { path: "/api/password/unlock", body: { password: "c" } });
+  assert.match(passwordRequest({ set: true, mode: "unlock" }).error, /unlock/);
+  assert.match(passwordRequest({ set: false, mode: "unlock", current: "c" }).error, /Set a password/);
+  assert.equal(passwordWord({ data: { set: false } }), "Not set");
+  assert.equal(passwordWord({ data: { set: true } }, null), "Locked");
+  assert.match(passwordWord({ data: { set: true, unlocked: true } }, Date.now()), /^Unlocked until \d\d:\d\d$/);
+  // The service says 12 hours; it is never kept longer than that, and it lapses on time.
+  remember("g1", 43200, 1000);
+  assert.equal(recall(1000 + GRANT_MS - 1), "g1");
+  assert.deepEqual(grantHeader(1000), { "x-shprd-grant": "g1" });
+  assert.equal(unlockedUntil(1000), 1000 + GRANT_MS);
   assert.equal(recall(1000 + GRANT_MS), null);
   assert.equal(recall(1000), null, "once lapsed it is gone");
-  remember("pw");
+  remember("g2", 10 * 24 * 3600, 0);
+  assert.equal(unlockedUntil(0), GRANT_MS, "capped at 12 hours");
   forget();
   assert.equal(recall(), null);
+  assert.equal(grantHeader(), null);
 });
