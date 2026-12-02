@@ -565,8 +565,7 @@ impl Transcript {
         // A record that has not grown or been touched since the last look waits on
         // the same question: the tail is read and parsed again only when it moved.
         let stamp = (len, meta.modified().ok());
-        static ASKED: Mutex<Vec<(PathBuf, (u64, Option<SystemTime>), Option<PendingQuestion>)>> =
-            Mutex::new(Vec::new());
+        static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
         if let Ok(asked) = ASKED.lock()
             && let Some((_, _, question)) = asked
                 .iter()
@@ -1462,6 +1461,10 @@ fn iso_ms(text: &str) -> Option<i64> {
 // Finding the session
 // ---------------------------------------------------------------------------
 
+/// A record's question as last parsed: the file, its length and mtime then, and
+/// the question it waited on.
+type Asked = (PathBuf, (u64, Option<SystemTime>), Option<PendingQuestion>);
+
 /// What a located session is remembered under: everything the search read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocateKey {
@@ -1665,8 +1668,10 @@ impl Here {
 
 /// The directory each codex rollout records on its first line, as written and as
 /// resolved: a rollout's first line never changes, so it is read once a file.
-static ROLLOUT_DIRS: Mutex<Option<HashMap<PathBuf, Option<(PathBuf, Option<PathBuf>)>>>> =
-    Mutex::new(None);
+static ROLLOUT_DIRS: Mutex<Option<HashMap<PathBuf, Option<RolloutDir>>>> = Mutex::new(None);
+
+/// A directory as a rollout recorded it, and as it resolves on this machine.
+type RolloutDir = (PathBuf, Option<PathBuf>);
 
 /// How many rollouts' directories are remembered before the memory starts over.
 const ROLLOUTS_KEPT: usize = 4096;
