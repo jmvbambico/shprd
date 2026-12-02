@@ -4800,8 +4800,7 @@ project_dirs = []
         let ctx = scratch.ctx();
         let env = scratch.spawn_env(&ctx);
         let path = env.data_dir.path("models/families.toml");
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&path, "not [valid").expect("write");
+        std::fs::write(&path, "not [valid").unwrap_or_else(|err| panic!("{err}"));
         let mut pick =
             choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
         pick.model = Some("gpt-5-codex".to_string());
