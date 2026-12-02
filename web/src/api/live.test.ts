@@ -221,10 +221,12 @@ describe("LiveFeed", () => {
     feed.start();
     sockets[0]?.handlers.open?.();
     sockets[0]?.handlers.close?.();
-    expect(links).toEqual([true], "a socket that had opened and closed is the session cap: no banner");
+    // A socket that had opened and closed is the session cap: no banner.
+    expect(links).toEqual([true]);
     await vi.advanceTimersByTimeAsync(50);
     sockets[1]?.handlers.close?.();
-    expect(links).toEqual([true, false], "the reconnect failed: now the link is lost");
+    // The reconnect failed: now the link is lost.
+    expect(links).toEqual([true, false]);
     feed.stop();
   });
 });
