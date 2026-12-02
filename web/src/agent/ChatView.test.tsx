@@ -52,6 +52,18 @@ describe("ChatView: the terminal's question", () => {
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 1 });
   });
 
+  it("draws no buttons for a multi-select question: the service marks it not answerable, so the terminal is where it is answered", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question: { ...question, multi_select: true, answerable: false } })),
+      "GET /api/changes": QUIET,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByTestId("chat-question");
+    expect(screen.queryByRole("button", { name: "First" })).toBeNull();
+    expect(screen.getByTestId("chat-question").textContent).toContain("First / Second");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
   it("puts the buttons back and says why when the answer did not go through", async () => {
     const { api } = scripted({
       "GET /api/chat": json(200, chatPage({ question })),
