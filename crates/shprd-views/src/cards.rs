@@ -1203,7 +1203,10 @@ mod tests {
         state.escalations = vec![x1.clone(), y.clone(), x2.clone()];
         assert!(!drawn(&state, &x1), "replaced by Y");
         assert!(!drawn(&state, &y), "replaced by the last X");
-        assert!(drawn(&state, &x2), "the newest X is drawn: its predecessor is Y");
+        assert!(
+            drawn(&state, &x2),
+            "the newest X is drawn: its predecessor is Y"
+        );
         // X, Y, X, X: the third X repeats its immediate predecessor; the second
         // X stays the one card.
         state.escalations = vec![x1.clone(), y.clone(), x2.clone(), x3.clone()];
