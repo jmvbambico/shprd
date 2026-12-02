@@ -1836,3 +1836,103 @@ test("the integration pull request is the one card For you adds once every task 
   assert.deepEqual(boardRowActions(row), [], "it opens no task and offers no verb");
   assert.equal(integrationRow({ ...state, integration_pr: undefined }), null);
 });
+
+// SHP-124: Accept over the token wants the login password; the dialog asks for it in place.
+test("a refused Accept asks for the password in the dialog, sends the same Accept with it, and the next Accept needs none", async () => {
+  const { record, walk } = await import("gpui-kit");
+  const { default: Accept } = await import("../mods/shprd-accept/main.js");
+  const { forget, recall } = await import("../mods/shprd-accept/lib/grant.js");
+  forget();
+  const sent = [];
+  const set = { value: true };
+  const client = {
+    folder: null,
+    call: async (_m, path) => (path === "/api/password" ? { set: set.value } : null),
+    action: async (body) => {
+      const password = recall();
+      sent.push({ kind: body.kind, password });
+      if (password !== "right horse") {
+        const err = new Error("enter your password again to do this");
+        err.code = "reauth";
+        throw err;
+      }
+      return { ok: true, seq: 5 };
+    },
+  };
+  const view = new Accept();
+  view.cx = { notify() {}, timer: { after() {} } };
+  view.taskId = "T1";
+  view.state = { tasks: [{ id: "T1", title: "One", status: "reported", derived: { status: "ready" }, attempts: [] }] };
+  view.handle = { focus() {} };
+  view.client = client;
+  view.selected = () => view.state.tasks[0];
+  view.busy = null;
+  let closed = 0;
+  view.close = () => {
+    closed += 1;
+  };
+  record(true);
+  try {
+    await view.verb("task.accept");
+    assert.ok(view.pw, "the password step is up");
+    assert.equal(closed, 0, "nothing was done");
+    assert.equal(view.error, null, "no error line: the step asks");
+    const labels = (root) => walk(root).flatMap((n) => n.kids.filter((k) => typeof k === "string"));
+    assert.ok(labels(view.render({})).includes("Enter your login password to go ahead"));
+    // A wrong password stays in the step, marked.
+    view.pwInput.set_value("wrong");
+    await view.submitPassword();
+    assert.equal(view.pw.wrong, true);
+    assert.equal(recall(), null, "a refused password is forgotten");
+    assert.equal(view.pwInput.value(), "", "the box is emptied");
+    // The right one finishes the same Accept at once.
+    view.pwInput.set_value("right horse");
+    await view.submitPassword();
+    assert.equal(closed, 1, "the Accept went through");
+    assert.equal(view.pw, null);
+    assert.deepEqual(sent.at(-1), { kind: "task.accept", password: "right horse" });
+    // A second Accept (another task) in the window sends the kept password: no step, one click.
+    view.state = { tasks: [{ id: "T2", title: "Two", status: "reported", derived: { status: "ready" }, attempts: [] }] };
+    view.busy = null;
+    await view.verb("task.accept");
+    assert.equal(view.pw, null);
+    assert.equal(closed, 2);
+    assert.equal(sent.at(-1).password, "right horse");
+  } finally {
+    record(false);
+    forget();
+  }
+});
+
+test("with no login password set the Accept dialog says so in one line and offers Settings", async () => {
+  const { record, walk } = await import("gpui-kit");
+  const { default: Accept } = await import("../mods/shprd-accept/main.js");
+  const { forget } = await import("../mods/shprd-accept/lib/grant.js");
+  forget();
+  const view = new Accept();
+  view.cx = { notify() {}, timer: { after() {} } };
+  view.taskId = "T3";
+  view.state = { tasks: [{ id: "T3", title: "One", status: "reported", derived: { status: "ready" }, attempts: [] }] };
+  view.handle = { focus() {} };
+  view.client = {
+    folder: null,
+    call: async () => ({ set: false }),
+    action: async () => {
+      const err = new Error("enter your password again to do this");
+      err.code = "reauth";
+      throw err;
+    },
+  };
+  view.selected = () => view.state.tasks[0];
+  view.busy = null;
+  record(true);
+  try {
+    await view.verb("task.accept");
+    const texts = walk(view.render({})).flatMap((n) => n.kids.filter((k) => typeof k === "string"));
+    assert.ok(texts.includes("No login password is set yet"));
+    assert.ok(texts.includes("Open Settings"));
+    assert.ok(!texts.some((x) => /web|browser|forge|shprd web/i.test(x)), "no word of the web or a command");
+  } finally {
+    record(false);
+  }
+});

@@ -58,6 +58,7 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
+import { needsPassword, recall } from "./grant.js";
 import * as optimistic from "./optimistic.js";
 
 /** The first look at a service gives up after this many ms. */
@@ -136,15 +137,6 @@ export function serviceFile(dir) {
 /** Where the bearer token is, under a state directory. */
 export function tokenFile(dir) {
   return `${dir}/token`;
-}
-
-/**
- * Where the desktop's own key is, under a state directory: the proof, beside the
- * token, that a decision (Accept) was pressed in this window, so it needs no web
- * password.
- */
-export function desktopKeyFile(dir) {
-  return `${dir}/desktop-key`;
 }
 
 /**
@@ -841,9 +833,7 @@ export async function discover(io = {}) {
   if (!health || health.id !== record.id) return null;
   const token = await readToken(tokenFile(dir), read);
   if (!token) return null;
-  // Optional: a service from before the key leaves the window on the token alone.
-  const desktopKey = await readToken(desktopKeyFile(dir), read).catch(() => null);
-  return { base, dir, record, token, desktopKey, health, folder: folder ?? null };
+  return { base, dir, record, token, health, folder: folder ?? null };
 }
 
 /** The routes that are about one repository: they carry `?repo=` (see the service's `repos.rs`). */
@@ -887,7 +877,6 @@ export class Client {
     this.record = found.record;
     this.folder = found.folder ?? null;
     this.token = found.token;
-    this.desktopKey = found.desktopKey ?? null;
     this.fetch = io.fetch ?? fetch;
     this.wait = io.wait ?? null;
   }
@@ -937,9 +926,6 @@ export class Client {
     if (write) {
       headers["content-type"] = "application/json";
       headers["x-shprd"] = "1";
-      // Accept is the person's decision: this window's own key says it was made
-      // here, so the service asks for no web password.
-      if (this.desktopKey) headers["x-shprd-desktop"] = this.desktopKey;
     }
     return headers;
   }
@@ -965,10 +951,10 @@ export class Client {
    * for that, because a service that went away is exactly a read that never
    * answers.
    */
-  async call(method, path, { body = null, wait = READ_WAIT, strict = false } = {}) {
+  async call(method, path, { body = null, wait = READ_WAIT, strict = false, headers = null } = {}) {
     const write = method !== "GET";
     const url = `${this.base}${this.scoped(path)}`;
-    const init = { method, headers: this.headers(write) };
+    const init = { method, headers: { ...this.headers(write), ...(headers ?? {}) } };
     if (body !== null) init.body = JSON.stringify(body);
     const call = (async () => {
       const answer = await this.fetch(url, init);
@@ -1068,7 +1054,14 @@ export class Client {
 
   /** `POST /api/action`: one of the person's actions on a task. */
   action(payload) {
-    return this.call("POST", "/api/action", { body: payload });
+    // Accept and override are the person's own decision: over this token the service
+    // also wants the login password, which the Accept dialog asked for and `grant.js`
+    // holds in memory for a while. It is sent in a header, never in the body.
+    const password = needsPassword(payload?.kind) ? recall() : null;
+    return this.call("POST", "/api/action", {
+      body: payload,
+      headers: password ? { "x-shprd-password": password } : null,
+    });
   }
 
   /** `POST /api/action` `need.dismiss`: take one notice or decision card off the board. */

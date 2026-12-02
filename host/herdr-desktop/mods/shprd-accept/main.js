@@ -56,7 +56,8 @@ import {
   whereNow,
   words,
 } from "./lib/accept.js";
-import { button as panelButton, openAccept, segmented, statusGlyph } from "./lib/panel.js";
+import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
+import { forget, needsPassword, remember } from "./lib/grant.js";
 import { taskLook } from "./lib/spaces.js";
 import { H, RADIUS, TEXT, ref, tone } from "./lib/tokens.js";
 import { followChanges } from "./lib/watch.js";
@@ -121,6 +122,9 @@ export default class Accept extends View {
     if (this.dropping) this.openDrop(this.dropFrom);
     this.busy = null;
     this.error = null;
+    // The password step: set when the service wants the login password for a verb.
+    this.pw = null;
+    this.pwInput = null;
     this.refresh();
     cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
     // The head answers the thread's commands by name (`run("shprd-accept.view-term")`,
@@ -321,8 +325,14 @@ export default class Accept extends View {
     const sent = await press(this, {
       kind: action,
       tasks: [task.id],
-      send: () =>
-        this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra }),
+      send: async () => {
+        try {
+          return await this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra });
+        } catch (err) {
+          if (err?.code === "reauth" && needsPassword(action)) await this.askPassword(action, extra, act, err);
+          throw err;
+        }
+      },
     });
     this.busy = null;
     if (sent.ignored) {
@@ -336,8 +346,55 @@ export default class Accept extends View {
       this.close();
       return;
     }
-    // Refused: the panes are back as they were and one plain line says why.
-    this.error = sent.error;
+    // Refused: the panes are back as they were and one plain line says why. A refusal
+    // that wants the login password is the password step instead, not an error line.
+    this.error = this.pw != null ? null : sent.error;
+    this.cx.notify();
+  }
+
+  /**
+   * The service wants the login password for this verb: show the step in the dialog
+   * (or, with no password set yet, the line that points to Settings). Nothing was done.
+   */
+  async askPassword(action, extra, act, err) {
+    forget();
+    const wrong = this.pw != null && this.pw.tried === true;
+    let set = true;
+    try {
+      set = (await this.client.call("GET", "/api/password", { strict: true }))?.set !== false;
+    } catch {
+      set = true;
+    }
+    this.pw = { action, extra, act, set, tried: false, wrong };
+    if (set && !this.pwInput) {
+      this.pwInput = InputState.new({ placeholder: "Login password", value: "" });
+      this.pwInput.set_masked?.(true);
+      this.pwInput.on?.("submit", () => this.submitPassword());
+    }
+    this.pwInput?.set_value?.("");
+    this.pwInput?.focus?.();
+    this.cx.notify();
+    return err;
+  }
+
+  /** Sends the refused verb again with the typed password, kept in memory for a while. */
+  async submitPassword() {
+    const step = this.pw;
+    const typed = this.pwInput?.value?.() ?? "";
+    if (step == null || typed === "" || this.busy) return;
+    remember(typed);
+    this.pwInput.set_value("");
+    this.pw = { ...step, tried: true, wrong: false };
+    await this.verb(step.action, step.extra, step.act);
+    // Taken: the step is gone. Refused again: askPassword put it back marked wrong.
+    if (this.pw != null && this.pw.tried === true && this.pw.wrong !== true) this.pw = null;
+    this.cx.notify();
+  }
+
+  /** Leaves the password step with nothing done. */
+  cancelPassword() {
+    this.pw = null;
+    this.error = null;
     this.cx.notify();
   }
 
@@ -966,6 +1023,7 @@ export default class Accept extends View {
             .child(this.button(t, "cancel", WORDS.close, false, () => this.close())),
         );
     }
+    if (this.pw != null) return this.passwordStep(t, colors);
     if (this.dropping && wired.drop) return this.dropStep(t, colors, task);
     const buttons = [this.button(t, "cancel", WORDS.cancel, false, () => this.close())];
     if (wired.drop) {
@@ -1015,6 +1073,83 @@ export default class Accept extends View {
               .child(this.error ?? wired.note ?? ""),
           )
           .children(buttons),
+      );
+  }
+
+  /**
+   * The password step, drawn in place of the footer: a masked field for the login
+   * password and Continue, or, with no password set yet, one line and a button that
+   * opens Settings where it is set. The password is typed only in this masked field.
+   */
+  passwordStep(t, colors) {
+    const step = this.pw;
+    const none = step.set === false;
+    return v_flex()
+      .flex_none()
+      .gap(8)
+      .pt(14)
+      .border_t(1)
+      .border_color(t.border)
+      .child(
+        div()
+          .text_size(TEXT.body)
+          .font_medium()
+          .text_color(t.foreground)
+          .child(none ? "No login password is set yet" : "Enter your login password to go ahead"),
+      )
+      .child(
+        div()
+          .text_size(TEXT.label)
+          .text_color(t.muted)
+          .child(
+            none
+              ? "Set one in Settings, then press Accept again. Nothing was done."
+              : "Nothing was done yet. It is kept in memory for 30 minutes, so the next Accept is one click.",
+          ),
+      )
+      .when(!none, (el) =>
+        el.child(
+          Input.new(this.pwInput)
+            .h(28)
+            .w_full()
+            .px(8)
+            .rounded(RADIUS.control)
+            .border_1()
+            .border_color(t.input)
+            .bg(t.background)
+            .text_size(TEXT.label)
+            .text_color(t.foreground),
+        ),
+      )
+      .child(
+        h_flex()
+          .h(H.lg)
+          .gap(8)
+          .items_center()
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(TEXT.label)
+              .text_color(colors.red)
+              .child(step.wrong ? "That password did not work" : (this.error ?? "")),
+          )
+          .child(this.button(t, "pwcancel", WORDS.cancel, false, () => this.cancelPassword()))
+          .child(
+            none
+              ? panelButton(t, "pw-settings", "Open Settings", {
+                  kind: "primary",
+                  size: "lg",
+                  onClick: () => openSettings({ page: "remote" }),
+                })
+              : panelButton(t, "pw-continue", this.busy ? "Working…" : "Continue", {
+                  kind: "primary",
+                  size: "lg",
+                  disabled: this.busy !== null,
+                  onClick: () => this.submitPassword(),
+                }),
+          ),
       );
   }
 

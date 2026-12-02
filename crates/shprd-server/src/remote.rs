@@ -238,3 +238,70 @@ fn with_cookie(mut response: Response, cookie: String) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
+
+/// `GET /api/password`: whether a web password is set, for the desktop's Accept
+/// dialog to know which line to show. The answer is a bare yes or no.
+pub(crate) async fn password_state(State(state): State<AppState>) -> Response {
+    let set = state.remote.password().is_set().unwrap_or(true);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "set": set })),
+    )
+        .into_response()
+}
+
+/// `POST /api/password`: the desktop's Settings sets, changes or clears the web
+/// password, over the token door only.
+///
+/// Body `{password, current?}` sets it; `{clear: true, current}` removes it. With
+/// no password yet, no `current` is needed; with one, `current` must be right, so
+/// a process holding only the bearer token can never replace the second factor
+/// Accept asks for. A session (a browser) is refused. The answer is `{ok}` and
+/// never carries a password; nothing here logs one. Changing or clearing ends
+/// every session, as `shprd web password set` does.
+pub(crate) async fn password_write(
+    State(state): State<AppState>,
+    Extension(door): Extension<Door>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiReject> {
+    if !matches!(door, Door::Token) {
+        return Err(ApiReject::refused(
+            "the login password is set in the desktop's Settings, not a browser",
+        ));
+    }
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let store = state.remote.password().clone();
+    let had = store.is_set().unwrap_or(true);
+    if had {
+        let current = text("current");
+        if current.is_empty() || !store.verify(&current).await.unwrap_or(false) {
+            return Err(ApiReject::refused(
+                "the current password is needed to change or clear it, and that one is not right",
+            ));
+        }
+    }
+    let clear = body
+        .get("clear")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let password = text("password");
+    let result = tokio::task::spawn_blocking(move || {
+        if clear {
+            store.clear()
+        } else {
+            store.set(&password)
+        }
+    })
+    .await
+    .map_err(|err| ApiReject::internal(err.to_string()))?;
+    result.map_err(|err| ApiReject::bad_request(err.to_string()))?;
+    if had && let Err(err) = state.remote.sessions().revoke_all() {
+        return Err(reject(GateError::Failed(err.to_string())));
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}

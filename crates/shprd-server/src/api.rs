@@ -779,6 +779,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/ws", get(socket))
         .route("/api/session", get(login::session))
         .route("/api/logout", post(login::logout))
+        .route(
+            "/api/password",
+            get(login::password_state).post(login::password_write),
+        )
         .route("/api/sessions", get(login::sessions))
         .route("/api/sessions/{id}", delete(login::revoke))
         .route("/api/tunnels", get(tunnels::list))
@@ -1366,36 +1370,27 @@ async fn action(
 
     // The bearer token is readable by any process of the person's user, agents
     // included, so on its own it must not land or override a task as the
-    // person (S34). Accept and override over the token door also carry a second
-    // proof: the desktop's own key (`x-shprd-desktop`, the file the Herdr mods
-    // read), so the person decides in the desktop with no password; or the web
-    // password in `X-Shprd-Password`, for a script. Sessions already proved it
-    // through the fresh rule.
+    // person (S34). Accept and override over the token door also carry the web
+    // password (and are refused when none is set), in `X-Shprd-Password`: a
+    // second factor the agents do not hold. The desktop's Accept dialog asks the
+    // person for it. Sessions already proved it through the fresh rule.
     if matches!(
         action,
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
     ) && matches!(door, shprd_remote::Door::Token)
     {
-        let desktop = headers
-            .get("x-shprd-desktop")
+        // Fail closed: with no password set there is no second factor, so the
+        // bearer alone is refused, and so is an unreadable password file.
+        let set = state.remote.password().is_set().unwrap_or(false);
+        let given = headers
+            .get("x-shprd-password")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let from_desktop =
-            !desktop.is_empty() && crate::service::desktop_key_matches(&state.state_dir, desktop);
-        if !from_desktop {
-            // Fail closed: with no password set there is no second factor, so
-            // the bearer alone is refused, and so is an unreadable password file.
-            let set = state.remote.password().is_set().unwrap_or(false);
-            let given = headers
-                .get("x-shprd-password")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let ok = set
-                && !given.is_empty()
-                && state.remote.password().verify(given).await.unwrap_or(false);
-            if !ok {
-                return Err(ApiReject::reauth());
-            }
+        let ok = set
+            && !given.is_empty()
+            && state.remote.password().verify(given).await.unwrap_or(false);
+        if !ok {
+            return Err(ApiReject::reauth());
         }
     }
 

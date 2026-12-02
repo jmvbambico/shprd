@@ -66,6 +66,8 @@ import {
   withLine,
   workerLines,
   tunnelView,
+  passwordRequest,
+  passwordWord,
   maskLink,
   LEVEL,
   PAGES,
@@ -210,6 +212,8 @@ export default class Settings extends View {
     this.promptRetry = false;
     /** The Remote page's reads: `{ data }`, `{ unavailable }` or `{ error }`, each. */
     this.tunnelRead = null;
+    this.passwordRead = null;
+    this.passwordSaid = null;
     this.sessionRead = null;
     /** The provider picked for a start, and whether the link is showing. */
     this.provider = null;
@@ -848,7 +852,8 @@ export default class Settings extends View {
         return err?.status === 404 ? { unavailable: true } : { error: reason(err) };
       }
     };
-    const [tunnel, sessions] = await Promise.all([one("/api/tunnels"), one("/api/sessions")]);
+    const [tunnel, sessions, password] = await Promise.all([one("/api/tunnels"), one("/api/sessions"), one("/api/password")]);
+    this.passwordRead = password;
     this.tunnelRead = tunnel;
     this.sessionRead = sessions;
     this.cx.notify();
@@ -873,6 +878,44 @@ export default class Settings extends View {
     }
     this.remoteBusy = null;
     this.cx.notify();
+  }
+
+  /** One masked box of the Login password row, made on first use. The password is typed only in these. */
+  pwBox(name, placeholder) {
+    this.pwBoxes ??= new Map();
+    let state = this.pwBoxes.get(name);
+    if (!state) {
+      state = InputState.new({ value: "", placeholder });
+      state.set_masked?.(true);
+      this.pwBoxes.set(name, state);
+    }
+    return state;
+  }
+
+  /** Sets, changes or clears the login password; the service's own sentence is shown if it refuses. */
+  async passwordCall(mode) {
+    if (!this.client || this.remoteBusy !== null) return;
+    const set = this.passwordRead?.data?.set === true;
+    const value = (name) => this.pwBox(name, "").value?.() ?? "";
+    const asked = passwordRequest({ set, mode, current: value("current"), next: value("next"), again: value("again") });
+    this.refusal = null;
+    this.passwordSaid = null;
+    if (asked.error) {
+      this.refusal = { key: "password", text: asked.error };
+      this.cx.notify();
+      return;
+    }
+    this.remoteBusy = "password";
+    this.cx.notify();
+    try {
+      await this.client.call("POST", "/api/password", { body: asked.body });
+      for (const name of ["current", "next", "again"]) this.pwBox(name, "").set_value?.("");
+      this.passwordSaid = mode === "clear" ? "Password cleared" : "Password saved";
+    } catch (err) {
+      this.refusal = refused("password", err);
+    }
+    this.remoteBusy = null;
+    await this.readRemote();
   }
 
   /** Ends one signed-in device's session. */
@@ -1943,6 +1986,7 @@ export default class Settings extends View {
     return [
       this.title(t, "Remote"),
       this.tunnelSection(t, colors),
+      this.passwordSection(t, colors),
       this.sessionsSection(t, colors),
       div()
         .id("remote-note")
@@ -2046,6 +2090,71 @@ export default class Settings extends View {
       );
       if (view.note) blocks.push(note(t, view.note));
     }
+    return v_flex().w_full().children(blocks);
+  }
+
+  /**
+   * The Login password: the one password Accept and the web app ask for. Masked
+   * boxes, the new one typed twice; changing or clearing also needs the current one.
+   * The password is only ever in these boxes and the request to the service.
+   */
+  passwordSection(t, colors) {
+    const read = this.passwordRead ?? null;
+    const missing = this.remoteNote(t, colors, read, "the login password");
+    const blocks = [this.heading(t, "Login password")];
+    if (missing) return v_flex().w_full().children([...blocks, missing]);
+    const set = read.data.set === true;
+    const busy = this.remoteBusy !== null;
+    const box = (name, label) =>
+      v_flex()
+        .gap(3)
+        .child(div().text_size(TEXT.label).text_color(t.dim).child(label))
+        .child(
+          Input.new(this.pwBox(name, label))
+            .w_full()
+            .h(28)
+            .px(8)
+            .rounded(RADIUS.control)
+            .border_1()
+            .border_color(t.input)
+            .bg(t.background)
+            .text_size(TEXT.body)
+            .text_color(t.foreground),
+        );
+    blocks.push(
+      this.row(t, {
+        title: "Login password",
+        about: set
+          ? "Asked for when you Accept a task and when the web app signs in. Type the current one to change or clear it."
+          : "Not set yet. Set one to Accept tasks here and to sign in on the web.",
+        status: passwordWord(read),
+        below: v_flex()
+          .gap(8)
+          .when(set, (el) => el.child(box("current", "Current password")))
+          .child(box("next", set ? "New password" : "Password"))
+          .child(box("again", "Type it again"))
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(
+                button(t, "password-save", this.remoteBusy === "password" ? "Saving…" : set ? "Change" : "Set", {
+                  disabled: busy,
+                  onClick: () => this.passwordCall("set"),
+                }),
+              )
+              .when(set, (el) =>
+                el.child(button(t, "password-clear", "Clear", { disabled: busy, onClick: () => this.passwordCall("clear") })),
+              )
+              .child(
+                div()
+                  .text_size(TEXT.label)
+                  .text_color(this.refusal?.key === "password" ? colors.red : t.dim)
+                  .child(this.refusal?.key === "password" ? this.refusal.text : (this.passwordSaid ?? "")),
+              ),
+          ),
+      }),
+    );
     return v_flex().w_full().children(blocks);
   }
 

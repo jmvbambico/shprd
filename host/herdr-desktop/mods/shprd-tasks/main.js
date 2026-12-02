@@ -484,6 +484,13 @@ export default class Tasks extends View {
    * status the engine's own pass would give it.
    */
   async verb(task, action, act = null) {
+    // Accept and Override are the person's decision, and the service wants the login
+    // password for them: the dialog is where it is asked (and kept for a while), so a
+    // press here opens it instead of posting a verb the service would refuse.
+    if (action === "task.accept" || action === "task.override") {
+      openAccept({ task: task.id, title: task.title, snapshot: task });
+      return;
+    }
     // A press while the pane has no client looks for the service first (D2).
     if (!(this.client || (await ensureClient(this)))) {
       this.actionError = downNotice();

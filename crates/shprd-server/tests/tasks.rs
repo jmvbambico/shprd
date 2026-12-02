@@ -178,12 +178,26 @@ impl Fixture {
         }
     }
 
-    /// The desktop key this service made in its state directory.
-    fn desktop_key(&self) -> String {
-        fs::read_to_string(self._state.path().join("desktop-key"))
-            .expect("the desktop key file")
-            .trim()
-            .to_string()
+    /// Any route over the token with no password header.
+    async fn act_with_path(&self, path: &str, body: Value, method: &str) -> Reply {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header(header::CONTENT_TYPE, "application/json");
+        if method == "GET" {
+            request = request.header("x-none", "1");
+        }
+        let request = request.body(Body::from(body.to_string())).expect("the request");
+        let response = self.app.router().oneshot(request).await.expect("an answer");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.expect("the body reads").to_bytes();
+        Reply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+        }
     }
 
     /// `POST /api/action`, as a client sends it.
@@ -1726,22 +1740,89 @@ async fn a_hyphenated_id_survives_spawn_and_land() {
     assert!(approved, "the landing names SHP-12");
 }
 
+
 #[tokio::test]
-async fn the_desktop_key_takes_an_accept_over_the_token_with_no_password() {
+async fn accept_and_override_over_the_token_still_need_the_web_password() {
     let fixture = Fixture::new();
-    let accept = json!({"kind": "task.accept", "task": "T9"});
-    // The bearer alone is not enough: that is the agents' door.
-    let bare = fixture.act_with(accept.clone(), &[]).await;
-    assert_eq!(bare.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(bare.json()["code"], "reauth");
-    // A wrong key is the same refusal.
-    let wrong = fixture
-        .act_with(accept.clone(), &[("x-shprd-desktop", "nope".to_string())])
+    for body in [
+        json!({"kind": "task.accept", "task": "T9"}),
+        json!({"kind": "task.override", "task": "T9", "reason": "r"}),
+    ] {
+        let bare = fixture.act_with(body.clone(), &[]).await;
+        assert_eq!(bare.status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(bare.json()["code"], "reauth");
+        let wrong = fixture
+            .act_with(body.clone(), &[("x-shprd-password", "not it".to_string())])
+            .await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    // The right password passes the second factor: the engine answers instead.
+    let right = fixture
+        .act_with(
+            json!({"kind": "task.accept", "task": "T9"}),
+            &[("x-shprd-password", "shprd test password".to_string())],
+        )
         .await;
-    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
-    // The desktop's own key passes the second factor: what answers now is the
-    // engine's, not a request for a password.
-    let key = fixture.desktop_key();
-    let desktop = fixture.act_with(accept, &[("x-shprd-desktop", key)]).await;
-    assert_eq!(desktop.status, StatusCode::NOT_FOUND, "{:?}", desktop.body);
+    assert_eq!(right.status, StatusCode::NOT_FOUND, "{:?}", right.body);
+    // With no password set the bearer alone is refused, whatever it sends.
+    shprd_remote::PasswordStore::new(fixture._state.path())
+        .clear()
+        .expect("clears");
+    let none = fixture
+        .act_with(
+            json!({"kind": "task.accept", "task": "T9"}),
+            &[("x-shprd-password", "shprd test password".to_string())],
+        )
+        .await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
+    let fixture = Fixture::new();
+    let store = shprd_remote::PasswordStore::new(fixture._state.path());
+    store.clear().expect("clears");
+    let state = fixture.act_with_path("/api/password", json!({}), "GET").await;
+    assert_eq!(state.json()["set"], false);
+    // First set needs no current password; the answer never carries it.
+    let set = fixture
+        .act_with_path("/api/password", json!({"password": "first long passphrase"}), "POST")
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{:?}", set.body);
+    assert!(!format!("{:?}", set.body).contains("passphrase"));
+    // A change without, or with a wrong, current password is refused and changes nothing.
+    for current in [None, Some("wrong one")] {
+        let mut body = json!({"password": "second long passphrase"});
+        if let Some(current) = current {
+            body["current"] = json!(current);
+        }
+        let refused = fixture.act_with_path("/api/password", body, "POST").await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST.max(refused.status));
+        assert_ne!(refused.status, StatusCode::OK);
+        assert!(!format!("{:?}", refused.body).contains("passphrase"));
+    }
+    assert!(store.verify_blocking("first long passphrase").expect("verify"));
+    // With the current one it changes; clearing needs it too.
+    let changed = fixture
+        .act_with_path(
+            "/api/password",
+            json!({"password": "second long passphrase", "current": "first long passphrase"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    assert!(store.verify_blocking("second long passphrase").expect("verify"));
+    let no_clear = fixture
+        .act_with_path("/api/password", json!({"clear": true}), "POST")
+        .await;
+    assert_ne!(no_clear.status, StatusCode::OK);
+    let cleared = fixture
+        .act_with_path(
+            "/api/password",
+            json!({"clear": true, "current": "second long passphrase"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert!(!store.is_set().expect("is_set"));
 }

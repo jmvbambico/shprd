@@ -1108,8 +1108,33 @@ export function tunnelView(status, picked = null) {
     why: status.on ? null : (status.why ?? null),
     tailnetUser: status.tailnet_user ?? null,
     needsPassword,
-    note: needsPassword ? "A public tunnel needs a login password first: run `shprd web password set`." : null,
+    note: needsPassword ? "A public tunnel needs a login password first: set one in the Login password row below." : null,
   };
+}
+
+/**
+ * What the Login password row may send, or the one line that says why not.
+ *
+ * `set` is whether a password exists. Setting the first one needs the new one twice;
+ * changing needs the current one too; clearing needs only the current one. The
+ * password goes in the request body to the service and nowhere else.
+ */
+export function passwordRequest({ set, mode, current = "", next = "", again = "" }) {
+  if (mode === "clear") {
+    if (!set) return { error: "No password is set." };
+    if (current === "") return { error: "Type the current password to clear it." };
+    return { body: { clear: true, current } };
+  }
+  if (next === "") return { error: "Type the new password." };
+  if (next !== again) return { error: "The two new passwords are not the same." };
+  if (set && current === "") return { error: "Type the current password to change it." };
+  return { body: set ? { password: next, current } : { password: next } };
+}
+
+/** The Login password row's status word. */
+export function passwordWord(read) {
+  if (!read?.data) return null;
+  return read.data.set === true ? "Set" : "Not set";
 }
 
 /** The signed-in devices, one row each, with this one marked. */
