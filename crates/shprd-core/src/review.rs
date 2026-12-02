@@ -179,6 +179,33 @@ pub fn extract_verdict_json(text: &str) -> Option<String> {
         .rev()
         .find_map(|block| readable(block))
         .or_else(|| readable(text))
+        .or_else(|| last_raw_json(text, readable))
+}
+
+/// The last top-level JSON value in unfenced text that reads as findings: an
+/// object or a non-empty array, tried from each `[` or `{`. A bare `[]` in
+/// prose is not a verdict.
+fn last_raw_json(text: &str, readable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut found = None;
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(['[', '{']) {
+        let start = from + rel;
+        let mut stream =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde::de::IgnoredAny>();
+        if let Some(Ok(_)) = stream.next() {
+            let end = start + stream.byte_offset();
+            let candidate = &text[start..end];
+            if candidate != "[]"
+                && let Some(json) = readable(candidate)
+            {
+                found = Some(json);
+                from = end;
+                continue;
+            }
+        }
+        from = start + 1;
+    }
+    found
 }
 
 /// Whether the text ends inside a fenced block that was never closed, which
