@@ -782,13 +782,18 @@ fn running_count(state: &RunState, facts: &Facts, phases: &BTreeMap<String, Phas
 
 /// Whether one task counts as running.
 ///
+/// A task in `Merging` counts only while an agent is live on it.
+///
 /// A task whose derived phase is `NeedsYou` holds no slot, even while its agent
 /// is still there: an agent that stopped, or went idle without handing in,
 /// is waiting for a person, and counting it would starve the queue behind it.
 fn is_running(id: &str, task: &Task, facts: &Facts, phases: &BTreeMap<String, Phase>) -> bool {
     match phases.get(id) {
         Some(Phase::NeedsYou) => false,
-        Some(Phase::Working | Phase::Merging) => true,
+        Some(Phase::Working) => true,
+        // A task whose pull request waits on CI has no agent working on it, so
+        // it holds no slot; one whose agent is live (a CI fix) still does.
+        Some(Phase::Merging) => facts.is_live(id),
         // A task that is Ready or Done is finished with its agent, whatever pane
         // the host still lists for it: an idle pane of a handed-in task would
         // otherwise hold a start slot until something closed it.
@@ -1642,6 +1647,41 @@ mod tests {
             vec![Step::Start {
                 task: "B".to_string()
             }]
+        );
+    }
+
+    #[test]
+    fn merging_tasks_without_a_live_agent_hold_no_slot() {
+        let state = folded(&run_with(&["A", "B", "C", "D"]));
+        let mut phases = phases(&state);
+        for id in ["A", "B", "C"] {
+            phases.insert(id.to_string(), Phase::Merging);
+        }
+        let cfg = config(MergePolicy::Checks, 3);
+        let run = |facts: &Facts| {
+            plan(&Input {
+                state: &state,
+                phases: &phases,
+                facts,
+                config: &cfg,
+                review: false,
+            })
+        };
+        let steps = run(&Facts::default());
+        assert!(
+            steps.contains(&Step::Start {
+                task: "D".to_string()
+            }),
+            "D starts while A-C wait on CI: {steps:?}"
+        );
+        let mut live = Facts::default();
+        live.live.insert("A".to_string());
+        live.live.insert("B".to_string());
+        live.live.insert("C".to_string());
+        let steps = run(&live);
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Start { .. })),
+            "three live Merging agents fill the cap: {steps:?}"
         );
     }
 
