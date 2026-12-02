@@ -148,6 +148,17 @@ impl Slot {
         let Ok(mut tasks) = self.tasks.lock() else {
             return;
         };
+        // An answer written just before a kill is logged on every start, so its
+        // card closes instead of waiting to expire.
+        {
+            let root = self.root.clone();
+            let hub = self.state.hub.clone();
+            tokio::task::spawn_blocking(move || {
+                if crate::actions::reconcile_answers(&root) > 0 {
+                    hub.poke();
+                }
+            });
+        }
         if tasks.is_empty() {
             tasks.push(tokio::spawn(crate::service::watch_log(
                 self.root.clone(),
@@ -178,10 +189,18 @@ impl Slot {
         if self.preparing.swap(true, Ordering::SeqCst) {
             return;
         }
+        // The flag is cleared by a guard, so a step that panics does not leave
+        // the repository never prepared again.
+        struct Clear(Arc<AtomicBool>);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         let flag = Arc::clone(&self.preparing);
         let run = move || {
+            let _clear = Clear(flag);
             step();
-            flag.store(false, Ordering::SeqCst);
         };
         if wait {
             run();
@@ -581,6 +600,17 @@ impl Registry {
         }
     }
 
+    /// Tells every long poll and socket the service is stopping, so they end
+    /// and the graceful shutdown does not wait for their full timeouts.
+    pub(crate) fn close_polls(&self) {
+        self.base.hub.close();
+        if let Ok(slots) = self.slots.read() {
+            for slot in slots.values() {
+                slot.state.hub.close();
+            }
+        }
+    }
+
     /// Stops every slot, and waits for the passes in flight to finish.
     pub(crate) async fn stop_all(&self) {
         let slots: Vec<Arc<Slot>> = self
@@ -748,11 +778,11 @@ struct FoldFailure {
 /// for an empty set.
 async fn health_repos(
     State(registry): State<Arc<Registry>>,
-    Extension(auth::Peer(peer)): Extension<auth::Peer>,
+    Extension(peer): Extension<auth::Peer>,
     Query(params): Query<HashMap<String, String>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiReject> {
-    if !auth::is_local_caller(peer, &headers) {
+    if !auth::is_local_caller(peer.address, &headers) {
         return Err(ApiReject::not_found("not found"));
     }
     let counted = registry.counted();
@@ -760,12 +790,21 @@ async fn health_repos(
         .into_iter()
         .map(|(repo, state)| (repo.id, state.repo))
         .collect();
+    // A page in a browser is not the self-update: it can send this request
+    // cross-origin (the response is unreadable, but the fold still runs), so a
+    // request that came from a page is refused whatever it names.
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return Err(ApiReject::not_found("not found"));
+    }
     if let Some(folder) = params.get("folder").map(PathBuf::from) {
         let canon =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let known = canon(&folder);
         let named = targets.iter().any(|(_, root)| canon(root) == known);
-        if !named && folder.is_dir() {
+        // A folder that is not a repository has no log to fold, and folding one
+        // anyway is a lever to make the service read and parse arbitrary
+        // directories: only a folder that holds shprd's own state counts.
+        if !named && folder.is_dir() && folder.join(".shprd").is_dir() {
             targets.push((folder.display().to_string(), folder));
         }
     }

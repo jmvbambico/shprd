@@ -226,6 +226,7 @@ pub fn readings(
             last = last.max(now_ms);
         }
         let mut one = reading(&space, task, row, signal, last);
+        one.live = live.contains(id);
         one.stop_confirmed = signal.stopped || exit_recorded(events, id);
         snapshot.insert(id.clone(), one);
     }
@@ -274,6 +275,7 @@ fn reading(
         last_activity_ms,
         attempt: task.latest_attempt().map(|attempt| attempt.n),
         stop_confirmed: false,
+        live: false,
     }
 }
 
@@ -543,6 +545,7 @@ mod tests {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         }
     }
 
@@ -712,7 +715,9 @@ mod tests {
                     task: String::from("A"),
                     attempt: 1,
                     from_agent: String::from("claude"),
+                    from_model: None,
                     to_agent: String::from("pi"),
+                    to_model: None,
                     cut: String::from("cut-1"),
                     class: ProviderClass::Quota,
                     reason: String::from("out of allowance"),
@@ -759,6 +764,7 @@ mod tests {
         let live = BTreeSet::from([String::from("A")]);
         let snapshot = readings(&state, space, &rows, &events, &live, now);
         assert_eq!(snapshot["A"].last_activity_ms, now);
+        assert!(snapshot["A"].live);
         assert_eq!(shprd_views::news::stall_of(&snapshot["A"], now), None);
         assert_eq!(space_of(&state, space), "shprd");
         assert_eq!(task.title, "task A");
@@ -766,6 +772,7 @@ mod tests {
         // With no agent on it, the quiet rule still applies.
         let snapshot = readings(&state, space, &rows, &events, &BTreeSet::new(), now);
         assert_eq!(snapshot["A"].last_activity_ms, NOW + 2_000);
+        assert!(!snapshot["A"].live);
         assert!(
             shprd_views::news::stall_of(&snapshot["A"], now).is_some(),
             "a working task with nothing at all happening has stalled"

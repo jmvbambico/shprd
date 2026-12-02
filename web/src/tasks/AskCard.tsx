@@ -8,10 +8,10 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { ApiClient } from "../api/client";
-import { answerBody, footer, type Card } from "./asks";
+import { answerBody, footer, type Card, type CardButton } from "./asks";
 import { reason } from "./useBoard";
 
 /** A question, permission or plan card (or an escalation) in the timeline. */
@@ -41,13 +41,48 @@ export function AskCard({
       await onAnswered();
     } catch (error) {
       setRefusal(reason(error));
+      // A refused answer (already answered, expired) leaves a dead card: read the asks again.
+      try {
+        await onAnswered();
+      } catch {
+        // The refusal stays on the card.
+      }
     }
     setBusy(false);
   }
 
-  const note = footer(card);
+  async function act(button: CardButton) {
+    if (button.payload === null || busy) {
+      return;
+    }
+    if (button.confirm && !window.confirm(`${button.label.replace(/\u2026$/, "")}? This cannot be undone.`)) {
+      return;
+    }
+    setBusy(true);
+    setRefusal(null);
+    try {
+      await client.action(button.payload);
+      await onAnswered();
+    } catch (error) {
+      setRefusal(reason(error));
+    }
+    setBusy(false);
+  }
+
+  // Expiry is time, not data: tick so "5m left" counts down and an expired
+  // card stops offering answers without waiting for the next change.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (card.expires === null) {
+      return undefined;
+    }
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [card.expires]);
+  const expired = card.expires !== null && card.expires <= now;
+  const note = footer(card, now);
   return (
-    <article className="ask-card" data-from={card.from} data-refused={refusal !== null} aria-label={card.title}>
+    <article className="ask-card" data-from={card.from} data-refused={refusal !== null} data-expired={expired} aria-label={card.title}>
       <header className="ask-card-head">
         <span className="ask-card-kind">{card.title}</span>
         <span className="grow" />
@@ -62,7 +97,7 @@ export function AskCard({
               key={option.answer}
               type="button"
               className="plain-button"
-              disabled={busy}
+              disabled={busy || expired}
               onClick={() => void answer(option.answer)}
             >
               {option.label}
@@ -95,10 +130,27 @@ export function AskCard({
             </button>
           </form>
         ) : (
-          <button type="button" className="plain-button" disabled={busy} onClick={() => setTyping(true)}>
+          <button type="button" className="plain-button" disabled={busy || expired} onClick={() => setTyping(true)}>
             Type an answer
           </button>
         )
+      ) : null}
+      {card.buttons.some((button) => button.payload !== null) ? (
+        <div className="ask-card-options">
+          {card.buttons.map((button) =>
+            button.payload === null ? null : (
+              <button
+                key={button.id}
+                type="button"
+                className="plain-button"
+                disabled={busy}
+                onClick={() => void act(button)}
+              >
+                {button.label}
+              </button>
+            ),
+          )}
+        </div>
       ) : null}
       {refusal !== null ? (
         <p className="accept-error" role="alert">

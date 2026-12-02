@@ -111,6 +111,9 @@ pub struct RunState {
     pub notified_up_to_seq: Option<u64>,
     /// Sequence number of the last applied event, 0 before the first.
     pub last_seq: u64,
+    /// Events of a kind this build does not know, as `(seq, kind)`: a newer
+    /// build wrote them, and the fold skipped them. A reader warns about them.
+    pub skipped: Vec<(u64, String)>,
 }
 
 /// What the log knows about one pull request: the run's, or a task's own.
@@ -199,15 +202,26 @@ pub const CLOSED_OVERRIDDEN: &str = "overridden";
 pub const CLOSED_RETRIED: &str = "retried";
 
 impl RunState {
+    /// The unanswered asks of `task`.
+    ///
+    /// The asks are keyed by task first, so this is a range of the map rather
+    /// than a walk of every ask the run ever raised: the fold calls it on
+    /// every report, verdict, landing and override.
+    fn open_asks_mut<'a>(&'a mut self, task: &'a str) -> impl Iterator<Item = &'a mut AskRecord> {
+        self.asks
+            .range_mut((task.to_string(), String::new())..)
+            .take_while(move |((owner, _), _)| owner == task)
+            .map(|(_, record)| record)
+            .filter(|record| record.answer.is_none())
+    }
+
     /// Closes every open ask and escalation of `task`, recording `reason`.
     fn close_task_cards(&mut self, task: &str, reason: &str, seq: u64) {
-        for record in self.asks.values_mut() {
-            if record.task == task && record.answer.is_none() {
-                record.answer = Some(AskAnswerRecord {
-                    text: reason.to_string(),
-                    seq,
-                });
-            }
+        for record in self.open_asks_mut(task) {
+            record.answer = Some(AskAnswerRecord {
+                text: reason.to_string(),
+                seq,
+            });
         }
         for escalation in &self.escalations {
             if escalation.task.as_deref() == Some(task)
@@ -222,11 +236,9 @@ impl RunState {
     /// Closes the open out-of-rounds and stuck-review asks of `task`: the
     /// situation they ask about was answered another way.
     fn close_review_asks(&mut self, task: &str, reason: &str, seq: u64) {
-        for record in self.asks.values_mut() {
-            if record.task == task
-                && record.answer.is_none()
-                && (record.id.starts_with(crate::gate::ROUNDS_SPENT_ASK_PREFIX)
-                    || record.id.starts_with(crate::review::STUCK_ASK_PREFIX))
+        for record in self.open_asks_mut(task) {
+            if record.id.starts_with(crate::gate::ROUNDS_SPENT_ASK_PREFIX)
+                || record.id.starts_with(crate::review::STUCK_ASK_PREFIX)
             {
                 record.answer = Some(AskAnswerRecord {
                     text: reason.to_string(),
@@ -356,8 +368,12 @@ pub struct FallbackRecord {
     pub action: FallbackAction,
     /// The program the action was about.
     pub agent: AgentId,
+    /// The model that program ran, for a backup that recorded it.
+    pub model: Option<String>,
     /// The program that took over, for a backup.
     pub to_agent: Option<AgentId>,
+    /// The model of the line that took over, for a backup that named one.
+    pub to_model: Option<String>,
     /// The cut the action answers.
     pub cut: String,
     /// What kind of provider trouble it was.
@@ -459,6 +475,11 @@ pub struct ReviewRequest {
     /// Why this reviewer and not the first choice, when the engine moved the
     /// review on (out of quota); shown on the task's card.
     pub note: Option<String>,
+    /// The commit the reviewer's diff ended at (the request's own `head`), or,
+    /// for a request recorded before that was kept, the commit the hand-in
+    /// named. [`crate::rules::may_land`] compares it with the commit a landing
+    /// would push.
+    pub head: Option<String>,
     /// The `seq` of the event that recorded this request.
     ///
     /// A restart records a second request for the same attempt, so the two are
@@ -523,6 +544,10 @@ pub struct OverrideRecord {
     pub rule: String,
     /// Why it was overridden.
     pub reason: String,
+    /// The attempt whose failure it accepts, when it answered a card naming one.
+    pub attempt: Option<u32>,
+    /// The failed gate it accepts, when known.
+    pub gate: Option<String>,
     /// Sequence number of the event that recorded it.
     pub seq: u64,
 }
@@ -576,6 +601,8 @@ pub struct Escalation {
     /// An agent's escalation is its opinion at the time; the engine's cards are facts. A
     /// later review that passes outranks the opinion (see `shprd_views::cards`).
     pub by_agent: bool,
+    /// When the event was recorded, in milliseconds since the epoch.
+    pub at_ms: u64,
 }
 
 impl Task {
@@ -737,12 +764,10 @@ impl RunState {
                 // A hand-in the engine took answers the cards its refused
                 // attempts left open.
                 let seq = event.seq;
-                for record in self.asks.values_mut() {
-                    if record.task == *task
-                        && record.answer.is_none()
-                        && record
-                            .id
-                            .starts_with(crate::gate::HAND_IN_REFUSED_ASK_PREFIX)
+                for record in self.open_asks_mut(task) {
+                    if record
+                        .id
+                        .starts_with(crate::gate::HAND_IN_REFUSED_ASK_PREFIX)
                     {
                         record.answer = Some(AskAnswerRecord {
                             text: String::from("handed in"),
@@ -844,11 +869,8 @@ impl RunState {
                 if gate == crate::gate::REVIEW_GATE {
                     // A verdict answers the card a review that ran long put up.
                     let seq = event.seq;
-                    for record in self.asks.values_mut() {
-                        if record.task == *task
-                            && record.answer.is_none()
-                            && record.id.starts_with(crate::review::STUCK_ASK_PREFIX)
-                        {
+                    for record in self.open_asks_mut(task) {
+                        if record.id.starts_with(crate::review::STUCK_ASK_PREFIX) {
                             record.answer = Some(AskAnswerRecord {
                                 text: String::from("reviewed"),
                                 seq,
@@ -885,19 +907,57 @@ impl RunState {
                 reviewer,
                 degraded,
                 note,
+                head,
                 ..
             } => {
                 // A review dispatch never moves the task on: it stays Reported
-                // until the review gate records its verdict.
+                // until the review gate records its verdict. One that follows a
+                // passing verdict (the branch moved after it) takes the task
+                // back to Reported with that verdict set aside; the log keeps it.
                 if let Some(entry) = self.tasks.get_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
+                    if entry.status == TaskStatus::Passed {
+                        entry.status = TaskStatus::Reported;
+                        current
+                            .gates
+                            .retain(|gate| gate.gate != crate::gate::REVIEW_GATE);
+                    }
+                    // The commit the reviewer's diff ended at. A request
+                    // recorded before that was kept reviewed the branch as it
+                    // was handed in, so the hand-in's commit stands for it; it
+                    // is still compared with the live tip before anything lands.
+                    let head = head.clone().or_else(|| {
+                        current
+                            .report
+                            .as_ref()
+                            .and_then(|report| report.commit.clone())
+                    });
                     current.reviews.push(ReviewRequest {
                         reviewer: reviewer.clone(),
                         degraded: *degraded,
                         note: note.clone(),
+                        head,
                         seq: event.seq,
                     });
+                }
+            }
+            EventKind::ReviewRepinned {
+                task,
+                attempt,
+                head,
+                ..
+            } => {
+                // The review stands for the new head: the newest request now
+                // says it, so what may land is judged at that commit.
+                if let Some(entry) = self.tasks.get_mut(task)
+                    && let Some(current) = entry
+                        .attempts
+                        .iter_mut()
+                        .find(|current| current.n == *attempt)
+                    && let Some(request) = current.reviews.last_mut()
+                {
+                    request.head = Some(head.clone());
                 }
             }
             EventKind::Integrated { task, .. } => {
@@ -937,7 +997,7 @@ impl RunState {
                     }
                 }
             }
-            EventKind::ReviewSkipped { task, attempt } => {
+            EventKind::ReviewSkipped { task, attempt, .. } => {
                 // Review is off: the hand-in's own passing checks are all the
                 // verdict there is. The rules admit it only for a Reported task
                 // with no review request.
@@ -1023,6 +1083,8 @@ impl RunState {
                         action: FallbackAction::Nudged,
                         agent: agent.clone(),
                         to_agent: None,
+                        model: None,
+                        to_model: None,
                         cut: cut.clone(),
                         class: *class,
                         reason: reason.clone(),
@@ -1036,7 +1098,9 @@ impl RunState {
             EventKind::Backup {
                 task,
                 from_agent,
+                from_model,
                 to_agent,
+                to_model,
                 cut,
                 class,
                 reason,
@@ -1047,7 +1111,9 @@ impl RunState {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::Backup,
                         agent: from_agent.clone(),
+                        model: from_model.clone(),
                         to_agent: Some(to_agent.clone()),
+                        to_model: to_model.clone(),
                         cut: cut.clone(),
                         class: *class,
                         reason: reason.clone(),
@@ -1072,6 +1138,8 @@ impl RunState {
                         action: FallbackAction::GaveUp,
                         agent: agent.clone(),
                         to_agent: None,
+                        model: None,
+                        to_model: None,
                         cut: cut.clone(),
                         class: *class,
                         reason: reason.clone(),
@@ -1093,6 +1161,7 @@ impl RunState {
                     default_action: default_action.clone(),
                     seq: event.seq,
                     by_agent: matches!(event.actor, Actor::Agent { .. }),
+                    at_ms: event.at_ms,
                 });
             }
             EventKind::NeedDismissed { need } => {
@@ -1101,12 +1170,20 @@ impl RunState {
                     self.retired_needs.insert(*need);
                 }
             }
-            EventKind::Override { task, rule, reason } => {
+            EventKind::Override {
+                task,
+                rule,
+                reason,
+                attempt,
+                gate,
+            } => {
                 // An override with an empty task is run-wide: it belongs to the
                 // run, not to any one task.
                 let record = OverrideRecord {
                     rule: rule.clone(),
                     reason: reason.clone(),
+                    attempt: *attempt,
+                    gate: gate.clone(),
                     seq: event.seq,
                 };
                 if task.is_empty() {
@@ -1124,6 +1201,12 @@ impl RunState {
             } => {
                 let key = (*kind, name.clone());
                 match action {
+                    // A repeat of a live resource's creation keeps the record
+                    // it has, first sequence included.
+                    ResourceAction::Created
+                        if self.resources.get(&key).is_some_and(|record| {
+                            record.status == ResourceStatus::Live && record.task == *task
+                        }) => {}
                     ResourceAction::Created => {
                         self.resources.insert(
                             key,
@@ -1203,6 +1286,19 @@ impl RunState {
                         approved_head,
                         merged: false,
                     });
+                }
+            }
+            EventKind::TaskPrClosed { task, number } => {
+                // A closed pull request is no pull request for the task; an
+                // approval stays on the task (it names a commit, not a pull
+                // request) and is honoured only at that commit.
+                if let Some(entry) = self.tasks.get_mut(task)
+                    && entry
+                        .pr
+                        .as_ref()
+                        .is_some_and(|pr| pr.number == *number && !pr.merged)
+                {
+                    entry.pr = None;
                 }
             }
             EventKind::TaskApproved {
@@ -1294,6 +1390,9 @@ impl RunState {
                 self.finished = true;
                 self.abandoned = abandoned.clone();
             }
+            EventKind::Unknown { name } => {
+                self.skipped.push((event.seq, name.clone()));
+            }
         }
     }
 }
@@ -1376,6 +1475,8 @@ mod tests {
                     task: task.to_string(),
                     rule: rule.to_string(),
                     reason: "shipping anyway".to_string(),
+                    attempt: None,
+                    gate: None,
                 },
             ),
         ]
@@ -1546,7 +1647,9 @@ mod tests {
                     task: "a".to_string(),
                     attempt: 1,
                     from_agent: "claude".to_string(),
+                    from_model: None,
                     to_agent: "codex".to_string(),
+                    to_model: None,
                     cut: "cut-2".to_string(),
                     class: ProviderClass::Quota,
                     reason: "Out of allowance".to_string(),
@@ -1592,7 +1695,9 @@ mod tests {
                     task: "a".to_string(),
                     attempt: 1,
                     from_agent: from.to_string(),
+                    from_model: None,
                     to_agent: to.to_string(),
+                    to_model: None,
                     cut: "cut-2".to_string(),
                     class: ProviderClass::Quota,
                     reason: "Out of allowance".to_string(),
@@ -1994,6 +2099,34 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_task_pull_request_is_no_longer_read_as_open() {
+        let opened = ev(
+            3,
+            EventKind::TaskPrOpened {
+                task: "a".to_string(),
+                number: 12,
+                url: "https://example.invalid/pull/12".to_string(),
+                head: "shprd/r1/a".to_string(),
+            },
+        );
+        let closed = |seq, number| {
+            ev(
+                seq,
+                EventKind::TaskPrClosed {
+                    task: "a".to_string(),
+                    number,
+                },
+            )
+        };
+        // Closing another number leaves this one as it was.
+        let state =
+            fold_extra(vec![opened.clone(), closed(4, 99)]).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["a"].pr.as_ref().map(|pr| pr.number), Some(12));
+        let state = fold_extra(vec![opened, closed(4, 12)]).unwrap_or_else(|err| panic!("{err}"));
+        assert!(state.tasks["a"].pr.is_none());
+    }
+
+    #[test]
     fn a_task_pull_request_and_its_outcome_fold_onto_the_task() {
         let state = match fold_extra(vec![
             ev(
@@ -2173,6 +2306,8 @@ mod tests {
                     task: "a".to_string(),
                     rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                     reason: "fine".to_string(),
+                    attempt: None,
+                    gate: None,
                 },
             ),
         ])

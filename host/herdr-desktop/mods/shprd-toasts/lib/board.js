@@ -18,7 +18,7 @@
 // Shared: the source is `mods/lib/board.js`; `bin/sync-shared` copies it into
 // every mod folder as `lib/board.js`. Edit the source, never a copy.
 
-import { NEED, STATUS, STATUS_ORDER, statusColor, status as statusOf } from "./tokens.js";
+import { NEED, STATUS, STATUS_ORDER, isDropped, isOver, statusColor, status as statusOf } from "./tokens.js";
 
 /** How many characters a row's second line may hold (Shepherdr `LINE_MAX`). */
 export const LINE_MAX = 40;
@@ -82,9 +82,27 @@ export function handedInLine(task) {
   return (latest?.reviews ?? []).length > 0 && !reviewed ? "In review" : "Running its gates";
 }
 
-/** Whether a task still wants drawing: a dropped task is history, not work. */
+export { isDropped, isOver };
+
+/**
+ * Whether a task still wants drawing: a dropped task is history, not work. A
+ * finished (`integrated`) task is over but still drawn, in the Done group, so
+ * this is `isOver`'s narrower half and shares its words through `isDropped`.
+ */
 export function isLive(task) {
-  return task?.status !== "dropped";
+  return !isDropped(task);
+}
+
+/**
+ * The word on a task's review button, on its row and in its thread head alike:
+ * "Accept" when the task waits on the person, else "Review".
+ */
+export function rowVerb(task) {
+  // The service decides it once (`row_action`); an older service sent none, so read its fields as that one did.
+  if (task?.row_action === "accept") return "Accept";
+  if (task?.row_action === "review") return "Review";
+  const word = task?.derived?.status;
+  return word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
 }
 
 /**
@@ -128,6 +146,11 @@ export function integrationUrl(row) {
   return row?.synthetic === "integration_pr" && typeof row.url === "string" && row.url.startsWith("http") ? row.url : null;
 }
 
+/** How many of the state's needs name no task and are the person's (`for_you` absent counts as theirs). */
+export function runWideNeeds(state) {
+  return (state?.needs ?? []).filter((need) => !need?.task && need?.for_you !== false && need?.kind !== "notice").length;
+}
+
 /** The counts a badge or the status bar shows, over the live tasks. */
 export function counts(state, now = Date.now()) {
   const tally = { needs: 0, ready: 0, working: 0, done: 0, total: 0, open_asks: 0 };
@@ -146,6 +169,8 @@ export function counts(state, now = Date.now()) {
   }
   // The integration pull request is the person's too.
   if (state?.integration_pr) tally.needs += 1;
+  // A need with no task (a run-wide escalation) is the person's too, unless the coordinator settles it.
+  tally.needs += runWideNeeds(state);
   tally.open_asks = (state?.asks ?? []).length;
   return tally;
 }
@@ -657,7 +682,7 @@ export function extraActions(task, state = null) {
   if (!task?.accepted_failure && /gate/i.test(blocked)) extra.push({ ...CARD_ACTS.override });
   if (/behind|out of date|sync/i.test(String(task?.derived?.reason ?? ""))) extra.push({ ...CARD_ACTS.sync });
   // Readmit: one per agent of this task's attempts that the run marks dry.
-  const dry = new Set((state?.agents ?? []).filter((agent) => agent?.dry).map((agent) => agent.id));
+  const dry = drySet(state);
   const seen = new Set();
   for (const attempt of task?.attempts ?? []) {
     const id = attempt?.agent;
@@ -666,6 +691,18 @@ export function extraActions(task, state = null) {
     extra.push({ ...CARD_ACTS.readmit, id: `readmit-${id}`, label: `Readmit ${id}`, agent: id });
   }
   return extra;
+}
+
+/** The agents a board marks dry, worked out once per board rather than once per row (D19). */
+const DRY = new WeakMap();
+function drySet(state) {
+  if (!state || typeof state !== "object") return new Set();
+  let dry = DRY.get(state);
+  if (!dry) {
+    dry = new Set((state.agents ?? []).filter((agent) => agent?.dry).map((agent) => agent.id));
+    DRY.set(state, dry);
+  }
+  return dry;
 }
 
 /** A needs-you row's acts from its newest decision card, or null to use the default. */
@@ -719,7 +756,7 @@ export function rowActions(task, state = null) {
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
     // A task that waits on the person's approval reads Accept: the button opens the same
     // accept card, which is where Accept lands it. Other ready rows keep Review.
-    const label = word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
+    const label = rowVerb(task);
     return [{ id: "review", label, action: null }, ...(word === "needs_you" ? drop : [])];
   }
   if (handedIn) return [];

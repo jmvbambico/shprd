@@ -15,14 +15,13 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { knownAgents, nextCommand, run, setShared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { agentRows, herdrSpaceOf } from "./lib/tree.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
+import { writePick } from "./lib/picks.js";
 
-/** How often the pane reads the board when the change file says nothing. */
-const FLOOR_MS = 5000;
 
 export default class Agents extends View {
   init(_props, cx) {
@@ -31,7 +30,6 @@ export default class Agents extends View {
     adoptCache(this);
     this.failure = null;
     this.client = null;
-    this.watching = false;
     this.grouped = this.load("grouped", false) === true;
     this.picked = null;
     // Harness icons by id, from Herdr's known agents plus shprd's own (Kilo).
@@ -45,7 +43,9 @@ export default class Agents extends View {
       }
     });
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
+    // only when the reader's token names a board it does not hold, and on its own slow floor.
+    followFeed(this, cx);
     watchSwitch(this, cx);
     // Commands, for a key, the palette or a script: `grouped` flips the toggle and
     // `open:<agent id>` does what a click on that row does.
@@ -73,34 +73,24 @@ export default class Agents extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        forgetAll(this);
-        this.failure = downNotice();
+        if (!onNoService(this)) {
+          forgetAll(this);
+          this.failure = downNotice();
+        }
         cx.notify();
         return;
       }
       this.client = next.client;
-      this.follow();
-      remember(this, this.client, await this.client.state());
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.failure = null;
+      // A 304 is the board this pane already draws: no repaint (D19).
+      if (!changed && quiet) return;
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      onReadError(this, err);
     }
     cx.notify();
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   /** One remembered value, or `fallback` when storage is missing. */
@@ -140,7 +130,15 @@ export default class Agents extends View {
       const task = (this.state?.tasks ?? []).find((entry) => entry.id === row.task);
       openTaskChat({ task: row.task, herdr: herdrSpaceOf(this.state, row.space ?? task?.space, spaces()) }, { card: row.state === "needs_you" });
     } else if (row.space) {
-      setShared("spaces.picked", row.space);
+      // A coordinator's row: show the space and select the coordinator's tab, or
+      // the click does nothing visible — the space may already be shown, and a
+      // picked space with no tab selected shows whatever was selected before
+      // (D13).
+      writePick(row.space);
+      const found = (spaces() ?? []).find((entry) => entry?.id === row.space);
+      // The tab shprd made for a space's coordinator names it (`shprd-coordinator-<space>`).
+      const tab = (found?.tabs ?? []).find((entry) => /(^|\/)shprd-coordinator(-|$)/.test(String(entry?.id ?? "")));
+      if (tab) run("tab.select", { id: tab.id });
     }
     this.cx.notify();
   }
@@ -150,12 +148,15 @@ export default class Agents extends View {
     const t = theme();
     const colors = tone(t);
     const rows = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;
-    const body =
-      rows === null
+    const held = this.holding ? [note(t, this.holding)] : [];
+    const body = [
+      ...held,
+      ...(rows === null
         ? [note(t, this.failure ?? (this.state === null ? "Loading…" : "No run yet."))]
         : rows.length === 0
           ? [note(t, "No agents running.")]
-          : rows.map((row) => (row.kind === "head" ? this.head(t, row) : this.row(t, colors, row)));
+          : rows.map((row) => (row.kind === "head" ? this.head(t, row) : this.row(t, colors, row)))),
+    ];
     return v_flex()
       .size_full()
       .min_h(0)

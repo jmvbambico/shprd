@@ -333,14 +333,50 @@ pub fn lock_path(home: &Path, repo_name: &str, run: &str) -> PathBuf {
         .join(format!("{repo_name}-{run}-int.lock"))
 }
 
-/// Takes the run's integration lock, blocking until it is free.
+/// The folder a repository's locks live in, keyed on the repository's real path.
+///
+/// A lock is keyed on the repository's name and the run, and one service serves
+/// several repositories: two of them can share a name and a run id, and their
+/// verbs would then wait on one another over two different worktrees. The key
+/// is the same one a brief and a review packet carry ([`crate::worktree::Layout::repo_key`]).
+#[must_use]
+pub fn locks_dir(layout: &crate::worktree::Layout) -> PathBuf {
+    let home = layout
+        .root
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| layout.root.clone());
+    match layout.repo_key() {
+        Some(key) => home.join("locks").join(key),
+        None => home.join("locks"),
+    }
+}
+
+/// [`lock_path`] for a layout whose repository is known.
+#[must_use]
+pub fn lock_path_for(layout: &crate::worktree::Layout, repo_name: &str, run: &str) -> PathBuf {
+    locks_dir(layout).join(format!("{repo_name}-{run}-int.lock"))
+}
+
+/// [`land_lock_path`] for a layout whose repository is known.
+#[must_use]
+pub fn land_lock_path_for(
+    layout: &crate::worktree::Layout,
+    repo_name: &str,
+    task: &str,
+) -> PathBuf {
+    locks_dir(layout).join(format!("{repo_name}-{task}-land.lock"))
+}
+
+/// Takes the run's integration lock, waiting up to [`LOCK_WAIT`] for it.
 ///
 /// # Errors
 ///
-/// Fails when the lock file cannot be opened or locked.
+/// Fails when the lock file cannot be opened or locked, or when the lock is
+/// still held after the wait ([`std::io::ErrorKind::TimedOut`]).
 pub fn lock_run(home: &Path, repo_name: &str, run: &str) -> std::io::Result<RunLock> {
     let file = open_lock(lock_path(home, repo_name, run))?;
-    file.lock()?;
+    lock_within(&file, LOCK_WAIT)?;
     Ok(RunLock { _file: file })
 }
 
@@ -376,7 +412,7 @@ pub fn land_lock_path(home: &Path, repo_name: &str, task: &str) -> PathBuf {
         .join(format!("{repo_name}-{task}-land.lock"))
 }
 
-/// Takes the task's land lock, blocking until it is free.
+/// Takes the task's land lock, waiting up to [`LOCK_WAIT`] for it.
 ///
 /// Whoever holds it is the only one pushing the task's branch, opening or
 /// merging its pull request and recording the landing. A second lander waits,
@@ -385,11 +421,55 @@ pub fn land_lock_path(home: &Path, repo_name: &str, task: &str) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Fails when the lock file cannot be opened or locked.
+/// Fails when the lock file cannot be opened or locked, or when it is still
+/// held after the wait ([`std::io::ErrorKind::TimedOut`]).
 pub fn lock_land(home: &Path, repo_name: &str, task: &str) -> std::io::Result<RunLock> {
     let file = open_lock(land_lock_path(home, repo_name, task))?;
-    file.lock()?;
+    lock_within(&file, LOCK_WAIT)?;
     Ok(RunLock { _file: file })
+}
+
+/// [`lock_land`] for a layout whose repository is known: the lock's folder
+/// carries the repository key, so two repositories never wait on one another.
+pub fn lock_land_in(
+    layout: &crate::worktree::Layout,
+    repo_name: &str,
+    task: &str,
+) -> std::io::Result<RunLock> {
+    let file = open_lock(land_lock_path_for(layout, repo_name, task))?;
+    lock_within(&file, LOCK_WAIT)?;
+    Ok(RunLock { _file: file })
+}
+
+/// How long a verb waits for a lock another process holds before it gives up.
+///
+/// A holder that hangs (a git or gh call, now bounded) would otherwise freeze
+/// every waiter with no message.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Takes an exclusive advisory lock on `file`, polling until `wait` has passed.
+///
+/// # Errors
+///
+/// Fails with [`std::io::ErrorKind::TimedOut`] when the lock is still held
+/// after `wait`, or with the locking error.
+pub fn lock_within(file: &File, wait: std::time::Duration) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for a lock another process holds",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 /// Opens (making its folder and the file itself) the lock `path` names.
@@ -507,6 +587,28 @@ pub fn realign_outcome(repo: &Path, branch: &str, authed: impl Fn(&str) -> bool)
     if !only_here.is_empty() {
         return Realign::Kept(only_here);
     }
+    // `git cherry` skips merge commits (they have no patch id), so a local merge
+    // whose conflict resolution exists nowhere else is invisible to it. Any
+    // merge commit the remote lacks is such a resolution, and the ref is kept.
+    let merges = git
+        .run(&["rev-list", "--merges", &format!("{tracking}..{local}")])
+        .unwrap_or_default();
+    let only_here: Vec<String> = merges
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|sha| {
+            let subject = git
+                .run(&["log", "-1", "--format=%s", sha])
+                .unwrap_or_default();
+            format!("{} {}", &sha[..sha.len().min(7)], subject.trim())
+        })
+        .collect();
+    if !only_here.is_empty() {
+        return Realign::Kept(only_here);
+    }
+    // A branch checked out in a worktree must not be moved: that would change
+    // that worktree's files under it.
     let held = git
         .run(&["worktree", "list", "--porcelain"])
         .is_ok_and(|list| list.lines().any(|line| line == format!("branch {local}")));
@@ -566,7 +668,7 @@ pub fn integrate(
             path: int.path.clone(),
         });
     }
-    let tip = git.rev_parse(&task.branch)?;
+    let tip = git.rev_parse_branch(&task.branch)?;
     let expected = commits_between(&git, &task.base_sha, &tip)?;
     if expected.is_empty() {
         return Err(IntegrateError::NothingToIntegrate {
@@ -702,6 +804,10 @@ mod land_lock_tests {
             ));
             drop(second);
         });
-        assert!(held.try_lock().is_ok());
+        // A child another test forks in this process holds a copy of the lock's
+        // descriptor (flock belongs to the open file description) until it
+        // execs, so the release can lag a few milliseconds: poll, as a real
+        // lander does, rather than assert on one instant.
+        lock_within(&held, std::time::Duration::from_secs(10)).expect("the lock is free again");
     }
 }

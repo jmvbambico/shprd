@@ -76,6 +76,23 @@ pub fn failed_review_rounds(task: &Task) -> u32 {
     u32::try_from(rounds).unwrap_or(u32::MAX)
 }
 
+/// How many attempts ended on a failed landing: a failed `integrate` or `ci`
+/// gate. An attempt counts once, however many such gates it recorded.
+pub fn failed_landing_rounds(task: &Task) -> u32 {
+    let rounds = task
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            attempt.gates.iter().any(|gate| {
+                !gate.passed
+                    && (gate.gate == crate::rules::LANDING_CONFLICT_GATE
+                        || gate.gate == crate::rules::CI_FAILED_GATE)
+            })
+        })
+        .count();
+    u32::try_from(rounds).unwrap_or(u32::MAX)
+}
+
 /// The newest review gate `task`'s newest attempt recorded, when it failed.
 ///
 /// A review that passed is not a failure the run has to answer, and an attempt
@@ -255,7 +272,13 @@ pub fn rounds_spent_body(task: &Task, attempt: u32, rounds: u32) -> String {
 
 /// The findings a card repeats, as one phrase, taken from the newest failure.
 fn findings_line(task: &Task) -> String {
-    latest_failed_review(task)
+    // A spent allowance may be landing send-backs: the newest failed gate of
+    // the newest attempt is what the card repeats, review or landing.
+    let newest_failed = latest_failed_review(task).or_else(|| {
+        task.latest_attempt()
+            .and_then(|attempt| attempt.gates.iter().rev().find(|gate| !gate.passed))
+    });
+    newest_failed
         .map(|gate| {
             gate.findings
                 .iter()
@@ -423,10 +446,24 @@ pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<Eve
     let choice = answer.trim();
     let lower = choice.to_ascii_lowercase();
     if lower.starts_with("take") && !stuck {
+        // The card names the attempt it was raised for: the answer accepts that
+        // attempt's failed gate, and no later attempt's.
+        let attempt = ask
+            .strip_prefix(ROUNDS_SPENT_ASK_PREFIX)
+            .and_then(|n| n.parse::<u32>().ok());
+        let gate = attempt.and_then(|n| {
+            task.attempts
+                .iter()
+                .find(|found| found.n == n)
+                .and_then(|found| found.gates.iter().rfind(|gate| !gate.passed))
+                .map(|gate| gate.gate.clone())
+        });
         return Some(EventKind::Override {
             task: task.id.clone(),
             rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
             reason: format!("the person answered `{choice}` on the card `{ask}`"),
+            attempt,
+            gate,
         });
     }
     if lower.starts_with("drop") {
@@ -859,6 +896,7 @@ mod tests {
             reviewer: String::from("reviewer"),
             degraded: false,
             note: None,
+            head: None,
             seq: 7,
         });
         let mut reviewed = task(vec![attempt]);
@@ -1112,7 +1150,15 @@ mod tests {
         let found = spent("T1", 1);
         let ask = rounds_spent_ask(1);
         match rounds_spent_followup(&found, &ask, " Take it as it is ") {
-            Some(EventKind::Override { task, rule, reason }) => {
+            Some(EventKind::Override {
+                task,
+                rule,
+                reason,
+                attempt,
+                gate,
+            }) => {
+                assert_eq!(attempt, Some(1), "the card names attempt 1");
+                assert!(gate.is_some(), "the failed gate it was asked about");
                 assert_eq!(task, "T1");
                 assert_eq!(rule, INTEGRATE_AFTER_FAILED_GATE);
                 assert!(reason.contains("person answered"), "{reason}");
@@ -1202,6 +1248,8 @@ mod tests {
             rule: String::from(INTEGRATE_AFTER_FAILED_GATE),
             reason: String::from("the failure is cosmetic"),
             seq: 9,
+            attempt: None,
+            gate: None,
         });
         assert!(rounds_spent_verb_ran(&found, "take it as it is"));
         // A drop settles any answer, including one in the person's own words.
@@ -1220,6 +1268,7 @@ mod tests {
             default_action: action.to_string(),
             seq,
             by_agent: false,
+            at_ms: 0,
         }
     }
 

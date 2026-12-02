@@ -18,6 +18,8 @@
 // every mod folder as `lib/tokens.js`, because a Herdr mod can only import files
 // inside its own folder. Edit the source, never a copy, then run `sync-shared`.
 
+import { STATUS_TABLE } from "./status-table.js";
+
 /** Button heights: 20 only inside a row's second line, 24 in panels, 32 in dialogs. */
 export const H = { xs: 20, sm: 24, lg: 32 };
 
@@ -117,6 +119,7 @@ export function tone(settings) {
     red: red(settings),
     green: green(settings),
     amber: amber(settings),
+    sky: working(settings),
     ...statusColors(settings),
     on: onStatus(settings),
   };
@@ -127,6 +130,23 @@ export function tone(settings) {
  * Agents, Spaces) so they cannot drift: done and landed green, working sky blue,
  * failed red, waiting amber. Queued and to do have none and stay grey.
  */
+/**
+ * Whether a task is over: the service's words are `integrated` and `dropped`
+ * (`status`), and the derived words `done` and `dropped` say the same. The one
+ * rule every pane asks; `landed` and `cancelled` are older names kept so a
+ * snapshot from an older service still reads right.
+ */
+export function isOver(task) {
+  const over = ["integrated", "dropped", "landed", "done", "cancelled"];
+  return over.includes(task?.status) || over.includes(task?.derived?.status);
+}
+
+/** Whether a task was dropped: the dropped half of `isOver`'s words. */
+export function isDropped(task) {
+  const dropped = ["dropped", "cancelled"];
+  return dropped.includes(task?.status) || dropped.includes(task?.derived?.status);
+}
+
 export function statusColors(settings) {
   return {
     done: green(settings),
@@ -136,14 +156,15 @@ export function statusColors(settings) {
   };
 }
 
-/** The token a status word is drawn in, or undefined for the greys (queued, to do, scheduled). */
-export const STATUS_COLOR = {
-  working: "working",
-  needs_you: "waiting",
-  ready: "done",
-  merging: "done",
-  done: "done",
-};
+/**
+ * The token a status word is drawn in, or undefined for the greys (queued, to
+ * do, scheduled): derived from the one table's tone, never written twice.
+ */
+export const STATUS_COLOR = Object.fromEntries(
+  Object.entries(STATUS_TABLE)
+    .map(([name, row]) => [name, { sky: "working", amber: "waiting", green: "done" }[row.tone]])
+    .filter(([, token]) => token),
+);
 
 /**
  * The token a task's glyph or word is drawn in, from the derived word alone, so
@@ -157,22 +178,12 @@ export function statusColor(task) {
 
 /**
  * The eight words shprd's rules give a task, keyed by the API's
- * `derived.status` (serde `snake_case`), each with the tone it is drawn in and
- * the glyph a row puts beside it.
- *
- * The glyphs are Shepherdr's shapes; `pie` takes the progress a working task
- * reports, and a row draws it as a wedge, so a state change never moves the row.
+ * `derived.status`, each with the tone it is drawn in and the glyph a row puts
+ * beside it. The table is generated from `shprd-views` (`status-table.js`), the
+ * same one the web reads, so the two UIs cannot disagree on a word, a colour or
+ * a shape. `pie` takes the progress a working task reports.
  */
-export const STATUS = {
-  to_do: { word: "To do", tone: "dim", glyph: "ring" },
-  scheduled: { word: "Scheduled", tone: "dim", glyph: "calendar" },
-  queued: { word: "Queued", tone: "dim", glyph: "clock" },
-  working: { word: "Working", tone: "amber", glyph: "pie" },
-  needs_you: { word: "Needs you", tone: "amber", glyph: "dot" },
-  ready: { word: "Ready", tone: "green", glyph: "tick" },
-  merging: { word: "Merging", tone: "green", glyph: "spin" },
-  done: { word: "Done", tone: "dim", glyph: "tick" },
-};
+export const STATUS = STATUS_TABLE;
 
 /**
  * The same eight, in the order a panel groups them: what needs the person first,

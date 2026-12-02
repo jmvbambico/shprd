@@ -275,10 +275,15 @@ impl Shared {
             Some(root) => ServiceFiles::prepare(state_dir)?.with_root(root),
             None => ServiceFiles::prepare(state_dir)?,
         };
+        let files = match &paths.home {
+            Some(home) => files.with_user_key(&shprd_remote::user_key_file(home)),
+            None => files,
+        };
         // The gate is prepared before the record, so a client that finds the
         // record finds a service that can already answer it.
         let gateway = shprd_remote::Gateway::new(state_dir, Arc::new(SystemClock))
             .with_token(files.token())
+            .with_token_file(files.token_path())
             .with_hosts(paths.allowed_hosts.clone());
         // A session that has expired is not found whatever happens, so this is
         // tidying: the file a start leaves behind never holds dead rows.
@@ -748,6 +753,12 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/asks", get(asks))
         .route("/api/asks/answer", post(answer))
         .route("/api/chat", get(chat_page).post(chat_send))
+        .route(
+            "/api/chat/upload",
+            post(chat_upload).layer(DefaultBodyLimit::max(
+                crate::attachments::MAX_BYTES as usize + 1024,
+            )),
+        )
         .route("/api/chat/stop", post(chat_stop))
         .route("/api/chat/answer", post(chat_answer))
         .route("/api/terminal", get(crate::terminal::socket))
@@ -772,6 +783,11 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/ws", get(socket))
         .route("/api/session", get(login::session))
         .route("/api/logout", post(login::logout))
+        .route(
+            "/api/password",
+            get(login::password_state).post(login::password_write),
+        )
+        .route("/api/password/unlock", post(login::password_unlock))
         .route("/api/sessions", get(login::sessions))
         .route("/api/sessions/{id}", delete(login::revoke))
         .route("/api/tunnels", get(tunnels::list))
@@ -812,12 +828,12 @@ pub(crate) fn router(state: AppState) -> Router {
 /// version.
 async fn health(
     State(state): State<AppState>,
-    Extension(auth::Peer(peer)): Extension<auth::Peer>,
+    Extension(peer): Extension<auth::Peer>,
     headers: HeaderMap,
 ) -> Json<HealthDto> {
     Json(HealthDto {
         ok: true,
-        id: auth::is_local_caller(peer, &headers).then(|| state.id.clone()),
+        id: auth::is_local_caller(peer.address, &headers).then(|| state.id.clone()),
         version: state.version.clone(),
     })
 }
@@ -827,7 +843,201 @@ async fn health(
 /// The last pass's outcome comes from the state directory beside the snapshot,
 /// so a step that failed is visible on the board as well as in the service's own
 /// output: `shprd status` reads the same file.
-async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<SnapshotDto>, ApiReject> {
+async fn snapshot_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<StateQuery>,
+) -> Result<Response, ApiReject> {
+    let board = cached_board(&state).await?;
+    let known = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .to_string()
+        })
+        .or(query.since);
+    // A caller that holds this version gets no body: nothing is cloned or
+    // serialized for it, the cache answered with the version it was built with.
+    let mut response = if known.as_deref() == Some(&*board.version) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )],
+            board.body.clone(),
+        )
+            .into_response()
+    };
+    if let Ok(value) = format!("\"{}\"", board.version).parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, value);
+    }
+    Ok(response)
+}
+
+/// The `?since=<version>` of `GET /api/state`: the version the caller already holds.
+#[derive(Deserialize)]
+struct StateQuery {
+    since: Option<String>,
+}
+
+/// One built board, ready to serve: its JSON and its version, both made once
+/// at build time.
+#[derive(Debug)]
+struct Board {
+    /// The stamps the board was built under ([`board_key`]).
+    key: BoardKey,
+    /// When it was built.
+    built: Instant,
+    /// The board's JSON, role titles included.
+    body: Bytes,
+    /// A hash of [`Board::body`]: anything the board shows moves it, and
+    /// nothing else does.
+    version: Box<str>,
+}
+
+/// What a built board depends on that a `stat` can see: the log's stamp, and
+/// the settings files' stamps (the role titles and the land rules read them).
+type BoardKey = (Option<Stamp>, (u64, Vec<Option<Stamp>>));
+
+/// The stamps a board is cached under, `None` when the log cannot be `stat`ed.
+fn board_key(state: &AppState) -> Option<BoardKey> {
+    let log = ledger::stamp(&state.repo).ok()?;
+    Some((log, settings_api::files_key(state)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many boards this thread has built, for the cache's tests.
+    static BOARD_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The board from the cache, built when a stamp it depends on has moved.
+async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
+    // One build serves every panel: the board is rebuilt when the log's or the
+    // settings' stamps move, or after [`SNAPSHOT_TTL`] for what moves without a
+    // file write (the host's agents, branch tips, the last pass). Concurrent
+    // requests wait for the one build instead of each running their own. A hit
+    // costs a few `stat`s and a reference count: no fold, no settings read, no
+    // clone and no serialization.
+    static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>> = std::sync::Mutex::new(Vec::new());
+    static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let fresh = |key: &BoardKey| {
+        CACHE.lock().ok().and_then(|cache| {
+            cache
+                .iter()
+                .find(|(repo, board)| {
+                    *repo == state.repo && board.key == *key && board.built.elapsed() < SNAPSHOT_TTL
+                })
+                .map(|(_, board)| board.clone())
+        })
+    };
+    let key_of = || {
+        let state = state.clone();
+        blocking(move || board_key(&state))
+    };
+    let key = key_of().await?;
+    if let Some(board) = key.as_ref().and_then(fresh) {
+        return Ok(board);
+    }
+    let _building = BUILD.lock().await;
+    // Whoever built while this request waited has already answered it. The key
+    // is read before the build, so a write during it files the board under the
+    // older key and the next request rebuilds.
+    let key = key_of().await?;
+    if let Some(board) = key.as_ref().and_then(fresh) {
+        return Ok(board);
+    }
+    let mut snapshot = build_snapshot(state).await?;
+    let titles_state = state.clone();
+    snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
+    let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
+    #[cfg(test)]
+    BOARD_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    let version = snapshot_version(&mut snapshot, &body)?;
+    let body = with_version(body, &version);
+    let board = Arc::new(Board {
+        version: version.into(),
+        body: Bytes::from(body),
+        built: Instant::now(),
+        key: key.clone().unwrap_or_default(),
+    });
+    if key.is_some()
+        && let Ok(mut cache) = CACHE.lock()
+    {
+        cache.retain(|(repo, _)| *repo != state.repo);
+        cache.push((state.repo.clone(), board.clone()));
+    }
+    Ok(board)
+}
+
+/// A version for `body`: a fixed-key hash, so a rebuild that changed nothing
+/// (and a restart of the same build) still answers `304`.
+fn content_version(body: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// The version of a built snapshot, whose serialization is `body`.
+///
+/// A clean pass moves its time (`last_tick.at_ms`) every tick, which gave an idle
+/// board a new version (and a full body read for every client) every pass. So the
+/// time is zeroed on the struct and the snapshot serialized again for the hash. A
+/// pass that failed keeps its time in the version: a client toasts each failed pass.
+fn snapshot_version(snapshot: &mut SnapshotDto, body: &[u8]) -> Result<String, ApiReject> {
+    let clean_pass = snapshot
+        .last_tick
+        .as_ref()
+        .is_some_and(|tick| tick.failed.is_empty());
+    if !clean_pass {
+        return Ok(content_version(body));
+    }
+    if let Some(tick) = snapshot.last_tick.as_mut() {
+        tick.at_ms = 0;
+    }
+    let timeless =
+        serde_json::to_vec(&*snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
+    Ok(content_version(&timeless))
+}
+
+/// `body` (a snapshot's JSON object, serialized with no `version`) with
+/// `"version":"<version>"` as its first member.
+///
+/// The version is the hash of the body without it, so it cannot be serialized
+/// in the first pass; it is spliced in after the opening brace instead of
+/// serializing the board twice. A client that cannot read the `ETag` header (a
+/// Herdr mod's `fetch` has no headers) reads it here and sends it back as
+/// `?since=`.
+fn with_version(body: Vec<u8>, version: &str) -> Vec<u8> {
+    let Some((&b'{', rest)) = body.split_first() else {
+        return body;
+    };
+    let member = format!("\"version\":\"{version}\"");
+    let mut out = Vec::with_capacity(body.len() + member.len() + 1);
+    out.push(b'{');
+    out.extend_from_slice(member.as_bytes());
+    if rest.first() != Some(&b'}') {
+        out.push(b',');
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// How long a built board is served when the log has not changed.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+
+/// Folds the log and gathers everything the board shows, once.
+async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
+    let state = state.clone();
     let repo = state.repo.clone();
     let dir = state.state_dir.clone();
     let loaded = blocking(move || {
@@ -855,10 +1065,18 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     if snapshot.integration_pr.is_some() {
         let repo = state.repo.clone();
         let release = crate::release::settings(state.home.as_deref(), &repo);
+        // The account the repository is pinned to, as the tick pins it: asked as
+        // whichever account is active, a repository it cannot see looks empty.
+        let gh_user = state
+            .home
+            .as_deref()
+            .and_then(|home| shprd_core::settings::Loaded::read(home, Some(&repo)).ok())
+            .map(|loaded| loaded.resolve(None).tasks().gh_user)
+            .unwrap_or_default();
         snapshot = blocking(move || {
             // The tick's own cache: the card and the land step share answers.
             let forge = shprd_git::forge_cache::CachingForge::new(
-                shprd_git::forge::GhForge::new(&repo),
+                shprd_git::forge::GhForge::new(&repo).with_user(&gh_user),
                 shprd_git::forge_cache::shared_cache(&repo),
             );
             crate::snapshot::settle_integration_pr(&mut snapshot, &repo, &release, &forge);
@@ -878,9 +1096,9 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
     })
     .await?;
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
-    let titles_state = state.clone();
-    snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
-    Ok(Json(snapshot))
+    // Last: the review button's word reads the status the passes above settled.
+    crate::snapshot::apply_row_action(&mut snapshot);
+    Ok(snapshot)
 }
 
 /// `GET /api/graph`: where the graph's program is, and the command that draws
@@ -893,7 +1111,7 @@ async fn snapshot_handler(State(state): State<AppState>) -> Result<Json<Snapshot
 async fn graph(State(state): State<AppState>) -> Result<Json<GraphDto>, ApiReject> {
     let repo = state.repo.clone();
     let dagr = state.dagr.clone();
-    let run = blocking(move || ledger::load(&repo).map(|(state, _)| state.run))
+    let run = blocking(move || ledger::load(&repo).map(|(state, _)| state.run.clone()))
         .await?
         .map_err(|err| ApiReject::internal(err.to_string()))?
         .map(|run| run.run_id);
@@ -1039,10 +1257,37 @@ async fn chat_page(
 /// it reaches a terminal rather than the ledger.
 async fn chat_send(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ChatSendReply>, ApiReject> {
-    let answer = blocking(move || chat::send(&state, &body)).await?;
+    // `attachments[].path` names a file on this machine: only the local token
+    // door may use it (a session has no business copying the service's files).
+    let paths_ok = matches!(door, shprd_remote::Door::Token);
+    let answer = blocking(move || chat::send(&state, &body, paths_ok)).await?;
     Ok(Json(answer?))
+}
+
+/// The query `POST /api/chat/upload` takes.
+#[derive(Debug, serde::Deserialize)]
+struct UploadQuery {
+    /// The file's own name, for the copy the agent will open.
+    name: Option<String>,
+}
+
+/// `POST /api/chat/upload?name=…`: keep the body's bytes for the next chat
+/// message, and answer the id that message names in `attachments[].upload`.
+///
+/// It is how a session attaches a file: the bytes come over the wire, so the
+/// service never opens a path a session named.
+async fn chat_upload(
+    State(state): State<AppState>,
+    Query(query): Query<UploadQuery>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiReject> {
+    let uploads = crate::attachments::uploads_dir(&state.state_dir);
+    let name = query.name.unwrap_or_default();
+    let id = blocking(move || crate::attachments::stage(&uploads, &name, &body)).await??;
+    Ok(Json(serde_json::json!({ "upload": id })))
 }
 
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on.
@@ -1119,7 +1364,9 @@ async fn changes(
         }
 
         let now = Instant::now();
-        if now >= deadline {
+        // A service that is shutting down answers the poll now: the client asks
+        // again and finds the new service.
+        if now >= deadline || state.hub.is_closing() {
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
         let remaining = (deadline - now).min(TICK);
@@ -1153,6 +1400,7 @@ fn malformed_action(kind: &str, detail: &str) -> String {
 async fn action(
     State(state): State<AppState>,
     Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Json<ActionReply>, ApiReject> {
     let value: Value = serde_json::from_slice(&body)
@@ -1178,6 +1426,45 @@ async fn action(
     // local, and the researched design says so (M7d §4.4 rule 6).
     if action.is_destructive() {
         state.remote.require_fresh(&door).map_err(login::reject)?;
+    }
+
+    // The bearer token is readable by any process of the person's user, agents
+    // included, so on its own it must not land or override a task as the
+    // person (S34). Accept and override over the token door also carry proof the
+    // agents are not handed: the user key the service wrote when the person set
+    // the login password in the desktop's Settings (`X-Shprd-User-Key`), or the
+    // password itself (`X-Shprd-Password`). With no password set both are refused.
+    // Sessions already proved it through the fresh rule.
+    if matches!(
+        action,
+        Action::TaskAccept { .. } | Action::TaskOverride { .. }
+    ) && matches!(door, shprd_remote::Door::Token)
+    {
+        // Fail closed: with no password set there is no second factor, so the
+        // bearer alone is refused, and so is an unreadable password file.
+        let set = state.remote.password().is_set_closed();
+        let header_text = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let key = header_text("x-shprd-user-key");
+        let given = header_text("x-shprd-password");
+        let key_ok = !key.is_empty() && login::user_key(&state).is_some_and(|k| k.matches(&key));
+        let ok = set
+            && (key_ok
+                || (!given.is_empty()
+                    && state
+                        .remote
+                        .password()
+                        .verify(&given)
+                        .await
+                        .unwrap_or(false)));
+        if !ok {
+            return Err(ApiReject::reauth());
+        }
     }
 
     // The context borrows the service, and the work runs on a blocking thread,
@@ -1242,8 +1529,10 @@ async fn settings(State(state): State<AppState>) -> Result<Json<SettingsDto>, Ap
 /// `PUT /api/settings`: write one key, and answer the settings as they now are.
 async fn put_settings(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<SettingsWriteDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
     answer.map(Json)
 }
@@ -1251,7 +1540,11 @@ async fn put_settings(
 /// `POST /api/coordinator/restart`: end the coordinator and start it again from
 /// its role, in the same tab. It is how a new program or model reaches a
 /// coordinator that is already running.
-async fn restart_coordinator(State(state): State<AppState>) -> Result<StatusCode, ApiReject> {
+async fn restart_coordinator(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+) -> Result<StatusCode, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let agents = state.agents.clone();
     blocking(move || agents.restart_coordinator()).await??;
     Ok(StatusCode::NO_CONTENT)
@@ -1266,11 +1559,21 @@ async fn restart_coordinator(State(state): State<AppState>) -> Result<StatusCode
 /// over, and a service without one refuses rather than pretending.
 async fn open_agent(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<AgentTabDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let agents = state.agents.clone();
     let opened = blocking(move || agents.open(&body)).await?;
     Ok(Json(AgentTabDto::from(opened?)))
+}
+
+/// The most screen lines one output read returns.
+const MAX_OUTPUT_LINES: usize = 2000;
+
+/// Clamp a `lines=` value to a sane range (at least 1, at most `MAX_OUTPUT_LINES`).
+fn clamp_output_lines(lines: usize) -> usize {
+    lines.clamp(1, MAX_OUTPUT_LINES)
 }
 
 /// `GET /api/agents/{id}/output?lines=N`: one agent's recent screen.
@@ -1283,6 +1586,7 @@ async fn agent_output(
         .get("lines")
         .and_then(|lines| lines.parse::<usize>().ok())
         .unwrap_or(120);
+    let lines = clamp_output_lines(lines);
     let live = state.live.clone();
     Ok(Json(blocking(move || live.output(&id, lines)).await??))
 }
@@ -1300,10 +1604,12 @@ async fn agent_attach(
 ///
 /// It is a read of the shipped tables, except for a program that lists its own
 /// models: that listing is a process, so it runs on a blocking thread and with
-/// the `PATH` the binary passed in ([`AppState::path_env`]).
+/// the `PATH` the binary passed in ([`AppState::path_env`]), and its answer is
+/// served again for [`roster_api::ROSTER_TTL`] ([`roster_api::cached`]).
 async fn roster(State(state): State<AppState>) -> Result<Json<RosterDto>, ApiReject> {
     let answer =
-        blocking(move || roster_api::read(state.data.as_ref(), state.path_env.as_deref())).await?;
+        blocking(move || roster_api::cached(state.data.as_ref(), state.path_env.as_deref()))
+            .await?;
     Ok(Json(answer))
 }
 
@@ -1325,9 +1631,11 @@ async fn read_prompt(
 /// `PUT /api/prompts/:id`: store the person's words over the file.
 async fn put_prompt(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<PromptDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || prompts_api::write(&state, &id, &body)).await?;
     answer.map(Json)
 }
@@ -1339,8 +1647,10 @@ async fn put_prompt(
 /// the words this build ships rather than with anything a client sent.
 async fn reset_prompt(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<PromptDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || prompts_api::reset(&state, &id)).await?;
     answer.map(Json)
 }
@@ -1394,12 +1704,20 @@ async fn pump(mut socket: WebSocket, state: AppState) {
         return;
     }
 
-    // Anything published between reading the log and the hello above is still
-    // delivered: the socket starts from the furthest of the two watermarks.
-    let mut since = seq.max(state.hub.last());
+    // The socket starts from what the hello told the client, not from the
+    // hub's watermark: an event published between the read and the hello is
+    // after `seq`, so the first read below delivers it. Starting from the hub
+    // would skip it while the client believes it is at `seq`.
+    let mut since = seq;
     let opened = Instant::now();
     let mut heard = opened;
     let mut ping_at = opened + limits.ping;
+    // The log's stamp and the watermark of the last read that left nothing
+    // behind; `None` until one has. A read is skipped only while both are
+    // unchanged: the client sends no message that moves `since` today (a
+    // `ClientMessage` is only a ping), and keying on it keeps a future one
+    // from being deferred until the next append.
+    let mut read_at: Option<(Option<Stamp>, u64)> = None;
     loop {
         let tick = tokio::time::sleep(TICK);
         tokio::select! {
@@ -1426,6 +1744,10 @@ async fn pump(mut socket: WebSocket, state: AppState) {
         // outlives the session limit. Both answers are a clean `1001`, so a
         // client sees a close and reconnects rather than a dead connection.
         let now = Instant::now();
+        if state.hub.is_closing() {
+            close(&mut socket, "shprd is restarting; reconnect").await;
+            return;
+        }
         if now.duration_since(opened) >= limits.session {
             close(&mut socket, "the session limit was reached; reconnect").await;
             return;
@@ -1445,6 +1767,16 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             ping_at = now + limits.ping;
         }
 
+        // A `stat` first, as the long poll does: an unchanged log has nothing
+        // new, so the tick costs no read.
+        let repo = state.repo.clone();
+        let current = match blocking(move || ledger::stamp(&repo)).await {
+            Ok(Ok(stamp)) => stamp,
+            Ok(Err(_)) | Err(_) => continue,
+        };
+        if read_at == Some((current, since)) {
+            continue;
+        }
         let repo = state.repo.clone();
         let events = match blocking(move || ledger::read_since(&repo, since)).await {
             Ok(Ok(events)) => events,
@@ -1452,7 +1784,10 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             // next tick tries again.
             Ok(Err(_)) | Err(_) => continue,
         };
+        // A full page may have more behind it: read again next tick.
+        let drained = events.len() < ledger::MAX_CHANGE_EVENTS;
         if events.is_empty() {
+            read_at = drained.then_some((current, since));
             continue;
         }
         let seq = events.last().map(|event| event.seq).unwrap_or(since);
@@ -1469,6 +1804,7 @@ async fn pump(mut socket: WebSocket, state: AppState) {
             return;
         }
         since = seq;
+        read_at = drained.then_some((current, since));
     }
 }
 
@@ -1524,5 +1860,213 @@ mod malformed_action_tests {
         );
         let other = malformed_action("task.add", "invalid type: string, expected a sequence");
         assert!(other.contains("is malformed"), "{other}");
+    }
+}
+
+#[cfg(test)]
+mod board_cache_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Arc;
+
+    use shprd_core::event::{Actor, EventKind};
+    use shprd_core::log::{EventLog, SystemClock};
+
+    use super::{App, BOARD_BUILDS, cached_board};
+
+    /// A service over a fresh run, with its own home for the settings.
+    fn app() -> (App, tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+        let repo = tempfile::tempdir().expect("repo");
+        let state = tempfile::tempdir().expect("state");
+        let home = tempfile::tempdir().expect("home");
+        let mut log = EventLog::open(&repo.path().join(".shprd").join("events.jsonl")).unwrap();
+        log.append(
+            Actor::Human,
+            EventKind::RunStarted {
+                run_id: "r1".to_string(),
+                repo: repo.path().display().to_string(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m8".to_string(),
+            },
+            &SystemClock,
+        )
+        .unwrap();
+        let app = App::prepare(repo.path(), 18_080, &Actor::Human, state.path(), None)
+            .expect("prepare")
+            .with_home(home.path().to_path_buf());
+        (app, repo, state, home)
+    }
+
+    #[tokio::test]
+    async fn a_hit_reuses_the_built_board_and_a_settings_change_rebuilds_it() {
+        let (app, _repo, _state, home) = app();
+        let first = cached_board(&app.state).await.unwrap();
+        let builds = BOARD_BUILDS.with(std::cell::Cell::get);
+        let again = cached_board(&app.state).await.unwrap();
+        // The same board, version and body: nothing was built for the hit.
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(BOARD_BUILDS.with(std::cell::Cell::get), builds);
+
+        // A rename in the person's settings file is seen without a log write.
+        let file = shprd_core::settings::user_file(home.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "version = 1\n\n[roles.worker]\ntitle = \"Dev\"\n").unwrap();
+        let renamed = cached_board(&app.state).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &renamed));
+        assert_eq!(BOARD_BUILDS.with(std::cell::Cell::get), builds + 1);
+        assert_ne!(renamed.version, first.version);
+        let body: serde_json::Value = serde_json::from_slice(&renamed.body).unwrap();
+        assert_eq!(body["role_titles"]["worker"], "Dev");
+        let before: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+        assert_ne!(before["role_titles"]["worker"], "Dev");
+
+        // And is cached in its turn.
+        let hit = cached_board(&app.state).await.unwrap();
+        assert!(Arc::ptr_eq(&renamed, &hit));
+    }
+
+    #[test]
+    fn the_last_pass_time_is_cut_from_the_version_and_a_huge_lines_value_is_clamped() {
+        use shprd_api::dto::{FailedStepDto, LastTickDto};
+        let tick = |at_ms: u64, failed: Vec<FailedStepDto>| LastTickDto {
+            at_ms,
+            steps: 0,
+            failed,
+        };
+        // The server's real serialization of a snapshot, with the tick on it.
+        let build = |tick: LastTickDto, seq: u64| {
+            let mut snapshot =
+                crate::snapshot::snapshot(&shprd_core::state::RunState::default(), 0);
+            snapshot.seq = seq;
+            snapshot.last_tick = Some(tick);
+            let body = serde_json::to_vec(&snapshot).unwrap();
+            super::snapshot_version(&mut snapshot, &body).unwrap()
+        };
+        assert_eq!(
+            build(tick(1_796_188_560_062, vec![]), 0),
+            build(tick(1_796_188_575_067, vec![]), 0),
+            "an idle pass moves nothing"
+        );
+        assert_ne!(
+            build(tick(1, vec![]), 0),
+            build(tick(1, vec![]), 1),
+            "a real change still moves the version"
+        );
+        let failed = || {
+            vec![FailedStepDto {
+                task: "SHP-1".to_string(),
+                step: "tick".to_string(),
+                error: "boom".to_string(),
+            }]
+        };
+        assert_ne!(
+            build(tick(1, failed()), 0),
+            build(tick(2, failed()), 0),
+            "a failed pass keeps its time in the version"
+        );
+        assert_eq!(
+            super::clamp_output_lines(usize::MAX),
+            super::MAX_OUTPUT_LINES
+        );
+        assert_eq!(super::clamp_output_lines(0), 1);
+        assert_eq!(super::clamp_output_lines(120), 120);
+    }
+
+    #[tokio::test]
+    async fn an_event_another_writer_appends_moves_the_board_version() {
+        let (app, repo, _state, _home) = app();
+        let first = cached_board(&app.state).await.unwrap();
+        // A second handle, as another process (a worker's verb) would write:
+        // the board's read is incremental, and must still see it.
+        let mut other = EventLog::open(&repo.path().join(".shprd").join("events.jsonl")).unwrap();
+        other
+            .append(
+                Actor::Human,
+                EventKind::TaskAdded {
+                    task: "SHP-1".to_string(),
+                    title: "shprd test task".to_string(),
+                    scope: Vec::new(),
+                    acceptance: vec!["works in 2099".to_string()],
+                    tags: Vec::new(),
+                    skills: Vec::new(),
+                    deps: Vec::new(),
+                },
+                &SystemClock,
+            )
+            .unwrap();
+        let after = cached_board(&app.state).await.unwrap();
+        assert_ne!(
+            after.version, first.version,
+            "a new event moves the version"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&after.body).unwrap();
+        assert!(
+            body.to_string().contains("shprd test task"),
+            "the new task is on the board"
+        );
+        let (state, events) = crate::ledger::load(repo.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(state.tasks.contains_key("SHP-1"));
+    }
+
+    #[tokio::test]
+    async fn a_newer_builds_event_in_the_log_still_serves_the_board_and_its_notices() {
+        let (app, repo, _state, _home) = app();
+        let path = repo.path().join(".shprd").join("events.jsonl");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(
+            "{\"seq\":2,\"at_ms\":4070908800000,\"actor\":{\"type\":\"engine\"},\"kind\":\"from_a_newer_build\",\"what\":1}\n",
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let (state, events) = crate::ledger::load(repo.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(state.skipped.len(), 1);
+        let since = crate::ledger::read_since(repo.path(), 0).unwrap();
+        let notices = crate::ledger::notices(&since).unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[1].kind, "from_a_newer_build");
+        assert!(cached_board(&app.state).await.is_ok());
+
+        // And the run goes on after it.
+        let next = crate::ledger::commit(
+            repo.path(),
+            &Actor::Human,
+            EventKind::TaskAdded {
+                task: "SHP-1".to_string(),
+                title: "shprd test task".to_string(),
+                scope: Vec::new(),
+                acceptance: vec!["works in 2099".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(next.seq, 3);
+    }
+
+    #[test]
+    fn a_write_to_a_log_that_does_not_fold_is_a_read_error_not_a_refusal() {
+        let (_app, repo, _state, _home) = app();
+        let path = repo.path().join(".shprd").join("events.jsonl");
+        let first = std::fs::read_to_string(&path).unwrap();
+        let second = first.replacen("\"seq\":1", "\"seq\":2", 1);
+        std::fs::write(&path, format!("{first}{second}")).unwrap();
+        let err = crate::ledger::commit(
+            repo.path(),
+            &Actor::Human,
+            EventKind::RunFinished {
+                abandoned: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::ledger::CommitError::Read(crate::ledger::ReadError::Fold(_))
+            ),
+            "{err:?}"
+        );
     }
 }

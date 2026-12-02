@@ -100,9 +100,13 @@ impl ReviewEnv<'_> {
         if let Ok(state) = spawn.ctx.state() {
             reviewer.dry = dry_programs(&state, now_ms);
         }
+        // Keyed on the repository as well as the run: one service serves
+        // several, and two of them can both hold a run whose reviewer writes
+        // findings into the same packet name.
+        let layout = shprd_git::worktree::Layout::from_settings(&home, &ctx.root);
         Ok(ReviewEnv {
             spawn,
-            reviews_dir: real_dir(&home).join(".shprd").join("reviews"),
+            reviews_dir: real_dir(&layout.reviews_root()),
             reviewer,
             brief_retry_wait: BRIEF_RETRY_WAIT,
         })
@@ -234,6 +238,10 @@ pub struct ContractInput<'a> {
     /// path inside the packet)`. A proof the worker named that is not here
     /// could not be copied, and the contract says so.
     pub proof_copies: &'a [(String, Option<String>)],
+    /// The image proofs the packet leaves out because the reviewer's model
+    /// cannot read images. The contract names them so the reviewer says which
+    /// acceptance lines it could not judge.
+    pub withheld_images: &'a [String],
     /// The protected paths the attempt's real diff touches that the task did
     /// not declare ([`shprd_git::changed::protected_touches`]). Flagged for the
     /// reviewer, never refused.
@@ -295,6 +303,7 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
     out.push_str(&listed("changed paths", &report.changed_paths));
     out.push_str(&listed("proof", &report.proofs));
     out.push_str(&proof_section(input.proof_copies));
+    out.push_str(&withheld_section(input.withheld_images));
     if let Some(commit) = &report.commit {
         out.push_str(&format!("- commit: {commit}\n"));
     }
@@ -344,15 +353,86 @@ fn proof_section(copies: &[(String, Option<String>)]) -> String {
         match copy {
             Some(copy) => out.push_str(&format!("- `{named}` is at `{copy}`\n")),
             None => out.push_str(&format!(
-                "- `{named}` could not be copied into the packet: it is missing, outside the worktree or too large\n"
+                "- `{named}` could not be copied into the packet: {}`{named}`\n",
+                "it is missing, not under the worktree's proof/ or .shprd/proof/ folder, not an image (png, jpg, jpeg, gif, webp) or .md/.txt file, or too large: "
             )),
         }
     }
     out
 }
 
+/// What the task's card says when the reviewer's model cannot see the
+/// screenshots the worker named.
+const IMAGES_WITHHELD_NOTE: &str = "the reviewer cannot see the screenshots";
+
+/// Whether a proof path names an image by its extension.
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
+/// The image proofs among `proofs` a reviewer on `model` cannot see: all of
+/// them when the model is known not to read images, none otherwise (an unknown
+/// model is never guessed blind).
+fn withheld_images(proofs: &[String], model: Option<&str>) -> Vec<String> {
+    let blind = model
+        .map(|model| shprd_agents::detect::model_reads_images(model) == Some(false))
+        .unwrap_or(false);
+    if !blind {
+        return Vec::new();
+    }
+    proofs
+        .iter()
+        .filter(|proof| is_image_path(proof))
+        .cloned()
+        .collect()
+}
+
+/// The contract's note on the screenshots the reviewer cannot see.
+fn withheld_section(withheld: &[String]) -> String {
+    if withheld.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n## Screenshots you cannot see\n\nYour model does not read images, so these proof \
+         images are not in the packet. Do not judge a claim that rests on them; say in a finding \
+         which acceptance lines you could not check:\n\n",
+    );
+    for name in withheld {
+        out.push_str(&format!("- `{name}`\n"));
+    }
+    out
+}
+
 /// The most a single proof file may weigh to be copied into a packet.
-const PROOF_COPY_LIMIT: u64 = 2 * 1024 * 1024;
+///
+/// A full-window retina screenshot is commonly 3 to 8 MB: the hand-in accepts
+/// one up to [`shprd_core::event::PROOF_MAX_BYTES`], and a picture is copied
+/// downscaled so the reviewer still reads it.
+const PROOF_COPY_LIMIT: u64 = shprd_core::event::PROOF_MAX_BYTES;
+
+/// The longest side a proof image is downscaled to, in pixels: a window at
+/// retina resolution reads at this size, and the copy stays a few hundred KB.
+const PROOF_IMAGE_SIDE: u32 = 1600;
+
+/// Whether `relative` (a path inside the worktree) may be copied into a review
+/// packet: an image (png, jpg, jpeg, gif, webp) or a `.md`/`.txt` note, under
+/// the worktree's `proof/` or `.shprd/proof/` folder. A log may hold an older,
+/// wider proof list, so the packet applies this itself: it goes to another
+/// vendor and must never carry a stray file from the tree.
+fn is_packet_proof(relative: &Path) -> bool {
+    let in_proof_folder = relative.starts_with("proof") || relative.starts_with(".shprd/proof");
+    let allowed_type = relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"].contains(&ext.as_str())
+        });
+    in_proof_folder && allowed_type
+}
 
 /// Copies the proof files an attempt named from its worktree into
 /// `<packet>/proof/`, and returns where each one went.
@@ -387,16 +467,83 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
                     .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
                     .unwrap_or(false)
             })
+            .filter(|real| is_packet_proof(real.strip_prefix(&root).unwrap_or(real)))
+            .filter(|real| {
+                // The hand-in refuses these, but a log may hold an older one: a
+                // proof the reader cannot open is not copied at all.
+                shprd_core::event::is_proof_file(&real.display().to_string())
+            })
             .and_then(|real| {
                 let name = real.file_name()?.to_string_lossy().into_owned();
                 std::fs::create_dir_all(&target).ok()?;
                 let relative = format!("proof/{index}-{name}");
-                std::fs::copy(&real, packet.join(&relative)).ok()?;
+                let into = packet.join(&relative);
+                // An image is copied downscaled: a full-window screenshot is
+                // megabytes and a reader only needs to recognise what it shows.
+                // A copy still over the limit is made again at half the side.
+                let mut side = PROOF_IMAGE_SIDE;
+                let mut written = false;
+                loop {
+                    if write_smaller(&real, &into, side).is_err() {
+                        break;
+                    }
+                    written = true;
+                    let heavy = std::fs::metadata(&into)
+                        .map(|meta| meta.len() > shprd_core::event::PROOF_COPY_MAX_BYTES)
+                        .unwrap_or(false);
+                    if !heavy || side <= 400 {
+                        break;
+                    }
+                    side /= 2;
+                }
+                if written {
+                    return Some(relative);
+                }
+                std::fs::copy(&real, &into).ok()?;
                 Some(relative)
             });
         out.push((named.clone(), copied));
     }
     out
+}
+
+/// Writes a downscaled copy of the image at `from` to `into`.
+///
+/// Only when `from` really is an image this build can decode and it is larger
+/// than [`PROOF_IMAGE_SIDE`]: a small screenshot is copied as it is. A file that
+/// will not decode — an SVG, a truncated PNG — is an error here and the caller
+/// falls back to a plain copy.
+fn write_smaller(from: &Path, into: &Path, side: u32) -> Result<(), image::ImageError> {
+    let image = image::open(from)?;
+    let (width, height) = (image.width(), image.height());
+    let longest = width.max(height);
+    let copy = if longest <= side {
+        image
+    } else {
+        let scale = f64::from(side) / f64::from(longest);
+        let to = (
+            (f64::from(width) * scale).round().max(1.0) as u32,
+            (f64::from(height) * scale).round().max(1.0) as u32,
+        );
+        image::DynamicImage::ImageRgba8(image::imageops::resize(
+            &image,
+            to.0,
+            to.1,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    };
+    // A format the reviewer's own viewer opens: the extension the worker named
+    // decides it, and anything else is a PNG.
+    let name = into
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match name.as_str() {
+        "jpg" | "jpeg" => copy.save_with_format(into, image::ImageFormat::Jpeg),
+        "gif" | "webp" | "bmp" => copy.save_with_format(into, image::ImageFormat::Png),
+        _ => copy.save_with_format(into, image::ImageFormat::Png),
+    }
 }
 
 /// Whether an ask is a scope card an older build raised (a refused hand-in or a
@@ -532,15 +679,31 @@ pub fn findings_schema() -> Value {
 /// The task's declared scope is a hint, not a limit: a diff that leaves it is
 /// reviewed like any other, and the reviewer judges whether each change serves
 /// the task.
-fn diff_against_merge_base(repo: &Path, base: &str, branch: &str) -> Result<String, CliError> {
+///
+/// It returns the diff and the commit it ends at: the branch is resolved to
+/// one commit first and the diff is taken up to that commit, so the head a
+/// review request records is exactly what the reviewer was shown, even if the
+/// branch moves while the packet is written.
+fn diff_against_merge_base(
+    repo: &Path,
+    base: &str,
+    branch: &str,
+) -> Result<(String, String), CliError> {
     let git = Git::new(repo);
+    let head = git
+        .rev_parse(&format!("{branch}^{{commit}}"))
+        .map_err(|err| CliError::other(anyhow!(err).context(format!("resolving {branch}"))))?;
+    // The merge base is found by the branch's name: its reflog is how a branch
+    // already merged somewhere finds where it was cut.
     let merge_base = shprd_git::sync::attempt_base(&git, base, branch, true).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("finding where {branch} forked from {base}")))
     })?;
-    git.run(&["diff", &format!("{merge_base}..{branch}")])
+    let diff = git
+        .run(&["diff", &format!("{merge_base}..{head}")])
         .map_err(|err| {
             CliError::other(anyhow!(err).context(format!("diffing {branch} against {base}")))
-        })
+        })?;
+    Ok((diff, head))
 }
 
 /// Writes the packet a reviewer reads, and returns its folder.
@@ -549,11 +712,16 @@ fn diff_against_merge_base(repo: &Path, base: &str, branch: &str) -> Result<Stri
 /// packet describes what the run recorded rather than whatever a checkout
 /// happens to hold. Every file is overwritten, so re-running a review on one
 /// attempt refreshes the packet instead of appending to it.
-fn write_packet(env: &ReviewEnv<'_>, task: &Task, attempt: &Attempt) -> Result<PathBuf, CliError> {
+fn write_packet(
+    env: &ReviewEnv<'_>,
+    task: &Task,
+    attempt: &Attempt,
+    withheld: &[String],
+) -> Result<(PathBuf, String), CliError> {
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
     // read it leaves nothing behind.
-    let diff =
+    let (diff, head) =
         diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
     std::fs::create_dir_all(&dir).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("creating {}", dir.display())))
@@ -578,7 +746,15 @@ fn write_packet(env: &ReviewEnv<'_>, task: &Task, attempt: &Attempt) -> Result<P
         .map(|((ask_task, ask), record)| (ask_task.clone(), ask.clone(), record.clone()))
         .collect();
     let proof_copies = match attempt.report.as_ref() {
-        Some(report) => copy_proofs(Path::new(&attempt.worktree), &report.proofs, &dir),
+        Some(report) => {
+            let sent: Vec<String> = report
+                .proofs
+                .iter()
+                .filter(|proof| !withheld.contains(proof))
+                .cloned()
+                .collect();
+            copy_proofs(Path::new(&attempt.worktree), &sent, &dir)
+        }
         None => Vec::new(),
     };
     write_file(
@@ -587,11 +763,12 @@ fn write_packet(env: &ReviewEnv<'_>, task: &Task, attempt: &Attempt) -> Result<P
             task,
             asks: &asks,
             proof_copies: &proof_copies,
+            withheld_images: withheld,
             protected: &protected,
         }),
     )?;
     write_file(&dir.join("findings.schema.json"), &schema_text()?)?;
-    Ok(dir)
+    Ok((dir, head))
 }
 
 /// The findings schema, rendered as the file's text.
@@ -638,6 +815,46 @@ fn reviewed_attempt(task: &Task) -> Result<&Attempt, CliError> {
             attempt.n
         ))),
     }
+}
+
+/// The attempt of a passed task that a review may look at again, or the refusal.
+///
+/// A passed task has a verdict on the commit its review saw; when its branch has
+/// moved since, that verdict no longer covers the head, so the same attempt is
+/// reviewed again at the current head. It needs the completed report a review
+/// reads.
+fn passed_attempt<'a>(env: &ReviewEnv<'_>, task: &'a Task) -> Result<&'a Attempt, CliError> {
+    let attempt = task
+        .attempts
+        .last()
+        .ok_or_else(|| CliError::Invalid(anyhow!("task {:?} has no attempt to review", task.id)))?;
+    if !matches!(
+        attempt.report.as_ref(),
+        Some(report) if report.status == ReportStatus::Completed
+    ) {
+        return Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} has no completed report: there is nothing to review again",
+            task.id,
+            attempt.n
+        )));
+    }
+    // A verdict that covers the branch's current head is final: a second review
+    // of the same commit would only spend a round. The head that cannot be read
+    // goes on to the review, whose diff reads it again and fails loudly.
+    let head = Git::new(&env.spawn.ctx.root)
+        .rev_parse(&format!("{}^{{commit}}", attempt.branch))
+        .ok();
+    if let (Some(head), Some(reviewed)) = (head, shprd_core::rules::reviewed_head(task))
+        && shprd_core::tick::same_commit(reviewed, &head)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} already has a review verdict for the branch's current head: \
+             there is nothing to review again until the branch moves",
+            task.id,
+            attempt.n
+        )));
+    }
+    Ok(attempt)
 }
 
 /// The attempt a review may restart, or the refusal saying why not.
@@ -1147,6 +1364,19 @@ fn choose_main_reviewer(
     let families = families_table();
     let author_vendor = author_vendor(&specs, author, author_model, &families);
     let reviewer_vendor = agent_vendor(&parsed, &specs, &families);
+    // A read-only mode of a program whose session record cannot be read cannot
+    // hand in a verdict: the mode is passed over and the card says so.
+    let blind_readonly = role.perm().filter(|perm| {
+        program.spec.permissions.readonly.as_deref() == Some(*perm)
+            && program.spec.transcript.format.is_none()
+    });
+    let skipped_note = blind_readonly.map(|perm| {
+        format!(
+            "the access mode `{perm}` of `{raw}` was passed over: it has no tool that writes \
+             findings and shprd cannot read its session record, so it could never hand in a \
+             verdict; it reviews in its own default mode"
+        )
+    });
     let mut reviewer = Reviewer {
         agent: parsed.program,
         model: parsed.model,
@@ -1166,6 +1396,7 @@ fn choose_main_reviewer(
             .filter(|id| {
                 !(role.line_perm && program.spec.permissions.readonly.as_deref() == Some(*id))
             })
+            .filter(|id| blind_readonly != Some(*id))
             .map(str::to_owned),
         spec: program.spec.clone(),
         blocking_prompts: program.spec.blocking_prompts.clone(),
@@ -1175,7 +1406,7 @@ fn choose_main_reviewer(
         // branches below set it, and it stays false for an independent review.
         degraded: false,
         note: None,
-        card_note: None,
+        card_note: skipped_note,
     };
     // `review.cross_vendor = false` is the person's own answer: any reviewer will
     // do, and nothing about this review is labelled degraded.
@@ -1280,6 +1511,9 @@ pub struct ReviewBrief<'a> {
     pub dir: &'a str,
     /// Whether the review is degraded, and so must say so.
     pub degraded: bool,
+    /// Whether image proof was left out because the reviewer's model cannot
+    /// read images.
+    pub images_withheld: bool,
     /// The reviewer role's standing words, when its prompt can be read.
     pub prompt: Option<&'a str>,
 }
@@ -1327,8 +1561,15 @@ pub fn render_review_brief(input: &ReviewBrief<'_>) -> String {
     out.push_str("3. `proof/` — copies of the proof files the worker named, when it named any; `contract.md` says where each one is\n");
     out.push_str("4. `findings.schema.json` — the shape of what you write\n\n");
     out.push_str("Write `findings.json` in this folder once: a JSON array of `{severity, title, location, detail}`, where severity is one of `critical`, `major`, `minor` or `trivial`. Write nothing else, and nothing outside this folder.\n");
+    out.push_str("If you have no tool that writes a file, end your last message with that same JSON array in one fenced `json` block and nothing after it: the engine reads it from there and writes `findings.json` itself.\n");
+    if input.images_withheld {
+        out.push_str("\nYour model cannot read images, so the screenshots the worker named are not in this folder: you cannot see them. `contract.md` lists them; say in a finding which acceptance lines you could not check.\n");
+    }
     out
 }
+
+/// Waits between tries when the host does not answer a reviewer launch.
+const LAUNCH_BACKOFF_MS: [u64; 2] = [500, 2000];
 
 /// Opens the reviewer's tab in `dir` and starts its CLI there.
 ///
@@ -1358,6 +1599,11 @@ fn open_reviewer(
         &text,
         brief_path,
     )?;
+    deliver::check_brief_file(
+        reviewer.spec.launch.system_prompt_args.as_deref(),
+        brief_path,
+    )
+    .map_err(|why| CliError::other(anyhow!("cannot start the reviewer: {why}")))?;
     let pairs = env_pairs(launch_env(
         &env.spawn.base_env,
         EnvRole::Reviewer,
@@ -1380,8 +1626,12 @@ fn open_reviewer(
     // it: a Claude reviewer sat on its folder-trust question and never got its
     // kickoff.
     spawn::trust_launch_folder(&reviewer.agent, &real_cwd, &env.spawn.base_env, &mut argv);
-    let tab = mux
-        .spawn_agent(&shprd_mux::AgentLaunch {
+    // A host that does not answer once may answer a moment later: the request
+    // is already in the log, and a failed start would otherwise wait for a
+    // person to run `review --again`.
+    let mut tries = 0_usize;
+    let tab = loop {
+        let launched = mux.spawn_agent(&shprd_mux::AgentLaunch {
             space: &space.id,
             title: &title,
             argv: &argv,
@@ -1391,14 +1641,33 @@ fn open_reviewer(
             task: Some(task),
             program: &reviewer.agent,
             parent: parent.as_ref(),
-        })
-        .map_err(|err| CliError::other(anyhow!(err).context("starting the reviewer")))?;
+        });
+        match launched {
+            Ok(tab) => break tab,
+            Err(err) if tries < LAUNCH_BACKOFF_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(LAUNCH_BACKOFF_MS[tries]));
+                tries += 1;
+                let _ = err;
+            }
+            Err(err) => {
+                return Err(CliError::other(
+                    anyhow!(err).context("starting the reviewer"),
+                ));
+            }
+        }
+    };
+    // The tab is recorded right after the launch, before the brief goes in, so
+    // a crash from here on leaves a tab the watchdog can find, not a reviewer
+    // nobody tracks.
+    let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, task, brief.attempt);
+    spawn::write_tab(&record, &tab.id);
     // The tab exists from here on, so every failure closes it again.
     let started = deliver_review_turn(mux, env, reviewer, task, &text, &tab, brief_in_args);
     match started {
         Ok(()) => Ok((tab.id, title)),
         Err(err) => {
             spawn::close_tab(mux, &tab.id);
+            let _ = std::fs::remove_file(&record);
             Err(err)
         }
     }
@@ -1632,7 +1901,12 @@ pub fn review(
 ) -> Result<ReviewReport, CliError> {
     let state = env.spawn.ctx.state()?;
     let task = spawn::task_of(&state, &req.task)?;
-    let attempt = if req.again {
+    // A passed task whose branch moved after its review is reviewed again at its
+    // current head: the same attempt, its old verdict replaced by the new one.
+    let rereview = task.status == TaskStatus::Passed;
+    let attempt = if rereview {
+        passed_attempt(env, task)?
+    } else if req.again {
         restartable_attempt(task)?
     } else {
         let attempt = reviewed_attempt(task)?;
@@ -1660,7 +1934,7 @@ pub fn review(
     // A restart replaces the review it restarts: the old reviewer's tab is
     // closed and any findings it half-wrote are removed before the packet is
     // rebuilt, so nothing reads a stale verdict as this review's.
-    if req.again {
+    if req.again || rereview {
         // Refused before the first side effect, because a closed tab and a
         // removed file are not undone by an error on the next line.
         check_restartable_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
@@ -1673,7 +1947,12 @@ pub fn review(
         )?;
         clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
     }
-    let dir = write_packet(env, task, attempt)?;
+    let withheld = attempt
+        .report
+        .as_ref()
+        .map(|report| withheld_images(&report.proofs, reviewer.model.as_deref()))
+        .unwrap_or_default();
+    let (dir, head) = write_packet(env, task, attempt, &withheld)?;
     let brief_path = brief_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n);
     let brief = ReviewBrief {
         task,
@@ -1683,24 +1962,27 @@ pub fn review(
         model: reviewer.model.as_deref(),
         dir: &dir.display().to_string(),
         degraded: reviewer.degraded,
+        images_withheld: !withheld.is_empty(),
         prompt: Some(&prompt),
     };
     spawn::write_brief(&brief_path, &render_review_brief(&brief))?;
     // Who reviews, and whether the review can be independent, is a recorded
     // fact before the reviewer exists: a refused event opens no tab, and
     // `shprd land` reads this instead of guessing it out of prose.
+    let note = match (&reviewer.card_note, withheld.is_empty()) {
+        (note, true) => note.clone(),
+        (None, false) => Some(IMAGES_WITHHELD_NOTE.to_owned()),
+        (Some(note), false) => Some(format!("{note}; {IMAGES_WITHHELD_NOTE}")),
+    };
     env.spawn.ctx.commit(EventKind::ReviewRequested {
         task: task.id.clone(),
         attempt: attempt.n,
         reviewer: reviewer.agent.clone(),
         degraded: reviewer.degraded,
-        note: reviewer.card_note.clone(),
+        note,
+        head: Some(head),
     })?;
-    let (tab_id, tab) = open_reviewer(mux, env, &task.id, &reviewer, &dir, &brief, &brief_path)?;
-    spawn::write_tab(
-        &tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n),
-        &tab_id,
-    );
+    let (_, tab) = open_reviewer(mux, env, &task.id, &reviewer, &dir, &brief, &brief_path)?;
     Ok(ReviewReport {
         task: task.id.clone(),
         attempt: attempt.n,
@@ -1877,7 +2159,7 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
         .saturating_sub(shprd_watch::screen::VERDICT_LINES)..]
         .iter()
         .copied()
-        .filter(|line| !line.starts_with("$ ") && !line.starts_with("> "))
+        .filter(|line| !shprd_watch::screen::is_echo(line))
         .collect();
     let text = tail.join("\n");
     let phrase = shprd_agents::exhausted::exhausted_pane(patterns, &text)?;
@@ -1901,6 +2183,185 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
     })
 }
 
+/// Whether a second signal agrees with a spent pane: the reviewer's own record
+/// ends on an allowance, rate-limit or sign-in error, or its quota probe says
+/// the account is spent.
+fn corroborates(
+    record: Option<shprd_watch::records::ErrorKind>,
+    quota: Option<shprd_agents::quota::QuotaState>,
+) -> bool {
+    use shprd_watch::records::ErrorKind;
+    matches!(
+        record,
+        Some(ErrorKind::Quota | ErrorKind::RateLimit | ErrorKind::Auth)
+    ) || quota == Some(shprd_agents::quota::QuotaState::Dry)
+}
+
+/// The quota probe's word on `program`, for a program that has one.
+fn quota_state(program: &str, home: &Path, now_ms: u64) -> Option<shprd_agents::quota::QuotaState> {
+    // A test never asks a real usage endpoint or the real keychain; the probe
+    // caches its answer, so a phrase that stays on screen asks once per window.
+    if cfg!(test) || !matches!(program, "claude" | "codex" | "kilo") {
+        return None;
+    }
+    let mut ctx = shprd_agents::quota::ProbeContext::new(home.to_path_buf());
+    ctx.now_ms = now_ms;
+    Some(shprd_agents::quota::probe(program, &ctx).state)
+}
+
+/// How long a reviewer's record must sit untouched before its last message is
+/// taken for its final word.
+const RECORD_SETTLE: Duration = Duration::from_secs(10);
+
+/// [`RECORD_SETTLE`] in milliseconds.
+fn settle_ms() -> u64 {
+    u64::try_from(RECORD_SETTLE.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The text of the last thing a reviewer said, from its session record, when
+/// the record has settled, looking from the newest session begun after the
+/// request back to the oldest for one that holds a verdict. `None` when there is no record, it is still being
+/// written, or it ends on something other than an assistant message.
+fn last_reviewer_text(
+    env: &ReviewEnv<'_>,
+    spec: &HarnessSpec,
+    dir: &Path,
+    task: &str,
+    attempt: u32,
+) -> Option<String> {
+    use shprd_agents::transcript::{Role, Transcript};
+    // Only a session begun after this review was requested is its own. The
+    // request is when its tab record was written.
+    let since_ms = std::fs::metadata(tab_record_path(
+        &env.spawn.briefs_dir,
+        &env.spawn.run,
+        task,
+        attempt,
+    ))
+    .ok()
+    .and_then(|meta| meta.modified().ok())
+    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+    .and_then(|d| u64::try_from(d.as_millis()).ok());
+    let sessions = Transcript::locate_all_since(
+        &spec.transcript,
+        &env.spawn.transcript_roots,
+        &real_dir(dir),
+        since_ms,
+    );
+    let mut newest = true;
+    let mut fallback: Option<String> = None;
+    for transcript in sessions {
+        // A file's last write is its modification time; an OpenCode or Kilo
+        // session's is the newest row of its database. A folder store says
+        // nothing and is taken as settled; a file that cannot be read is not.
+        let settled = match transcript.last_written_ms() {
+            Some(at_ms) => {
+                let now_ms = shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock);
+                now_ms.saturating_sub(at_ms) >= settle_ms()
+            }
+            None => transcript.path().is_none(),
+        };
+        // The newest session still being written is the reviewer's live one:
+        // its final word is not in yet, and an older one is not its answer.
+        if !settled && newest {
+            return None;
+        }
+        newest = false;
+        if !settled {
+            continue;
+        }
+        let Ok(page) = transcript.read_tail() else {
+            continue;
+        };
+        let Some(last) = page.messages.iter().rev().find(|message| {
+            message.role != Role::News
+                && !(message.text.trim().is_empty() && message.tools.is_empty())
+        }) else {
+            continue;
+        };
+        if last.role == Role::Assistant
+            && shprd_core::review::extract_verdict_json(&last.text).is_some()
+        {
+            return Some(last.text.clone());
+        }
+        // The newest session said no verdict: it is the answer unless an older
+        // one holds one, so keep its text as the fallback.
+        if fallback.is_none() && last.role == Role::Assistant {
+            fallback = Some(last.text.clone());
+        }
+    }
+    fallback
+}
+
+/// Takes the verdict a reviewer said in its last message and writes it as the
+/// packet's `findings.json`, with `findings.collected` beside it naming where it
+/// came from. True when it wrote a verdict.
+///
+/// A pi reviewer in read-only mode has no tool that writes a file; the engine
+/// writes the verdict it said instead, and records that it did. OpenCode and
+/// Kilo reviewers write `findings.json` themselves (checked live in SHP-122),
+/// and this is their fallback when one only says its verdict: their session
+/// record is their program's database, read the same way.
+fn collect_verdict(env: &ReviewEnv<'_>, task: &str, attempt: u32, text: &str) -> bool {
+    let Some(json) = shprd_core::review::extract_verdict_json(text) else {
+        return false;
+    };
+    let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
+    let target = dir.join("findings.json");
+    let staged = dir.join("findings.json.collecting");
+    if write_file(&staged, &json).is_err() || std::fs::rename(&staged, &target).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return false;
+    }
+    let _ = write_file(
+        &dir.join("findings.collected"),
+        "the engine wrote findings.json from the reviewer's last message in its session record: \
+         the reviewer had no tool that writes it\n",
+    );
+    eprintln!("note: {task}: the engine collected the reviewer's verdict from its session record");
+    true
+}
+
+/// What a reviewer with no `findings.json` has done: its verdict is collected
+/// from its record when it said one, and it has ended when it said none.
+///
+/// `gone` says the reviewer's tab is closed. A reviewer that merely sits idle
+/// is judged only when its record shows it said something last; a program with
+/// no record to read is left to the clock.
+fn reviewer_ended(
+    env: &ReviewEnv<'_>,
+    task: &str,
+    attempt: u32,
+    reviewer: &str,
+    gone: bool,
+) -> Option<shprd_core::review::ReviewSwitch> {
+    let program = env
+        .spawn
+        .programs
+        .iter()
+        .find(|program| program.spec.id == reviewer)?;
+    let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
+    let mut cut_off = false;
+    match last_reviewer_text(env, &program.spec, &dir, task, attempt) {
+        Some(text) => {
+            if collect_verdict(env, task, attempt, &text) {
+                return None;
+            }
+            cut_off = shprd_core::review::verdict_cut_off(&text);
+        }
+        // Idle with nothing in its record: not started, or a program whose
+        // record cannot be read. Only a vanished tab is an ended review.
+        None if !gone => return None,
+        None => {}
+    }
+    Some(shprd_core::review::ReviewSwitch::Ended {
+        task: task.to_owned(),
+        attempt,
+        reviewer: reviewer.to_owned(),
+        cut_off,
+    })
+}
+
 /// One pass over the reviewers that are out: a reviewer whose account is spent
 /// is stopped, its program is remembered as dry, and the review starts again on
 /// the next reviewer in the settings list, with no question to anyone.
@@ -1912,8 +2373,7 @@ pub fn switch_exhausted(
     ctx: &Ctx,
     home: &Path,
 ) -> Vec<shprd_core::review::ReviewSwitch> {
-    use shprd_core::review::ReviewSwitch;
-    let mut out = Vec::new();
+    let out = Vec::new();
     let Ok(state) = ctx.state() else {
         return out;
     };
@@ -1933,11 +2393,44 @@ pub fn switch_exhausted(
     let Ok(env) = ReviewEnv::build(ctx, Some(home)) else {
         return out;
     };
+    switch_exhausted_in(mux, ctx, home, &env, &state, waiting, now_ms)
+}
+
+/// The body of [`switch_exhausted`] over an already built environment and the
+/// reviews it found waiting.
+fn switch_exhausted_in(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    home: &Path,
+    env: &ReviewEnv<'_>,
+    state: &shprd_core::state::RunState,
+    waiting: Vec<(String, u32, String)>,
+    now_ms: u64,
+) -> Vec<shprd_core::review::ReviewSwitch> {
+    use shprd_core::review::ReviewSwitch;
+    let mut out = Vec::new();
     for (task, attempt, reviewer) in waiting {
         // A verdict on its way is not a reviewer to move.
         let findings = findings_path(&env.reviews_dir, &env.spawn.run, &task, attempt);
         if findings.exists() {
             continue;
+        }
+        // A review that already has its stuck card is still waited on: its
+        // verdict is collected from the reviewer's record whatever its pane
+        // says, and the gate it records closes the card.
+        if shprd_core::review::stuck_card_open(state, &task)
+            && let Some(program) = env
+                .spawn
+                .programs
+                .iter()
+                .find(|program| program.spec.id == reviewer)
+        {
+            let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+            if let Some(text) = last_reviewer_text(env, &program.spec, &dir, &task, attempt)
+                && collect_verdict(env, &task, attempt, &text)
+            {
+                continue;
+            }
         }
         let Ok(tab) = std::fs::read_to_string(tab_record_path(
             &env.spawn.briefs_dir,
@@ -1947,8 +2440,17 @@ pub fn switch_exhausted(
         )) else {
             continue;
         };
-        let Ok(Some(pane)) = crate::cmd::watch::pane_for(mux, &env.spawn, tab.trim()) else {
-            continue;
+        let pane = match crate::cmd::watch::pane_for(mux, &env.spawn, tab.trim()) {
+            Ok(Some(pane)) => pane,
+            // Only a host that answered without the tab says the reviewer is
+            // gone; one that failed to answer says nothing.
+            Ok(None) => {
+                if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, true) {
+                    out.push(ended);
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         let (Ok(screen), Ok(agent_state)) = (
             mux.read(&pane, shprd_watch::screen::WINDOW_LINES),
@@ -1964,7 +2466,30 @@ pub fn switch_exhausted(
             .map(|program| program.spec.dry_patterns.clone())
             .unwrap_or_default();
         let working = agent_state == shprd_mux::AgentState::Working;
-        let Some(spent) = spent_pane(&patterns, &screen, working, now_ms) else {
+        // The pane's words are one signal; a reviewer that ends its turn with
+        // "the change adds a rate limit" is not out of anything. Its program is
+        // only stopped and remembered as dry when its own record or its quota
+        // probe says so too (A50).
+        let spent = spent_pane(&patterns, &screen, working, now_ms).filter(|_| {
+            let program = shprd_watch::fallback::program_of(&reviewer);
+            let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+            let home = &env.spawn.transcript_roots.home;
+            let record =
+                shprd_watch::records::locate::cut(program, home, &packet).map(|cut| cut.kind);
+            // The record answers first; the probe (a network call) only when
+            // the record says nothing.
+            corroborates(record, None) || corroborates(record, quota_state(program, home, now_ms))
+        });
+        let Some(spent) = spent else {
+            // A reviewer that stopped without a verdict is not hung: it is
+            // finished, and a card says so at once.
+            if matches!(
+                agent_state,
+                shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
+            ) && let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false)
+            {
+                out.push(ended);
+            }
             continue;
         };
         let already = state
@@ -2043,6 +2568,90 @@ mod tests {
         let text = proof_section(&copies);
         assert!(text.contains(&format!("`.shprd/proof/run.txt` is at `{first}`")));
         assert!(text.contains("`.shprd/proof/missing.txt` could not be copied"));
+    }
+
+    #[test]
+    fn only_images_and_notes_under_a_proof_folder_reach_the_packet() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir_all(tree.join(".shprd/proof")).unwrap();
+        std::fs::create_dir_all(tree.join("proof")).unwrap();
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        for file in [
+            ".shprd/proof/a.md",
+            "proof/b.txt",
+            ".shprd/proof/c.json",
+            ".shprd/proof/d.diff",
+            "src/notes.txt",
+            "src/shot.png",
+            "README.md",
+        ] {
+            std::fs::write(tree.join(file), "x").unwrap();
+        }
+        let packet = dir.path().join("packet");
+        std::fs::create_dir(&packet).unwrap();
+        let named: Vec<String> = [
+            ".shprd/proof/a.md",
+            "proof/b.txt",
+            ".shprd/proof/c.json",
+            ".shprd/proof/d.diff",
+            "src/notes.txt",
+            "src/shot.png",
+            "README.md",
+        ]
+        .map(String::from)
+        .to_vec();
+        let copies = copy_proofs(&tree, &named, &packet);
+        let copied: Vec<bool> = copies.iter().map(|(_, copy)| copy.is_some()).collect();
+        assert_eq!(copied, [true, true, false, false, false, false, false]);
+        let text = proof_section(&copies);
+        assert!(text.contains("`src/notes.txt` could not be copied"));
+        assert!(text.contains("not under the worktree's proof/ or .shprd/proof/ folder"));
+    }
+
+    /// A full-window retina screenshot is commonly 3 to 8 MB: it was dropped
+    /// with a message that did not say why, so the reviewer went without the one
+    /// artifact a UI task owes. A picture is now copied downscaled instead.
+    #[test]
+    fn a_large_image_proof_is_copied_downscaled() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir_all(tree.join(".shprd/proof")).unwrap();
+        // A screenshot-sized picture, which weighs megabytes as a PNG.
+        let mut pixels = image::RgbaImage::new(4000, 2500);
+        for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x % 256) as u8, (y % 256) as u8, 200, 255]);
+        }
+        let shot = tree.join(".shprd/proof/window.png");
+        image::DynamicImage::ImageRgba8(pixels)
+            .save_with_format(&shot, image::ImageFormat::Png)
+            .unwrap();
+        let packet = dir.path().join("packet");
+        std::fs::create_dir(&packet).unwrap();
+        let copies = copy_proofs(&tree, &[".shprd/proof/window.png".to_string()], &packet);
+        let copy = copies[0].1.clone().expect("the screenshot is copied");
+        let copied = image::open(packet.join(&copy)).expect("the copy is a picture");
+        assert_eq!(
+            (copied.width(), copied.height()),
+            (PROOF_IMAGE_SIDE, 1000),
+            "the copy is downscaled, not dropped"
+        );
+        assert!(
+            std::fs::metadata(packet.join(&copy)).unwrap().len() < 2 * 1024 * 1024,
+            "the copy is small enough to send"
+        );
+    }
+
+    /// A secret is never a proof: the hand-in refuses one, and a packet never
+    /// copies one to a reviewer.
+    #[test]
+    fn a_proof_that_is_not_a_picture_or_text_is_refused() {
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/.env"));
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/key.pem"));
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/out.bin"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/shot.png"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/tests.txt"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/diff.diff"));
     }
 
     #[test]
@@ -2249,7 +2858,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m4".to_string(),
             })
@@ -2343,8 +2952,8 @@ project_dirs = []
             ReviewEnv {
                 spawn: SpawnEnv {
                     ctx,
-                    layout: Layout::default_for_home(self.home.path()),
-                    briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                    layout: Layout::from_settings(self.home.path(), &ctx.root),
+                    briefs_dir: Layout::from_settings(self.home.path(), &ctx.root).briefs_dir(),
                     prompts_dir: shprd_core::prompts::prompts_dir(
                         &self.home.path().join(".config"),
                     ),
@@ -2366,7 +2975,7 @@ project_dirs = []
                     ready_wait: Duration::ZERO,
                     transcript_roots,
                 },
-                reviews_dir: self.home.path().join(".shprd").join("reviews"),
+                reviews_dir: Layout::from_settings(self.home.path(), &ctx.root).reviews_root(),
                 reviewer: reviewer_role(reviewer),
                 // No wait before the retry either, so the two delivery tests run
                 // through the same path without sleeping.
@@ -2411,7 +3020,8 @@ project_dirs = []
     fn escalations(ctx: &Ctx) -> Vec<(Option<String>, String, String)> {
         let (_, events) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
         events
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|event| match event.kind {
                 EventKind::Escalated {
                     task,
@@ -2587,6 +3197,7 @@ project_dirs = []
             task,
             asks: &asks,
             proof_copies: &[],
+            withheld_images: &[],
             protected: &[],
         })
     }
@@ -2604,6 +3215,7 @@ project_dirs = []
             task: &task,
             asks: &[],
             proof_copies: &[],
+            withheld_images: &[],
             protected: &[],
         });
         assert!(
@@ -2624,6 +3236,7 @@ project_dirs = []
             task: &task,
             asks: &[],
             proof_copies: &[],
+            withheld_images: &[],
             protected: &["AGENTS.md".to_string()],
         });
         assert!(
@@ -3182,11 +3795,10 @@ project_dirs = []
         assert_eq!(cwd, real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1)));
         assert_eq!(
             cwd,
-            real_dir(scratch.home.path())
-                .join(".shprd")
-                .join("reviews")
+            real_dir(&env.spawn.layout.reviews_root())
                 .join("t1")
-                .join("T1-a1")
+                .join("T1-a1"),
+            "the packet is keyed on the repository as well as the run"
         );
         assert_ne!(
             cwd,
@@ -3275,7 +3887,14 @@ project_dirs = []
                     installed: true,
                 },
                 Program {
-                    spec: fake_spec("codex", "openai"),
+                    // Its session record is readable, so its read-only mode can
+                    // hand in a verdict.
+                    spec: {
+                        let mut spec = fake_spec("codex", "openai");
+                        spec.transcript.format =
+                            Some(shprd_agents::spec::TranscriptFormat::PiJsonl);
+                        spec
+                    },
                     installed: true,
                 },
             ],
@@ -3867,6 +4486,60 @@ project_dirs = []
         );
     }
 
+    /// Records a passing review verdict for the newest request, as the engine does.
+    fn pass_review(ctx: &Ctx) {
+        let request = recorded_reviews(ctx)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("the review request is missing"));
+        ctx.as_actor(Actor::Engine)
+            .commit(EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: REVIEW_GATE.to_string(),
+                findings: Vec::new(),
+                source: Some(ReviewSource {
+                    reviewer: request.reviewer.clone(),
+                    findings_sha256: "ba7816bf".to_string(),
+                    request_seq: request.seq,
+                }),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// SHP-118: the card and the news offer a review of a passed task whose
+    /// branch moved; it reviews the current head of the same attempt.
+    #[test]
+    fn a_passed_task_whose_branch_moved_is_reviewed_again_at_its_new_head() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let env = scratch.review_env(&ctx, Some("codex/m1"));
+        let mux = scratch.mux();
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        pass_review(&ctx);
+        // Nothing moved: the verdict covers the head, so a plain review is refused.
+        let err = review(&mux, &env, &request(false)).expect_err("nothing moved");
+        assert!(format!("{err}").contains("already has a review verdict"));
+
+        let root = scratch.root();
+        git(root, &["checkout", "-q", "feature/t1"]);
+        std::fs::write(root.join("README.md"), "scratch\nand more change\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "t1 more work"]);
+        git(root, &["checkout", "-q", "main"]);
+        let moved = Git::new(root).rev_parse("feature/t1").unwrap();
+
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Passed);
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = &state.tasks["T1"];
+        assert_eq!(task.status, TaskStatus::Reported, "the review is out again");
+        assert_eq!(task.attempts.len(), 1, "the same attempt");
+        assert_eq!(shprd_core::rules::reviewed_head(task), Some(moved.as_str()));
+        assert_eq!(recorded_reviews(&ctx).len(), 2);
+    }
+
     /// A restart never deletes findings the reviewer finished writing.
     ///
     /// The reviewer can be ahead of the watch: the file is written and valid,
@@ -4066,6 +4739,7 @@ project_dirs = []
     fn open_tabs(mux: &FakeMux, env: &ReviewEnv<'_>) -> Vec<String> {
         let _ = env;
         let mut ids: Vec<String> = spawn::all_handles(mux)
+            .unwrap_or_default()
             .into_iter()
             .map(|tab| tab.id.to_string())
             .collect();
@@ -4290,7 +4964,15 @@ project_dirs = []
         let chosen = choose_reviewer(&role, "claude", Some("sonnet"), &programs, false)
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(chosen.agent, "codex");
-        assert!(chosen.card_note.is_none());
+        // No fallback ran: the only note is the passed-over read-only mode.
+        assert!(
+            chosen
+                .card_note
+                .as_deref()
+                .is_none_or(|note| note.contains("passed over") && !note.contains("instead")),
+            "{:?}",
+            chosen.card_note
+        );
         // Whenever a fallback reviews, the card says why.
         let mut role = role;
         role.agent = Some(Sourced::new("nosuch".to_owned(), Source::Legacy));
@@ -4430,6 +5112,34 @@ project_dirs = []
     }
 
     #[test]
+    fn a_spent_pane_needs_a_second_signal() {
+        use shprd_agents::quota::QuotaState;
+        use shprd_watch::records::ErrorKind;
+        // A reviewer that wrote "rate limit" in its last turn: nothing agrees.
+        assert!(!corroborates(None, None));
+        assert!(!corroborates(
+            Some(ErrorKind::Overloaded),
+            Some(QuotaState::Ok)
+        ));
+        assert!(!corroborates(None, Some(QuotaState::Unknown)));
+        // Its own record, or its quota probe, says it is spent.
+        assert!(corroborates(Some(ErrorKind::Quota), None));
+        assert!(corroborates(Some(ErrorKind::RateLimit), None));
+        assert!(corroborates(Some(ErrorKind::Auth), None));
+        assert!(corroborates(None, Some(QuotaState::Dry)));
+        // A pane that only talks about rate limits is not a phrase at all.
+        assert!(
+            spent_pane(
+                &[],
+                "Summary: the change adds a rate limit to the API",
+                false,
+                0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn a_dry_mark_ends_at_the_time_the_cli_gave() {
         let mut state = shprd_core::state::RunState::default();
         state.agents.insert(
@@ -4560,9 +5270,11 @@ project_dirs = []
         commit_file(&repo, "own.txt");
         git_ok(&repo, &["branch", "-f", "integration/m11", &seed]);
 
-        let diff = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
+        let (diff, head) = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
         assert!(diff.contains("own.txt"), "{diff}");
         assert!(!diff.contains("landed.txt"), "{diff}");
+        // The head the review request records is the commit the diff ends at.
+        assert_eq!(head, git_ok(&repo, &["rev-parse", "task"]));
     }
 
     #[test]
@@ -4578,7 +5290,606 @@ project_dirs = []
         git_ok(&repo, &["checkout", "-b", "task"]);
         // A task that declared some other folder changes a file outside it.
         commit_file(&repo, "elsewhere.txt");
-        let diff = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
+        let (diff, _) = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
         assert!(diff.contains("elsewhere.txt"), "{diff}");
+    }
+
+    /// Writes a pi session record for the packet folder, aged past the settle
+    /// window, whose last message is the assistant's `text`.
+    fn pi_record_for(scratch: &Scratch, env: &mut ReviewEnv<'_>, text: &str) {
+        pi_session(scratch, env, "2099-01-01_s1.jsonl", text, 120);
+    }
+
+    /// One named pi session for the packet folder, last written `age` seconds ago.
+    fn pi_session(scratch: &Scratch, env: &mut ReviewEnv<'_>, name: &str, text: &str, age: u64) {
+        use shprd_agents::transcript::{Roots, cwd_slug};
+        env.spawn.transcript_roots = Roots::at(scratch.home.path());
+        let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
+        std::fs::create_dir_all(&packet).unwrap();
+        let slug = cwd_slug(shprd_agents::spec::TranscriptFormat::PiJsonl, &packet);
+        let dir = scratch.home.path().join(".pi/agent/sessions").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = serde_json::json!({
+            "type": "message",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}
+        });
+        let file = dir.join(name);
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(age);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    fn pi_env<'a>(scratch: &Scratch, ctx: &'a Ctx) -> ReviewEnv<'a> {
+        scratch.review_env_with(
+            ctx,
+            Some("pi"),
+            vec![Program {
+                spec: shipped_spec("pi"),
+                installed: true,
+            }],
+        )
+    }
+
+    #[test]
+    fn a_read_only_pi_reviewers_last_message_becomes_a_recorded_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        let verdict = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n```";
+        pi_record_for(
+            &scratch,
+            &mut env,
+            &format!("Here is my review.\n{verdict}"),
+        );
+        // The reviewer's pane is still there but idle: the engine takes the verdict.
+        let out = reviewer_ended(&env, "T1", 1, "pi", false);
+        assert!(out.is_none(), "a verdict is not an ended review: {out:?}");
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json"))
+            .expect("findings.json is written and readable");
+        assert_eq!(findings[0].title, "t");
+        let marker = std::fs::read_to_string(packet.join("findings.collected")).unwrap();
+        assert!(
+            marker.contains("the engine wrote findings.json"),
+            "{marker}"
+        );
+    }
+
+    const VERDICT: &str = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n```";
+
+    /// Stamps the review's request (its tab record) `secs` from now.
+    fn request_at(env: &ReviewEnv<'_>, secs: i64) {
+        let path = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, "T1", 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "tab\n").unwrap();
+        let at = if secs >= 0 {
+            std::time::SystemTime::now() + Duration::from_secs(secs.unsigned_abs())
+        } else {
+            std::time::SystemTime::now() - Duration::from_secs(secs.unsigned_abs())
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_aborted_newest_session_falls_back_to_an_older_one_with_a_verdict() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        request_at(&env, -3600);
+        pi_session(&scratch, &mut env, "a_old.jsonl", VERDICT, 300);
+        pi_session(&scratch, &mut env, "b_new.jsonl", "Operation aborted", 60);
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
+        assert_eq!(findings[0].title, "t");
+    }
+
+    #[test]
+    fn a_session_from_before_the_request_is_ignored() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        request_at(&env, 3600);
+        pi_session(&scratch, &mut env, "a_old.jsonl", VERDICT, 300);
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "pi", false),
+            None | Some(shprd_core::review::ReviewSwitch::Ended { .. })
+        ));
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    /// A task with a pi review requested, optionally with its stuck card raised.
+    fn pi_review_waiting(scratch: &Scratch, ctx: &Ctx, stuck: bool) {
+        scratch.reported(ctx);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "pi".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        if stuck {
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: shprd_core::review::stuck_ask(1, 1),
+                ask_kind: shprd_core::ask::AskKind::Question,
+                text: "not finished after 30 minutes".to_string(),
+                options: shprd_core::review::stuck_options(),
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+
+    const FENCED_CLEAN: &str = "Done.\n```json\n[]\n```";
+
+    #[test]
+    fn a_verdict_said_after_the_stuck_card_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        let state = ctx.state().unwrap();
+        assert!(shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        let out = switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_stuck_review_with_no_verdict_yet_collects_nothing() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, "still reading the diff");
+        let state = ctx.state().unwrap();
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn an_unfenced_json_verdict_at_the_end_of_a_message_is_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(
+            &scratch,
+            &mut env,
+            "Review done [see below].\n{\"findings\": [{\"severity\":\"major\",\"title\":\"raw\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]}",
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
+        assert_eq!(findings[0].title, "raw");
+    }
+
+    #[test]
+    fn a_verdict_said_while_the_review_is_merely_pending_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, false);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        // The reviewer's tab is recorded, and the host no longer has it.
+        request_at(&env, -3600);
+        let state = ctx.state().unwrap();
+        assert!(!shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn a_pi_reviewer_that_said_no_verdict_has_ended_and_one_with_no_record_has_not() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        // Idle with no record at all: not started, left to the clock.
+        env.spawn.transcript_roots = shprd_agents::transcript::Roots::at(scratch.home.path());
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        // Its tab gone with no record: ended.
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "pi", true),
+            Some(shprd_core::review::ReviewSwitch::Ended { .. })
+        ));
+        // Idle after a message that holds no findings: ended, at once.
+        pi_record_for(&scratch, &mut env, "I looked at the diff; it seems fine.");
+        match reviewer_ended(&env, "T1", 1, "pi", false) {
+            Some(shprd_core::review::ReviewSwitch::Ended {
+                task,
+                attempt,
+                reviewer,
+                cut_off,
+            }) => {
+                assert_eq!((task.as_str(), attempt, reviewer.as_str()), ("T1", 1, "pi"));
+                assert!(!cut_off);
+            }
+            other => panic!("expected an ended review, got {other:?}"),
+        }
+        // A last message that stops inside its findings block is cut off.
+        pi_record_for(
+            &scratch,
+            &mut env,
+            "Verdict:\n```json\n{\"findings\": [{\"sev",
+        );
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "pi", false),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: true, .. })
+        ));
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn a_reviewer_whose_program_cannot_read_a_record_is_refused_a_read_only_mode() {
+        // pi reads its record, so its read-only mode may review.
+        let scratch = Scratch::new();
+        let programs = vec![Program {
+            spec: shipped_spec("pi"),
+            installed: true,
+        }];
+        let mut role = reviewer_role(Some("pi/Command Code/z-ai/glm-5.3-flash"));
+        role.perm = Some(Sourced::new("read-only".to_string(), Source::You));
+        let chosen = choose_reviewer(&role, "claude", Some("claude-opus-5-5"), &programs, true)
+            .expect("pi reviews");
+        assert_eq!(chosen.perm.as_deref(), Some("read-only"));
+        let _ = scratch;
+        // A program with no session reader never keeps one.
+        let mut blind = shipped_spec("pi");
+        blind.transcript.format = None;
+        let programs = vec![Program {
+            spec: blind,
+            installed: true,
+        }];
+        let chosen = choose_reviewer(&role, "claude", Some("claude-opus-5-5"), &programs, true)
+            .expect("pi still reviews");
+        assert_eq!(chosen.perm, None, "its read-only mode cannot hand in");
+        // The card says which mode was passed over and why.
+        let note = chosen.card_note.expect("a card note");
+        assert!(
+            note.contains("passed over") && note.contains("read-only"),
+            "{note}"
+        );
+    }
+
+    /// Loads a session recorded from a live OpenCode or Kilo reviewer (SHP-122,
+    /// `tests/fixtures/review-records`) into `<data home>/<program>/<program>.db`,
+    /// the database the program's `[transcript]` names, with the packet folder
+    /// as the session's directory. `last_text` replaces the words of the last
+    /// text part (an adapted record); `fresh` stamps the last row as written now.
+    fn recorded_db_session(
+        scratch: &Scratch,
+        env: &mut ReviewEnv<'_>,
+        program: &str,
+        fixture: &str,
+        last_text: Option<&str>,
+        fresh: bool,
+    ) {
+        use shprd_agents::transcript::Roots;
+        env.spawn.transcript_roots = Roots::at(scratch.home.path());
+        let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
+        std::fs::create_dir_all(&packet).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/review-records")
+            .join(fixture);
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut rows = recorded["rows"].as_array().unwrap().clone();
+        if let Some(text) = last_text {
+            let last = rows
+                .iter_mut()
+                .rev()
+                .find(|row| row["table"] == "part" && row["data"]["type"] == "text")
+                .unwrap();
+            last["data"]["text"] = serde_json::Value::String(text.to_string());
+        }
+        let now = i64::try_from(shprd_core::log::Clock::now_ms(
+            &shprd_core::log::SystemClock,
+        ))
+        .unwrap();
+        if fresh {
+            rows.last_mut().unwrap()["time_updated"] = serde_json::json!(now);
+        }
+        let dir = scratch.home.path().join(".local/share").join(program);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join(format!("{program}.db"))).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL,
+                title TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        let created = rows
+            .iter()
+            .filter_map(|row| row["time_created"].as_i64())
+            .min()
+            .unwrap();
+        let updated = rows
+            .iter()
+            .filter_map(|row| row["time_updated"].as_i64())
+            .max()
+            .unwrap();
+        let directory = packet.display().to_string();
+        db.execute(
+            "INSERT INTO session VALUES ('ses_fixture', 'proj', NULL, 'review', ?1, 'review', \
+             '1', ?2, ?3)",
+            (&directory, created, updated),
+        )
+        .unwrap();
+        for row in &rows {
+            let data = row["data"].to_string().replace("{packet}", &directory);
+            let id = row["id"].as_str().unwrap();
+            let times = (
+                row["time_created"].as_i64().unwrap(),
+                row["time_updated"].as_i64().unwrap(),
+            );
+            if row["table"] == "message" {
+                db.execute(
+                    "INSERT INTO message VALUES (?1, 'ses_fixture', ?2, ?3, ?4)",
+                    (id, times.0, times.1, &data),
+                )
+                .unwrap();
+            } else {
+                db.execute(
+                    "INSERT INTO part VALUES (?1, ?2, 'ses_fixture', ?3, ?4, ?5)",
+                    (
+                        id,
+                        row["message_id"].as_str().unwrap(),
+                        times.0,
+                        times.1,
+                        &data,
+                    ),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn program_env<'a>(scratch: &Scratch, ctx: &'a Ctx, program: &str) -> ReviewEnv<'a> {
+        scratch.review_env_with(
+            ctx,
+            Some(program),
+            vec![Program {
+                spec: shipped_spec(program),
+                installed: true,
+            }],
+        )
+    }
+
+    /// The live finding for both programs: under the engine's launch they write
+    /// `findings.json` with their own write tool. The pass leaves such a verdict
+    /// alone and writes no `findings.collected` beside it.
+    #[test]
+    fn opencode_and_kilo_reviewers_write_findings_themselves_and_are_left_alone() {
+        for (program, fixture) in [
+            ("opencode", "opencode-wrote-findings.json"),
+            ("kilo", "kilo-wrote-findings.json"),
+        ] {
+            let recorded = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/review-records")
+                    .join(fixture),
+            )
+            .unwrap();
+            let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+            assert!(
+                recorded["rows"].as_array().unwrap().iter().any(|row| {
+                    row["data"]["tool"] == "write"
+                        && row["data"]["state"]["input"]["filePath"]
+                            .as_str()
+                            .is_some_and(|path| path.ends_with("/findings.json"))
+                }),
+                "{program}: the recorded reviewer wrote findings.json itself"
+            );
+            let scratch = Scratch::new();
+            let ctx = scratch.ctx();
+            scratch.reported(&ctx);
+            let mut env = program_env(&scratch, &ctx, program);
+            recorded_db_session(&scratch, &mut env, program, fixture, None, false);
+            let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+            let written = "[{\"severity\":\"major\",\"title\":\"own\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n";
+            std::fs::write(packet.join("findings.json"), written).unwrap();
+            let state = ctx.state().unwrap();
+            let out = switch_exhausted_in(
+                &FakeMux::default(),
+                &ctx,
+                scratch.home.path(),
+                &env,
+                &state,
+                vec![("T1".to_string(), 1, program.to_string())],
+                0,
+            );
+            assert!(out.is_empty(), "{program}: {out:?}");
+            assert_eq!(
+                std::fs::read_to_string(packet.join("findings.json")).unwrap(),
+                written,
+                "{program}: its own verdict is kept as written"
+            );
+            assert!(!packet.join("findings.collected").exists(), "{program}");
+        }
+    }
+
+    #[test]
+    fn an_opencode_reviewer_that_only_said_its_verdict_has_it_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "opencode");
+        // The live record ends on the verdict in a fenced json block.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "opencode",
+            "opencode-wrote-findings.json",
+            None,
+            false,
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "opencode", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json"))
+            .expect("the engine wrote findings.json from the record");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(
+            findings[0].title,
+            "greet output is missing the trailing exclamation mark"
+        );
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_kilo_reviewer_that_only_said_its_verdict_has_it_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "kilo");
+        // Adapted: the live Kilo reviewer wrote the file, so its last words are
+        // replaced by a verdict said in an unfenced object.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "kilo",
+            "kilo-wrote-findings.json",
+            Some(
+                "Review done.\n{\"findings\": [{\"severity\":\"major\",\"title\":\"said\",\"location\":\"src/lib.rs:2\",\"detail\":\"d\"}]}",
+            ),
+            false,
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "kilo", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
+        assert_eq!(findings[0].title, "said");
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_kilo_reviewer_that_ended_on_prose_with_no_file_has_ended() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "kilo");
+        // The live record's last words name no JSON; with no findings.json in
+        // the packet the review has ended, and says so at once.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "kilo",
+            "kilo-wrote-findings.json",
+            None,
+            false,
+        );
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "kilo", false),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: false, .. })
+        ));
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn a_kilo_reviewer_its_provider_refused_has_ended() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "kilo");
+        // The turn ended on an error with no parts: that error is its last word.
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "kilo",
+            "kilo-provider-refused.json",
+            None,
+            false,
+        );
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "kilo", false),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: false, .. })
+        ));
+    }
+
+    #[test]
+    fn a_database_session_still_being_written_is_not_read_yet() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = program_env(&scratch, &ctx, "opencode");
+        recorded_db_session(
+            &scratch,
+            &mut env,
+            "opencode",
+            "opencode-wrote-findings.json",
+            None,
+            true,
+        );
+        // Its last row was written just now: not its final word yet, so neither
+        // a verdict nor an ended review.
+        assert!(reviewer_ended(&env, "T1", 1, "opencode", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn image_proof_goes_only_to_a_reviewer_whose_model_reads_images() {
+        let proofs = vec![
+            ".shprd/proof/ui.png".to_string(),
+            ".shprd/proof/run.txt".to_string(),
+        ];
+        assert_eq!(
+            withheld_images(&proofs, Some("z-ai/glm-5.3-flash")),
+            vec![".shprd/proof/ui.png".to_string()]
+        );
+        assert!(withheld_images(&proofs, Some("claude-opus-5-5")).is_empty());
+        assert!(withheld_images(&proofs, None).is_empty());
+        let text = withheld_section(&[".shprd/proof/ui.png".to_string()]);
+        assert!(
+            text.contains("cannot see") || text.contains("does not read images"),
+            "{text}"
+        );
     }
 }

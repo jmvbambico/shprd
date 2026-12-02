@@ -67,9 +67,10 @@
 //! - Commit: `a3f327a` (tag `v3.1.34`)
 //! - License: MIT — Copyright (c) 2026 Elias Stravik
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -331,6 +332,40 @@ impl Transcript {
         }
     }
 
+    /// When the session was last written, in ms since the epoch: the file's
+    /// modification time, or for a database session the newest `time_updated`
+    /// of its message and part rows. `None` when it cannot be told (a folder
+    /// store, a file or database that cannot be read).
+    ///
+    /// A reader that wants a session's final word waits until this is a while
+    /// ago: a record still being written is a turn still under way.
+    pub fn last_written_ms(&self) -> Option<u64> {
+        match &self.source {
+            Source::File(path) => std::fs::metadata(path)
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok()),
+            Source::Database { path, session } => {
+                let connection = open_ro(path)?;
+                let newest: Option<i64> = connection
+                    .query_row(
+                        "SELECT MAX(t) FROM (\
+                         SELECT MAX(time_updated) AS t FROM message WHERE session_id = ?1 \
+                         UNION ALL \
+                         SELECT MAX(time_updated) AS t FROM part WHERE session_id = ?1)",
+                        (session,),
+                        |row| row.get(0),
+                    )
+                    .ok()?;
+                newest.and_then(|ms| u64::try_from(ms).ok())
+            }
+            Source::Store { .. } => None,
+        }
+    }
+
     /// Find the newest session `format`/`location` describes for `cwd`.
     ///
     /// A program whose files for this directory are not there answers `None`:
@@ -367,6 +402,38 @@ impl Transcript {
     ) -> Option<Transcript> {
         let format = spec.format?;
         let location = spec.location.as_deref()?;
+        // An agent's own session is the first one begun since it started, and a
+        // session begun later cannot have begun earlier: once found it stays the
+        // answer while its record is there. A chat pane asks every few seconds,
+        // so it is remembered instead of found again by listing, `stat`ing and
+        // (for codex) opening every candidate (audit A49).
+        let key = since_ms.map(|since| LocateKey {
+            format,
+            location: location.to_owned(),
+            roots: roots.clone(),
+            cwd: cwd.to_path_buf(),
+            since,
+        });
+        if let Some(key) = &key
+            && let Some(found) = located(key)
+        {
+            return Some(found);
+        }
+        let found = Self::find(format, location, roots, cwd, since_ms)?;
+        if let Some(key) = key {
+            remember_located(key, &found);
+        }
+        Some(found)
+    }
+
+    /// [`Transcript::locate_since`] without the memory: a look on disk.
+    fn find(
+        format: TranscriptFormat,
+        location: &str,
+        roots: &Roots,
+        cwd: &Path,
+        since_ms: Option<u64>,
+    ) -> Option<Transcript> {
         match format {
             TranscriptFormat::OpencodeStorage => {
                 locate_store(&expand_path(location, roots)?, cwd, since_ms)
@@ -376,6 +443,49 @@ impl Transcript {
             }
             _ => locate_file(format, location, roots, cwd, since_ms),
         }
+    }
+
+    /// Whether this session's record is still on disk.
+    fn still_there(&self) -> bool {
+        match &self.source {
+            Source::File(path) | Source::Database { path, .. } => path.is_file(),
+            Source::Store { root, .. } => root.is_dir(),
+        }
+    }
+
+    /// Every session `spec` describes for `cwd` that began at `since_ms` or
+    /// later, newest first (by last write). Only the JSONL programs keep one
+    /// file a session; the others answer their single [`Transcript::locate_since`].
+    pub fn locate_all_since(
+        spec: &TranscriptSpec,
+        roots: &Roots,
+        cwd: &Path,
+        since_ms: Option<u64>,
+    ) -> Vec<Transcript> {
+        let (Some(format), Some(location)) = (spec.format, spec.location.as_deref()) else {
+            return Vec::new();
+        };
+        if matches!(
+            format,
+            TranscriptFormat::OpencodeStorage | TranscriptFormat::OpencodeSqlite
+        ) {
+            return Self::locate_since(spec, roots, cwd, since_ms)
+                .into_iter()
+                .collect();
+        }
+        let mut files = collect_files(format, location, roots, cwd, since_ms);
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        files
+            .into_iter()
+            .filter_map(|(_, path)| {
+                let session = path.file_stem()?.to_str()?.to_owned();
+                Some(Transcript {
+                    format,
+                    session,
+                    source: Source::File(path),
+                })
+            })
+            .collect()
     }
 
     /// Read what the record gained since `since`.
@@ -425,14 +535,11 @@ impl Transcript {
                 Ok(self.indexed_page(page, start, stop))
             }
             Source::Database { path, session } => {
-                let rows = database_messages(path, session)?;
-                let total = rows.len();
-                let stop = end.map_or(total, |end| end.min(total));
-                let start = stop.saturating_sub(MAX_MESSAGES);
-                let page = rows[start..stop]
-                    .iter()
-                    .filter_map(database_message)
-                    .collect();
+                let (start, stop, rows) = database_page(path, session, |total| {
+                    let stop = end.map_or(total, |end| end.min(total));
+                    (stop.saturating_sub(MAX_MESSAGES), stop)
+                })?;
+                let page = rows.iter().filter_map(database_message).collect();
                 Ok(self.indexed_page(page, start, stop))
             }
         }
@@ -522,11 +629,38 @@ impl Transcript {
             source,
         };
         let mut file = std::fs::File::open(path).map_err(fail)?;
-        let len = file.metadata().map_err(fail)?.len();
+        let meta = file.metadata().map_err(fail)?;
+        let len = meta.len();
+        // A record that has not grown or been touched since the last look waits on
+        // the same question: the tail is read and parsed again only when it moved.
+        let stamp = (len, meta.modified().ok());
+        static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
+        if let Ok(asked) = ASKED.lock()
+            && let Some((_, _, question)) = asked
+                .iter()
+                .find(|(seen, at, _)| seen == path && *at == stamp)
+        {
+            return Ok(question.clone());
+        }
+        let question = Self::question_in(&mut file, len).map_err(fail)?;
+        if let Ok(mut asked) = ASKED.lock() {
+            asked.retain(|(seen, _, _)| seen != path);
+            asked.push((path.clone(), stamp, question.clone()));
+            let over = asked.len().saturating_sub(LOCATED_KEPT);
+            asked.drain(..over);
+        }
+        Ok(question)
+    }
+
+    /// The question the last [`MAX_BYTES`] of a Claude record wait on.
+    fn question_in(
+        file: &mut std::fs::File,
+        len: u64,
+    ) -> Result<Option<PendingQuestion>, std::io::Error> {
         let start = len.saturating_sub(MAX_BYTES as u64);
-        file.seek(SeekFrom::Start(start)).map_err(fail)?;
+        file.seek(SeekFrom::Start(start))?;
         let mut buffer = Vec::with_capacity((len - start) as usize);
-        file.read_to_end(&mut buffer).map_err(fail)?;
+        file.read_to_end(&mut buffer)?;
         // A window that starts mid-line leaves that partial line out.
         let skip = if start > 0 {
             buffer
@@ -675,20 +809,20 @@ impl Transcript {
         session: &str,
         from: usize,
     ) -> Result<Page, TranscriptError> {
-        let rows = database_messages(path, session)?;
-        let total = rows.len();
-        let mut page = Vec::new();
-        let mut position = from.min(total);
-        while position < total && page.len() < MAX_MESSAGES {
-            if let Some(message) = database_message(&rows[position]) {
-                page.push(message);
-            }
-            position += 1;
-        }
+        // The page is read in SQL, `MAX_MESSAGES` rows from `from`, with only
+        // those rows' parts: not every message and part of the session.
+        let mut total = 0;
+        let (start, stop, rows) = database_page(path, session, |all| {
+            total = all;
+            let start = from.min(all);
+            (start, (start + MAX_MESSAGES).min(all))
+        })?;
+        let page: Vec<Message> = rows.iter().filter_map(database_message).collect();
+        debug_assert!(start <= stop);
         Ok(Page {
             messages: page,
-            cursor: self.cursor(position),
-            more: position < total,
+            cursor: self.cursor(stop),
+            more: stop < total,
             older: None,
         })
     }
@@ -1396,7 +1530,97 @@ fn iso_ms(text: &str) -> Option<i64> {
 // Finding the session
 // ---------------------------------------------------------------------------
 
+/// A record's question as last parsed: the file, its length and mtime then, and
+/// the question it waited on.
+type Asked = (PathBuf, (u64, Option<SystemTime>), Option<PendingQuestion>);
+
+/// What a located session is remembered under: everything the search read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocateKey {
+    format: TranscriptFormat,
+    location: String,
+    roots: Roots,
+    cwd: PathBuf,
+    since: u64,
+}
+
+/// How many located sessions (and pending questions) are remembered.
+const LOCATED_KEPT: usize = 64;
+
+/// The sessions found for an agent that knows when it started, newest last.
+static LOCATED: Mutex<Vec<(LocateKey, Transcript)>> = Mutex::new(Vec::new());
+
+/// The session remembered for `key`, while its record is still there.
+fn located(key: &LocateKey) -> Option<Transcript> {
+    let found = LOCATED
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(kept, _)| kept == key)
+        .map(|(_, found)| found.clone())?;
+    if found.still_there() {
+        return Some(found);
+    }
+    if let Ok(mut kept) = LOCATED.lock() {
+        kept.retain(|(kept, _)| kept != key);
+    }
+    None
+}
+
+/// Remembers `found` as `key`'s session.
+fn remember_located(key: LocateKey, found: &Transcript) {
+    if let Ok(mut kept) = LOCATED.lock() {
+        kept.retain(|(kept, _)| *kept != key);
+        kept.push((key, found.clone()));
+        let over = kept.len().saturating_sub(LOCATED_KEPT);
+        kept.drain(..over);
+    }
+}
+
+/// Every file a pattern names that began at `since_ms` or later, as
+/// `(last write, path)`, in no order.
+fn collect_files(
+    format: TranscriptFormat,
+    location: &str,
+    roots: &Roots,
+    cwd: &Path,
+    since_ms: Option<u64>,
+) -> Vec<(SystemTime, PathBuf)> {
+    let mut out = Vec::new();
+    let Some((root, components)) = pattern_parts(location, roots, cwd, format) else {
+        return out;
+    };
+    let since = since_ms.map(|ms| {
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.saturating_sub(1_000))
+    });
+    // Times first, the cheap part; a codex rollout is opened (once, then
+    // remembered) only when its times qualify (audit A49).
+    let here = (format == TranscriptFormat::CodexJsonl).then(|| Here::of(cwd));
+    walk(&root, &components, 0, &mut |path| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let Ok(modified) = meta.modified() else {
+            return;
+        };
+        let began = meta.created().unwrap_or(modified);
+        if since.is_some_and(|since| began < since) {
+            return;
+        }
+        if here.as_ref().is_some_and(|here| !codex_belongs(path, here)) {
+            return;
+        }
+        out.push((modified, path.to_path_buf()));
+    });
+    out
+}
+
 /// The newest file a pattern names, for the JSONL programs.
+///
+/// Every candidate is judged by its times first, the cheap part, and only then,
+/// best first, asked which directory it belongs to: a codex rollout is opened
+/// only until the first one of `cwd`'s is found, not all of them on every look
+/// (audit A49), and what a rollout says is remembered.
 fn locate_file(
     format: TranscriptFormat,
     location: &str,
@@ -1405,15 +1629,12 @@ fn locate_file(
     since_ms: Option<u64>,
 ) -> Option<Transcript> {
     let (root, components) = pattern_parts(location, roots, cwd, format)?;
-    let mut found: Option<(SystemTime, PathBuf)> = None;
     // A second of slack: a clock the host and the file system read apart.
     let since = since_ms.map(|ms| {
         std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.saturating_sub(1_000))
     });
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
     walk(&root, &components, 0, &mut |path| {
-        if format == TranscriptFormat::CodexJsonl && !codex_belongs(path, cwd) {
-            return;
-        }
         let Ok(meta) = std::fs::metadata(path) else {
             return;
         };
@@ -1424,21 +1645,27 @@ fn locate_file(
             // The first session begun since the agent started is its own.
             Some(since) => {
                 let began = meta.created().unwrap_or(modified);
-                if began < since {
-                    return;
-                }
-                if found.as_ref().is_none_or(|(kept, _)| began < *kept) {
-                    found = Some((began, path.to_path_buf()));
+                if began >= since {
+                    candidates.push((began, path.to_path_buf()));
                 }
             }
-            None => {
-                if found.as_ref().is_none_or(|(kept, _)| modified >= *kept) {
-                    found = Some((modified, path.to_path_buf()));
-                }
-            }
+            None => candidates.push((modified, path.to_path_buf())),
         }
     });
-    let (_, path) = found?;
+    // Best first: the earliest begun since the start, or the newest touched. A
+    // tie keeps the order the search met them in, as it always did: the first for
+    // the earliest, the last for the newest.
+    if since.is_some() {
+        candidates.sort_by_key(|(at, _)| *at);
+    } else {
+        candidates.reverse();
+        candidates.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    }
+    let here = (format == TranscriptFormat::CodexJsonl).then(|| Here::of(cwd));
+    let path = candidates
+        .into_iter()
+        .map(|(_, path)| path)
+        .find(|path| here.as_ref().is_none_or(|here| codex_belongs(path, here)))?;
     let session = path.file_stem()?.to_str()?.to_owned();
     Some(Transcript {
         format,
@@ -1523,23 +1750,74 @@ fn locate_store(root: &Path, cwd: &Path, since_ms: Option<u64>) -> Option<Transc
     })
 }
 
-/// Whether a codex rollout's first line names `cwd`.
-fn codex_belongs(path: &Path, cwd: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut line = String::new();
-    if std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut line).is_err() {
-        return false;
+/// A directory as given and as resolved, resolved once per search.
+struct Here {
+    given: PathBuf,
+    resolved: Option<PathBuf>,
+}
+
+impl Here {
+    fn of(cwd: &Path) -> Here {
+        Here {
+            given: cwd.to_path_buf(),
+            resolved: cwd.canonicalize().ok(),
+        }
     }
-    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-        return false;
+
+    /// Whether `dir` (as recorded, and as it resolved) is this directory.
+    fn is(&self, dir: &(PathBuf, Option<PathBuf>)) -> bool {
+        let (recorded, resolved) = dir;
+        *recorded == self.given
+            || (resolved.is_some() && *resolved == self.resolved)
+            || self.resolved.as_ref() == Some(recorded)
+    }
+}
+
+/// The directory each codex rollout records on its first line, as written and as
+/// resolved: a rollout's first line never changes, so it is read once a file.
+static ROLLOUT_DIRS: Mutex<Option<HashMap<PathBuf, Option<RolloutDir>>>> = Mutex::new(None);
+
+/// A directory as a rollout recorded it, and as it resolves on this machine.
+type RolloutDir = (PathBuf, Option<PathBuf>);
+
+/// How many rollouts' directories are remembered before the memory starts over.
+const ROLLOUTS_KEPT: usize = 4096;
+
+/// Whether a codex rollout's first line names `here`.
+fn codex_belongs(path: &Path, here: &Here) -> bool {
+    let remembered = ROLLOUT_DIRS
+        .lock()
+        .ok()
+        .and_then(|dirs| dirs.as_ref().and_then(|dirs| dirs.get(path).cloned()));
+    let dir = match remembered {
+        Some(dir) => dir,
+        None => {
+            let dir = rollout_dir(path);
+            if let Ok(mut dirs) = ROLLOUT_DIRS.lock() {
+                let dirs = dirs.get_or_insert_with(HashMap::new);
+                if dirs.len() >= ROLLOUTS_KEPT {
+                    dirs.clear();
+                }
+                // A file that could not be read yet (being written) is asked again.
+                if dir.is_some() {
+                    dirs.insert(path.to_path_buf(), dir.clone());
+                }
+            }
+            dir
+        }
     };
-    value
-        .get("payload")
-        .and_then(|payload| payload.get("cwd"))
-        .and_then(Value::as_str)
-        .is_some_and(|recorded| same_dir(Path::new(recorded), cwd))
+    dir.is_some_and(|dir| here.is(&dir))
+}
+
+/// The directory a codex rollout's first line names, as written and as resolved.
+fn rollout_dir(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut line).ok()?;
+    let value = serde_json::from_str::<Value>(&line).ok()?;
+    let recorded = PathBuf::from(value.get("payload")?.get("cwd")?.as_str()?);
+    let resolved = recorded.canonicalize().ok();
+    Some((recorded, resolved))
 }
 
 /// Whether two paths name the same directory.
@@ -1649,6 +1927,15 @@ fn fold_opencode(header: &Value, parts: &[Value]) -> Option<Message> {
     for part in parts {
         apply_part(part, &mut texts, &mut tools);
     }
+    // A turn the provider refused (a rejected login, a spent quota) writes no
+    // part at all, only `error` on the header: its words are the turn's last
+    // word, so a reader sees why the agent stopped instead of nothing.
+    if texts.is_empty()
+        && tools.is_empty()
+        && let Some(error) = opencode_error(header)
+    {
+        texts.push(error);
+    }
     let message = Message {
         role,
         text: texts.join("\n\n"),
@@ -1656,6 +1943,19 @@ fn fold_opencode(header: &Value, parts: &[Value]) -> Option<Message> {
         at_ms,
     };
     (!message.is_empty()).then_some(message)
+}
+
+/// The words of the error an OpenCode (or Kilo) message header ended on:
+/// `error.data.message`, else the error's name.
+fn opencode_error(header: &Value) -> Option<String> {
+    let error = header.get("error")?;
+    let text = error
+        .get("data")
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| error.get("name").and_then(Value::as_str))?
+        .trim();
+    (!text.is_empty()).then(|| format!("error: {text}"))
 }
 
 /// One OpenCode message, joined with the parts of which it is made.
@@ -1748,18 +2048,20 @@ fn session_rows(connection: &rusqlite::Connection, with_created: bool) -> Option
 
 /// One message row of OpenCode's database, with its parts, oldest first.
 struct DatabaseMessage {
-    /// The message's own id, which its parts name.
-    id: String,
-    /// When the message was created, in ms: the order the program wrote them.
-    created: i64,
     /// The message header, as the folder store keeps it in a file.
     header: Value,
     /// The parts of which the message is made.
     parts: Vec<Value>,
 }
 
-/// Every message of `session`, oldest first, with its parts.
-fn database_messages(db: &Path, session: &str) -> Result<Vec<DatabaseMessage>, TranscriptError> {
+/// One page of `session`'s messages, oldest first, with their parts: `range`
+/// turns the session's message count into the `[start, stop)` wanted, and the
+/// answer is that range and its rows. Only those rows and their parts are read.
+fn database_page(
+    db: &Path,
+    session: &str,
+    range: impl FnOnce(usize) -> (usize, usize),
+) -> Result<(usize, usize, Vec<DatabaseMessage>), TranscriptError> {
     let list = |path: &Path, source: rusqlite::Error| TranscriptError::List {
         path: path.to_path_buf(),
         source: std::io::Error::other(source),
@@ -1771,15 +2073,47 @@ fn database_messages(db: &Path, session: &str) -> Result<Vec<DatabaseMessage>, T
             "the database could not be opened for reading",
         ),
     })?;
+    let total: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM message WHERE session_id = ?1",
+            (session,),
+            |row| row.get(0),
+        )
+        .map_err(|error| list(db, error))?;
+    let (start, stop) = range(usize::try_from(total).unwrap_or(0));
+    let stop = stop.max(start);
+    let limit = i64::try_from(stop - start).unwrap_or(i64::MAX);
+    let offset = i64::try_from(start).unwrap_or(i64::MAX);
+    if limit == 0 {
+        return Ok((start, stop, Vec::new()));
+    }
+    // The page's rows, in the order the program wrote them; the id breaks a tie,
+    // exactly as the folder store's own ordering does.
+    const PAGE: &str = "SELECT id, time_created, data FROM message WHERE session_id = ?1 \
+                        ORDER BY time_created, id LIMIT ?2 OFFSET ?3";
+    let mut statement = connection.prepare(PAGE).map_err(|error| list(db, error))?;
+    let rows = statement
+        .query_map((session, limit, offset), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| list(db, error))?;
+    let mut headers = Vec::new();
+    for row in rows {
+        headers.push(row.map_err(|error| list(db, error))?);
+    }
     // A database that predates the `part` table has no parts, not an error: its
     // messages still show, with the words the row itself carries.
     let mut parts: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    if let Ok(mut statement) = connection.prepare(
+    if let Ok(mut statement) = connection.prepare(&format!(
         "SELECT message_id, data FROM part WHERE session_id = ?1 \
-         ORDER BY time_created, id",
-    ) {
+         AND message_id IN (SELECT id FROM ({PAGE})) ORDER BY time_created, id"
+    )) {
         let rows = statement
-            .query_map((session,), |row| {
+            .query_map((session, limit, offset), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|error| list(db, error))?;
@@ -1790,40 +2124,15 @@ fn database_messages(db: &Path, session: &str) -> Result<Vec<DatabaseMessage>, T
             }
         }
     }
-    let mut statement = connection
-        .prepare(
-            "SELECT id, time_created, data FROM message WHERE session_id = ?1 \
-             ORDER BY time_created, id",
-        )
-        .map_err(|error| list(db, error))?;
-    let rows = statement
-        .query_map((session,), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+    let messages = headers
+        .into_iter()
+        .filter_map(|(id, _, data)| {
+            let header = serde_json::from_str::<Value>(&data).ok()?;
+            let parts = parts.remove(&id).unwrap_or_default();
+            Some(DatabaseMessage { header, parts })
         })
-        .map_err(|error| list(db, error))?;
-    let mut messages = Vec::new();
-    for row in rows {
-        let (id, created, data) = row.map_err(|error| list(db, error))?;
-        let Ok(header) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        let mine = parts.remove(&id).unwrap_or_default();
-        messages.push(DatabaseMessage {
-            id,
-            created,
-            header,
-            parts: mine,
-        });
-    }
-    // The id breaks a tie, exactly as the folder store's own ordering does, so
-    // two messages created in the same millisecond keep the order the program
-    // wrote them in.
-    messages.sort_by(|left, right| (left.created, &left.id).cmp(&(right.created, &right.id)));
-    Ok(messages)
+        .collect();
+    Ok((start, stop, messages))
 }
 
 /// One database message as the chat shows it.
@@ -1838,7 +2147,14 @@ fn database_message(row: &DatabaseMessage) -> Option<Message> {
 /// create one that was never there.
 fn open_ro(path: &Path) -> Option<rusqlite::Connection> {
     use rusqlite::OpenFlags;
-    let uri = format!("file:{}?mode=ro", path.display());
+    // `%`, `?` and `#` would end or garble the URI: escape them.
+    let escaped = path
+        .display()
+        .to_string()
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let uri = format!("file:{escaped}?mode=ro");
     rusqlite::Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -1966,6 +2282,24 @@ fn expand_path(location: &str, roots: &Roots) -> Option<PathBuf> {
     location.starts_with('/').then(|| PathBuf::from(location))
 }
 
+/// Resolves the longest existing prefix of `path`, then re-appends the rest.
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = path.canonicalize() {
+        return Some(resolved);
+    }
+    let mut tail = Vec::new();
+    let mut at = path;
+    while let Some(parent) = at.parent() {
+        tail.push(at.file_name()?);
+        if let Ok(mut resolved) = parent.canonicalize() {
+            resolved.extend(tail.iter().rev());
+            return Some(resolved);
+        }
+        at = parent;
+    }
+    None
+}
+
 /// The name `format`'s program gives `cwd` as one folder.
 ///
 /// Each program has its own folding rule, and a chat is only found when the
@@ -1991,7 +2325,10 @@ pub fn cwd_slug(format: TranscriptFormat, cwd: &Path) -> String {
     // resolved `/private/var/…` form, while the service may hold the symlinked
     // one (`/tmp/…`). The slug is built from the resolved path, so both spell
     // the same folder.
-    let resolved = cwd.canonicalize();
+    // A worktree that is gone cannot be resolved itself: its nearest existing
+    // ancestor is, and the rest is put back, so `/tmp/x` still meets
+    // `-private-tmp-x` after the directory was deleted.
+    let resolved = canonicalize_existing_prefix(cwd);
     let cwd: &Path = resolved.as_deref().unwrap_or(cwd);
     let text = cwd.to_string_lossy();
     match format {

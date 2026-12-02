@@ -230,7 +230,8 @@ fn an_edit_round_trips_through_the_service() {
     assert_eq!(shprd_tui::settings::source_name(row.source), "repo_entry");
     assert_eq!(state.notice.as_deref(), Some("tasks.max_running: stored"));
 
-    // Remove it again: the key inherits.
+    // Remove it again: the key inherits, after a second press confirms.
+    press(&mut state, &worker, KeyCode::Char('d'));
     press(&mut state, &worker, KeyCode::Char('d'));
     wait(&mut state, &worker, |s| {
         s.notice.as_deref() == Some("tasks.max_running: removed, it inherits again")

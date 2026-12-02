@@ -1,11 +1,11 @@
-// The board, live: one read of the run (`/api/state`, `/api/asks`), kept fresh
+// The board, live: one read of the run (`/api/state`, which carries the open asks), kept fresh
 // by the change feed, with the toasts its events ask for.
 //
 // One hook feeds the whole shell — the list, the thread, the needs-you column
 // and the toasts — so a change is read once and every view agrees about it. A
 // failed read keeps what is drawn and says so; it never blanks the board.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import { ApiError } from "../api/client";
@@ -23,6 +23,12 @@ export interface Board {
   asks: AskListDto | null;
   /** Why the last read failed, in the service's words. */
   error: string | null;
+  /** True when the board on screen may be behind: a failed read or a feed that cannot hear shprd. */
+  stale: boolean;
+  /** True when the service was updated while this page was open: reload for the new app. */
+  outdated: boolean;
+  /** When the board was last read, ms since the epoch; null before the first read. */
+  updatedAt: number | null;
   /** Reads the board again now. */
   reload: () => Promise<void>;
   /** The toasts held, newest last (the view filters by time). */
@@ -44,48 +50,102 @@ export function reason(error: unknown): string {
 /** Follows the run for as long as the caller is mounted. */
 export function useBoard(client: ApiClient): Board {
   const [state, setState] = useState<SnapshotDto | null>(null);
-  const [asks, setAsks] = useState<AskListDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
-  const loadId = useRef(0);
+  const [linkLost, setLinkLost] = useState(false);
+  const [outdated, setOutdated] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  // The log's last sequence when the page first read it: an event at or before
+  // it is history, never news.
+  const floor = useRef<number | null>(null);
+  const [failures, setFailures] = useState(0);
   const alive = useRef(true);
 
   const absorb = useCallback((events: ChangeDto["events"], snapshot: SnapshotDto) => {
-    const items = fromSnapshot(events, snapshot);
+    const items = fromSnapshot(
+      events.filter((event) => floor.current === null || event.seq > floor.current),
+      snapshot,
+    );
     if (items.length > 0) {
       setToasts((list) => mergeNews(list, items));
     }
   }, []);
 
-  const load = useCallback(
-    async (events: ChangeDto["events"] = []) => {
-      const id = ++loadId.current;
+  // One read in flight and at most one queued behind it (audit D44): a burst of
+  // notices is two reads, not one each, and every notice's events still reach
+  // the toasts. A read names the version held, so an unchanged board is a `304`
+  // with no body and no re-render.
+  const held = useRef<SnapshotDto | null>(null);
+  const inflight = useRef<Promise<void> | null>(null);
+  const queued = useRef<ChangeDto["events"] | null>(null);
+  const failing = useRef(false);
+
+  const readOnce = useCallback(
+    async (events: ChangeDto["events"]) => {
       try {
-        const [next, nextAsks] = await Promise.all([
-          client.state(),
-          // The asks are a second file read; a failure of it must not blank the board.
-          client.asks().catch(() => null),
-        ]);
+        // The snapshot carries the open asks, so one read tells the whole board
+        // and a failed read never leaves a half-fresh one.
+        const next = await client.stateSince(held.current?.version ?? null);
         if (!alive.current) {
           return;
         }
-        // A superseded read still tells its events: their toasts are news even
-        // when a newer read has already drawn the board.
-        absorb(events, next);
-        if (id !== loadId.current) {
+        const board = next ?? held.current;
+        if (board === null) {
           return;
         }
-        setState(next);
-        setAsks((held) => nextAsks ?? held);
+        absorb(events, board);
+        if (floor.current === null) {
+          floor.current = board.seq;
+        }
+        live.seed(board.seq);
+        if (next !== null) {
+          held.current = next;
+          setState(next);
+        }
+        // An unchanged board changes nothing drawn, unless it ends a failure.
+        if (next !== null || failing.current) {
+          setUpdatedAt(Date.now());
+        }
+        failing.current = false;
         setError(null);
+        setFailures(0);
       } catch (failure) {
-        if (alive.current && id === loadId.current) {
+        if (alive.current) {
+          failing.current = true;
+          setFailures((n) => n + 1);
           setError(reason(failure));
         }
       }
     },
     [client, absorb],
+  );
+
+  const load = useCallback(
+    (events: ChangeDto["events"] = []): Promise<void> => {
+      if (inflight.current !== null) {
+        queued.current = [...(queued.current ?? []), ...events];
+        return inflight.current;
+      }
+      const run = (async () => {
+        let batch = events;
+        try {
+          for (;;) {
+            await readOnce(batch);
+            if (queued.current === null) {
+              break;
+            }
+            batch = queued.current;
+            queued.current = null;
+          }
+        } finally {
+          inflight.current = null;
+        }
+      })();
+      inflight.current = run;
+      return run;
+    },
+    [readOnce],
   );
 
   useEffect(() => {
@@ -96,9 +156,24 @@ export function useBoard(client: ApiClient): Board {
     };
   }, [load]);
 
-  useLiveRefresh(client, (change) => {
-    void load(change.events);
-  });
+  const live = useLiveRefresh(
+    client,
+    (change) => {
+      void load(change.events);
+    },
+    { onLink: (connected) => setLinkLost(!connected), onVersion: () => setOutdated(true) },
+  );
+
+  // A failed read is retried on a growing wait (2 s, 4 s … 30 s) instead of
+  // waiting for a notice that, after a restart, may never come.
+  useEffect(() => {
+    if (error === null) {
+      return undefined;
+    }
+    const wait = Math.min(30_000, 2_000 * 2 ** Math.min(failures, 4));
+    const timer = setTimeout(() => void load(), wait);
+    return () => clearTimeout(timer);
+  }, [error, failures, load]);
 
   const reload = useCallback(() => load(), [load]);
   const dismissToast = useCallback((id: string) => {
@@ -106,11 +181,16 @@ export function useBoard(client: ApiClient): Board {
     setToasts((list) => dismiss(list, id));
   }, []);
 
+  const asks = useMemo<AskListDto | null>(() => (state === null ? null : { asks: state.asks }), [state]);
+
   return {
     phase: state !== null ? "ready" : error !== null ? "error" : "loading",
     state,
     asks,
     error,
+    stale: error !== null || linkLost,
+    outdated,
+    updatedAt,
     reload,
     toasts,
     dismissed,

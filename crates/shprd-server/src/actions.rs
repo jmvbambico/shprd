@@ -130,6 +130,8 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
                 task,
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason,
+                attempt: None,
+                gate: None,
             };
             commit(ctx, kind)
         }
@@ -446,6 +448,15 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     }
     let number = found.pr.as_ref().map(|pr| pr.number).unwrap_or(0);
     let head = head_of(ctx.repo, found)?;
+    // What a person approves is what a reviewer saw, at the commit a landing
+    // pushes: the branch tip read just now, never a forge head remembered from
+    // an earlier pass, so a restart leaves nothing to fall back on. The one rule
+    // the planner, the land step and the CLI verbs ask.
+    if let Err(refusal) = shprd_core::rules::may_land(found, &head) {
+        return Err(ApiReject::refused(format!(
+            "{task} cannot be accepted: {refusal}"
+        )));
+    }
     let kind = EventKind::TaskApproved {
         task: task.to_string(),
         number,
@@ -497,37 +508,8 @@ fn head_of(repo: &Path, task: &Task) -> Result<String, ApiReject> {
 /// Every ask still open for the run's tasks at `now_ms`, oldest first.
 pub(crate) fn list_asks(repo: &Path, now_ms: u64) -> Result<AskListDto, ApiReject> {
     let (state, _) = ledger::load(repo).map_err(read_error)?;
-    let mut asks: Vec<&shprd_core::state::AskRecord> = state
-        .asks
-        .values()
-        .filter(|ask| ask.is_open_at(now_ms))
-        .filter(|ask| {
-            state.tasks.get(&ask.task).is_none_or(|task| {
-                !matches!(
-                    task.status,
-                    shprd_core::state::TaskStatus::Integrated
-                        | shprd_core::state::TaskStatus::Dropped
-                )
-            })
-        })
-        .filter(|ask| {
-            state
-                .tasks
-                .get(&ask.task)
-                .is_none_or(|task| !ask.is_retired_by_newer_attempt(task))
-        })
-        // A scope card an older build raised is moot: declared paths are a
-        // hint now, so no client draws one.
-        .filter(|ask| !shprd_core::ask::is_scope_card(&ask.id))
-        .collect();
-    asks.sort_by(|left, right| {
-        left.created_at_ms
-            .cmp(&right.created_at_ms)
-            .then_with(|| left.task.cmp(&right.task))
-            .then_with(|| left.id.cmp(&right.id))
-    });
     Ok(AskListDto {
-        asks: asks.into_iter().map(snapshot::ask).collect(),
+        asks: snapshot::open_asks(&state, now_ms),
     })
 }
 
@@ -587,13 +569,48 @@ pub(crate) fn answer_ask(
     let now_ms = SystemClock.now_ms();
     let answered: shprd_core::ask::Ask =
         queue.answer(task, ask, answer, now_ms).map_err(ask_error)?;
-    let kind = EventKind::AskAnswered {
+    // The answer and what it confirms are one decision: the card's answer is
+    // the person's confirmation, so what it chose (the override `take it as it
+    // is` means, a drop, the verb a proposal names) is recorded as theirs in
+    // the same write, all or none. A card is never left answered with its
+    // consequence missing.
+    let mut kinds = vec![EventKind::AskAnswered {
         task: task.to_string(),
         ask: ask.to_string(),
         answer: answer.to_string(),
+    }];
+    kinds.extend(followup);
+    let proposal = match proposal {
+        Some(Proposal::Event(kind)) => {
+            kinds.push(kind);
+            None
+        }
+        other => other,
     };
-    let event = match ledger::commit(ctx.repo, ctx.actor, kind) {
-        Ok(event) => event,
+    let rest: Vec<EventKind> = kinds.iter().skip(1).cloned().collect();
+    let events = match ledger::commit_batch(ctx.repo, ctx.actor, kinds) {
+        Ok(events) if !events.is_empty() => events,
+        Ok(_) => return Err(ApiReject::internal("an answer wrote no event")),
+        // The service's own reconcile pass can log a claimed answer file in the
+        // gap between the claim and this commit. The answer is then recorded
+        // exactly as given, so it is not undone (that would delete a file a
+        // waiting caller reads) and not refused: only what it confirms, if
+        // anything, is still to write. Only that refusal is taken this way: any
+        // other failure, or a logged answer in other words, is still refused.
+        Err(CommitError::Refused(shprd_core::rules::RuleError::AskAlreadyAnswered { .. }))
+            if answer_is_logged(ctx.repo, task, ask, answer) =>
+        {
+            if rest.is_empty() {
+                Vec::new()
+            } else {
+                ledger::commit_batch(ctx.repo, ctx.actor, rest).map_err(|err| {
+                    with_prefix(
+                        commit_error(err),
+                        "your answer was recorded but what it confirms was not: ",
+                    )
+                })?
+            }
+        }
         Err(err) => {
             // Nothing was written: free the ask for another attempt.
             if let Ok(path) = queue.answer_path(task, ask) {
@@ -605,19 +622,12 @@ pub(crate) fn answer_ask(
             ));
         }
     };
-    ctx.hub.publish(event.seq);
-    // The card's answer is the person's confirmation, so what it chose is
-    // recorded as theirs: the override `take it as it is` means (the tick lands
-    // the task on its own policy afterwards) or the drop.
-    if let Some(kind) = followup {
-        let acted = ledger::commit(ctx.repo, ctx.actor, kind).map_err(after_answer)?;
-        ctx.hub.publish(acted.seq);
+    for written in &events {
+        ctx.hub.publish(written.seq);
     }
     match proposal {
-        Some(Proposal::Event(kind)) => {
-            let acted = ledger::commit(ctx.repo, ctx.actor, kind).map_err(after_answer)?;
-            ctx.hub.publish(acted.seq);
-        }
+        // Written with the answer above.
+        Some(Proposal::Event(_)) | None => {}
         Some(Proposal::Sync) => {
             run_a_verb(ctx, "sync")?;
             // The verb wrote its own event from its own process.
@@ -633,7 +643,6 @@ pub(crate) fn answer_ask(
                 ctx.hub.publish(state.last_seq);
             }
         }
-        None => {}
     }
     if review_again && let Some(engine) = ctx.engine {
         // The answer is the person's word that the old reviewer is gone, so
@@ -665,7 +674,22 @@ pub(crate) fn answer_ask(
     })
 }
 
+/// Whether the log already holds exactly `answer` for the ask.
+fn answer_is_logged(repo: &std::path::Path, task: &str, ask: &str, answer: &str) -> bool {
+    ledger::load(repo).is_ok_and(|(state, _)| {
+        state
+            .asks
+            .get(&(task.to_string(), ask.to_string()))
+            .and_then(|record| record.answer.as_ref())
+            .is_some_and(|logged| logged.text == answer)
+    })
+}
+
 /// What a confirmed proposal card runs.
+///
+/// One is built per confirmed card and consumed at once, so the event is kept
+/// inline rather than boxed for the size of its largest kind.
+#[allow(clippy::large_enum_variant)]
 enum Proposal {
     /// A verb that is one event, checked by the rules before the answer.
     Event(EventKind),
@@ -756,6 +780,8 @@ fn proposal_of(
             task: task.to_string(),
             rule: subject.to_string(),
             reason,
+            attempt: None,
+            gate: None,
         },
         "readmit" => EventKind::Available {
             agent: subject.to_string(),
@@ -999,15 +1025,6 @@ fn commit_error(err: CommitError) -> ApiReject {
     }
 }
 
-/// A refusal of a step that follows a recorded answer: the answer stands, so
-/// the person is told that and why the step it asked for did not happen.
-fn after_answer(err: CommitError) -> ApiReject {
-    with_prefix(
-        commit_error(err),
-        "your answer was recorded, but what it asked for was refused: ",
-    )
-}
-
 /// The same refusal with `prefix` before its words.
 fn with_prefix(mut reject: ApiReject, prefix: &str) -> ApiReject {
     reject.body.message = format!("{prefix}{}", reject.body.message);
@@ -1020,6 +1037,45 @@ fn read_error(err: ReadError) -> ApiReject {
     ApiReject::internal(err.to_string())
 }
 
+/// Records answers that were written to the queue but never logged.
+///
+/// Answering writes the answer file and then appends `AskAnswered`; a service
+/// killed between the two leaves a hook that got its answer and a card that stays
+/// open. Run when a repository's service starts and on every tick pass: each answer file whose ask the
+/// log still shows open gets its event. Returns how many were recorded.
+pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
+    let queue = shprd_core::ask::AskQueue::for_repo(repo);
+    let Ok(asks) = queue.all() else {
+        return 0;
+    };
+    let mut recorded = 0;
+    for ask in asks {
+        let Ok(Some(answer)) = queue.answer_of(&ask.task, &ask.id) else {
+            continue;
+        };
+        let Ok((state, _)) = ledger::load(repo) else {
+            return recorded;
+        };
+        let logged = state
+            .asks
+            .get(&(ask.task.clone(), ask.id.clone()))
+            .is_none_or(|record| record.answer.is_some());
+        if logged {
+            continue;
+        }
+        let kind = EventKind::AskAnswered {
+            task: ask.task.clone(),
+            ask: ask.id.clone(),
+            answer: answer.text,
+        };
+        if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Human, kind) {
+            tracing::info!(task = %ask.task, ask = %ask.id, seq = event.seq, "recorded an answer the log was missing");
+            recorded += 1;
+        }
+    }
+    recorded
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1029,6 +1085,61 @@ mod tests {
     use shprd_core::state::RunState;
 
     use super::*;
+
+    #[test]
+    fn an_answer_file_with_no_event_is_recorded_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let start = [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                ask_kind: AskKind::Question,
+                text: "which".to_string(),
+                options: Vec::new(),
+                created_at_ms: shprd_core::log::Clock::now_ms(&SystemClock),
+                expires_at_ms: None,
+            },
+        ];
+        for kind in start {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(&shprd_core::ask::Ask::new(
+                "A1",
+                "T1",
+                AskKind::Question,
+                "which",
+                1,
+            ))
+            .unwrap();
+        // The answer file is there; the event is not (a kill between the two).
+        queue.answer("T1", "A1", "yes", 2).unwrap();
+        assert_eq!(reconcile_answers(repo), 1);
+        let (state, _) = ledger::load(repo).unwrap();
+        let record = &state.asks[&("T1".to_string(), "A1".to_string())];
+        assert_eq!(record.answer.as_ref().map(|a| a.text.as_str()), Some("yes"));
+        assert_eq!(reconcile_answers(repo), 0);
+        // What `answer_ask` asks when reconcile logged its claimed answer first.
+        assert!(answer_is_logged(repo, "T1", "A1", "yes"));
+        assert!(!answer_is_logged(repo, "T1", "A1", "no"));
+    }
 
     /// A run with task `T1` and one proposal card on it.
     fn state_with(ask: &str, text: &str, options: &[&str]) -> RunState {

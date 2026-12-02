@@ -212,6 +212,17 @@ impl ProbeContext {
     }
 }
 
+/// A value from a field that is already a percentage (`used_percent`,
+/// `used_percentage`): taken as is, so a reading of `1` is 1 %, not 100 %.
+pub(crate) fn pct_exact(value: &Value) -> Option<f64> {
+    let v = match value {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.parse::<f64>().ok()?,
+        _ => return None,
+    };
+    v.is_finite().then_some(v)
+}
+
 /// Normalize a utilization to 0-100.
 ///
 /// Vendors disagree: `utilization` is a 0-1 fraction, `used_percentage` is
@@ -284,9 +295,19 @@ pub(crate) fn iso_to_ms(s: &str) -> Option<u64> {
         Some(i) => {
             let off = &rest[i..];
             let sign = if off.starts_with('-') { -1 } else { 1 };
-            let mut it = off.trim_start_matches(&['Z', '+', '-'][..]).split(':');
-            let oh: i64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let om: i64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let digits = off.trim_start_matches(&['Z', '+', '-'][..]);
+            // `+0530` has no colon: its first two digits are the hours.
+            let (oh, om): (i64, i64) = match digits.split_once(':') {
+                Some((h, m)) => (h.parse().ok()?, m.parse().ok()?),
+                None if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) => {
+                    (digits[..2].parse().ok()?, digits[2..].parse().ok()?)
+                }
+                None if digits.is_empty() => (0, 0),
+                None => (digits.parse().ok()?, 0),
+            };
+            if oh > 23 || om > 59 {
+                return None;
+            }
             (&rest[..i], sign * (oh * 60 + om))
         }
         None => (rest, 0),
@@ -298,9 +319,16 @@ pub(crate) fn iso_to_ms(s: &str) -> Option<u64> {
     if !(sec.is_finite() && sec >= 0.0) {
         return None;
     }
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || sec >= 61.0 {
+        return None;
+    }
     let millis = h * 3_600_000 + mi * 60_000 + (sec * 1000.0).round() as u64;
-    let days = days_from_civil(y, mo, da);
-    let total = days * 86_400_000 + i64::try_from(millis).ok()? - offset_min * 60_000;
+    // Checked: a parsed year can be anything.
+    let days = days_from_civil(y.clamp(-9999, 99_999), mo, da);
+    let total = days
+        .checked_mul(86_400_000)?
+        .checked_add(i64::try_from(millis).ok()?)?
+        .checked_sub(offset_min * 60_000)?;
     if total < 0 {
         return None;
     }
@@ -327,8 +355,18 @@ pub(crate) fn state_from_windows(windows: &[Window]) -> QuotaState {
 #[must_use]
 pub fn probe(agent: &str, ctx: &ProbeContext) -> QuotaReport {
     let store = cache::Cache::new(&ctx.home);
+    // `claude-code` is the same quota as `claude` and the probe's reports are
+    // stored under `claude`: look it up there, or it never hits.
+    let agent = match agent.trim().to_ascii_lowercase().as_str() {
+        "claude-code" => "claude",
+        _ => agent,
+    };
     if let Some(fresh) = store.fresh(agent, ctx.now_ms) {
         return fresh;
+    }
+    let failure_key = (ctx.home.clone(), agent.to_owned());
+    if let Some(report) = recent_failure(&failure_key, ctx.now_ms) {
+        return report;
     }
     let result = match agent.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => claude::probe(ctx),
@@ -336,7 +374,8 @@ pub fn probe(agent: &str, ctx: &ProbeContext) -> QuotaReport {
         "kilo" => kilo::probe(ctx),
         _ => return QuotaReport::unknown(agent, "none", "no quota source", ctx.now_ms),
     };
-    match result {
+    let succeeded = result.is_ok();
+    let outcome = match result {
         Ok(report) => {
             // The cache is an optimization; a failed write must not lose the
             // measurement we just took.
@@ -351,6 +390,39 @@ pub fn probe(agent: &str, ctx: &ProbeContext) -> QuotaReport {
             }
         }
         Err(error) => QuotaReport::unknown(agent, "none", &error.to_string(), ctx.now_ms),
+    };
+    note_outcome(failure_key, &outcome, !succeeded);
+    outcome
+}
+
+/// How long a failed read stands in for a new one, ms: a Keychain read of five
+/// seconds plus an HTTP call of eight must not be repeated on every poll.
+const FAILURE_TTL_MS: u64 = 30_000;
+
+type FailureKey = (PathBuf, String);
+
+fn failures() -> &'static std::sync::Mutex<std::collections::HashMap<FailureKey, QuotaReport>> {
+    static FAILURES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<FailureKey, QuotaReport>>,
+    > = std::sync::OnceLock::new();
+    FAILURES.get_or_init(Default::default)
+}
+
+/// The failed report for `key`, when it is younger than [`FAILURE_TTL_MS`].
+fn recent_failure(key: &FailureKey, now_ms: u64) -> Option<QuotaReport> {
+    let map = failures().lock().ok()?;
+    let report = map.get(key)?;
+    (now_ms.saturating_sub(report.checked_at_ms) < FAILURE_TTL_MS).then(|| report.clone())
+}
+
+/// Remembers a failed read, or forgets the failure after a good one.
+fn note_outcome(key: FailureKey, report: &QuotaReport, failed: bool) {
+    if let Ok(mut map) = failures().lock() {
+        if failed {
+            map.insert(key, report.clone());
+        } else {
+            map.remove(&key);
+        }
     }
 }
 
@@ -473,6 +545,7 @@ mod tests {
     fn pct_normalizes_fraction_and_percentage() {
         assert_eq!(pct(&json!(0.5)), Some(50.0));
         assert_eq!(pct(&json!(1.0)), Some(100.0));
+        assert_eq!(pct_exact(&json!(1.0)), Some(1.0));
         assert_eq!(pct(&json!(1.5)), Some(1.5));
         assert_eq!(pct(&json!(87.0)), Some(87.0));
         assert_eq!(pct(&json!("42")), Some(42.0));

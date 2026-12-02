@@ -41,8 +41,39 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// How long the old service has to exit after it is asked to.
-const STOP_WAIT: Duration = Duration::from_secs(20);
+/// How long one `hc` call of the restart may run before it is killed.
+const HC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the old service has to exit after it is asked to, once no pass is
+/// in flight. A shutdown ends long polls at once, so what is left is closing
+/// sockets and the tunnel.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest the helper waits for a pass in flight, before the signal and
+/// after it. A pass may be in a landing that waits on a push or on `gh`, and
+/// killing it there leaves a merge unrecorded, so a pass is never judged by its
+/// age: it counts while the service that wrote the marker is alive. This bound
+/// is only a last guard against a pass that hangs for ever.
+const PASS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Whether a service pass is running, by the marker files it keeps in the state
+/// directory. A marker holds its service's pid, and counts while that process is
+/// alive; one left by a service that died says nothing.
+fn pass_in_flight(state_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(shprd_server::tick::PASS_MARKER_PREFIX)
+            && fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .is_some_and(|pid| pid > 1 && alive(pid))
+    })
+}
 
 /// Runs the pipeline for one repository and prints one line per pass.
 pub fn run(args: &SelfUpdateArgs) -> Result<(), CliError> {
@@ -86,6 +117,13 @@ fn describe(outcome: &Outcome) -> String {
         Outcome::UpToDate => "shprd is already built from the accepted change".into(),
         Outcome::NoCodeChange => "the accepted change touches nothing shprd is built from".into(),
         Outcome::Unknown(why) => format!("could not tell what to build: {why}"),
+        Outcome::BackedOff => {
+            "the last update failed and nothing it builds from changed since; not trying again"
+                .into()
+        }
+        Outcome::Deferred => {
+            "the last update was under ten minutes ago; the next landing will apply this one".into()
+        }
         Outcome::BuildFailed(why) => format!("the build failed; nothing changed: {why}"),
         Outcome::Updated { head, version } => format!("updated to {version} at {head}"),
         Outcome::RolledBack(why) => format!("rolled back to the previous shprd: {why}"),
@@ -535,29 +573,29 @@ impl Machine<'_> {
     }
 
     fn start_service_with(&self, hc: &str, path: &str) -> Result<(), String> {
-        let _ = Command::new(hc)
-            .args(["kill", SERVICE_TERMINAL])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let ran = Command::new(hc)
-            .args([
-                "run",
-                "--bg",
-                "--keep",
-                "--no-parent",
-                "--name",
-                SERVICE_TERMINAL,
-            ])
-            .arg("--cwd")
-            .arg(&self.args.state_dir)
-            .args(["--", "/usr/bin/env"])
-            .arg(format!("PATH={path}"))
-            .arg(&self.args.install_path)
-            .arg("serve")
-            .stdin(Stdio::null())
-            .output();
+        // Both hc calls carry a deadline: a Herdr window that stopped answering
+        // must not hold the helper (and the machine-wide update lock) for ever.
+        // A timed-out `run` is an error, so the detached start below takes over.
+        let _ = shprd_core::spawn::output_timeout(
+            Command::new(hc).args(["kill", SERVICE_TERMINAL]),
+            HC_TIMEOUT,
+        );
+        let mut run = Command::new(hc);
+        run.args([
+            "run",
+            "--bg",
+            "--keep",
+            "--no-parent",
+            "--name",
+            SERVICE_TERMINAL,
+        ])
+        .arg("--cwd")
+        .arg(&self.args.state_dir)
+        .args(["--", "/usr/bin/env"])
+        .arg(format!("PATH={path}"))
+        .arg(&self.args.install_path)
+        .arg("serve");
+        let ran = shprd_core::spawn::output_timeout(&mut run, HC_TIMEOUT);
         match ran {
             Ok(output) if output.status.success() => Ok(()),
             other => {
@@ -597,9 +635,24 @@ impl Machine<'_> {
                 record.pid
             ));
         }
+        // Never signal a service in the middle of a pass: wait for the pass.
+        let pass_deadline = Instant::now() + PASS_WAIT;
+        while alive(record.pid)
+            && pass_in_flight(&self.args.state_dir)
+            && Instant::now() < pass_deadline
+        {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         signal("-TERM", record.pid);
-        let deadline = Instant::now() + STOP_WAIT;
-        while alive(record.pid) && Instant::now() < deadline {
+        // A pass that began just before the signal still finishes on its own, so
+        // the wait runs past `STOP_WAIT` while one is in flight, up to the bound.
+        let started = Instant::now();
+        while alive(record.pid) {
+            let waited = started.elapsed();
+            let over = waited >= STOP_WAIT && !pass_in_flight(&self.args.state_dir);
+            if over || waited >= PASS_WAIT + STOP_WAIT {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         if alive(record.pid) {
@@ -731,13 +784,14 @@ impl Steps for Machine<'_> {
                 .map_err(|err| format!("{}: {err}", fresh.display()))?;
         }
         if live.exists() {
-            fs::rename(live, &prev).map_err(|err| format!("{}: {err}", prev.display()))?;
+            // A hard link, not a rename: the live path never has a moment with no
+            // binary behind it (a worker running `shprd agent ...` in that gap
+            // would get "command not found").
+            let _ = fs::remove_file(&prev);
+            fs::hard_link(live, &prev).map_err(|err| format!("{}: {err}", prev.display()))?;
         }
+        // One rename over the live path replaces it atomically.
         if let Err(err) = fs::rename(&fresh, live) {
-            // The old one goes straight back: the live path is never left empty.
-            if prev.exists() {
-                let _ = fs::rename(&prev, live);
-            }
             return Err(format!("{}: {err}", live.display()));
         }
         Ok(())
@@ -1018,5 +1072,34 @@ mod tests {
         assert!(err.contains("cargo/bin/cargo"), "{err}");
         assert!(err.contains("rustup which cargo"), "{err}");
         assert!(err.contains("1.99.1 toolchain folder"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod pass_marker_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_marker_file_means_a_pass_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        fs::write(dir.path().join("something-else"), "1").unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        let marker = dir
+            .path()
+            .join(format!("{}abc", shprd_server::tick::PASS_MARKER_PREFIX));
+        // A marker names a live pid (this test's own): in flight, however old.
+        fs::write(&marker, std::process::id().to_string()).unwrap();
+        assert!(pass_in_flight(dir.path()));
+        // A marker whose service is gone says nothing.
+        fs::write(&marker, "0").unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        fs::write(&marker, "not a pid").unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        fs::write(&marker, std::process::id().to_string()).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(!pass_in_flight(dir.path()));
     }
 }

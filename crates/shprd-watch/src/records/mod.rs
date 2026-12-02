@@ -194,8 +194,6 @@ impl ReadError {
 
 /// Authentication keywords: the login is gone, which waiting cannot fix.
 const AUTH: &[&str] = &[
-    "401",
-    "403",
     "authentication",
     "invalid api key",
     "authorization",
@@ -205,10 +203,15 @@ const AUTH: &[&str] = &[
     "not logged in",
     "logged out",
     "oauth token",
+    // Claude's `oauth_org_not_allowed`: "your organization has disabled Claude
+    // subscription access". The login stands but cannot be used, which only
+    // another program gets past.
+    "oauth org not allowed",
+    "disabled claude subscription access",
 ];
 /// Rate-limit keywords: checked before the allowance group, because
 /// "rate limit reached" contains "limit reached" too.
-const RATE_LIMIT: &[&str] = &["rate limit", "rate_limit", "429", "too many requests"];
+const RATE_LIMIT: &[&str] = &["rate limit", "rate_limit", "too many requests"];
 /// Allowance keywords: the account has nothing left until it resets.
 const QUOTA: &[&str] = &[
     "usage limit",
@@ -216,6 +219,8 @@ const QUOTA: &[&str] = &[
     "monthly limit",
     "limit reached",
     "hit your limit",
+    "-hour limit",
+    "session limit",
     "quota",
     "insufficient",
     "credit",
@@ -225,7 +230,6 @@ const QUOTA: &[&str] = &[
 /// Provider-down and timeout keywords: waiting is the fix.
 const OVERLOADED: &[&str] = &[
     "overloaded",
-    "529",
     "at capacity",
     "timed out",
     "timeout",
@@ -262,17 +266,107 @@ const OVERLOADED: &[&str] = &[
 pub fn classify(text: &str) -> ErrorKind {
     let normalised = text.replace('_', " ").to_lowercase();
     let hit = |needles: &[&str]| needles.iter().any(|n| normalised.contains(n));
+    let code = |codes: &[&str]| {
+        // Tokens keep `.`, `-` and `,` inside them so "1.401s" and "req-401-abc"
+        // stay one token; only a trailing stop is trimmed ("status 401.").
+        normalised
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ',')))
+            .map(|t| t.trim_matches(|c: char| matches!(c, '.' | '-' | ',')))
+            .any(|token| codes.contains(&token))
+    };
     if hit(AUTH) {
         ErrorKind::Auth
-    } else if hit_allowance(&normalised) {
+    } else if hit_allowance(&normalised)
+        || (normalised.contains("limit") && normalised.contains("hit your"))
+    {
         ErrorKind::Quota
-    } else if hit(RATE_LIMIT) {
+    } else if code(&["401", "403"]) {
+        ErrorKind::Auth
+    } else if hit(RATE_LIMIT) || code(&["429"]) {
         ErrorKind::RateLimit
     } else if hit(OVERLOADED) || has_5xx(&normalised) {
         ErrorKind::Overloaded
     } else {
         ErrorKind::Other
     }
+}
+
+/// Error codes and names the CLIs write as structured fields, mapped to a kind.
+///
+/// Claude writes `error` (`rate_limit`, `authentication_failed`,
+/// `billing_error`, `oauth_org_not_allowed`, ...), Codex writes
+/// `codex_error_info`, and opencode and kilo write `error.name`
+/// (`ProviderAuthError`, `APIError`). A code is a field, not prose, so it is
+/// read before the words: a reworded message must not change the kind.
+/// Lowercased, `_`, `-` and spaces dropped.
+const CODES: &[(&str, ErrorKind)] = &[
+    ("authenticationfailed", ErrorKind::Auth),
+    ("authenticationerror", ErrorKind::Auth),
+    ("permissionerror", ErrorKind::Auth),
+    ("oauthorgnotallowed", ErrorKind::Auth),
+    ("providerautherror", ErrorKind::Auth),
+    ("unauthorized", ErrorKind::Auth),
+    ("billingerror", ErrorKind::Quota),
+    ("insufficientquota", ErrorKind::Quota),
+    ("usagelimitexceeded", ErrorKind::Quota),
+    ("usagelimitreached", ErrorKind::Quota),
+    ("quotaexceeded", ErrorKind::Quota),
+    ("ratelimit", ErrorKind::RateLimit),
+    ("ratelimiterror", ErrorKind::RateLimit),
+    ("ratelimitexceeded", ErrorKind::RateLimit),
+    ("overloadederror", ErrorKind::Overloaded),
+    ("servererror", ErrorKind::Overloaded),
+    ("internalservererror", ErrorKind::Overloaded),
+    ("serviceunavailable", ErrorKind::Overloaded),
+    ("httpconnectionfailed", ErrorKind::Overloaded),
+    ("responsestreamdisconnected", ErrorKind::Overloaded),
+    ("responsestreamconnectionfailed", ErrorKind::Overloaded),
+];
+
+/// Classify an error from its structured fields first, then its words.
+///
+/// `code` is the CLI's own error code or name and `status` an HTTP status the
+/// record carries as a number. Either decides when it is one this knows; the
+/// words of `text` are the fallback ([`classify`]). Two codes are refined by
+/// the words: a `rate_limit` code over a message about an exhausted allowance
+/// is the allowance (Claude writes `rate_limit` for "You've hit your limit"),
+/// and so is a 429 that says so.
+pub fn classify_coded(code: &str, status: Option<u64>, text: &str) -> ErrorKind {
+    let squashed: String = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let words = classify(&format!("{code} {text}"));
+    let by_code = CODES
+        .iter()
+        .find(|(known, _)| *known == squashed)
+        .map(|(_, kind)| *kind);
+    let by_status = status.and_then(|status| match status {
+        401 | 403 => Some(ErrorKind::Auth),
+        402 => Some(ErrorKind::Quota),
+        429 => Some(ErrorKind::RateLimit),
+        500..=599 => Some(ErrorKind::Overloaded),
+        _ => None,
+    });
+    match by_code.or(by_status) {
+        // A limit code over allowance words is the allowance.
+        Some(ErrorKind::RateLimit) if words == ErrorKind::Quota => ErrorKind::Quota,
+        Some(kind) => kind,
+        None => words,
+    }
+}
+
+/// An HTTP status a JSON value carries as a number, under the names the CLIs
+/// use (`status`, `statusCode`, `status_code`), at its top or under `data`.
+pub(crate) fn status_of(value: Option<&serde_json::Value>) -> Option<u64> {
+    let value = value?;
+    let read = |value: &serde_json::Value| {
+        ["status", "statusCode", "status_code"]
+            .iter()
+            .find_map(|key| value.get(key).and_then(serde_json::Value::as_u64))
+    };
+    read(value).or_else(|| value.get("data").and_then(read))
 }
 
 /// Whether `text` carries an HTTP 5xx status as its own number.
@@ -471,12 +565,21 @@ pub(crate) fn each_json_line(
     path: &Path,
     mut f: impl FnMut(&serde_json::Value),
 ) -> Result<(), ReadError> {
-    let bytes = std::fs::read(path).map_err(|source| ReadError::Io {
+    use std::io::{BufRead, BufReader};
+    let io = |source| ReadError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    for line in bytes.split(|b| *b == b'\n') {
-        let Ok(text) = std::str::from_utf8(line) else {
+    };
+    // Streamed one line at a time: the whole record is never held in memory,
+    // so a 50 MB session costs a line's buffer, not 50 MB.
+    let mut reader = BufReader::with_capacity(64 * 1024, std::fs::File::open(path).map_err(io)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
         if text.trim().is_empty() {
@@ -487,6 +590,92 @@ pub(crate) fn each_json_line(
         }
     }
     Ok(())
+}
+
+/// Where a cut reader stopped in one record, so the next pass reads only what
+/// was appended since.
+#[derive(Clone, Default)]
+struct CutProgress {
+    inode: u64,
+    offset: u64,
+    tries: u32,
+    cut: Option<Cut>,
+}
+
+/// Progress per record path; bounded so a long-lived process cannot grow it.
+fn cut_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CutProgress>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, CutProgress>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The most records whose progress is kept.
+const CUT_CACHE_CAP: usize = 256;
+
+/// Fold the lines of `path` appended since the last pass through `step`, and
+/// return the cut the record ends on.
+///
+/// `step` gets each JSON line with the running `(cut, tries)`. Progress is kept
+/// per path as `(inode, offset, tries, cut)`; it restarts from the top when the
+/// file shrinks or its inode changes (a new newest file). A half-written last
+/// line is left for the next pass.
+pub(crate) fn cut_incremental(
+    path: &Path,
+    mut step: impl FnMut(&serde_json::Value, &mut Option<Cut>, &mut u32),
+) -> Result<Option<Cut>, ReadError> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let io = |source| ReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    let kept = cut_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.remove(path));
+    let mut progress = match kept {
+        Some(p) if p.inode == meta.ino() && p.offset <= meta.len() => p,
+        _ => CutProgress {
+            inode: meta.ino(),
+            ..CutProgress::default()
+        },
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader.seek(SeekFrom::Start(progress.offset)).map_err(io)?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+            break;
+        }
+        let complete = line.last() == Some(&b'\n');
+        let parsed = std::str::from_utf8(&line)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+        if !complete && parsed.is_none() {
+            // Still being written: read it again next pass.
+            break;
+        }
+        progress.offset += line.len() as u64;
+        if let Some(value) = parsed {
+            step(&value, &mut progress.cut, &mut progress.tries);
+        }
+    }
+    let mut out = progress.cut.clone();
+    if let Some(cut) = &mut out {
+        cut.tries = cut.tries.max(1);
+    }
+    if let Ok(mut cache) = cut_cache().lock() {
+        if cache.len() >= CUT_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), progress);
+    }
+    Ok(out)
 }
 
 /// Resolve a wall-clock time in the IANA zone `tz` to epoch milliseconds.
@@ -517,7 +706,115 @@ pub(crate) fn utc_year(at_ms: Option<u64>) -> Option<i32> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    #[test]
+    fn a_structured_code_decides_before_the_words() {
+        // A28: the field is read first, the words only refine a limit code.
+        assert_eq!(
+            classify_coded("authentication_failed", None, "something happened"),
+            ErrorKind::Auth
+        );
+        assert_eq!(classify_coded("billing_error", None, ""), ErrorKind::Quota);
+        assert_eq!(
+            classify_coded("ProviderAuthError", None, "nope"),
+            ErrorKind::Auth
+        );
+        assert_eq!(
+            classify_coded("APIError", Some(429), "slow down"),
+            ErrorKind::RateLimit
+        );
+        assert_eq!(
+            classify_coded("APIError", Some(503), "x"),
+            ErrorKind::Overloaded
+        );
+        assert_eq!(classify_coded("APIError", Some(401), "x"), ErrorKind::Auth);
+        assert_eq!(
+            classify_coded("rate_limit", None, "You've hit your limit"),
+            ErrorKind::Quota
+        );
+        assert_eq!(
+            classify_coded("rate_limit", None, "slow down please"),
+            ErrorKind::RateLimit
+        );
+        // An unknown code falls back to the words.
+        assert_eq!(
+            classify_coded("whatever", None, "Overloaded"),
+            ErrorKind::Overloaded
+        );
+    }
+
+    #[test]
+    fn an_organisation_that_disabled_subscription_access_is_signed_out() {
+        // A16: seen on this machine; a backup, not the person, is the answer.
+        assert_eq!(classify("oauth_org_not_allowed"), ErrorKind::Auth);
+        assert_eq!(
+            classify("Your organization has disabled Claude subscription access"),
+            ErrorKind::Auth
+        );
+        assert_eq!(
+            classify_coded("oauth_org_not_allowed", None, ""),
+            ErrorKind::Auth
+        );
+    }
+
     use super::*;
+
+    fn err_line(n: u32) -> String {
+        format!(
+            r#"{{"type":"assistant","isApiErrorMessage":true,"uuid":"u{n}","timestamp":"2026-01-01T00:00:0{n}Z","error":"rate_limit","message":{{"content":[{{"text":"rate limit"}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_cut_pass_reads_only_what_was_appended() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, format!("{}\n", err_line(1))).unwrap();
+        let first = cut_claude_for_test(&path).unwrap().unwrap();
+        assert_eq!((first.id.as_str(), first.tries), ("u1", 1));
+        // Half a line is left for the next pass.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let second = err_line(2);
+        f.write_all(&second.as_bytes()[..20]).unwrap();
+        assert_eq!(cut_claude_for_test(&path).unwrap().unwrap().id, "u1");
+        f.write_all(&second.as_bytes()[20..]).unwrap();
+        f.write_all(b"\n").unwrap();
+        let third = cut_claude_for_test(&path).unwrap().unwrap();
+        assert_eq!((third.id.as_str(), third.tries), ("u2", 2));
+        // A shorter file starts over.
+        std::fs::write(&path, format!("{}\n", err_line(3))).unwrap();
+        let fourth = cut_claude_for_test(&path).unwrap().unwrap();
+        assert_eq!((fourth.id.as_str(), fourth.tries), ("u3", 1));
+    }
+
+    fn cut_claude_for_test(path: &Path) -> Result<Option<Cut>, ReadError> {
+        claude::cut_claude(path)
+    }
+
+    #[test]
+    fn a_five_hour_limit_is_quota_and_numbers_are_not_codes() {
+        assert_eq!(
+            classify("You've hit your 5-hour limit · resets 1:30am (Asia/Saigon)"),
+            ErrorKind::Quota
+        );
+        assert_eq!(
+            classify("rate_limit Limit 40000, Used 34012, Requested 7403. try again in 1.401s"),
+            ErrorKind::RateLimit
+        );
+        assert_eq!(classify("HTTP 401"), ErrorKind::Auth);
+        assert_eq!(classify("status 401."), ErrorKind::Auth);
+        assert_eq!(
+            classify("rate_limit try again in 1.401s"),
+            ErrorKind::RateLimit
+        );
+        assert_eq!(
+            classify("rate_limit request id req-401-abc"),
+            ErrorKind::RateLimit
+        );
+    }
 
     #[test]
     fn classifies_rate_limit_words() {
@@ -553,7 +850,10 @@ mod tests {
     fn a_chat_tail_skips_the_brief_and_keeps_the_conversation() {
         let home = tempfile::tempdir().unwrap();
         let cwd = Path::new("/tmp/worktree");
-        let slug = cwd.to_string_lossy().replace(['/', '.'], "-");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
         let dir = home.path().join(".claude").join("projects").join(slug);
         std::fs::create_dir_all(&dir).unwrap();
         let lines = [

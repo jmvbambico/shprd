@@ -56,6 +56,11 @@ fn write(path: &Path, body: &str) {
 }
 
 impl Fixture {
+    /// The folder this repository's review packets live under, keyed as the
+    /// binary keys it.
+    fn reviews(&self) -> PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root).reviews_root()
+    }
     /// A repository on `main`, pushed to a fresh bare origin, with a config.
     fn new() -> Fixture {
         let temp = match TempDir::new() {
@@ -204,10 +209,12 @@ impl Fixture {
 
     /// The run's integration lock file, `<home>/.shprd/locks/repo-r1-int.lock`.
     fn lock_path(&self) -> PathBuf {
-        self.home
-            .join(".shprd")
-            .join("locks")
-            .join("repo-r1-int.lock")
+        shprd_git::integrate::lock_path_for(&self.layout(), "repo", "r1")
+    }
+
+    /// The layout the run's records are keyed by.
+    fn layout(&self) -> shprd_git::worktree::Layout {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root)
     }
 
     /// Runs the binary and asserts it succeeded, returning stdout.
@@ -309,12 +316,7 @@ impl Fixture {
             "--gate",
             "lint",
         ]);
-        let packet = self
-            .home
-            .join(".shprd")
-            .join("reviews")
-            .join("r1")
-            .join(format!("{id}-a1"));
+        let packet = self.reviews().join("r1").join(format!("{id}-a1"));
         mkdir(&packet);
         write(&packet.join("findings.json"), "[]");
         self.ok(&[
@@ -352,6 +354,7 @@ impl Fixture {
                 reviewer: "c1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         };
         let line = match serde_json::to_string(&event) {

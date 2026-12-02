@@ -28,6 +28,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The folder this repository's review packets live under, keyed as the
+    /// binary keys it.
+    fn reviews(&self) -> PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root).reviews_root()
+    }
     /// A repo root and a home whose config allows two review rounds.
     fn new() -> Fixture {
         let repo = temp("repo");
@@ -123,12 +128,7 @@ impl Fixture {
     /// This is the only file the verdict reads: the reviewer writes it and the
     /// engine decides from it, so a test acts as both.
     fn packet(&self, id: &str, n: u32, findings: &str) -> PathBuf {
-        let dir = self
-            .home
-            .join(".shprd")
-            .join("reviews")
-            .join(RUN)
-            .join(format!("{id}-a{n}"));
+        let dir = self.reviews().join(RUN).join(format!("{id}-a{n}"));
         makedir(&dir);
         let path = dir.join("findings.json");
         write(&path, findings);
@@ -156,6 +156,7 @@ impl Fixture {
                 reviewer: reviewer.to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         };
         let line = match serde_json::to_string(&event) {

@@ -7,7 +7,7 @@
 //! the drawing thread. Pure chat: no strips, no board; the Tasks panel owns
 //! those.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
@@ -19,6 +19,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use shprd_api::dto::{AnswerAsk, AskDto, ChatAnswerDto, ChatDto, ChatMessageDto, ChatQuestionDto};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::client::Client;
 use crate::view::{View, cut};
@@ -28,6 +29,9 @@ pub const COORDINATOR: &str = "coordinator";
 
 /// How often the open chat asks for what it gained, ms.
 pub const POLL_MS: u64 = 2_000;
+
+/// How many of the newest messages are wrapped and drawn.
+const HISTORY_CAP: usize = 300;
 
 /// What a failed read is called, so only it frees the one read in flight.
 const READING: &str = "reading the chat";
@@ -59,6 +63,8 @@ pub enum Command {
         before: String,
         /// Which end the page is for.
         kind: PageKind,
+        /// The conversation the read was made for; a page of an older one is dropped.
+        generation: u64,
     },
     /// `POST /api/chat`.
     Send {
@@ -87,6 +93,8 @@ pub enum ChatEvent {
         kind: PageKind,
         /// The page.
         page: Box<ChatDto>,
+        /// The `generation` of the read it answers.
+        generation: u64,
     },
     /// A write went through; the line is the word to show.
     Done {
@@ -131,10 +139,28 @@ pub struct ChatState {
     pub scroll: usize,
     loaded: bool,
     in_flight: bool,
+    /// Counts space switches, so a page that was in flight across one is dropped.
+    generation: u64,
     more: bool,
     want_older: bool,
     last_poll_ms: u64,
     max_scroll: Cell<usize>,
+    /// The line last handed to the worker, put back when the send failed.
+    last_sent: Option<String>,
+    /// The ask a `!` line was started against, fixed when the `!` was typed.
+    bang_ask: Option<String>,
+    wrapped: RefCell<Option<(WrapKey, Vec<Line<'static>>)>>,
+}
+
+/// What the wrapped conversation was built from; equal keys mean equal lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrapKey {
+    width: usize,
+    count: usize,
+    last_len: usize,
+    notice: Option<String>,
+    note: Option<String>,
+    loaded: bool,
 }
 
 impl Default for ChatState {
@@ -154,10 +180,14 @@ impl Default for ChatState {
             scroll: 0,
             loaded: false,
             in_flight: false,
+            generation: 0,
             more: false,
             want_older: false,
             last_poll_ms: 0,
             max_scroll: Cell::new(0),
+            last_sent: None,
+            bang_ask: None,
+            wrapped: RefCell::new(None),
         }
     }
 }
@@ -167,6 +197,7 @@ impl ChatState {
     pub fn switch(&mut self, space: &str) {
         *self = Self {
             space: space.to_owned(),
+            generation: self.generation.wrapping_add(1),
             ..Self::default()
         };
     }
@@ -206,6 +237,7 @@ impl ChatState {
                 since: String::new(),
                 before,
                 kind: PageKind::Older,
+                generation: self.generation,
             }
         } else if !self.loaded {
             Command::Fetch {
@@ -213,6 +245,7 @@ impl ChatState {
                 since: String::new(),
                 before: String::new(),
                 kind: PageKind::Newest,
+                generation: self.generation,
             }
         } else if self.more || now_ms.saturating_sub(self.last_poll_ms) >= POLL_MS {
             Command::Fetch {
@@ -220,6 +253,7 @@ impl ChatState {
                 since: self.cursor.clone(),
                 before: String::new(),
                 kind: PageKind::Forward,
+                generation: self.generation,
             }
         } else {
             return None;
@@ -238,11 +272,18 @@ impl ChatState {
     /// Folds one worker event in.
     pub fn apply(&mut self, event: ChatEvent) {
         match event {
-            ChatEvent::Page { kind, page } => {
-                self.in_flight = false;
-                if page.space != self.space {
+            ChatEvent::Page {
+                kind,
+                page,
+                generation,
+            } => {
+                // A late page for a conversation left behind (another space, or
+                // this one opened again) says nothing about the fetch now in
+                // flight.
+                if generation != self.generation || page.space != self.space {
                     return;
                 }
+                self.in_flight = false;
                 self.error = None;
                 self.program = page.program.clone().or(self.program.take());
                 self.note = page.note.clone();
@@ -285,6 +326,12 @@ impl ChatState {
             ChatEvent::Failed { what, reason } => {
                 if what == READING {
                     self.in_flight = false;
+                } else if what == "sending"
+                    && self.input.is_empty()
+                    && let Some(text) = self.last_sent.take()
+                {
+                    // The send did not go: the text comes back, not lost.
+                    self.input = text;
                 }
                 self.error = Some(format!("{what}: {reason}"));
             }
@@ -327,7 +374,15 @@ impl ChatState {
             }
             return Ok(Command::Answer(answer));
         }
-        if let Some(ask) = self.asks(view).first() {
+        let asks = self.asks(view);
+        let bound = match &self.bang_ask {
+            Some(id) => match asks.iter().find(|ask| &ask.id == id) {
+                Some(ask) => Some(*ask),
+                None => return Err("the ask you were answering is gone; retype".to_owned()),
+            },
+            None => asks.first().copied(),
+        };
+        if let Some(ask) = bound {
             let answer = match number {
                 Some(n) if (1..=ask.options.len()).contains(&n) => ask.options[n - 1].clone(),
                 _ => arg.to_owned(),
@@ -360,18 +415,32 @@ impl ChatState {
             }
             KeyCode::Char('n') if ctrl => self.step_space(view, true),
             KeyCode::Char('p') if ctrl => self.step_space(view, false),
-            KeyCode::Char(c) if !ctrl => self.input.push(c),
+            KeyCode::Char(c) if !ctrl => {
+                if self.input.is_empty() && c == '!' {
+                    self.bang_ask = self.asks(view).first().map(|ask| ask.id.clone());
+                }
+                self.input.push(c);
+            }
             KeyCode::Backspace => {
                 self.input.pop();
+                if self.input.is_empty() {
+                    self.bang_ask = None;
+                }
             }
-            KeyCode::Esc => self.input.clear(),
+            KeyCode::Esc => {
+                self.input.clear();
+                self.bang_ask = None;
+            }
             KeyCode::PageUp | KeyCode::Up => self.scroll_up(),
             KeyCode::PageDown | KeyCode::Down => {
                 self.scroll = self.scroll.saturating_sub(PAGE);
             }
             KeyCode::Enter => match self.command_for(view, &self.input) {
                 Ok(command) => {
+                    self.last_sent = matches!(command, Command::Send { .. })
+                        .then(|| std::mem::take(&mut self.input));
                     self.input.clear();
+                    self.bang_ask = None;
                     self.error = None;
                     self.scroll = 0;
                     self.sent();
@@ -382,6 +451,20 @@ impl ChatState {
             _ => {}
         }
         None
+    }
+
+    /// Takes pasted text into the line: breaks become spaces, so a paste is
+    /// one line the person reads and sends, never a line per Enter, and a `!`
+    /// in the middle of it answers nothing.
+    pub fn paste(&mut self, text: &str, view: &View) {
+        let flat: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        if self.input.is_empty() && flat.starts_with('!') {
+            self.bang_ask = self.asks(view).first().map(|ask| ask.id.clone());
+        }
+        self.input.push_str(&flat);
     }
 
     fn scroll_up(&mut self) {
@@ -395,6 +478,25 @@ impl ChatState {
     /// The conversation as wrapped lines for `width` columns.
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let width = width.max(12);
+        let key = WrapKey {
+            width,
+            count: self.messages.len(),
+            last_len: self.messages.last().map_or(0, |m| m.text.len()),
+            notice: self.notice.clone(),
+            note: self.note.clone(),
+            loaded: self.loaded,
+        };
+        if let Some((cached, lines)) = &*self.wrapped.borrow()
+            && *cached == key
+        {
+            return lines.clone();
+        }
+        let lines = self.build_lines(width);
+        *self.wrapped.borrow_mut() = Some((key, lines.clone()));
+        lines
+    }
+
+    fn build_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
         if let Some(note) = &self.notice {
             out.push(Line::from(Span::styled(
@@ -413,7 +515,9 @@ impl ChatState {
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        for message in &self.messages {
+        // Only the newest messages are wrapped: a long history costs no more.
+        let from = self.messages.len().saturating_sub(HISTORY_CAP);
+        for message in &self.messages[from..] {
             let (label, color) = if message.role == "user" {
                 ("you   ", Color::LightCyan)
             } else {
@@ -566,27 +670,40 @@ fn ask_kind(ask: &AskDto) -> &'static str {
         shprd_api::dto::AskKindDto::Question => "question",
         shprd_api::dto::AskKindDto::Permission => "permission",
         shprd_api::dto::AskKindDto::Plan => "plan",
+        shprd_api::dto::AskKindDto::Unknown => "request",
     }
 }
 
 /// Word-wraps `text` to `width` columns, keeping its own line breaks.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(4);
+    let cols = |text: &str| UnicodeWidthStr::width(text);
     let mut out = Vec::new();
     for raw in text.lines() {
         let mut line = String::new();
         for word in raw.split_whitespace() {
             let mut word = word.to_owned();
-            while word.chars().count() > width {
+            while cols(&word) > width {
                 if !line.is_empty() {
                     out.push(std::mem::take(&mut line));
                 }
-                let head: String = word.chars().take(width).collect();
-                word = word.chars().skip(width).collect();
+                let mut head = String::new();
+                let mut used = 0;
+                let mut rest = word.chars().peekable();
+                while let Some(&c) = rest.peek() {
+                    let w = UnicodeWidthChar::width(c).unwrap_or(0);
+                    if used + w > width && !head.is_empty() {
+                        break;
+                    }
+                    used += w;
+                    head.push(c);
+                    rest.next();
+                }
+                word = rest.collect();
                 out.push(head);
             }
-            let used = line.chars().count();
-            if used > 0 && used + 1 + word.chars().count() > width {
+            let used = cols(&line);
+            if used > 0 && used + 1 + cols(&word) > width {
                 out.push(std::mem::take(&mut line));
             }
             if !line.is_empty() {
@@ -686,11 +803,13 @@ pub fn run(client: &Client, command: &Command) -> ChatEvent {
             since,
             before,
             kind,
+            generation,
         } => client
             .chat_page(space, since, before)
             .map(|page| ChatEvent::Page {
                 kind: *kind,
                 page: Box::new(page),
+                generation: *generation,
             }),
         Command::Send { space, text } => client
             .chat_send(space, text)
@@ -791,6 +910,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(page(COORDINATOR, messages, "c1")),
+            generation: 0,
         });
         state
     }
@@ -826,6 +946,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(empty),
+            generation: 0,
         });
         assert!(dump(&state, &View::default(), 60, 8).contains("the coordinator has not started"));
     }
@@ -842,6 +963,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Forward,
             page: Box::new(page(COORDINATOR, vec![msg("assistant", "two")], "c2")),
+            generation: 0,
         });
         assert_eq!(state.messages.len(), 2);
         state.due(2 * POLL_MS).unwrap();
@@ -850,6 +972,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Forward,
             page: Box::new(fresh),
+            generation: 0,
         });
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].text, "new session");
@@ -864,6 +987,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(newest),
+            generation: 0,
         });
         // Nothing to scroll yet; asking for more at the top wants the older page.
         let view = View::default();
@@ -877,6 +1001,7 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Older,
             page: Box::new(early),
+            generation: 0,
         });
         assert_eq!(state.messages[0].text, "early");
         assert_eq!(state.messages[1].text, "late");
@@ -1043,8 +1168,34 @@ mod tests {
         state.apply(ChatEvent::Page {
             kind: PageKind::Newest,
             page: Box::new(page("T1", vec![msg("user", "stale")], "z")),
+            generation: 0,
         });
         assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn a_page_from_before_re_entering_the_space_is_dropped() {
+        let mut state = ChatState::default();
+        state.switch("T1");
+        let Some(Command::Fetch {
+            generation: old, ..
+        }) = state.due(0)
+        else {
+            panic!("a fetch is due");
+        };
+        state.switch("T2");
+        state.switch("T1");
+        assert!(state.due(0).is_some(), "the new visit asks again");
+        state.apply(ChatEvent::Page {
+            kind: PageKind::Newest,
+            page: Box::new(page("T1", vec![msg("user", "stale")], "z")),
+            generation: old,
+        });
+        assert!(state.messages.is_empty(), "the stale page was not applied");
+        assert!(
+            state.due(0).is_none(),
+            "the visit's own read is still in flight"
+        );
     }
 
     #[test]

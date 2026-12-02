@@ -3,7 +3,7 @@
 // Every screen is real: the shell owns the navigation, the open thread and the
 // dialogs over them.
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import { SCREENS, SCREEN_LABEL, type Screen } from "../layout/layout";
@@ -15,7 +15,7 @@ import { GraphScreen } from "../graph/GraphScreen";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { AcceptDialog } from "../tasks/AcceptDialog";
 import { canReview } from "../tasks/accept";
-import { NEED, ref, taskById } from "../tasks/board";
+import { NEED, isLive, isMine, ref, taskById } from "../tasks/board";
 import { TaskThread } from "../tasks/TaskThread";
 import { TasksScreen } from "../tasks/TasksScreen";
 import type { Toast } from "../tasks/toasts";
@@ -61,8 +61,30 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
     setDropFirst(true);
     setAccepting(id);
   };
-  // Counts up each time the password was entered again, so a refused verb is sent again.
-  const [reauthTick, setReauthTick] = useState(0);
+  // The Accept card asks for the password itself, in its footer; the app's own
+  // prompt is for every other refused action.
+  useEffect(() => {
+    if (reauth && accepting !== null) {
+      onReauthClose();
+    }
+  }, [reauth, accepting, onReauthClose]);
+
+  // Escape closes the password prompt, and only it: the dialog under it keeps its
+  // pending verb instead of closing with it.
+  useEffect(() => {
+    if (!reauth) {
+      return;
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        event.preventDefault();
+        onReauthClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [reauth, onReauthClose]);
 
   function setScreen(next: Screen) {
     if (next === "settings") {
@@ -114,6 +136,15 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
         </button>
       </header>
 
+      {board.outdated ? (
+        <p className="tasks-stale" role="status" data-testid="outdated">
+          shprd was updated while this page was open.{" "}
+          <button type="button" className="quiet" onClick={() => globalThis.location.reload()}>
+            Reload
+          </button>
+        </p>
+      ) : null}
+
       {layout === "desktop" ? (
         <nav className="rail" aria-label="Screens">
           <ScreenList screen={selected} onScreen={setScreen} />
@@ -130,6 +161,8 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             onView={setScreen}
             space={agentSpace}
             onSpace={setAgentSpace}
+            board={board.state}
+            onReload={board.reload}
           />
         ) : screen === "tasks" ? (
           thread !== null && layout !== "phone" ? (
@@ -188,12 +221,12 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
 
       {accepting !== null ? (
         <AcceptDialog
+          key={accepting}
           client={client}
           board={board}
           taskId={accepting}
           startDropping={dropFirst}
           device={layout}
-          reauthTick={reauthTick}
           onClose={() => setAccepting(null)}
         />
       ) : null}
@@ -210,17 +243,20 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
           client={client}
           onClose={() => setSelected(under)}
           onSignedOut={onSignedOut}
+          board={board.state}
         />
       ) : null}
 
-      {reauth ? (
+      {reauth && accepting === null ? (
         <div className="overlay" role="dialog" aria-modal="true" aria-label="Enter your password again">
+          <button type="button" className="overlay-cancel" onClick={onReauthClose}>
+            Cancel
+          </button>
           <Login
             client={client}
             reauth
             onSignedIn={() => {
               onReauthClose();
-              setReauthTick((n) => n + 1);
             }}
           />
         </div>
@@ -260,12 +296,29 @@ function ScreenList({
 
 /** The tasks that need the person, as the desktop's needs-you list shows them. */
 function NeedsYou({ board, onOpen }: { board: ReturnType<typeof useBoard>; onOpen: (id: string) => void }) {
-  const waiting = (board.state?.tasks ?? []).filter((task) => task.derived.status === "needs_you");
-  if (waiting.length === 0) {
+  // The person's own: needs-you tasks the coordinator does not settle, then Ready ones, as For you lists them.
+  const live = (board.state?.tasks ?? []).filter(isLive);
+  const waiting = [
+    ...live.filter((task) => task.derived.status === "needs_you" && isMine(task)),
+    ...live.filter((task) => task.derived.status === "ready"),
+  ];
+  const pr = board.state?.integration_pr ?? null;
+  if (waiting.length === 0 && !pr) {
     return <p className="side-note">Nothing needs you right now.</p>;
   }
   return (
     <ul className="needs-list">
+      {pr ? (
+        <li key="integration-pr">
+          {pr.url ? (
+            <a href={pr.url} target="_blank" rel="noreferrer">
+              <span className="needs-says">Review the pull request into {pr.base}</span>
+            </a>
+          ) : (
+            <span className="needs-says">Review the pull request into {pr.base}</span>
+          )}
+        </li>
+      ) : null}
       {waiting.map((task) => (
         <li key={task.id}>
           <button type="button" onClick={() => onOpen(task.id)}>

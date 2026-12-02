@@ -9,9 +9,9 @@
 use serde_json::Value;
 use shprd_mux::{MuxError, Result};
 use std::io;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::HerdrMux;
 
@@ -62,9 +62,67 @@ fn retry_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 /// [`Command::output`], retrying the spawn while the kernel reports `ETXTBSY`.
-fn output_retrying_busy(command: &mut Command) -> io::Result<std::process::Output> {
-    retry_busy(|| command.output())
+///
+/// The child is waited for with a deadline, so a herdr server that has stopped
+/// answering fails one call (`TimedOut`) instead of blocking the caller for
+/// ever. On expiry the child is killed and reaped.
+fn output_retrying_busy(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    use std::io::Read as _;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = retry_busy(|| command.spawn())?;
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (send, receive) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buffer);
+            }
+            let _ = send.send(buffer);
+        });
+        receive
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<_>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<_>));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let grace = Duration::from_millis(500);
+    Ok(std::process::Output {
+        status,
+        stdout: out.recv_timeout(grace).unwrap_or_default(),
+        stderr: err.recv_timeout(grace).unwrap_or_default(),
+    })
 }
+
+/// How long one herdr call may run before it is killed.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The longer deadline for `pane wait-output`, which waits by design.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Whether `error` is the kernel refusing to execute a file that is open for
 /// writing.
@@ -101,6 +159,24 @@ impl Failure {
         }
     }
 
+    /// A failure we diagnosed ourselves, with a code of our own.
+    pub(crate) fn coded(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code.to_string()),
+            message: message.into(),
+        }
+    }
+
+    /// True when this is what `pane wait-output` leaves when its timeout ran
+    /// out with no match: a bare non-zero exit, or a code naming a timeout,
+    /// and not a herdr that failed to run or answered with another error.
+    pub(crate) fn is_wait_timeout(&self) -> bool {
+        match self.code.as_deref() {
+            None => true,
+            Some(code) => code.contains("timeout") || code.contains("timed_out"),
+        }
+    }
+
     /// `"code: message"`, truncated, ready for [`MuxError::Command`].
     pub(crate) fn detail(&self) -> String {
         let text = match &self.code {
@@ -115,6 +191,14 @@ impl Failure {
         self.code
             .as_deref()
             .is_some_and(|code| code.ends_with("not_found"))
+    }
+
+    /// True when herdr said the pane has no agent in it (not that the pane is
+    /// gone).
+    pub(crate) fn is_agent_not_found(&self) -> bool {
+        self.code
+            .as_deref()
+            .is_some_and(|code| code.ends_with("agent_not_found"))
     }
 
     /// True when the host allowed the verb and refused *this* caller it.
@@ -187,6 +271,23 @@ impl Answer {
     }
 }
 
+impl Answer {
+    /// Interpret the answer of a verb that prints *text* (`pane read`): the
+    /// text is the screen, and a screen may hold JSON with an `error` key of its
+    /// own (a log, an API response the agent printed). So a zero exit is a
+    /// success whatever stdout says; only stderr, or a failed exit, can carry
+    /// herdr's own error (A16).
+    pub(crate) fn text_status(&self) -> std::result::Result<(), Failure> {
+        if self.ok {
+            return match parse_object(&self.stderr) {
+                Some(Err(failure)) => Err(failure),
+                _ => Ok(()),
+            };
+        }
+        self.object().map(|_| ())
+    }
+}
+
 /// Parse one JSON error object out of `text`, ignoring surrounding noise.
 fn parse_object(text: &str) -> Option<std::result::Result<Value, Failure>> {
     let start = text.find('{')?;
@@ -250,10 +351,25 @@ impl HerdrMux {
     }
 
     /// Run `herdr` with `args` and capture both streams.
-    fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
+    pub(crate) fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
         let mut command = self.command(args);
-        let output = output_retrying_busy(&mut command).map_err(|error| {
-            Failure::new(format!("could not start {}: {error}", self.bin.display()))
+        let deadline = if args.contains(&"wait-output") {
+            WAIT_TIMEOUT
+        } else {
+            CALL_TIMEOUT
+        };
+        let output = output_retrying_busy(&mut command, deadline).map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                Failure::coded(
+                    "call_timed_out",
+                    format!("{} did not answer: {error}", self.bin.display()),
+                )
+            } else {
+                Failure::coded(
+                    "could_not_start",
+                    format!("could not start {}: {error}", self.bin.display()),
+                )
+            }
         })?;
         Ok(Answer {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -341,8 +457,29 @@ impl HerdrMux {
         let answer = self
             .answer(args)
             .map_err(|failure| failure.into_mux_error(context))?;
-        match answer.object() {
-            Ok(_) => Ok(answer.stdout),
+        match answer.text_status() {
+            Ok(()) => Ok(answer.stdout),
+            Err(failure) => Err(failure.into_mux_error(context)),
+        }
+    }
+}
+
+impl HerdrMux {
+    /// [`HerdrMux::call_text`] for a verb that names an object: "herdr does not
+    /// know `id`" becomes [`MuxError::NotFound`], as the trait promises.
+    pub(crate) fn call_text_as(
+        &self,
+        what: &'static str,
+        id: &str,
+        context: &str,
+        args: &[&str],
+    ) -> Result<String> {
+        let answer = self
+            .answer(args)
+            .map_err(|failure| failure.into_mux_error(context))?;
+        match answer.text_status() {
+            Ok(()) => Ok(answer.stdout),
+            Err(failure) if failure.is_not_found() => Err(MuxError::not_found(what, id)),
             Err(failure) => Err(failure.into_mux_error(context)),
         }
     }
@@ -373,6 +510,30 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_screen_that_prints_an_error_object_is_still_a_screen() {
+        // A16: `pane read` of an agent that printed an API error as JSON.
+        let answer = super::Answer {
+            stdout: String::from(
+                "$ curl api\n{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}\n",
+            ),
+            stderr: String::new(),
+            ok: true,
+        };
+        assert!(answer.text_status().is_ok());
+        // herdr's own error on stderr, or a failed exit, is still an error.
+        let failed = super::Answer {
+            stdout: String::new(),
+            stderr: String::from("{\"error\":{\"code\":\"pane_not_found\",\"message\":\"gone\"}}"),
+            ok: false,
+        };
+        assert!(
+            failed
+                .text_status()
+                .is_err_and(|failure| failure.is_not_found())
+        );
+    }
 
     #[test]
     fn a_busy_spawn_is_retried_until_it_succeeds() {

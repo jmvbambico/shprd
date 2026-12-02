@@ -1,7 +1,11 @@
 // The board's rules: grouping, the filter row, the search, a row's one act and
 // the add-task form's reading — the same rules the Herdr panel follows.
 
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
+
+import type { TaskDto } from "../gen";
 
 import {
   counts,
@@ -13,8 +17,10 @@ import {
   rowActions,
   secondLine,
   taskById,
+  isMine,
+  rowVerb,
 } from "./board";
-import { snapshot, task } from "./fixtures";
+import { attemptWithReport, snapshot, task } from "./fixtures";
 
 const mixed = snapshot([
   task("T1", "needs_you", { derived: { status: "needs_you", need: "asks", for_you: true } }),
@@ -189,6 +195,12 @@ describe("what is the person's (For you)", () => {
     expect(view.groups.find((g) => g.key === "coordinator")?.tasks.map((t) => t.id)).toEqual(["T1"]);
   });
 
+  it("counts a run-wide need (no task) as the person's, unless the coordinator settles it", () => {
+    const need = { seq: 1, body: "x", key: "k", kind: "escalation" };
+    const state = snapshot([task("T1", "done")], { needs: [need, { ...need, seq: 2, for_you: false }] } as never);
+    expect(counts(state).needs).toBe(1);
+  });
+
   it("counts the integration pull request as the person's", () => {
     const state = snapshot([task("T1", "done")], {
       integration_pr: { base: "main", branch: "integration/m11", landed: 1 },
@@ -205,4 +217,74 @@ describe("what is the person's (For you)", () => {
     expect(you?.count).toBe(1);
     expect(counts(state).needs).toBe(1);
   });
+});
+
+describe("SHP-105: verbs follow the derived word", () => {
+  const base = (status: string, word: string, extra: Record<string, unknown> = {}) =>
+    ({ id: "T1", status, derived: { status: word, for_you: false }, awaits_accept: false, ...extra }) as never;
+  it("offers no Review on a task the engine is landing", () => {
+    expect(rowActions(base("passed", "merging"))).toEqual([]);
+    expect(rowActions(base("reported", "working"))).toEqual([]);
+  });
+  it("reads Accept where the task waits on the person, else Review", () => {
+    expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Accept");
+    expect(rowActions(base("passed", "ready"))[0]?.label).toBe("Review");
+  });
+});
+
+describe("SHP-113: the service's row_action decides the verb", () => {
+  it("reads row_action when sent and derives it only for an older service", () => {
+    const row = (row_action: unknown) =>
+      ({ id: "T1", status: "passed", derived: { status: "ready", for_you: false }, awaits_accept: false, row_action }) as never;
+    expect(rowVerb(row("accept"))).toBe("Accept");
+    expect(rowVerb(row("review"))).toBe("Review");
+    expect(rowVerb(row(undefined))).toBe("Review");
+  });
+});
+
+describe("SHP-114 board odds and ends", () => {
+  it("a done row says its report's summary, else Done, never the agent's old line", () => {
+    const withReport = task("D1", "done", { attempts: [attemptWithReport()] });
+    expect(secondLine(withReport)).not.toBe("says D1");
+    expect(secondLine(task("D2", "done"))).toBe("Done");
+    expect(progressOf(task("D3", "done", { last_status: { message: "x", progress: 50, seq: 1 } }))).toBeUndefined();
+  });
+
+  it("lists newest first and folds not-started leftovers into Older", () => {
+    const now = 100 * 3_600_000;
+    const state = snapshot([
+      task("A", "working", { added_at_ms: 1 }),
+      task("B", "working", { added_at_ms: 5 }),
+      task("OLD", "to_do", { added_at_ms: 0, touched_at_ms: 1 }),
+      task("NEW", "to_do", { added_at_ms: 9, touched_at_ms: now - 1000 }),
+    ]);
+    const view = listView(state, { now });
+    expect(view.groups.find((g) => g.key === "working")?.tasks.map((t) => t.id)).toEqual(["B", "A"]);
+    const older = view.groups.find((g) => g.key === "older");
+    expect(older?.tasks.map((t) => t.id)).toEqual(["OLD"]);
+    expect(older?.shut).toBe(true);
+    expect(listView(state, { now, olderOpen: true }).groups.find((g) => g.key === "older")?.shut).toBe(false);
+    // A search finds the old one in place.
+    expect(listView(state, { now, query: "OLD" }).groups.some((g) => g.key === "older")).toBe(false);
+  });
+
+  it("the pull-request row stays while a search names it", () => {
+    const state = snapshot([task("T1", "working")], {
+      integration_pr: { base: "main", branch: "integration/m1", landed: 2, head: null, url: null } as never,
+    });
+    expect(listView(state, { query: "pull request" }).groups.some((g) => g.integration)).toBe(true);
+    expect(listView(state, { query: "T1" }).groups.some((g) => g.integration)).toBe(false);
+  });
+});
+
+describe("one isMine and rowVerb, shared with the desktop", () => {
+  const rows = JSON.parse(
+    readFileSync(new URL("../../../host/herdr-desktop/test/fixtures/row-rules.json", import.meta.url), "utf8"),
+  ) as { why: string; task: TaskDto; mine: boolean; verb: string }[];
+  for (const row of rows) {
+    it(row.why, () => {
+      expect(isMine(row.task)).toBe(row.mine);
+      expect(rowVerb(row.task)).toBe(row.verb);
+    });
+  }
 });

@@ -55,7 +55,7 @@ pub fn sync_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
     // never runs against a half-merged tree. The integration head is read only
     // after this returns, so a pick that landed while this waited is merged on
     // top of instead of being dropped.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     let worktree = integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base)
         .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;
     let branch = worktree.branch.clone();

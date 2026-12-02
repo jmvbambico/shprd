@@ -244,6 +244,39 @@ async fn put_for_repo_writes_that_repositorys_entry() {
 }
 
 #[tokio::test]
+async fn a_row_this_repo_sets_reports_the_persons_own_value_beneath_it() {
+    let fixture = Fixture::new();
+    // The repository sets it and nothing is underneath: no `yours`.
+    let (status, reply) = fixture
+        .put(json!({"key": "tasks.merge", "value": "auto", "for_repo": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let merge = row(&reply["settings"], "tasks.merge");
+    assert_eq!(merge["source"], "repo_entry");
+    assert!(merge.get("yours").is_none(), "{merge}");
+    // An Everywhere write underneath it: the answer to that very write says so,
+    // so it reads the files as the write left them.
+    let (status, reply) = fixture
+        .put(json!({"key": "tasks.merge", "value": "checks"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let merge = row(&reply["settings"], "tasks.merge");
+    assert_eq!(merge["source"], "repo_entry");
+    assert_eq!(merge["value"], "auto");
+    assert_eq!(merge["yours"], "checks", "{merge}");
+    // A read says the same; a row the person's layer answers carries none.
+    let (_, document) = fixture.send(Method::GET, "/api/settings", None).await;
+    assert_eq!(row(&document, "tasks.merge")["yours"], "checks");
+    let (status, reply) = fixture
+        .put(json!({"key": "tasks.merge", "for_repo": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let merge = row(&reply["settings"], "tasks.merge");
+    assert_eq!(merge["source"], "you");
+    assert!(merge.get("yours").is_none(), "{merge}");
+}
+
+#[tokio::test]
 async fn a_same_vendor_review_is_refused_and_nothing_is_written() {
     let fixture = Fixture::new();
     let (status, reply) = fixture

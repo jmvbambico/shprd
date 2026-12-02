@@ -15,6 +15,8 @@
 // `asserted` when neither did).
 
 /** A dagr task state. `state` is kept as a string on the wire, see [`taskTone`]. */
+import { STATUS_TABLE } from "../gen/statusTable";
+
 export type RunTaskState =
   | "queued"
   | "working"
@@ -201,7 +203,7 @@ export function parseRunDocument(value: unknown): ParseResult {
 }
 
 /** The tone a state is drawn in: the mods' three colours and their neutral. */
-export type Tone = "neutral" | "amber" | "green" | "red" | "accent";
+export type Tone = "neutral" | "amber" | "green" | "red" | "accent" | "sky";
 
 /**
  * The word and tone a task state is drawn with.
@@ -217,13 +219,13 @@ export function taskTone(state: string): { word: string; tone: Tone } {
     case "queued":
       return { word: "Queued", tone: "neutral" };
     case "working":
-      return { word: "Working", tone: "amber" };
+      return { word: "Working", tone: STATUS_TABLE.working.tone };
     case "review":
-      return { word: "Review", tone: "green" };
+      return { word: "Review", tone: STATUS_TABLE.ready.tone };
     case "blocked":
-      return { word: "Blocked", tone: "red" };
+      return { word: STATUS_TABLE.needs_you.word, tone: STATUS_TABLE.needs_you.tone };
     case "done":
-      return { word: "Done", tone: "neutral" };
+      return { word: "Done", tone: STATUS_TABLE.done.tone };
     case "failed":
       return { word: "Failed", tone: "red" };
     case "rejected":
@@ -231,7 +233,7 @@ export function taskTone(state: string): { word: string; tone: Tone } {
     case "canceled":
       return { word: "Canceled", tone: "neutral" };
     case "settled_unverified":
-      return { word: "Unverified", tone: "amber" };
+      return { word: "Unverified", tone: STATUS_TABLE.needs_you.tone };
     default:
       // A word this build has never heard of: drawn, never hidden, and never
       // guessed at.

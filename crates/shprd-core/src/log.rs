@@ -2,20 +2,33 @@
 //!
 //! One file per run (`<repo>/.shprd/events.jsonl`), one [`Event`] per line,
 //! `\n`-terminated. Appends take an exclusive lock on the file so two writers
-//! cannot interleave a line or reuse a `seq`. Reads are strict: a complete
-//! line that does not parse, or a sequence that skips, is an error. Only a
-//! torn final line (a crash mid-write) is tolerated: a final line with no
-//! trailing newline is never an event, even when it parses. An append drops
-//! such a tail before writing, so the next event still starts a clean line.
+//! cannot interleave a line or reuse a `seq`. Reads are strict about shape: a
+//! complete line that is not JSON, or a sequence that skips, is an error. Two
+//! things are tolerated. A torn final line (a crash mid-write) is never an
+//! event, even when it parses; an append drops such a tail before writing, so
+//! the next event still starts a clean line. And a line whose `kind` this build
+//! does not know (a newer build wrote it) is kept as an opaque
+//! [`EventKind::Unknown`] the fold skips, so a rollback does not lock a person
+//! out of their run.
+//!
+//! Reading is incremental: [`EventLog::load`] keeps, per process and per log,
+//! the byte offset it has read to and the state folded so far, and reads and
+//! folds only the lines appended since. The cache is checked against the file
+//! on every call (its identity, its first line and the last line folded), so a
+//! log that was replaced or rewritten is read again from the start.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use serde::Deserialize;
 use serde_json::Error as JsonError;
 
 use crate::event::{Actor, Event, EventKind};
 use crate::rules::RuleError;
+use crate::state::RunState;
 
 /// Wall-clock source, injectable so tests are deterministic.
 pub trait Clock {
@@ -105,6 +118,81 @@ pub enum AppendError {
     Log(#[from] LogError),
 }
 
+/// A log read up to its last complete line, and folded.
+///
+/// Cloning one is cheap: the events and the state are shared. The fold is
+/// all-or-nothing, as [`RunState::fold`] is: once the rules refuse an event,
+/// [`Snapshot::state`] answers that refusal for this log from then on.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    events: Arc<Vec<Event>>,
+    state: Arc<RunState>,
+    refused: Option<RuleError>,
+    truncated_tail: bool,
+}
+
+impl Snapshot {
+    /// Every event, in log order; an event's `seq` is its index plus one.
+    pub fn events(&self) -> &Arc<Vec<Event>> {
+        &self.events
+    }
+
+    /// The folded state, or the rule that refused an event of the log.
+    pub fn state(&self) -> Result<&Arc<RunState>, RuleError> {
+        match &self.refused {
+            None => Ok(&self.state),
+            Some(refused) => Err(refused.clone()),
+        }
+    }
+
+    /// True when the file ended mid-line (see [`ReadOutcome::truncated_tail`]).
+    pub fn truncated_tail(&self) -> bool {
+        self.truncated_tail
+    }
+
+    /// The `seq` of the last event, or 0 for an empty log.
+    pub fn last_seq(&self) -> u64 {
+        self.events.last().map_or(0, |event| event.seq)
+    }
+
+    /// The `seq` the next append will carry.
+    pub fn next_seq(&self) -> u64 {
+        self.last_seq().saturating_add(1)
+    }
+
+    /// Checks `kinds`, caused by `actor` at `now_ms`, as one batch: each
+    /// against the state the ones before it leave.
+    ///
+    /// A log that does not fold refuses everything with the rule it broke.
+    pub fn check_batch(
+        &self,
+        actor: &Actor,
+        kinds: &[EventKind],
+        now_ms: u64,
+    ) -> Result<(), RuleError> {
+        let state = self.state()?;
+        match kinds {
+            [] => Ok(()),
+            [one] => state.check_as(actor, one, now_ms),
+            _ => {
+                let mut probe = RunState::clone(state);
+                let mut seq = self.next_seq();
+                for kind in kinds {
+                    probe.check_as(actor, kind, now_ms)?;
+                    probe.apply(&Event {
+                        seq,
+                        at_ms: now_ms,
+                        actor: actor.clone(),
+                        kind: kind.clone(),
+                    })?;
+                    seq = seq.saturating_add(1);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// An open handle for appending to a run's event log.
 #[derive(Debug)]
 pub struct EventLog {
@@ -115,8 +203,10 @@ pub struct EventLog {
 impl EventLog {
     /// Open (creating if needed) the log at `path`, with parent directories.
     ///
-    /// Existing events are read to work out the next `seq`: the last one plus
-    /// one, or 1 for an empty log.
+    /// Only the last complete line is read, to work out the next `seq`: the
+    /// last one plus one, or 1 for an empty log. Every append works it out
+    /// again under the lock anyway, because another process may have appended
+    /// since.
     pub fn open(path: &Path) -> Result<Self, LogError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -127,10 +217,7 @@ impl EventLog {
             })?;
         }
         ensure_file(path)?;
-        let next_seq = match Self::read_all(path)?.events.last() {
-            Some(last) => last.seq.saturating_add(1),
-            None => 1,
-        };
+        let next_seq = last_seq(path)?.saturating_add(1);
         Ok(Self {
             path: path.to_path_buf(),
             next_seq,
@@ -145,6 +232,24 @@ impl EventLog {
     /// The `seq` the next append will carry.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// The log at `path`, read and folded, catching up from what this process
+    /// read last time.
+    ///
+    /// Only the bytes appended since the previous call are parsed and folded,
+    /// so a reader that asks often pays for what changed, not for the whole
+    /// log. The cache is verified against the file every time (the same file,
+    /// the same first line, the same last folded line, no shorter than before);
+    /// anything else is read again from the start.
+    pub fn load(path: &Path) -> Result<Snapshot, LogError> {
+        let file = File::open(path).map_err(|source| LogError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let entry = cache_entry(path);
+        let mut cached = lock_entry(&entry);
+        catch_up(&mut cached, &file, path)
     }
 
     /// Append one event and return it.
@@ -165,8 +270,8 @@ impl EventLog {
         kind: EventKind,
         clock: &dyn Clock,
     ) -> Result<Event, LogError> {
-        match self.append_inner(actor, clock, move |_| Ok(kind)) {
-            Ok(Ok(event)) => Ok(event),
+        match self.append_inner(actor, clock, move |_, _| Ok(vec![kind])) {
+            Ok(Ok(events)) => one_event(events),
             Ok(Err(refused)) => Err(LogError::Refused(Box::new(refused))),
             Err(err) => Err(err),
         }
@@ -179,8 +284,11 @@ impl EventLog {
     /// write: two processes that both check an event against the same state
     /// both write it, and a log that must fold (one `ask_raised` per ask, one
     /// run start) is then corrupt for every reader. This closes the window by
-    /// folding under the lock: the second writer sees the first writer's event
+    /// checking under the lock: the second writer sees the first writer's event
     /// and is refused.
+    ///
+    /// `check` gets the log as it stands and the time the event will carry, so
+    /// a rule that reads the clock judges the same instant the log records.
     pub fn append_checked<F>(
         &mut self,
         actor: Actor,
@@ -189,14 +297,14 @@ impl EventLog {
         check: F,
     ) -> Result<Event, AppendError>
     where
-        F: FnOnce(&[Event]) -> Result<(), RuleError>,
+        F: FnOnce(&Snapshot, u64) -> Result<(), RuleError>,
     {
-        let built = move |events: &[Event]| {
-            check(events)?;
-            Ok(kind)
+        let built = move |snapshot: &Snapshot, now_ms: u64| {
+            check(snapshot, now_ms)?;
+            Ok(vec![kind])
         };
         match self.append_inner(actor, clock, built)? {
-            Ok(event) => Ok(event),
+            Ok(events) => Ok(one_event(events)?),
             Err(refused) => Err(AppendError::Refused(refused)),
         }
     }
@@ -216,15 +324,60 @@ impl EventLog {
         build: F,
     ) -> Result<Event, AppendError>
     where
-        F: FnOnce(&[Event]) -> Result<EventKind, RuleError>,
+        F: FnOnce(&Snapshot, u64) -> Result<EventKind, RuleError>,
     {
-        match self.append_inner(actor, clock, build)? {
-            Ok(event) => Ok(event),
+        let built = move |snapshot: &Snapshot, now_ms: u64| Ok(vec![build(snapshot, now_ms)?]);
+        match self.append_inner(actor, clock, built)? {
+            Ok(events) => Ok(one_event(events)?),
             Err(refused) => Err(AppendError::Refused(refused)),
         }
     }
 
-    /// The one write path: lock, read, check, repair, write, unlock.
+    /// Append the events `build` makes, all or none, under one lock and in one
+    /// write.
+    ///
+    /// For a decision that is more than one event (a failed gate and its card,
+    /// an archive ref and the branch it archived): the events are checked and
+    /// written under one lock in one `write`, so no refusal and no other writer
+    /// can come between them, and a write that fails is cut back to where it
+    /// started. What a crash in the middle of that `write` leaves is what the
+    /// file system kept of it: whole lines are events, and a torn final line
+    /// is not. A reader racing the write may see its first lines before the
+    /// rest, as it would two single appends.
+    pub fn append_batch<F>(
+        &mut self,
+        actor: Actor,
+        clock: &dyn Clock,
+        build: F,
+    ) -> Result<Vec<Event>, AppendError>
+    where
+        F: FnOnce(&Snapshot, u64) -> Result<Vec<EventKind>, RuleError>,
+    {
+        match self.append_inner(actor, clock, build)? {
+            Ok(events) => Ok(events),
+            Err(refused) => Err(AppendError::Refused(refused)),
+        }
+    }
+
+    /// Append `kinds` as one batch after the transition rules approve every
+    /// one of them, each against the state the ones before it leave.
+    ///
+    /// The verbs' write path: [`Snapshot::check_batch`] under the lock, then
+    /// [`EventLog::append_batch`].
+    pub fn append_ruled(
+        &mut self,
+        actor: Actor,
+        kinds: Vec<EventKind>,
+        clock: &dyn Clock,
+    ) -> Result<Vec<Event>, AppendError> {
+        let check_actor = actor.clone();
+        self.append_batch(actor, clock, move |snapshot, now_ms| {
+            snapshot.check_batch(&check_actor, &kinds, now_ms)?;
+            Ok(kinds)
+        })
+    }
+
+    /// The one write path: lock, catch up, check, repair, write, unlock.
     ///
     /// The outer error is the log; the inner one is the check's refusal, and
     /// an inner `Err` means nothing was written.
@@ -233,73 +386,407 @@ impl EventLog {
         actor: Actor,
         clock: &dyn Clock,
         build: F,
-    ) -> Result<Result<Event, RuleError>, LogError>
+    ) -> Result<Result<Vec<Event>, RuleError>, LogError>
     where
-        F: FnOnce(&[Event]) -> Result<EventKind, RuleError>,
+        F: FnOnce(&Snapshot, u64) -> Result<Vec<EventKind>, RuleError>,
     {
+        let io_err = |source: std::io::Error| LogError::Io {
+            path: self.path.clone(),
+            source,
+        };
         let file = OpenOptions::new()
             .read(true)
             .append(true)
             .open(&self.path)
-            .map_err(|source| LogError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        file.lock().map_err(|source| LogError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+            .map_err(io_err)?;
+        // Every way out of here, `?` included, releases the lock through the
+        // guard; the success path releases it by hand to report a failure.
+        let held = Exclusive::take(&file, &self.path)?;
 
-        let outcome = read_locked(&file, &self.path)?;
-        let kind = match build(&outcome.events) {
-            Ok(kind) => kind,
-            Err(refused) => {
-                let _ = file.unlock();
-                return Ok(Err(refused));
-            }
+        // The cache's own lock is taken only for the catch-up, never across
+        // the build or the write, so a reader in this process is not held up
+        // by a writer's fsync.
+        let snapshot = {
+            let entry = cache_entry(&self.path);
+            let mut cached = lock_entry(&entry);
+            catch_up(&mut cached, &file, &self.path)?
         };
+        // One instant for the check and for the stamp, so a rule that reads the
+        // clock (an ask's expiry) judges exactly the time the event records.
+        let now_ms = clock.now_ms();
+        let kinds = match build(&snapshot, now_ms) {
+            Ok(kinds) => kinds,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if kinds.is_empty() {
+            held.release()?;
+            return Ok(Ok(Vec::new()));
+        }
         // A crash can leave a partial line behind. Reads skip it, but an append
         // would glue the new event onto it, so cut it off before writing.
         repair_torn_tail(&file, &self.path)?;
-        let seq = match outcome.events.last() {
-            Some(last) => last.seq.saturating_add(1),
-            None => 1,
-        };
-        let event = Event {
-            seq,
-            at_ms: clock.now_ms(),
-            actor,
-            kind,
-        };
+        let mut seq = snapshot.next_seq();
+        let mut events = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            events.push(Event {
+                seq,
+                at_ms: now_ms,
+                actor: actor.clone(),
+                kind,
+            });
+            seq = seq.saturating_add(1);
+        }
+        let mut lines = Vec::new();
+        for event in &events {
+            serde_json::to_writer(&mut lines, event)?;
+            lines.push(b'\n');
+        }
+        let before = file.metadata().map_err(io_err)?.len();
+        let written = (&file)
+            .write_all(&lines)
+            .and_then(|()| (&file).flush())
+            .and_then(|()| {
+                // A progress line is the one event a crash may lose: the next
+                // synced write flushes it anyway, and a quarter of a run's events
+                // are these.
+                if events
+                    .iter()
+                    .all(|event| matches!(event.kind, EventKind::TaskStatus { .. }))
+                {
+                    Ok(())
+                } else {
+                    file.sync_data()
+                }
+            });
+        if let Err(source) = written {
+            // All or none: whatever part of the batch reached the file is cut
+            // back off, so no reader folds half a decision.
+            let _ = file.set_len(before);
+            return Err(io_err(source));
+        }
+        held.release()?;
 
-        let result = write_line(&file, &event, &self.path).and_then(|()| {
-            file.sync_data().map_err(|source| LogError::Io {
-                path: self.path.clone(),
-                source,
-            })
-        });
-        let unlocked = file.unlock().map_err(|source| LogError::Io {
-            path: self.path.clone(),
-            source,
-        });
-        result?;
-        unlocked?;
-
-        self.next_seq = seq.saturating_add(1);
-        Ok(Ok(event))
+        self.next_seq = seq;
+        Ok(Ok(events))
     }
 
     /// Read and validate every event in the log at `path`.
     ///
     /// Every complete line must parse and carry the next `seq`; a final line
     /// with no trailing newline is treated as a torn write and skipped, with
-    /// [`ReadOutcome::truncated_tail`] set, whether or not it parses.
+    /// [`ReadOutcome::truncated_tail`] set, whether or not it parses. This reads
+    /// the whole file every time; [`EventLog::load`] is the incremental read.
     pub fn read_all(path: &Path) -> Result<ReadOutcome, LogError> {
         let file = File::open(path).map_err(|source| LogError::Io {
             path: path.to_path_buf(),
             source,
         })?;
         read_locked(&file, path)
+    }
+}
+
+/// The `seq` of the last complete line of the log at `path`, or 0 when it has
+/// none.
+///
+/// Only that line is read, and only its `seq` is parsed: for a watermark that
+/// does not need the log validated or folded.
+pub fn last_seq(path: &Path) -> Result<u64, LogError> {
+    #[derive(Deserialize)]
+    struct SeqOnly {
+        seq: u64,
+    }
+    let file = File::open(path).map_err(|source| LogError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let io_err = |source: std::io::Error| LogError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let len = file.metadata().map_err(io_err)?.len();
+    let Some(end) = last_newline_before(&file, len, path)? else {
+        return Ok(0);
+    };
+    let start = match last_newline_before(&file, end, path)? {
+        Some(previous) => previous.saturating_add(1),
+        None => 0,
+    };
+    let line = bytes_at(&file, start, end.saturating_sub(start), path)?;
+    let parsed: SeqOnly =
+        serde_json::from_slice(&line).map_err(|source| LogError::Corrupt { line: 0, source })?;
+    Ok(parsed.seq)
+}
+
+/// The single event of a one-event append.
+fn one_event(events: Vec<Event>) -> Result<Event, LogError> {
+    events.into_iter().next().ok_or_else(|| LogError::Io {
+        path: PathBuf::new(),
+        source: std::io::Error::other("an append wrote no event"),
+    })
+}
+
+/// The log's exclusive lock, released when dropped.
+struct Exclusive<'a> {
+    file: &'a File,
+    path: &'a Path,
+    held: bool,
+}
+
+impl<'a> Exclusive<'a> {
+    /// Waits for and takes the lock on `file`.
+    fn take(file: &'a File, path: &'a Path) -> Result<Self, LogError> {
+        file.lock().map_err(|source| LogError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Self {
+            file,
+            path,
+            held: true,
+        })
+    }
+
+    /// Releases the lock, reporting a failure to.
+    fn release(mut self) -> Result<(), LogError> {
+        self.held = false;
+        self.file.unlock().map_err(|source| LogError::Io {
+            path: self.path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+impl Drop for Exclusive<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            // Closing the file would release it too; this keeps every path the
+            // same and the release independent of when the file is dropped.
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+/// What this process has read of one log.
+#[derive(Debug, Default)]
+struct Cached {
+    /// The file's identity (device and inode) when it was read.
+    id: Option<(u64, u64)>,
+    /// How many bytes have been read and folded: always a line boundary.
+    offset: u64,
+    /// The first line, newline included.
+    head: Vec<u8>,
+    /// The last line folded, newline included.
+    tail: Vec<u8>,
+    /// What has been read so far.
+    snapshot: Snapshot,
+}
+
+/// The cache entry for `path`, created empty on first use.
+fn cache_entry(path: &Path) -> Arc<Mutex<Cached>> {
+    type Cache = Mutex<HashMap<PathBuf, Arc<Mutex<Cached>>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut map = match cache.lock() {
+        Ok(map) => map,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    // A service watches a handful of repositories; this only bounds a process
+    // that has been pointed at very many.
+    if map.len() >= 64 && !map.contains_key(path) {
+        map.clear();
+    }
+    map.entry(path.to_path_buf()).or_default().clone()
+}
+
+/// Locks one cache entry; a panic mid-update leaves it empty, never half-read.
+fn lock_entry(entry: &Mutex<Cached>) -> MutexGuard<'_, Cached> {
+    match entry.lock() {
+        Ok(cached) => cached,
+        Err(poisoned) => {
+            let mut cached = poisoned.into_inner();
+            *cached = Cached::default();
+            cached
+        }
+    }
+}
+
+/// The file's device and inode, where the platform has them.
+fn file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Brings `cached` up to the end of `file`'s last complete line and returns it.
+///
+/// What was read before is kept only when the file is provably the one it was
+/// read from: the same identity, no shorter, and the same first and last folded
+/// lines where they were. Otherwise the log is read from the start. On an
+/// error nothing new is kept, so the next call reports the same error.
+fn catch_up(cached: &mut Cached, file: &File, path: &Path) -> Result<Snapshot, LogError> {
+    let io_err = |source: std::io::Error| LogError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let meta = file.metadata().map_err(io_err)?;
+    let len = meta.len();
+    let id = file_id(&meta);
+    let same_file = cached.offset > 0
+        && cached.id == id
+        && len >= cached.offset
+        && bytes_at(file, 0, cached.head.len() as u64, path)? == cached.head
+        && bytes_at(
+            file,
+            cached.offset.saturating_sub(cached.tail.len() as u64),
+            cached.tail.len() as u64,
+            path,
+        )? == cached.tail;
+    if !same_file {
+        *cached = Cached {
+            id,
+            ..Cached::default()
+        };
+    }
+
+    let mut reader = file;
+    reader
+        .seek(SeekFrom::Start(cached.offset))
+        .map_err(io_err)?;
+    let mut fresh = Vec::new();
+    reader.read_to_end(&mut fresh).map_err(io_err)?;
+    let complete = fresh
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index.saturating_add(1));
+    let truncated_tail = complete < fresh.len();
+
+    let before = cached.snapshot.events.len();
+    let mut parsed = Vec::new();
+    let mut first: Option<&[u8]> = None;
+    let mut last: &[u8] = &[];
+    for raw in fresh
+        .get(..complete)
+        .unwrap_or(&[])
+        .split_inclusive(|byte| *byte == b'\n')
+    {
+        let line = before.saturating_add(parsed.len()).saturating_add(1);
+        let text = raw.get(..raw.len().saturating_sub(1)).unwrap_or(&[]);
+        let event = parse_line(text, line)?;
+        let expected = u64::try_from(line).unwrap_or(u64::MAX);
+        if event.seq != expected {
+            return Err(LogError::BadSequence {
+                line,
+                expected,
+                found: event.seq,
+            });
+        }
+        first.get_or_insert(raw);
+        last = raw;
+        parsed.push(event);
+    }
+
+    if !parsed.is_empty() {
+        if cached.offset == 0
+            && let Some(first) = first
+        {
+            cached.head = first.to_vec();
+        }
+        cached.tail = last.to_vec();
+        cached.offset = cached.offset.saturating_add(complete as u64);
+        let snapshot = &mut cached.snapshot;
+        let state = Arc::make_mut(&mut snapshot.state);
+        let events = Arc::make_mut(&mut snapshot.events);
+        events.reserve(parsed.len());
+        for event in parsed {
+            if snapshot.refused.is_none()
+                && let Err(refused) = state.apply(&event)
+            {
+                snapshot.refused = Some(refused);
+            }
+            events.push(event);
+        }
+    }
+    cached.snapshot.truncated_tail = truncated_tail;
+    Ok(cached.snapshot.clone())
+}
+
+/// `count` bytes of `file` from `start`; fewer when the file ends first.
+fn bytes_at(file: &File, start: u64, count: u64, path: &Path) -> Result<Vec<u8>, LogError> {
+    let mut reader = file;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|source| LogError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut out = Vec::new();
+    reader
+        .take(count)
+        .read_to_end(&mut out)
+        .map_err(|source| LogError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(out)
+}
+
+/// The offset of the last `\n` before `end`, if there is one.
+fn last_newline_before(file: &File, end: u64, path: &Path) -> Result<Option<u64>, LogError> {
+    let io_err = |source: std::io::Error| LogError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut reader = file;
+    let mut chunk = [0u8; 4096];
+    let mut end = end;
+    while end > 0 {
+        let take = usize::try_from(end.min(4096)).unwrap_or(4096);
+        let start = end.saturating_sub(take as u64);
+        reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
+        let window = chunk.get_mut(..take).unwrap_or(&mut []);
+        reader.read_exact(window).map_err(io_err)?;
+        if let Some(index) = window.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(Some(start.saturating_add(index as u64)));
+        }
+        end = start;
+    }
+    Ok(None)
+}
+
+/// One complete line as an event.
+///
+/// A line that is valid JSON with the event's envelope but a `kind` this build
+/// does not know is a newer build's event: it is kept as
+/// [`EventKind::Unknown`] rather than refused, so the fold can skip it. Any
+/// other line that does not parse is corrupt.
+fn parse_line(text: &[u8], line: usize) -> Result<Event, LogError> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        seq: u64,
+        at_ms: u64,
+        actor: Actor,
+        kind: String,
+    }
+    match serde_json::from_slice::<Event>(text) {
+        Ok(event) => Ok(event),
+        Err(source) => match serde_json::from_slice::<Envelope>(text) {
+            Ok(envelope) if !crate::event::is_known_kind(&envelope.kind) => Ok(Event {
+                seq: envelope.seq,
+                at_ms: envelope.at_ms,
+                actor: envelope.actor,
+                kind: EventKind::Unknown {
+                    name: envelope.kind,
+                },
+            }),
+            _ => Err(LogError::Corrupt { line, source }),
+        },
     }
 }
 
@@ -317,18 +804,6 @@ fn ensure_file(path: &Path) -> Result<(), LogError> {
         })
 }
 
-/// Write one event as a single JSON line and flush it to the OS.
-fn write_line(mut file: &File, event: &Event, path: &Path) -> Result<(), LogError> {
-    let mut line = serde_json::to_string(event)?;
-    line.push('\n');
-    let io_err = |source: std::io::Error| LogError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    file.write_all(line.as_bytes()).map_err(io_err)?;
-    file.flush().map_err(io_err)
-}
-
 /// Drop any bytes after the final `\n` so the next append starts a clean line.
 ///
 /// Only bytes after the last newline are ever dropped, so no complete line is
@@ -342,21 +817,7 @@ fn repair_torn_tail(file: &File, path: &Path) -> Result<(), LogError> {
     if len == 0 {
         return Ok(());
     }
-    let mut reader = file;
-    let mut keep = 0u64;
-    let mut chunk = [0u8; 4096];
-    let mut end = len;
-    while end > 0 {
-        let take = usize::try_from(end.min(4096)).unwrap_or(4096);
-        let start = end.saturating_sub(take as u64);
-        reader.seek(SeekFrom::Start(start)).map_err(io_err)?;
-        reader.read_exact(&mut chunk[..take]).map_err(io_err)?;
-        if let Some(index) = chunk[..take].iter().rposition(|byte| *byte == b'\n') {
-            keep = start.saturating_add(index as u64).saturating_add(1);
-            break;
-        }
-        end = start;
-    }
+    let keep = last_newline_before(file, len, path)?.map_or(0, |index| index.saturating_add(1));
     if keep == len {
         return Ok(());
     }
@@ -392,10 +853,7 @@ fn read_locked(file: &File, path: &Path) -> Result<ReadOutcome, LogError> {
             break;
         }
         let text: &[u8] = buf.get(..buf.len().saturating_sub(1)).unwrap_or(&[]);
-        let event = serde_json::from_slice::<Event>(text).map_err(|source| LogError::Corrupt {
-            line: line_no,
-            source,
-        })?;
+        let event = parse_line(text, line_no)?;
         let expected = u64::try_from(events.len())
             .unwrap_or(u64::MAX)
             .saturating_add(1);
@@ -565,8 +1023,9 @@ mod tests {
                     Actor::Engine,
                     started(),
                     &FixedClock(1_700_000_000_000),
-                    |events| {
-                        if events
+                    |snapshot, _now| {
+                        if snapshot
+                            .events()
                             .iter()
                             .any(|event| matches!(&event.kind, EventKind::RunStarted { .. }))
                         {
@@ -788,5 +1247,261 @@ mod tests {
             "clock looks like unix ms: {first}"
         );
         assert!(clock.now_ms() >= first);
+    }
+
+    fn tempdir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        }
+    }
+
+    fn load(path: &Path) -> Snapshot {
+        match EventLog::load(path) {
+            Ok(snapshot) => snapshot,
+            Err(err) => panic!("load failed: {err}"),
+        }
+    }
+
+    fn task_added(id: &str) -> EventKind {
+        EventKind::TaskAdded {
+            task: id.to_string(),
+            title: "shprd test".to_string(),
+            scope: Vec::new(),
+            acceptance: vec!["works in 2099".to_string()],
+            tags: Vec::new(),
+            skills: Vec::new(),
+            deps: Vec::new(),
+        }
+    }
+
+    fn status(id: &str, n: usize) -> EventKind {
+        EventKind::TaskStatus {
+            task: id.to_string(),
+            message: format!("step {n}"),
+            progress: None,
+        }
+    }
+
+    fn folded(snapshot: &Snapshot) -> RunState {
+        match snapshot.state() {
+            Ok(state) => RunState::clone(state),
+            Err(err) => panic!("the log does not fold: {err}"),
+        }
+    }
+
+    #[test]
+    fn an_incremental_load_is_the_full_fold_at_every_length() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        let path = log.path().to_path_buf();
+        append(&mut log, started());
+        append(&mut log, task_added("T1"));
+        for n in 0..12 {
+            let kind = match n % 3 {
+                0 => task_added(&format!("T{}", n + 2)),
+                _ => status("T1", n),
+            };
+            append(&mut log, kind);
+            let snapshot = load(&path);
+            let full = read_all(&log);
+            assert_eq!(**snapshot.events(), full.events);
+            let expected = match RunState::fold(&full.events) {
+                Ok(state) => state,
+                Err(err) => panic!("fold: {err}"),
+            };
+            assert_eq!(folded(&snapshot), expected);
+            assert_eq!(snapshot.next_seq(), log.next_seq());
+        }
+    }
+
+    #[test]
+    fn a_log_that_does_not_fold_says_so_on_every_load() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, started());
+        let first = load(log.path());
+        assert!(matches!(first.state(), Err(RuleError::RunAlreadyStarted)));
+        append(&mut log, finished());
+        let second = load(log.path());
+        assert_eq!(second.events().len(), 3, "the events still read");
+        assert!(matches!(second.state(), Err(RuleError::RunAlreadyStarted)));
+    }
+
+    #[test]
+    fn a_log_rewritten_in_place_is_read_again_from_the_start() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        let first = append(&mut log, started());
+        append(&mut log, finished());
+        assert_eq!(load(log.path()).events().len(), 2);
+
+        // Same first line, a different body and the same length or longer: the
+        // cached offset must not be trusted.
+        let text = format!("{}\nnot json\n{}\n", line_of(&first), line_of(&first));
+        write_raw(log.path(), &text);
+        match EventLog::load(log.path()) {
+            Err(LogError::Corrupt { line, .. }) => assert_eq!(line, 2),
+            other => panic!("expected Corrupt at line 2, got {other:?}"),
+        }
+
+        // A new log in place of an archived one reads as itself.
+        let archived = dir.path().join("archived.jsonl");
+        if let Err(err) = std::fs::rename(log.path(), &archived) {
+            panic!("rename: {err}");
+        }
+        let mut fresh = open_log(dir.path());
+        assert_eq!(fresh.next_seq(), 1);
+        append(&mut fresh, started());
+        let snapshot = load(fresh.path());
+        assert_eq!(snapshot.events().len(), 1);
+        assert!(folded(&snapshot).run.is_some());
+    }
+
+    #[test]
+    fn a_torn_tail_is_not_read_until_it_is_whole() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        let pending = Event {
+            seq: 2,
+            at_ms: 17,
+            actor: Actor::Human,
+            kind: task_added("T1"),
+        };
+        let line = line_of(&pending);
+        let (head, rest) = line.split_at(10);
+        let mut text = match std::fs::read_to_string(log.path()) {
+            Ok(text) => text,
+            Err(err) => panic!("read failed: {err}"),
+        };
+        text.push_str(head);
+        write_raw(log.path(), &text);
+        let torn = load(log.path());
+        assert!(torn.truncated_tail());
+        assert_eq!(torn.events().len(), 1);
+
+        // The writer finishes its line: the next load reads it whole.
+        text.push_str(rest);
+        text.push('\n');
+        write_raw(log.path(), &text);
+        let whole = load(log.path());
+        assert!(!whole.truncated_tail());
+        assert_eq!(whole.events().len(), 2);
+        assert!(folded(&whole).tasks.contains_key("T1"));
+    }
+
+    #[test]
+    fn an_event_of_an_unknown_kind_is_kept_opaque_and_skipped() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        let mut text = match std::fs::read_to_string(log.path()) {
+            Ok(text) => text,
+            Err(err) => panic!("read failed: {err}"),
+        };
+        text.push_str(
+            "{\"seq\":2,\"at_ms\":4070908800000,\"actor\":{\"type\":\"engine\"},\"kind\":\"from_a_newer_build\",\"what\":1}\n",
+        );
+        write_raw(log.path(), &text);
+
+        let outcome = read_all(&log);
+        assert_eq!(outcome.events.len(), 2);
+        assert!(matches!(
+            &outcome.events[1].kind,
+            EventKind::Unknown { name } if name == "from_a_newer_build"
+        ));
+        let snapshot = load(log.path());
+        let state = folded(&snapshot);
+        assert_eq!(state.skipped, vec![(2, "from_a_newer_build".to_string())]);
+        assert_eq!(state.last_seq, 2);
+
+        // The next event continues after it.
+        let next = append(&mut log, task_added("T1"));
+        assert_eq!(next.seq, 3);
+        assert!(folded(&load(log.path())).tasks.contains_key("T1"));
+
+        // A known kind with a broken body is still corrupt, and so is a line
+        // that is not JSON at all.
+        let broken = format!(
+            "{text}{}\n{{\"seq\":4,\"at_ms\":1,\"actor\":{{\"type\":\"engine\"}},\"kind\":\"task_added\"}}\n",
+            line_of(&next)
+        );
+        write_raw(log.path(), &broken);
+        assert!(matches!(
+            EventLog::read_all(log.path()),
+            Err(LogError::Corrupt { line: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn a_batch_is_written_whole_or_not_at_all() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        let clock = FixedClock(4_070_908_800_000);
+
+        // The second event is refused against the state the first leaves, so
+        // neither is written.
+        let refused = log.append_ruled(
+            Actor::Human,
+            vec![task_added("T1"), task_added("T1")],
+            &clock,
+        );
+        assert!(matches!(
+            refused,
+            Err(AppendError::Refused(RuleError::DuplicateTask { .. }))
+        ));
+        assert_eq!(read_all(&log).events.len(), 1);
+
+        let written = match log.append_ruled(
+            Actor::Human,
+            vec![task_added("T1"), status("T1", 1)],
+            &clock,
+        ) {
+            Ok(events) => events,
+            Err(err) => panic!("batch refused: {err}"),
+        };
+        assert_eq!(
+            written.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(written.iter().all(|event| event.at_ms == 4_070_908_800_000));
+        assert_eq!(read_all(&log).events.len(), 3);
+        assert_eq!(log.next_seq(), 4);
+        assert_eq!(load(log.path()).events().len(), 3);
+    }
+
+    #[test]
+    fn the_check_judges_the_instant_the_event_is_stamped_with() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        let clock = FixedClock(4_070_908_800_123);
+        let mut seen = 0;
+        let event = match log.append_checked(Actor::Engine, started(), &clock, |_, now_ms| {
+            seen = now_ms;
+            Ok(())
+        }) {
+            Ok(event) => event,
+            Err(err) => panic!("append failed: {err}"),
+        };
+        assert_eq!(seen, event.at_ms);
+    }
+
+    #[test]
+    fn the_last_seq_is_read_from_the_last_complete_line() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        assert!(matches!(last_seq(log.path()), Ok(0)));
+        append(&mut log, started());
+        append(&mut log, finished());
+        let mut text = match std::fs::read_to_string(log.path()) {
+            Ok(text) => text,
+            Err(err) => panic!("read failed: {err}"),
+        };
+        text.push_str("{\"seq\":3,\"at_ms\":17");
+        write_raw(log.path(), &text);
+        assert!(matches!(last_seq(log.path()), Ok(2)));
     }
 }

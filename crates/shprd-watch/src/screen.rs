@@ -50,8 +50,18 @@ fn tail_non_blank(screen: &str, count: usize) -> Vec<&str> {
 
 /// Whether a line echoes input shprd or the user typed, which must never trip
 /// a dry pattern or a reset hint.
-fn is_echo(line: &str) -> bool {
-    line.starts_with("$ ") || line.starts_with("> ")
+///
+/// A shell prompt (`$ `) and the input boxes the agent CLIs draw: a plain
+/// `> `, Claude's `❯ `, Codex's `› `, each possibly inside a box border
+/// (`│ > `, `┃ ❯ `).
+pub fn is_echo(line: &str) -> bool {
+    let inner = line
+        .trim_start()
+        .trim_start_matches(['│', '┃', '|', '║'])
+        .trim_start();
+    ["$ ", "> ", "\u{276f} ", "\u{203a} "]
+        .iter()
+        .any(|prompt| inner.starts_with(prompt))
 }
 
 /// The first `max` characters of `text`, cut on a character boundary.
@@ -73,14 +83,20 @@ fn first_chars(text: &str, max: usize) -> String {
 /// Returns the pattern as configured, so the caller can name the rule that
 /// fired.
 pub fn match_dry(screen: &str, patterns: &[String]) -> Option<String> {
+    // Each pattern is lowercased once per call, not once per line.
+    let lowered_patterns: Vec<(String, &String)> = patterns
+        .iter()
+        .filter(|pattern| !pattern.is_empty())
+        .map(|pattern| (pattern.to_ascii_lowercase(), pattern))
+        .collect();
     for line in tail_non_blank(screen, VERDICT_LINES) {
         if is_echo(line) {
             continue;
         }
         let lowered = line.to_ascii_lowercase();
-        for pattern in patterns {
-            if !pattern.is_empty() && lowered.contains(&pattern.to_ascii_lowercase()) {
-                return Some(pattern.clone());
+        for (needle, pattern) in &lowered_patterns {
+            if lowered.contains(needle.as_str()) {
+                return Some((*pattern).clone());
             }
         }
     }
@@ -112,20 +128,29 @@ pub fn reset_hint(screen: &str) -> Option<String> {
     None
 }
 
-/// The screen with trailing whitespace trimmed on each line and trailing blank
-/// lines dropped, so a blinking cursor or a resize's padding is not a change.
-fn normalized(screen: &str) -> String {
-    let mut lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
-}
-
-/// A hash of [`normalized`]`(screen)`: equal screens hash equal.
+/// A hash of the screen with trailing whitespace trimmed on each line and
+/// trailing blank lines dropped, so a blinking cursor or a resize's padding is
+/// not a change: equal screens hash equal.
+///
+/// Digits are hashed as one placeholder each: a status line with a ticking
+/// timer or a token counter is not the agent producing anything, and must not
+/// keep a silent pane reading as busy. An agent at work moves its record and
+/// its host state, which the watch reads beside this.
 fn screen_hash(screen: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    normalized(screen).hash(&mut hasher);
+    // Line by line: no joined copy of the screen is built to be hashed.
+    let mut end = screen.lines().count();
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    while end > 0 && lines[end - 1].is_empty() {
+        end -= 1;
+    }
+    for line in &lines[..end] {
+        for c in line.chars() {
+            if c.is_ascii_digit() { '#' } else { c }.hash(&mut hasher);
+        }
+        '\n'.hash(&mut hasher);
+    }
+    end.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -135,7 +160,7 @@ pub struct Liveness {
     /// The screen differs from the last observation. The first observation
     /// counts as a change: it is what establishes the baseline.
     pub changed: bool,
-    /// Milliseconds the screen has been byte-identical (after [`normalized`])
+    /// Milliseconds the screen has been byte-identical (trailing whitespace and blank lines aside)
     /// to the last observation; zero when it just changed.
     pub unchanged_for_ms: u64,
 }
@@ -221,7 +246,43 @@ pub fn sample(
 
 #[cfg(test)]
 mod tests {
-    use super::{Sampler, VERDICT_LINES, match_dry, reset_hint, sample};
+
+    #[test]
+    fn an_input_box_line_is_an_echo() {
+        // A16: the agent CLIs draw their input inside a box.
+        for line in [
+            "$ ls",
+            "> rate limit",
+            "│ > usage limit",
+            "\u{276f} quota",
+            "┃ \u{203a} x",
+        ] {
+            assert!(is_echo(line), "{line}");
+        }
+        assert!(!is_echo("Error: usage limit reached"));
+        assert_eq!(
+            match_dry(
+                "│ > the usage limit reached text",
+                &["usage limit reached".to_string()]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_ticking_timer_is_not_a_change() {
+        // A28: a status line whose clock ticks must not read as output.
+        assert_eq!(
+            screen_hash("working\n  12s · 1.2k tokens"),
+            screen_hash("working\n  13s · 1.3k tokens")
+        );
+        assert_ne!(
+            screen_hash("working\nstep one"),
+            screen_hash("working\nstep two")
+        );
+    }
+
+    use super::{Sampler, VERDICT_LINES, is_echo, match_dry, reset_hint, sample, screen_hash};
     use shprd_mux::fake::FakeMux;
     use shprd_mux::{AgentState, PaneId};
     use std::fmt::Display;

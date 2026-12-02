@@ -28,7 +28,7 @@
 // every mod folder that imports it. Edit the source, never a copy.
 
 import { forYou, newestDecision } from "./board.js";
-import { desktopWords, roleRename, waitLabel } from "./tokens.js";
+import { desktopWords, isOver, roleRename, waitLabel } from "./tokens.js";
 
 /** How many toasts are on screen at once (`core/toasts.js:11`). */
 export const SHOWN = 3;
@@ -87,9 +87,17 @@ export function eventId(seq) {
   return `ev:${seq}`;
 }
 
-/** The id of the "a pass failed" toast. */
-export function passId(at) {
-  return `tick:${at}`;
+/**
+ * The id of the "a pass failed" toast.
+ *
+ * It names the failure (step, task, error), not the pass: a step that fails the
+ * same way on every pass is one toast that stays put, not a new one per pass.
+ * A different failure is a different id. `at` only stands in when the failure
+ * names nothing.
+ */
+export function passId(at, failure) {
+  if (!failure) return `tick:${at}`;
+  return `tick:${failure.step ?? ""}:${failure.task ?? ""}:${String(failure.error ?? "").slice(0, 80)}`;
 }
 
 /**
@@ -102,7 +110,7 @@ export function passId(at) {
  */
 function finished(state, taskId) {
   const task = (state?.tasks ?? []).find((entry) => entry?.id === taskId);
-  return task?.status === "integrated" || task?.status === "dropped";
+  return isOver(task);
 }
 
 /**
@@ -225,8 +233,8 @@ export function failureText(step, where = "") {
  * The toast a failed pass asks for, or null when the last pass was clean.
  *
  * The pass is the engine's own act and not an event, so its failure is only in
- * the snapshot's `last_tick`; the id is that pass's timestamp, which is what
- * makes it one toast however many times a client reads the snapshot.
+ * the snapshot's `last_tick`; the id names the failure, which is what makes it
+ * one toast however many times a client reads the snapshot or a pass repeats it.
  */
 export function passItem(state) {
   const tick = state?.last_tick;
@@ -240,7 +248,7 @@ export function passItem(state) {
   // stays in its log.
   if (first.step === "start" && first.task) {
     return {
-      id: passId(tick.at_ms),
+      id: passId(tick.at_ms, first),
       level: "error",
       title: "A task could not start",
       body: clip(
@@ -250,7 +258,7 @@ export function passItem(state) {
     };
   }
   return {
-    id: passId(tick.at_ms),
+    id: passId(tick.at_ms, first),
     level: "error",
     title: "The last pass failed",
     body: clip(`${failureText(first, where)}${others > 0 ? ` (+${others})` : ""}`),

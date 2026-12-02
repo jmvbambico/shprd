@@ -10,12 +10,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import type { PromptListDto, RosterDto, SettingsDto } from "../gen";
+import type { PromptListDto, RosterDto, SettingsDto, SnapshotDto } from "../gen";
 import { outcomeOf, type SettingValue } from "./model";
 import { coordinatorRunning, needsCoordinatorRestart, priorInScope, restartNotice, type Write } from "./menu";
 
-/** How often the dialog re-reads the service, so another window's write shows. */
-export const POLL_MS = 10_000;
+/**
+ * How often the open dialog re-reads the settings and the prompt list, so
+ * another window's write shows; not while the page is hidden.
+ *
+ * It used to be 10 s and four reads, one of them the roster, which starts every
+ * installed program's model listing (audit D45). The roster is now read once per
+ * client ([`rosterOnce`]) and whether a coordinator runs comes from the board the
+ * shell already holds.
+ */
+export const POLL_MS = 30_000;
+
+/** The roster each client read, once: a page reads it once and keeps it. */
+const rosters = new WeakMap<object, Promise<RosterDto>>();
+
+/** The client's roster, read on first use and kept; a failed read is tried again next time. */
+export function rosterOnce(client: Pick<ApiClient, "roster">): Promise<RosterDto> {
+  let read = rosters.get(client);
+  if (read === undefined) {
+    read = client.roster();
+    rosters.set(client, read);
+    read.catch(() => rosters.delete(client));
+  }
+  return read;
+}
+
+/** Whether the page is hidden (a background tab): nobody is looking. */
+function hidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
 
 /** How long "Saved" stays beside a write. */
 export const SAVED_MS = 2100;
@@ -42,6 +69,8 @@ export interface SettingsState {
   settings: SettingsDto | null;
   /** The programs and their models. */
   roster: RosterDto | null;
+  /** Reads the roster again (the server answers from its cache when it is fresh): a model menu opening. */
+  reloadRoster: () => Promise<void>;
   /** The prompt list. */
   prompts: PromptListDto | null;
   /** Why nothing could be read, when nothing could. */
@@ -80,7 +109,7 @@ export interface SettingsState {
 }
 
 /** Reads the settings, the roster and the prompt list, and owns the write queue. */
-export function useSettings(client: ApiClient): SettingsState {
+export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_agents"> | null): SettingsState {
   const [settings, setSettingsState] = useState<SettingsDto | null>(null);
   // The latest settings, for a choice that needs what a write left behind before its next one.
   const settingsRef = useRef<SettingsDto | null>(null);
@@ -101,6 +130,9 @@ export function useSettings(client: ApiClient): SettingsState {
   const pending = useRef(0);
   const alive = useRef(true);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Whether the shell hands in its board (a coordinator's running is read from it).
+  const shared = useRef(board !== undefined);
+  shared.current = board !== undefined;
 
   useEffect(() => {
     alive.current = true;
@@ -143,7 +175,7 @@ export function useSettings(client: ApiClient): SettingsState {
           setFailure(reason(error));
         }
       }),
-      client.roster().then((next) => {
+      rosterOnce(client).then((next) => {
         if (alive.current) {
           setRoster(next);
         }
@@ -157,22 +189,34 @@ export function useSettings(client: ApiClient): SettingsState {
       }).catch(() => {
         // The Prompts page says it is still reading.
       }),
-      client.state().then((next) => {
-        if (alive.current) {
-          running.current = coordinatorRunning(next);
-          setCoordRunning(running.current);
-        }
-      }).catch(() => {
-        // Not knowing whether a coordinator runs leaves the notice off.
-      }),
+      // The shell's board says whether a coordinator runs; a dialog opened with
+      // none (a test, a page with no board yet) reads it once.
+      shared.current
+        ? Promise.resolve()
+        : client.state().then((next) => {
+            if (alive.current) {
+              running.current = coordinatorRunning(next);
+              setCoordRunning(running.current);
+            }
+          }).catch(() => {
+            // Not knowing whether a coordinator runs leaves the notice off.
+          }),
     ];
     await Promise.all(reads);
   }, [client, setSettings]);
 
   useEffect(() => {
+    if (board === undefined) {
+      return;
+    }
+    running.current = coordinatorRunning(board ?? null);
+    setCoordRunning(running.current);
+  }, [board]);
+
+  useEffect(() => {
     void refresh();
     const timer = setInterval(() => {
-      if (pending.current === 0) {
+      if (pending.current === 0 && !hidden()) {
         void refresh();
       }
     }, POLL_MS);
@@ -260,6 +304,20 @@ export function useSettings(client: ApiClient): SettingsState {
     [write],
   );
 
+  const reloadRoster = useCallback(async () => {
+    try {
+      const read = client.roster();
+      rosters.set(client, read);
+      const next = await read;
+      if (alive.current) {
+        setRoster(next);
+      }
+    } catch {
+      // The roster on screen stays; a failed read is tried again at the next open.
+      rosters.delete(client);
+    }
+  }, [client]);
+
   const reloadPrompts = useCallback(async () => {
     try {
       const list = await client.prompts();
@@ -283,6 +341,7 @@ export function useSettings(client: ApiClient): SettingsState {
     writeAll,
     restartNotice: restartNotice({ changed: coordChanged, running: coordRunning }),
     reloadPrompts,
+    reloadRoster,
     setPrompts,
     refuse: (key, error) => setRefusal({ key, text: reason(error) }),
     restartCoordinator: async () => {

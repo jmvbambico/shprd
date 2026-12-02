@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -376,7 +376,22 @@ struct Link {
     dead: watch::Sender<bool>,
     /// Kept so the child dies with the link.
     _child: Child,
+    /// Calls in a row that timed out waiting for an answer. A core that is
+    /// alive but silent never closes its pipe, so this is how the link learns
+    /// to give up and let the keeper reconnect.
+    timeouts: AtomicU32,
 }
+
+/// How many calls in a row may time out before the link is buried.
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
+
+/// The gap between herdr-core heartbeats on the event channel. Checked against
+/// herdr-core itself: its `terminals.subscribe` method text says "`heartbeat`
+/// every 15 s" (the core's `HC_HEARTBEAT_MS` can only change it for tests).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Silence of this long (three heartbeat intervals) buries the link.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3 * HEARTBEAT_INTERVAL.as_secs());
 
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -427,7 +442,7 @@ struct Shared {
     /// Fires when a connection is (re)established, so a waiting call wakes.
     connected: Notify,
     /// The folded state, published on every change.
-    changed: watch::Sender<State>,
+    changed: watch::Sender<Arc<State>>,
 }
 
 impl std::fmt::Debug for HcClient {
@@ -470,19 +485,19 @@ impl HcClient {
                 closed: AtomicBool::new(false),
                 fold: Mutex::new(Fold::new()),
                 connected: Notify::new(),
-                changed: watch::channel(State::default()).0,
+                changed: watch::channel(Arc::new(State::default())).0,
             }),
         }
     }
 
     /// The store the fold keeps, as of now.
     pub fn state(&self) -> State {
-        self.inner.changed.borrow().clone()
+        self.inner.changed.borrow().as_ref().clone()
     }
 
     /// A watch channel carrying the fold; `changed()` on it resolves whenever
     /// the core said something that moved the model.
-    pub fn changes(&self) -> watch::Receiver<State> {
+    pub fn changes(&self) -> watch::Receiver<Arc<State>> {
         self.inner.changed.subscribe()
     }
 
@@ -545,20 +560,38 @@ impl HcClient {
             );
         }
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(error) = self.write(link, &message).await {
+        // The send is inside the deadline: a core that stopped reading fills
+        // the queue, and a send that waits for room would never time out.
+        let written = match tokio::time::timeout(timeout, self.write(link, &message)).await {
+            Ok(written) => written,
+            Err(_) => {
+                link.bury("herdr-core is not reading its input");
+                Err(Error::Timeout {
+                    method: method.to_string(),
+                    after: timeout,
+                })
+            }
+        };
+        if let Err(error) = written {
             if let Ok(mut pending) = link.pending.lock() {
                 pending.remove(&id);
             }
             return Err(error);
         }
         match tokio::time::timeout(timeout, answer).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => {
+                link.timeouts.store(0, Ordering::Relaxed);
+                result
+            }
             Ok(Err(_)) => Err(Error::Unreachable(
                 "herdr-core answered nothing for this call".into(),
             )),
             Err(_) => {
                 if let Ok(mut pending) = link.pending.lock() {
                     pending.remove(&id);
+                }
+                if link.timeouts.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_CONSECUTIVE_TIMEOUTS {
+                    link.bury("herdr-core stopped answering");
                 }
                 Err(Error::Timeout {
                     method: method.to_string(),
@@ -601,7 +634,7 @@ impl HcClient {
             .and_then(Value::as_u64)
             .and_then(|channel| u32::try_from(channel).ok())
             .ok_or_else(|| Error::Output("terminal.attach answered no channel".into()))?;
-        let sent = async {
+        let send_all = async {
             for chunk in bytes.chunks(TYPE_CHUNK) {
                 let frame = wire::encode_frame(channel, FrameKind::Data, chunk)?;
                 link.outgoing.send(frame).await.map_err(|_| {
@@ -610,12 +643,21 @@ impl HcClient {
                 })?;
             }
             Ok(())
-        }
-        .await;
+        };
+        let sent = match tokio::time::timeout(timeout, send_all).await {
+            Ok(sent) => sent,
+            Err(_) => {
+                link.bury("herdr-core is not reading its input");
+                Err(Error::Timeout {
+                    method: "terminal.attach".to_string(),
+                    after: timeout,
+                })
+            }
+        };
         // Close even when the write failed: an attach left open keeps a viewer
         // on the terminal.
         if let Ok(frame) = wire::encode_frame(channel, FrameKind::Close, &[]) {
-            let _ = link.outgoing.send(frame).await;
+            let _ = link.outgoing.try_send(frame);
         }
         sent
     }
@@ -703,7 +745,8 @@ impl HcClient {
             .lock()
             .map(|fold| fold.state().clone())
             .unwrap_or_default();
-        self.inner.changed.send_replace(state);
+        // One clone out of the fold; every reader of the channel shares it.
+        self.inner.changed.send_replace(Arc::new(state));
     }
 
     /// Apply one notice to the fold and publish.
@@ -886,14 +929,19 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
         // The child's stderr is its own log. Draining it keeps a chatty core
         // from blocking on a full pipe, and the tail goes to the log at debug.
         tokio::spawn(async move {
-            let mut sink = Vec::new();
-            let _ = stderr.read_to_end(&mut sink).await;
-            if !sink.is_empty() {
-                tracing::debug!(
-                    target: "shprd_mux_hc",
-                    "hc connect: {}",
-                    String::from_utf8_lossy(&sink)
-                );
+            // Line by line as it comes: a chatty core never grows one buffer
+            // for the life of the connection, and its words are logged when
+            // said, not only when it exits.
+            use tokio::io::AsyncBufReadExt as _;
+            let mut lines = tokio::io::BufReader::new(&mut stderr).split(b'\n');
+            while let Ok(Some(line)) = lines.next_segment().await {
+                if !line.is_empty() {
+                    tracing::debug!(
+                        target: "shprd_mux_hc",
+                        "hc connect: {}",
+                        String::from_utf8_lossy(&line[..line.len().min(4096)])
+                    );
+                }
             }
         });
     }
@@ -1029,6 +1077,7 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
         pending,
         dead,
         _child: child,
+        timeouts: AtomicU32::new(0),
     }))
 }
 
@@ -1048,9 +1097,16 @@ async fn read_loop(
     let mut parser = Parser::new(hello_id);
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        let read = match stdout.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
+        // The core heartbeats on the event channel; three intervals of total
+        // silence mean the link is dead or wedged, so bury it and let the
+        // keeper reconnect rather than serve a frozen fold.
+        let read = match tokio::time::timeout(HEARTBEAT_TIMEOUT, stdout.read(&mut chunk)).await {
+            Ok(Ok(0) | Err(_)) => break,
+            Ok(Ok(read)) => read,
+            Err(_) => {
+                tracing::debug!("no heartbeat from herdr-core for three intervals");
+                break;
+            }
         };
         let incoming = match parser.push(&chunk[..read]) {
             Ok(incoming) => incoming,
@@ -1108,15 +1164,26 @@ async fn read_loop(
                     payload,
                 } => {
                     let channel = event_channel.lock().ok().and_then(|slot| *slot);
-                    if Some(stream) == channel {
-                        if let Some(inner) = shared.upgrade() {
-                            split_events(&inner, &event_buffer, &payload);
-                        }
-                    } else {
-                        // A stream nobody reads still has to be credited, or
-                        // the core stops sending on it (M7ef §2.6).
-                        if let Ok(credit) = wire::credit_frame(stream, payload.len()) {
-                            let _ = outgoing.try_send(credit);
+                    if Some(stream) == channel
+                        && let Some(inner) = shared.upgrade()
+                    {
+                        split_events(&inner, &event_buffer, &payload);
+                    }
+                    // Every data frame is answered with a credit of its
+                    // length, the event stream included, or the core stops
+                    // sending on a long-lived connection (M7ef §2.6).
+                    if let Ok(credit) = wire::credit_frame(stream, payload.len()) {
+                        // A full queue must not drop the credit (that wedges
+                        // the stream for good), nor block this reader (the
+                        // credit is what lets the core send again): queue it
+                        // from a task.
+                        if let Err(mpsc::error::TrySendError::Full(credit)) =
+                            outgoing.try_send(credit)
+                        {
+                            let outgoing = outgoing.clone();
+                            tokio::spawn(async move {
+                                let _ = outgoing.send(credit).await;
+                            });
                         }
                     }
                 }
@@ -1176,9 +1243,19 @@ fn split_events(shared: &Arc<Shared>, buffer: &Mutex<Vec<u8>>, chunk: &[u8]) {
         return;
     };
     buffer.extend_from_slice(chunk);
-    while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
-        let line: Vec<u8> = buffer.drain(..=end).collect();
-        handle_line(shared, &line[..line.len() - 1]);
+    // One pass over the buffer, one drain at the end: a burst of lines is not
+    // rescanned and shifted once per line.
+    let mut start = 0;
+    while let Some(offset) = buffer[start..].iter().position(|byte| *byte == b'\n') {
+        let end = start + offset;
+        handle_line(shared, &buffer[start..end]);
+        start = end + 1;
+    }
+    buffer.drain(..start);
+    // A stream with no newline in a whole frame's worth is not events: drop it
+    // rather than grow without a bound.
+    if buffer.len() > crate::wire::MAX_FRAME {
+        buffer.clear();
     }
 }
 

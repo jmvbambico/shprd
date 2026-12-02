@@ -130,6 +130,9 @@ pub struct GateRequest<'a> {
     /// The client's address, which is what a rate limit is keyed on: the
     /// socket's peer, or over the active tunnel the address its edge reported.
     pub peer: IpAddr,
+    /// Whether the caller is local (loopback peer and name, no tunnel
+    /// forwarding headers). Only a local caller may use the bearer token.
+    pub local: bool,
 }
 
 impl<'a> GateRequest<'a> {
@@ -144,6 +147,7 @@ impl<'a> GateRequest<'a> {
             write_header: false,
             upgrade: false,
             peer,
+            local: true,
         }
     }
 
@@ -179,6 +183,9 @@ pub struct Gateway {
     hosts: AllowedHosts,
     clock: Arc<dyn Clock + Send + Sync>,
     token: Option<String>,
+    /// The file the token lives in. When set, it is re-read for each bearer
+    /// check, so `shprd web token rotate` takes effect without a restart.
+    token_file: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -203,6 +210,7 @@ impl Gateway {
             hosts: AllowedHosts::loopback_only(),
             clock,
             token: None,
+            token_file: None,
         }
     }
 
@@ -211,6 +219,25 @@ impl Gateway {
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
+    }
+
+    /// Reads the token from `path` on every check instead of trusting the one
+    /// held in memory, so a rotated token is the only one that works. A file
+    /// that is missing or empty closes the token door.
+    pub fn with_token_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.token_file = Some(path.into());
+        self
+    }
+
+    /// The token the door accepts now.
+    fn expected_token(&self) -> Option<String> {
+        match &self.token_file {
+            Some(path) => std::fs::read_to_string(path)
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty()),
+            None => self.token.clone(),
+        }
     }
 
     /// Answers to the names in `hosts` as well as loopback.
@@ -230,6 +257,32 @@ impl Gateway {
     /// The session store.
     pub fn sessions(&self) -> &Sessions {
         &self.sessions
+    }
+
+    /// The desktop's check of the login password (Settings' "enter it once").
+    ///
+    /// It goes through the same per-address limit as a sign-in from loopback, so
+    /// a process holding only the bearer token cannot guess the password at
+    /// speed; a wrong password is [`GateError::Unauthorized`] with no other word.
+    pub async fn check_password(&self, password: &str) -> Result<(), GateError> {
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let ticket = self
+            .limits
+            .login(ip, true)
+            .map_err(|retry| GateError::TooManyRequests {
+                after_ms: retry.after_ms,
+            })?;
+        let matched = !password.is_empty()
+            && self
+                .password
+                .verify(password)
+                .await
+                .map_err(|err| GateError::Failed(err.to_string()))?;
+        if !matched {
+            return Err(GateError::Unauthorized);
+        }
+        self.limits.login_succeeded(ip, ticket);
+        Ok(())
     }
 
     /// Reports the sign-in limits that mean "someone is guessing" to `storm`.
@@ -276,9 +329,9 @@ impl Gateway {
 
         // Door A: the loopback token. A token is compared whole, in constant
         // time, and an absent one is not "the empty token".
-        let door = match (&self.token, request.bearer) {
+        let door = match (self.expected_token(), request.bearer) {
             (Some(expected), Some(presented))
-                if crate::secret_eq(expected.as_bytes(), presented.as_bytes()) =>
+                if request.local && crate::secret_eq(expected.as_bytes(), presented.as_bytes()) =>
             {
                 Door::Token
             }
@@ -382,6 +435,7 @@ impl Gateway {
     pub async fn login(
         &self,
         ip: IpAddr,
+        local: bool,
         password: &str,
         remember: bool,
         user_agent: Option<&str>,
@@ -389,7 +443,7 @@ impl Gateway {
     ) -> Result<LoginOutcome, GateError> {
         let ticket = self
             .limits
-            .login(ip)
+            .login(ip, local)
             .map_err(|retry| GateError::TooManyRequests {
                 after_ms: retry.after_ms,
             })?;
@@ -401,7 +455,12 @@ impl Gateway {
             .map_err(|err| GateError::Failed(err.to_string()))?;
         if !matched {
             // A wrong password is what "guessing" means, and it is the account
-            // row that stops a guess spread over many addresses.
+            // row that stops a guess spread over many addresses. The person's
+            // own loopback is not a guess: a wrong password there is a typo, and
+            // it must not lock the owner out of their own machine.
+            if local {
+                return Err(GateError::Unauthorized);
+            }
             return match self.limits.failure() {
                 Ok(()) => Err(GateError::Unauthorized),
                 Err(retry) => Err(GateError::TooManyRequests {
@@ -670,6 +729,32 @@ mod tests {
         let mut tunnel = fixture.read();
         tunnel.host = Some(TUNNEL);
         assert_eq!(decide(&fixture, &tunnel), Err(GateError::Unauthorized));
+    }
+
+    #[test]
+    fn the_token_is_refused_from_a_caller_that_is_not_local() {
+        let fixture = Fixture::new();
+        let mut read = fixture.with_token(fixture.read());
+        read.local = false;
+        assert_eq!(decide(&fixture, &read), Err(GateError::Unauthorized));
+    }
+
+    #[test]
+    fn a_rotated_token_file_replaces_the_old_token() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("token");
+        std::fs::write(&file, "old-token").expect("write");
+        let gateway = Gateway::new(dir.path(), FakeClock::at(1_700_000_000_000))
+            .with_token("old-token")
+            .with_token_file(&file);
+        let mut request = GateRequest::read(peer());
+        request.host = Some(LOOPBACK);
+        request.bearer = Some("old-token");
+        assert!(gateway.decide(&request).is_ok());
+        std::fs::write(&file, "new-token").expect("rotate");
+        assert!(gateway.decide(&request).is_err());
+        request.bearer = Some("new-token");
+        assert!(gateway.decide(&request).is_ok());
     }
 
     #[test]
@@ -988,7 +1073,7 @@ mod tests {
             .block_on(
                 fixture
                     .gateway
-                    .login(peer(), PASSWORD, false, Some(UA), None),
+                    .login(peer(), false, PASSWORD, false, Some(UA), None),
             )
             .expect("the login");
         assert!(!first.refreshed);
@@ -1008,11 +1093,14 @@ mod tests {
 
         fixture.clock.advance(FRESH_SECS + 1);
         let again = runtime
-            .block_on(
-                fixture
-                    .gateway
-                    .login(peer(), PASSWORD, true, Some(UA), Some(&first.id)),
-            )
+            .block_on(fixture.gateway.login(
+                peer(),
+                false,
+                PASSWORD,
+                true,
+                Some(UA),
+                Some(&first.id),
+            ))
             .expect("the second login");
         assert!(again.refreshed, "an existing session is refreshed");
         assert_eq!(again.id, first.id);
@@ -1038,7 +1126,11 @@ mod tests {
         // No password set yet: nothing is accepted, however plausible.
         assert_eq!(
             runtime
-                .block_on(fixture.gateway.login(peer(), PASSWORD, false, None, None))
+                .block_on(
+                    fixture
+                        .gateway
+                        .login(peer(), false, PASSWORD, false, None, None)
+                )
                 .unwrap_err(),
             GateError::Unauthorized
         );
@@ -1050,11 +1142,14 @@ mod tests {
             .expect("the password sets");
         assert_eq!(
             runtime
-                .block_on(
-                    fixture
-                        .gateway
-                        .login(peer(), "a different long one", false, None, None)
-                )
+                .block_on(fixture.gateway.login(
+                    peer(),
+                    false,
+                    "a different long one",
+                    false,
+                    None,
+                    None
+                ))
                 .unwrap_err(),
             GateError::Unauthorized
         );
@@ -1074,7 +1169,14 @@ mod tests {
             .expect("a runtime");
         let mut minted = 0;
         for _ in 0..5 {
-            match runtime.block_on(fixture.gateway.login(peer(), PASSWORD, false, None, None)) {
+            match runtime.block_on(fixture.gateway.login(
+                peer(),
+                false,
+                PASSWORD,
+                false,
+                None,
+                None,
+            )) {
                 Ok(_) => minted += 1,
                 Err(GateError::TooManyRequests { .. }) => break,
                 Err(other) => panic!("unexpected refusal: {other:?}"),
@@ -1085,7 +1187,11 @@ mod tests {
             "five sessions an hour, counted from the fixture's own"
         );
         match runtime
-            .block_on(fixture.gateway.login(peer(), PASSWORD, false, None, None))
+            .block_on(
+                fixture
+                    .gateway
+                    .login(peer(), false, PASSWORD, false, None, None),
+            )
             .unwrap_err()
         {
             // Either row can be the one that refuses it: five attempts from one

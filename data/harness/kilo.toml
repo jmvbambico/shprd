@@ -32,6 +32,10 @@ binary = "kilo"
 version_args = ["--version"]
 signin_hint = "kilo auth login"
 signin_args = ["auth", "list"]
+# `auth list` exits 0 with no credentials too, so the counts it prints decide:
+# "N credentials" and "N environment variable(s)" (checked live on a private
+# home, 2026-12-02).
+signin_output = "provider_list"
 
 [launch]
 interactive = ["kilo"]
@@ -104,6 +108,15 @@ kind = "sqlite"
 location = "{data_home}/kilo/kilo.db"
 errors = "message.data.error holds final errors; retries are not persisted"
 verified = true
+
+[transcript]
+# Kilo keeps its conversation in the same `session`, `message` and `part` tables
+# OpenCode does, in its own database: verified live on 7.7.3 (SHP-122), where a
+# reviewer's session row named the packet folder as its `directory` and its
+# turns were `message`/`part` rows (the `session_message` table stayed empty).
+# The engine reads a reviewer's last word from here, as it does OpenCode's.
+format = "opencode_sqlite"
+location = "{data_home}/kilo/kilo.db"
 
 [quota]
 source = "kilo_profile"

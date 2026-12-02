@@ -13,24 +13,23 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
+import { STATUS_TABLE, type StatusGlyph, type StatusTone } from "../gen/statusTable";
 import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, ReviewDto, SnapshotDto, TaskDto } from "../gen";
 
 /** The tone a status is drawn in. */
-export type Tone = "dim" | "amber" | "red" | "green";
+export type Tone = StatusTone | "red";
 
 /** The shape of the glyph that sits beside a task's word. */
-export type Glyph = "ring" | "calendar" | "clock" | "pie" | "dot" | "tick" | "spin";
+export type Glyph = StatusGlyph;
 
-/** The eight words, each with its tone and glyph. */
+/**
+ * The eight words, each with its tone and glyph: the one table generated from
+ * `shprd-views` (`gen/statusTable.ts`), the same the desktop reads.
+ */
 export const STATUS: Record<DerivedStatusDto, { word: string; tone: Tone; glyph: Glyph }> = {
-  to_do: { word: "To do", tone: "dim", glyph: "ring" },
-  scheduled: { word: "Scheduled", tone: "dim", glyph: "calendar" },
-  queued: { word: "Queued", tone: "dim", glyph: "clock" },
-  working: { word: "Working", tone: "amber", glyph: "pie" },
-  needs_you: { word: "Needs you", tone: "red", glyph: "dot" },
-  ready: { word: "Ready", tone: "green", glyph: "tick" },
-  merging: { word: "Merging", tone: "green", glyph: "spin" },
-  done: { word: "Done", tone: "dim", glyph: "tick" },
+  ...STATUS_TABLE,
+  // A status a newer service added.
+  unknown: { word: "Newer status", tone: "dim", glyph: "ring" },
 };
 
 /** The eight, in the order a list groups them. */
@@ -52,12 +51,18 @@ export const NEED: Record<NeedKindDto, string> = {
   reply: "Waits for your reply",
   stopped: "Agent stopped",
   provider: "Its provider cut it off",
+  unknown: "Needs you (newer service)",
 };
 
 /** A task reference as a person reads it, capped so a row keeps its second line. */
 export function ref(id: string | null | undefined, max = 14): string {
   const text = String(id ?? "");
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** Whether a search names the integration pull-request row (its words, base or branch). */
+export function prFound(pr: IntegrationPrDto, query: string): boolean {
+  return matches(query, "Review the pull request into", pr.base, pr.branch);
 }
 
 /** One status, or `to_do` for a word this build does not know. */
@@ -84,6 +89,11 @@ export function cut(text: unknown, max = LINE_MAX): string {
  */
 export function secondLine(task: TaskDto | null | undefined): string {
   const derived = task?.derived;
+  // A done task says it is done: its report's summary, else the word. Never what
+  // its agent last said, which was true only while it worked.
+  if (derived?.status === "done") {
+    return doneLine(task);
+  }
   const said = derived?.reason ?? (derived?.need ? NEED[derived.need] : null);
   if (said) {
     return cut(said);
@@ -100,6 +110,15 @@ export function secondLine(task: TaskDto | null | undefined): string {
     return cut(line, line.startsWith("Waiting: ") ? WAITING_MAX : LINE_MAX);
   }
   return cut(task?.title ?? "");
+}
+
+/** The second line of a done task: its latest report's summary, else "Done". */
+export function doneLine(task: TaskDto | null | undefined): string {
+  const summaries = (task?.attempts ?? [])
+    .map((a) => a.report?.summary ?? "")
+    .filter((text) => text.trim() !== "");
+  const last = summaries[summaries.length - 1];
+  return last ? cut(last.replace(/\s+/g, " ")) : "Done";
 }
 
 /**
@@ -120,12 +139,22 @@ export function handedInLine(task: TaskDto | null | undefined): string | null {
 
 /** The percent an agent reported while it worked; null once it handed in, so a stale one is not drawn. */
 export function progressOf(task: TaskDto | null | undefined): number | undefined {
-  return handedInLine(task) === null ? task?.last_status?.progress : undefined;
+  return handedInLine(task) === null && task?.derived?.status !== "done" ? task?.last_status?.progress : undefined;
 }
 
 /** Whether a task still wants drawing: a dropped task is history. */
 export function isLive(task: TaskDto | null | undefined): boolean {
   return task?.status !== "dropped";
+}
+
+/**
+ * Whether a task's need is the person's: theirs unless the service says the
+ * coordinator settles it itself (`for_you: false`). A payload without the field is
+ * an old service's: mine. The one rule the badge, For you, the side panel and the
+ * toasts share (the desktop's `forYou`).
+ */
+export function isMine(task: TaskDto | null | undefined): boolean {
+  return task?.derived?.for_you !== false;
 }
 
 /** The counts a badge shows, over the live tasks. */
@@ -138,7 +167,7 @@ export function counts(state: SnapshotDto | null): { needs: number; ready: numbe
     tally.total += 1;
     if (task.derived.status === "needs_you") {
       // A card the coordinator settles itself shows on the row but is not the person's.
-      if (task.derived.for_you) {
+      if (isMine(task)) {
         tally.needs += 1;
       }
     } else if (task.derived.status === "ready") {
@@ -148,7 +177,54 @@ export function counts(state: SnapshotDto | null): { needs: number; ready: numbe
   if (state?.integration_pr) {
     tally.needs += 1;
   }
+  // A need with no task (a run-wide escalation) is the person's too, unless the coordinator settles it.
+  tally.needs += (state?.needs ?? []).filter((n) => !n.task && n.for_you !== false && n.kind !== "notice").length;
   return tally;
+}
+
+/** How long an open task may sit untouched before the board calls it old (3 hours). */
+export const STALE_MS = 3 * 60 * 60 * 1000;
+
+/** Words of an open, waiting task: not started, so it can be an old leftover. */
+const WAITING_WORDS: string[] = ["to_do", "scheduled", "queued"];
+
+/**
+ * The ids of the old leftovers: not-started tasks untouched for [`STALE_MS`],
+ * plus a not-started task that waits on one of them. A task with an open ask is
+ * never old: the person owes it an answer. Same rule as the desktop's `staleIds`.
+ */
+export function staleIds(state: SnapshotDto | null, now = Date.now()): Set<string> {
+  const tasks = (state?.tasks ?? []).filter(isLive);
+  const stale = new Set<string>();
+  const asking = new Set((state?.asks ?? []).map((ask) => ask.task));
+  for (const task of tasks) {
+    const touched = task.touched_at_ms;
+    if (asking.has(task.id) || !Number.isFinite(touched) || touched <= 0) {
+      continue;
+    }
+    if (WAITING_WORDS.includes(task.derived.status) && now - touched >= STALE_MS) {
+      stale.add(task.id);
+    }
+  }
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const task of tasks) {
+      if (stale.has(task.id) || !WAITING_WORDS.includes(task.derived.status)) {
+        continue;
+      }
+      if ((task.deps ?? []).some((dep) => stale.has(dep))) {
+        stale.add(task.id);
+        grew = true;
+      }
+    }
+  }
+  return stale;
+}
+
+/** Newest first: a task added later sorts before one added earlier. */
+export function newestFirst(a: TaskDto, b: TaskDto): number {
+  return (b.added_at_ms ?? 0) - (a.added_at_ms ?? 0);
 }
 
 /** Done rows a group shows before "Show N more". */
@@ -235,6 +311,10 @@ export interface ListOptions {
   shut?: ReadonlySet<string>;
   doneOpen?: boolean;
   allDone?: boolean;
+  /** Whether the folded "Older" group is open. */
+  olderOpen?: boolean;
+  /** The clock, for what counts as old. */
+  now?: number;
 }
 
 /**
@@ -247,11 +327,13 @@ export interface ListOptions {
  */
 export function listView(
   state: SnapshotDto | null,
-  { query = "", filter = "all", shut = new Set<string>(), doneOpen = false, allDone = false }: ListOptions = {},
+  { query = "", filter = "all", shut = new Set<string>(), doneOpen = false, allDone = false, olderOpen = false, now = Date.now() }: ListOptions = {},
 ): { groups: Group[]; doneLine: { count: number; label: string } | null } {
   const searching = query.trim() !== "";
   const live = (state?.tasks ?? []).filter(isLive).filter((t) => !searching || found(t, query));
   const word = (t: TaskDto) => t.derived.status;
+  // Newest first inside a word, so what was just added is on top.
+  const newest = (list: TaskDto[]) => [...list].sort(newestFirst);
   const make = (key: string, label: string, tasks: TaskDto[], flat = false): Group => {
     const done = key === "done";
     const all = searching || allDone;
@@ -261,7 +343,7 @@ export function listView(
       label,
       top: key === "you",
       count: tasks.length,
-      shut: !searching && shut.has(key),
+      shut: !searching && (key === "older" ? !olderOpen : shut.has(key)),
       cut: hidden,
       more: done && tasks.length > DONE_SHOWN,
       tasks: hidden > 0 ? tasks.slice(0, tasks.length - hidden) : tasks,
@@ -269,19 +351,23 @@ export function listView(
     };
   };
   if (filter !== "all" && filter in STATUS) {
-    const tasks = live.filter((t) => word(t) === filter);
+    const tasks = newest(live.filter((t) => word(t) === filter));
     return {
       groups: tasks.length === 0 ? [] : [make(`flat-${filter}`, STATUS[filter as DerivedStatusDto].word, tasks, true)],
       doneLine: null,
     };
   }
   const groups: Group[] = [];
-  const mine = (t: TaskDto): boolean => t.derived.for_you !== false;
-  const you = [
-    ...live.filter((t) => word(t) === "needs_you" && mine(t)),
-    ...live.filter((t) => word(t) === "ready"),
-  ];
-  const pr = !searching ? (state?.integration_pr ?? null) : null;
+  const mine = isMine;
+  // Old leftovers leave the groups for one folded "Older" group at the bottom; a
+  // search still finds them in place.
+  const old = searching ? new Set<string>() : staleIds(state, now);
+  const rest = live.filter((t) => !old.has(t.id));
+  const you = newest([
+    ...rest.filter((t) => word(t) === "needs_you" && mine(t)),
+    ...rest.filter((t) => word(t) === "ready"),
+  ]);
+  const pr = state?.integration_pr && (!searching || prFound(state.integration_pr, query)) ? state.integration_pr : null;
   if (you.length > 0 || pr) {
     const group = make("you", "For you", you);
     if (pr) {
@@ -291,16 +377,19 @@ export function listView(
     groups.push(group);
   }
   // What the coordinator settles itself stays visible, under its own heading.
-  const theirs = live.filter((t) => word(t) === "needs_you" && !mine(t));
+  const theirs = newest(rest.filter((t) => word(t) === "needs_you" && !mine(t)));
   if (theirs.length > 0) {
     groups.push(make("coordinator", "With the coordinator", theirs));
   }
   let doneLine: { count: number; label: string } | null = null;
+  // A word this build does not know (a newer service) reads as To do rather than
+  // sitting in no group at all.
+  const known = (t: TaskDto): DerivedStatusDto => (t.derived.status in STATUS ? t.derived.status : "to_do");
   for (const w of STATUS_ORDER) {
     if (w === "needs_you" || w === "ready") {
       continue;
     }
-    const tasks = live.filter((t) => word(t) === w);
+    const tasks = newest(rest.filter((t) => known(t) === w));
     if (tasks.length === 0) {
       continue;
     }
@@ -309,6 +398,10 @@ export function listView(
       continue;
     }
     groups.push(make(w, STATUS[w].word, tasks));
+  }
+  const older = newest(live.filter((t) => old.has(t.id)));
+  if (older.length > 0) {
+    groups.push(make("older", "Older", older));
   }
   return { groups, doneLine };
 }
@@ -340,6 +433,16 @@ export interface RowAct {
   action: "task.start" | "task.retry" | "task.stop" | null;
 }
 
+/** The word on a review button, on a row and in the thread head alike (the desktop's `rowVerb`). */
+export function rowVerb(task: TaskDto): "Accept" | "Review" {
+  // The service decides it once (`row_action`); an older service sent none.
+  if (task.row_action === "accept") return "Accept";
+  if (task.row_action === "review") return "Review";
+  return task.derived.status === "needs_you" || task.derived.for_you === true || task.awaits_accept === true
+    ? "Accept"
+    : "Review";
+}
+
 /**
  * The one act a row offers — or nothing. A verb is offered only where the
  * engine's rules would accept it.
@@ -354,8 +457,14 @@ export function rowActions(task: TaskDto | null | undefined): RowAct[] {
   // up from its row. Drop needs a reason, so it opens the card's Drop step.
   const drop: RowAct[] =
     status === "failed" || word === "needs_you" ? [{ id: "drop", label: "Drop", action: null }] : [];
-  if (word === "ready" || status === "passed" || status === "reported") {
-    return [{ id: "review", label: "Review", action: null }, ...(word === "needs_you" ? drop : [])];
+  const handedIn = status === "passed" || status === "reported";
+  // Review only where the row reads Ready, or needs the person about a hand-in:
+  // a task the engine is landing (merging) or still gating has nothing to review.
+  if (word === "ready" || (handedIn && word === "needs_you")) {
+    return [{ id: "review", label: rowVerb(task), action: null }, ...(word === "needs_you" ? drop : [])];
+  }
+  if (handedIn) {
+    return [];
   }
   if (status === "queued" && (word === "to_do" || word === "scheduled")) {
     return [{ id: "start", label: "Start", action: "task.start" }];

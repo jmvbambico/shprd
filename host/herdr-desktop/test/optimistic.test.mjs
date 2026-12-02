@@ -224,3 +224,81 @@ test("SHPR-83: a hand-in whose review kickoff was not delivered has a Retry revi
   // A passed task whose engine card is something else is unchanged.
   assert.equal(rowActions(task("T2", "passed", "ready"))[0].id, "review");
 });
+
+// -- D24: ops are never lost, a stalled Accept steps aside, an unanswered press ends --
+
+test("two panes writing the list in the same beat both land (a compare on v with one retry)", () => {
+  const raw = board();
+  let store = null;
+  let clobber = true;
+  const get = () => store;
+  // Another pane read before this one wrote and puts its own list over it just after:
+  // the read-back names that pane, so this write is applied again on top of it.
+  const put = (_key, value) => {
+    store = value;
+    if (clobber) {
+      clobber = false;
+      store = { v: value.v, by: "the other pane", ops: [{ id: "other", kind: "task.stop", folder: FOLDER, tasks: ["C"], items: [], phase: "pending", at: Date.now(), since: Date.now() }] };
+    }
+  };
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER, get, put });
+  assert.ok(op);
+  const ids = store.ops.map((entry) => entry.id).sort();
+  assert.deepEqual(ids, [op.id, "other"].sort(), "neither op was dropped");
+  assert.equal(store.v, 2);
+
+  // A list that moved between the read and the write is read again before writing.
+  let moved = true;
+  let reads = 0;
+  const shifting = () => {
+    reads += 1;
+    if (moved && reads === 2) {
+      moved = false;
+      store = { ...store, v: store.v + 1, by: "a third pane" };
+    }
+    return store;
+  };
+  opt.confirm(op.id, Date.now(), { get: shifting, put: (_k, value) => (store = value) });
+  assert.equal(store.ops.find((entry) => entry.id === op.id).phase, "confirmed");
+  assert.equal(store.v, 4, "written on top of the newer list");
+});
+
+test("a confirmed Accept that a later pass did not merge steps aside with that pass's words", () => {
+  const raw = board();
+  const cache = cacheWith(raw);
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER });
+  const at = Date.now() - 20_000;
+  opt.confirm(op.id, at);
+  assert.equal(cache.get(FOLDER).tasks[0].derived.status, "merging", "no pass yet: it holds");
+  // A pass that ended just after the confirm may have begun before it: not an answer.
+  const early = { ...raw, last_tick: { at_ms: at + 1_000, steps: 1, failed: [] } };
+  assert.equal(opt.resolved(opt.read().ops[0], early), "waiting");
+  const later = {
+    ...raw,
+    tasks: [{ ...raw.tasks[0], derived: { status: "ready", reason: "the base is behind; sync first" } }, ...raw.tasks.slice(1)],
+    last_tick: { at_ms: at + 10_000, steps: 3, failed: [] },
+  };
+  const shown = opt.overlay(later, FOLDER, opt.read().ops);
+  assert.equal(shown.tasks[0].derived.status, "ready", "the row shows Accept again, now, not after a minute");
+  assert.equal(opt.errorLine(shown), "Accepted A; not merged yet: the base is behind; sync first");
+  // Landed meanwhile: the outcome wins and nothing is said.
+  const landed = { ...later, tasks: [{ ...raw.tasks[0], status: "landed", derived: { status: "done" } }, ...raw.tasks.slice(1)] };
+  assert.equal(opt.errorLine(opt.overlay(landed, FOLDER, opt.read().ops)), null);
+});
+
+test("any pane ends a press nobody answered once it is past the write deadline", () => {
+  const raw = board();
+  const now = Date.now();
+  const stuck = opt.begin({ kind: "task.stop", tasks: ["C"], board: raw, folder: FOLDER, now: now - opt.STALE_MS - 1 });
+  const review = opt.startReview(raw.tasks[0], FOLDER, { now: now - opt.STALE_MS - 1 });
+  const fresh = opt.begin({ kind: "task.start", tasks: ["B"], board: raw, folder: FOLDER, now: now - 1_000 });
+  assert.ok(stuck && review && fresh);
+  assert.equal(opt.sweep(now), 1);
+  const ops = opt.read().ops;
+  const by = (id) => ops.find((entry) => entry.id === id);
+  assert.equal(by(stuck.id).phase, "failed");
+  assert.equal(by(stuck.id).error, `Stop C: ${opt.UNANSWERED}`);
+  assert.equal(by(review.id).phase, "pending", "a Review has no answer to wait for");
+  assert.equal(by(fresh.id).phase, "pending", "a press still inside its write deadline is left to its pane");
+  assert.equal(opt.sweep(now), 0, "nothing more to end: no write");
+});

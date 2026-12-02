@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use shprd_agents::data::DataDir;
 use shprd_core::event::{Actor, Event, EventKind};
-use shprd_core::log::{AppendError, Clock, EventLog, SystemClock};
+use shprd_core::log::{AppendError, Clock, EventLog, Snapshot, SystemClock};
 use shprd_core::rules::RuleError;
 use shprd_core::state::RunState;
 use shprd_git::worktree::Layout;
@@ -170,16 +170,19 @@ impl Ctx {
     ///
     /// Both are read from the same pass over the log, so a caller that needs
     /// the projectors' view of the run (state plus log) never sees two
-    /// versions of the same file.
-    pub fn load(&self) -> Result<(RunState, Vec<Event>), CliError> {
+    /// versions of the same file. The read is incremental: a verb that loads
+    /// the log more than once parses and folds only what was appended since.
+    pub fn load(&self) -> Result<(RunState, Events), CliError> {
         if !self.log_path.exists() {
-            return Ok((RunState::default(), Vec::new()));
+            return Ok((RunState::default(), Events::default()));
         }
-        let outcome = EventLog::read_all(&self.log_path)
+        let snapshot = EventLog::load(&self.log_path)
             .map_err(|err| CliError::other(anyhow!(err).context("reading the event log")))?;
-        let state = RunState::fold(&outcome.events)
+        let state = snapshot
+            .state()
             .map_err(|err| CliError::other(anyhow!(err).context("folding the event log")))?;
-        Ok((state, outcome.events))
+        warn_skipped(state);
+        Ok((RunState::clone(state), snapshot.events().clone()))
     }
 
     /// Checks `kind` against the current state, and appends nothing.
@@ -197,33 +200,51 @@ impl Ctx {
     /// Checks `kind` against the current state, then appends it.
     ///
     /// A refused event is never written. The check runs with the log's lock
-    /// held ([`EventLog::append_checked`]), so two writers that would both pass
+    /// held ([`EventLog::append_ruled`]), so two writers that would both pass
     /// a check against the same state cannot both write: the second sees the
     /// first's event and is refused rather than corrupting a log that must
     /// fold.
     pub fn commit(&self, kind: EventKind) -> Result<Event, CliError> {
-        // The first check is the cheap one, against the log as it stands: a
-        // refused verb must leave no log file behind, and opening one to ask
-        // would create it. The second, under the lock, is the one that makes
-        // two writers safe.
-        self.check(&kind)?;
-        let clock = SystemClock;
+        let mut events = self.commit_batch(vec![kind])?;
+        events
+            .pop()
+            .ok_or_else(|| CliError::other(anyhow!("an append wrote no event")))
+    }
+
+    /// Checks `kinds` as one batch, each against the state the ones before it
+    /// leave, then appends them all or none under the log's lock.
+    pub fn commit_batch(&self, kinds: Vec<EventKind>) -> Result<Vec<Event>, CliError> {
+        // A refused verb must leave no log file behind, and opening one creates
+        // it: before the first event the batch is checked against the empty run
+        // first. Once the log exists, the check under the lock is the one.
+        if !self.log_path.exists() {
+            Snapshot::default()
+                .check_batch(&self.actor, &kinds, SystemClock.now_ms())
+                .map_err(CliError::Refused)?;
+        }
         let mut log = EventLog::open(&self.log_path)
             .map_err(|err| CliError::other(anyhow!(err).context("opening the event log")))?;
-        let actor = self.actor.clone();
-        let checked = kind.clone();
-        let event = log
-            .append_checked(actor.clone(), kind, &clock, move |events| {
-                let state = RunState::fold(events)?;
-                state.check_as(&actor, &checked, SystemClock.now_ms())
-            })
-            .map_err(|err| match err {
-                AppendError::Refused(refused) => CliError::Refused(refused),
-                AppendError::Log(err) => {
-                    CliError::other(anyhow!(err).context("appending to the event log"))
+        log.append_ruled(self.actor.clone(), kinds, &SystemClock)
+            .map_err(|err| self.append_error(err))
+    }
+
+    /// Maps an append's failure, telling a log that does not fold from a
+    /// refusal: the rules refuse everything on such a log, with the rule the
+    /// log broke, and that is the run's fault rather than the verb's.
+    fn append_error(&self, err: AppendError) -> CliError {
+        match err {
+            AppendError::Refused(refused) => {
+                match EventLog::load(&self.log_path).map(|snapshot| snapshot.state().err()) {
+                    Ok(Some(broken)) => {
+                        CliError::other(anyhow!(broken).context("folding the event log"))
+                    }
+                    _ => CliError::Refused(refused),
                 }
-            })?;
-        Ok(event)
+            }
+            AppendError::Log(err) => {
+                CliError::other(anyhow!(err).context("appending to the event log"))
+            }
+        }
     }
 
     /// Appends a `TaskAdded` event, naming it the next free `<PREFIX>-<n>` (e.g. `SHP-12`) when `task`
@@ -238,20 +259,30 @@ impl Ctx {
         let mut log = EventLog::open(&self.log_path)
             .map_err(|err| CliError::other(anyhow!(err).context("opening the event log")))?;
         let actor = self.actor.clone();
-        log.append_built(self.actor.clone(), &SystemClock, move |events| {
+        log.append_built(self.actor.clone(), &SystemClock, move |snapshot, now_ms| {
             let mut kind = kind;
             if let EventKind::TaskAdded { task: slot, .. } = &mut kind {
-                *slot = task.unwrap_or_else(|| shprd_core::event::next_task_id(events, &prefix));
+                *slot = task
+                    .unwrap_or_else(|| shprd_core::event::next_task_id(snapshot.events(), &prefix));
             }
-            RunState::fold(events)?.check_as(&actor, &kind, SystemClock.now_ms())?;
+            snapshot.state()?.check_as(&actor, &kind, now_ms)?;
             Ok(kind)
         })
-        .map_err(|err| match err {
-            AppendError::Refused(refused) => CliError::Refused(refused),
-            AppendError::Log(err) => {
-                CliError::other(anyhow!(err).context("appending to the event log"))
-            }
-        })
+        .map_err(|err| self.append_error(err))
+    }
+}
+
+/// The events a log was folded from, shared with the process's cache of it.
+pub type Events = std::sync::Arc<Vec<Event>>;
+
+/// Says once per process that the log holds events a newer shprd wrote.
+fn warn_skipped(state: &RunState) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !state.skipped.is_empty() && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "warning: the event log holds {} event(s) a newer shprd wrote; they are skipped",
+            state.skipped.len()
+        );
     }
 }
 
@@ -303,7 +334,7 @@ pub fn serve_names_a_repo(explicit: Option<&Path>) -> bool {
         .arg("-C")
         .arg(folder)
         .args(["rev-parse", "--show-toplevel"]);
-    shprd_core::spawn::output(&mut command)
+    shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .ok()
         .is_some_and(|output| output.status.success())
 }
@@ -316,7 +347,7 @@ pub fn serve_root_of(folder: &Path) -> PathBuf {
         .arg("-C")
         .arg(folder)
         .args(["rev-parse", "--show-toplevel"]);
-    let top = shprd_core::spawn::output(&mut command)
+    let top = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -388,7 +419,7 @@ fn git_common_dir(checkout: &Path) -> Result<PathBuf, CliError> {
         .arg("-C")
         .arg(checkout)
         .args(["rev-parse", "--git-common-dir"]);
-    let output = shprd_core::spawn::output(&mut command)
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .context("running `git rev-parse --git-common-dir`")
         .map_err(CliError::other)?;
     if !output.status.success() {
@@ -419,7 +450,7 @@ fn git_common_dir(checkout: &Path) -> Result<PathBuf, CliError> {
 fn git_top_level() -> Result<PathBuf, CliError> {
     let mut command = std::process::Command::new("git");
     command.args(["rev-parse", "--show-toplevel"]);
-    let output = shprd_core::spawn::output(&mut command)
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .context("running `git rev-parse --show-toplevel`")
         .map_err(CliError::other)?;
     if !output.status.success() {
@@ -536,6 +567,8 @@ pub fn resolve_data_dir() -> DataDir {
 /// janitor can never be pointed at someone else's branches by a stale flag, and
 /// a spawn and the janitor never disagree about what a task's branch is called.
 pub fn resolve_layout(home: Option<&Path>, repo: &Path) -> Result<Layout, CliError> {
+    // The repository is part of the layout: one service serves several, and a
+    // run id and a task id are not enough to tell their records apart.
     Ok(Layout::from_settings(&resolve_home(home)?, repo))
 }
 

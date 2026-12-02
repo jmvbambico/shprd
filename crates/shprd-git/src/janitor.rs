@@ -66,6 +66,12 @@ pub enum Action {
         task: TaskId,
         /// Where it lives.
         path: PathBuf,
+        /// True when nothing in the worktree can be needed again: the task
+        /// landed with a merge, or the worktree is the run's integration one.
+        /// Any other worktree keeps a tracked uncommitted change: the removal
+        /// is refused rather than forced, because the archive ref holds
+        /// commits only.
+        spent: bool,
     },
     /// Delete a local branch shprd created, after it was archived.
     DeleteBranch {
@@ -139,7 +145,7 @@ impl Action {
                 branch,
                 ref_name,
             } => format!("archive {task}: {branch} -> {ref_name}"),
-            Self::RemoveWorktree { task, path } => {
+            Self::RemoveWorktree { task, path, .. } => {
                 format!("remove worktree {task}: {}", path.display())
             }
             Self::DeleteBranch { task, branch } => format!("delete branch {task}: {branch}"),
@@ -199,7 +205,7 @@ impl Action {
                     task: recorded_task(task),
                 },
             ],
-            Self::RemoveWorktree { task, path } => vec![EventKind::Resource {
+            Self::RemoveWorktree { task, path, .. } => vec![EventKind::Resource {
                 action: ResourceAction::Removed,
                 kind: ResourceKind::Worktree,
                 name: path.display().to_string(),
@@ -356,9 +362,13 @@ pub fn plan(
             });
         }
         if let Some(path) = due.worktree {
+            let spent = record.is_some_and(|entry| {
+                entry.status == TaskStatus::Integrated && entry.nothing_to_merge.is_none()
+            });
             actions.push(Action::RemoveWorktree {
                 task: task.clone(),
                 path,
+                spent,
             });
         }
         for branch in due.branches {
@@ -391,7 +401,11 @@ pub fn plan(
             });
         }
         if let Some(path) = integration_worktree(state, layout, &run.run_id) {
-            actions.push(Action::RemoveWorktree { task: task(), path });
+            actions.push(Action::RemoveWorktree {
+                task: task(),
+                path,
+                spent: true,
+            });
         }
         if branch_live {
             actions.push(Action::DeleteBranch {
@@ -417,20 +431,31 @@ pub fn plan(
         actions.push(Action::RemoveWorktree {
             task: INTEGRATION_TASK.to_string(),
             path,
+            spent: true,
         });
     }
     // A merged pull request releases what it pushed. The ledger must hold the
     // remote branch `Live` and the merge must name that exact branch as its
     // head: a stale or foreign name is never deleted from `origin`.
-    if let Some(pr) = &state.pr
-        && pr.merged
-    {
+    //
+    // Every task lands through its own pull request, so the run's is not the
+    // only one that pushes a branch: a merged task pull request releases its
+    // head the same way. Only the run's used to be planned, and a milestone
+    // left every task branch on `origin` (S23).
+    let merged_heads: BTreeMap<&str, &str> = state
+        .pr
+        .iter()
+        .chain(state.tasks.values().filter_map(|task| task.pr.as_ref()))
+        .filter(|pr| pr.merged)
+        .map(|pr| (pr.head.as_str(), pr.url.as_str()))
+        .collect();
+    if !merged_heads.is_empty() {
         for ((kind, name), record) in &state.resources {
             if *kind != ResourceKind::RemoteBranch
                 || record.status != ResourceStatus::Live
                 || !layout.owns_branch(name)
                 || is_protected_branch(name)
-                || pr.head != *name
+                || !merged_heads.contains_key(name.as_str())
             {
                 continue;
             }
@@ -481,21 +506,42 @@ struct DueResources {
 pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome> {
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(actions.len());
     let mut failed_archive: Vec<String> = Vec::new();
+    // Tasks whose archive failed keep their worktree; tasks whose worktree was
+    // kept keep their branches (a branch cannot go while it is checked out).
+    // The only copy of their work stays on disk.
+    let mut unarchived_tasks: Vec<TaskId> = Vec::new();
+    let mut kept_tasks: Vec<TaskId> = Vec::new();
     for action in actions {
         let result = match action {
             // The ref the plan named is the one written, so the archive and the
             // event it records can never disagree. A failed archive skips the
             // deletion that follows it.
             Action::ArchiveRef {
-                branch, ref_name, ..
-            } => archive::archive_to(repo, branch, ref_name)
-                .map(|_| action.events())
+                task,
+                branch,
+                ref_name,
+            } => archive::free_attempt_ref(repo, branch, ref_name)
+                .and_then(|free| archive::archive_attempt(repo, branch, &free))
+                .map(|done| {
+                    // The ref actually written is the one recorded, even when
+                    // the planned name held another commit and a later free one
+                    // was used.
+                    Action::ArchiveRef {
+                        task: task.clone(),
+                        branch: branch.clone(),
+                        ref_name: done.ref_name,
+                    }
+                    .events()
+                })
                 .map_err(|err| {
                     failed_archive.push(branch.clone());
+                    unarchived_tasks.push(task.clone());
                     err.to_string()
                 }),
-            Action::DeleteBranch { task: _, branch } => {
-                if failed_archive.contains(branch) {
+            Action::DeleteBranch { task, branch } => {
+                if kept_tasks.contains(task) && !failed_archive.contains(branch) {
+                    Err(format!("skipped: worktree of {task} was kept"))
+                } else if failed_archive.contains(branch) {
                     Err(format!("skipped: no archive ref for {branch}"))
                 } else if !layout.owns_branch(branch) {
                     Err(format!("branch {branch} is outside the shprd namespace"))
@@ -505,14 +551,34 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                         .map_err(|err| err.to_string())
                 }
             }
-            Action::RemoveWorktree { path, .. } => {
-                // Forced: only a landed or dropped task's worktree is planned, so
-                // what is left in it (an untracked proof file, a build's output)
-                // is spent, and its commits are already under an archive ref. A
-                // dirty tree used to refuse here and leave the worktree for ever.
-                worktree::remove_worktree_only(repo, layout, path, true)
-                    .map(|()| action.events())
-                    .map_err(|err| err.to_string())
+            Action::RemoveWorktree { task, path, spent } => {
+                if unarchived_tasks.contains(task) {
+                    outcomes.push(Outcome {
+                        action: action.clone(),
+                        result: Err(format!("{}: kept, its archive failed", path.display())),
+                    });
+                    continue;
+                }
+                // Ignored build output is spent, so the removal is forced past
+                // it. A tracked change or a new untracked file is not: it exists
+                // nowhere else (the archive ref holds commits only), so a
+                // worktree that is not spent keeps it and the step reports why.
+                match has_uncommitted(path) {
+                    Ok(true) if !*spent => {
+                        kept_tasks.push(task.clone());
+                        Err(format!(
+                            "{}: kept, it has uncommitted changes or untracked files",
+                            path.display()
+                        ))
+                    }
+                    Err(err) => {
+                        kept_tasks.push(task.clone());
+                        Err(err)
+                    }
+                    _ => worktree::remove_worktree_only(repo, layout, path, true)
+                        .map(|()| action.events())
+                        .map_err(|err| err.to_string()),
+                }
             }
             Action::DeleteRemoteBranch { branch } => {
                 if !layout.owns_branch(branch) || is_protected_branch(branch) {
@@ -525,10 +591,10 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                 }
             }
             Action::RemovePastWorktree { path } => {
-                // Not forced past tracked changes: a worktree that became dirty
-                // since the scan is refused. Untracked files and build output
-                // are spent, so the removal itself is forced.
-                match tracked_dirty(path) {
+                // Not forced past uncommitted work: a worktree that became dirty
+                // (tracked change or untracked file) since the scan is refused.
+                // Ignored build output is spent, so the removal itself is forced.
+                match has_uncommitted(path) {
                     Ok(false) => worktree::remove_worktree_only(repo, layout, path, true)
                         .map(|()| action.events())
                         .map_err(|err| err.to_string()),
@@ -540,6 +606,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
             Action::RemoveBuildOutput { path, .. } => {
                 if !worktree::inside_root(&layout.root, path)
                     || path.file_name().and_then(|part| part.to_str()) != Some("target")
+                    || !path.join("CACHEDIR.TAG").is_file()
                 {
                     Err(format!("{}: not a build output folder", path.display()))
                 } else {
@@ -582,7 +649,9 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
 /// `<root>/<repo_name>/<run>/` where `<run>` is not the current run; one with an
 /// uncommitted tracked change is listed as [`Action::KeepDirtyWorktree`] and
 /// never removed. A handed-in task (reported, passed or landed) of the current
-/// run has its `target/` removed; a retry rebuilds it.
+/// run has its `target/` removed once it landed or was dropped; a worktree
+/// whose task was only reported is left alone, because its reviewer or a
+/// reopened worker may still be compiling in it.
 pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> Vec<Action> {
     let Some(run) = &state.run else {
         return Vec::new();
@@ -624,7 +693,7 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
     }
     past.sort();
     for path in &past {
-        match tracked_dirty(path) {
+        match has_uncommitted(path) {
             Ok(false) => actions.push(Action::RemovePastWorktree { path: path.clone() }),
             _ => actions.push(Action::KeepDirtyWorktree { path: path.clone() }),
         }
@@ -651,9 +720,23 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
         if !handed_in || past.contains(&path) {
             continue;
         }
+        // A task that landed or was dropped is gone for good and nothing will
+        // compile there again. A reported one may still be reviewed in that
+        // worktree, and a reopened worker compiles there: removing its output
+        // mid-build is what the next cargo run then rebuilds from nothing.
+        let spent = matches!(
+            state.tasks.get(&task).map(|entry| entry.status),
+            Some(TaskStatus::Integrated | TaskStatus::Dropped)
+        );
+        if !spent {
+            continue;
+        }
         let target = path.join("target");
         let is_dir = std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir());
-        if is_dir {
+        // Only a build tool's own cache folder: cargo tags `target/` with
+        // CACHEDIR.TAG, so a tracked or hand-made `target` directory is not
+        // build output and is left alone.
+        if is_dir && target.join("CACHEDIR.TAG").is_file() {
             actions.push(Action::RemoveBuildOutput {
                 task,
                 bytes: dir_size(&target),
@@ -676,14 +759,40 @@ pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
         .sum()
 }
 
-/// True when the worktree at `path` has an uncommitted change to a tracked file.
+/// True when the worktree at `path` has an uncommitted change or an untracked
+/// (not ignored) file.
 /// A folder that is gone has none.
-fn tracked_dirty(path: &Path) -> Result<bool, String> {
-    if !path.exists() {
-        return Ok(false);
+fn has_uncommitted(path: &Path) -> Result<bool, String> {
+    // No usable `.git` (missing, unreadable, or a gitfile pointing at an admin
+    // folder that is gone): git cannot say what the folder holds, and it may
+    // hold untracked work. Only a folder that is gone or truly empty is clean;
+    // anything else is an error, so the caller keeps it.
+    let dot_git = path.join(".git");
+    let usable = match std::fs::read_to_string(&dot_git) {
+        Ok(text) => text
+            .trim()
+            .strip_prefix("gitdir:")
+            .is_some_and(|dir| Path::new(dir.trim()).exists()),
+        Err(_) => dot_git.is_dir(),
+    };
+    if !usable {
+        return match std::fs::read_dir(path) {
+            Ok(mut entries) => {
+                if entries.next().is_none() {
+                    Ok(false)
+                } else {
+                    Err(format!(
+                        "{}: kept, git cannot inspect it (no usable .git)",
+                        path.display()
+                    ))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(format!("{}: kept, unreadable: {err}", path.display())),
+        };
     }
     Git::new(path)
-        .run(&["status", "--porcelain", "--untracked-files=no"])
+        .run(&["status", "--porcelain", "--untracked-files=normal"])
         .map(|out| !out.is_empty())
         .map_err(|err| err.to_string())
 }
@@ -837,34 +946,40 @@ pub fn review_packets_due(state: &RunState) -> bool {
     state.finished
 }
 
-/// The folder holding a run's review packets: `<home>/.shprd/reviews/<run>`.
+/// The folder holding a run's review packets:
+/// `<home>/.shprd/reviews/[<repo key>/]<run>`.
 ///
 /// The layout's root is always `<home>/.shprd/wt`, so its parent is the shprd
-/// state directory the `reviews` folder sits beside. A run id that is not a
-/// plain identifier has no folder: it must never name a path.
+/// state directory the `reviews` folder sits beside. The repository is part of
+/// the key when the layout names one: one service serves several repositories,
+/// and two of them can both hold a run `r1` whose reviewer wrote findings. A run
+/// id that is not a plain identifier has no folder: it must never name a path.
 pub fn review_packets_dir(layout: &Layout, run: &str) -> Option<PathBuf> {
     if !worktree::valid_id(run) {
         return None;
     }
-    Some(layout.root.parent()?.join("reviews").join(run))
+    let reviews = layout.root.parent()?.join("reviews");
+    Some(match layout.repo_key() {
+        Some(key) => reviews.join(key).join(run),
+        None => reviews.join(run),
+    })
 }
 
-/// Where a run's review packets are archived: `<home>/.shprd/archive/reviews/<run>`.
+/// Where a run's review packets are archived:
+/// `<home>/.shprd/archive/reviews/[<repo key>/]<run>`.
 ///
 /// It sits beside the worktree root rather than inside it, so the archive is
-/// not mistaken for a worktree the janitor may remove.
+/// not mistaken for a worktree the janitor may remove, and it carries the same
+/// repository key as the folder it archives.
 pub fn review_archive_dir(layout: &Layout, run: &str) -> Option<PathBuf> {
     if !worktree::valid_id(run) {
         return None;
     }
-    Some(
-        layout
-            .root
-            .parent()?
-            .join("archive")
-            .join("reviews")
-            .join(run),
-    )
+    let archive = layout.root.parent()?.join("archive").join("reviews");
+    Some(match layout.repo_key() {
+        Some(key) => archive.join(key).join(run),
+        None => archive.join(run),
+    })
 }
 
 /// True for the branches a run is cut from, which shprd deletes nowhere.
@@ -904,10 +1019,7 @@ fn cleanup_due(state: &RunState, task: &TaskId) -> bool {
 /// was removed and created again is aged from the re-creation rather than from
 /// the first time it existed.
 fn created_at(events: &[Event], seq: u64) -> Option<u64> {
-    events
-        .iter()
-        .find(|event| event.seq == seq)
-        .map(|event| event.at_ms)
+    shprd_core::event::by_seq(events, seq).map(|event| event.at_ms)
 }
 
 /// True when an archive ref created at `created_ms` has outlived

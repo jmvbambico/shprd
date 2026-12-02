@@ -88,9 +88,24 @@ const sep = () => ({ sep: true });
 /** The title shprd gives the coordinator's tab (`COORDINATOR_TITLE` in `spawn.rs`). */
 export const COORDINATOR_TAB = "coordinator";
 
-/** Whether a tab is the coordinator's, by the title shprd opened it with. */
+/**
+ * Whether a tab is the coordinator's, by its id (`shprd-coordinator`): the
+ * service titles the tab with the role's name ("Orchestrator" by default), so
+ * the name says nothing, and a tab a person calls "coordinator" is not it.
+ */
 export function isCoordinator(tab) {
-  return String(tab?.name ?? "").trim().toLowerCase() === COORDINATOR_TAB;
+  return /(^|\/)shprd-coordinator(-|$)/.test(String(tab?.id ?? ""));
+}
+
+/**
+ * Whether a name is one a person may not give a tab: shprd finds its own tabs by
+ * name (`coordinator`, a task id, `<agent>·<task>`), so a rename to one would
+ * make the tab another's.
+ */
+export function reservedTabName(name) {
+  const text = String(name ?? "").trim();
+  if (text === "") return false;
+  return text.toLowerCase() === COORDINATOR_TAB || /^[A-Za-z]+-\d+$/.test(text) || parseTabName(text).titled;
 }
 
 /**

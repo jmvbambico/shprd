@@ -61,16 +61,20 @@ pub fn plan_verb(
     // may not read a worktree this run is about to delete, and the plan must
     // not list something another verb has already moved.
     let home = resolve_home(home)?;
-    let _lock = run_lock::lock_run(&home, &repo_name, &run)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run)?;
+    // The plan is made from the ledger as it is under the lock, not from the
+    // copy read before waiting for it.
+    let (state, events) = ctx.load()?;
     let mut actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
     actions.extend(janitor::scan(&ctx.root, &layout, &repo_name, &state));
     let outcomes = janitor::execute(&ctx.root, &layout, &actions);
     let mut failures = 0u32;
     for outcome in &outcomes {
         match &outcome.result {
+            // One action's events (an archive ref and the branch it archived)
+            // are written together.
             Ok(kinds) => {
-                for kind in kinds {
-                    let event = ctx.commit(kind.clone())?;
+                for event in ctx.commit_batch(kinds.clone())? {
                     emit(ctx, &event)?;
                 }
             }
@@ -272,9 +276,14 @@ mod tests {
             }
         }
 
+        /// The layout the run's records are keyed by.
+        fn layout(&self) -> shprd_git::worktree::Layout {
+            shprd_git::worktree::Layout::from_settings(&self.home, &self.ctx.root)
+        }
+
         /// The folder holding run `r1`'s packets, with one packet in it.
         fn packets(&self) -> PathBuf {
-            let dir = self.home.join(".shprd").join("reviews").join("r1");
+            let dir = self.layout().reviews_root().join("r1");
             let packet = dir.join("T1-a1");
             if let Err(err) = std::fs::create_dir_all(&packet) {
                 panic!("mkdir {}: {err}", packet.display());
@@ -286,11 +295,22 @@ mod tests {
         }
 
         fn archived(&self) -> PathBuf {
-            self.home
-                .join(".shprd")
-                .join("archive")
-                .join("reviews")
-                .join("r1")
+            // The archive carries the same repository key the packets do.
+            match self.layout().repo_key() {
+                Some(key) => self
+                    .home
+                    .join(".shprd")
+                    .join("archive")
+                    .join("reviews")
+                    .join(key)
+                    .join("r1"),
+                None => self
+                    .home
+                    .join(".shprd")
+                    .join("archive")
+                    .join("reviews")
+                    .join("r1"),
+            }
         }
 
         fn apply(&self) {
@@ -320,8 +340,8 @@ mod tests {
                 Err(err) => panic!("load: {err}"),
             };
             events
-                .into_iter()
-                .map(|event| event.kind)
+                .iter()
+                .map(|event| event.kind.clone())
                 .filter(|kind| matches!(kind, EventKind::Resource { .. }))
                 .collect()
         }
@@ -390,7 +410,7 @@ mod tests {
 
         let fixture = Fixture::new();
         fixture.start();
-        let held = match run_lock::lock_run(&fixture.home, "repo", "r1") {
+        let held = match run_lock::lock_run_in(&fixture.home, &fixture.ctx.root, "repo", "r1") {
             Ok(lock) => lock,
             Err(err) => panic!("the first lock: {err}"),
         };
@@ -531,7 +551,7 @@ mod tests {
             Ok(loaded) => loaded,
             Err(err) => panic!("load: {err}"),
         };
-        let layout = Layout::default_for_home(&fixture.home);
+        let layout = fixture.layout();
         let actions = janitor::plan(&state, &events, &layout, 0, 30);
         assert!(
             actions.iter().any(|action| matches!(

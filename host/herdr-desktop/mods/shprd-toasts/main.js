@@ -27,11 +27,12 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, setShared, spaces, theme } from "herdr";
+import { run, spaces, theme } from "herdr";
 
-import { attach, alive, singleFlight, POLL_WAIT } from "./lib/client.js";
+import { UNCHANGED, activeFolder, attach, alive, singleFlight, POLL_WAIT } from "./lib/client.js";
 import { canReview } from "./lib/accept.js";
-import { icon, openAccept } from "./lib/panel.js";
+import { icon, openAccept, openTaskChat } from "./lib/panel.js";
+import { herdrSpaceOf } from "./lib/tree.js";
 import { spaceIndex } from "./lib/spaces.js";
 import {
   BODY_MAX,
@@ -46,7 +47,7 @@ import {
   visible,
 } from "./lib/toasts.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { BEAT_MS, keyOf, readFeed } from "./lib/feed.js";
 
 /** The body's line height, so three lines are a known height. */
 const LINE = 18;
@@ -54,6 +55,9 @@ const LINE = 18;
 const EXPIRE_MS = 1000;
 /** How long to wait before looking for a service that is not there, ms. */
 const RETRY_MS = 5000;
+
+/** How many dismissed toast ids the copy remembers. */
+const DISMISSED_KEPT = 200;
 
 export default class Toasts extends View {
   init(_props, cx) {
@@ -65,10 +69,21 @@ export default class Toasts extends View {
     this.hovered = null;
     this.frozen = null;
     this.since = null;
+    // The cursor of each repository (by its directory): kept across a failed
+    // read, a restart and a switch of space, so the news written meanwhile is
+    // still told (the ledger's sequence is continuous across a restart).
+    this.cursors = new Map();
+    // The id of the standing pass failure already told (see `absorb`).
+    this.passTold = null;
+    this.dir = null;
+    this.checked = null;
     this.shown = "";
-    this.watching = false;
     this.run();
     cx.timer.every(EXPIRE_MS, (cx) => this.expire(cx));
+    // A pass's failure is on the board, not in an event: the board is read again when
+    // the window's one reader says it moved (`lib/feed.js`, D17), not on every bump of
+    // the change file by a watcher of this copy's own.
+    cx.timer.every(BEAT_MS, (cx) => this.look(cx));
   }
 
   /**
@@ -89,20 +104,30 @@ export default class Toasts extends View {
           const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
           if (!next.client) {
             this.client = null;
-            this.since = null;
             await cx.sleep(RETRY_MS);
             continue;
           }
           if (next.restarted) this.forget();
           this.client = next.client;
-          // The change file is watched only once there is a client to follow.
-          this.follow();
+          this.switchRepo(this.client.dir);
+          if (this.since !== null && this.checked !== this.client) {
+            // A cursor kept from before: a service that answers with a lower
+            // sequence than it names does not know it, and it starts again from
+            // that service's own board. Otherwise the events since it are told.
+            const first = await this.client.state();
+            this.state = first;
+            if (Number.isInteger(first?.seq) && first.seq < this.since) this.since = first.seq;
+            this.checked = this.client;
+            this.absorb([], this.state);
+            cx.notify();
+          }
           if (this.since === null) {
             // What happened before the window opened is the board's to tell, not
             // a toast's: the list starts at the sequence this reading is at.
             const first = await this.client.state();
             this.state = first;
             this.since = Number.isInteger(first?.seq) ? first.seq : 0;
+            this.checked = this.client;
             this.absorb([], this.state);
             cx.notify();
           }
@@ -112,8 +137,10 @@ export default class Toasts extends View {
             this.since = Math.max(this.since, ahead);
             const events = change.events ?? [];
             if (events.length > 0) {
-              // The events say what happened; the snapshot says in whose words.
-              this.state = await this.client.state();
+              // The events say what happened; the snapshot says in whose words. The
+              // board held is sent as `since`: one the reader already brought is a 304.
+              const answer = await this.client.state(this.state?.version ?? null);
+              if (answer !== UNCHANGED) this.state = answer;
               this.absorb(events, this.state);
               cx.notify();
             }
@@ -122,14 +149,12 @@ export default class Toasts extends View {
             // or a port that has gone away, and only one of those is worth
             // waiting on: ask the handshake, and start again when it fails.
             this.client = null;
-            this.since = null;
             await cx.sleep(RETRY_MS);
           }
         } catch {
           // A service that restarted answers with another id, so the next look
           // finds the new port instead of dialling a dead one.
           this.client = null;
-          this.since = null;
           await cx.sleep(RETRY_MS);
         }
       }
@@ -145,23 +170,30 @@ export default class Toasts extends View {
    */
   forget() {
     this.state = null;
-    this.since = null;
+    this.checked = null;
   }
 
-  /** Follows the service's change file, so a poll that died is woken anyway. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      // One watcher for the life of this copy: it used to be re-armed on every
-      // change, which left a new followChanges loop (and its host reads)
-      // outstanding per ledger write until the runtime's 1024-task limit.
-      await followChanges(dir, () => this.reload(cx), { stop: () => this.watching !== dir });
-    });
+  /** Keeps the cursor of the repository left and takes up the one arrived at. */
+  switchRepo(dir) {
+    if (this.dir === dir) return;
+    if (this.dir !== null && this.since !== null) this.cursors.set(this.dir, this.since);
+    this.dir = dir;
+    this.since = this.cursors.get(dir) ?? null;
+    this.state = null;
+    this.checked = null;
+  }
+
+  /** Reads the board again when the reader's token names one this copy does not hold. */
+  look(cx) {
+    if (!this.client || this.since === null) return;
+    const feed = readFeed();
+    const key = keyOf(this.client.folder ?? activeFolder());
+    const entry = feed?.boards?.[key] ?? null;
+    if (!entry || feed.sid !== this.client.id() || entry.v === (this.state?.version ?? null)) return;
+    const stamp = `${feed.sid}|${key}|${entry.v}`;
+    if (stamp === this.feedSeen) return;
+    this.feedSeen = stamp;
+    this.reload(cx);
   }
 
   /** Re-reads the board once, without waiting for the long poll to answer. */
@@ -176,12 +208,13 @@ export default class Toasts extends View {
       singleFlight(this, async () => {
         try {
           if (!this.client) return;
-          this.state = await this.client.state();
+          const answer = await this.client.state(this.state?.version ?? null);
+          if (answer === UNCHANGED) return;
+          this.state = answer;
           this.absorb([], this.state);
           cx.notify();
         } catch {
           this.client = null;
-          this.since = null;
         }
       }),
     );
@@ -191,7 +224,16 @@ export default class Toasts extends View {
   absorb(events, state) {
     const items = newsItems(events, state);
     const pass = passItem(state);
-    if (pass) items.push(pass);
+    // A standing failure is told once (D7). Its item leaves the list after
+    // KEEP_MS or behind newer news, and the next board read would otherwise add
+    // it again as new; only a different failure, or the same one after a pass
+    // that failed nothing, is told again.
+    if (!pass) {
+      if (state?.last_tick) this.passTold = null;
+    } else if (pass.id !== this.passTold) {
+      this.passTold = pass.id;
+      items.push(pass);
+    }
     if (items.length === 0) return;
     this.items = mergeNews(this.items, items);
   }
@@ -246,8 +288,7 @@ export default class Toasts extends View {
     // A toast that says a task needs the person opens that task's thread, where
     // the card that asks is in the timeline (the Asks panel is gone).
     if (item.level === "warning" && item.task && task) {
-      setShared("tasks.thread", { task: task.id, title: task.title ?? "", at: Date.now() });
-      run("shprd-tasks.open");
+      openTaskChat({ task: task.id, herdr: herdrSpaceOf(this.state, task.space, spaces() ?? []) }, { card: true });
       return;
     }
     const space = spaceIndex(spaces()).tasks.get(item.task);
@@ -264,6 +305,13 @@ export default class Toasts extends View {
     // The toast under the pointer is gone, so the pointer has left it.
     this.hover(id, false, null);
     this.dismissed.add(id);
+    // The list is bounded, and an id names a toast that is gone for good: only
+    // the newest matter, so a window left open for days does not remember every
+    // × ever pressed (D22).
+    if (this.dismissed.size > DISMISSED_KEPT) {
+      const keep = [...this.dismissed].slice(-DISMISSED_KEPT);
+      this.dismissed = new Set(keep);
+    }
     this.items = dismiss(this.items, id);
     this.shown = "";
     cx?.notify?.();

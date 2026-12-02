@@ -30,12 +30,13 @@
 
 import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, terminals, theme } from "herdr";
+import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, spaces, terminals, theme } from "herdr";
 
-import { RepoCache, SEND_PROBLEM, activeFolder, attach, downNotice, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
-import { harnessIcons, iconFile, openThread, popupAt, press as clickPress } from "./lib/panel.js";
+import { needsUserKey } from "./lib/userkey.js";
+import { harnessIcons, iconFile, openAccept, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
   MENU_W,
   PICK_KEY,
@@ -77,20 +78,30 @@ import {
   settleEchoes,
   spaceOf,
   status,
+  taskOfTab,
+  looksLikeTask,
   timeline,
   toolLine,
   toolsSummary,
   when,
   withEchoes,
 } from "./lib/chat.js";
+import { herdrSpaceOf } from "./lib/tree.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { BEAT_MS, PANE_FLOOR_MS, keyOf, readFeed } from "./lib/feed.js";
 
 /** How often the chat reads the conversation when nothing wakes it, ms. */
 const FLOOR_MS = 3000;
 
 /** The longest one read of the service may take before the chat says so, ms. */
 const READ_MS = 20000;
+
+/**
+ * How often the timer reads the conversation while the window's reader is live, ms.
+ * The service pokes the change file when the agent's record grows, and that poke
+ * reads it at once; this floor covers a record the service is not watching yet.
+ */
+const LINKED_FLOOR_MS = 15_000;
 
 /** The longest "Loading…" is drawn for a conversation, ms: after it, the empty chat or the reason. */
 const LOADING_MS = 4000;
@@ -103,6 +114,22 @@ const PICK_SETTLE_MS = 1200;
 
 /** How long a restart the person asked for keeps the conversation, ms. */
 const KEEP_MS = 10 * 60 * 1000;
+
+/** How many conversations the window keeps, newest first; a thread visits each task. */
+const CHATS_KEPT = 12;
+
+/**
+ * Drops the oldest conversations from `chats` beyond `kept`, never the one `keep`.
+ *
+ * A `Map` keeps insertion order, so the front is the oldest visited.
+ */
+function evict(chats, keep, kept) {
+  if (!chats || chats.size <= kept) return;
+  for (const key of chats.keys()) {
+    if (chats.size <= kept) break;
+    if (key !== keep) chats.delete(key);
+  }
+}
 
 /** A second Enter this close to the first is the same press (the key and the chord's submit), ms. */
 const ENTER_DEBOUNCE_MS = 120;
@@ -118,6 +145,9 @@ const QUESTION_WAITING = "A question is waiting above: answer it, and your messa
 
 /** How long a just-answered terminal question stays hidden while the record catches up. */
 const ANSWER_GRACE_MS = 6000;
+
+/** What an answered terminal question's card says once the record should have caught up but has not. */
+const ANSWER_WAITING = "Sent, waiting for the agent: this dialog is not answered twice.";
 
 /** How long the card the Needs you pill took the person to stays outlined. */
 const LIT_MS = 2500;
@@ -147,7 +177,6 @@ export default class Chat extends View {
     this.state = null;
     this.asks = null;
     this.client = null;
-    this.watching = false;
     this.failure = null;
     // A refused send keeps its words and its reason until the next send: the
     // reads that follow would otherwise clear the line before a person read it.
@@ -243,7 +272,11 @@ export default class Chat extends View {
     /** Why the next new session continues this conversation (a restart the person asked for). */
     this.keep = null;
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The conversation's own floor: an agent's transcript moves with no ledger write, so
+    // the chat page is read on it. The board and its asks are not (D18): they are read
+    // when the window's one reader says the board moved (`lib/feed.js`), on [`beat`].
+    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx, "floor"));
+    cx.timer.every(BEAT_MS, (cx) => this.beat(cx));
     // The app's way into a focusable mod (`herdr-app do shprd-chat.<command>`, the palette, a
     // key): one command at a time. A live check has no pointer or keyboard for the window, so
     // these press the composer's own handlers by name; each is the function the key or the
@@ -284,9 +317,44 @@ export default class Chat extends View {
     cx?.notify?.();
   }
 
-  /** The space to show now: the thread's task (it moves), a pane's own, or the coordinator's. */
+  /**
+   * The space to show now: the thread's task (it moves), a pane's own, the task
+   * its tab is named for, or else the coordinator's.
+   *
+   * The last two are what stops a task tab whose props the app lost (`panes()`
+   * lists a mod pane with no props at all, and `tab.new` stored them as a string
+   * once) from showing, and sending to, the coordinator's conversation while its
+   * title says `SHP-12` (D9).
+   */
   wanted() {
-    return spaceOf({ props: { ...props(), space: this.fixed, thread: this.thread }, thread: shared("tasks.thread") });
+    return spaceOf({
+      props: { ...props(), space: this.fixed, thread: this.thread },
+      thread: shared("tasks.thread"),
+      named: this.namedTask(),
+      lost: this.lostTab(),
+    });
+  }
+
+  /**
+   * Whether this pane's tab is a task's by name but no task of the board can be found for it,
+   * so it must say so rather than show the coordinator's chat (D9).
+   */
+  lostTab() {
+    if (this.thread || this.fixed) return false;
+    const active = (spaces() ?? []).find((space) => space?.active);
+    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    if (!tab || /(^|\/)shprd-coordinator(-|$)/.test(String(tab.id))) return false;
+    return looksLikeTask(tab.name) && !this.namedTask();
+  }
+
+  /** The task this pane's own tab is named for, when it is one's tab. */
+  namedTask() {
+    if (this.thread) return null;
+    if (this.fixed && this.fixed !== COORDINATOR) return this.fixed;
+    const active = (spaces() ?? []).find((space) => space?.active);
+    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    const named = tab ? taskOfTab(tab.id, spaces(), terminals()) : null;
+    return named ?? null;
   }
 
   /** The composer's hint, by whose chat this is. */
@@ -327,7 +395,10 @@ export default class Chat extends View {
    * bug 5). A read that answers nothing is a failure, so a dead port is looked
    * for again rather than kept.
    */
-  refresh(cx = this.cx) {
+  refresh(cx = this.cx, why = "ask") {
+    // Anything but the timer, a paint or the reader's token (a send, a switch, an
+    // answer) reads the conversation whatever its floor says.
+    if (why === "ask") this.chatDue = true;
     // One read at a time: a refresh asked for while another runs is folded into
     // one more run after it, never started beside it.
     return singleFlight(this, () => this.bounded(cx));
@@ -341,19 +412,34 @@ export default class Chat extends View {
    */
   async bounded(cx) {
     const start = Date.now();
+    // The clock `revalidate` looks at moves when a read starts, whoever started it
+    // (the timer, a token, a paint), and again when it ends (D18).
+    this.loadedAt = start;
     // Each read has a generation; a read given up on is stale and changes nothing
     // if it ever finishes (a newer read owns the state by then).
     this.gen = (this.gen ?? 0) + 1;
     const read = this.readOnce(cx, this.gen).then(() => "done");
+    // The deadline is on the copy's one shared clock and is cancelled when the read
+    // answers: a `cx.sleep(READ_MS)` per read stayed outstanding for 20 s after it,
+    // one per read, against the runtime's limit of host tasks (D18, `after` in
+    // `lib/client.js`).
+    const deadline = typeof cx?.sleep === "function" ? after((ms) => cx.sleep(ms), READ_MS) : null;
     // A clock that fires early (a stub's) is not a read that took too long.
-    const gave = (cx?.sleep?.(READ_MS) ?? new Promise(() => {})).then(() => (Date.now() - start >= READ_MS - 100 ? "late" : "early"));
-    let outcome = await Promise.race([read, gave]);
-    if (outcome === "early") outcome = await read;
-    if (outcome === "late") {
-      this.gen += 1;
-      this.client = null;
-      this.failure = downNotice();
-      cx.notify();
+    const gave = (deadline?.promise ?? new Promise(() => {})).then(() => (Date.now() - start >= READ_MS - 100 ? "late" : "early"));
+    try {
+      let outcome = await Promise.race([read, gave]);
+      if (outcome === "early") outcome = await read;
+      if (outcome === "late") {
+        // The client stays: `attach` swaps it when `service.json` names a new service (D2).
+        this.gen += 1;
+        this.failure = downNotice();
+        cx.notify();
+      }
+    } finally {
+      deadline?.cancel();
+      // Every read moves the clock `revalidate` looks at, the timer's too: a paint after
+      // a timer's read is not a reason for a second one (D18).
+      this.loadedAt = Date.now();
     }
   }
 
@@ -370,6 +456,7 @@ export default class Chat extends View {
         cx.notify();
         return;
       }
+      this.failure = null;
       if (next.restarted) {
         // The same service shown for another repository keeps every conversation;
         // a service that restarted wrote none of the cursors held.
@@ -377,15 +464,24 @@ export default class Chat extends View {
         this.forget(!sameService);
       }
       this.client = next.client;
-      this.follow();
       this.carry();
       // The conversation this read is for: a switch of space while it runs makes
       // its answer another conversation's, which is not folded into this one.
       if (this.slot !== undefined && this.slotKey() !== this.slot) this.forget(false);
       const slot = this.slot;
+      const chatDue = this.chatDue === true;
+      this.chatDue = false;
+      // With the reader's token live, the record's growth arrives as a poke (above):
+      // the timer's own look at the conversation is a slow floor then, not every 3 s.
+      const linked = readFeed()?.sid === this.client.id();
+      const floorDue = Date.now() - (this.chatAt ?? 0) >= (linked ? LINKED_FLOOR_MS : FLOOR_MS) - 100;
+      const held = this.chat !== null && this.loaded?.has(slot);
+      const boardOnly = held && !chatDue && (this.boardOnly === true || !floorDue);
+      this.boardOnly = false;
+      if (!boardOnly) this.chatAt = Date.now();
       // The conversation first: it is what the person is looking at. The board,
       // the asks and the model are read beside each other afterwards, not in series.
-      if (space !== null) {
+      if (space !== null && !boardOnly) {
         // `more` means the page filled up: a long conversation arrives over a few
         // calls rather than one slow one, and the next timer catches any left over.
         for (let page = 0; page < PAGES; page += 1) {
@@ -395,22 +491,29 @@ export default class Chat extends View {
         cx.notify();
         this.releaseHeld(slot);
       }
-      const [board, asks] = await Promise.all([
-        this.client.state(),
-        this.client.asks(),
+      // The board (which carries the asks) only when the reader said it moved, on a slow
+      // floor of its own, or when none is held: a conditional read, so an unchanged board
+      // is a 304 with no body (D17, D18).
+      const boardDue = this.boardDue || this.state === null || next.restarted || Date.now() - (this.boardAt ?? 0) >= PANE_FLOOR_MS;
+      this.boardDue = false;
+      const [board] = await Promise.all([
+        boardDue ? this.client.state(this.state?.version ?? null) : Promise.resolve(UNCHANGED),
         this.readModel(cx, space),
       ]);
       if (stale()) return;
-      this.state = board;
-      this.asks = asks;
+      if (boardDue) this.boardAt = Date.now();
+      if (board !== UNCHANGED) {
+        this.state = board;
+        this.asks = { asks: Array.isArray(board?.asks) ? board.asks : [] };
+      }
       this.failure = null;
       if (space === this.space && slot === this.slot) this.loaded?.add(slot);
     } catch (err) {
       if (stale()) return;
-      // A restarted service answers with another id: forget the client so the
-      // next look finds the new port instead of dialling a dead one.
-      this.client = null;
-      this.failure = reason(err);
+      // What was due is still due: the next read asks again.
+      this.boardDue = true;
+      // A slow read keeps the client; a restarted service is noticed by `attach` (D2).
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -531,6 +634,12 @@ export default class Chat extends View {
       if (reset) {
         this.chats.clear();
         this.loaded.clear();
+      } else {
+        // Every conversation the person opened is kept so coming back is
+        // instant, and a thread visits each task: nothing evicted them, so the
+        // window held one conversation per task for its whole life (D22). The
+        // newest still win, and the one coming back is never evicted.
+        evict(this.chats, now, CHATS_KEPT);
       }
     }
     const kept = this.chats?.get(now) ?? null;
@@ -549,17 +658,41 @@ export default class Chat extends View {
     return `${this.keys?.key() ?? ""}|${this.space ?? ""}`;
   }
 
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
+  /**
+   * The chat's short beat: the shared requests it takes (a pick from the model menu,
+   * "show the card", "take the keyboard"), here and never from `render`, because a
+   * shared write repaints every mod (D19); and the reader's token, which says when
+   * the board or the settings moved.
+   */
+  beat(cx) {
+    this.takeReply();
+    this.focusCard();
+    this.takeComposer();
+    const feed = readFeed();
+    const key = keyOf(this.client?.folder ?? activeFolder());
+    const entry = feed?.boards?.[key] ?? null;
+    if (!entry) return;
+    const stamp = `${feed.sid}|${key}|${entry.v}|${entry.c ?? ""}`;
+    if (stamp === this.feedSeen) return;
+    const first = this.feedSeen === undefined;
+    this.feedSeen = stamp;
+    if (entry.v !== (this.state?.version ?? null) || feed.sid !== (this.client?.id?.() ?? null)) this.boardDue = true;
+    // A settings write touches the change file without moving the board: the
+    // coordinator's model button reads them again then, and only then.
+    const moved = !first && (entry.c ?? null) !== (this.feedStamp ?? null);
+    this.feedStamp = entry.c ?? null;
+    // Every pass and every ledger write moves the board and bumps the change file
+    // together: that is the board's news, read alone, and neither the conversation
+    // nor the settings are read for it. The change file moving with the board held
+    // is the service's poke for something the board does not carry: the agent's
+    // record grew (`hub.poke` in the service's transcript watch) or a settings
+    // write. Then the conversation and the settings are read at once (D18, D45).
+    if (this.boardDue && !first) this.boardOnly = true;
+    else if (moved) {
+      this.settingsDue = true;
+      this.chatDue = true;
+    }
+    if (this.boardDue || this.settingsDue || this.chatDue) this.refresh(cx, "feed");
   }
 
   /**
@@ -569,10 +702,16 @@ export default class Chat extends View {
    */
   async readModel(cx, space) {
     if (space !== COORDINATOR || !this.client) return;
-    try {
-      this.doc = await this.client.settings();
-    } catch {
-      // The button keeps what it had.
+    // Once, then when the change file says something changed or the model menu opens:
+    // not on every read to label one button (D18).
+    if (this.doc === null || this.settingsDue) {
+      this.settingsDue = false;
+      try {
+        this.doc = await this.client.settings();
+      } catch {
+        // The button keeps what it had, and asks again next time.
+        this.settingsDue = true;
+      }
     }
     if (this.rosterAsked) return;
     this.rosterAsked = true;
@@ -607,6 +746,9 @@ export default class Chat extends View {
   openModelMenu(at) {
     const sel = this.selection();
     if (!sel || !this.menus || (this.switching ?? null) !== null) return;
+    // What the menu shows is checked against the settings as they are now, read next.
+    this.settingsDue = true;
+    this.refresh();
     this.closePopup();
     const height = menuHeight(this.menus);
     const place = popupAt(at, MENU_W, height);
@@ -762,9 +904,15 @@ export default class Chat extends View {
 
   /** Presses Escape in the agent's pane: what every program takes as "stop". */
   async stop() {
-    if (!this.client || this.stopping) return;
+    if (this.stopping) return;
     this.stopping = true;
     this.cx.notify();
+    if (!(this.client || (await ensureClient(this)))) {
+      this.stopping = false;
+      this.refusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     try {
       await this.client.call("POST", "/api/chat/stop", { body: { space: this.space ?? COORDINATOR } });
     } catch (err) {
@@ -816,7 +964,7 @@ export default class Chat extends View {
   async send() {
     const body = outgoing(this.space, this.input.value(), this.files ?? []);
     if (body === null) return;
-    if (!this.client) {
+    if (!(this.client || (await ensureClient(this)))) {
       this.refusal = downNotice();
       this.cx.notify();
       return;
@@ -826,6 +974,7 @@ export default class Chat extends View {
     // them once it is answered (or the person types them as the answer).
     if (this.chat?.question && !this.answered(this.chat.question.id)) {
       this.holdSend = slot;
+      this.heldText = this.input.value();
       this.refusal = QUESTION_WAITING;
       this.cx.notify();
       return;
@@ -863,6 +1012,7 @@ export default class Chat extends View {
       // The service saw a question the page had not shown yet: the same, held.
       if (err?.code === "question_waiting") {
         this.holdSend = slot;
+      this.heldText = this.input.value();
         this.holdAfter = Date.now() + FLOOR_MS;
         if (slot === this.slot) this.refusal = QUESTION_WAITING;
         this.inflight -= 1;
@@ -947,7 +1097,10 @@ export default class Chat extends View {
     if (button.action === "review") {
       this.confirming = null;
       this.mark(card, { ...button, busy: button.busy ?? "Opening\u2026" }, "busy");
-      if (button.task) openThread({ task: button.task, title: "" }, "chat");
+      if (button.task) {
+        const task = (this.state?.tasks ?? []).find((entry) => entry.id === button.task);
+        openTaskChat({ task: button.task, herdr: herdrSpaceOf(this.state, task?.space ?? null, spaces() ?? []) });
+      }
       this.mark(card, button, "chose");
       return;
     }
@@ -965,9 +1118,15 @@ export default class Chat extends View {
   /** Answers one card; the service takes it exactly once. */
   async answer(card, text, button = null) {
     const body = answerBody(card, text, button?.ask ?? null);
-    if (!body || !this.client || this.answering !== null) return;
+    if (!body || this.answering !== null) return;
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button ?? { busy: "Sending\u2026", chose: String(text).trim() }, "busy");
     // The task resumes at once when that was its last question; a refusal puts it back.
     const remaining = (this.asks?.asks ?? []).filter((ask) => ask.task === body.task).length;
@@ -1001,10 +1160,19 @@ export default class Chat extends View {
    * the reason under it.
    */
   async answerTerminal(card, { option = null, text = null }, button = null) {
-    if (!this.client || this.answering !== null) return;
+    if (this.answering !== null) return;
     if (option === null && String(text ?? "").trim() === "") return;
+    // A question already answered is answered once: the keys go to the terminal
+    // blindly, and a second press lands on whatever it shows by then (D12).
+    if (card.question && this.answeredQ === card.question) return;
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     const said = option === null ? String(text).trim() : (button?.label ?? String(option));
     this.mark(card, button ?? { busy: "Answering\u2026", chose: said }, "busy");
     try {
@@ -1034,7 +1202,15 @@ export default class Chat extends View {
     if (this.chat?.question && !this.answered(this.chat.question.id)) return;
     // The service saw a question this chat's page did not: wait for the next read before trying again.
     if (Date.now() < (this.holdAfter ?? 0)) return;
+    // The person changed the words since they were held (cleared the box, answered in the
+    // terminal, began a new draft): that draft was never asked to be sent.
+    if (this.input.value() !== (this.heldText ?? this.input.value())) {
+      this.holdSend = null;
+      this.heldText = null;
+      return;
+    }
     this.holdSend = null;
+    this.heldText = null;
     this.refusal = null;
     if (this.input.value().trim() !== "" || (this.files ?? []).length > 0) this.send();
   }
@@ -1042,9 +1218,22 @@ export default class Chat extends View {
   /** Runs one service action a card's button names. */
   async act(card, button = null) {
     const payload = button?.payload ?? card.action;
-    if (!payload || !this.client || this.answering !== null) return;
+    if (!payload || this.answering !== null) return;
+    // Override and Accept are the person's decision and go through the Accept popup:
+    // the card opens it (an Accept is pressed there at once and goes straight through
+    // with the user key, or the popup says to set the login password in Settings).
+    if (needsUserKey(payload.kind) && payload.task) {
+      openAccept({ task: payload.task, title: "", ...(payload.kind === "task.accept" ? { press: "task.accept" } : {}) });
+      return;
+    }
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button ?? { busy: "Running\u2026", chose: card.actionLabel ?? "Run" }, "busy");
     try {
       await this.client.action(payload);
@@ -1060,9 +1249,15 @@ export default class Chat extends View {
   /** Hands a card to the coordinator in words, so it can say what to do. */
   async askAssistant(card, button) {
     const body = outgoing(COORDINATOR, `Help me decide: ${card.text}`);
-    if (!body || !this.client || this.answering !== null) return;
+    if (!body || this.answering !== null) return;
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button, "busy");
     try {
       await this.client.call("POST", "/api/chat", { body });
@@ -1079,10 +1274,16 @@ export default class Chat extends View {
     if (card.from === "terminal") return this.answerTerminal(card, { text });
     if ((card.asks ?? []).length > 0 || card.ask) return this.answer(card, text);
     const body = outgoing(card.task || COORDINATOR, text);
-    if (!body || !this.client || this.answering !== null) return;
+    if (!body || this.answering !== null) return;
     const button = { busy: "Replying\u2026", chose: `Reply: ${String(text).trim()}` };
     this.answering = card.id;
     this.answerRefusal = null;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.answering = null;
+      this.answerRefusal = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.mark(card, button, "busy");
     try {
       await this.client.call("POST", "/api/chat", { body });
@@ -1105,9 +1306,11 @@ export default class Chat extends View {
    * floor keeps a repaint from becoming a poll.
    */
   revalidate() {
-    if (this.loading || Date.now() - this.loadedAt < FLOOR_MS) return;
+    // A read in flight, whoever started it, is the catch-up: a paint during the
+    // timer's read used to queue a second one after it (D18).
+    if (this.loading || this.__flight || Date.now() - this.loadedAt < FLOOR_MS) return;
     this.loading = true;
-    this.refresh().finally(() => {
+    this.refresh(this.cx, "floor").finally(() => {
       this.loading = false;
       this.loadedAt = Date.now();
     });
@@ -1122,7 +1325,6 @@ export default class Chat extends View {
       this.refresh();
     }
     this.revalidate();
-    this.takeReply();
     const t = theme();
     const colors = tone(t);
     // What the person just pressed shows at once: the board with the pending actions
@@ -1134,8 +1336,6 @@ export default class Chat extends View {
     const open = this.asks ? { ...this.asks, asks: (this.asks.asks ?? []).filter((ask) => !gone.has(`${ask.task}/${ask.id}`)) } : this.asks;
     // The question the agent's terminal waits on is a card of this chat, at the
     // bottom; the one just answered stays away until the record says it is over.
-    this.focusCard();
-    this.takeComposer();
     const asked = this.chat?.question && !this.answered(this.chat.question.id) ? questionCard(this.chat.question, this.space ?? COORDINATOR) : null;
     const live = [...cardsOf(board, open), ...(asked ? [asked] : [])];
     // A card the person just answered stays, saying what they chose, until the service stops listing it.
@@ -1207,13 +1407,17 @@ export default class Chat extends View {
     else if (card.buttons[n - 1]) this.choose(card, card.buttons[n - 1]);
   }
 
-  /** Whether this terminal question was just answered and its record has not caught up yet (within the grace). */
+  /**
+   * Whether this terminal question was just answered and its card is still
+   * hidden while the record catches up.
+   *
+   * Only within the grace. After it the record still listing the same question
+   * is a slow program, not a press that did not take, so its card is drawn —
+   * disabled, by [`answeredQ`] — and never answered twice (D12).
+   */
   answered(id) {
     if (id !== this.answeredQ) return false;
-    if (Date.now() - this.answeredAt < ANSWER_GRACE_MS) return true;
-    // Still pending after the grace: the keys did not take, so the card comes back.
-    this.answeredQ = null;
-    return false;
+    return Date.now() - this.answeredAt < ANSWER_GRACE_MS;
   }
 
   /** Shows the agent's terminal: the thread's Terminal view, or this pane's terminal. */
@@ -1322,7 +1526,7 @@ export default class Chat extends View {
       .gap(6)
       .items_center()
       .child(div().text_size(TEXT.body).font_medium().text_color(t.foreground).child(WORDS.emptyTitle))
-      .child(div().text_size(TEXT.label).text_color(t.muted).child(said ?? emptyWords(this.space)))
+      .child(div().text_size(TEXT.label).text_color(t.muted).child(said ?? emptyWords(this.space, this.space === null && this.lostTab())))
       .when(said === SEND_REFUSED, (el) => el.child(this.button(t, "Show terminal", () => this.showTerminal(), false)));
   }
 
@@ -1489,9 +1693,12 @@ export default class Chat extends View {
    * An escalation is the engine's, with the verb a person still has to run.
    */
   card(t, colors, card_) {
-    const tone_ = card_.notice ? t.muted : card_.from === "ask" || card_.from === "terminal" ? colors.red : colors.amber;
+    const tone_ = card_.notice ? t.muted : colors.amber;
     const refused = this.answerRefusal?.card === card_.id;
-    const busy = this.answering === card_.id;
+    // A terminal question this pane already answered is shown, disabled, until
+    // the record catches up: a second press would type its keys blind (D12).
+    const sent = Boolean(card_.question) && this.answeredQ === card_.question;
+    const busy = this.answering === card_.id || sent;
     const pressed = this.held().get(card_.id) ?? null;
     const buttons = card_.buttons ?? [];
     const line = footer(card_);
@@ -1511,7 +1718,8 @@ export default class Chat extends View {
           .bg(lit ? t.selected ?? t.raised : t.raised)
           .child(div().text_size(TEXT.id).font_medium().text_color(tone_).child(card_.title))
           .child(div().text_size(TEXT.body).text_color(t.foreground).child(card_.text))
-          .when(card_.from === "terminal" && pressed === null && (card_.options ?? []).length > 0, (el) =>
+          .when(sent, (el) => el.child(div().text_size(TEXT.label).text_color(t.dim).child(ANSWER_WAITING)))
+          .when(!sent && card_.from === "terminal" && pressed === null && (card_.options ?? []).length > 0, (el) =>
             el.child(
               v_flex()
                 .gap(3)
@@ -1545,7 +1753,7 @@ export default class Chat extends View {
                 .child(pressed?.phase === "chose" ? `You chose: ${pressed.label}` : pressed?.busy ?? ""),
             ),
           )
-          .when(pressed === null && buttons.length > 0, (el) =>
+          .when(!sent && pressed === null && buttons.length > 0, (el) =>
             el.child(
               h_flex()
                 .gap(6)
@@ -1562,10 +1770,10 @@ export default class Chat extends View {
                 ),
             ),
           )
-          .when(pressed === null && card_.freeText, (el) =>
+          .when(!sent && pressed === null && card_.freeText, (el) =>
             el.child(this.typeRow(t, card_, busy)),
           )
-          .when(pressed === null && !card_.freeText && this.typing === card_.id, (el) =>
+          .when(!sent && pressed === null && !card_.freeText && this.typing === card_.id, (el) =>
             el.child(this.typeRow(t, card_, busy)),
           )
           .when(refused, (el) =>

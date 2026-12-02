@@ -109,19 +109,17 @@ pub fn submit_verdict(
         .events
         .iter()
         .any(|kind| matches!(kind, EventKind::Escalated { .. }));
-    let mut recorded = 0;
-    for kind in decided.events {
-        match record(ctx, kind) {
-            Ok(()) => recorded += 1,
-            // Another decider got there first: the service's pass, a second
-            // watch, or a person. The log is the truth and the review is
-            // decided, so this caller has nothing left to record.
-            Err(CliError::Refused(RuleError::ReviewAlreadyDecided { .. })) if recorded == 0 => {
-                close_reviewer(mux, ctx, &home, task, attempt);
-                return Ok(Outcome::AlreadyDecided);
-            }
-            Err(err) => return Err(err),
+    // The verdict and its card are one decision, written all or none.
+    match record(ctx, decided.events) {
+        Ok(()) => {}
+        // Another decider got there first: the service's pass, a second
+        // watch, or a person. The log is the truth and the review is
+        // decided, so this caller has nothing left to record.
+        Err(CliError::Refused(RuleError::ReviewAlreadyDecided { .. })) => {
+            close_reviewer(mux, ctx, &home, task, attempt);
+            return Ok(Outcome::AlreadyDecided);
         }
+        Err(err) => return Err(err),
     }
     // The verdict is the review's last word, so the reviewer's tab is done. It
     // is closed before the caller prints anything, so the tab's life is tied to
@@ -167,7 +165,10 @@ fn packet_path(ctx: &Ctx, home: &Path, task: &str, attempt: u32) -> Result<PathB
             "no run has started: there is no review packet for {task} attempt {attempt}"
         ))
     })?;
-    let reviews = home.join(".shprd").join("reviews");
+    // Keyed on the repository as well as the run, like the packet itself.
+    let layout = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map_err(|err| CliError::other(anyhow!(err).context("resolving the layout")))?;
+    let reviews = layout.reviews_root();
     Ok(review::findings_path(&reviews, &run, task, attempt))
 }
 
@@ -181,7 +182,9 @@ fn close_reviewer(mux: &dyn Host, ctx: &Ctx, home: &Path, task: &str, attempt: u
     let Some(run) = active_run(ctx) else {
         return;
     };
-    let briefs = home.join(".shprd").join("briefs");
+    let briefs = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map(|layout| layout.briefs_dir())
+        .unwrap_or_else(|_| home.join(".shprd").join("briefs"));
     if let Err(err) = review::close_reviewer(mux, &briefs, &run, task, attempt) {
         eprintln!("warning: {err}");
     }
@@ -212,11 +215,12 @@ pub(crate) fn read_findings(path: &Path) -> Result<Vec<Finding>, CliError> {
         .map_err(|err| CliError::Invalid(anyhow!(err).context("reading the findings")))
 }
 
-/// Parses the JSON array of findings the reviewer reported.
+/// Parses the findings the reviewer reported, in either shape the schema allows
+/// (a bare array, or an object with `findings` and `decisions`): the same parser
+/// the service's own verdict step uses.
 fn parse_findings(bytes: &[u8], path: &Path) -> Result<Vec<Finding>, CliError> {
-    serde_json::from_slice(bytes)
-        .with_context(|| format!("parsing findings in {}", path.display()))
-        .map_err(CliError::Invalid)
+    shprd_core::review::parse_findings(bytes, path)
+        .map_err(|err| CliError::Invalid(anyhow!(err).context("parsing the findings")))
 }
 
 /// The folded task, or an error naming the id when the plan has no such task.
@@ -229,9 +233,10 @@ fn reviewed_task(ctx: &Ctx, id: &str) -> Result<shprd_core::state::Task, CliErro
         .ok_or_else(|| CliError::Invalid(anyhow!("no such task: {id}")))
 }
 
-/// Appends one event, then rewrites the dagr document, warning on failure.
-fn record(ctx: &Ctx, kind: EventKind) -> Result<(), CliError> {
-    ctx.commit(kind)?;
+/// Appends events as one batch, then rewrites the dagr document, warning on
+/// a failed rewrite.
+fn record(ctx: &Ctx, kinds: Vec<EventKind>) -> Result<(), CliError> {
+    ctx.commit_batch(kinds)?;
     if !ctx.no_dagr
         && let Err(err) = crate::cmd::dagr::sync(ctx)
     {
@@ -299,7 +304,10 @@ fn note_unjudged_images(
     let Some(run) = active_run(ctx) else {
         return;
     };
-    let packet = review::packet_dir(&home.join(".shprd").join("reviews"), &run, id, attempt);
+    let reviews = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map(|layout| layout.reviews_root())
+        .unwrap_or_else(|_| home.join(".shprd").join("reviews"));
+    let packet = review::packet_dir(&reviews, &run, id, attempt);
     let lines = unjudged_lines(&task.acceptance, &image_proofs(&packet), reviewer);
     if lines.is_empty() {
         return;
@@ -313,7 +321,7 @@ fn note_unjudged_images(
         body,
         default_action: "land on the review as it stands".to_string(),
     };
-    if let Err(err) = record(ctx, kind) {
+    if let Err(err) = record(ctx, vec![kind]) {
         eprintln!("warning: could not record the degraded review: {err}");
     }
 }
@@ -338,14 +346,14 @@ pub fn record_reviewer_crash(
     let tail = lines[lines.len().saturating_sub(10)..].join("\n");
     record(
         ctx,
-        EventKind::Escalated {
+        vec![EventKind::Escalated {
             task: Some(task.to_string()),
             body: format!(
                 "{} Last output:\n{tail}",
                 reviewer_crash_marker(task, attempt, tab)
             ),
             default_action: "wait for the person".to_string(),
-        },
+        }],
     )
 }
 

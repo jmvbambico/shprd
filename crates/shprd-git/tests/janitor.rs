@@ -666,8 +666,26 @@ fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
     let tracked = support::git_in(&dirty.path, &["ls-files"]);
     let first = tracked.lines().next().unwrap_or("README.md").to_string();
     std::fs::write(dirty.path.join(&first), "changed\n").unwrap_or_else(|e| panic!("{e}"));
-    // Spent untracked output in the clean one does not block removal.
+    // Ignored build output in the clean one does not block removal.
+    let exclude = std::path::Path::new(
+        &support::git_in(&clean.path, &["rev-parse", "--git-path", "info/exclude"])
+            .trim()
+            .to_string(),
+    )
+    .to_path_buf();
+    let exclude = if exclude.is_absolute() {
+        exclude
+    } else {
+        clean.path.join(exclude)
+    };
+    if let Some(dir) = exclude.parent() {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+    }
+    std::fs::write(&exclude, "junk.txt\n").unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(clean.path.join("junk.txt"), "x").unwrap_or_else(|e| panic!("{e}"));
+    // A brand-new untracked file is uncommitted work: the worktree is kept.
+    let fresh = create_in(&repo, "old", "T4");
+    std::fs::write(fresh.path.join("new.txt"), "work").unwrap_or_else(|e| panic!("{e}"));
 
     let events = integrated_run("cur", "T3", &current.branch, &current.path, 1_000);
     let state = fold(&events);
@@ -685,6 +703,12 @@ fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
         "{actions:?}"
     );
     assert!(
+        actions.contains(&Action::KeepDirtyWorktree {
+            path: fresh.path.clone()
+        }),
+        "{actions:?}"
+    );
+    assert!(
         !actions
             .iter()
             .any(|a| matches!(a, Action::RemovePastWorktree { path } if *path == current.path)),
@@ -696,6 +720,10 @@ fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
     }
     assert!(!clean.path.exists());
     assert!(dirty.path.exists(), "a dirty worktree is never removed");
+    assert!(
+        fresh.path.join("new.txt").exists(),
+        "untracked work survives"
+    );
     assert!(current.path.exists());
     assert!(
         !repo.git(&["branch", "--list", &clean.branch]).is_empty(),
@@ -710,6 +738,7 @@ fn removes_target_of_a_handed_in_task_and_reports_the_size() {
     let created = create_in(&repo, "cur", "T1");
     let target = created.path.join("target");
     std::fs::create_dir_all(target.join("debug")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("CACHEDIR.TAG"), b"").unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(target.join("debug/out"), vec![0u8; 2048]).unwrap_or_else(|e| panic!("{e}"));
 
     let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
@@ -725,6 +754,36 @@ fn removes_target_of_a_handed_in_task_and_reports_the_size() {
     assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
 }
 
+/// Build output of a task that only reported is left alone: its reviewer, or a
+/// reopened worker, may be compiling in that very worktree, and removing it
+/// mid-build is what the next cargo run then rebuilds from nothing.
+#[test]
+fn keeps_the_build_output_of_a_task_that_only_reported() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let created = create_in(&repo, "cur", "T1");
+    let target = created.path.join("target");
+    std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("out"), vec![0u8; 64]).unwrap_or_else(|e| panic!("{e}"));
+
+    // The run stops at the hand-in (its review passed): not Integrated.
+    let mut events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
+    events.retain(|e| !matches!(e.kind, EventKind::Integrated { .. }));
+    let state = fold(&events);
+    assert_eq!(
+        state.tasks["T1"].status,
+        shprd_core::state::TaskStatus::Passed
+    );
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::RemoveBuildOutput { .. })),
+        "{actions:?}"
+    );
+    assert!(target.exists());
+}
+
 #[test]
 fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target() {
     let repo = Repo::new();
@@ -738,6 +797,7 @@ fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target()
     let current = create_in(&repo, "cur", "T3");
     let target = current.path.join("target");
     std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("CACHEDIR.TAG"), b"").unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(target.join("out"), vec![0u8; 512]).unwrap_or_else(|e| panic!("{e}"));
 
     // The ledger holds the run and task but no worktree resource: found on disk.
@@ -760,4 +820,115 @@ fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target()
     }
     assert!(!flat.exists());
     assert!(!target.exists());
+}
+
+/// Makes a tracked file in `path` differ from its commit.
+fn dirty_tracked(path: &Path) {
+    std::fs::write(path.join("tracked.txt"), "committed\n").unwrap_or_else(|e| panic!("{e}"));
+    for args in [&["add", "tracked.txt"][..], &["commit", "-m", "track"][..]] {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(out.status.success(), "{out:?}");
+    }
+    std::fs::write(path.join("tracked.txt"), "edited, never committed\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_worktree_with_a_tracked_edit_is_kept_unless_the_task_landed_with_a_merge() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let kept = create_in(&repo, "r1", "T1");
+    dirty_tracked(&kept.path);
+    let spent = create_in(&repo, "r1", "T2");
+    dirty_tracked(&spent.path);
+
+    let actions = vec![
+        Action::RemoveWorktree {
+            task: "T1".into(),
+            path: kept.path.clone(),
+            spent: false,
+        },
+        Action::DeleteBranch {
+            task: "T1".into(),
+            branch: kept.branch.clone(),
+        },
+        Action::RemoveWorktree {
+            task: "T2".into(),
+            path: spent.path.clone(),
+            spent: true,
+        },
+    ];
+    let outcomes = janitor::execute(&repo.path, &layout, &actions);
+    assert!(
+        outcomes[0]
+            .result
+            .as_ref()
+            .is_err_and(|e| e.contains("uncommitted")),
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes[1].result.is_err(),
+        "its branch stays: {outcomes:?}"
+    );
+    assert!(outcomes[2].result.is_ok(), "{outcomes:?}");
+    assert!(kept.path.join("tracked.txt").exists());
+    assert!(!spent.path.exists());
+}
+
+#[test]
+fn a_build_folder_without_a_cache_tag_is_not_build_output() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let created = create_in(&repo, "cur", "T1");
+    let target = created.path.join("target");
+    std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("source.rs"), "fn main() {}").unwrap_or_else(|e| panic!("{e}"));
+    let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
+    let state = fold(&events);
+    assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
+}
+
+/// A worktree whose `.git` git cannot use, with untracked work inside.
+fn break_git(repo: &Repo, task: &str, how: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let created = create_in(repo, "cur", task);
+    std::fs::write(created.path.join("notes.txt"), "only copy\n").unwrap_or_else(|e| panic!("{e}"));
+    let dot_git = created.path.join(".git");
+    match how {
+        "missing" => std::fs::remove_file(&dot_git).unwrap_or_else(|e| panic!("{e}")),
+        "dangling" => std::fs::write(&dot_git, "gitdir: /private/tmp/shprd-no-such-admin\n")
+            .unwrap_or_else(|e| panic!("{e}")),
+        _ => std::fs::set_permissions(&dot_git, std::fs::Permissions::from_mode(0o000))
+            .unwrap_or_else(|e| panic!("{e}")),
+    }
+    created.path
+}
+
+#[test]
+fn a_folder_git_cannot_inspect_is_kept_missing_unreadable_or_dangling_gitfile() {
+    for how in ["missing", "unreadable", "dangling"] {
+        let repo = Repo::new();
+        let layout = repo.layout();
+        let past = break_git(&repo, "T1", how);
+        let current = break_git(&repo, "T2", how);
+        let actions = vec![
+            Action::RemovePastWorktree { path: past.clone() },
+            Action::RemoveWorktree {
+                task: "T2".into(),
+                path: current.clone(),
+                spent: true,
+            },
+        ];
+        let outcomes = janitor::execute(&repo.path, &layout, &actions);
+        for outcome in &outcomes {
+            assert!(outcome.result.is_err(), "{how}: {outcome:?}");
+        }
+        assert!(past.join("notes.txt").exists(), "{how}: past kept");
+        assert!(current.join("notes.txt").exists(), "{how}: current kept");
+    }
 }

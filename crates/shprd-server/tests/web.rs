@@ -155,6 +155,12 @@ async fn an_spa_route_serves_the_page_without_a_session() {
             "no-referrer",
             "{uri}"
         );
+        // The page renders agent transcripts and holds a shell-equivalent
+        // cookie: it may load only its own code, and no frame may sit over it.
+        let csp = reply.header(header::CONTENT_SECURITY_POLICY);
+        assert!(csp.contains("script-src 'self'"), "{uri}: {csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+        assert_eq!(reply.header(header::X_FRAME_OPTIONS), "DENY", "{uri}");
         assert!(
             reply.body.contains("shprd app shell"),
             "{uri}: {}",

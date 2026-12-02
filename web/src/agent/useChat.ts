@@ -4,10 +4,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
-import { empty, fold, outgoing, type Chat } from "./chatModel";
+import { empty, fold, outgoing, prepend, type Chat } from "./chatModel";
 
-/** How often the chat reads when nothing woke it, ms (the window's floor). */
+/** How often the chat reads when the change feed cannot hear the service, ms. */
 export const FLOOR_MS = 3000;
+
+/**
+ * How often the chat reads while the feed hears the service, ms.
+ *
+ * The service pokes the feed when the agent's record grows, so a notice is what
+ * wakes the chat; this slow floor only covers a record it is not watching yet.
+ * A hidden page reads on neither (audit D44: it polled every 3 s, seen or not).
+ */
+export const LINKED_FLOOR_MS = 15_000;
 
 /** How many pages one look takes before leaving the rest to the next. */
 const PAGES = 4;
@@ -26,6 +35,10 @@ export interface ChatState {
   send: (text: string) => Promise<boolean>;
   /** Reads again now. */
   retry: () => void;
+  /** Loads the page of messages before the first one drawn. */
+  loadOlder: () => Promise<void>;
+  /** Whether an earlier page is being read. */
+  loadingOlder: boolean;
 }
 
 function wording(err: unknown): string {
@@ -42,15 +55,24 @@ export function useChat(client: ApiClient, space: string): ChatState {
   const [failure, setFailure] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const held = useRef<Chat>(chat);
   const current = useRef(space);
-  const busy = useRef(false);
+  // The generation of the space whose read is in flight, or -1. A switch of
+  // space starts a new generation and never clears a read still running for the old one.
+  const generation = useRef(0);
+  const busy = useRef(-1);
+  // Whether the change feed hears the service, and when the last read began.
+  const linked = useRef(false);
+  const lastRead = useRef(0);
 
   const refresh = useCallback(async () => {
-    if (busy.current) {
+    const mine = generation.current;
+    if (busy.current === mine) {
       return;
     }
-    busy.current = true;
+    busy.current = mine;
+    lastRead.current = Date.now();
     const asked = current.current;
     try {
       for (let page = 0; page < PAGES; page += 1) {
@@ -71,7 +93,9 @@ export function useChat(client: ApiClient, space: string): ChatState {
         setFailure(wording(err));
       }
     } finally {
-      busy.current = false;
+      if (busy.current === mine) {
+        busy.current = -1;
+      }
       if (asked === current.current) {
         setLoading(false);
       }
@@ -86,16 +110,38 @@ export function useChat(client: ApiClient, space: string): ChatState {
     setLoading(true);
     setFailure(null);
     setRefusal(null);
-    busy.current = false;
+    generation.current += 1;
     void refresh();
   }, [space, refresh]);
 
   useEffect(() => {
-    const timer = setInterval(() => void refresh(), FLOOR_MS);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      const floor = linked.current ? LINKED_FLOOR_MS : FLOOR_MS;
+      if (Date.now() - lastRead.current >= floor - 50) {
+        void refresh();
+      }
+    }, FLOOR_MS);
+    // A page that comes back into view catches up at once.
+    const onShow = () => {
+      if (document.visibilityState === "visible") {
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onShow);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onShow);
+    };
   }, [refresh]);
 
-  useLiveRefresh(client, () => void refresh());
+  useLiveRefresh(client, () => void refresh(), {
+    onLink: (connected) => {
+      linked.current = connected;
+    },
+  });
 
   const send = useCallback(
     async (text: string) => {
@@ -120,5 +166,28 @@ export function useChat(client: ApiClient, space: string): ChatState {
     [client, refresh],
   );
 
-  return { loading, chat, failure, refusal, sending, send, retry: () => void refresh() };
+  const loadOlder = useCallback(async () => {
+    const asked = current.current;
+    const before = held.current.older;
+    if (before === null || before === "") {
+      return;
+    }
+    setLoadingOlder(true);
+    try {
+      const answer = await client.chat(asked, held.current.cursor, before);
+      if (asked === current.current && held.current.older === before) {
+        held.current = prepend(held.current, answer);
+        setChat(held.current);
+        setFailure(null);
+      }
+    } catch (err) {
+      if (asked === current.current) {
+        setFailure(wording(err));
+      }
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [client]);
+
+  return { loading, chat, failure, refusal, sending, send, retry: () => void refresh(), loadOlder, loadingOlder };
 }

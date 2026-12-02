@@ -42,6 +42,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The folder this repository's review packets live under, keyed as the
+    /// binary keys it.
+    fn reviews(&self) -> PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root).reviews_root()
+    }
     /// A repository on `main` with one commit, and an `integration/m9` branch.
     fn new() -> Fixture {
         let temp = TempDir::new().expect("temp dir");
@@ -210,6 +215,7 @@ impl Fixture {
                 reviewer: "c1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         };
         let line = serde_json::to_string(&event).expect("serialize the request");
@@ -286,12 +292,7 @@ impl Fixture {
             &head,
         ]);
         self.review_requested(id);
-        let packet = self
-            .home
-            .join(".shprd")
-            .join("reviews")
-            .join("r1")
-            .join(format!("{id}-a1"));
+        let packet = self.reviews().join("r1").join(format!("{id}-a1"));
         std::fs::create_dir_all(&packet).expect("mkdir the packet");
         std::fs::write(packet.join("findings.json"), "[]").expect("write the findings");
         self.ok(&[

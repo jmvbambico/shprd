@@ -19,7 +19,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
-import { H, RADIUS, SPACE, TEXT, onStatus, red } from "./tokens.js";
+import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
 /**
  * A card: the panel's rounded, bordered background. Every panel in the layout is
@@ -122,14 +122,14 @@ export function countBadge(n) {
 }
 
 /**
- * The two-number count badge: what needs the person in red, what is ready in
+ * The two-number count badge: what needs the person in amber, what is ready in
  * green, one oval split down the middle when both, and nothing when neither.
  *
  * Shepherdr's `countBadge` (`lib/ui.js:167-176`), drawn rather than written so the
  * digits can sit on the fill: it is always 16 tall, so a row never jumps when a
  * count changes kind, and each number stops at `9+`. `line` is the colour behind
  * the badge (the row's own), so the split reads as a line rather than a gap.
- * `colors` is `tone(theme())`: `{red, green, on}`.
+ * `colors` is `tone(theme())`: `{amber, green, on}`.
  */
 export function countsBadge(t, need, ready, line, colors) {
   const value = (n) => (Number.isFinite(n) && n > 9 ? "9+" : String(Math.max(0, Math.floor(n || 0))));
@@ -154,13 +154,13 @@ export function countsBadge(t, need, ready, line, colors) {
     .font_medium();
   if (need > 0 && ready > 0) {
     return badge
-      .child(part(need, colors.red).w(need > 9 ? 19 : 15).rounded_l(8))
+      .child(part(need, colors.amber).w(need > 9 ? 19 : 15).rounded_l(8))
       .child(div().w(1).h(16).bg(line ?? t.chrome))
       .child(part(ready, colors.green).w(ready > 9 ? 19 : 15).rounded_r(8));
   }
   const n = need > 0 ? need : ready;
   return badge.child(
-    part(n, need > 0 ? colors.red : colors.green)
+    part(n, need > 0 ? colors.amber : colors.green)
       .min_w(16)
       .px(n > 9 ? 4 : 0)
       .rounded(8),
@@ -386,15 +386,17 @@ export const SETTINGS_WINDOW = "shprd.settings.window";
 /**
  * How long a window's word that it is open is believed, in ms.
  *
- * A live window renews it on its reads of the service (every ten seconds), so it
- * is never doubted; a copy that went away without saying so — the app was
- * killed, an overlay was closed by something that never told it — is forgotten
- * within twenty seconds instead of shutting the settings out for the app's run.
+ * A live window renews it on its reads of the service, so it is never doubted; a
+ * copy that went away without saying so — the app was killed, an overlay was
+ * closed by something that never told it — is forgotten within a few minutes
+ * instead of shutting the settings out for the app's run. The record is shared,
+ * so every renewal repaints every mod: it is renewed once a minute, not on each of
+ * the window's ten-second reads (D45).
  */
-const ALIVE_MS = 20_000;
+const ALIVE_MS = 150_000;
 
 /** How stale the record may be before a read of the service renews it. */
-const RENEW_MS = 8_000;
+const RENEW_MS = 60_000;
 
 /** The settings window that is on screen, as `{ id, page, at }`, or null. */
 export function settingsWindow() {
@@ -564,12 +566,52 @@ export function openTaskChat(p, { card = false } = {}) {
   });
   const tab = typeof made?.tab === "string" ? made.tab : typeof made === "string" ? made : null;
   // Remembered even when the app does not name the tab: it marks a tab opened here, which may auto-close.
-  setShared(TASK_TABS_KEY, { ...(shared(TASK_TABS_KEY) ?? {}), [task]: tab ?? "" });
+  editTaskTabs((table) => ({ ...table, [task]: tab ?? "" }));
   return tab;
 }
 
+/**
+ * Writes `edit(table)` as the task-tab table: read, edit, write, then read back,
+ * and once more from the table as it then stands when another pane's write landed
+ * in between (D24), so two panes acting in one beat both keep their entries.
+ * `edit` answers null to leave the table as it is.
+ */
+export function editTaskTabs(edit, put = setShared, get = shared) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const table = get(TASK_TABS_KEY) ?? {};
+    const next = edit(table);
+    if (next === null) return;
+    const text = JSON.stringify(next);
+    if (text === JSON.stringify(table)) return;
+    put(TASK_TABS_KEY, next);
+    if (JSON.stringify(get(TASK_TABS_KEY) ?? {}) === text) return;
+  }
+}
+
+/**
+ * A test for "this Herdr space is the board's own", or null when the board does not say which
+ * space it is (then nothing is swept). A board names its space by its Herdr id or its folder.
+ */
+function boardSpaceIds(state) {
+  // The same folder key `client.js` uses, kept here so a mod that carries this file need not carry that one.
+  const normalizeFolder = (folder) => {
+    let text = String(folder ?? "").trim();
+    while (text.length > 1 && text.endsWith("/")) text = text.slice(0, -1);
+    return text.replace(/^\/private(?=\/(var|tmp|etc)(\/|$))/, "");
+  };
+  const mine = Array.isArray(state?.spaces) ? state.spaces[0] : null;
+  const id = mine?.herdr_id ? String(mine.herdr_id) : null;
+  const folder = mine?.folder ? normalizeFolder(String(mine.folder)) : null;
+  if (id === null && folder === null) return null;
+  const list = spaces() ?? [];
+  return (spaceId) => {
+    if (id !== null && spaceId === id) return true;
+    const space = list.find((entry) => entry?.id === spaceId);
+    return folder !== null && Boolean(space?.folder) && normalizeFolder(String(space.folder)) === folder;
+  };
+}
+
 /** The task states that end a task's tab: landed, dropped. A task gone from the board is cleared. */
-const ENDED = new Set(["landed", "done", "dropped", "cancelled"]);
 
 /**
  * The tabs of tasks that are over, to close: landed, dropped or cleared (gone from
@@ -582,7 +624,7 @@ export function endedTabs(tasks, tabs, activeTab, known = []) {
   return (tabs ?? []).filter(({ tab, task }) => {
     if (tab === activeTab) return false;
     const found = board.get(task);
-    if (found) return ENDED.has(found.status) || ENDED.has(found.derived?.status);
+    if (found) return isOver(found);
     return known.includes(task);
   });
 }
@@ -594,9 +636,15 @@ export function endedTabs(tasks, tabs, activeTab, known = []) {
  */
 export function sweepTaskTabs(state, { startup = false } = {}) {
   if (!Array.isArray(state?.tasks)) return [];
+  // The board is one repository's: only the tabs of that repository's own space are judged
+  // by it. A task tab of another space is "not on this board" without being cleared (D1).
+  const own = boardSpaceIds(state);
+  if (own === null) return [];
   // Only a tab showing the chat closes: in its Terminal view it holds the agent's own terminal,
   // and closing that tab would end the agent.
-  const names = new Map(allTabs().map((tab) => [tab.id, isCoordinatorTab(tab) ? "" : String(tab.name ?? "").trim()]));
+  const names = new Map(
+    allTabs().map((tab) => [tab.id, isCoordinatorTab(tab) || !own(tab.space) ? "" : String(tab.name ?? "").trim()]),
+  );
   const tabs = (panes() ?? [])
     .filter((p) => p?.mod === TASK_CHAT_MOD && p?.tab && names.get(p.tab))
     .map((p) => ({ tab: p.tab, task: names.get(p.tab) }));
@@ -612,6 +660,24 @@ export function sweepTaskTabs(state, { startup = false } = {}) {
     if (spare) run("tab.select", { id: spare.id });
   }
   for (const { tab } of closing) run("tab.close", { id: tab });
+  // The table keeps a key per task ever opened, which lived in `shared.json`
+  // and was never pruned (D22): a key whose tab the window no longer has, or
+  // whose task left the board, is history.
+  const tabsNow = allTabs();
+  const alive = new Set(tabsNow.map((tab) => tab?.id));
+  const spaceOf = new Map(tabsNow.map((tab) => [tab?.id, tab?.space]));
+  const onBoard = new Set((state?.tasks ?? []).map((task) => task?.id));
+  // A task that is not on this board is history only when its tab is this
+  // board's own (or gone): another repository's tab is its board's to judge (D1).
+  editTaskTabs((remembered) => {
+    const kept = Object.fromEntries(
+      Object.entries(remembered).filter(
+        ([task, tab]) =>
+          (tab === "" || alive.has(tab)) && (onBoard.has(task) || (tab !== "" && !own(spaceOf.get(tab)))),
+      ),
+    );
+    return Object.keys(kept).length !== Object.keys(remembered).length ? kept : null;
+  });
   return closing.map((entry) => entry.task);
 }
 
@@ -637,7 +703,7 @@ export function staleRequests(tasks, entries, now = Date.now()) {
       if (typeof want !== "object" || !Number.isFinite(want.at) || now - want.at > REQUEST_FRESH_MS) return true;
       if (!board || want.space === "coordinator" || !want.space) return false;
       const found = board.get(want.space);
-      return !found || ENDED.has(found.status) || ENDED.has(found.derived?.status);
+      return !found || isOver(found);
     })
     .map(([key]) => key);
 }
@@ -712,7 +778,7 @@ export function openAccept(p) {
     height: 640,
     // `snapshot`: the task as the panel has it, so the dialog draws it at once and
     // refreshes from the service in place instead of starting empty.
-    props: { task: p.task, title: p.title ?? "", ...(p.drop ? { drop: true } : {}), ...(p.snapshot ? { snapshot: p.snapshot } : {}) },
+    props: { task: p.task, title: p.title ?? "", ...(p.drop ? { drop: true } : {}), ...(p.press ? { press: p.press } : {}), ...(p.snapshot ? { snapshot: p.snapshot } : {}) },
   });
 }
 
@@ -776,9 +842,9 @@ export function icon(name, size, color) {
 /**
  * The status glyph, in a fixed 14 px box so nothing moves when a state changes.
  *
- * Shepherdr's shapes (`lib/dot.js`, ported with its SVGs): an amber pie filling
- * with the progress (`shape.pct`, one picture per 5 %), a red dot with a faint
- * halo for *Needs you*, a green disc with a tick for *Ready* (grey for *Done*), a
+ * Shepherdr's shapes (`lib/dot.js`, ported with its SVGs): a sky-blue pie filling
+ * with the progress (`shape.pct`, one picture per 5 %), an amber dot with a faint
+ * halo for *Needs you*, a green disc with a tick for *Ready* and *Done*, a
  * green ring with a gap, turning, for *Merging*, and plain rings for what waits.
  * `shape` is a row's `{glyph, tone, pct}`, as `lib/spaces.js` and
  * `lib/tabstrip.js` build it, and `colors` is `tone(theme())`.

@@ -39,6 +39,19 @@ pub fn config() -> ts_rs::Config {
         .with_large_int("number")
 }
 
+/// Where the desktop's copy of the status table lives (`mods/lib`, which
+/// `bin/sync-shared` copies into each mod).
+pub fn desktop_table_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("host")
+        .join("herdr-desktop")
+        .join("mods")
+        .join("lib")
+        .join("status-table.js")
+}
+
 /// Writes every binding and the `index.ts` that re-exports them.
 ///
 /// Returns the files it wrote, in the order it wrote them.
@@ -50,6 +63,13 @@ pub fn export(dir: &Path) -> Result<Vec<PathBuf>, ServerError> {
             fs::create_dir_all(parent).map_err(|err| ServerError::io(parent, err))?;
         }
         fs::write(&path, body).map_err(|err| ServerError::io(&path, err))?;
+        written.push(path);
+    }
+    // The desktop's copy is written only when exporting into the real tree.
+    if dir == bindings_dir() {
+        let path = desktop_table_path();
+        fs::write(&path, shprd_views::derived::status_table_js())
+            .map_err(|err| ServerError::io(&path, err))?;
         written.push(path);
     }
     Ok(written)
@@ -70,6 +90,11 @@ pub fn stale(dir: &Path) -> Result<Vec<String>, ServerError> {
             Err(err) => return Err(ServerError::io(path, err)),
         }
     }
+    let desktop = desktop_table_path();
+    match fs::read_to_string(&desktop) {
+        Ok(existing) if existing == shprd_views::derived::status_table_js() => {}
+        _ => stale.push("mods/lib/status-table.js".to_string()),
+    }
     Ok(stale)
 }
 
@@ -84,6 +109,10 @@ fn generated() -> Result<Vec<(String, String)>, ServerError> {
         index.push_str(&format!("export * from \"./{stem}\";\n"));
     }
     files.push(("index.ts".to_string(), index));
+    files.push((
+        "statusTable.ts".to_string(),
+        shprd_views::derived::status_table_ts(),
+    ));
     Ok(files)
 }
 

@@ -213,6 +213,12 @@ const PLACE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long [`Host::spawn`] waits between two attempts to name its tab.
 const PLACE_POLL: Duration = Duration::from_millis(100);
 
+/// The wait before try number `attempt` (from 0): 100, 200, 400, then 800 ms, so
+/// a window slow to draw is asked a handful of times, not every 100 ms.
+fn place_wait(attempt: u32) -> Duration {
+    PLACE_POLL * (1 << attempt.min(3))
+}
+
 /// How many times a compare-and-set write is retried after a `conflict`.
 const DOC_RETRIES: usize = 5;
 
@@ -435,18 +441,55 @@ impl Window {
                 None => command.env_remove(key),
             };
         }
-        let child = command.spawn().map_err(|error| {
+        let mut child = command.spawn().map_err(|error| {
             Error::Window(format!(
                 "cannot start `{}`: {error} (is Herdr desktop installed, and `herdr-app` on PATH?)",
                 self.binary.display()
             ))
         })?;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(child.wait_with_output());
-        });
+        // The child is kept, so a window that stops answering is killed and
+        // reaped at the deadline instead of piling up one process and thread
+        // per attempted call.
+        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+                }
+                let _ = sender.send(bytes);
+            });
+            receiver
+        };
+        let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+        let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+        let deadline = std::time::Instant::now() + self.timeout;
+        let outcome: std::result::Result<std::io::Result<std::process::Output>, ()> = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let grace = Duration::from_millis(500);
+                    break Ok(Ok(std::process::Output {
+                        status,
+                        stdout: out.recv_timeout(grace).unwrap_or_default(),
+                        stderr: err.recv_timeout(grace).unwrap_or_default(),
+                    }));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(Err(error));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let method = format!("{} {}", self.binary.display(), argv.join(" "));
-        match receiver.recv_timeout(self.timeout) {
+        match outcome {
             Ok(Ok(output)) if output.status.success() => {
                 Ok(String::from_utf8_lossy(&output.stdout).into_owned())
             }
@@ -528,7 +571,7 @@ struct Inner {
     /// What the host can do, decided once at construction.
     capabilities: Capabilities,
     /// The fold's published states; `subscribe` waits on it.
-    changes: Mutex<watch::Receiver<State>>,
+    changes: Mutex<watch::Receiver<Arc<State>>>,
     /// What `subscribe` has already reported, so it reports each change once.
     seen: Mutex<Seen>,
     /// The `herdr-app` document's value as last read, for the pane ids the
@@ -953,6 +996,7 @@ impl HcHost {
             return;
         }
         let started = std::time::Instant::now();
+        let mut attempt = 0u32;
         loop {
             if self
                 .inner
@@ -966,7 +1010,8 @@ impl HcHost {
                 tracing::debug!(label, title, "the window never showed the spawned tab");
                 return;
             }
-            std::thread::sleep(PLACE_POLL);
+            std::thread::sleep(place_wait(attempt));
+            attempt += 1;
         }
     }
 
@@ -1211,6 +1256,7 @@ impl Host for HcHost {
         }
         // The window draws a placed terminal a moment after it starts.
         let started = std::time::Instant::now();
+        let mut attempt = 0u32;
         let target = loop {
             self.refresh_layout()?;
             if let Some(target) = self.pane_of(pane.as_str()) {
@@ -1219,7 +1265,8 @@ impl Host for HcHost {
             if started.elapsed() >= PLACE_TIMEOUT {
                 return Err(MuxError::not_found("pane", pane.as_str()));
             }
-            std::thread::sleep(PLACE_POLL);
+            std::thread::sleep(place_wait(attempt));
+            attempt += 1;
         };
         let props = json!({"space": chat_space, "terminal": pane.as_str()}).to_string();
         let made = self.window_call(
@@ -1380,6 +1427,14 @@ impl Host for HcHost {
     /// Every headless agent, from the core's own fold by label.
     fn list_agents(&self) -> Result<Vec<LiveAgent>> {
         let state = self.inner.client.state();
+        // No snapshot yet (or the link died and the fold was forgotten): that
+        // is "could not tell", never "there are no agents".
+        if state.seq == 0 {
+            return Err(MuxError::command(
+                "list agents",
+                "herdr-core has not sent its terminals yet",
+            ));
+        }
         Ok(state
             .terminals()
             .filter(|terminal| agent_label(terminal, TASK_SPACE_LABEL).is_some())
@@ -1455,6 +1510,7 @@ impl Host for HcHost {
         // The window's layout is written after the pane exists, so the new
         // pane's terminal is read back rather than guessed.
         let started = std::time::Instant::now();
+        let mut attempt = 0u32;
         loop {
             self.refresh_layout()?;
             if let Some(address) = terminal_of_pane(&self.layout(), &made) {
@@ -1463,7 +1519,8 @@ impl Host for HcHost {
             if started.elapsed() >= PLACE_TIMEOUT {
                 return Ok(PaneId::new(made));
             }
-            std::thread::sleep(PLACE_POLL);
+            std::thread::sleep(place_wait(attempt));
+            attempt += 1;
         }
     }
 
@@ -1663,7 +1720,7 @@ impl Host for HcHost {
             }
             changes.borrow_and_update().clone()
         };
-        self.diff(seen_at_call)
+        self.diff(&seen_at_call)
     }
 
     /// Store `body` as the document `shprd.<space>.<name>`, and answer its name.
@@ -1707,13 +1764,24 @@ impl Host for HcHost {
 
 /// What changed between the last report and `now`.
 impl HcHost {
-    fn diff(&self, now: State) -> Result<Vec<MuxEvent>> {
+    fn diff(&self, now: &State) -> Result<Vec<MuxEvent>> {
         let mut seen = self
             .inner
             .seen
             .lock()
             .map_err(|_| MuxError::command("reading the event fold", "it is poisoned"))?;
+        Ok(diff_seen(&mut seen, now))
+    }
+}
+
+/// What changed between `seen` (the last report) and `now`, with `seen` moved on.
+fn diff_seen(seen: &mut Seen, now: &State) -> Vec<MuxEvent> {
+    {
         let mut events = Vec::new();
+        // A lost connection empties the fold until a fresh subscription answers
+        // (`Fold::reset`): that is no news about any terminal, so nothing is
+        // reported exited until the core says what is there again.
+        let reset = now.seq == 0 && now.terminals.is_empty();
         for terminal in now.terminals() {
             let address = terminal.bare_address().to_string();
             let state = reported_state(terminal);
@@ -1734,7 +1802,7 @@ impl HcHost {
         let gone: Vec<String> = seen
             .terminals
             .keys()
-            .filter(|address| now.terminal(address).is_none())
+            .filter(|address| !reset && now.terminal(address).is_none())
             .cloned()
             .collect();
         for address in gone {
@@ -1754,7 +1822,7 @@ impl HcHost {
         let closed: Vec<String> = seen
             .spaces
             .iter()
-            .filter(|id| !now.spaces.iter().any(|space| &space.id == *id))
+            .filter(|id| !reset && !now.spaces.iter().any(|space| &space.id == *id))
             .cloned()
             .collect();
         for id in closed {
@@ -1764,7 +1832,7 @@ impl HcHost {
                 created: false,
             });
         }
-        Ok(events)
+        events
     }
 }
 
@@ -1831,6 +1899,10 @@ fn launch_argv(argv: &[String], env: &[(String, Option<String>)]) -> Launch {
 /// model — reading it as `done` would make a spawn's check believe the program
 /// had exited — so it is the trait's `unknown`, the conservative answer.
 fn reported_state(terminal: &Terminal) -> AgentState {
+    // A finished terminal is done whatever word it last reported.
+    if !terminal.is_live() {
+        return AgentState::Done;
+    }
     match &terminal.status {
         Some(status) => match status.state.get() {
             model::AgentState::Idle => AgentState::Idle,
@@ -1839,7 +1911,6 @@ fn reported_state(terminal: &Terminal) -> AgentState {
             model::AgentState::Done => AgentState::Done,
             model::AgentState::Error | model::AgentState::Other(_) => AgentState::Unknown,
         },
-        None if !terminal.is_live() => AgentState::Done,
         None => AgentState::Unknown,
     }
 }
@@ -2107,6 +2178,45 @@ mod tests {
     use crate::model::Terminal;
     use crate::placement::spaces_from_document;
     use serde_json::{Value, json};
+
+    #[test]
+    fn a_lost_connection_reports_no_terminal_exited() {
+        use super::{Seen, diff_seen};
+        use crate::events::State;
+        use shprd_mux::MuxEvent;
+        let terminal: Terminal = serde_json::from_value(json!({
+            "id": "t1", "address": "t1", "state": "running"
+        }))
+        .unwrap();
+        let mut live = State {
+            seq: 4,
+            ..State::default()
+        };
+        live.terminals.insert("t1".into(), terminal);
+        let mut seen = Seen::default();
+        let _ = diff_seen(&mut seen, &live);
+        // The fold after `Fold::reset`: empty, sequence 0, documents pending.
+        let reset = State::default();
+        let events = diff_seen(&mut seen, &reset);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, MuxEvent::PaneExited { .. })),
+            "{events:?}"
+        );
+        // Once the core answers again without the terminal, it is gone.
+        let after = State {
+            seq: 5,
+            ..State::default()
+        };
+        let events = diff_seen(&mut seen, &after);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, MuxEvent::PaneExited { .. })),
+            "{events:?}"
+        );
+    }
 
     #[test]
     fn a_mark_lives_in_a_core_document_not_on_a_terminal() {

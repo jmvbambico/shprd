@@ -65,6 +65,7 @@ pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 /// Runs one advance pass.
 pub fn tick_verb(ctx: &Ctx, args: &TickArgs, home: Option<&Path>) -> Result<(), CliError> {
     let home = resolve_home(home)?;
+    crate::cmd::drive_guard::check(ctx, &home, "tick")?;
     let config = load_config(ctx, &home)?;
     let worker = worker(ctx, &home, config)?;
     let report = worker
@@ -122,8 +123,30 @@ pub(crate) fn worker_with_hub(
         }
         crate::cmd::spawn::idle_tasks(&*idle_host, &idle_home, state)
     });
-    let facts: std::sync::Arc<dyn shprd_server::FactsSource> =
-        std::sync::Arc::new(shprd_server::LiveFacts::new(forge.clone(), live).with_idle(idle));
+    let blocked_repo = repo.display().to_string();
+    let blocked_home = home.to_path_buf();
+    let blocked_host = std::sync::Arc::clone(&host);
+    let blocked: shprd_server::StatesFn = std::sync::Arc::new(move |state| {
+        if record_only() || Path::new(&blocked_repo).file_name().is_none() {
+            return Default::default();
+        }
+        crate::cmd::spawn::odd_states(&*blocked_host, &blocked_home, state)
+    });
+    let checked_repo = repo.display().to_string();
+    let checked_home = home.to_path_buf();
+    let checked_host = std::sync::Arc::clone(&host);
+    let checked: shprd_server::CheckedLiveFn = std::sync::Arc::new(move |state| {
+        if record_only() || Path::new(&checked_repo).file_name().is_none() {
+            return Some(Default::default());
+        }
+        crate::cmd::spawn::live_tasks_checked(&*checked_host, &checked_home, state)
+    });
+    let facts: std::sync::Arc<dyn shprd_server::FactsSource> = std::sync::Arc::new(
+        shprd_server::LiveFacts::new(forge.clone(), live)
+            .with_idle(idle)
+            .with_blocked(blocked)
+            .with_checked(checked),
+    );
     let spawn_home = home.to_path_buf();
     let spawn_actor = actor.clone();
     let start: Starter = std::sync::Arc::new(move |repo: &Path, task: &str| {
@@ -185,14 +208,12 @@ pub(crate) fn worker_with_hub(
     let fallback: Option<shprd_server::FallbackSourceArc> = if record_only() {
         None
     } else {
-        ctx.state()
-            .ok()
-            .and_then(|state| state.run.map(|run| run.run_id))
-            .map(|run| {
-                std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(
-                    &repo, home, &run,
-                )) as shprd_server::FallbackSourceArc
-            })
+        // The run is read on each call, not now, so a run that starts after the
+        // service does gets its own ladder and briefs directory.
+        Some(
+            std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(&repo, home))
+                as shprd_server::FallbackSourceArc,
+        )
     };
     // The news' delivery: the coordinator's pane, through the host adapter. A
     // record-only pass has no tabs to type into, so it is not wired there.
@@ -245,8 +266,8 @@ pub(crate) fn worker_with_hub(
 fn start_once(ctx: &Ctx, home: &Path, repo: &Path, task: &str) -> Result<String, String> {
     let name = crate::cmd::spawn::repo_name(repo).map_err(|err| err.to_string())?;
     let (run, _) = run_and_briefs(repo, home)?;
-    let _lock =
-        crate::cmd::run_lock::lock_start(home, &name, &run).map_err(|err| err.to_string())?;
+    let lock = crate::cmd::run_lock::lock_start_in(home, repo, &name, &run)
+        .map_err(|err| err.to_string())?;
     let fresh = ctx.state().map_err(|err| err.to_string())?;
     if let Some(found) = fresh.tasks.get(task)
         && !found.attempts.is_empty()
@@ -257,7 +278,7 @@ fn start_once(ctx: &Ctx, home: &Path, repo: &Path, task: &str) -> Result<String,
     {
         return Ok(format!("{task} was already started by another pass"));
     }
-    crate::cmd::agent::start_for_tick(ctx, home, task)
+    crate::cmd::agent::start_for_tick(ctx, home, task, &lock)
 }
 
 /// The run id and the briefs directory of `repo`, as a tab-closing closure needs
@@ -274,7 +295,9 @@ fn run_and_briefs(repo: &Path, home: &Path) -> Result<(String, PathBuf), String>
         .ok()
         .and_then(|state| state.run.map(|run| run.run_id))
         .ok_or_else(|| String::from("the run has not started"))?;
-    Ok((run, home.join(".shprd").join("briefs")))
+    // Keyed on the repository as well as the run: one service serves several.
+    let layout = crate::ctx::resolve_layout(Some(home), repo).map_err(|err| err.to_string())?;
+    Ok((run, layout.briefs_dir()))
 }
 
 /// How long a change must hold before the coordinator is told, ms.

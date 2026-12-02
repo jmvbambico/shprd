@@ -51,7 +51,10 @@ describe("passItem", () => {
   it("is a toast only when the last pass failed, filed under that pass", () => {
     expect(passItem(snapshot([]))).toBeNull();
     const failed = snapshot([], { last_tick: { at_ms: 99, steps: 2, failed: [{ task: "T1", step: "spawn", error: "no slot" }, { task: "", step: "x", error: "y" }] } });
-    expect(passItem(failed)).toMatchObject({ id: "tick:99", level: "error", body: "spawn on T1: no slot (+1)" });
+    expect(passItem(failed)).toMatchObject({ id: "tick:spawn:T1:no slot", level: "error", body: "spawn on T1: no slot (+1)" });
+    // The same failure on the next pass is the same toast; a new one is a new toast.
+    const later = snapshot([], { last_tick: { at_ms: 3099, steps: 2, failed: failed.last_tick?.failed ?? [] } });
+    expect(passItem(later)?.id).toBe(passItem(failed)?.id);
     expect(fromSnapshot([], failed)).toHaveLength(1);
   });
 });
@@ -91,5 +94,15 @@ describe("visible", () => {
 
   it("cuts a body at 140 characters", () => {
     expect(clip("x".repeat(300)).length).toBe(140);
+  });
+});
+
+describe("who a need toast is for", () => {
+  it("tells no one about a coordinator-settled card or a run-wide one", () => {
+    const state = snapshot([
+      task("T9", "needs_you", { derived: { status: "needs_you", for_you: false, reason: "ops" } }),
+    ]);
+    expect(newsItems([{ seq: 1, at_ms: 1, kind: "escalated", task: "T9" }], state)).toEqual([]);
+    expect(newsItems([{ seq: 2, at_ms: 1, kind: "escalated" }], state)).toEqual([]);
   });
 });

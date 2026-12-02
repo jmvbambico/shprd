@@ -34,7 +34,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, knownAgents, openOverlay, props, shared, theme } from "herdr";
 
-import { ServiceError, attach, downNotice, reason, singleFlight } from "./lib/client.js";
+import { ServiceError, UNCHANGED, attach, downNotice, reason, singleFlight } from "./lib/client.js";
 import {
   CHANGED_HERE,
   MENU_W,
@@ -49,7 +49,7 @@ import {
   restartNotice,
   roleSelection,
   selectionLabel,
-  selectionWrites,
+  roleWrites,
   cleanTitle,
   needsCoordinatorRestart,
   sessionRows,
@@ -66,6 +66,8 @@ import {
   withLine,
   workerLines,
   tunnelView,
+  passwordRequest,
+  passwordWord,
   maskLink,
   LEVEL,
   PAGES,
@@ -85,6 +87,7 @@ import {
   stepped,
   withRole,
   withoutRole,
+  removeRoleWrites,
   workflowRows,
 } from "./lib/settings.js";
 import {
@@ -115,6 +118,11 @@ import { H, RADIUS, SPACE, TEXT, tone } from "./lib/tokens.js";
 const BTN_W = 124;
 const GUTTER_W = 22;
 const X_SLOT = 24;
+/** Narrow-window layout: the page list's width and its floor, the page's floor, and the least a row's words get before the control wraps under them. */
+const NAV_W = 190;
+const NAV_MIN_W = 56;
+const PAGE_MIN_W = 280;
+const TEXT_MIN_W = 160;
 const LINE_W = GUTTER_W + BTN_W + X_SLOT;
 
 /** How often the window re-reads the service, so another window's write shows. */
@@ -151,6 +159,7 @@ export default class Settings extends View {
     this.scope = scopeOf(p.scope).id;
     this.settings = null;
     this.roster = null;
+    this.live = null;
     this.restarting = null;
     this.prompts = null;
     this.failure = null;
@@ -189,6 +198,7 @@ export default class Settings extends View {
     this.refusal = null;
     /** What the last write or reset did, in words. */
     this.saved = null;
+    this.writes = 0;
     this.savedAt = 0;
     /** The prompt the editor is showing, and its retained text. */
     this.prompt = null;
@@ -197,6 +207,8 @@ export default class Settings extends View {
     this.editorSaved = "";
     this.editorGen = 0;
     this.promptWrite = null;
+    this.promptReset = null;
+    this.confirmClose = false;
     this.promptSavedAt = 0;
     /** Whether the last leave could not store the words, so `Esc` may close instead. */
     this.promptSaveFailed = false;
@@ -210,6 +222,16 @@ export default class Settings extends View {
     this.promptRetry = false;
     /** The Remote page's reads: `{ data }`, `{ unavailable }` or `{ error }`, each. */
     this.tunnelRead = null;
+    this.passwordRead = null;
+    this.passwordSaid = null;
+    // The Login password row's masked boxes are made here: a state cannot be made while drawing.
+    this.pwBoxes = new Map();
+    // No placeholder: each box's label sits above it, so the words are not said twice.
+    for (const name of ["unlock", "current", "next", "again"]) {
+      const state = InputState.new({ value: "", placeholder: "" });
+      state.set_masked?.(true);
+      this.pwBoxes.set(name, state);
+    }
     this.sessionRead = null;
     /** The provider picked for a start, and whether the link is showing. */
     this.provider = null;
@@ -233,6 +255,9 @@ export default class Settings extends View {
     // renews it, and `close()` (the app's, below) forgets it.
     this.window_ = props()?.overlay ?? null;
     settingsWindowOpened(this.window_, this.page);
+    // Opened from a refused Accept: once the password's state is read, the cursor waits
+    // in the Login password row's first box (`readRemote`).
+    this.focusPassword = p.focus === "password";
     this.refresh();
     this.schedule();
     // No `nextCommand()` loop: a window has no key of its own. Shepherdr's settings
@@ -275,7 +300,16 @@ export default class Settings extends View {
       }
       if (next.restarted) this.forget();
       this.client = next.client;
-      this.settings = await this.client.call("GET", "/api/settings", { strict: true });
+      const wrote = this.writes;
+      const read = await this.client.call("GET", "/api/settings", { strict: true });
+      // A read that was sent before a write and answered after it is older than
+      // the document the write returned: it is dropped, and read again.
+      if (this.settings !== null && (this.writes !== wrote || this.writing !== null)) {
+        queueMicrotask(() => this.refresh());
+        cx.notify();
+        return;
+      }
+      this.settings = read;
       // The service answered, so the window is not down. The roles are drawn
       // before the roster is asked: its pickers fill in when the programs
       // answer, and a page that waited on four model listings to show a table it
@@ -289,10 +323,20 @@ export default class Settings extends View {
       // The roster and the template list are each the window's to do without: a
       // listing that timed out leaves the pickers' menus empty and the page
       // drawn, never the whole window blank.
-      const roster = await this.client.roster().catch(() => null);
-      if (roster) this.roster = roster;
-      const live = await this.client.state().catch(() => null);
-      this.coordRunning = coordinatorRunning(live);
+      //
+      // The roster once per service (a restart forgets it) and again when a model menu
+      // opens: each read may start every program's own model listing at the service,
+      // and a window that asked on every beat started them every ten seconds (D45).
+      if (this.roster === null || this.rosterDue) {
+        this.rosterDue = false;
+        const roster = await this.client.roster().catch(() => null);
+        if (roster) this.roster = roster;
+      }
+      // One boolean from the board (is the coordinator running): a conditional read, so
+      // a board that did not move costs a 304 and no body (D45, D17).
+      const live = await this.client.state(this.live?.version ?? null).catch(() => null);
+      if (live && live !== UNCHANGED) this.live = live;
+      this.coordRunning = coordinatorRunning(this.live ?? null);
       await this.readIcons();
       const prompts = await this.client.prompts().catch(() => null);
       if (prompts) this.prompts = prompts;
@@ -329,6 +373,7 @@ export default class Settings extends View {
   forget() {
     this.settings = null;
     this.roster = null;
+    this.live = null;
     this.prompts = null;
     this.refusal = null;
     // A prompt's words are the person's until they are stored. A restarted service is
@@ -393,14 +438,19 @@ export default class Settings extends View {
    * write of a batch the rest of that batch is dropped, so a role is never left
    * half switched and shown as saved.
    */
-  applyBatch(writes) {
+  applyBatch(writes, scope = this.scope) {
     this.batchId += 1;
     const batch = this.batchId;
-    const repo = forRepo(this.scope);
     for (const write of writes) {
+      // A write may name its own layer (removing a role clears both); the rest go
+      // to the scope the person chose when they chose it, not when it is sent.
+      const repo = write.for_repo === undefined ? forRepo(scope) : write.for_repo;
       // What this scope's layer held before, so a refused later write can undo the earlier ones.
       const prior = priorInScope(this.settings, write.key, repo);
-      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior });
+      // The repository a repo-scope write was meant for: a switch of space must
+      // not carry it to another.
+      const dir = repo ? (this.client?.dir ?? null) : null;
+      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir });
     }
     return this.pump();
   }
@@ -438,9 +488,22 @@ export default class Settings extends View {
         this.cx.notify();
         return;
       }
+      if (next.for_repo && next.dir && this.client.dir && next.dir !== this.client.dir) {
+        // The window moved to another repository since this was typed: sending it
+        // would change that one's settings.
+        this.refusal = {
+          key: next.key,
+          text: "A change for another repository was not sent: the window moved to a different one.",
+        };
+        this.queue = this.queue.filter((write) => write.batch !== next.batch);
+        continue;
+      }
       try {
+        this.writes += 1;
         const reply = await this.client.putSetting(next.key, next.value, next.for_repo);
+        this.writes += 1;
         if (reply?.settings) this.settings = reply.settings;
+        this.notePut(next, reply);
         this.saved = outcomeOf(reply);
         this.savedAt = Date.now();
         if (needsCoordinatorRestart(next.key) && this.coordRunning) this.coordChanged = true;
@@ -451,11 +514,28 @@ export default class Settings extends View {
         this.markSaved(next.key, next.value);
         if (!next.undo) (this.batchDone[next.batch] ??= []).push(next);
       } catch (err) {
+        this.writes += 1;
+        if (err?.code === "no-answer") {
+          // No answer is not a refusal: the outcome is unknown and the service is
+          // probably restarting. Nothing is undone against a dead client; this
+          // write and the rest of its choice wait, and the next read that gets
+          // an answer sends them again.
+          this.queue.unshift(next);
+          this.client = null;
+          this.refusal = refused(next.key, err);
+          this.writing = null;
+          this.cx.notify();
+          return;
+        }
         // A refusal is the service's sentence, shown as it was sent: the person has
         // to read *why* ("they are both anthropic"), not a summary of it. The words
         // stay in the box, unsaved, and the person can try again.
         if (!next.undo) {
           this.refusal = refused(next.key, err);
+          // Those words are not sent again until they change: a refusal, a read
+          // and a rewrite would otherwise go round for ever.
+          const box = this.boxes.get(next.key);
+          if (box && typeof next.value === "string") box.refused = next.value;
         } else {
           // Putting a write back was refused too: say so, so the person knows the role
           // is still half switched and which key to look at.
@@ -486,6 +566,28 @@ export default class Settings extends View {
   }
 
   /**
+   * What an accepted write leaves behind besides "saved": a Reset puts the
+   * inherited words back in the box at once, and a write to every repository that this
+   * repository overrides says so, since nothing changes on screen.
+   */
+  notePut(write, reply) {
+    const row = (reply?.settings?.values ?? []).find((entry) => entry.key === write.key);
+    const box = this.boxes.get(write.key);
+    if (write.value === null && box && typeof row?.value === "string") {
+      box.wrote = undefined;
+      box.refused = undefined;
+      box.saved = row.value;
+      box.state.set_value?.(row.value);
+    }
+    if (!write.for_repo && write.value !== null && row?.source === "repo_entry") {
+      this.refusal = {
+        key: write.key,
+        text: `Saved for every repository, but this repo sets its own value, so nothing changes here. Switch “${LEVEL.label}” to “${scopeOf("repo").word}” to change it.`,
+      };
+    }
+  }
+
+  /**
    * Records that the words of one key are stored, on the box or the editor that
    * held them.
    *
@@ -496,6 +598,7 @@ export default class Settings extends View {
   markSaved(key, value) {
     const box = this.boxes.get(key);
     if (box && typeof value === "string") {
+      box.refused = undefined;
       box.saved = value;
       box.savedAt = Date.now();
       box.wrote = value;
@@ -532,6 +635,8 @@ export default class Settings extends View {
     const box = { state, saved: text, gen: 0, savedAt: 0, rows };
     state.on?.("change", (_event, cx) => {
       box.gen += 1;
+      // The words belong to the scope that was shown when they were typed.
+      box.scope ??= this.scope;
       const gen = box.gen;
       if (rows > 1) {
         cx.timer.after(NOTE_MS, (next) => {
@@ -623,6 +728,8 @@ export default class Settings extends View {
     // takes the stored form back when the write lands.
     const text = key.startsWith("roles.") && key.endsWith(".title") ? cleanTitle(typed) : typed;
     if (text === box.saved) return;
+    // The service refused these very words: they wait for a change.
+    if (text === box.refused) return;
     // A branch name git would refuse is refused here, in a sentence, before it is stored.
     const problem = boxProblem(key, text);
     if (problem !== null) {
@@ -633,7 +740,9 @@ export default class Settings extends View {
     // The debounce that called this is the one that saves: bump the counter so a
     // timer armed a moment later does not write the same words again.
     box.gen += 1;
-    await this.apply(key, text);
+    const scope = box.scope ?? this.scope;
+    box.scope = undefined;
+    await this.applyBatch([{ key, value: text }], scope);
     cx.notify();
     cx.timer.after(SAVED_MS, (next) => next.notify());
   }
@@ -686,6 +795,9 @@ export default class Settings extends View {
    */
   openModelMenu(at, key, current, opts = {}) {
     this.closePopup();
+    // The menu opens on the roster held; it is read again now for the next one (D45).
+    this.rosterDue = true;
+    this.refresh();
     const menus = menusOf(this.roster);
     const MENU_H = menuHeight(menus, { light: opts.light === true, none: opts.allowNone === true });
     const place = popupAt(at, MENU_W, MENU_H);
@@ -753,8 +865,7 @@ export default class Settings extends View {
     }
     if (kind === "role" && reply.field === "selection") {
       const before = roleSelection(this.settings, id);
-      const writes = selectionWrites(id, before, reply.value ?? before);
-      if (writes.length > 0) this.applyBatch(writes);
+      this.applySelection(id, before, reply.value ?? before);
       return;
     }
     // One of the worker's program lines was chosen: the whole list is written.
@@ -828,7 +939,7 @@ export default class Settings extends View {
 
   /** Takes a role the person made out of `roles.order`. */
   removeRole(role) {
-    return this.apply("roles.order", withoutRole(this.settings, role.id));
+    return this.applyBatch(removeRoleWrites(this.settings, role.id));
   }
 
   // -- remote ----------------------------------------------------------------
@@ -848,7 +959,15 @@ export default class Settings extends View {
         return err?.status === 404 ? { unavailable: true } : { error: reason(err) };
       }
     };
-    const [tunnel, sessions] = await Promise.all([one("/api/tunnels"), one("/api/sessions")]);
+    const [tunnel, sessions, password] = await Promise.all([one("/api/tunnels"), one("/api/sessions"), one("/api/password")]);
+    this.passwordRead = password;
+    if (this.focusPassword && password?.data) {
+      // Not set: the new password's box. Set but not entered on this machine: the
+      // Enter-it-once box. Already entered: nothing to type.
+      this.focusPassword = false;
+      const first = password.data.set !== true ? "next" : password.data.key !== true ? "unlock" : null;
+      if (first) this.pwBox(first)?.focus?.();
+    }
     this.tunnelRead = tunnel;
     this.sessionRead = sessions;
     this.cx.notify();
@@ -873,6 +992,46 @@ export default class Settings extends View {
     }
     this.remoteBusy = null;
     this.cx.notify();
+  }
+
+  /** One masked box of the Login password row (made in the constructor). The password is typed only in these. */
+  pwBox(name) {
+    return this.pwBoxes.get(name);
+  }
+
+  /**
+   * Sets, changes, clears or enters once (`unlock`) the login password; the service's
+   * own sentence is shown if it refuses. A set, a change or an entry has the service
+   * write the user key (`~/.config/shprd/user.key`), which the mods send with Accept
+   * and Override from then on, restarts included; a clear removes it.
+   */
+  async passwordCall(mode) {
+    if (!this.client || this.remoteBusy !== null) return;
+    const set = this.passwordRead?.data?.set === true;
+    const value = (name) => this.pwBox(name).value?.() ?? "";
+    const current = mode === "unlock" ? value("unlock") : value("current");
+    const asked = passwordRequest({ set, mode, current, next: value("next"), again: value("again") });
+    this.refusal = null;
+    this.passwordSaid = null;
+    if (asked.error) {
+      this.refusal = { key: "password", text: asked.error };
+      this.cx.notify();
+      return;
+    }
+    this.remoteBusy = "password";
+    this.cx.notify();
+    try {
+      await this.client.call("POST", asked.path, { body: asked.body });
+      for (const name of ["unlock", "current", "next", "again"]) this.pwBox(name).set_value?.("");
+      this.passwordSaid = mode === "clear" ? "Password cleared" : "Saved: Accept works in this desktop";
+    } catch (err) {
+      this.refusal =
+        mode === "unlock" && (err?.status === 401 || err?.code === "unauthorized")
+          ? { key: "password", text: "That password did not work." }
+          : refused("password", err);
+    }
+    this.remoteBusy = null;
+    await this.readRemote();
   }
 
   /** Ends one signed-in device's session. */
@@ -958,6 +1117,14 @@ export default class Settings extends View {
    */
   savePrompt(cx = this.cx) {
     if (this.promptWrite) return this.promptWrite;
+    if (this.promptReset) {
+      // A reset is under way: wait for its own answer, never spin on the flag.
+      this.promptWrite = this.promptReset.then(() => {
+        this.promptWrite = null;
+        return this.savePrompt(cx);
+      });
+      return this.promptWrite;
+    }
     if (this.writing !== null) {
       // A settings write is in flight: the editor's words go right after it.
       this.promptWrite = (this.inFlight ?? Promise.resolve())
@@ -1001,6 +1168,7 @@ export default class Settings extends View {
       const saved = await this.client.putPrompt(id, text);
       if (saved) this.prompt = saved;
       this.editorSaved = text;
+      this.promptSaveFailed = false;
       this.saved = { outcome: "stored", text: "Saved: your words are what an agent is told." };
       this.savedAt = Date.now();
       this.promptSavedAt = this.savedAt;
@@ -1045,8 +1213,12 @@ export default class Settings extends View {
     // close. (The save's own answer replaces the prompt it wrote, so the two are
     // compared by id and not by identity.)
     if (this.prompt?.id !== prompt.id) return;
+    // A refusal whose words are no longer unsaved (the box was put back to what is
+    // stored, or an undo ran behind the refused save) has nothing left to guard:
+    // it must not keep "‹ Prompts" stuck on the editor.
+    const unsaved = (this.editor?.value?.() ?? "") !== this.editorSaved;
     const refusedHere =
-      this.refusal !== null && String(this.refusal.key ?? "") === `prompts.${prompt.id}`;
+      unsaved && this.refusal !== null && String(this.refusal.key ?? "") === `prompts.${prompt.id}`;
     if (refusedHere) {
       // The words are still only in the box: the editor stays with the service's
       // reason over it, and the next `Esc` closes the window instead (see
@@ -1061,7 +1233,18 @@ export default class Settings extends View {
   }
 
   /** Puts the default words back over the open prompt. */
-  async resetPrompt() {
+  resetPrompt() {
+    if (this.promptReset) return this.promptReset;
+    this.promptReset = this.doResetPrompt()
+      .catch(() => {})
+      .finally(() => {
+        this.promptReset = null;
+      });
+    return this.promptReset;
+  }
+
+  /** The write behind [`resetPrompt`]. */
+  async doResetPrompt() {
     const prompt = this.prompt;
     if (!this.client || !prompt || this.writing !== null) return;
     const id = prompt.id;
@@ -1110,7 +1293,9 @@ export default class Settings extends View {
       // refused keeps the editor — with its reason — and leaves the next `Esc` to
       // close the window.
       if (this.promptSaveFailed) {
+        // The reason is already on screen: this press is the person's answer.
         this.promptSaveFailed = false;
+        this.confirmClose = true;
         return this.dismiss();
       }
       return this.leavePrompt();
@@ -1128,8 +1313,29 @@ export default class Settings extends View {
   async dismiss() {
     this.closePopup();
     await this.flush();
+    // Words the service did not take (it is down, or it refused them) are not
+    // closed over without a word: the first press says so, the next closes.
+    if (!this.confirmClose && this.unsaved()) {
+      this.confirmClose = true;
+      this.refusal = {
+        key: "",
+        text: "Some words are not saved yet. Press Esc again to close and lose them.",
+      };
+      this.cx.notify();
+      return;
+    }
     settingsWindowClosed(this.window_);
     closeOverlay(props()?.overlay);
+  }
+
+  /** Whether words typed here have not reached the service. */
+  unsaved() {
+    if (this.queue.length > 0) return true;
+    if (this.prompt !== null && (this.editor?.value?.() ?? this.editorSaved) !== this.editorSaved) return true;
+    for (const box of this.boxes.values()) {
+      if (box.saved !== null && (box.state.value?.() ?? "") !== box.saved) return true;
+    }
+    return false;
   }
 
   /**
@@ -1287,12 +1493,16 @@ export default class Settings extends View {
             ),
         )
         .child(icon(page.icon, 14, on ? t.foreground : t.muted))
-        .child(div().flex_1().min_w(0).truncate().child(page.title));
+        .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().child(page.title));
       return base;
     };
+    // A narrow window (Settings as a tab in a half-width pane) squeezes the page
+    // list first: it shrinks from 190 toward an icon rail, so the page keeps room.
     return v_flex()
-      .flex_none()
-      .w(190)
+      .flex_shrink_1()
+      .w(NAV_W)
+      .min_w(NAV_MIN_W)
+      .overflow_hidden()
       .h_full()
       .p(10)
       .gap(2)
@@ -1303,6 +1513,8 @@ export default class Settings extends View {
           .px(10)
           .pt(6)
           .pb(12)
+          .overflow_hidden()
+          .whitespace_nowrap()
           .text_size(TEXT.title)
           .font_semibold()
           .text_color(t.foreground)
@@ -1345,7 +1557,7 @@ export default class Settings extends View {
     if (this.settings === null) blocks.push(note(t, "Reading the settings…"));
     return v_flex()
       .flex_1()
-      .min_w(0)
+      .min_w(PAGE_MIN_W)
       .min_h(0)
       .overflow_y_scrollbar()
       .child(div().px(28).py(22).child(this.levelBar(t, colors)).children(blocks).children(this.pageBody(t, colors)));
@@ -1376,10 +1588,11 @@ export default class Settings extends View {
         .child(LEVEL.one);
     }
     const repository = this.settings?.repo ?? null;
-    const word = this.scope === "repo" ? "This repo" : "Everywhere";
+    // The words come from SCOPES, the same list a refusal names a scope from.
+    const word = scopeOf(this.scope).word;
     const options = [
-      { id: "you", label: "Everywhere", icon: "globe" },
-      { id: "repo", label: "This repo", hint: repository ?? undefined, icon: "branch" },
+      { id: "you", label: scopeOf("you").word, icon: "globe" },
+      { id: "repo", label: scopeOf("repo").word, hint: repository ?? undefined, icon: "branch" },
     ];
     const rec = this.rec("scope");
     return v_flex()
@@ -1437,12 +1650,13 @@ export default class Settings extends View {
       .child(
         h_flex()
           .w_full()
+          .flex_wrap()
           .gap(12)
           .items_center()
           .child(
             v_flex()
               .flex_1()
-              .min_w(0)
+              .min_w(TEXT_MIN_W)
               .gap(3)
               .child(
                 h_flex()
@@ -1687,12 +1901,13 @@ export default class Settings extends View {
       .child(
         h_flex()
           .w_full()
+          .flex_wrap()
           .gap(12)
           .items_center()
           .child(
             v_flex()
               .flex_1()
-              .min_w(0)
+              .min_w(TEXT_MIN_W)
               .gap(3)
               .child(
                 h_flex()
@@ -1779,7 +1994,18 @@ export default class Settings extends View {
   useOtherCli(role, program) {
     const before = roleSelection(this.settings, role.id);
     const after = { agent: program, model: null, effort: null, fast: false, perm: null };
-    this.applyBatch(selectionWrites(role.id, before, after));
+    this.applySelection(role.id, before, after);
+  }
+
+  /** One role choice in the shown scope; a pair this scope cannot hold is said, not stored. */
+  applySelection(roleId, before, after) {
+    const { writes, blocked } = roleWrites(this.settings, roleId, before, after, forRepo(this.scope));
+    if (blocked) {
+      this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
+      this.cx.notify();
+      return;
+    }
+    if (writes.length > 0) this.applyBatch(writes);
   }
 
   /** The one row that makes a new role. */
@@ -1943,6 +2169,7 @@ export default class Settings extends View {
     return [
       this.title(t, "Remote"),
       this.tunnelSection(t, colors),
+      this.passwordSection(t, colors),
       this.sessionsSection(t, colors),
       div()
         .id("remote-note")
@@ -2049,6 +2276,99 @@ export default class Settings extends View {
     return v_flex().w_full().children(blocks);
   }
 
+  /**
+   * The Login password: the one password the web app signs in with, and the one
+   * that lets Accept and Override through in this desktop. Typed only here, in
+   * masked boxes: the new one twice to set, once to enter it on a machine that has
+   * no user key yet, the current one to change or clear. The Accept popup never
+   * asks for it.
+   */
+  passwordSection(t, colors) {
+    const read = this.passwordRead ?? null;
+    const missing = this.remoteNote(t, colors, read, "the login password");
+    const blocks = [this.heading(t, "Login password")];
+    if (missing) return v_flex().w_full().children([...blocks, missing]);
+    const set = read.data.set === true;
+    // Set, but the user key is not written here (another machine set it, or it was removed).
+    const enter = set && read.data.key !== true;
+    const busy = this.remoteBusy !== null;
+    const box = (name, label) =>
+      v_flex()
+        .gap(3)
+        .child(div().text_size(TEXT.label).text_color(t.dim).child(label))
+        .child(
+          Input.new(this.pwBox(name))
+            .w_full()
+            .h(28)
+            .px(8)
+            .rounded(RADIUS.control)
+            .border_1()
+            .border_color(t.input)
+            .bg(t.background)
+            .text_size(TEXT.body)
+            .text_color(t.foreground),
+        );
+    const said = () =>
+      div()
+        .text_size(TEXT.label)
+        .text_color(this.refusal?.key === "password" ? colors.red : t.dim)
+        .child(this.refusal?.key === "password" ? this.refusal.text : (this.passwordSaid ?? ""));
+    if (enter) {
+      blocks.push(
+        this.row(t, {
+          title: "Enter it once",
+          about: "Type it once here and Accept and Override go straight through in this desktop from then on, restarts included.",
+          status: passwordWord(read),
+          below: v_flex()
+            .gap(8)
+            .child(box("unlock", "Login password"))
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  button(t, "password-unlock", this.remoteBusy === "password" ? "Checking…" : "Enter", {
+                    disabled: busy,
+                    onClick: () => this.passwordCall("unlock"),
+                  }),
+                )
+                .child(said()),
+            ),
+        }),
+      );
+    }
+    blocks.push(
+      this.row(t, {
+        title: set ? "Change or clear" : "Set one",
+        about: set
+          ? "The web app signs in with it too. Type the current one to change or clear it."
+          : "Accept and Override in this desktop need it, and the web app signs in with it. Set it once; it is kept.",
+        status: enter ? null : passwordWord(read),
+        below: v_flex()
+          .gap(8)
+          .when(set, (el) => el.child(box("current", "Current password")))
+          .child(box("next", "New password"))
+          .child(box("again", "Type it again"))
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(
+                button(t, "password-save", this.remoteBusy === "password" ? "Saving…" : set ? "Change" : "Set", {
+                  disabled: busy,
+                  onClick: () => this.passwordCall("set"),
+                }),
+              )
+              .when(set, (el) =>
+                el.child(button(t, "password-clear", "Clear", { disabled: busy, onClick: () => this.passwordCall("clear") })),
+              )
+              .when(!enter, (el) => el.child(said())),
+          ),
+      }),
+    );
+    return v_flex().w_full().children(blocks);
+  }
+
   /** The devices signed in: a row each with Sign out, an empty state, and Log out all. */
   sessionsSection(t, colors) {
     const read = this.sessionRead;
@@ -2098,7 +2418,7 @@ export default class Settings extends View {
     if (this.prompt !== null) return [this.promptEditor(t, colors)];
     const rows = promptRows(this.prompts);
     if (rows.length === 0) {
-      return [this.title(t, "Prompts"), note(t, "No prompts yet.")];
+      return [this.title(t, "Prompts"), note(t, this.prompts === null ? "Loading prompts…" : "No prompts yet.")];
     }
     return [
       this.title(t, "Prompts"),

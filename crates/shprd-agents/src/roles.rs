@@ -357,6 +357,17 @@ fn check_role(role: &ResolvedRole, table: &Table, problems: &mut Problems) {
     // A reviewer's fallback is one program (or `program/model`) as a picker
     // names it; a worker's old list is read as lines above.
     for fallback in &role.fallback.value {
+        // A `program/model` fallback is checked whole, as a pick is: a model
+        // the program cannot take fails here, not when the fallback is needed.
+        if fallback.contains('/')
+            && let Err(error) = AgentRef::parse(fallback, &table.specs)
+        {
+            problems.push(format!(
+                "role `{}` falls back to `{fallback}`: {error}",
+                role.id
+            ));
+            continue;
+        }
         let fallback = fallback.split('/').next().unwrap_or(fallback);
         if !table.specs.iter().any(|spec| spec.id == *fallback) {
             problems.push(format!(
@@ -434,6 +445,20 @@ fn check_perm(role: &ResolvedRole, spec: &HarnessSpec, problems: &mut Problems) 
             }
         ));
         return;
+    }
+    // A reviewer in a read-only mode has no tool that writes `findings.json`:
+    // its verdict reaches the engine through the program's session record, so a
+    // program with no readable record cannot hand one in from that mode.
+    if role.may_review()
+        && spec.permissions.readonly.as_deref() == Some(perm.value.as_str())
+        && spec.transcript.format.is_none()
+    {
+        problems.push(format!(
+            "role `{}` reviews, so it cannot run in `{}`: in that mode `{}` cannot write its \
+             findings and shprd cannot read them from its session record, so no verdict would \
+             ever arrive; pick another access mode",
+            role.id, perm.value, spec.id
+        ));
     }
     // A role that reviews never runs with full access: the engine starts it in
     // the read-only mode, and a person who set something stronger by hand is

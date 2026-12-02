@@ -332,21 +332,44 @@ pub fn restore(
 /// needed and an archive written by any version of shprd is found. A ref whose
 /// suffix is not an attempt number is not one of ours and is skipped.
 fn newest_attempt_sha(git: &Git, run: &str, task: &str) -> Result<Option<String>, ArchiveError> {
+    match newest_attempt_ref_in(git, run, task)? {
+        Some(ref_name) => ref_sha(git, &ref_name),
+        None => Ok(None),
+    }
+}
+
+/// The name of the newest attempt archive ref of `task`, if it has one.
+///
+/// "Newest" is the highest attempt number, and within one attempt the highest
+/// `-<m>` suffix [`free_attempt_ref`] added when the plain name held another
+/// commit: `...-a2-2` is newer than `...-a2`.
+pub fn newest_attempt_ref(
+    repo: &Path,
+    run: &str,
+    task: &str,
+) -> Result<Option<String>, ArchiveError> {
+    check_id("run", run)?;
+    check_id("task", task)?;
+    newest_attempt_ref_in(&Git::new(repo), run, task)
+}
+
+fn newest_attempt_ref_in(git: &Git, run: &str, task: &str) -> Result<Option<String>, ArchiveError> {
     let prefix = format!("{}-a", archive_ref_name(run, task));
     // A glob, because `for-each-ref` matches a plain pattern only up to a slash.
     let listed = git.run(&["for-each-ref", "--format=%(refname)", &format!("{prefix}*")])?;
-    let newest = listed
+    Ok(listed
         .lines()
         .map(str::trim)
         .filter_map(|name| {
-            let attempt = name.strip_prefix(&prefix)?.parse::<u32>().ok()?;
-            Some((attempt, name))
+            let suffix = name.strip_prefix(&prefix)?;
+            let (attempt, copy) = match suffix.split_once('-') {
+                Some((attempt, copy)) => (attempt.parse::<u32>().ok()?, copy.parse::<u32>().ok()?),
+                None => (suffix.parse::<u32>().ok()?, 1),
+            };
+            Some(((attempt, copy), name.to_string()))
         })
-        .max_by_key(|(attempt, _)| *attempt);
-    match newest {
-        Some((_, ref_name)) => ref_sha(git, ref_name),
-        None => Ok(None),
-    }
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, name)| name))
 }
 
 /// Copies the folder `dir` to `out`, so the original can be deleted after.

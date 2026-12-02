@@ -123,6 +123,12 @@ impl Fixture {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    /// The folder this repository's review packets live under, keyed as the
+    /// binary keys it.
+    fn packets(&self) -> PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.root).reviews_root()
+    }
+
     /// The scripted forge's file.
     fn forge_script(&self) -> PathBuf {
         self.home.join("forge.json")
@@ -273,6 +279,9 @@ impl Fixture {
 
     /// [`review_requested`] for one named attempt.
     fn review_requested_attempt(&self, id: &str, attempt: u32, reviewer: &str) {
+        // The verb records the commit its diff ended at: the branch's tip.
+        let (worktree, _branch) = self.attempt_of(id);
+        let head = self.git_in(&worktree, &["rev-parse", "HEAD"]);
         let path = self.root.join(".shprd").join("events.jsonl");
         let text = std::fs::read_to_string(&path).expect("read the log");
         let seq = text.lines().count() as u64 + 1;
@@ -286,6 +295,7 @@ impl Fixture {
                 reviewer: reviewer.to_string(),
                 degraded: false,
                 note: None,
+                head: Some(head),
             },
         };
         let line = serde_json::to_string(&event).expect("serialize the request");
@@ -317,12 +327,7 @@ impl Fixture {
             &format!("task-{id}.txt"),
         ]);
         self.review_requested(id, "c1");
-        let packet = self
-            .home
-            .join(".shprd")
-            .join("reviews")
-            .join("r1")
-            .join(format!("{id}-a1"));
+        let packet = self.packets().join("r1").join(format!("{id}-a1"));
         std::fs::create_dir_all(&packet).expect("mkdir the packet");
         std::fs::write(packet.join("findings.json"), "[]").expect("write the findings");
         self.ok(&[
@@ -381,12 +386,7 @@ impl Fixture {
             &head,
         ]);
         self.review_requested_attempt(id, attempt, "c1");
-        let packet = self
-            .home
-            .join(".shprd")
-            .join("reviews")
-            .join("r1")
-            .join(format!("{id}-a{attempt}"));
+        let packet = self.packets().join("r1").join(format!("{id}-a{attempt}"));
         std::fs::create_dir_all(&packet).expect("mkdir the packet");
         std::fs::write(packet.join("findings.json"), findings).expect("write the findings");
         self.ok(&[

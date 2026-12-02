@@ -449,6 +449,11 @@ fn write_hook_script(paths: &AskHookPaths<'_>, program: &str) -> Result<(), AskH
 
 /// Codex reads hooks only when its config says so; make the worktree's own copy
 /// say it, and nothing outside the worktree.
+///
+/// The file is edited as a TOML document and the key is set at its root: a
+/// bare `hooks = true` appended after a table such as `[mcp_servers.x]` would
+/// belong to that table and leave hooks off, and a `hooks = true` inside a
+/// table is not the root key either. Comments and layout are kept.
 fn enable_codex_hooks(worktree: &Path) -> Result<bool, AskHookError> {
     let path = worktree.join(".codex").join("config.toml");
     let text = match fs::read_to_string(&path) {
@@ -456,19 +461,20 @@ fn enable_codex_hooks(worktree: &Path) -> Result<bool, AskHookError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
         Err(source) => return Err(AskHookError::Read { path, source }),
     };
-    let enabled = text.lines().any(|line| {
-        let line = line.trim();
-        line == "hooks = true" || line == "hooks=true"
-    });
-    if enabled {
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|err| AskHookError::Invalid {
+            path: path.clone(),
+            format: "codex_hooks",
+            reason: err.to_string(),
+        })?;
+    if doc.get("hooks").and_then(toml_edit::Item::as_bool) == Some(true) {
         return Ok(false);
     }
-    let mut next = text;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
-    }
-    next.push_str("hooks = true\n");
-    write_atomic(&path, next.as_bytes())?;
+    // A root key is written before the first table header by `toml_edit`,
+    // which is where TOML reads root keys from.
+    doc.insert("hooks", toml_edit::value(true));
+    write_atomic(&path, doc.to_string().as_bytes())?;
     Ok(true)
 }
 
@@ -874,6 +880,44 @@ mod tests {
         let text = std::fs::read_to_string(&config).expect("read");
         assert!(text.contains("model = \"gpt-6\""), "{text}");
         assert!(text.contains("hooks = true"), "{text}");
+    }
+
+    #[test]
+    fn codex_hooks_are_turned_on_at_the_root_after_a_trailing_table() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = dir.path().join(".codex/config.toml");
+        std::fs::create_dir_all(config.parent().expect("parent")).expect("mkdir");
+        // The file ends in a table, which already holds a `hooks = true` of
+        // its own: neither may pass for the root key (A43).
+        std::fs::write(
+            &config,
+            "model = \"gpt-6\"\n\n[mcp_servers.x]\ncommand = \"x\"\nhooks = true\n",
+        )
+        .expect("seed");
+        let spec = codex_spec();
+        let installer = CodexAskHook::new(&spec, "codex");
+        let (hook, binary) = paths(dir.path());
+        let paths = AskHookPaths::new(&hook, dir.path(), &binary);
+        installer.install(&paths).expect("install");
+        let text = std::fs::read_to_string(&config).expect("read");
+        let parsed: toml::Table = toml::from_str(&text).expect("still TOML");
+        assert_eq!(
+            parsed.get("hooks").and_then(toml::Value::as_bool),
+            Some(true),
+            "{text}"
+        );
+        let table = parsed
+            .get("mcp_servers")
+            .and_then(|servers| servers.get("x"))
+            .expect("the table is kept");
+        assert_eq!(
+            table.get("command").and_then(toml::Value::as_str),
+            Some("x")
+        );
+        assert_eq!(
+            installer.install(&paths).expect("install again"),
+            AskHookInstall::AlreadyThere
+        );
     }
 
     #[test]

@@ -169,6 +169,7 @@ struct Call {
     cookie: Option<String>,
     origin: Option<String>,
     write_header: bool,
+    password: Option<String>,
     body: Option<Value>,
 }
 
@@ -182,6 +183,7 @@ impl Call {
             cookie: None,
             origin: None,
             write_header: false,
+            password: None,
             body: None,
         }
     }
@@ -220,6 +222,11 @@ impl Call {
         self
     }
 
+    fn with_password_header(mut self, password: &str) -> Self {
+        self.password = Some(password.to_string());
+        self
+    }
+
     fn with_write_header(mut self) -> Self {
         self.write_header = true;
         self
@@ -238,6 +245,9 @@ impl Call {
         }
         if self.write_header {
             builder = builder.header("x-shprd", "1");
+        }
+        if let Some(password) = &self.password {
+            builder = builder.header("x-shprd-password", password);
         }
         if let Some(origin) = &self.origin {
             builder = builder.header(header::ORIGIN, origin);
@@ -310,6 +320,9 @@ async fn a_login_with_the_password_sets_a_cookie_and_opens_the_door() {
     assert!(cookie.contains("SameSite=Lax"), "{cookie}");
     assert!(cookie.contains("Path=/"), "{cookie}");
     assert!(!cookie.contains("Secure"), "a browser drops that on http");
+    // A cookie with no lifetime is dropped when the browser closes, while the
+    // server keeps the session: "remember this device" forgot the device.
+    assert!(cookie.contains("Max-Age="), "{cookie}");
 
     let id = cookie_id(&cookie);
     assert_eq!(id.len(), 64, "32 bytes of hex");
@@ -516,6 +529,58 @@ async fn the_loopback_token_still_opens_every_route_and_needs_no_session() {
 }
 
 #[tokio::test]
+async fn the_token_alone_cannot_accept_or_override_when_a_password_is_set() {
+    let fixture = Fixture::new().with_password();
+    for kind in ["task.accept", "task.override"] {
+        let body = json!({"kind": kind, "task": "T1", "reason": "x"});
+        let bare = fixture
+            .send(
+                Call::post("/api/action", body.clone())
+                    .with_token(&fixture.token)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            bare.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            bare.body
+        );
+        let wrong = fixture
+            .send(
+                Call::post("/api/action", body.clone())
+                    .with_token(&fixture.token)
+                    .with_password_header("not the password")
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            wrong.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            wrong.body
+        );
+        let right = fixture
+            .send(
+                Call::post("/api/action", body)
+                    .with_token(&fixture.token)
+                    .with_password_header(PASSWORD)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_ne!(
+            right.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            right.body
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_destructive_action_needs_the_password_again_after_five_minutes() {
     let fixture = Fixture::new().with_password();
     let id = fixture.login(PASSWORD).await;
@@ -567,16 +632,36 @@ async fn accepting_a_task_needs_the_password_again_like_dropping_does() {
     assert_eq!(stale.status, StatusCode::UNAUTHORIZED, "{:?}", stale.body);
     assert_eq!(stale.json()["code"], json!("reauth"), "{:?}", stale.body);
 
-    // The loopback token door (the desktop mods') is exempt, as for a drop.
+    // The loopback token door is exempt from freshness, as for a drop, but an
+    // accept also needs the password itself in a header (S34).
     let token = fixture
         .send(
             Call::post("/api/action", json!({"kind": "task.accept", "task": "T1"}))
                 .with_token(&fixture.token)
+                .with_password_header(PASSWORD)
                 .with_origin(ORIGIN)
                 .with_write_header(),
         )
         .await;
     assert_ne!(token.status, StatusCode::UNAUTHORIZED, "{:?}", token.body);
+}
+
+/// A remembered device's cookie lives as long as its server session does.
+#[tokio::test]
+async fn a_remembered_device_gets_a_cookie_that_outlives_the_window() {
+    let fixture = Fixture::new().with_password();
+    let reply = fixture
+        .send(Call::login(json!({"password": PASSWORD, "remember": true})))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let cookie = reply.cookie.expect("a Set-Cookie");
+    let max_age: u64 = cookie
+        .split(';')
+        .filter_map(|part| part.trim().strip_prefix("Max-Age="))
+        .filter_map(|value| value.parse().ok())
+        .next()
+        .unwrap_or_else(|| panic!("no Max-Age: {cookie}"));
+    assert_eq!(max_age, 30 * 24 * 60 * 60, "30 days: {cookie}");
 }
 
 #[tokio::test]
@@ -736,4 +821,63 @@ async fn a_session_is_not_a_token_and_a_token_is_not_a_session() {
         .send(Call::get("/api/state").with_token("not-the-token"))
         .await;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_token_alone_cannot_accept_or_override_when_no_password_is_set() {
+    let fixture = Fixture::new();
+    for kind in ["task.accept", "task.override"] {
+        let reply = fixture
+            .send(
+                Call::post(
+                    "/api/action",
+                    json!({"kind": kind, "task": "T1", "reason": "x"}),
+                )
+                .with_token(&fixture.token)
+                .with_origin(ORIGIN)
+                .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            reply.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_password_file_reads_the_same_in_settings_and_at_accept() {
+    let fixture = Fixture::new();
+    // A directory where the file belongs: it exists but cannot be read as one.
+    let file = PasswordStore::new(fixture.state.path())
+        .path()
+        .to_path_buf();
+    std::fs::create_dir(&file).expect("a directory in the file's place");
+
+    let state = fixture
+        .send(Call::get("/api/password").with_token(&fixture.token))
+        .await;
+    assert_eq!(state.status, StatusCode::OK, "{:?}", state.body);
+    assert_eq!(state.json()["set"], json!(false));
+    assert_eq!(state.json()["unreadable"], json!(true));
+    assert_eq!(
+        state.json()["path"],
+        json!(file.display().to_string()),
+        "Settings names the file"
+    );
+
+    let reply = fixture
+        .send(
+            Call::post(
+                "/api/action",
+                json!({"kind": "task.accept", "task": "T1", "reason": "x"}),
+            )
+            .with_token(&fixture.token)
+            .with_origin(ORIGIN)
+            .with_write_header(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
 }

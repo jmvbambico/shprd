@@ -7,4 +7,4 @@
  * something shprd found, an agent that went quiet, no agent left, or a
  * provider cut whose retries are used up.
  */
-export type NeedKindDto = "attention" | "asks" | "reply" | "stopped" | "provider";
+export type NeedKindDto = "attention" | "asks" | "reply" | "stopped" | "provider" | "unknown";

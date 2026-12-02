@@ -59,6 +59,7 @@ import {
   stateHome,
   terminalName,
 } from "./lib/client.js";
+import { BoardReader } from "./lib/feed.js";
 import { icon, openSettings } from "./lib/panel.js";
 import { SPACE, TEXT } from "./lib/tokens.js";
 
@@ -84,7 +85,13 @@ export default class Chrome extends View {
     this.folder = activeFolder();
     this.synced = "";
     this.cleaned = false;
+    this.published = null;
     this.look();
+    // The window's one board reader (D17): the footer is always mounted and already owns
+    // the service, so it reads the board for every pane and publishes a small token
+    // (`lib/feed.js`); the panes read only when that token names a board they lack.
+    this.reader = new BoardReader();
+    this.reader.start(cx);
     cx.timer.every(FLOOR_MS, (cx) => this.look(cx));
     cx.timer.every(WATCH_MS, (cx) => {
       // A switch of space is a repaint of the footer's words and, when the
@@ -125,6 +132,19 @@ export default class Chrome extends View {
 
   /** The look itself (see `check`). */
   async inspect(cx) {
+    // One look at a time: the beat is 8 s and a start may wait 12 s, so two
+    // overlapped and both published (D25).
+    if (this.looking) return;
+    this.looking = true;
+    try {
+      await this.inspectOnce(cx);
+    } finally {
+      this.looking = false;
+    }
+  }
+
+  /** [`inspect`] without the single-flight guard around it. */
+  async inspectOnce(cx) {
     this.folder = activeFolder();
     const before = this.service?.record.id ?? null;
     const found = await discover({ wait: (ms) => cx.sleep(ms) });
@@ -144,8 +164,10 @@ export default class Chrome extends View {
       this.service = null;
     }
     if (this.service && this.service.record.id !== before) this.synced = "";
+    // No repaint of its own: the footer's rows never change with the service, and a
+    // redraw of one mod is a redraw of the window (D19). `publish` repaints the panes
+    // that show the service's state, and only when it moved.
     this.publish();
-    cx.notify();
     if (this.service === null && !this.reconnecting && !this.starting) {
       if (this.failedAt == null || Date.now() - this.failedAt > RETRY_MS) await this.start();
     }
@@ -161,7 +183,16 @@ export default class Chrome extends View {
     const record = await readServiceRecord(serviceFile(stateDir(home(), await stateHome())));
     if (!record || !record.pid) return false;
     const probe = await exec("kill", ["-0", String(record.pid)]).catch(() => null);
-    return probe === null || probe === undefined ? true : probe.code === 0;
+    const running = probe === null || probe === undefined ? true : probe.code === 0;
+    if (!running) return false;
+    // A pid the OS gave to another program is not a service: a record left by a
+    // crashed service whose pid was reused read as running for ever, so the
+    // footer never started one and the window stayed dead (D25). The process is
+    // asked what it is, in the one place that can answer.
+    const what = await exec("ps", ["-o", "comm=", "-p", String(record.pid)]).catch(() => null);
+    if (what === null || what === undefined) return true;
+    const name = String(what.stdout ?? "").trim();
+    return name === "" || /shprd/.test(name);
   }
 
   /**
@@ -194,17 +225,24 @@ export default class Chrome extends View {
     }
   }
 
-  /** Tells the other panels how the service is doing. */
+  /**
+   * Tells the other panels how the service is doing, only when that changed: a shared
+   * write repaints every mod, and the look runs every 8 s (D19).
+   */
   publish() {
     const folder = this.folder;
     const phase = this.service ? "up" : this.reconnecting ? "reconnecting" : this.starting ? "starting" : this.failure ? "failed" : "none";
-    setShared(SERVICE_STATUS, {
+    const status = {
       folder,
       repo: repoName(folder ?? ""),
       phase,
       reason: this.failure,
       port: this.service?.record.port ?? null,
-    });
+    };
+    const text = JSON.stringify(status);
+    if (text === this.published && JSON.stringify(shared(SERVICE_STATUS) ?? null) === text) return;
+    this.published = text;
+    setShared(SERVICE_STATUS, status);
   }
 
   /**
@@ -251,6 +289,16 @@ export default class Chrome extends View {
       const dir = stateDir(home(), await stateHome());
       await exec("mkdir", ["-p", dir]).catch(() => null);
       launched = true;
+      // Two windows that find no record both reach here, and the second's kill
+      // would end the service the first just started (D25). The record is read
+      // again right before the kill, and a service that came up meanwhile is
+      // the one to show rather than one to replace.
+      if (await discover({ wait: (ms) => this.cx.sleep(ms) })) {
+        this.starting = false;
+        this.publish();
+        this.cx.notify();
+        return;
+      }
       // A kept terminal that outlived its service still holds the name.
       await hc(["kill", name]).catch(() => null);
       const answer = await hc([

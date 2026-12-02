@@ -158,6 +158,71 @@ pub(crate) fn drain(mut lines: mpsc::Receiver<String>) {
     tokio::spawn(async move { while lines.recv().await.is_some() {} });
 }
 
+/// The file in the state directory that names the tunnel child a running
+/// service started, as `<pid> <program file name>`.
+const CHILD_FILE: &str = "tunnel-child";
+
+/// Records the tunnel child `pid` (run from `program`), so a service that
+/// crashes cannot leave it unaccounted for: the next service reaps it.
+pub(crate) fn remember_child(state_dir: &Path, pid: u32, program: &Path) {
+    let name = program
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let _ = std::fs::write(state_dir.join(CHILD_FILE), format!("{pid} {name}"));
+}
+
+/// Forgets the recorded child; it was stopped.
+pub(crate) fn forget_child(state_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir.join(CHILD_FILE));
+}
+
+/// Ends a tunnel child a service that died left running, then forgets it.
+///
+/// The pid is only signalled when the process still runs the recorded program,
+/// since a recorded pid can be handed to an unrelated process.
+pub(crate) fn reap_leftover_child(state_dir: &Path) {
+    let Ok(text) = std::fs::read_to_string(state_dir.join(CHILD_FILE)) else {
+        return;
+    };
+    forget_child(state_dir);
+    let mut parts = text.split_whitespace();
+    let (Some(pid), Some(name)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    if pid.parse::<u32>().is_err() {
+        return;
+    }
+    // `ps` and `kill` live in /bin on macOS and /usr/bin on most Linux systems.
+    let Some(ps_program) = first_existing(&["/bin/ps", "/usr/bin/ps"]) else {
+        return;
+    };
+    let ps = std::process::Command::new(ps_program)
+        .args(["-o", "comm=", "-p", pid])
+        .stdin(Stdio::null())
+        .output();
+    let Ok(ps) = ps else { return };
+    let comm = String::from_utf8_lossy(&ps.stdout);
+    if !ps.status.success() || !comm.trim().ends_with(name) {
+        return;
+    }
+    let Some(kill_program) = first_existing(&["/bin/kill", "/usr/bin/kill"]) else {
+        return;
+    };
+    let _ = std::process::Command::new(kill_program)
+        .args(["-TERM", "--", pid])
+        .stdin(Stdio::null())
+        .status();
+}
+
+/// The first of `paths` that exists.
+fn first_existing<'a>(paths: &[&'a str]) -> Option<&'a str> {
+    paths
+        .iter()
+        .copied()
+        .find(|path| std::path::Path::new(path).exists())
+}
+
 /// Ends `child` and waits briefly for it to be gone.
 pub(crate) async fn kill(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
@@ -208,11 +273,20 @@ mod tests {
 
     #[tokio::test]
     async fn capture_times_out_instead_of_hanging() {
-        let dir = tempfile::tempdir().unwrap();
-        let slow = script(dir.path(), "slow", "exec sleep 30");
-        let got = capture(&slow, &[], Duration::from_millis(300)).await;
+        // Run the real `sleep` rather than a script written just now: a script
+        // we just wrote can fail to start with "Text file busy" when another
+        // test thread forks while the file is still open for writing.
+        let started = std::time::Instant::now();
+        let got = capture(Path::new("/bin/sleep"), &["60"], Duration::from_millis(300)).await;
         assert!(!got.ok);
         assert!(got.err.contains("timed out"), "{}", got.err);
+        // The child would run for 60s; the bound only has to prove it was cut
+        // off long before that, so it holds on a slow, loaded runner.
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -226,5 +300,45 @@ mod tests {
         }
         got.sort();
         assert_eq!(got, ["err-line", "out-line"]);
+    }
+
+    #[tokio::test]
+    async fn a_child_a_dead_service_left_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = script(dir.path(), "leaky", "exec sleep 30");
+        let mut running = spawn(&prog, &[]).unwrap();
+        let pid = running.child.id().unwrap();
+        // `exec sleep` runs as `sleep` once the shell has exec'd.
+        for _ in 0..50 {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-o", "comm=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&ps.stdout)
+                .trim()
+                .ends_with("sleep")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        remember_child(dir.path(), pid, Path::new("sleep"));
+        reap_leftover_child(dir.path());
+        let status = tokio::time::timeout(Duration::from_secs(5), running.child.wait()).await;
+        assert!(status.is_ok(), "the leftover child was not ended");
+        assert!(!dir.path().join(CHILD_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_recycled_pid_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = script(dir.path(), "innocent", "exec sleep 30");
+        let mut running = spawn(&prog, &[]).unwrap();
+        let pid = running.child.id().unwrap();
+        remember_child(dir.path(), pid, Path::new("cloudflared"));
+        reap_leftover_child(dir.path());
+        let status = tokio::time::timeout(Duration::from_millis(500), running.child.wait()).await;
+        assert!(status.is_err(), "an unrelated process was signalled");
+        kill(&mut running.child).await;
     }
 }

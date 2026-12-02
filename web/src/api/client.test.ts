@@ -288,6 +288,17 @@ describe("the terminal socket", () => {
     expect(FakeSocket.last?.url).not.toContain("token");
   });
 
+  it("keeps the repository in the address once one is named", () => {
+    vi.stubGlobal("location", { search: "?repo=r-1" });
+    try {
+      const client = new ApiClient({ base: "https://shprd.example.test", WebSocket: FakeCtor });
+      client.terminal("T-1", {});
+      expect(FakeSocket.last?.url).toBe("wss://shprd.example.test/api/terminal?space=T-1&repo=r-1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("delivers messages and the close code, and ignores what it does not understand", () => {
     const client = new ApiClient({ base: "http://127.0.0.1:7787", WebSocket: FakeCtor });
     const messages: string[] = [];
@@ -309,5 +320,24 @@ describe("the terminal socket", () => {
     const socket = client.terminal("coordinator", {});
     socket.send({ type: "key", key: "enter" });
     expect(FakeSocket.last?.sent).toEqual([JSON.stringify({ type: "key", key: "enter" })]);
+  });
+});
+
+describe("repository fallback", () => {
+  const refusal = () =>
+    json(400, { code: "bad_request", message: "several repositories are served: name one with ?repo=<id or path>" });
+
+  it("looks the repository up and asks again only for that refusal", async () => {
+    const { fetch, calls } = scripted([refusal(), json(200, { repos: [{ id: "r1" }] }), json(200, { ok: true })]);
+    const client = new ApiClient({ fetch });
+    await client.action({ kind: "task.start", task: "T1" });
+    expect(calls.map((c) => c.url)).toEqual(["/api/action", "/api/repos", "/api/action?repo=r1"]);
+  });
+
+  it("does not re-send a write after some other 400", async () => {
+    const { fetch, calls } = scripted([json(400, { code: "bad_request", message: "a title is required" })]);
+    const client = new ApiClient({ fetch });
+    await expect(client.action({ kind: "task.start", task: "T1" })).rejects.toMatchObject({ status: 400 });
+    expect(calls).toHaveLength(1);
   });
 });

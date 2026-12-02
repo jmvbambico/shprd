@@ -92,7 +92,7 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
     // Held from the head read to the push: a sync or a cherry-pick landing
     // meanwhile would move the head the gate is pinned to, and the branch would
     // leave between the gate check and the push.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     let worktree =
         integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base_branch)
             .map_err(|err| {
@@ -135,7 +135,10 @@ fn land_task(
     let _land = {
         let home = resolve_home(home)?;
         let repo_name = repo_name(ctx)?;
-        shprd_git::integrate::lock_land(&home, &repo_name, task_id)
+        // Keyed on the repository too: one service serves several, and two of
+        // them can share a task id and would then wait on one lock.
+        let layout = crate::ctx::resolve_layout(Some(&home), &ctx.root)?;
+        shprd_git::integrate::lock_land_in(&layout, &repo_name, task_id)
             .map_err(|err| CliError::other(anyhow!(err).context("taking the land lock")))?
     };
     let (state, events) = ctx.load()?;
@@ -194,7 +197,10 @@ fn land_task(
     let worktree = PathBuf::from(&attempt.worktree);
     let branch = attempt.branch.clone();
     let git = Git::new(&worktree);
-    let head = git.head_sha().map_err(|err| {
+    // The branch's tip, not the worktree's `HEAD`: `shprd integrate` detaches a
+    // worktree between lands, and a person may leave it on another branch. Both
+    // made every landing compare one commit with another and fail as `HeadMoved`.
+    let head = land::tip_of_branch(&worktree, &branch).map_err(|err| {
         CliError::other(anyhow!(err).context(format!(
             "reading the head of {} in {}",
             attempt.branch,
@@ -204,15 +210,17 @@ fn land_task(
     // An approval counts only for the commit it named: a human who approved an
     // older head said nothing about the commits pushed since. A local landing
     // has no pull request, so the approval is read from the task itself.
-    let approved = task.approved_head.as_deref() == Some(head.as_str());
+    let approved = rules::approved_at(task, &head);
+    // The review saw one commit: the tip this verb would push has to be it,
+    // the same rule the engine's land step asks.
+    if let Err(refusal) = rules::may_land(task, &head) {
+        return Err(CliError::Invalid(anyhow!(
+            "task {task_id:?} may not land yet: {refusal}"
+        )));
+    }
     // Whether the branch had work of its own, for the one case git cannot tell
     // a merged branch from one that never moved.
-    let has_work = attempt
-        .report
-        .as_ref()
-        .and_then(|report| report.commit.as_ref())
-        .is_some()
-        || task.pr.is_some();
+    let has_work = land::has_work(task);
     // A repository with no remote, or with no forge to drive, lands locally:
     // the task's branch is merged into the run's integration branch in shprd's
     // own worktree; a non-GitHub remote is then pushed to, best effort.
@@ -228,7 +236,7 @@ fn land_task(
     let repo_name = repo_name(ctx)?;
     // Held from here to the merge: a spawn replacing the attempt meanwhile
     // would delete the branch under the push.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     // A landing goes through the forge, so the local copy of its target is
     // brought back to origin's before anything lands.
     integrate::realign_with_remote(&ctx.root, &base);
@@ -251,7 +259,14 @@ fn land_task(
             if let Some(number) = pr {
                 // Best effort: a pull request that cannot be closed is left for
                 // a human, and the new attempt opens its own.
-                let _ = forge.close(number, &stale_pr_comment(task_id));
+                if forge.close(number, &stale_pr_comment(task_id)).is_ok() {
+                    // The log stops reading it as open; best effort, as the
+                    // close is.
+                    let _ = ctx.commit(EventKind::TaskPrClosed {
+                        task: task_id.to_string(),
+                        number,
+                    });
+                }
             }
             record_conflict(ctx, task, task_id, &base, &err)?;
             return Err(CliError::Invalid(anyhow!(conflict_message(task_id, &err))));
@@ -301,7 +316,7 @@ fn land_task_local(
     let repo_name = repo_name(ctx)?;
     // Held from the head read to the merge: a spawn replacing the attempt
     // meanwhile would move the branch under the merge.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run.run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let layout = resolve_layout(Some(&home), &ctx.root)?;
     let worktree = integrate::open_integration_branch(
         &ctx.root,
@@ -1001,7 +1016,10 @@ fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
             })?;
             Ok(Box::new(fake))
         }
-        ForgeChoice::Gh => Ok(Box::new(GhForge::new(dir).with_user(gh_user))),
+        ForgeChoice::Gh => Ok(Box::new(shprd_git::forge_cache::CachingForge::new(
+            GhForge::new(dir).with_user(gh_user),
+            shprd_git::forge_cache::shared_cache(dir),
+        ))),
     }
 }
 
@@ -1021,11 +1039,7 @@ pub(crate) fn local_landing(git: &Git) -> bool {
     {
         return !shprd_git::worktree::has_remote(git);
     }
-    !(land::forge_expected(git) || land::uses_forge(git, |host| gh_ready(git.dir(), host)))
-}
-
-fn gh_ready(dir: &Path, host: &str) -> bool {
-    land::gh_authed(dir, host)
+    land::lands_locally(git)
 }
 
 /// The config's `[land]`, with the repo file winning over the global one.
@@ -1141,6 +1155,7 @@ mod tests {
                 reviewer: reviewer.to_string(),
                 degraded,
                 note: None,
+                head: None,
             },
         )
     }
@@ -1194,6 +1209,8 @@ mod tests {
                 task: task.to_string(),
                 rule: rule.to_string(),
                 reason: reason.to_string(),
+                attempt: None,
+                gate: None,
             },
         )
     }
@@ -1276,6 +1293,7 @@ mod tests {
             EventKind::ReviewSkipped {
                 task: "T1".to_string(),
                 attempt: 1,
+                settings: String::new(),
             },
         ));
         log.push(integrated(6, "T1"));

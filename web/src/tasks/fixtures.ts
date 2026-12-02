@@ -14,6 +14,7 @@ const STORED: Record<DerivedStatusDto, TaskStatusDto> = {
   ready: "passed",
   merging: "passed",
   done: "integrated",
+  unknown: "queued",
 };
 
 /** One task, with the fields a test does not care about filled in. */
@@ -22,7 +23,7 @@ export function task(
   word: DerivedStatusDto,
   extra: Partial<TaskDto> = {},
 ): TaskDto {
-  return {
+  const built: TaskDto = {
     id,
     title: `Title of ${id}`,
     status: STORED[word],
@@ -37,9 +38,13 @@ export function task(
     touched_at_ms: 0,
     accepted_failure: false,
     awaits_accept: false,
+    row_action: "review",
     last_status: { message: `says ${id}`, seq: 1 },
     ...extra,
   };
+  // The service's rule for `row_action`, unless a test sets it.
+  const waits = built.derived.status === "needs_you" || built.derived.for_you || built.awaits_accept;
+  return { ...built, row_action: extra.row_action ?? (waits ? "accept" : "review") };
 }
 
 /** A finished attempt with a hand-in, a check and a review finding. */
@@ -100,6 +105,9 @@ export function board(state: SnapshotDto | null, extra: Partial<Board> = {}): Bo
     state,
     asks: { asks: [] },
     error: null,
+    stale: false,
+    outdated: false,
+    updatedAt: null,
     reload: async () => undefined,
     toasts: [],
     dismissed: new Set(),

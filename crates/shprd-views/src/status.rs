@@ -119,6 +119,17 @@ pub fn reading(state: &RunState, id: &str, now_ms: u64) -> Option<Derived> {
     Some(derived::derive_from_fold(&signal, now_ms))
 }
 
+/// [`reading`] with the escalations indexed once per fold, for a caller that reads every task.
+pub fn reading_indexed(
+    state: &RunState,
+    index: &crate::cards::EscalationIndex<'_>,
+    id: &str,
+    now_ms: u64,
+) -> Option<Derived> {
+    let signal = TaskSignal::from_state_indexed(state, index, id, now_ms)?;
+    Some(derived::derive_from_fold(&signal, now_ms))
+}
+
 /// One task's line: its derived word, why, and its title.
 fn line(id: &str, title: &str, stored: TaskStatus, reading: &Derived) -> String {
     let mut line = format!(

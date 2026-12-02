@@ -14,6 +14,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use shprd_git::changed::looks_secret;
+
 /// The branch a repository shprd makes starts on.
 const BRANCH: &str = "main";
 
@@ -60,10 +62,23 @@ pub fn ensure_repo(dir: &Path) -> Result<Option<Made>, String> {
     }
     let gates = detect_gates(dir);
     write_defaults(dir, &gates)?;
-    commit_all(dir)?;
-    Ok(Some(Made {
-        note: note(existed, &gates),
-    }))
+    // A credential the first commit left out is said out loud: a history a
+    // person cannot see is one they cannot check.
+    let skipped = commit_all(dir)?;
+    let mut note = note(existed, &gates);
+    if !skipped.is_empty() {
+        note.push_str(&format!(
+            " {} left out of the history because {} looks like a credential: {}.",
+            if skipped.len() == 1 {
+                "One file was"
+            } else {
+                "Some files were"
+            },
+            if skipped.len() == 1 { "it" } else { "each" },
+            skipped.join(", ")
+        ));
+    }
+    Ok(Some(Made { note }))
 }
 
 /// `git init` on `main`, falling back for a git that has no `--initial-branch`.
@@ -168,9 +183,14 @@ fn write_defaults(dir: &Path, gates: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Commits everything in the folder as the first commit.
-fn commit_all(dir: &Path) -> Result<(), String> {
-    git(dir, &["add", "--all"]).map_err(|why| failed("add this folder's files to git", &why))?;
+/// Commits the folder as the first commit, leaving any credential out of it.
+///
+/// A person who chats in a folder does not expect their key file committed, and
+/// a first commit is the one mistake they cannot edit away: a name that looks
+/// like a credential ([`shprd_git::changed::looks_secret`]) and any untracked
+/// `.gitignore`d secret are left out, and the note says so.
+fn commit_all(dir: &Path) -> Result<Vec<String>, String> {
+    let skipped = stage_but_secrets(dir)?;
     let configured = |key: &str| {
         git(dir, &["config", key])
             .map(|out| !out.trim().is_empty())
@@ -199,9 +219,57 @@ fn commit_all(dir: &Path) -> Result<(), String> {
         .map(String::from),
     );
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    git(dir, &refs)
-        .map(|_| ())
-        .map_err(|why| failed("make the first commit", &why))
+    git(dir, &refs).map_err(|why| failed("make the first commit", &why))?;
+    Ok(skipped)
+}
+
+/// Stages the folder, leaving out the files [`looks_secret`] names.
+///
+/// The files git staged are what is judged, not a guess: a `.gitignore` the
+/// person wrote is theirs and `git add --all` already respects it.
+fn stage_but_secrets(dir: &Path) -> Result<Vec<String>, String> {
+    git(dir, &["add", "--all"]).map_err(|why| failed("add this folder's files to git", &why))?;
+    let staged = git(dir, &["diff", "--cached", "--name-only"])
+        .map_err(|why| failed("look at this folder's files", &why))?;
+    let mut skipped: Vec<String> = Vec::new();
+    for path in staged
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if looks_secret(path) {
+            skipped.push(path.to_string());
+        }
+    }
+    if skipped.is_empty() {
+        return Ok(skipped);
+    }
+    // Out of the index, one path at a time: no pattern is ever written into the
+    // history, and each path is the very one git just staged.
+    for path in &skipped {
+        git(
+            dir,
+            &["rm", "--cached", "--quiet", "--ignore-unmatch", path],
+        )
+        .map_err(|why| failed("keep the credentials out of the history", &why))?;
+    }
+    // And ignored from now on, so the next commit does not pick them up either.
+    let ignore = dir.join(".gitignore");
+    let existing = fs::read_to_string(&ignore).unwrap_or_default();
+    let mut text = existing;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for path in &skipped {
+        if text.lines().any(|line| line.trim() == path) {
+            continue;
+        }
+        text.push_str(path);
+        text.push('\n');
+    }
+    fs::write(&ignore, text)
+        .map_err(|why| failed("keep the credentials out of the history", &why.to_string()))?;
+    Ok(skipped)
 }
 
 /// The one line the chat says after making the repository.
@@ -238,7 +306,7 @@ fn failed(what: &str, why: &str) -> String {
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args);
-    let output = shprd_core::spawn::output(&mut command)
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .map_err(|why| format!("git could not be run ({why})"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -292,6 +360,28 @@ mod tests {
         assert!(tracked.contains("hello.py"), "{tracked}");
         let config = fs::read_to_string(temp.path().join(".shprd/config.toml")).expect("config");
         assert!(config.contains("cargo test"), "{config}");
+    }
+
+    /// The first commit is the one mistake a person cannot edit away, so a file
+    /// that looks like a credential stays out of it and the note says so.
+    #[test]
+    fn a_credential_is_left_out_of_the_first_commit() {
+        let temp = tempfile::tempdir().expect("dir");
+        fs::write(temp.path().join(".env"), "TOKEN=not-a-real-one\n").expect("write");
+        fs::write(temp.path().join("server.pem"), "not a real key\n").expect("write");
+        fs::write(temp.path().join("hello.py"), "print('hi')\n").expect("write");
+        let made = ensure_repo(temp.path()).expect("made").expect("did");
+        let tracked = out(temp.path(), &["ls-files"]);
+        assert!(tracked.contains("hello.py"), "{tracked}");
+        assert!(!tracked.contains(".env"), "{tracked}");
+        assert!(!tracked.contains("server.pem"), "{tracked}");
+        assert!(
+            made.note.contains(".env") && made.note.contains("credential"),
+            "the note says what stayed out: {}",
+            made.note
+        );
+        // The files are still there; only the history leaves them out.
+        assert!(temp.path().join(".env").is_file());
     }
 
     #[test]

@@ -346,7 +346,17 @@ fn attempt_value(
     times: &TimesByAttempt<'_>,
     dropped: &BTreeMap<&str, u64>,
 ) -> Result<Value, ViewError> {
-    let state = attempt_state(task, attempt, latest);
+    // When the attempt was superseded, the spawn of the one after it is when it
+    // ended: it died without reporting and the new attempt is the last thing
+    // that will ever happen to it. Without this, one such attempt made
+    // `project` return `MissingFact` for the rest of the run, so the whole graph
+    // went blank (A40).
+    let superseded_at = times
+        .iter()
+        .filter(|((id, n), _)| *id == task.id.as_str() && *n > attempt.n)
+        .filter_map(|(_, later)| later.start)
+        .min();
+    let state = attempt_state(task, attempt, latest, superseded_at.is_some());
     let terminal = matches!(state, "done" | "failed");
 
     let mut object = Map::new();
@@ -376,6 +386,9 @@ fn attempt_value(
         // A dropped task's latest attempt is settled by the drop: the attempt
         // never reported, because a human stopped it.
         let end = time_ms(times, &task.id, attempt.n, |times| times.end)
+            // A superseded attempt ends when its replacement spawned: nothing
+            // else will ever happen to it, and it did not report.
+            .or(superseded_at)
             .or_else(|| {
                 latest
                     .then(|| dropped.get(task.id.as_str()))
@@ -417,12 +430,17 @@ fn time_ms(
 /// even while dagr draws its task as `review`; only a live attempt reads
 /// `working`. Earlier attempts read `failed` when a gate failed or the report
 /// was not completed, and `done` otherwise.
-fn attempt_state(task: &Task, attempt: &Attempt, latest: bool) -> &'static str {
+fn attempt_state(task: &Task, attempt: &Attempt, latest: bool, superseded: bool) -> &'static str {
     let failed = attempt.gates.iter().any(|gate| !gate.passed)
         || attempt
             .report
             .as_ref()
-            .is_some_and(|report| report.status != shprd_core::event::ReportStatus::Completed);
+            .is_some_and(|report| report.status != shprd_core::event::ReportStatus::Completed)
+        // An attempt that was replaced without ever reporting did not finish
+        // its work: it died (a hand-off, a provider cut), and the spawn of the
+        // attempt after it is when that happened. `failed` is the honest word,
+        // not the `done` a missing report used to draw (A40).
+        || (superseded && !settled(attempt));
     if !latest {
         return if failed { "failed" } else { "done" };
     }
@@ -507,6 +525,7 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::TaskStopped { .. } => "task_stopped",
         EventKind::TaskReopened { .. } => "task_reopened",
         EventKind::ReviewRequested { .. } => "review_requested",
+        EventKind::ReviewRepinned { .. } => "review_repinned",
         EventKind::ReviewSkipped { .. } => "review_skipped",
         EventKind::Dry { .. } => "dry",
         EventKind::Available { .. } => "available",
@@ -520,6 +539,7 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::PrMerged { .. } => "pr_merged",
         EventKind::Approved { .. } => "approved",
         EventKind::TaskPrOpened { .. } => "task_pr_opened",
+        EventKind::TaskPrClosed { .. } => "task_pr_closed",
         EventKind::TaskApproved { .. } => "task_approved",
         EventKind::TaskLanded { .. } => "task_landed",
         EventKind::OrchestratorLaunched { .. } => "orchestrator_launched",
@@ -531,6 +551,8 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::Backup { .. } => "backup",
         EventKind::ProviderGaveUp { .. } => "provider_gave_up",
         EventKind::RunFinished { .. } => "run_finished",
+        // A newer build's event: its own kind is not a static name here.
+        EventKind::Unknown { .. } => "unknown",
     }
 }
 
@@ -549,6 +571,7 @@ fn event_task(kind: &EventKind) -> Option<&str> {
         | EventKind::Integrated { task, .. }
         | EventKind::ReviewRequested { task, .. }
         | EventKind::TaskPrOpened { task, .. }
+        | EventKind::TaskPrClosed { task, .. }
         | EventKind::TaskApproved { task, .. }
         | EventKind::TaskLanded { task, .. }
         | EventKind::Nudged { task, .. }
@@ -1046,6 +1069,69 @@ mod tests {
             | EventKind::GateFailed { task, attempt, .. } => named(task, attempt),
             _ => false,
         }
+    }
+
+    /// An earlier attempt that died without reporting (a hand-off, a provider
+    /// cut) used to make `project` return `MissingFact` for the rest of the run,
+    /// so the whole graph went blank. It is dated by the spawn that replaced it.
+    #[test]
+    fn a_superseded_attempt_that_never_reported_does_not_blank_the_run() {
+        // The state is the whole log; the events the projection is handed stop
+        // before the stop that settled the first attempt, as an excerpt does.
+        let events = vec![
+            event(
+                1,
+                T0,
+                EventKind::RunStarted {
+                    run_id: "run-1".to_string(),
+                    repo: "/repo".to_string(),
+                    base_branch: "main".to_string(),
+                    integration_branch: "integration/m1".to_string(),
+                },
+            ),
+            event(
+                2,
+                T0 + MINUTE,
+                task_added("b", "docs work", &["docs/y"], &[]),
+            ),
+            event(3, T0 + 2 * MINUTE, spawned("b", 1, "w2")),
+            event(
+                4,
+                T0 + 3 * MINUTE,
+                EventKind::TaskStopped {
+                    task: "b".to_string(),
+                    attempt: 1,
+                },
+            ),
+            event(5, T0 + 4 * MINUTE, spawned("b", 2, "w2")),
+            event(
+                6,
+                T0 + 5 * MINUTE,
+                reported("b", 2, ReportStatus::Completed, "docs/y/README.md"),
+            ),
+            event(7, T0 + 6 * MINUTE, gate("b", 2, true, Vec::new())),
+        ];
+        let state = state(&events);
+        let excerpt: Vec<Event> = events
+            .iter()
+            .filter(|event| !matches!(&event.kind, EventKind::TaskStopped { .. }))
+            .cloned()
+            .collect();
+        let doc = project(&state, &excerpt, T0 + 10 * MINUTE).unwrap_or_else(|err| {
+            panic!("one attempt that cannot be dated must not blank the run: {err}")
+        });
+        let attempts = task(&doc, "b")["attempts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("b has no attempts: {doc}"));
+        assert_eq!(attempts.len(), 2, "{doc}");
+        // The first one failed and ended when the second spawned.
+        assert_eq!(attempts[0]["state"], "failed", "{doc}");
+        assert_eq!(
+            attempts[0]["ended_at"],
+            json!(rfc3339_utc(T0 + 4 * MINUTE)),
+            "it ended when the attempt that replaced it spawned: {doc}"
+        );
+        assert_eq!(attempts[1]["state"], "done", "{doc}");
     }
 
     #[test]

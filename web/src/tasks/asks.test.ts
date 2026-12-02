@@ -2,7 +2,8 @@
 
 import { describe, expect, it } from "vitest";
 
-import { answerBody, cards, footer, forTask, freeText, verbOf } from "./asks";
+import { answerBody, cards, footer, forCoordinator,
+  forTask, freeText, verbOf } from "./asks";
 import { ask, snapshot } from "./fixtures";
 
 describe("cards", () => {
@@ -34,5 +35,54 @@ describe("cards", () => {
     expect(freeText("permission", ["yes", "no"])).toBe(false);
     expect(freeText("plan", [])).toBe(true);
     expect(verbOf("nothing here")).toBeNull();
+  });
+});
+
+describe("need cards", () => {
+  const need = (seq: number, key: string, extra = {}) => ({
+    task: "T1",
+    body: `body ${seq}`,
+    default_action: "",
+    seq,
+    kind: "decision" as const,
+    actions: [],
+    key,
+    for_you: true,
+    ...extra,
+  });
+
+  it("merges needs that share a key into one card with each button once", () => {
+    const list = cards(
+      snapshot([], { needs: [need(1, "k", { actions: ["review", "drop"] }), need(2, "k", { actions: ["review", "dismiss"] })] }),
+      { asks: [] },
+    );
+    expect(list).toHaveLength(1);
+    expect(list[0]!.buttons.map((b) => b.label)).toEqual(["Review", "Drop task\u2026", "Dismiss"]);
+    expect(list[0]!.text).toBe("body 1\n\nbody 2");
+  });
+
+  it("makes a button of each action, with the payload it posts", () => {
+    const [card] = cards(snapshot([], { needs: [need(5, "k", { actions: ["retry", "dismiss", "ask_assistant"] })] }), { asks: [] });
+    expect(card!.buttons.map((b) => b.payload)).toEqual([
+      { kind: "task.retry", task: "T1" },
+      { kind: "need.dismiss", seq: 5 },
+      null,
+    ]);
+    expect(card!.verb).toBeNull();
+  });
+
+  it("titles a notice, draws no card for a need the coordinator settles, and carries the seq", () => {
+    const list = cards(
+      snapshot([], { needs: [need(3, "a", { kind: "notice" }), need(4, "b", { for_you: false })] }),
+      { asks: [] },
+    );
+    expect(list.map((c) => c.title)).toEqual(["Notice"]);
+    expect(list.map((c) => c.seq)).toEqual([3]);
+  });
+
+  it("puts a run-wide need (no task) in the coordinator's chat", () => {
+    const list = cards(snapshot([], { needs: [need(6, "w", { task: undefined })] }), { asks: [] });
+    expect(forCoordinator(list).map((c) => c.id)).toEqual(["need:6"]);
+    expect(forTask(list, "T1")).toHaveLength(0);
   });
 });

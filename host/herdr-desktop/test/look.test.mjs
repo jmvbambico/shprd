@@ -117,3 +117,101 @@ test("toasts are one card: no frame or background each, a divider between them",
     record(false);
   }
 });
+
+test("absorb does not bring back a dismissed pass toast while the error stands, and shows a changed one", () => {
+  const view = new Toasts();
+  view.items = [];
+  view.dismissed = new Set();
+  const state = (error, at) => ({
+    seq: 1,
+    tasks: [],
+    last_tick: { at_ms: at, steps: 1, failed: [{ step: "land", task: "T1", error }] },
+  });
+  view.absorb([], state("conflict", 1000));
+  assert.equal(view.items.length, 1);
+  const id = view.items[0].id;
+  view.dismissed.add(id);
+  for (const at of [2000, 3000, 4000]) view.absorb([], state("conflict", at));
+  assert.equal(view.items.length, 1, "later passes with the same error add nothing");
+  assert.equal(view.items[0].id, id);
+  assert.equal(visibleCount(view), 0, "the dismissed toast stays gone");
+  view.absorb([], state("forge down", 5000));
+  assert.equal(view.items.length, 2, "a changed error is a new toast");
+});
+
+function visibleCount(view) {
+  return view.items.filter((item) => !view.dismissed.has(item.id)).length;
+}
+
+test("D4: a needs-you toast opens the task's own tab, never a command of a mod that may not be loaded", () => {
+  herdr.reset();
+  const view = new Toasts();
+  view.state = {
+    seq: 1,
+    tasks: [{ id: "T7", title: "shprd test", space: "s1", derived: { status: "needs_you" } }],
+    spaces: [],
+  };
+  view.open({ level: "warning", task: "T7", id: "news:1" });
+  const names = herdr.RUNS.map((call) => call.name);
+  assert.ok(!names.some((name) => name.startsWith("shprd-")), `no cross-mod command: ${names.join(", ")}`);
+  assert.ok(names.includes("tab.new") || names.includes("tab.select"), `the task's tab opens: ${names.join(", ")}`);
+  const opened = herdr.RUNS.find((call) => call.name === "tab.new");
+  assert.equal(opened?.args?.mod, "shprd-chat", "the tab is the task's chat");
+});
+
+test("no mod calls another mod's command (AGENTS.md: it may not be the shown child)", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const mods = join(root, "mods");
+  for (const name of readdirSync(mods).filter((entry) => entry.startsWith("shprd-"))) {
+    const file = join(mods, name, "main.js");
+    if (!existsSync(file)) continue;
+    const code = readFileSync(file, "utf8")
+      .split("\n")
+      .filter((line) => !/^\s*(\/\/|\*)/.test(line))
+      .join("\n");
+    assert.doesNotMatch(code, /\brun\(\s*["'`]shprd-/, `${name}/main.js calls a shprd mod's command`);
+  }
+});
+
+test("D8: the news cursor is kept across a lost service and a switch of repository", () => {
+  const view = new Toasts();
+  view.cursors = new Map();
+  view.dir = null;
+  view.since = null;
+  view.switchRepo("/state/a");
+  view.since = 40; // read up to 40 in repository a
+  view.forget(); // the service restarted: the board goes, the cursor stays
+  assert.equal(view.since, 40, "a restart keeps the cursor, so news written meanwhile is told");
+  view.switchRepo("/state/b");
+  assert.equal(view.since, null, "a repository never read starts at its own board");
+  view.since = 7;
+  view.switchRepo("/state/a");
+  assert.equal(view.since, 40, "back in a, the news since 40 is asked for again");
+  view.switchRepo("/state/b");
+  assert.equal(view.since, 7);
+});
+
+test("D7: a standing failure is not told again once its toast has left the list", () => {
+  const view = new Toasts();
+  view.items = [];
+  view.dismissed = new Set();
+  view.passTold = null;
+  const failing = (at, error = "conflict") => ({
+    seq: 1,
+    tasks: [],
+    last_tick: { at_ms: at, steps: 1, failed: [{ step: "start", task: "T1", error }] },
+  });
+  view.absorb([], failing(1000));
+  assert.equal(view.items.length, 1);
+  // The item leaves the list (120 s old, or pushed out by newer news)...
+  view.items = [];
+  for (const at of [2000, 3000]) view.absorb([], failing(at));
+  assert.equal(view.items.length, 0, "...and the same standing failure is not told as new");
+  // A pass that failed nothing ends it; the same failure later is news again.
+  view.absorb([], { seq: 2, tasks: [], last_tick: { at_ms: 4000, steps: 1, failed: [] } });
+  view.absorb([], failing(5000));
+  assert.equal(view.items.length, 1);
+  // A different failure is told at once.
+  view.absorb([], failing(6000, "forge down"));
+  assert.equal(view.items.length, 2);
+});

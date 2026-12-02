@@ -5,13 +5,15 @@
 //! nothing else. `GET /api/state` folds the log with the same [`RunState::fold`]
 //! the CLI uses and hands the result here.
 
+use std::collections::BTreeMap;
+
 use shprd_core::state::RunState;
 use shprd_views::status;
 
 use crate::dto::{
     AgentDto, AskDto, AttemptDto, CardKindDto, DerivedStatusDto, FindingDto, GateDto,
-    IntegrationPrDto, NeedDto, NeedKindDto, PrStateDto, ReportDto, ReviewDto, RunDto, SnapshotDto,
-    TaskDerivedDto, TaskDto, TaskPrDto, TaskProgressDto,
+    IntegrationPrDto, NeedDto, NeedKindDto, PrStateDto, ReportDto, ReviewDto, RowActionDto, RunDto,
+    SnapshotDto, TaskDerivedDto, TaskDto, TaskPrDto, TaskProgressDto,
 };
 
 /// What `GET /api/state` answers with when the repository has no run yet.
@@ -26,8 +28,10 @@ pub const NO_RUN_HINT: &str = "no tasks yet: say what you want in the chat";
 /// not an event — so [`SnapshotDto::last_tick`] is left to the caller that can
 /// read it ([`crate::pass`]). Everything else here is the fold's.
 pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
+    let index = shprd_views::cards::EscalationIndex::new(state);
     SnapshotDto {
         seq: state.last_seq,
+        version: None,
         run: state.run.as_ref().map(|run| RunDto {
             id: run.run_id.clone(),
             repo: run.repo.clone(),
@@ -39,7 +43,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
         tasks: state
             .tasks
             .values()
-            .map(|task| task_of(state, task, now_ms))
+            .map(|task| task_of_indexed(state, &index, task, now_ms))
             .collect(),
         agents: state
             .agents
@@ -55,15 +59,17 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
             .escalations
             .iter()
             .filter_map(|escalation| {
-                shprd_views::cards::card_at(state, escalation, now_ms).map(|card| NeedDto {
-                    task: escalation.task.clone(),
-                    body: card.body,
-                    default_action: card.default_action,
-                    seq: escalation.seq,
-                    kind: CardKindDto::from(card.kind),
-                    actions: card.actions.into_iter().map(|action| action.id).collect(),
-                    key: card.key,
-                    for_you: !shprd_views::cards::is_operational_run_wide(escalation),
+                shprd_views::cards::card_at_indexed(state, &index, escalation, now_ms).map(|card| {
+                    NeedDto {
+                        task: escalation.task.clone(),
+                        body: card.body,
+                        default_action: card.default_action,
+                        seq: escalation.seq,
+                        kind: CardKindDto::from(card.kind),
+                        actions: card.actions.into_iter().map(|action| action.id).collect(),
+                        key: card.key,
+                        for_you: !shprd_views::cards::is_operational_run_wide(escalation),
+                    }
                 })
             })
             .collect(),
@@ -197,8 +203,23 @@ pub(crate) fn settle_integration_pr(
     forge: &dyn shprd_git::forge::Forge,
 ) {
     type Key = (std::path::PathBuf, String, String);
-    type Entry = (Key, std::time::Instant, PrVerdict, Option<(String, String)>);
+    /// What was stored: the verdict, the head it was checked at and whether it
+    /// stands in for an answer the forge could not give.
+    type Entry = (
+        Key,
+        std::time::Instant,
+        PrVerdict,
+        Option<(String, String)>,
+        bool,
+    );
+    /// How long a stand-in answer is served before the forge is asked again.
+    const UNKNOWN_TTL: std::time::Duration = std::time::Duration::from_secs(15);
     static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    /// The last definite verdict (`Open` or `Held`) per key, kept whatever the
+    /// TTL entry later says.
+    #[allow(clippy::type_complexity)]
+    static LAST_DEFINITE: std::sync::Mutex<Vec<(Key, PrVerdict, Option<(String, String)>)>> =
+        std::sync::Mutex::new(Vec::new());
     let Some(pr) = snapshot.integration_pr.as_mut() else {
         return;
     };
@@ -219,18 +240,19 @@ pub(crate) fn settle_integration_pr(
     let cached = CACHE.lock().ok().and_then(|cache| {
         cache
             .iter()
-            .find(|(k, at, _, _)| *k == key && at.elapsed() < PR_LOOK_TTL)
-            .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
+            .find(|(k, at, _, _, fallback)| {
+                *k == key && at.elapsed() < if *fallback { UNKNOWN_TTL } else { PR_LOOK_TTL }
+            })
+            .map(|(_, _, verdict, head, fallback)| (verdict.clone(), head.clone(), *fallback))
     });
-    // The last Open answer, however old: what stands while the forge is down.
-    let last_open = CACHE.lock().ok().and_then(|cache| {
-        cache
-            .iter()
-            .find(|(k, _, v, _)| *k == key && matches!(v, PrVerdict::Open { .. }))
-            .map(|(_, _, verdict, head)| (verdict.clone(), head.clone()))
+    // The last definite answer, however old: what stands while the forge is down.
+    let last_definite = LAST_DEFINITE.lock().ok().and_then(|last| {
+        last.iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, verdict, head)| (verdict.clone(), head.clone()))
     });
-    let cached = cached.and_then(|(verdict, head)| {
-        if verdict == PrVerdict::Gone {
+    let cached = cached.and_then(|(verdict, head, fallback)| {
+        if fallback || verdict == PrVerdict::Gone {
             return Some(verdict);
         }
         head.as_ref()?;
@@ -243,14 +265,18 @@ pub(crate) fn settle_integration_pr(
     });
     let verdict = cached.unwrap_or_else(|| {
         let head = head_now(&pr.branch);
-        let verdict = match judge_integration_pr(repo, &pr.base, &pr.branch, release, forge) {
-            // A forge that cannot answer (a spent rate limit, a network blip)
-            // must take a card away or keep it from showing: git already says
-            // the branch has something to merge, so with no earlier answer the
-            // card shows without a URL (checking), and the next look asks the
-            // forge again (no head is kept, so nothing is served from cache).
-            PrVerdict::Unknown => match &last_open {
-                Some((open, _)) => open.clone(),
+        let judged = judge_integration_pr(repo, &pr.base, &pr.branch, release, forge);
+        // A stand-in is kept for a short while, so a forge that is down is not
+        // asked again by every request.
+        let unknown = judged == PrVerdict::Unknown;
+        let fallback = unknown;
+        let verdict = match judged {
+            // A forge that cannot answer (a spent rate limit, a network blip,
+            // the wrong account) must not turn a held pull request into a card:
+            // the last definite verdict stands. With none, git already says the
+            // branch has something to merge, so the card shows without a URL.
+            PrVerdict::Unknown => match &last_definite {
+                Some((definite, _)) => definite.clone(),
                 None => PrVerdict::Open {
                     url: None,
                     head: None,
@@ -258,15 +284,27 @@ pub(crate) fn settle_integration_pr(
             },
             verdict => verdict,
         };
-        let head = if matches!(verdict, PrVerdict::Open { .. }) && head.is_none() {
-            // Keep the head it was checked at, so the next look re-asks.
-            last_open.and_then(|(_, h)| h)
+        let head = if unknown {
+            last_definite.and_then(|(_, h)| h)
         } else {
             head
         };
+        if !unknown
+            && matches!(verdict, PrVerdict::Open { .. } | PrVerdict::Held)
+            && let Ok(mut last) = LAST_DEFINITE.lock()
+        {
+            last.retain(|(k, _, _)| *k != key);
+            last.push((key.clone(), verdict.clone(), head.clone()));
+        }
         if let Ok(mut cache) = CACHE.lock() {
-            cache.retain(|(k, _, _, _)| *k != key);
-            cache.push((key, std::time::Instant::now(), verdict.clone(), head));
+            cache.retain(|(k, _, _, _, _)| *k != key);
+            cache.push((
+                key,
+                std::time::Instant::now(),
+                verdict.clone(),
+                head,
+                fallback,
+            ));
         }
         verdict
     });
@@ -286,8 +324,17 @@ pub(crate) struct LandWaits {
     /// agrees): a merge under way, never the person's.
     pub engine: std::collections::BTreeSet<String>,
     /// Tasks whose land step waits for the person's Accept: the policy asks, or
-    /// the real diff touches a protected path the task did not declare.
+    /// the real diff touches a protected path the task did not declare, or its
+    /// branch has commits after its review.
     pub person: std::collections::BTreeSet<String>,
+    /// Tasks that must not land at their branch tip (it is past the commit the
+    /// review saw, or unreadable), with the reason: the planner holds them and
+    /// raises a card, so they are the person's, but an Accept would be refused.
+    pub held: BTreeMap<String, String>,
+    /// Tasks whose approval names their branch tip and may land there
+    /// ([`shprd_core::tick::approval_matches`]): what the task card's
+    /// `approved` flag says.
+    pub approved: std::collections::BTreeSet<String>,
 }
 
 /// Sorts the tasks at the land gate into the engine's and the person's.
@@ -302,9 +349,9 @@ pub(crate) fn land_waits(
     home: Option<&std::path::Path>,
     state: &RunState,
 ) -> LandWaits {
-    let Some(run) = state.run.as_ref() else {
+    if state.run.is_none() {
         return Default::default();
-    };
+    }
     let global = home.map(|home| home.join(".config").join("shprd").join("config.toml"));
     let repo_file = repo.join(".shprd").join("config.toml");
     let base = shprd_core::config::load(global.as_deref(), Some(&repo_file))
@@ -313,16 +360,32 @@ pub(crate) fn land_waits(
         Some(home) => crate::tick::pass_config(home, repo, &base).0,
         None => base,
     };
-    let local = shprd_git::git::Git::new(repo)
-        .run(&["remote"])
-        .map(|remotes| remotes.trim().is_empty())
-        .unwrap_or(true);
-    let target = if local {
-        &run.integration_branch
-    } else {
-        &run.base_branch
-    };
-    let configured = config.land.policy_for(target);
+    // The facts the last tick pass planned from: the same `local`, protected
+    // list and branch tips, so the board cannot disagree with the land step.
+    let facts = last_facts(state).unwrap_or_else(|| {
+        // No pass has run yet in this process (a restart): read the same inputs
+        // once from the repository, as a pass would (the worker decides `local`
+        // with this same function). Nothing is remembered from before the
+        // restart, and no tip is assumed.
+        let local = shprd_git::land::lands_locally(&shprd_git::git::Git::new(repo));
+        let protected = state
+            .tasks
+            .values()
+            .filter(|task| shprd_core::rules::ready_to_land(task).is_ok())
+            .filter(|task| {
+                !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty()
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        let tips = crate::tick::read_tips(state);
+        shprd_core::tick::Facts {
+            local,
+            protected,
+            tips: tips.tips,
+            moved: tips.moved,
+            ..Default::default()
+        }
+    });
     let mut waits = LandWaits::default();
     for task in state.tasks.values().filter(|task| {
         !matches!(
@@ -330,12 +393,25 @@ pub(crate) fn land_waits(
             shprd_core::state::TaskStatus::Integrated | shprd_core::state::TaskStatus::Dropped
         ) && shprd_core::rules::ready_to_land(task).is_ok()
     }) {
-        // The very decision the tick's land step makes.
-        let policy = shprd_core::tick::effective_policy(
-            configured,
-            !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty(),
-        );
-        if shprd_core::tick::awaits_person(policy, task, None) {
+        if shprd_core::tick::approval_matches(task, facts.tip(&task.id)) {
+            waits.approved.insert(task.id.clone());
+        }
+        // A task whose tip is past its review never lands by itself: the planner
+        // holds it and raises its card, so it is the person's, never Landing,
+        // and the reason is what its Accept would be refused with.
+        if facts.held_at_tip(task) {
+            let reason = facts
+                .tip(&task.id)
+                .and_then(|tip| shprd_core::rules::may_land(task, tip).err())
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}'s branch tip cannot be read, so it does not land until it reads and matches the reviewed commit",
+                        task.id
+                    )
+                });
+            waits.held.insert(task.id.clone(), reason);
+        } else if shprd_core::tick::awaits_person_from(&config, state, &facts, task) {
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
@@ -352,7 +428,24 @@ pub(crate) fn land_waits(
 /// Ready (still working, or needing something) is left as it reads.
 pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
     for task in &mut snapshot.tasks {
+        // The card's `approved` is the land step's own reading of the approval,
+        // at the tip the land sort just read.
+        if let Some(pr) = task.pr.as_mut()
+            && (waits.person.contains(&task.id)
+                || waits.engine.contains(&task.id)
+                || waits.held.contains_key(&task.id))
+        {
+            pr.approved = waits.approved.contains(&task.id);
+        }
         if task.derived.status != DerivedStatusDto::Ready {
+            continue;
+        }
+        if let Some(reason) = waits.held.get(&task.id) {
+            // The person's to act on (send it back or drop it), with no Accept
+            // to press: the reason says why.
+            task.derived.for_you = true;
+            task.awaits_accept = false;
+            task.accept_blocked = Some(reason.clone());
             continue;
         }
         if waits.engine.contains(&task.id) {
@@ -364,6 +457,27 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
             task.derived.for_you = true;
             task.awaits_accept = true;
         }
+    }
+}
+
+/// Sets each task's `row_action` from its derived status, `for_you` and
+/// `awaits_accept`: the one place the review button's word is decided. Run last,
+/// after every pass that changes those.
+pub(crate) fn apply_row_action(snapshot: &mut SnapshotDto) {
+    for task in &mut snapshot.tasks {
+        task.row_action = row_action_of(task);
+    }
+}
+
+/// The review button's word for one task: Accept when it waits on the person.
+pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
+    if task.derived.status == DerivedStatusDto::NeedsYou
+        || task.derived.for_you
+        || task.awaits_accept
+    {
+        RowActionDto::Accept
+    } else {
+        RowActionDto::Review
     }
 }
 
@@ -405,7 +519,7 @@ fn card_is_current(task: &shprd_core::state::Task, body: &str) -> bool {
 /// A hook that timed out leaves its ask behind; it is no longer open, so it must
 /// not appear here, or the two endpoints would disagree and a card would offer an
 /// ask that answers with `Expired`.
-fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
+pub(crate) fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
     let mut asks: Vec<&shprd_core::state::AskRecord> = state
         .asks
         .values()
@@ -468,7 +582,22 @@ pub(crate) fn ask(record: &shprd_core::state::AskRecord) -> AskDto {
 /// is open. A task the fold has no signal for — impossible for one in the plan
 /// — reads as nothing started rather than failing the whole snapshot.
 pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: u64) -> TaskDto {
-    let derived = status::reading(state, &task.id, now_ms).unwrap_or_default();
+    task_of_indexed(
+        state,
+        &shprd_views::cards::EscalationIndex::new(state),
+        task,
+        now_ms,
+    )
+}
+
+/// [`task_of`] with the escalations indexed once per fold.
+fn task_of_indexed(
+    state: &RunState,
+    index: &shprd_views::cards::EscalationIndex<'_>,
+    task: &shprd_core::state::Task,
+    now_ms: u64,
+) -> TaskDto {
+    let derived = status::reading_indexed(state, index, &task.id, now_ms).unwrap_or_default();
     TaskDto {
         id: task.id.clone(),
         title: task.title.clone(),
@@ -491,7 +620,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
             seq: status.seq,
         }),
         attempts: task.attempts.iter().map(attempt).collect(),
-        pr: task.pr.as_ref().map(task_pr),
+        pr: task.pr.as_ref().map(|pr| task_pr(state, task, pr)),
         space: None,
         phase: task
             .tags
@@ -502,6 +631,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
         awaits_accept: false,
+        row_action: RowActionDto::Review,
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
     }
@@ -518,8 +648,44 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
         .map(|err| err.to_string())
 }
 
+/// The facts the last tick pass planned from, by repository and run.
+///
+/// It is empty after a restart until the first pass; nothing that decides a
+/// landing reads it (Accept and the land step read the tip themselves), and
+/// the board falls back to reading the repository.
+static LAST_FACTS: std::sync::Mutex<BTreeMap<(String, String), shprd_core::tick::Facts>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The key a run's facts are kept under: its repository and its id, so two
+/// repositories with a run of the same name do not read each other's.
+fn facts_key(run: &shprd_core::state::RunInfo) -> (String, String) {
+    (run.repo.clone(), run.run_id.clone())
+}
+
+/// Remembers the facts a tick pass of `state`'s run planned from, so the board
+/// decides approval and who lands from the same inputs the planner used.
+pub(crate) fn remember_facts(state: &RunState, facts: &shprd_core::tick::Facts) {
+    let Some(run) = state.run.as_ref() else {
+        return;
+    };
+    if let Ok(mut all) = LAST_FACTS.lock() {
+        all.insert(facts_key(run), facts.clone());
+    }
+}
+
+/// The facts the last tick pass of `state`'s run planned from, if there was one.
+fn last_facts(state: &RunState) -> Option<shprd_core::tick::Facts> {
+    let run = state.run.as_ref()?;
+    LAST_FACTS.lock().ok()?.get(&facts_key(run)).cloned()
+}
+
 /// One task's pull request, as its card draws it.
-fn task_pr(pr: &shprd_core::state::PrInfo) -> TaskPrDto {
+fn task_pr(
+    state: &RunState,
+    task: &shprd_core::state::Task,
+    pr: &shprd_core::state::PrInfo,
+) -> TaskPrDto {
+    let tip = last_facts(state).and_then(|facts| facts.tip(&task.id).map(str::to_string));
     TaskPrDto {
         number: pr.number,
         url: pr.url.clone(),
@@ -529,7 +695,16 @@ fn task_pr(pr: &shprd_core::state::PrInfo) -> TaskPrDto {
         } else {
             PrStateDto::Open
         },
-        approved: pr.approved_head.is_some(),
+        // Approved only at the tip a landing pushes, and only where that tip
+        // may land, as the planner decides it. Before a pass has read the tip
+        // this reads not approved; the board's land sort reads the tip itself
+        // and sets it again ([`apply_landing`]).
+        // A merged pull request keeps the approval it landed with.
+        approved: if pr.merged {
+            pr.approved_head.is_some()
+        } else {
+            shprd_core::tick::approval_matches(task, tip.as_deref())
+        },
     }
 }
 
@@ -648,6 +823,47 @@ mod tests {
         RunState::fold(&task_events()).expect("the fixture log folds")
     }
 
+    /// [`run_with_a_task`] after attempt 1 handed in commit `abc1234`.
+    fn run_with_a_reported_commit() -> RunState {
+        let mut events = task_events();
+        for (seq, kind) in [
+            (
+                3,
+                EventKind::Spawned {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/wt".to_string(),
+                    branch: "b".to_string(),
+                },
+            ),
+            (
+                4,
+                EventKind::Reported {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    status: shprd_core::event::ReportStatus::Completed,
+                    summary: "done".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: Some("abc1234".to_string()),
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+        ] {
+            events.push(Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            });
+        }
+        RunState::fold(&events).expect("the fixture log folds")
+    }
+
     /// The events behind [`run_with_a_task`].
     fn task_events() -> Vec<Event> {
         vec![
@@ -740,6 +956,8 @@ mod tests {
                 task: "T1".to_string(),
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: "take it as it is".to_string(),
+                attempt: None,
+                gate: None,
             },
         });
         let run = RunState::fold(&events).expect("folds");
@@ -832,7 +1050,7 @@ mod tests {
         // The task PR card reads this and nothing else: a number, a state and a
         // link. A task that landed locally has none, and the board must be able
         // to tell that apart from "a pull request nobody opened yet".
-        let mut state = run_with_a_task();
+        let mut state = run_with_a_reported_commit();
         let pr = shprd_core::state::PrInfo {
             number: 12,
             url: "https://example.invalid/pr/12".to_string(),
@@ -869,6 +1087,102 @@ mod tests {
         assert!(local.tasks[0].pr.is_none());
     }
 
+    /// [`run_with_a_reported_commit`] with passing checks and an independent
+    /// review whose diff ended at `abc1234`: ready to land there.
+    fn run_ready_at_abc1234(run_id: &str) -> RunState {
+        let mut state = run_with_a_reported_commit();
+        let mut events = Vec::new();
+        for (seq, kind) in [
+            (
+                5,
+                EventKind::ReviewRequested {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    reviewer: "codex".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: Some("abc1234".to_string()),
+                },
+            ),
+            (
+                6,
+                EventKind::GatePassed {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    gate: shprd_core::gate::REVIEW_GATE.to_string(),
+                    findings: Vec::new(),
+                    source: Some(shprd_core::event::ReviewSource {
+                        reviewer: "codex".to_string(),
+                        findings_sha256: "0".repeat(64),
+                        request_seq: 5,
+                    }),
+                },
+            ),
+        ] {
+            events.push(Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            });
+        }
+        state
+            .tasks
+            .get_mut("T1")
+            .and_then(|task| task.attempts.last_mut())
+            .and_then(|attempt| attempt.report.as_mut())
+            .expect("a report")
+            .checks
+            .push(shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            ));
+        for event in &events {
+            state.apply(event).expect("the review folds");
+        }
+        state.run.as_mut().expect("run").run_id = run_id.to_string();
+        state.tasks.get_mut("T1").expect("task").approved_head = Some("abc1234".to_string());
+        state.tasks.get_mut("T1").expect("task").pr = Some(shprd_core::state::PrInfo {
+            number: 12,
+            url: "https://example.invalid/pr/12".to_string(),
+            head: "shprd/r1/T1".to_string(),
+            approved_head: Some("abc1234".to_string()),
+            merged: false,
+        });
+        state
+    }
+
+    #[test]
+    fn the_card_is_approved_only_at_the_tip_the_last_pass_read() {
+        let state = run_ready_at_abc1234("r-tip-test");
+        assert!(shprd_core::rules::ready_to_land(&state.tasks["T1"]).is_ok());
+        // A restart: no pass has read the tip, so nothing reads as approved.
+        let card = snapshot(&state, NOW);
+        assert!(!card.tasks[0].pr.as_ref().expect("pr").approved);
+        // The tip moved past the reviewed and approved commit: not approved,
+        // whatever head the pull request shows.
+        let mut facts = shprd_core::tick::Facts::default();
+        facts.tips.insert("T1".to_string(), "fff9999".to_string());
+        facts.prs.insert(
+            "T1".to_string(),
+            shprd_core::tick::PrFacts {
+                head: Some("abc1234".to_string()),
+                ..Default::default()
+            },
+        );
+        super::remember_facts(&state, &facts);
+        let card = snapshot(&state, NOW);
+        assert!(
+            !card.tasks[0].pr.as_ref().expect("pr").approved,
+            "the tip moved past the approved commit"
+        );
+        // At the reviewed, approved tip it is approved.
+        facts.tips.insert("T1".to_string(), "abc1234".to_string());
+        super::remember_facts(&state, &facts);
+        let card = snapshot(&state, NOW);
+        assert!(card.tasks[0].pr.as_ref().expect("pr").approved);
+    }
+
     #[test]
     fn a_landed_task_keeps_no_needs_you_card() {
         // The M9 gate found `/api/state` still listing the escalation that held a
@@ -881,6 +1195,7 @@ mod tests {
             default_action: "wait for a human to approve T1".to_string(),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         let open = snapshot(&state, NOW);
         assert_eq!(open.needs.len(), 1, "the task still waits on a person");
@@ -905,6 +1220,7 @@ mod tests {
             default_action: "answer it in its tab".to_string(),
             seq: 4,
             by_agent: false,
+            at_ms: 0,
         });
         let run_wide = snapshot(&state, NOW);
         assert_eq!(run_wide.needs.len(), 1, "{:?}", run_wide.needs);
@@ -960,6 +1276,7 @@ mod tests {
             default_action: String::from("retry, take it, or drop it"),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         state.asks.insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
@@ -1004,6 +1321,9 @@ mod tests {
         let answered = snapshot(&state, NOW);
         assert!(answered.needs.is_empty(), "{:?}", answered.needs);
         assert!(answered.asks.is_empty(), "{:?}", answered.asks);
+        // `GET /api/asks` lists through the same function (S7), so it drops the
+        // card too and the two endpoints cannot disagree.
+        assert!(super::open_asks(&state, NOW).is_empty());
     }
 
     #[test]
@@ -1038,6 +1358,7 @@ mod tests {
             default_action: String::from("spawn it by hand"),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         let waiting = snapshot(&state, NOW);
         assert_eq!(waiting.needs.len(), 1, "{:?}", waiting.needs);
@@ -1110,6 +1431,7 @@ mod tests {
             default_action: String::from(shprd_core::gate::ESCALATION_ACTION),
             seq: 4,
             by_agent: false,
+            at_ms: 0,
         });
         state.asks.insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
@@ -1170,6 +1492,7 @@ mod tests {
             default_action: String::from("create the workspace"),
             seq: 3,
             by_agent: false,
+            at_ms: 0,
         });
         let board = snapshot(&state, NOW);
         assert_eq!(board.needs.len(), 1, "{:?}", board.needs);
@@ -1792,11 +2115,12 @@ mod tests {
             snap.integration_pr.is_some(),
             "no forge answer yet is not a held card"
         );
-        // The forge comes back: the next look judges it for real.
+        // The forge comes back, but the stand-in is kept for a short while:
+        // a forge that is down is not asked again by every request.
         forge.1.set(false);
         crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
         let pr = snap.integration_pr.expect("still shown");
-        assert_eq!(pr.head.as_deref(), Some("aaa111"));
+        assert_eq!(pr.head, None, "served from the short-lived stand-in");
     }
 
     #[test]
@@ -2007,6 +2331,29 @@ mod tests {
     }
 
     #[test]
+    fn row_action_reads_accept_only_where_the_task_waits_on_the_person() {
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let words = |snap: &mut crate::dto::SnapshotDto| {
+            crate::snapshot::apply_row_action(snap);
+            snap.tasks[0].row_action
+        };
+        // Ready and the engine lands it: Review.
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].derived.for_you = false;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
+        // Ready and it waits for the person's Accept.
+        snap.tasks[0].awaits_accept = true;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
+        // Needs you reads Accept even when the coordinator settles it.
+        snap.tasks[0].awaits_accept = false;
+        snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
+        // A task still working is Review.
+        snap.tasks[0].derived.status = DerivedStatusDto::Working;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
+    }
+
+    #[test]
     fn for_you_is_true_only_for_what_is_the_persons() {
         use shprd_core::event::EventKind as K;
         let spawned = |task: &str| K::Spawned {
@@ -2032,6 +2379,7 @@ mod tests {
             body: "review brief not delivered".to_string(),
             default_action: "ask".to_string(),
             by_agent: false,
+            at_ms: 0,
         });
         assert!(!snapshot(&state, NOW).tasks[0].derived.for_you);
     }
@@ -2123,6 +2471,7 @@ mod tests {
             body: "review brief not delivered".to_string(),
             default_action: "ask".to_string(),
             by_agent: false,
+            at_ms: 0,
         });
         let task = snapshot(&state, NOW).tasks.remove(0);
         assert_eq!(task.derived.status, DerivedStatusDto::NeedsYou);
@@ -2138,6 +2487,7 @@ mod tests {
             body: "The local `main` has commits the remote lacks: abc fix".to_string(),
             default_action: "push".to_string(),
             by_agent,
+            at_ms: 0,
         };
         state.escalations.push(escalation(90, false));
         state.escalations.push(escalation(91, true));

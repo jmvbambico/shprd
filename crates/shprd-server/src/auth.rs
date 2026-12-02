@@ -35,7 +35,14 @@ pub const WRITE_HEADER: &str = "x-shprd";
 
 /// The peer address, inserted by [`peer`] for everything behind it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Peer(pub IpAddr);
+pub(crate) struct Peer {
+    /// The address a rate limit is keyed on.
+    pub address: IpAddr,
+    /// Whether the request really came from this machine: its socket was
+    /// loopback and nothing in it claimed to be a tunnel. The person's own
+    /// sign-in must not share the visitors' bucket (S36).
+    pub local: bool,
+}
 
 /// Records the address the request came from.
 ///
@@ -66,9 +73,23 @@ pub(crate) async fn peer(
         header_str(headers, HeaderName::from_static("x-forwarded-for")),
         header_str(headers, HeaderName::from_static("cf-connecting-ip")),
     );
-    request.extensions_mut().insert(Peer(address));
+    // The person's own client is the one `is_local_caller` names: a loopback
+    // address, a loopback name, and no tunnel header. Over a tunnel every peer
+    // is loopback too, but its headers say so, and the person's own loopback
+    // must not share the visitors' bucket (S36).
+    let local = is_local_caller(address, headers);
+    request.extensions_mut().insert(Peer { address, local });
     next.run(request).await
 }
+
+/// The headers a tunnel's edge adds to every request it forwards.
+const TUNNEL_HEADERS: [&str; 5] = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "forwarded",
+    "cf-connecting-ip",
+    "cf-ray",
+];
 
 /// Whether the request is a local caller: its client address (the recorded
 /// [`Peer`]) is loopback, it is addressed to a loopback name, and it carries
@@ -79,15 +100,9 @@ pub(crate) async fn peer(
 pub(crate) fn is_local_caller(peer: IpAddr, headers: &HeaderMap) -> bool {
     peer.is_loopback()
         && shprd_remote::hosts::is_loopback_request(host_of(headers))
-        && [
-            "x-forwarded-for",
-            "x-forwarded-host",
-            "forwarded",
-            "cf-connecting-ip",
-            "cf-ray",
-        ]
-        .iter()
-        .all(|name| !headers.contains_key(HeaderName::from_static(name)))
+        && !TUNNEL_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(HeaderName::from_static(name)))
 }
 
 /// Refuses a request addressed to a name this service does not answer to.
@@ -109,8 +124,14 @@ pub(crate) async fn require(
     request: Request,
     next: Next,
 ) -> Response {
-    let gate = gate_request(&request);
-    let decision = state.remote.decide(&gate);
+    // A session's check reads the sessions file and takes its lock: file work,
+    // so the decision runs on a blocking thread, not on the reactor.
+    let owned = OwnedGate::of(&gate_request(&request));
+    let remote = state.remote.clone();
+    let decision = match tokio::task::spawn_blocking(move || remote.decide(&owned.view())).await {
+        Ok(decision) => decision,
+        Err(err) => Err(shprd_remote::GateError::Failed(err.to_string())),
+    };
     match decision {
         Ok(door) => {
             let mut request = request;
@@ -121,9 +142,67 @@ pub(crate) async fn require(
     }
 }
 
+/// A [`GateRequest`] that owns its strings, so it can cross to another thread.
+struct OwnedGate {
+    host: Option<String>,
+    method: String,
+    origin: Option<String>,
+    bearer: Option<String>,
+    cookies: Option<String>,
+    write_header: bool,
+    upgrade: bool,
+    peer: IpAddr,
+    local: bool,
+}
+
+impl OwnedGate {
+    /// Copies what the gate reads out of a borrowed request.
+    fn of(gate: &GateRequest<'_>) -> Self {
+        Self {
+            host: gate.host.map(str::to_string),
+            method: gate.method.to_string(),
+            origin: gate.origin.map(str::to_string),
+            bearer: gate.bearer.map(str::to_string),
+            cookies: gate.cookies.map(str::to_string),
+            write_header: gate.write_header,
+            upgrade: gate.upgrade,
+            peer: gate.peer,
+            local: gate.local,
+        }
+    }
+
+    /// The request as the gate takes it.
+    fn view(&self) -> GateRequest<'_> {
+        GateRequest {
+            host: self.host.as_deref(),
+            method: &self.method,
+            origin: self.origin.as_deref(),
+            bearer: self.bearer.as_deref(),
+            cookies: self.cookies.as_deref(),
+            write_header: self.write_header,
+            upgrade: self.upgrade,
+            peer: self.peer,
+            local: self.local,
+        }
+    }
+}
+
 /// What one request looks like to the gate.
 fn gate_request(request: &Request) -> GateRequest<'_> {
+    // A router driven without a socket (every test) has no [`Peer`]: it is
+    // loopback, and what it names decides, exactly as the recorded address does.
+    let peer = request
+        .extensions()
+        .get::<Peer>()
+        .map(|peer| peer.address)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let local = request
+        .extensions()
+        .get::<Peer>()
+        .map(|peer| peer.local)
+        .unwrap_or_else(|| is_local_caller(peer, request.headers()));
     GateRequest {
+        local,
         host: host_of(request.headers()),
         method: request.method().as_str(),
         origin: header_str(request.headers(), header::ORIGIN),
@@ -131,11 +210,7 @@ fn gate_request(request: &Request) -> GateRequest<'_> {
         cookies: header_str(request.headers(), header::COOKIE),
         write_header: carries_write_header(request),
         upgrade: is_socket_upgrade(request.headers()),
-        peer: request
-            .extensions()
-            .get::<Peer>()
-            .map(|peer| peer.0)
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        peer,
     }
 }
 

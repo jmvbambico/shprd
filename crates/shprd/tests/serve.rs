@@ -1108,22 +1108,14 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
     let _service = Service::start(repo.path(), state.path(), home.path());
 
     // It is there as soon as the service is: a window that starts first has a
-    // real answer rather than a missing file.
-    // The path is read fresh each time: under load the service's directory
-    // appears a moment after its banner.
-    let mut text = None;
-    for _ in 0..300 {
-        if let Ok(read) = fs::read_to_string(repo_dir(state.path()).join("changes")) {
-            text = Some(read);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let change = repo_dir(state.path()).join("changes");
-    let first: Value = serde_json::from_str(&text.expect("the change file is written at start"))
-        .expect("the change file is JSON");
-    let start_seq = first["seq"].as_u64().expect("a sequence");
-    assert_eq!(start_seq, 1, "the run start is the log's first event");
+    // real answer rather than a missing file. The path is read fresh each time:
+    // under load the service's directory appears a moment after its banner.
+    let first = wait_for_change_seq(state.path(), 1, "the change file is written at start");
+    assert_eq!(
+        first["seq"].as_u64(),
+        Some(1),
+        "the run start is the log's first event"
+    );
     assert!(first["at_ms"].as_u64().expect("a time") > 0);
 
     // A write through the API moves it, ahead of the answer the caller reads.
@@ -1141,10 +1133,11 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
         post_action(&format!("{base}/api/action"), &token, true, &added),
         Ok(200)
     );
-    let second: Value =
-        serde_json::from_str(&fs::read_to_string(&change).expect("the change file is there"))
-            .expect("JSON");
-    assert_eq!(second["seq"].as_u64(), Some(2), "{second}");
+    let second = wait_for_change_seq(
+        state.path(),
+        first["seq"].as_u64().unwrap() + 1,
+        "a write through the API moves the file",
+    );
     assert!(
         second["at_ms"].as_u64() >= first["at_ms"].as_u64(),
         "the file moves forward"
@@ -1158,22 +1151,38 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
         state.path(),
         &["task", "status", "T1", "--msg", "from the command line"],
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut third = second.clone();
-    while Instant::now() < deadline {
-        third =
-            serde_json::from_str(&fs::read_to_string(&change).expect("the change file is there"))
-                .expect("JSON");
-        if third["seq"].as_u64() == Some(3) {
-            break;
+    let before = second["seq"].as_u64().expect("a seq");
+    wait_for_change_seq(
+        state.path(),
+        before + 1,
+        "a write by another process reaches a watching mod",
+    );
+}
+
+/// Waits (up to 60 s, polling every 50 ms) for the change file to hold `seq` or
+/// later (one write can append several events, so the file may skip a number),
+/// and returns it. A missing, half-seen or older file is not a failure yet: the
+/// file is a hint written after the ledger, and on a loaded runner the file
+/// system's notice of the other process's write can be late.
+fn wait_for_change_seq(state: &Path, seq: u64, what: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last = String::from("no file yet");
+    loop {
+        let path = repo_dir(state).join("changes");
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text)
+                && value["seq"].as_u64().is_some_and(|got| got >= seq)
+            {
+                return value;
+            }
+            last = text;
         }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: wanted seq {seq} or later within 60 s, last saw {last}"
+        );
         sleep(Duration::from_millis(50));
     }
-    assert_eq!(
-        third["seq"].as_u64(),
-        Some(3),
-        "a write by another process reaches a watching mod: {third}"
-    );
 }
 
 /// The one service's directory under this state home.
@@ -1190,4 +1199,128 @@ fn repo_dir(state: &Path) -> PathBuf {
         .and_then(|mut dirs| dirs.find_map(|entry| entry.ok()))
         .map(|entry| entry.path())
         .unwrap_or_else(|| repos.join("none"))
+}
+
+/// Runs `shprd serve` for a test, from `cwd`, with a private home and state.
+fn serve_in(cwd: &Path, repo: Option<&Path>, state: &Path, home: &Path) -> std::process::Output {
+    let mut command = Command::new(BIN);
+    isolate(&mut command, state);
+    command.current_dir(cwd);
+    if let Some(repo) = repo {
+        command.args(["--repo", &repo.display().to_string()]);
+    }
+    command
+        .args([
+            "--home",
+            &home.display().to_string(),
+            "serve",
+            "--port",
+            "0",
+        ])
+        .env("XDG_STATE_HOME", state)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env_remove("SHPRD_REPO")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A refused start exits at once. One that is not refused would serve for
+    // ever, so it gets a deadline (SHP-123: this call once held a macOS CI job
+    // for six hours) and the test fails with what it printed.
+    let mut child = command.spawn().expect("serve runs");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if child.try_wait().expect("waiting for serve").is_some() {
+            return child.wait_with_output().expect("serve's output");
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("serve's output");
+    panic!(
+        "serve was neither refused nor stopped within 60 seconds; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Waits for the repository's claim, which a service writes when it takes the
+/// run on. That is after `service.json`, so a second start that goes the moment
+/// the record appears can beat the claim and be served instead of refused.
+fn wait_for_claim(repo: &Path) {
+    let claim = repo.join(".shprd").join("engine.json");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if claim.exists() {
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    panic!("the service never wrote {}", claim.display());
+}
+
+#[test]
+fn a_second_serve_on_the_same_run_is_refused_whatever_its_state_directory() {
+    let (repo, state, home) = repo_with_a_run();
+    let first = Service::start(repo.path(), state.path(), home.path());
+    wait_for_claim(repo.path());
+    // The repository names its holder: a second engine with its own state
+    // directory and home still finds the first, and says where it is.
+    let (state2, home2) = (
+        TempDir::new().expect("state dir"),
+        TempDir::new().expect("home dir"),
+    );
+    let second = serve_in(repo.path(), Some(repo.path()), state2.path(), home2.path());
+    assert_eq!(second.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("already running") && stderr.contains("--repo"),
+        "{stderr}"
+    );
+    first.stop();
+}
+
+#[test]
+fn a_private_home_serve_in_a_worktree_is_refused_unless_repo_names_one_under_the_home() {
+    let git = |dir: &Path, args: &[&str]| {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=shprd test",
+                "-c",
+                "user.email=t@example.com",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let (real, state, home) = repo_without_a_run();
+    git(real.path(), &["init", "-q", "-b", "main"]);
+    git(
+        real.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    let tree = TempDir::new().expect("worktree dir");
+    let tree_path = tree.path().join("wt");
+    git(
+        real.path(),
+        &["worktree", "add", "-q", &tree_path.display().to_string()],
+    );
+    // Started from inside the worktree, the root resolves to the real
+    // repository, which is not under the private home: refused.
+    let refused = serve_in(&tree_path, None, state.path(), home.path());
+    assert_eq!(refused.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("not under it") && stderr.contains("--repo"),
+        "{stderr}"
+    );
+    // Naming a repository under that home starts.
+    let inside = home.path().join("repo");
+    fs::create_dir_all(&inside).expect("repo under the home");
+    let service = Service::start(&inside, state.path(), home.path());
+    service.stop();
 }

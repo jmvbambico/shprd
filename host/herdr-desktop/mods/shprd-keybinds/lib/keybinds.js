@@ -92,6 +92,7 @@ export function groupOf(section, action) {
  * `commands()`), the fallback for a command this module has no name for.
  */
 export function nameOf(action, about = new Map()) {
+  action = String(action ?? "");
   if (action.startsWith("send:")) return SENDS[action.slice(5)] ?? "Type text";
   const [name, arg] = action.split(/:(.*)/s);
   if (NAMES[name]) return NAMES[name](arg);
@@ -99,7 +100,7 @@ export function nameOf(action, about = new Map()) {
   const said = (about.get(name) ?? "").split(/\s*[(:;,]|\.(\s|$)/)[0].trim();
   if (said) return said;
   const last = name.split(".").pop().replace(/[-_]/g, " ");
-  return last[0].toUpperCase() + last.slice(1);
+  return last === "" ? action : last[0].toUpperCase() + last.slice(1);
 }
 
 const SPECIAL = { pageup: "PageUp", pagedown: "PageDown", escape: "Esc", backspace: "Backspace" };
@@ -110,7 +111,7 @@ export function keyText(stroke, mac = false) {
     ? { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘", fn: "fn" }
     : { ctrl: "Ctrl", alt: "Alt", shift: "Shift", cmd: "Super", fn: "Fn" };
   const alias = { secondary: mac ? "cmd" : "ctrl", super: "cmd", win: "cmd" };
-  return stroke
+  return String(stroke ?? "")
     .trim()
     .split(/\s+/)
     .map((one) => {
@@ -124,7 +125,7 @@ export function keyText(stroke, mac = false) {
       if (/^[A-Z]$/.test(key)) held.add("shift");
       const label =
         SPECIAL[key.toLowerCase()] ??
-        (key.length === 1 ? key.toUpperCase() : key[0].toUpperCase() + key.slice(1).toLowerCase());
+        (key.length === 1 ? key.toUpperCase() : key === "" ? "" : key[0].toUpperCase() + key.slice(1).toLowerCase());
       return [...Object.keys(names).filter((m) => held.has(m)).map((m) => names[m]), label].join(
         mac ? "" : "+",
       );
@@ -148,8 +149,10 @@ export function grouped(list, { layout = "", about = new Map(), mac = false } = 
       k.action !== "terminal" &&
       !(k.section.startsWith("layout:") && k.section !== shown),
   );
-  const mine = new Set(all.filter((k) => k.section === shown).map((k) => k.keys));
-  const live = all.filter((k) => !(k.section === "global" && mine.has(k.keys)));
+  // Strokes are compared as the keys they are, not as the strings they were
+  // written in: `ctrl-shift-k` and `shift-ctrl-k` are one stroke.
+  const mine = new Set(all.filter((k) => k.section === shown).map((k) => keyText(k.keys)));
+  const live = all.filter((k) => !(k.section === "global" && mine.has(keyText(k.keys))));
   const groups = new Map();
   for (const k of live) {
     const group = groupOf(k.section, k.action);

@@ -208,37 +208,83 @@ fn dry_lines(state: &RunState) -> Vec<String> {
         .collect()
 }
 
-/// The seq of the event that resolved `escalation`, when the log holds one.
+/// The log's settling events, indexed by what they settle: an escalation's own
+/// seq, a review request's task, and a gate result's task and gate.
 ///
-/// A land failure or a "ready to land" notice is resolved by the task's landing
-/// (or its being integrated or dropped); a review kickoff that was not delivered
-/// by the review's gate result, or by the review being requested again; a
-/// dismissed card by its dismissal.
-fn resolved_by(escalation: &Escalation, events: &[Event]) -> Option<u64> {
+/// [`resolved_in`] finds the first event after an escalation that settles it; the
+/// index holds the same events in log order, so the first match it finds is the
+/// same one.
+struct ResolverIndex<'a> {
+    /// `NeedDismissed`, by the seq of the need it dismissed.
+    dismissed: std::collections::BTreeMap<u64, u64>,
+    /// `TaskLanded`, `Integrated` and `TaskDropped`, by task.
+    task_events: std::collections::BTreeMap<&'a str, Vec<(u64, bool)>>,
+    /// Review `GatePassed`/`GateFailed` and `ReviewRequested`, by task.
+    reviews: std::collections::BTreeMap<&'a str, Vec<u64>>,
+}
+
+/// Indexes the events that settle an escalation.
+fn resolver_index(events: &[Event]) -> ResolverIndex<'_> {
+    let mut index = ResolverIndex {
+        dismissed: std::collections::BTreeMap::new(),
+        task_events: std::collections::BTreeMap::new(),
+        reviews: std::collections::BTreeMap::new(),
+    };
+    for event in events {
+        match &event.kind {
+            EventKind::NeedDismissed { need } => {
+                index.dismissed.entry(*need).or_insert(event.seq);
+            }
+            EventKind::TaskLanded { task, outcome, .. } => index
+                .task_events
+                .entry(task)
+                .or_default()
+                .push((event.seq, outcome.is_landed())),
+            EventKind::Integrated { task, .. } | EventKind::TaskDropped { task, .. } => {
+                index
+                    .task_events
+                    .entry(task)
+                    .or_default()
+                    .push((event.seq, true));
+            }
+            EventKind::GatePassed { task, gate, .. } | EventKind::GateFailed { task, gate, .. }
+                if gate == "review" =>
+            {
+                index.reviews.entry(task).or_default().push(event.seq);
+            }
+            EventKind::ReviewRequested { task, .. } => {
+                index.reviews.entry(task).or_default().push(event.seq);
+            }
+            _ => {}
+        }
+    }
+    index
+}
+
+/// The seq of the event an index holds that resolved `escalation`.
+fn resolved_in(escalation: &Escalation, index: &ResolverIndex<'_>) -> Option<u64> {
     let after = escalation.seq;
     let task = escalation.task.as_deref();
+    if let Some(seq) = index.dismissed.get(&after).filter(|seq| **seq > after) {
+        return Some(*seq);
+    }
+    let task = task?;
     let kickoff = cards_not_delivered(&escalation.body);
-    events
-        .iter()
-        .filter(|event| event.seq > after)
-        .find(|event| match &event.kind {
-            EventKind::NeedDismissed { need } => *need == after,
-            EventKind::TaskLanded {
-                task: t, outcome, ..
-            } => outcome.is_landed() && Some(t.as_str()) == task,
-            EventKind::Integrated { task: t, .. } | EventKind::TaskDropped { task: t, .. } => {
-                Some(t.as_str()) == task
-            }
-            EventKind::GatePassed { task: t, gate, .. } => {
-                kickoff && gate == "review" && Some(t.as_str()) == task
-            }
-            EventKind::GateFailed { task: t, gate, .. } => {
-                kickoff && gate == "review" && Some(t.as_str()) == task
-            }
-            EventKind::ReviewRequested { task: t, .. } => kickoff && Some(t.as_str()) == task,
-            _ => false,
+    let mut settling: Vec<u64> = index
+        .task_events
+        .get(task)
+        .map(|events| {
+            events
+                .iter()
+                .filter(|(seq, landed)| *seq > after && *landed)
+                .map(|(seq, _)| *seq)
+                .collect()
         })
-        .map(|event| event.seq)
+        .unwrap_or_default();
+    if kickoff && let Some(events) = index.reviews.get(task) {
+        settling.extend(events.iter().filter(|seq| **seq > after).copied());
+    }
+    settling.into_iter().min()
 }
 
 /// Whether `body` says a review's first turn never arrived.
@@ -256,8 +302,11 @@ fn cards_not_delivered(body: &str) -> bool {
 fn escalation_lines(state: &RunState, events: &[Event]) -> Vec<String> {
     let mut open: Vec<&Escalation> = Vec::new();
     let mut resolved: Vec<(u64, Option<u64>)> = Vec::new();
+    // Each escalation scanned the whole log, and the brief is drawn on every
+    // board derive: one index, read once per escalation (A48).
+    let index = resolver_index(events);
     for escalation in &state.escalations {
-        let by = resolved_by(escalation, events);
+        let by = resolved_in(escalation, &index);
         if by.is_none() && cards::card(state, escalation).is_some() {
             open.push(escalation);
         } else {

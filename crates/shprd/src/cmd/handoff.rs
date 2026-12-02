@@ -195,7 +195,9 @@ fn checkpoint(worktree: &Path, from: &str) -> Result<String, CliError> {
     })?;
     if !clean {
         let message = format!("wip(shprd): checkpoint before hand-off from {from}");
-        git.run(&["add", "-A"])
+        // A checkpoint must not capture a credential the agent happened to
+        // write: the same names the first commit refuses (`changed::looks_secret`).
+        stage_but_secrets(&git)
             .map_err(|err| CliError::other(anyhow!(err).context("staging the outgoing work")))?;
         // The commit carries its own identity and skips the hooks: an
         // unattended checkpoint must not depend on the machine's git config.
@@ -286,11 +288,27 @@ fn old_pane_tail(
     let record = spawn::tab_path(&env.briefs_dir, &env.run, task, attempt.n);
     let wanted = std::fs::read_to_string(record).ok()?;
     let wanted = wanted.trim().to_string();
-    let tabs = spawn::all_handles(mux);
+    let tabs = spawn::all_handles(mux).ok()?;
     let tab = tabs.iter().find(|tab| tab.id.as_str() == wanted)?;
     let text = mux.read(&tab.root_pane, PANE_TAIL_LINES).ok()?;
     let text = text.trim_end().to_string();
     if text.is_empty() { None } else { Some(text) }
+}
+
+/// Stages the worktree, leaving the files that look like credentials out.
+fn stage_but_secrets(git: &Git) -> Result<(), shprd_git::git::GitError> {
+    git.run(&["add", "-A"])?;
+    let staged = git.run(&["diff", "--cached", "--name-only"])?;
+    for path in staged
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if shprd_git::changed::looks_secret(path) {
+            git.run(&["rm", "--cached", "--quiet", "--ignore-unmatch", path])?;
+        }
+    }
+    Ok(())
 }
 
 /// What the hand-off section of the brief says, as data.
@@ -421,11 +439,36 @@ pub fn handoff(
         .role(spawn::BRIEF_ROLE)
         .map(|role| role.lines())
         .unwrap_or_default();
-    let to_line = worker_lines.iter().find(|line| line.agent == to.agent);
+    // The line is the program and its model: a `to` that names a model is
+    // that model's line, so two lines of one program keep their own settings.
+    let to_line = worker_lines
+        .iter()
+        .find(|line| {
+            line.agent == to.agent
+                && to
+                    .model
+                    .as_ref()
+                    .is_none_or(|model| line.model.as_ref() == Some(model))
+        })
+        .or_else(|| worker_lines.iter().find(|line| line.agent == to.agent));
     if to.model.is_none()
         && let Some(line) = to_line
     {
         to.model = line.model.clone();
+    }
+    // A model of another vendor's on a single-vendor program (the outgoing
+    // program's model carried over) is refused here, at the hand-off, not at
+    // the launch or the review (A31).
+    if let Some(model) = to.model.as_deref()
+        && let Ok(families) = env.data_dir.families()
+        && let Ok(program) = spawn::program_of(env.programs.as_slice(), &to.agent)
+        && let Some(family) = families.foreign_model(&program.spec, model)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "{} cannot run `{model}`: that is a {family} model, so {:?} cannot be handed to it",
+            to.agent,
+            task.id
+        )));
     }
     // Refuse before any effect: a refused hand-off must leave nothing behind.
     let handed_off = EventKind::HandedOff {
@@ -579,6 +622,7 @@ pub fn handoff(
             brief: &brief,
             brief_path: &brief_path,
             worktree: &continuing,
+            tab_record: None,
         },
     );
     let (tab_id, title, ready) = match opened {
@@ -863,7 +907,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m5".to_string(),
             })
@@ -889,7 +933,7 @@ project_dirs = []
             SpawnEnv {
                 ctx,
                 layout: Layout::default_for_home(self.home.path()),
-                briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                briefs_dir: Layout::from_settings(self.home.path(), self.root()).briefs_dir(),
                 prompts_dir: shprd_core::prompts::prompts_dir(&self.home.path().join(".config")),
                 home: self.home.path().to_path_buf(),
                 settings: shprd_core::settings::Loaded::default(),
@@ -1064,7 +1108,7 @@ project_dirs = []
         assert_eq!(task.status, TaskStatus::Working);
         let space = spawn::agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = spawn::all_handles(&mux);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
         assert_eq!(tabs.len(), 1, "the old tab should be closed: {tabs:?}");
         assert_eq!(tabs[0].title, "pi·T1");
         assert!(
@@ -1164,6 +1208,7 @@ project_dirs = []
             .commit(shprd_core::event::EventKind::ReviewSkipped {
                 task: "T1".to_string(),
                 attempt: 1,
+                settings: String::new(),
             })
             .unwrap_or_else(|err| panic!("{err}"));
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
@@ -1270,6 +1315,7 @@ project_dirs = []
         let worktree = seed(&mux, &env);
         // What the outgoing agent last printed, which the newcomer should see.
         let pane = spawn::all_handles(&mux)
+            .unwrap_or_default()
             .into_iter()
             .next()
             .map(|tab| tab.root_pane)
@@ -1600,7 +1646,7 @@ project_dirs = []
         );
         let space = spawn::agent_space(&mux, &env).unwrap_or_else(|err| panic!("{err}"));
         let _ = &space;
-        let tabs = spawn::all_handles(&mux);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
         assert!(
             tabs.is_empty(),
             "the newcomer's tab was left open: {tabs:?}"

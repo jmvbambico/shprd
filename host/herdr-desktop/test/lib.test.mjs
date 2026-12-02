@@ -97,7 +97,12 @@ test("service.json is accepted only with a usable port and an id", async () => {
   const good = '{"port": 7788, "id": "abc", "pid": 12, "version": "0.1.0"}';
   assert.deepEqual(
     await readServiceRecord("/f", async () => good),
-    { port: 7788, id: "abc", pid: 12, version: "0.1.0", root: "" },
+    { port: 7788, id: "abc", pid: 12, version: "0.1.0", root: "", userKey: "" },
+  );
+  // A service names where it keeps the user key (the path, never the key).
+  assert.equal(
+    (await readServiceRecord("/f", async () => '{"port": 7788, "id": "abc", "user_key": "/h/.config/shprd/user.key"}')).userKey,
+    "/h/.config/shprd/user.key",
   );
 
   const read = (text) => async () => text;
@@ -281,6 +286,8 @@ test("every call carries the token, and a write carries x-shprd too", async () =
 });
 
 test("a shown repository with no running coordinator asks the service to start one, at most once in a while", async () => {
+  // Only the window's one board reader asks (`lib/feed.js`, D21): a read of the board
+  // asks nothing by itself.
   forgetWoken();
   let live = [];
   const calls = [];
@@ -295,14 +302,17 @@ test("a shown repository with no running coordinator asks the service to start o
     { fetch: doFetch },
   );
   await client.state();
-  await client.state();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(calls.filter((c) => c === "POST /api/repos").length, 0, `a plain read wakes nothing: ${calls}`);
+  client.wakeCoordinator(await client.state());
+  client.wakeCoordinator(await client.state());
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(calls.filter((c) => c === "POST /api/repos").length, 1, `${calls}`);
   // A running coordinator is left alone.
   forgetWoken();
   calls.length = 0;
   live = [{ role: "coordinator", program: "claude" }];
-  await client.state();
+  client.wakeCoordinator(await client.state());
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(calls.filter((c) => c === "POST /api/repos").length, 0, `${calls}`);
   assert.ok(WAKE_EVERY_MS >= 10_000);
@@ -402,17 +412,19 @@ test("a read that runs out of time is no answer, and a strict read says so", asy
     },
   );
 
-  // A write is not bounded by the client at all: the person pressed a button,
-  // so it waits for whatever the service says.
-  const before = bounds.length;
-  let settled = false;
-  const write = client.action({ kind: "task.status", task: "T1", msg: "x" }).then(() => {
-    settled = true;
-  });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(settled, false, "the write is still waiting, as it must be");
-  assert.equal(bounds.length, before, "and it was never handed to the wait");
-  void write;
+  // A write is bounded too (D3), at WRITE_WAIT: a POST nothing answers is a no-answer
+  // that says the outcome is unknown, so the control that sent it is free again.
+  bounds.length = 0;
+  await assert.rejects(
+    () => client.action({ kind: "task.status", task: "T1", msg: "x" }),
+    (err) => {
+      assert.equal(err.code, "no-answer");
+      assert.match(err.message, /check the row before pressing again/);
+      return true;
+    },
+  );
+  const wrote = bounds.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(wrote >= 5990 && wrote <= 6010, `a write asks for WRITE_WAIT, asked ${wrote}`);
 });
 
 test("the long poll names the sequence and the wait it wants", async () => {
@@ -503,7 +515,7 @@ test("the change file is read through the injected reader", async () => {
   assert.equal(await readChange("/nowhere"), null);
 });
 
-test("following reports the first reading and then only real changes", async () => {
+test("following takes the first reading as its baseline and reports only real changes", async () => {
   const dir = "/state/shprd";
   const file = changeFile(dir);
   let text = '{"seq": 1, "at_ms": 10}';
@@ -538,10 +550,9 @@ test("following reports the first reading and then only real changes", async () 
     { read, watch },
   );
   await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.deepEqual(seen, [
-    { seq: 1, at: 10 },
-    { seq: 2, at: 20 },
-  ]);
+  // The caller has just read what the file says when the loop starts: that is not a
+  // change, or every attach reads the board twice (D21).
+  assert.deepEqual(seen, [{ seq: 2, at: 20 }]);
   void loop;
 });
 
@@ -559,7 +570,22 @@ test("a watcher that rejects ends the loop instead of the panel", async () => {
       },
     },
   );
-  assert.equal(read, 1, "the first reading still happened");
+  assert.equal(read, 0, "the baseline is not a change, and the loop ended");
+  let initial = 0;
+  await followChanges(
+    "/state/shprd",
+    () => {
+      initial += 1;
+    },
+    {
+      initial: true,
+      read: async () => '{"seq": 1, "at_ms": 1}',
+      watch: async () => {
+        throw new Error("the folder is not there");
+      },
+    },
+  );
+  assert.equal(initial, 1, "a caller that asks for the first reading gets it");
 });
 
 // SHPR-19: a mod's only clock is `cx.sleep` and the runtime allows 1024
@@ -844,4 +870,39 @@ test("a prefixed task id (SHP-12) reads as it is, and an attempt label keeps its
   assert.equal(ref("SHP-12"), "SHP-12");
   assert.equal(ref("JMN-3"), "JMN-3");
   assert.equal(ref("SHP-12·a2"), "SHP-12·a2");
+});
+
+test("the login password rows ask for what each change needs, and the user key is read from the person's shprd config", async () => {
+  const { passwordRequest, passwordWord } = await import("../mods/lib/settings.js");
+  const { userKeyFile, readUserKey, userKeyHeader, needsUserKey } = await import("../mods/lib/userkey.js");
+  assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a", again: "a" }).body, { password: "a" });
+  assert.match(passwordRequest({ set: false, mode: "set", next: "  ", again: "  " }).error, /new password/);
+  assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "b" }).error, /not the same/);
+  assert.match(passwordRequest({ set: true, mode: "set", next: "a", again: "a" }).error, /current/);
+  assert.deepEqual(passwordRequest({ set: true, mode: "set", current: "c", next: "a", again: "a" }).body, { password: "a", current: "c" });
+  assert.match(passwordRequest({ set: true, mode: "clear" }).error, /current/);
+  assert.deepEqual(passwordRequest({ set: true, mode: "clear", current: "c" }).body, { clear: true, current: "c" });
+  assert.deepEqual(passwordRequest({ set: true, mode: "unlock", current: "c" }), { path: "/api/password/unlock", body: { password: "c" } });
+  assert.match(passwordRequest({ set: true, mode: "unlock" }).error, /login password/);
+  assert.match(passwordRequest({ set: false, mode: "unlock", current: "c" }).error, /Set a password/);
+  assert.equal(passwordWord({ data: { set: false } }), "Not set");
+  assert.equal(passwordWord({ data: { set: true, key: true } }), "Set");
+  assert.equal(passwordWord({ data: { set: true, key: false } }), "Set · enter it once here");
+  assert.equal(passwordWord({ data: { set: false, unreadable: true, path: "/s/web-auth.json" } }), "The password file could not be read: /s/web-auth.json");
+  assert.equal(passwordWord(null), null);
+  // The key: <home>/.config/shprd/user.key, read fresh, trimmed, sent only for Accept and Override.
+  herdr.setHome("/private/tmp/shprd-test-2099-home");
+  assert.equal(userKeyFile(), "/private/tmp/shprd-test-2099-home/.config/shprd/user.key");
+  assert.equal(await readUserKey(), null, "no file, no key");
+  assert.equal(await userKeyHeader(), null);
+  herdr.putFile(userKeyFile(), "  \n");
+  assert.equal(await readUserKey(), null, "an empty file is no key");
+  herdr.putFile(userKeyFile(), "abc123\n");
+  assert.deepEqual(await userKeyHeader(), { "x-shprd-user-key": "abc123" });
+  herdr.putFile(userKeyFile(), () => {
+    throw new Error("denied");
+  });
+  assert.equal(await readUserKey(), null, "an unreadable file is no key");
+  assert.ok(needsUserKey("task.accept") && needsUserKey("task.override"));
+  assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
 });

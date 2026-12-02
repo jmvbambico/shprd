@@ -24,7 +24,7 @@
 // every mod folder that uses it. Edit the source, never a copy.
 
 import { attempt, cut, rowActions, taskById } from "./board.js";
-import { STATUS } from "./tokens.js";
+import { STATUS, isOver } from "./tokens.js";
 import { agentsOfTask } from "./tree.js";
 
 /** How much of an agent's summary a card shows before the rest folds away. */
@@ -36,6 +36,9 @@ export const FILES_SHOWN = 8;
 /** The card's words, in one place so the header, the sections and the tests agree. */
 export const WORDS = {
   title: "Accept",
+  // Accept or Override refused for want of the user key (no login password set yet).
+  locked: "A login password must be set in Settings first to accept or override tasks here.",
+  openSettings: "Open Settings",
   question: (ref) => `Accept ${ref}?`,
   reading: "Reading the task…",
   notYet: "not acceptable right now",
@@ -313,7 +316,7 @@ export function reviewLine(task) {
  */
 export function verbs(task, policy, changes = null) {
   const status = task?.status;
-  const live = status !== "integrated" && status !== "dropped";
+  const live = !isOver(task);
   if (!live) return { accept: false, acceptBlocked: null, sendBack: false, drop: false, note: null };
   // Accept is for work that has been decided: a review that passed, which is
   // what `passed` and the Ready word mean. A hand-in nobody has reviewed yet is
@@ -399,8 +402,29 @@ export function threadAgent(state, taskId, now = Date.now()) {
   const mine = agentsOfTask(state, taskId, now);
   const newest = (list) =>
     list.reduce((best, agent) => (began(agent) >= began(best) ? agent : best), null);
-  return newest(mine.filter((agent) => agent.state !== "done")) ?? newest(mine);
+  // A task whose hand-in is in keeps its last agent here: the service stops
+  // listing an ended agent (`crates/shprd-server/src/live.rs`), and a finished
+  // task's Terminal segment then had nothing at all to show (D16). The record's
+  // own attempt says which agent it ran, and its screen is still on disk.
+  const done = newest(mine.filter((agent) => agent.state !== "done"));
+  if (done) return done;
+  const ended = newest(mine);
+  if (ended) return ended;
+  const attempt = (taskById(state, taskId)?.attempts ?? []).at(-1);
+  if (!attempt?.agent) return null;
+  return {
+    id: attempt.agent,
+    task: taskId,
+    role: attempt.reviews?.length > 0 ? "reviewer" : "worker",
+    program: attempt.agent,
+    state: "done",
+    terminal: null,
+    started_ms: null,
+    ended_ms: null,
+  };
 }
+
+
 
 /**
  * Whether the window holds `agent`'s terminal, so its block can show it: the

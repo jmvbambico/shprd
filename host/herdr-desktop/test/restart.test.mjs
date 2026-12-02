@@ -333,10 +333,11 @@ test("a board read that runs out of time is a failure, not the board the panel h
 
     // The service is still in `service.json`, but its board never answers. The
     // wait (`cx.sleep`) resolves at once, so the guarded read gives up, and the
-    // strict read turns that into a failure the panel drops its client over.
+    // strict read turns that into a failure. The client stays (D2): `attach` swaps it
+    // when `service.json` names another service, and a verb pressed now is not dropped.
     answering = false;
     await view.refresh();
-    assert.equal(view.client, null, "a dead read is a dead client");
+    assert.notEqual(view.client, null, "a slow read does not take the client away");
     assert.notEqual(view.failure, null, "and it is said, not silently kept");
   } finally {
     globalThis.fetch = real;

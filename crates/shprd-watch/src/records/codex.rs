@@ -12,8 +12,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, each_json_line,
-    parse_rfc3339_ms, secs_to_ms, truncate,
+    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded,
+    cut_incremental, each_json_line, parse_rfc3339_ms, secs_to_ms, status_of, truncate,
 };
 
 /// Scan one Codex rollout for errors and usage.
@@ -69,21 +69,19 @@ pub fn scan_codex(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
 /// person's message after it means the cut is over. A message shprd itself sent
 /// to carry on does not start the tries again (`NUDGE_MARK`).
 pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
-    let mut cut: Option<Cut> = None;
-    let mut tries = 0u32;
-    each_json_line(path, |line| {
+    cut_incremental(path, |line, cut, tries| {
         let Some(payload) = line.get("payload") else {
             return;
         };
         let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match (line.get("type").and_then(|v| v.as_str()), kind) {
-            (Some("event_msg"), "task_started") => cut = None,
+            (Some("event_msg"), "task_started") => *cut = None,
             (Some("event_msg"), "task_complete" | "turn_aborted") => {
                 let Some(error) = payload.get("error").filter(|e| e.is_object()) else {
-                    cut = None;
+                    *cut = None;
                     return;
                 };
-                tries = tries.saturating_add(1);
+                *tries = tries.saturating_add(1);
                 let message = error
                     .get("message")
                     .and_then(|v| v.as_str())
@@ -102,18 +100,18 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                     .and_then(|v| v.as_str())
                     .map(|turn| format!("codex-{turn}"))
                     .unwrap_or_else(|| format!("codex-{at}"));
-                cut = Some(Cut {
+                *cut = Some(Cut {
                     id,
-                    kind: classify(&format!("{code} {message}")),
+                    kind: classify_coded(code, status_of(Some(error)), message),
                     message: truncate(message),
                     at_ms: at,
                     resets_at_ms: None,
-                    tries,
+                    tries: *tries,
                 });
             }
             (Some("response_item"), _) => {
                 if payload.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-                    cut = None;
+                    *cut = None;
                 }
             }
             (Some("event_msg"), "user_message") => {
@@ -121,18 +119,14 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                cut = None;
+                *cut = None;
                 if !words.contains(NUDGE_MARK) {
-                    tries = 0;
+                    *tries = 0;
                 }
             }
             _ => {}
         }
-    })?;
-    if let Some(cut) = &mut cut {
-        cut.tries = cut.tries.max(1);
-    }
-    Ok(cut)
+    })
 }
 
 /// The usage of the busiest rate-limit window in a `token_count` payload.

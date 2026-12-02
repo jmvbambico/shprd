@@ -8,8 +8,9 @@
 // gets it as a modal, a phone as a sheet from the bottom.
 //
 // Accept, Send back and Drop are destructive, so the service may answer
-// `{code: "reauth"}`: the app asks for the password in its own dialog, and the
-// verb that was refused is sent again once it is given — nothing is half done.
+// `{code: "reauth"}`: the card asks for the password in its own footer (never the
+// login screen), and the verb that was refused is sent again once it is given, with
+// no second press — nothing is half done.
 //
 // - Source: <https://github.com/eliasstravik/shepherdr>
 // - Paths: `mods/accept-card/main.js`, `core/accept.js`
@@ -25,6 +26,7 @@ import {
   WORDS,
   changeCounts,
   changeRows,
+  protectedLine,
   checks,
   proofs,
   commitRows,
@@ -50,8 +52,6 @@ export interface AcceptDialogProps {
   taskId: string;
   /** The layout: a modal on a desktop, a sheet on a phone. */
   device: Layout;
-  /** Counts up each time the password was entered again; a refused verb is then sent again. */
-  reauthTick: number;
   /** Opens the card on its Drop step, as a row's Drop does. */
   startDropping?: boolean;
   /** Closes the card. */
@@ -67,7 +67,6 @@ export function AcceptDialog({
   board,
   taskId,
   device,
-  reauthTick,
   startDropping = false,
   onClose,
 }: AcceptDialogProps) {
@@ -81,6 +80,9 @@ export function AcceptDialog({
   const [busy, setBusy] = useState<Verb | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pending = useRef<{ verb: Verb; extra: { reason?: string } } | null>(null);
+  // The verb the service wants the password for, and what the person typed.
+  const [askPassword, setAskPassword] = useState(false);
+  const [password, setPassword] = useState("");
   const readAt = useRef(0);
 
   // The merge policy decides whether an acceptance is a decision at all; a
@@ -185,7 +187,8 @@ export function AcceptDialog({
         if (failure instanceof ApiError && failure.code === "reauth") {
           // The app's own dialog is asking for the password; the verb goes again after.
           pending.current = { verb, extra };
-          setError("Enter your password to go ahead; nothing was done yet.");
+          setAskPassword(true);
+          setError(null);
         } else {
           setError(reason(failure));
         }
@@ -194,19 +197,29 @@ export function AcceptDialog({
     [busy, client, taskId, board, onClose],
   );
 
-  // The password was entered again: send the verb that was refused for it.
-  const lastTick = useRef(reauthTick);
-  useEffect(() => {
-    if (reauthTick !== lastTick.current) {
-      lastTick.current = reauthTick;
-      const again = pending.current;
-      if (again !== null) {
-        void send(again.verb, again.extra);
-      }
+  // The password for this session, entered in the card: it makes the session fresh
+  // and the verb that was refused goes again at once.
+  const confirmPassword = useCallback(async () => {
+    const again = pending.current;
+    if (again === null || password === "" || busy !== null) {
+      return;
     }
-  }, [reauthTick, send]);
+    setBusy(again.verb);
+    setError(null);
+    try {
+      await client.login(password, false);
+    } catch (failure) {
+      setBusy(null);
+      setError(reason(failure));
+      return;
+    }
+    setBusy(null);
+    setPassword("");
+    setAskPassword(false);
+    void send(again.verb, again.extra);
+  }, [busy, client, password, send]);
 
-  const wired = verbs(task, policy);
+  const wired = verbs(task, policy, changes);
   const said = words(task);
   const settled = task !== null && (task.status === "integrated" || task.status === "dropped");
   const title = !task ? WORDS.title : wired.accept ? WORDS.question(task.id) : task.id;
@@ -280,6 +293,11 @@ export function AcceptDialog({
                         ))}
                         {commits.rest > 0 ? <li className="dim">{WORDS.moreLine(commits.rest)}</li> : null}
                       </ul>
+                    ) : null}
+                    {protectedLine(changes) !== null ? (
+                      <p className="accept-protected" role="note">
+                        {protectedLine(changes)}
+                      </p>
                     ) : null}
                     <ul className="accept-files">
                       {listed.rows.map((row) => (
@@ -375,6 +393,29 @@ export function AcceptDialog({
                 onChange={(event) => setWhy(event.target.value)}
               />
             </div>
+          ) : null}
+          {askPassword ? (
+            <form
+              className="accept-password"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void confirmPassword();
+              }}
+            >
+              <input
+                className="input"
+                type="password"
+                aria-label="Your password"
+                placeholder="Your password, to go ahead"
+                autoComplete="current-password"
+                autoFocus
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+              <button type="submit" className="primary-button" disabled={busy !== null || password === ""}>
+                Continue
+              </button>
+            </form>
           ) : null}
           {error !== null ? (
             <p className="accept-error" role="alert">

@@ -135,6 +135,14 @@ pub struct Facts {
     /// this fact: reading and judging the file is the executor's work.
     #[serde(default)]
     pub settled_findings: BTreeSet<String>,
+    /// The tasks whose settled findings file was modified after the engine
+    /// escalated an earlier, unreadable one.
+    ///
+    /// A reviewer that rewrites its file after the card is raised has fixed its
+    /// own mistake, so the file is read again and the card retires when the
+    /// verdict lands. Only meaningful alongside `settled_findings`.
+    #[serde(default)]
+    pub rewritten_findings: BTreeSet<String>,
     /// The tasks whose real diff touches a protected path, declared in scope or
     /// not (`shprd_git::changed::protected_hold_for_task`).
     ///
@@ -150,9 +158,35 @@ pub struct Facts {
     /// does not hold a landing; one that wrote more is.
     #[serde(default)]
     pub moved: BTreeSet<String>,
+    /// The branch tip of each task that could land, as this pass read it.
+    ///
+    /// The tip is what a landing pushes and merges, so it is the commit an
+    /// approval has to name and a review has to have seen
+    /// ([`rules::may_land`]). A task whose tip could not be read has no entry
+    /// (and is in [`Facts::moved`]), and is never taken as approved.
+    #[serde(default)]
+    pub tips: BTreeMap<String, String>,
 }
 
 impl Facts {
+    /// The branch tip this pass read for `task`, if it read one.
+    pub fn tip(&self, task: &str) -> Option<&str> {
+        self.tips.get(task).map(String::as_str)
+    }
+
+    /// Whether `task` must not land at its branch tip as this pass read it: the
+    /// tip is past the commit its review saw ([`rules::moved_after_review`]),
+    /// or it could not be read ([`Facts::moved`]).
+    ///
+    /// The planner and the board both ask this, so a task the land step would
+    /// refuse is held by both, whatever head its pull request shows.
+    pub fn held_at_tip(&self, task: &Task) -> bool {
+        self.moved.contains(&task.id)
+            || self
+                .tip(&task.id)
+                .is_some_and(|tip| rules::moved_after_review(task, tip))
+    }
+
     /// The pull request facts for `task`, if the forge could be asked.
     pub fn pr(&self, task: &str) -> Option<&PrFacts> {
         self.prs.get(task)
@@ -322,19 +356,14 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
     if state.finished {
         return Vec::new();
     }
-    let Some(run) = state.run.as_ref() else {
+    if state.run.is_none() {
         return Vec::new();
-    };
+    }
     // The branch a landing actually writes: a repository with no forge lands
     // inside the run's integration worktree, so that is the branch the policy
     // and the protected list are asked about. Asking about the base branch
     // instead would judge every local landing by `main` and turn `auto` into
     // `ask` for a branch nobody protects.
-    let target = if input.facts.local {
-        run.integration_branch.clone()
-    } else {
-        run.base_branch.clone()
-    };
     let max_running = input.config.tick.max_running.max(1);
     let mut running = running_count(state, input.facts, input.phases);
     let mut steps = Vec::new();
@@ -345,7 +374,7 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
             .get(id)
             .copied()
             .unwrap_or_else(|| Phase::of(task.status));
-        if let Some(step) = step_for(input, task, phase, &target, &mut running, max_running) {
+        if let Some(step) = step_for(input, task, phase, &mut running, max_running) {
             steps.push(step);
         }
     }
@@ -422,7 +451,6 @@ fn step_for(
     input: &Input<'_>,
     task: &Task,
     phase: Phase,
-    landing_target: &str,
     running: &mut u32,
     max_running: u32,
 ) -> Option<Step> {
@@ -457,6 +485,27 @@ fn step_for(
     // review is off by configuration; a review that is on and failed to start
     // never reaches here.
     if !input.review && awaiting_review(task) {
+        // A run that has reviews on record and now finds review off is more
+        // likely a stray engine reading other settings than a decision: it holds
+        // the task and says so on a card, once, instead of passing it silently.
+        if run_reviewed(state) {
+            let marker = review_off_prefix(&task.id);
+            if state.escalations.iter().any(|escalation| {
+                escalation.task.as_deref() == Some(task.id.as_str())
+                    && escalation.body.starts_with(&marker)
+            }) {
+                return None;
+            }
+            return Some(Step::NeedsYou {
+                task: task.id.clone(),
+                body: format!(
+                    "{marker}review is off in the settings this engine reads \
+                     (tasks.review_rounds = 0, or no reviewer), though this run reviewed \
+                     earlier hand-ins. Check which engine is driving the run; the task waits \
+                     for a review."
+                ),
+            });
+        }
         return Some(Step::SkipReview {
             task: task.id.clone(),
         });
@@ -467,7 +516,7 @@ fn step_for(
     // a file already escalated as unreadable is a person's to look at.
     if awaiting_verdict(task).is_some()
         && facts.settled_findings.contains(&task.id)
-        && !invalid_findings_escalated(state, task)
+        && (!invalid_findings_escalated(state, task) || facts.rewritten_findings.contains(&task.id))
     {
         return Some(Step::Verdict {
             task: task.id.clone(),
@@ -479,6 +528,9 @@ fn step_for(
     // moving the task. The fold clears this when a new attempt starts, so only
     // that attempt is held back.
     let nothing_to_merge = task.nothing_to_merge.is_some();
+    // The tip is past the commit the review saw (or unreadable): the land step
+    // would refuse it, so it is never planned.
+    let held = facts.held_at_tip(task);
     // Not while its agent has taken the work up again: a landing judges the
     // commit the branch is at, and an agent that is writing produces another.
     // A task that passed review at the commit it handed in is finished: a pane
@@ -486,19 +538,34 @@ fn step_for(
     // and must not hold the land. Only a worker that took the work up again — a
     // new commit (`moved`) or a new report, which leaves `Passed` — does.
     let finished = (task.status == TaskStatus::Passed || rules::accepted_after_failure(task))
-        && !facts.moved.contains(&task.id)
+        && !held
         && rules::ready_to_land(task).is_ok();
     let busy = matches!(phase, Phase::Merging)
-        || facts.moved.contains(&task.id)
+        || held
         || (!finished && (facts.is_live(&task.id) || matches!(phase, Phase::Working)));
     // A task already landed is never landed again, whatever its approvals or
     // overrides: `ready_to_land` accepts an accepted failure at any status.
     let landed = matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped);
+    // A task that could land but whose branch tip is not the commit it was
+    // reviewed at never lands by itself and its worker has exited: say so once,
+    // so it does not sit on the board with nobody told. A task a person accepted
+    // after a failed gate is held the same way: the acceptance was of the commit
+    // the review saw, not of what was written after it.
+    if !landed && held && !facts.is_live(&task.id) && rules::ready_to_land(task).is_ok() {
+        if already_told_moved(state, task) {
+            return None;
+        }
+        return Some(Step::NeedsYou {
+            task: task.id.clone(),
+            body: if review_unpinned(task) {
+                needs_you_body_unpinned(&task.id)
+            } else {
+                needs_you_body_moved(&task.id)
+            },
+        });
+    }
     if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
-        let policy = effective_policy(
-            input.config.land.policy_for(landing_target),
-            facts.protected.contains(&task.id),
-        );
+        let policy = land_policy(input.config, state, facts, task);
         let land = Step::Land {
             task: task.id.clone(),
             policy,
@@ -520,7 +587,7 @@ fn step_for(
                 Some(_) => Some(land),
             },
             MergePolicy::Ask => {
-                if approval_matches(task, pr) {
+                if approval_matches(task, facts.tip(&task.id)) {
                     Some(land)
                 } else if already_asked(state, task) {
                     // Said once already: a pass must not repeat itself.
@@ -612,7 +679,10 @@ fn after_failed_review(
     // last word on the attempt, so the engine does not send it back one pass
     // later behind their back. Shepherdr's rule is the same — a stopped agent
     // reads Needs you and waits (`agents.py:170`, M7a §5).
-    if task.latest_attempt().is_some_and(|attempt| attempt.stopped) {
+    if task
+        .latest_attempt()
+        .is_some_and(|attempt| attempt.stopped && attempt.report.is_none())
+    {
         return None;
     }
     // A landing that clashed with work that landed after the task was cut is
@@ -626,7 +696,14 @@ fn after_failed_review(
     // answering this task's card, so one answer buys one attempt.
     let allowed = gate::allowance(state, task, input.config.review.rounds);
     let next = if conflict {
-        Next::SendBack
+        // A landing send-back spends a worker and a reviewer run too, so it is
+        // capped like a review round: once the allowance is spent a person
+        // decides, with the same card and the same choices.
+        if gate::failed_landing_rounds(task) >= allowed {
+            Next::Escalate
+        } else {
+            Next::SendBack
+        }
     } else {
         gate::after_failure(task, allowed)
     };
@@ -712,6 +789,10 @@ fn is_running(id: &str, task: &Task, facts: &Facts, phases: &BTreeMap<String, Ph
     match phases.get(id) {
         Some(Phase::NeedsYou) => false,
         Some(Phase::Working | Phase::Merging) => true,
+        // A task that is Ready or Done is finished with its agent, whatever pane
+        // the host still lists for it: an idle pane of a handed-in task would
+        // otherwise hold a start slot until something closed it.
+        Some(Phase::Ready | Phase::Done) => false,
         _ => facts.is_live(id) || task.status == TaskStatus::Working,
     }
 }
@@ -723,6 +804,21 @@ fn is_running(id: &str, task: &Task, facts: &Facts, phases: &BTreeMap<String, Ph
 /// they exited zero, which is what `rules::ready_to_land` also demands. A request
 /// already in the log means a reviewer is out, so the pass leaves it alone; a
 /// verdict moves the task out of `Reported`, so it is not reviewable either.
+/// Whether any attempt in the run had a review requested.
+fn run_reviewed(state: &RunState) -> bool {
+    state.tasks.values().any(|task| {
+        task.attempts
+            .iter()
+            .any(|attempt| !attempt.reviews.is_empty())
+    })
+}
+
+/// The start of the card a task held for review-off carries; it is also the
+/// marker that keeps the card to one per task.
+pub fn review_off_prefix(task: &str) -> String {
+    format!("{task} is held, not reviewed: ")
+}
+
 fn awaiting_review(task: &Task) -> bool {
     if task.status != TaskStatus::Reported {
         return false;
@@ -763,23 +859,37 @@ pub fn awaiting_verdict(task: &Task) -> Option<u32> {
 /// Whether an unreadable findings file for this task's current review was
 /// already escalated.
 ///
-/// The escalation is the record that a person has been told; the recovery is
-/// theirs — they read the packet, or run `shprd agent review-verdict` once the
-/// reviewer has rewritten a valid file. Only an escalation recorded after the
+/// The escalation is the record that a person has been told. A file rewritten
+/// after it is read again by the planner (`Facts::rewritten_findings`); a person
+/// can also run `shprd agent review-verdict`. Only an escalation recorded after the
 /// latest review request counts: `review --again` starts a new review, and its
 /// findings must be read even though an earlier review of the same attempt was
 /// escalated.
 pub fn invalid_findings_escalated(state: &RunState, task: &Task) -> bool {
+    invalid_findings_escalated_at(state, task).is_some()
+}
+
+/// When the latest unreadable-findings escalation for this task's current
+/// review was recorded (milliseconds since the epoch), if there is one.
+///
+/// Same rule as [`invalid_findings_escalated`]; a findings file modified after
+/// this moment is a rewrite the engine has not read yet.
+pub fn invalid_findings_escalated_at(state: &RunState, task: &Task) -> Option<u64> {
     let marker = crate::review::invalid_findings_prefix(&task.id);
     let since = task
         .latest_attempt()
         .and_then(|attempt| attempt.reviews.last())
         .map_or(0, |request| request.seq);
-    state.escalations.iter().any(|escalation| {
-        escalation.seq > since
-            && escalation.task.as_deref() == Some(task.id.as_str())
-            && escalation.body.starts_with(&marker)
-    })
+    state
+        .escalations
+        .iter()
+        .filter(|escalation| {
+            escalation.seq > since
+                && escalation.task.as_deref() == Some(task.id.as_str())
+                && escalation.body.starts_with(&marker)
+        })
+        .map(|escalation| escalation.at_ms)
+        .max()
 }
 
 /// Whether every task `task` waits for has landed.
@@ -806,30 +916,69 @@ pub fn effective_policy(configured: MergePolicy, protected: bool) -> MergePolicy
     }
 }
 
+/// The merge policy the land step applies to `task`, from the pass's [`Facts`].
+///
+/// The branch a landing writes is the run's integration branch when the
+/// repository has no forge (`facts.local`) and the base branch otherwise; the
+/// configured policy is asked about that branch, and a protected task is `ask`.
+/// The planner and the board's snapshot both call this with the same facts, so
+/// they cannot judge a task by different branches or protected lists.
+pub fn land_policy(
+    config: &crate::config::Config,
+    state: &RunState,
+    facts: &Facts,
+    task: &Task,
+) -> MergePolicy {
+    let target = state.run.as_ref().map(|run| {
+        if facts.local {
+            run.integration_branch.as_str()
+        } else {
+            run.base_branch.as_str()
+        }
+    });
+    let configured = match target {
+        Some(target) => config.land.policy_for(target),
+        None => config.land.policy_for(""),
+    };
+    effective_policy(configured, facts.protected.contains(&task.id))
+}
+
+/// Whether the land step holds `task` for the person's Accept, decided from the
+/// pass's facts: the one decision the planner and the board share.
+pub fn awaits_person_from(
+    config: &crate::config::Config,
+    state: &RunState,
+    facts: &Facts,
+    task: &Task,
+) -> bool {
+    awaits_person(
+        land_policy(config, state, facts, task),
+        task,
+        facts.tip(&task.id),
+    )
+}
+
 /// Whether the land step holds `task` for the person's Accept right now: the
 /// policy asks and no approval names the commit the landing would push.
 ///
-/// The board's snapshot reads this, so a task the land step holds is For you
-/// with an Accept, and one an approval released reads as the engine's.
-pub fn awaits_person(policy: MergePolicy, task: &Task, pr: Option<&PrFacts>) -> bool {
-    policy == MergePolicy::Ask && !approval_matches(task, pr)
+/// `tip` is the task branch's tip as last read, the commit a landing pushes
+/// (see [`rules::may_land`]); an unread tip is never approved. The board's
+/// snapshot reads this, so a task the land step holds is For you with an
+/// Accept, and one an approval released reads as the engine's.
+pub fn awaits_person(policy: MergePolicy, task: &Task, tip: Option<&str>) -> bool {
+    policy == MergePolicy::Ask && !approval_matches(task, tip)
 }
 
-/// Whether a human's approval was given for the head the landing would push.
-///
-/// An approval names one commit: an approval of an older head says nothing
-/// about the commits now on top of it. The head is the forge's word when it
-/// could be asked, else the commit the hand-in named.
-fn approval_matches(task: &Task, pr: Option<&PrFacts>) -> bool {
-    let Some(approved) = task.approved_head.as_deref() else {
-        return false;
-    };
-    let head = pr.and_then(|pr| pr.head.as_deref()).or_else(|| {
-        task.latest_attempt()
-            .and_then(|attempt| attempt.report.as_ref())
-            .and_then(|report| report.commit.as_deref())
-    });
-    head.is_some_and(|head| same_commit(head, approved))
+/// Whether a person's approval lets `task` land at `tip`: the approval names
+/// that commit and [`rules::may_land`] allows landing it, so an approval of a
+/// tip the review never saw releases nothing.
+pub fn approval_matches(task: &Task, tip: Option<&str>) -> bool {
+    tip.is_some_and(|tip| rules::approved_at(task, tip) && rules::may_land(task, tip).is_ok())
+}
+
+/// The short form of a commit id, for a line a person reads.
+pub fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
 }
 
 /// Whether two commit ids name the same commit: equal, or one is a prefix of
@@ -858,8 +1007,61 @@ pub fn same_commit(a: &str, b: &str) -> bool {
 fn already_asked(state: &RunState, task: &Task) -> bool {
     let marker = needs_you_prefix(&task.id);
     state.escalations.iter().any(|escalation| {
-        escalation.task.as_deref() == Some(task.id.as_str()) && escalation.body.starts_with(&marker)
+        escalation.task.as_deref() == Some(task.id.as_str())
+            && escalation.body.starts_with(&marker)
+            // A card the person dismissed asks nothing any more, so a later
+            // readiness (a redo, a send-back that finished) needs a card of its
+            // own, or the row waits with nothing to press. A card the engine
+            // retired itself ended with the cause it named, and is not re-asked
+            // while that record stands.
+            && (!state.dismissed_needs.contains(&escalation.seq)
+                || state.retired_needs.contains(&escalation.seq))
     })
+}
+
+/// Whether the person was already told that `task`'s branch moved after its
+/// latest review: a card raised about an earlier review does not count, so a
+/// later attempt that moves again is told again.
+fn already_told_moved(state: &RunState, task: &Task) -> bool {
+    let markers = [
+        needs_you_body_moved(&task.id),
+        needs_you_body_unpinned(&task.id),
+    ];
+    let since = task
+        .latest_attempt()
+        .and_then(|attempt| attempt.reviews.last())
+        .map(|request| request.seq)
+        .unwrap_or(0);
+    state.escalations.iter().any(|escalation| {
+        escalation.task.as_deref() == Some(task.id.as_str())
+            && markers.contains(&escalation.body)
+            && escalation.seq > since
+    })
+}
+
+/// What a person is told when a passed task's branch is not at the commit that
+/// was reviewed and its worker has exited, so the land is held.
+pub fn needs_you_body_moved(task: &str) -> String {
+    format!(
+        "{task} has new commits after its review and will not land by itself: send it back to its worker or drop it in the Tasks pane"
+    )
+}
+
+/// Whether the latest attempt's review cannot be tied to a commit: it was
+/// recorded before heads were kept and the hand-in named no commit.
+fn review_unpinned(task: &Task) -> bool {
+    rules::reviewed_head(task).is_none()
+        && task
+            .latest_attempt()
+            .is_some_and(|attempt| !attempt.reviews.is_empty())
+}
+
+/// What a person is told when a passed task's review cannot be pinned to a
+/// commit, so the land is held: no commit was written after the review.
+pub fn needs_you_body_unpinned(task: &str) -> String {
+    format!(
+        "{task}'s review cannot be pinned to a commit, so it will not land by itself: send it back to its worker for a fresh review or drop it in the Tasks pane"
+    )
 }
 
 /// What every `needs you` message for `task` begins with.
@@ -882,13 +1084,13 @@ pub fn needs_you_body_local(task: &str) -> String {
 }
 
 /// What a human is told when a ready task's policy is `ask`.
-pub fn needs_you_body(task: &str, number: Option<u64>) -> String {
-    let which = match number {
-        Some(number) => format!("pull request #{number}"),
-        None => String::from("its pull request"),
-    };
+///
+/// The decision is made in the Tasks pane, whatever the task's pull request, so
+/// the words name only what to press there: the forge is not a second place to
+/// accept (the number stays in the signature for callers that have one).
+pub fn needs_you_body(task: &str, _number: Option<u64>) -> String {
     format!(
-        "{} and its merge policy asks: Review and Accept it in the Tasks pane, or approve {which} on the forge",
+        "{} and its merge policy asks: Review and Accept it in the Tasks pane",
         needs_you_prefix(task)
     )
 }
@@ -986,6 +1188,7 @@ mod tests {
                 reviewer: "codex".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             },
         )
     }
@@ -1125,6 +1328,13 @@ mod tests {
             config,
             review,
         })
+    }
+
+    /// Facts in which `id`'s branch tip was read at `sha`.
+    fn tipped(id: &str, sha: &str) -> Facts {
+        let mut facts = Facts::default();
+        facts.tips.insert(id.to_string(), sha.to_string());
+        facts
     }
 
     /// Plans a pass with review off, which is what most rules are about.
@@ -1292,6 +1502,79 @@ mod tests {
             vec![Step::Start {
                 task: "T5".to_string()
             }]
+        );
+    }
+
+    #[test]
+    fn a_ready_task_whose_pane_is_still_listed_holds_no_slot() {
+        // A handed-in task's pane may still be listed by the host for a while.
+        // Its work is done, so it must not hold a start slot that way.
+        let log = vec![
+            started(1),
+            added(2, "T1", &[]),
+            spawned(3, "T1", 1),
+            reported(4, "T1", 1),
+            added(5, "T5", &[]),
+        ];
+        let state = folded(&log);
+        let mut phases = phases(&state);
+        assert_eq!(phases["T1"], Phase::Ready, "{phases:?}");
+        let mut facts = Facts::default();
+        facts.live.insert("T1".to_string());
+        let input = |phases: &BTreeMap<String, Phase>| {
+            plan(&Input {
+                state: &state,
+                phases,
+                facts: &facts,
+                config: &config(MergePolicy::Ask, 1),
+                review: false,
+            })
+        };
+        assert!(
+            input(&phases)
+                .iter()
+                .any(|step| matches!(step, Step::Start { task } if task == "T5")),
+            "a ready task's idle pane holds no slot: {:?}",
+            input(&phases)
+        );
+        // An agent still working is a different fact: the slot is held.
+        phases.insert("T1".to_string(), Phase::Working);
+        assert!(
+            !input(&phases)
+                .iter()
+                .any(|step| matches!(step, Step::Start { .. })),
+            "a working task holds its slot: {:?}",
+            input(&phases)
+        );
+    }
+
+    #[test]
+    fn a_dismissed_card_does_not_silence_a_later_attempt() {
+        // The card raised for the first readiness was dismissed; the task is
+        // still ready. The pass asks again, or the row waits with nothing to
+        // press. A dismissed card is history, not an answer.
+        let log = ready_log("A");
+        let body = needs_you_body("A", None);
+        let mut asked = log;
+        asked.push(escalated(7, "A", &body));
+        let mut state = folded(&asked);
+        assert!(
+            !plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 4))
+                .iter()
+                .any(|step| matches!(step, Step::NeedsYou { .. })),
+            "one card per readiness"
+        );
+        let seq = state
+            .escalations
+            .first()
+            .map(|escalation| escalation.seq)
+            .unwrap_or_else(|| panic!("the fixture holds no escalation"));
+        state.dismissed_needs.insert(seq);
+        assert!(
+            plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 4))
+                .iter()
+                .any(|step| matches!(step, Step::NeedsYou { .. })),
+            "a dismissed card is asked again"
         );
     }
 
@@ -1609,6 +1892,33 @@ mod tests {
     }
 
     #[test]
+    fn an_escalated_findings_file_is_read_again_once_rewritten() {
+        let body = format!("{}bad", crate::review::invalid_findings_prefix("A"));
+        let log = vec![
+            started(1),
+            added(2, "A", &[]),
+            spawned(3, "A", 1),
+            reported(4, "A", 1),
+            review_requested(5, "A", 1),
+            escalated(6, "A", &body),
+        ];
+        let state = folded(&log);
+        let mut facts = Facts::default();
+        facts.settled_findings.insert("A".to_string());
+        let cfg = config(MergePolicy::Auto, 4);
+        let steps = plan_with(&state, &facts, &cfg, true);
+        assert!(steps.is_empty(), "left for a person: {steps:?}");
+        facts.rewritten_findings.insert("A".to_string());
+        let steps = plan_with(&state, &facts, &cfg, true);
+        assert_eq!(
+            steps,
+            vec![Step::Verdict {
+                task: "A".to_string()
+            }]
+        );
+    }
+
+    #[test]
     fn a_findings_file_still_being_written_is_not_decided() {
         let log = vec![
             started(1),
@@ -1659,6 +1969,7 @@ mod tests {
             ..Facts::default()
         };
         facts.protected.insert("A".to_string());
+        facts.tips.insert("A".to_string(), "A-commit".to_string());
         let cfg = config(MergePolicy::Checks, 4);
         let mut log = ready_log("A");
         let held = plan_for(&folded(&log), &facts, &cfg);
@@ -1683,7 +1994,11 @@ mod tests {
         });
         let state = folded(&log);
         let task = state.tasks.get("A").expect("task A");
-        assert!(!awaits_person(policy, task, None));
+        assert!(!awaits_person(policy, task, Some("A-commit")));
+        assert!(
+            awaits_person(policy, task, None),
+            "an unread tip is never approved"
+        );
         let landed = plan_for(&state, &facts, &cfg);
         assert_eq!(
             landed,
@@ -1717,9 +2032,12 @@ mod tests {
             },
         });
         let state = folded(&log);
-        // The approval names the commit the hand-in reported, which is the only
-        // head there is when the forge cannot be asked.
-        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 4));
+        // The approval names the branch tip, which the review saw.
+        let steps = plan_for(
+            &state,
+            &tipped("A", "A-commit"),
+            &config(MergePolicy::Ask, 4),
+        );
         assert_eq!(
             steps,
             vec![Step::Land {
@@ -1760,10 +2078,11 @@ mod tests {
 
     #[test]
     fn a_short_report_commit_matches_the_full_approved_sha() {
-        let log = short_report_commit_log("c1dc9247e7eea8e38d5f0505722f1472384d5688");
+        let full = "c1dc9247e7eea8e38d5f0505722f1472384d5688";
+        let log = short_report_commit_log(full);
         let steps = plan_for(
             &folded(&log),
-            &Facts::default(),
+            &tipped("A", full),
             &config(MergePolicy::Ask, 4),
         );
         assert_eq!(
@@ -1777,7 +2096,7 @@ mod tests {
         let log = short_report_commit_log("c1dc92ffffffffffffffffffffffffffffffffff");
         let steps = plan_for(
             &folded(&log),
-            &Facts::default(),
+            &tipped("A", full),
             &config(MergePolicy::Ask, 4),
         );
         assert!(!steps.iter().any(|s| matches!(s, Step::Land { .. })));
@@ -1922,12 +2241,191 @@ mod tests {
     }
 
     #[test]
+    fn a_passed_task_that_moved_and_exited_raises_one_card() {
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.moved.insert("A".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert!(
+            matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
+            "{steps:?}"
+        );
+        // Told once: the card on the log after this review is not raised again.
+        let mut log = ready_log("A");
+        log.push(escalated(7, "A", &needs_you_body_moved("A")));
+        let steps = plan_for(&folded(&log), &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    /// [`ready_log`] whose review request names the commit its diff ended at.
+    fn reviewed_at_log(id: &str, reviewed: &str) -> Vec<Event> {
+        let mut log = ready_log(id);
+        for event in &mut log {
+            if let EventKind::ReviewRequested { head, .. } = &mut event.kind {
+                *head = Some(reviewed.to_string());
+            }
+        }
+        log
+    }
+
+    #[test]
+    fn may_land_compares_the_reviewed_head_with_the_live_tip() {
+        // The hand-in named `A-commit`, but the reviewer's diff ended at
+        // `R-commit`: the review is of `R-commit`, and only that tip may land.
+        // Comparing the review with the hand-in instead would pass a tip the
+        // reviewer never saw (review finding of SHP-93 a4).
+        let state = folded(&reviewed_at_log("A", "R-commit"));
+        let task = state.tasks.get("A").expect("task A");
+        assert_eq!(rules::reviewed_head(task), Some("R-commit"));
+        assert!(rules::may_land(task, "R-commit").is_ok());
+        assert!(matches!(
+            rules::may_land(task, "A-commit"),
+            Err(rules::RuleError::MovedAfterReview { .. })
+        ));
+        assert!(matches!(
+            rules::may_land(task, "later00"),
+            Err(rules::RuleError::MovedAfterReview { .. })
+        ));
+    }
+
+    #[test]
+    fn a_review_recorded_without_its_head_stands_for_the_hand_in_commit() {
+        let state = folded(&ready_log("A"));
+        let task = state.tasks.get("A").expect("task A");
+        assert_eq!(rules::reviewed_head(task), Some("A-commit"));
+        assert!(rules::may_land(task, "A-commit").is_ok());
+        assert!(rules::may_land(task, "B-commit").is_err());
+    }
+
+    #[test]
+    fn a_pull_request_at_the_reviewed_commit_does_not_land_a_tip_past_it() {
+        // Why the landing head is the tip and not the pull request's head: the
+        // land step force-pushes the tip and merges it. A pull request still at
+        // the reviewed commit while the tip is ahead must not land, under any
+        // policy, even when nothing else marked the task as moved.
+        let state = folded(&reviewed_at_log("A", "R-commit"));
+        let mut facts = tipped("A", "later00");
+        facts.prs.insert(
+            "A".to_string(),
+            PrFacts {
+                open: true,
+                checks: Some(true),
+                head: Some("R-commit".to_string()),
+                number: Some(4),
+                ..PrFacts::default()
+            },
+        );
+        assert!(facts.moved.is_empty());
+        for policy in [MergePolicy::Auto, MergePolicy::Checks, MergePolicy::Ask] {
+            let steps = plan_for(&state, &facts, &config(policy, 4));
+            assert!(
+                matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
+                "{policy:?}: {steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_override_accepts_only_the_attempt_and_gate_it_answered() {
+        // The person answered a card about one attempt's failed review; it
+        // accepts that failure, not a later attempt's or another gate's (S42).
+        let bound = |attempt: Option<u32>, gate: Option<&str>| {
+            let mut log = overridden_approved_log("A");
+            for event in &mut log {
+                if let EventKind::Override {
+                    attempt: a,
+                    gate: g,
+                    ..
+                } = &mut event.kind
+                {
+                    *a = attempt;
+                    *g = gate.map(str::to_string);
+                }
+            }
+            let state = folded(&log);
+            rules::accepted_after_failure(state.tasks.get("A").expect("task A"))
+        };
+        assert!(bound(None, None), "an unbound override keeps its old reach");
+        assert!(bound(Some(3), Some("review")));
+        assert!(!bound(Some(2), Some("review")), "a card about attempt 2");
+        assert!(!bound(Some(3), Some("ci")), "a card about another gate");
+    }
+
+    #[test]
+    fn an_accepted_failure_does_not_land_a_tip_past_its_review() {
+        // A person's acceptance of a failed review is of the commit the review
+        // saw; commits written after it were never looked at (audit S42).
+        let state = folded(&overridden_approved_log("A"));
+        let task = state.tasks.get("A").expect("task A");
+        assert!(rules::ready_to_land(task).is_ok());
+        assert!(rules::may_land(task, "A-commit").is_ok());
+        assert!(matches!(
+            rules::may_land(task, "later00"),
+            Err(rules::RuleError::MovedAfterReview { .. })
+        ));
+        // The planner holds it and tells the person, as for a passed task.
+        let mut facts = tipped("A", "later00");
+        facts.moved.insert("A".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
+        assert!(
+            matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn an_approval_releases_the_land_only_at_the_reviewed_tip() {
+        // The tip is what a landing pushes: an approval and a review of the
+        // same tip release it, and an approval of a tip past the review does
+        // not, whatever head the pull request shows.
+        let mut log = ready_log("A");
+        log.push(Event {
+            seq: 8,
+            at_ms: 8_000,
+            actor: Actor::Human,
+            kind: EventKind::TaskApproved {
+                task: "A".to_string(),
+                number: 0,
+                head_sha: "A-commit".to_string(),
+            },
+        });
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("task A");
+        assert!(approval_matches(task, Some("A-commit")));
+        assert!(!approval_matches(task, Some("B-commit")));
+        assert!(!approval_matches(task, None));
+
+        let mut facts = Facts::default();
+        facts.tips.insert("A".to_string(), "A-commit".to_string());
+        // A pull request left at another head (an earlier attempt's) does not
+        // hold a land whose tip is the reviewed and approved commit.
+        facts.prs.insert(
+            "A".to_string(),
+            PrFacts {
+                open: true,
+                checks: Some(true),
+                head: Some("0ld0ld0".to_string()),
+                number: Some(4),
+                ..PrFacts::default()
+            },
+        );
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::Land { task, .. }] if task == "A"),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
     fn a_task_that_committed_after_the_review_and_exited_is_not_landed() {
         let state = folded(&ready_log("A"));
         let mut facts = Facts::default();
         facts.moved.insert("A".to_string());
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
-        assert!(steps.is_empty(), "{steps:?}");
+        assert!(
+            steps.iter().all(|step| !matches!(step, Step::Land { .. })),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -2032,6 +2530,46 @@ mod tests {
         );
     }
 
+    /// A run that reviewed an earlier hand-in and now finds review off holds the
+    /// task and says so on a card, once, rather than passing it silently.
+    #[test]
+    fn review_off_in_a_run_with_reviews_on_record_raises_a_card_once() {
+        let log = vec![
+            started(1),
+            added(2, "A", &[]),
+            added(3, "B", &[]),
+            spawned(4, "A", 1),
+            reported(5, "A", 1),
+            review_requested(6, "A", 1),
+            spawned(7, "B", 1),
+            reported(8, "B", 1),
+        ];
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        let Some(Step::NeedsYou { task, body }) = steps
+            .iter()
+            .find(|step| matches!(step, Step::NeedsYou { .. }))
+        else {
+            panic!("a card: {steps:?}");
+        };
+        assert_eq!(task, "B");
+        assert!(body.starts_with(&review_off_prefix("B")), "{body}");
+        assert!(!steps.iter().any(|s| matches!(s, Step::SkipReview { .. })));
+        let mut told = log;
+        told.push(escalated(9, "B", body));
+        let steps = plan_for(
+            &folded(&told),
+            &Facts::default(),
+            &config(MergePolicy::Auto, 4),
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, Step::NeedsYou { .. } | Step::SkipReview { .. })),
+            "one card: {steps:?}"
+        );
+    }
+
     /// Review on but never started is not review off: nothing passes the task.
     #[test]
     fn a_review_that_is_on_is_never_skipped() {
@@ -2071,6 +2609,7 @@ mod tests {
             EventKind::ReviewSkipped {
                 task: "A".to_string(),
                 attempt: 1,
+                settings: String::new(),
             },
         ));
         let state = folded(&log);
@@ -2187,6 +2726,8 @@ mod tests {
                 task: id.to_string(),
                 rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: String::from("take it as it is"),
+                attempt: None,
+                gate: None,
             },
         });
         log.push(Event {
@@ -2207,7 +2748,7 @@ mod tests {
         let mut log = overridden_approved_log("A");
         let state = folded(&log);
         let cfg = config(MergePolicy::Ask, 4);
-        let steps = plan_for(&state, &Facts::default(), &cfg);
+        let steps = plan_for(&state, &tipped("A", "A-commit"), &cfg);
         assert_eq!(
             steps,
             vec![Step::Land {
@@ -2243,6 +2784,8 @@ mod tests {
                 task: "A".to_string(),
                 rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason: String::from("take it as it is"),
+                attempt: None,
+                gate: None,
             },
         });
         let state = folded(&log);
@@ -2318,10 +2861,10 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_task_is_not_sent_back_behind_the_persons_back() {
-        // A person's stop is the last word on the attempt: the engine's own
-        // send-back does not run a pass later under it, or the stop would undo
-        // itself (M10 gate bug 1, `agents.py:170`).
+    fn a_stop_after_the_hand_in_does_not_hide_a_failed_review() {
+        // The stop rule is about an attempt stopped before it handed in. A tab
+        // closed after the hand-in must not leave the failed review with no
+        // send-back and no card (audit C12).
         let log = {
             let mut log = review_failed_log("A");
             let task_stopped = EventKind::TaskStopped {
@@ -2343,7 +2886,10 @@ mod tests {
             Some(TaskStatus::Failed)
         );
         let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
-        assert!(steps.is_empty(), "the stop is respected: {steps:?}");
+        assert!(
+            !steps.is_empty(),
+            "the failed review is acted on: {steps:?}"
+        );
     }
 
     #[test]
@@ -2509,6 +3055,42 @@ mod tests {
         );
         assert_eq!(crate::gate::failed_review_rounds(&state.tasks["A"]), 0);
         // Said once: the attempt it started is the next pass's newest.
+    }
+
+    fn landing_failed(seq: u64, id: &str, attempt: u32, gate: &str) -> Event {
+        ev(
+            seq,
+            EventKind::GateFailed {
+                task: id.to_string(),
+                attempt,
+                gate: gate.to_string(),
+                findings: vec![crate::event::Finding {
+                    severity: crate::event::Severity::Major,
+                    title: String::from("the landing failed"),
+                    location: None,
+                    detail: String::new(),
+                }],
+                source: None,
+            },
+        )
+    }
+
+    #[test]
+    fn landing_send_backs_are_capped_and_then_ask_a_person() {
+        // Two failed landings spend the default two rounds: the third is a
+        // card, not another worker and reviewer run.
+        let mut log = ready_log("A");
+        log.push(landing_failed(7, "A", 1, "ci"));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        log.push(landing_failed(10, "A", 2, "integrate"));
+        let state = folded(&log);
+        assert_eq!(crate::gate::failed_landing_rounds(&state.tasks["A"]), 2);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::Escalate { task, body, .. }] if task == "A" && body.contains("the landing failed")),
+            "{steps:?}"
+        );
     }
 
     #[test]

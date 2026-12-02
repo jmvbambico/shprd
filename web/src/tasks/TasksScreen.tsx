@@ -13,7 +13,7 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useCallback, useId, useState, type FormEvent } from "react";
+import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import type { ApiClient } from "../api/client";
 import type { TaskDto } from "../gen";
@@ -65,13 +65,21 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
   const [moreOpen, setMoreOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [olderOpen, setOlderOpen] = useState(false);
+  // A row verb in flight: a second click on the same task posts nothing.
+  const sending = useRef(new Set<string>());
 
-  const tally = counts(state);
-  const chips = filterChips(state);
+  // The passes over the tasks run when the board or a choice changed, not on
+  // every paint (audit D44): a 304 keeps the very board, so nothing reruns.
+  const tally = useMemo(() => counts(state), [state]);
+  const chips = useMemo(() => filterChips(state), [state]);
   // A chip kept for a word nobody is in any more would show an empty list: fall back.
   const known = [...chips.primary, ...chips.more].some((c) => c.key === filter);
   const active = known ? filter : "all";
-  const view = listView(state, { query, filter: active, shut, doneOpen, allDone });
+  const view = useMemo(
+    () => listView(state, { query, filter: active, shut, doneOpen, allDone, olderOpen }),
+    [state, query, active, shut, doneOpen, allDone, olderOpen],
+  );
   const searching = query.trim() !== "";
   const nothing = view.groups.length === 0 && view.doneLine === null;
 
@@ -93,12 +101,18 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
   }
 
   async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop") {
+    if (sending.current.has(task.id)) {
+      return;
+    }
+    sending.current.add(task.id);
     setActionError(null);
     try {
       await client.action({ kind: action, task: task.id });
       await board.reload();
     } catch (failure) {
       setActionError(`${action} ${task.id}: ${reason(failure)}`);
+    } finally {
+      sending.current.delete(task.id);
     }
   }
 
@@ -109,7 +123,7 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
           Tasks
         </h1>
         {tally.needs > 0 ? (
-          <span className="count-badge" data-tone="red" aria-label={`${tally.needs} need you`}>
+          <span className="count-badge" data-tone="amber" aria-label={`${tally.needs} need you`}>
             {tally.needs}
           </span>
         ) : null}
@@ -183,6 +197,14 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
       ) : null}
 
       <div className="tasks-body">
+        {board.stale && board.state !== null ? (
+          <p className="tasks-stale" role="status">
+            Can't reach shprd, retrying…
+            {board.updatedAt !== null
+              ? ` Showing the board as of ${new Date(board.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}.`
+              : ""}
+          </p>
+        ) : null}
         {actionError !== null ? (
           <p className="tasks-wrong" role="alert">
             {actionError}
@@ -235,6 +257,8 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                           if (isDone) {
                             setDoneOpen(false);
                             save("doneopen", false);
+                          } else if (group.key === "older") {
+                            setOlderOpen((open) => !open);
                           } else {
                             fold(group.key);
                           }
@@ -262,7 +286,15 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                         <li className="task-row" data-status="needs_you" data-row="integration-pr">
                           <span className="task-row-main">
                             <span className="task-row-text">
-                              <span className="task-row-title">Review the pull request into {group.integration.base}</span>
+                              <span className="task-row-title">
+                                {group.integration.url ? (
+                                  <a href={group.integration.url} target="_blank" rel="noreferrer">
+                                    Review the pull request into {group.integration.base}
+                                  </a>
+                                ) : (
+                                  <>Review the pull request into {group.integration.base}</>
+                                )}
+                              </span>
                               <span className="task-row-line">
                                 <span className="task-row-says">
                                   {group.integration.landed} {group.integration.landed === 1 ? "task" : "tasks"} landed on{" "}

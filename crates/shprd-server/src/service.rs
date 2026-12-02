@@ -103,6 +103,12 @@ pub struct ServiceRecord {
     /// record an older service wrote.
     #[serde(default)]
     pub root: String,
+    /// Where the person's user key file is (`<home>/.config/shprd/user.key`), so the
+    /// desktop reads the very file this service writes and checks, whatever home it
+    /// runs with. Only the path: the key itself is never in the record. Empty when the
+    /// service has no home, and in a record an older service wrote.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_key: String,
 }
 
 /// A step the binary runs after an action appended an event.
@@ -141,6 +147,8 @@ pub struct ServiceFiles {
     id: String,
     /// The repository this service serves, written into the record.
     root: String,
+    /// The user key file's path, written into the record (never the key).
+    user_key: String,
     /// The lock this service holds for its state directory, for its whole life.
     ///
     /// Only one service can be found through one `service.json`, so only one is
@@ -180,6 +188,7 @@ impl ServiceFiles {
             token,
             id: random_hex(16)?,
             root: String::new(),
+            user_key: String::new(),
             _lock: lock,
         })
     }
@@ -189,6 +198,13 @@ impl ServiceFiles {
     pub fn with_root(mut self, root: &Path) -> Self {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         self.root = root.display().to_string();
+        self
+    }
+
+    /// Names the user key file, so `service.json` carries its path (never the key).
+    #[must_use]
+    pub fn with_user_key(mut self, path: &Path) -> Self {
+        self.user_key = path.display().to_string();
         self
     }
 
@@ -225,6 +241,7 @@ impl ServiceFiles {
             pid: std::process::id(),
             version: VERSION.to_string(),
             root: self.root.clone(),
+            user_key: self.user_key.clone(),
         };
         let text = serde_json::to_string(&record).map_err(|source| ServerError::Json {
             what: "service.json",
@@ -440,6 +457,24 @@ fn create_private_dir(dir: &Path) -> Result<(), ServerError> {
         fs::set_permissions(dir, mode).map_err(|err| ServerError::io(dir, err))?;
     }
     Ok(())
+}
+
+/// Replaces the bearer token in `dir` with a fresh one and answers it.
+///
+/// A running service reads the token file for each bearer it checks, so the old
+/// token stops working at once; the CLI and the mods read the file per call.
+///
+/// # Errors
+///
+/// [`ServerError`] when randomness or the file is unavailable.
+pub fn rotate_token(dir: &Path) -> Result<String, ServerError> {
+    create_private_dir(dir)?;
+    let token = random_hex(32)?;
+    let temp = dir.join("token.new");
+    write_private(&temp, token.as_bytes())?;
+    let path = dir.join("token");
+    fs::rename(&temp, &path).map_err(|err| ServerError::io(&path, err))?;
+    Ok(token)
 }
 
 /// Writes `bytes` to `path`, creating it private and truncating it.
@@ -850,6 +885,11 @@ impl Service {
         // ask raised that way, so a card arrives without waiting for a client
         // to poll the file.
         registry.start_ticks(tick);
+        // A tunnel that was on before a restart (a self-update's) comes back.
+        {
+            let state = registry.base().clone();
+            tokio::spawn(async move { crate::tunnels::resume(&state).await });
+        }
         // The peer address is the kernel's, and it is what every rate limit is
         // keyed on: `X-Forwarded-For` is a header a client writes, and is ignored
         // until the tunnel task decides when it may be trusted.
@@ -859,7 +899,13 @@ impl Service {
                 .router()
                 .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown({
+            let registry = std::sync::Arc::clone(&registry);
+            async move {
+                shutdown.await;
+                registry.close_polls();
+            }
+        })
         .await;
         registry.stop_all().await;
         // The tunnel dies with the service: stopped here, so a Tailscale mapping
@@ -881,10 +927,19 @@ pub(crate) async fn watch_log(repo: std::path::PathBuf, hub: crate::hub::Hub) {
     let mut seen: Option<crate::ledger::Stamp> = None;
     let mut last = 0;
     loop {
-        let current = crate::ledger::stamp(&repo).ok().flatten();
-        if current != seen {
+        // The stat and the read are file work, so they run off the reactor.
+        let watched = repo.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let current = crate::ledger::stamp(&watched).ok().flatten();
+            let seq = (current != seen)
+                .then(|| crate::ledger::last_seq(&watched).ok())
+                .flatten();
+            (current, seq)
+        })
+        .await;
+        if let Ok((current, seq)) = read {
             seen = current;
-            if let Ok(seq) = crate::ledger::last_seq(&repo)
+            if let Some(seq) = seq
                 && seq > last
             {
                 last = seq;
@@ -977,6 +1032,34 @@ mod tests {
     }
 
     #[test]
+    fn the_record_names_the_user_key_file_but_never_carries_a_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = tempfile::tempdir().expect("home");
+        let path = shprd_remote::user_key_file(home.path());
+        shprd_remote::UserKey::new(&path)
+            .renew()
+            .expect("write a key");
+        let key = shprd_remote::UserKey::new(&path).read().expect("the key");
+        let files = ServiceFiles::prepare(dir.path())
+            .expect("prepare")
+            .with_user_key(&path);
+        let record = files.write_record(4321).expect("write");
+        assert_eq!(record.user_key, path.display().to_string());
+        let text = fs::read_to_string(files.service_json_path()).expect("read");
+        assert!(
+            text.contains("user.key"),
+            "the path is in the record: {text}"
+        );
+        assert!(!text.contains(&key), "the key itself never is");
+        // A service with no home writes no field at all.
+        drop(files);
+        let bare = prepare_once_released(dir.path()).expect("prepare again");
+        bare.write_record(4321).expect("write");
+        let text = fs::read_to_string(bare.service_json_path()).expect("read");
+        assert!(!text.contains("user_key"), "{text}");
+    }
+
+    #[test]
     fn the_record_round_trips_and_is_removed() {
         let dir = tempfile::tempdir().expect("temp dir");
         let files = ServiceFiles::prepare(dir.path()).expect("prepare");
@@ -1048,6 +1131,7 @@ mod tests {
             pid: dead,
             version: VERSION.to_string(),
             root: String::new(),
+            user_key: String::new(),
         };
         let path = dir.path().join("service.json");
         fs::write(
@@ -1083,6 +1167,7 @@ mod tests {
             pid: dead_pid(),
             version: VERSION.to_string(),
             root: String::new(),
+            user_key: String::new(),
         };
         fs::write(
             dir.path().join("service.json"),
@@ -1115,6 +1200,7 @@ mod tests {
             pid: std::process::id(),
             version: VERSION.to_string(),
             root: String::new(),
+            user_key: String::new(),
         };
         fs::write(
             dir.path().join("service.json"),

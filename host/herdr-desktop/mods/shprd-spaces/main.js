@@ -43,15 +43,14 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, toggleOpen } from "./lib/spaces.js";
-import { herdrSpaceOf, livePick, plainSpaces, spaceTree, subtitle } from "./lib/tree.js";
+import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
+import { writePick } from "./lib/picks.js";
 
-/** How often the sidebar reads the board when the change file says nothing. */
-const FLOOR_MS = 5000;
 /** The face shprd's ids are set in. */
 const MONO = "JetBrains Mono";
 /** The close confirm's size: Shepherdr's `closeSpace` asks in a 400×168 dialog. */
@@ -82,12 +81,12 @@ function rowBadge(t, counts, colors, line) {
   const ready = Math.max(0, Math.floor(counts.ready ?? 0));
   if (need > 0 && ready > 0) {
     return shape
-      .child(part(need, colors.red).w(need > 9 ? 19 : 15).rounded_l(8))
+      .child(part(need, colors.amber).w(need > 9 ? 19 : 15).rounded_l(8))
       .child(div().w(1).h(16).bg(line))
       .child(part(ready, colors.green).w(ready > 9 ? 19 : 15).rounded_r(8));
   }
   const only = need || ready;
-  return shape.child(part(only, need ? colors.red : colors.green).min_w(16).px(only > 9 ? 4 : 0).rounded(8));
+  return shape.child(part(only, need ? colors.amber : colors.green).min_w(16).px(only > 9 ? 4 : 0).rounded(8));
 }
 
 export default class Spaces extends View {
@@ -108,14 +107,15 @@ export default class Spaces extends View {
     adoptCache(this);
     this.failure = null;
     this.client = null;
-    this.watching = false;
     // The picked space is shared (`spaces.picked`: the Tasks list and the Graph
     // follow it; none is "All spaces"). The folded ones are this copy's own state.
     // Per space: what its chevron or name last chose (open or shut), keyed by the
     // stable service id, so a repaint or another pick never forgets it.
     this.opened = new Map();
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
+    // only when the reader's token names a board it does not hold, and on its own slow floor.
+    followFeed(this, cx);
     watchSwitch(this, cx);
     // Commands, for a key, the palette or a script: `pick:<space id>` and
     // `fold` act as their clicks do.
@@ -152,41 +152,31 @@ export default class Spaces extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        forgetAll(this);
-        this.failure = downNotice();
+        if (!onNoService(this)) {
+          forgetAll(this);
+          this.failure = downNotice();
+        }
         cx.notify();
         return;
       }
       this.client = next.client;
-      this.follow();
-      remember(this, this.client, await this.client.state());
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.failure = null;
+      // A 304 is the board this pane already draws: no repaint (D19).
+      if (!changed && quiet) return;
     } catch (err) {
-      // A service that restarted answers with another id: forget the client so
-      // the next look finds the new port instead of dialling a dead one.
-      this.client = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      onReadError(this, err);
     }
     cx.notify();
   }
 
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
-  }
-
   /** The picked space's id, or null for "All spaces". */
   get selected() {
-    return livePick(shared("spaces.picked") ?? null, spaces());
+    const live = livePick(shared("spaces.picked") ?? null, spaces());
+    // The Tasks pane writes the `herdr:<id>` form; a served row's id is the service's.
+    return live === null ? null : resolveSpace(this.state ?? {}, live, spaces());
   }
 
   /**
@@ -200,12 +190,12 @@ export default class Spaces extends View {
       // A plain space in a served repository's folder shows that space's tasks
       // (the Tasks list resolves it); any other has none, so those go empty and
       // "All spaces" brings them back.
-      setShared("spaces.picked", space.id);
+      writePick(space.id);
       run("space.select", { id: space.herdr });
       return;
     }
     pickOpen(this.opened, space, this.selected);
-    setShared("spaces.picked", space.id);
+    writePick(space.id);
     // Herdr's real space for the row, as the service reported it; a service that
     // did not falls back to the space named `shprd · <repo>`.
     const home = space.herdr
@@ -304,7 +294,7 @@ export default class Spaces extends View {
     const t = theme();
     const colors = tone(t);
     const tree = this.state ? spaceTree(this.state, spaces()) : null;
-    const sections = [];
+    const sections = this.holding ? [note(t, this.holding)] : [];
     if (!tree) {
       // The service is down or has no run: Herdr's own spaces still show.
       const plain = plainSpaces([], spaces());

@@ -2,7 +2,7 @@
 
 mod support;
 
-use shprd_git::changed::{changed_paths, protected_touches, task_changes};
+use shprd_git::changed::{changed_paths, only_base_merged_since, protected_touches, task_changes};
 
 use support::Repo;
 
@@ -177,4 +177,153 @@ fn the_repos_own_list_and_the_built_ins_flag_undeclared_protected_paths() {
         strings(&["AGENTS.md"]),
         "a declared path is not flagged"
     );
+}
+
+/// The rule `task_changes` used before its tree diffs: a merge-base path is the
+/// task's unless its blob at `branch` equals the base's or the tracking ref's.
+fn by_blobs(repo: &Repo, base: &str, branch: &str) -> Vec<String> {
+    let blob = |rev: &str, path: &str| {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", &format!("{rev}:{path}")])
+            .current_dir(&repo.path)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let tracking = format!("refs/remotes/origin/{base}");
+    let has_tracking = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", &tracking])
+        .current_dir(&repo.path)
+        .status()
+        .is_ok_and(|status| status.success());
+    let merge_base = repo.git(&["merge-base", base, branch]);
+    let mut out: Vec<String> = changed_paths(&repo.path, &merge_base, branch)
+        .unwrap_or_else(|err| panic!("diff: {err}"))
+        .into_iter()
+        .filter(|path| {
+            let mine = blob(branch, path);
+            let same = |rev: &str| blob(rev, path) == mine;
+            !(same(base) || (has_tracking && same(&tracking)))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn sorted_task_changes(repo: &Repo, base: &str, branch: &str) -> Vec<String> {
+    let mut paths =
+        task_changes(&repo.path, base, branch).unwrap_or_else(|err| panic!("task changes: {err}"));
+    paths.sort();
+    paths
+}
+
+/// A task that edits, adds, deletes and renames, where `main` independently
+/// lands one of its files as is and the tracking ref (when made) another.
+fn mixed_repo() -> Repo {
+    let repo = Repo::new();
+    repo.commit("edited.txt", "one\n", "add edited");
+    repo.commit("deleted.txt", "gone\n", "add deleted");
+    repo.commit("old.txt", "rename me\n", "add old");
+    repo.git(&["checkout", "-b", "t1"]);
+    repo.commit("edited.txt", "two\n", "edit");
+    repo.commit(
+        "same-as-main.txt",
+        "landed\n",
+        "write a file main lands too",
+    );
+    repo.commit("same-as-origin.txt", "pushed\n", "write a file origin has");
+    repo.commit("mine.txt", "mine\n", "own file");
+    repo.git(&["rm", "--quiet", "deleted.txt"]);
+    repo.git(&["mv", "old.txt", "new.txt"]);
+    repo.git(&["commit", "-m", "delete and rename"]);
+    repo.git(&["checkout", "main"]);
+    repo.commit("same-as-main.txt", "landed\n", "main lands it");
+    repo
+}
+
+#[test]
+fn without_a_tracking_ref_every_path_that_differs_from_the_base_is_kept() {
+    let repo = mixed_repo();
+    let expected = strings(&[
+        "deleted.txt",
+        "edited.txt",
+        "mine.txt",
+        "new.txt",
+        "old.txt",
+        "same-as-origin.txt",
+    ]);
+    assert_eq!(sorted_task_changes(&repo, "main", "t1"), expected);
+    assert_eq!(by_blobs(&repo, "main", "t1"), expected);
+}
+
+#[test]
+fn the_tree_diffs_agree_with_the_blob_comparison_with_a_tracking_ref() {
+    let repo = mixed_repo();
+    // origin/main is main plus the file the task also wrote, as pushed by a
+    // sibling that has not reached the local base yet.
+    repo.git(&["checkout", "-b", "origin-main", "main"]);
+    repo.commit("same-as-origin.txt", "pushed\n", "origin has it");
+    let origin = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", &origin]);
+    let expected = strings(&[
+        "deleted.txt",
+        "edited.txt",
+        "mine.txt",
+        "new.txt",
+        "old.txt",
+    ]);
+    assert_eq!(by_blobs(&repo, "main", "t1"), expected);
+    assert_eq!(sorted_task_changes(&repo, "main", "t1"), expected);
+}
+
+#[test]
+fn a_merge_of_the_base_that_adds_nothing_of_the_tasks_own_is_not_a_change() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "mine\n", "t1 own");
+    let reviewed = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("other.txt", "theirs\n", "main moves");
+    repo.git(&["checkout", "t1"]);
+    repo.git(&["merge", "--no-edit", "main"]);
+    let head = repo.head_sha();
+    assert_ne!(reviewed, head);
+    let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert!(only, "only main was merged in");
+}
+
+#[test]
+fn a_commit_of_the_tasks_own_after_the_review_is_a_change() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "mine\n", "t1 own");
+    let reviewed = repo.head_sha();
+    repo.commit("own.txt", "mine again\n", "t1 own again");
+    let head = repo.head_sha();
+    let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert!(!only, "a plain commit is the task's own change");
+}
+
+#[test]
+fn a_merge_that_comes_with_an_edit_of_the_tasks_own_is_a_change() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "mine\n", "t1 own");
+    let reviewed = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("other.txt", "theirs\n", "main moves");
+    repo.git(&["checkout", "t1"]);
+    repo.git(&["merge", "--no-edit", "main"]);
+    // Amend the merge so it also rewrites the task's own file.
+    std::fs::write(repo.path.join("own.txt"), "changed in the merge\n")
+        .unwrap_or_else(|err| panic!("{err}"));
+    repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+    let head = repo.head_sha();
+    let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert!(!only, "the task's own diff changed");
 }

@@ -30,9 +30,9 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, focused, layout, nextCommand, props, run, setShared, shared, terminals, theme } from "herdr";
 
-import { RepoCache, attach, downNotice, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, downNotice, ensureClient, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { finishReview, startReview } from "./lib/optimistic.js";
-import { actionBody, extraActions as more } from "./lib/board.js";
+import { actionBody, extraActions as more, rowVerb } from "./lib/board.js";
 import {
   WORDS,
   card,
@@ -56,15 +56,17 @@ import {
   whereNow,
   words,
 } from "./lib/accept.js";
-import { button as panelButton, openAccept, segmented, statusGlyph } from "./lib/panel.js";
+import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
+import { needsUserKey } from "./lib/userkey.js";
+import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
 import { H, RADIUS, TEXT, ref, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
 
-/** How often the card reads the board when the change file says nothing. */
-const FLOOR_MS = 4000;
 /** How old the branch's changes may be before they are read again, ms. */
 const CHANGES_MS = 20_000;
+/** How often the head repaints for the ages it shows when nothing it draws moved, ms. */
+const HEAD_AGES_MS = 10_000;
 /** How long a merge policy is trusted before it is asked for again, ms. */
 const POLICY_MS = 60_000;
 
@@ -89,6 +91,8 @@ export default class Accept extends View {
     if (!this.headCopy) this.handle.focus();
     this.viewing = null;
     this.focusedTerminal = null;
+    /** The `task:terminal` the head last focused, so the beat focuses once (D10). */
+    this.focusedFor = null;
     // The last board read per repository (see `RepoCache`): the head keeps drawing
     // the shared task's row across a switch of space instead of going blank.
     this.cache = new RepoCache();
@@ -100,10 +104,12 @@ export default class Accept extends View {
     this.snapshot = props()?.snapshot ?? null;
     this.title = props()?.title ?? "";
     this.client = null;
+    // The folder this dialog's task belongs to, kept for when its client is gone (D15).
+    this.folder = activeFolder();
     this.failure = null;
-    this.watching = false;
     this.policy = null;
     this.policyAt = 0;
+    this.policyRead = false;
     this.changes = null;
     this.changesFor = null;
     this.changesError = null;
@@ -116,8 +122,14 @@ export default class Accept extends View {
     if (this.dropping) this.openDrop(this.dropFrom);
     this.busy = null;
     this.error = null;
+    // Set when Accept or Override was refused for want of the login password: the
+    // footer says, in one line, to set or enter it in Settings, with a button there.
+    this.locked = false;
+    // Opened by a row's or the chat's Accept: the press happens here, once the task is read.
+    this.pressOnOpen = props()?.press === "task.accept" ? "task.accept" : null;
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17).
+    followFeed(this, cx);
     // The head answers the thread's commands by name (`run("shprd-accept.view-term")`,
     // the palette, a key): the switcher's four words and Review, for whoever has no
     // pointer to hand. Only the head listens; the dialog has no commands.
@@ -125,9 +137,25 @@ export default class Accept extends View {
       // The shown view is Herdr's (`layout()`), not this mod's state, so a view picked
       // from outside (a row's click, a command) is noticed on a short beat: the head
       // repaints, and its render settles the Terminal view onto the task's agent.
+      //
+      // The beat is only for the pick and the task. `settle` used to focus the
+      // task's agent on every beat, which pulled the keyboard back to it twice a
+      // second for as long as the Terminal view was shown, even after the person
+      // clicked into another agent (D10): the focus now happens once when the
+      // view is entered, or when the task's own agent changes.
+      //
+      // And it repaints only when what the head draws moved (D19): the task, the shown
+      // view and the task's agent, or every few seconds for the ages it shows.
       cx.timer.every(500, (cx) => {
         this.settle();
-        cx.notify();
+        const task = this.selected();
+        const agent = task ? threadAgent(this.state, task.id) : null;
+        const look = `${task?.id ?? ""}|${this.shownChild()}|${agent?.id ?? ""}|${agent?.terminal ?? ""}`;
+        if (look !== this.headLook || Date.now() - (this.headAt ?? 0) >= HEAD_AGES_MS) {
+          this.headLook = look;
+          this.headAt = Date.now();
+          cx.notify();
+        }
       });
       cx.spawn(async () => {
         for (;;) {
@@ -179,17 +207,26 @@ export default class Accept extends View {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
         this.client = null;
-        this.failure = downNotice();
+        // A service being replaced keeps the card's task on screen (D23).
+        if (!onNoService(this)) this.failure = downNotice();
         cx.notify();
         return;
       }
       if (next.restarted) this.forget();
       this.client = next.client;
-      this.follow();
-      const board = await this.client.state();
-      this.cache.set(this.client.folder ?? null, board);
+      this.folder = this.client.folder ?? this.folder;
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.state = this.cache.get();
       this.failure = null;
+      // A row's or the chat's Accept opened this popup to press it: once, now the task is read.
+      if (this.pressOnOpen && !this.headCopy && this.selected()) {
+        const action = this.pressOnOpen;
+        this.pressOnOpen = null;
+        void this.verb(action);
+      }
+      // A 304 on the head is the board it already draws: no repaint (D19).
+      if (this.headCopy && !changed && quiet) return;
       // Only the dialog needs the merge policy and the branch's changes: the head
       // would otherwise make a git read at the service for numbers it never draws.
       if (!this.headCopy) {
@@ -197,8 +234,7 @@ export default class Accept extends View {
         await this.readChanges();
       }
     } catch (err) {
-      this.client = null;
-      this.failure = reason(err);
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -210,22 +246,10 @@ export default class Accept extends View {
   forget() {
     this.policy = null;
     this.policyAt = 0;
+    this.policyRead = false;
     this.changes = null;
     this.changesFor = null;
     this.changesError = null;
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   /**
@@ -248,6 +272,8 @@ export default class Accept extends View {
       this.policy = null;
     }
     this.policyAt = now;
+    // Answered or failed: either way the footer may now draw its verbs.
+    this.policyRead = true;
   }
 
   /**
@@ -285,8 +311,18 @@ export default class Accept extends View {
   /** Posts one verb and says what the engine answered. */
   async verb(action, extra = {}, act = null) {
     const task = this.selected();
-    if (!this.client || !task || this.busy) return;
+    if (!task || this.busy) return;
     this.busy = action;
+    this.error = null;
+    this.locked = false;
+    this.cx.notify();
+    // A press while the dialog has no client looks for the service first (D2).
+    if (!(this.client || (await ensureClient(this)))) {
+      this.busy = null;
+      this.error = downNotice();
+      this.cx.notify();
+      return;
+    }
     this.error = null;
     // The button says what it is doing at once, and so does every other pane: the
     // row, the Graph, the status bar and the chat show the result before the
@@ -295,8 +331,15 @@ export default class Accept extends View {
     const sent = await press(this, {
       kind: action,
       tasks: [task.id],
-      send: () =>
-        this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra }),
+      send: async () => {
+        try {
+          return await this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra });
+        } catch (err) {
+          // No user key (no login password set here yet, or cleared): say where to set it.
+          if (err?.code === "reauth" && needsUserKey(action)) this.locked = true;
+          throw err;
+        }
+      },
     });
     this.busy = null;
     if (sent.ignored) {
@@ -310,14 +353,18 @@ export default class Accept extends View {
       this.close();
       return;
     }
-    // Refused: the panes are back as they were and one plain line says why.
-    this.error = sent.error;
+    // Refused: the panes are back as they were and one plain line says why. A refusal
+    // for want of the login password is the Settings line instead; the task is not
+    // touched, and the op that recorded the press ends so no other pane shows it.
+    if (this.locked && sent.op) finish(sent.op.id);
+    this.error = this.locked ? null : sent.error;
     this.cx.notify();
   }
 
+
   /** Opens the card on a task, its row saying "Reviewing…" meanwhile. */
   review(task) {
-    startReview(task, this.client?.folder ?? null);
+    startReview(task, this.client?.folder ?? this.folder ?? null);
     openAccept({ task: task.id, title: task.title, snapshot: task });
   }
 
@@ -361,7 +408,7 @@ export default class Accept extends View {
   close() {
     // A Review's "Reviewing…" ends with the card.
     const id = this.headCopy ? null : this.taskId;
-    if (id) finishReview(id, this.client?.folder ?? null);
+    if (id) finishReview(id, this.client?.folder ?? this.folder ?? null);
     closeOverlay(this.overlay);
   }
 
@@ -402,7 +449,12 @@ export default class Accept extends View {
     const shown = this.shownChild();
     if (mustLeavePr(task, shown)) this.view(VIEW.chat.id, task);
     else if ((shown === VIEW.term.id || shown === VIEW.stream.id) && shown !== termChild) this.view(termChild, task);
-    else if (shown === VIEW.term.id) this.focusAgent(task, false);
+    // Focus once per entered view and per agent: the beat may not take the
+    // keyboard back from whoever the person clicked into (D10).
+    else if (shown === VIEW.term.id && this.focusedFor !== `${task.id}:${agent?.terminal ?? ""}`) {
+      this.focusedFor = `${task.id}:${agent?.terminal ?? ""}`;
+      this.focusAgent(task, true);
+    }
   }
 
   /** Focuses the task's agent in the window, once per terminal, so the block shows it. */
@@ -467,7 +519,7 @@ export default class Accept extends View {
           .text_color(t.solid_foreground)
           .hover((style) => style.opacity(0.9))
           .on_click(() => this.review(task))
-          .child("Review")
+          .child(rowVerb(task))
       : null;
     return v_flex()
       .size_full()
@@ -495,6 +547,9 @@ export default class Accept extends View {
               .child(div().flex_1())
               .when(this.failure !== null, (el) =>
                 el.child(div().text_size(TEXT.id).text_color(colors.red).child(this.failure)),
+              )
+              .when(this.failure === null && Boolean(this.holding), (el) =>
+                el.child(div().text_size(TEXT.id).text_color(t.dim).child(this.holding)),
               )
               .when(review !== null, (el) => el.child(review)),
           )
@@ -606,7 +661,10 @@ export default class Accept extends View {
   dialog(t) {
     const colors = tone(t);
     const task = this.selected();
-    const wired = verbs(task, this.policy, this.changes);
+    // Until the merge policy answered (or failed) the footer does not know whether
+    // Accept is a decision, so it draws no Accept rather than one that is withdrawn.
+    const asked = verbs(task, this.policy, this.changes);
+    const wired = this.policyRead ? asked : { ...asked, accept: false, acceptBlocked: null, note: null };
     const said = words(task);
     const settled = Boolean(task) && (task.status === "integrated" || task.status === "dropped");
     // The question is only a question where there is something to accept: a task
@@ -760,7 +818,7 @@ export default class Accept extends View {
       );
   }
 
-  /** Checks: the gates the hand-in ran, with the state each ended in. */
+  /** Checks: the gates the hand-in ran, by name ("Passed tests", never "Passed true"), with the state each ended in. */
   checksBody(t, colors, task) {
     const checked = checks(task);
     return v_flex()
@@ -778,7 +836,7 @@ export default class Accept extends View {
                 .text_color(row.state === "passed" ? colors.green : row.state === "failed" ? colors.red : t.dim)
                 .child(row.word),
             )
-            .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.foreground).child(row.command))
+            .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.foreground).child(row.name))
             .when(row.detail !== "", (el) => el.child(div().flex_none().text_size(TEXT.id).text_color(t.dim).child(row.detail))),
         ),
         ...(checked.rows.length === 0
@@ -963,6 +1021,7 @@ export default class Accept extends View {
     return v_flex()
       .flex_none()
       .gap(10)
+      .when(this.locked, (el) => el.child(this.lockedLine(t, colors)))
       .child(
         h_flex()
           .h(H.lg)
@@ -978,6 +1037,24 @@ export default class Accept extends View {
               .child(this.error ?? wired.note ?? ""),
           )
           .children(buttons),
+      );
+  }
+
+  /**
+   * Accept or Override was refused for want of the login password: one plain line,
+   * and a button that opens Settings > Remote at the Login password row. The popup
+   * never asks for the password itself.
+   */
+  lockedLine(t, colors) {
+    return h_flex()
+      .gap(12)
+      .items_center()
+      .child(div().flex_1().min_w(0).text_size(TEXT.label).text_color(colors.red).child(WORDS.locked))
+      .child(
+        panelButton(t, "locked-settings", WORDS.openSettings, {
+          kind: "secondary",
+          onClick: () => openSettings({ page: "remote", focus: "password" }),
+        }),
       );
   }
 

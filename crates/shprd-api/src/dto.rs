@@ -35,6 +35,9 @@ pub enum TaskStatusDto {
     Integrated,
     /// A human decided the task will not be done.
     Dropped,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<TaskStatus> for TaskStatusDto {
@@ -76,6 +79,9 @@ pub enum DerivedStatusDto {
     Merging,
     /// Finished, or it never will be.
     Done,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_views::derived::DerivedStatus> for DerivedStatusDto {
@@ -114,6 +120,9 @@ pub enum NeedKindDto {
     Stopped,
     /// Its provider cut it off and the retries are used up.
     Provider,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_views::derived::Need> for NeedKindDto {
@@ -295,6 +304,12 @@ pub struct TaskDto {
     /// Accept button.
     #[serde(default)]
     pub awaits_accept: bool,
+    /// The word of the task's review button, decided once by the service so no
+    /// board derives it: `accept` when the task waits on the person, else
+    /// `review`. A payload without it comes from an old service: read it as
+    /// `review`.
+    #[serde(default)]
+    pub row_action: RowActionDto,
     /// When the task was added, ms since the Unix epoch.
     ///
     /// A board shows the newest work first and folds a run's old leftovers out
@@ -366,6 +381,18 @@ pub struct TaskDerivedDto {
     /// badge. A payload without it comes from an old service: read it as true.
     #[serde(default = "yes")]
     pub for_you: bool,
+}
+
+/// The word on a task's review button (`TaskDto::row_action`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "RowActionDto.ts")]
+pub enum RowActionDto {
+    /// The task waits on the person: the button reads Accept.
+    Accept,
+    /// Anything else with a button: it reads Review.
+    #[default]
+    Review,
 }
 
 /// `true`, for a field that an older service never sent.
@@ -648,6 +675,9 @@ pub enum AskKindDto {
     Permission,
     /// The agent offers a plan and waits for approval.
     Plan,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<AskKind> for AskKindDto {
@@ -760,6 +790,9 @@ pub enum CardKindDto {
     Decision,
     /// shprd tells; nothing is left to choose, and it never makes a task Needs you.
     Notice,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_views::cards::CardKind> for CardKindDto {
@@ -781,6 +814,14 @@ impl From<shprd_views::cards::CardKind> for CardKindDto {
 pub struct SnapshotDto {
     /// The log sequence this snapshot was folded up to.
     pub seq: u64,
+    /// The version of this board as served: the `ETag` of `GET /api/state`, which a
+    /// client sends back as `?since=` (or `If-None-Match`) to get a `304` while
+    /// nothing changed. It is in the body too, for a client that cannot read a
+    /// response's headers (a Herdr mod's `fetch`). `None` when the board was not
+    /// served through the cache (a fold read directly, a test).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
     /// The run's identity, once it has started; `null` before `shprd run start`.
     #[serde(default)]
     pub run: Option<RunDto>,
@@ -1359,7 +1400,11 @@ impl Action {
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,
-            Self::TaskDrop { .. } | Self::TaskDropMany { .. } | Self::TaskAccept { .. }
+            Self::TaskDrop { .. }
+                | Self::TaskDropMany { .. }
+                | Self::TaskAccept { .. }
+                | Self::TaskOverride { .. }
+                | Self::TaskStart { .. }
         )
     }
 
@@ -1628,6 +1673,15 @@ pub struct SettingsValueDto {
     pub value: Option<Value>,
     /// The layer that set it, or `null`.
     pub source: Option<SettingsSourceDto>,
+    /// On a row this repository's entry sets, the person's own value for the
+    /// key underneath it, when they set one.
+    ///
+    /// Clearing the repository's value lets this one through, so a client that
+    /// clears a key in "this repo" (a program switch clearing the old program's
+    /// model) can tell the key will not be left unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | number | boolean | Array<string>")]
+    pub yours: Option<Value>,
 }
 
 /// Every setting the service resolved, with where each value came from.
@@ -2017,8 +2071,16 @@ pub struct ChatSendDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "ChatAttachmentDto.ts")]
 pub struct ChatAttachmentDto {
-    /// The file's absolute path on the machine the service runs on.
+    /// The file's absolute path on the machine the service runs on. Only the
+    /// local token door may name a path; a session sends `upload` instead.
+    #[serde(default)]
+    #[ts(optional = nullable)]
     pub path: String,
+    /// The id `POST /api/chat/upload` answered for bytes this caller sent: the
+    /// way a web session attaches a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upload: Option<String>,
     /// The name to give the copy, when not the file's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -2114,11 +2176,26 @@ impl SettingsDto {
                     key: row.key,
                     value: row.value.as_ref().map(shprd_core::settings::Value::to_json),
                     source: row.source.map(SettingsSourceDto::from),
+                    yours: None,
                 })
                 .collect(),
             problems,
             not_checked,
         }
+    }
+
+    /// Mark each row this repository's entry sets with the person's own value
+    /// for the key underneath it (`yours`), read from their defaults layer.
+    #[must_use]
+    pub fn with_yours(mut self, you: &shprd_core::settings::Layer) -> Self {
+        for row in &mut self.values {
+            if row.source == Some(SettingsSourceDto::RepoEntry) {
+                row.yours = you
+                    .get_named(&row.key)
+                    .map(shprd_core::settings::Value::to_json);
+            }
+        }
+        self
     }
 }
 
@@ -2137,6 +2214,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
     Ok(vec![
         one::<TaskStatusDto>(cfg)?,
         one::<DerivedStatusDto>(cfg)?,
+        one::<RowActionDto>(cfg)?,
         one::<NeedKindDto>(cfg)?,
         one::<CardKindDto>(cfg)?,
         one::<TaskDerivedDto>(cfg)?,
@@ -2241,6 +2319,22 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn an_enum_value_from_a_newer_service_reads_as_unknown() {
+        let status: TaskStatusDto = serde_json::from_str("\"paused\"").unwrap();
+        assert_eq!(status, TaskStatusDto::Unknown);
+        let derived: DerivedStatusDto = serde_json::from_str("\"parked\"").unwrap();
+        assert_eq!(derived, DerivedStatusDto::Unknown);
+        let need: NeedKindDto = serde_json::from_str("\"billing\"").unwrap();
+        assert_eq!(need, NeedKindDto::Unknown);
+        let ask: AskKindDto = serde_json::from_str("\"survey\"").unwrap();
+        assert_eq!(ask, AskKindDto::Unknown);
+        let card: CardKindDto = serde_json::from_str("\"warning\"").unwrap();
+        assert_eq!(card, CardKindDto::Unknown);
+        let known: TaskStatusDto = serde_json::from_str("\"working\"").unwrap();
+        assert_eq!(known, TaskStatusDto::Working);
+    }
 
     fn task_add() -> Action {
         Action::TaskAdd {

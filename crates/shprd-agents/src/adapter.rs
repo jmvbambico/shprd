@@ -35,6 +35,7 @@ use thiserror::Error;
 
 use crate::data::DataDir;
 use crate::env::{self, EnvContext, LaunchEnv, Role as EnvRole};
+use crate::families::Families;
 use crate::harness::Harness;
 use crate::models::{self, Catalog, ModelError};
 use crate::spec::{
@@ -270,6 +271,20 @@ impl Pick {
         {
             return Err(AdapterError::EmptyModel);
         }
+        // A provider-qualified program (pi) resolves `<provider>/<model>` and
+        // nothing shorter: `pi` with `sonnet` would pass here and fail at the
+        // launch, so it is refused where the choice is made.
+        if let Some(model) = &self.model
+            && harness.spec().models.provider_qualified
+        {
+            let (provider, rest) = model.split_once('/').unwrap_or_default();
+            if provider.trim().is_empty() || rest.trim().is_empty() {
+                return Err(AdapterError::NeedsProvider {
+                    program: harness.id().to_owned(),
+                    model: model.clone(),
+                });
+            }
+        }
         if let Some(perm) = &self.perm
             && harness.permission(perm).is_none()
         {
@@ -304,6 +319,31 @@ impl Pick {
         if self.fast && !harness.fast().available() {
             return Err(AdapterError::UnsupportedFast {
                 program: harness.id().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`Pick::validate`], and refuse a model of another vendor's on a
+    /// single-vendor program.
+    ///
+    /// `claude` runs Anthropic's models only, so `claude` with
+    /// `Command Code/deepseek/deepseek-v4.1-flash` (a hand-off that kept the
+    /// previous program's model) is a launch that cannot work; it is refused
+    /// here, by the family table, instead of at the launch or at review.
+    pub fn validate_with(
+        &self,
+        harness: &Harness,
+        families: &Families,
+    ) -> Result<(), AdapterError> {
+        self.validate(harness)?;
+        if let Some(model) = &self.model
+            && let Some(family) = families.foreign_model(harness.spec(), model)
+        {
+            return Err(AdapterError::ForeignModel {
+                program: harness.id().to_owned(),
+                model: model.clone(),
+                family,
             });
         }
         Ok(())
@@ -358,6 +398,24 @@ pub enum AdapterError {
     /// A model name is blank.
     #[error("a model name is blank")]
     EmptyModel,
+    /// A provider-qualified program was given a model without its provider.
+    #[error("`{program}` needs `<provider>/<model>`, not `{model}`")]
+    NeedsProvider {
+        /// The program.
+        program: String,
+        /// The model as given.
+        model: String,
+    },
+    /// A single-vendor program was given another vendor's model.
+    #[error("`{program}` cannot run `{model}`: that is a {family} model")]
+    ForeignModel {
+        /// The program.
+        program: String,
+        /// The model as given.
+        model: String,
+        /// The family the model belongs to.
+        family: String,
+    },
     /// A program takes its brief as a file but its harness names no flag.
     #[error("`{program}` takes its brief as a system-prompt file but names no flag")]
     BriefWithoutFlag {
@@ -845,6 +903,45 @@ mod tests {
             choice.validate(&harness("claude")),
             Err(AdapterError::WrongProgram { .. })
         ));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_model_the_program_cannot_run_is_refused_at_the_choice() {
+        let families = shipped().families().expect("the family table loads");
+        // A hand-off from pi that kept pi's model (A31).
+        let choice = Pick {
+            model: Some("Command Code/deepseek/deepseek-v4.1-flash".to_owned()),
+            ..pick("claude")
+        };
+        assert!(
+            choice.validate(&harness("claude")).is_ok(),
+            "no table, no check"
+        );
+        assert!(matches!(
+            choice.validate_with(&harness("claude"), &families),
+            Err(AdapterError::ForeignModel { ref family, .. }) if family == "deepseek"
+        ));
+        // The program's own alias stays the program's to resolve.
+        let own = Pick {
+            model: Some("opus".to_owned()),
+            ..pick("claude")
+        };
+        assert!(own.validate_with(&harness("claude"), &families).is_ok());
+        // pi with a bare model has no provider to resolve it with.
+        let bare = Pick {
+            model: Some("sonnet".to_owned()),
+            ..pick("pi")
+        };
+        assert!(matches!(
+            bare.validate(&harness("pi")),
+            Err(AdapterError::NeedsProvider { .. })
+        ));
+        let qualified = Pick {
+            model: Some("anthropic/claude-sonnet-4".to_owned()),
+            ..pick("pi")
+        };
+        assert!(qualified.validate_with(&harness("pi"), &families).is_ok());
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub struct PrStatus {
     pub head_sha: String,
 }
 
+/// How long one `gh` call may run before it is killed.
+pub const FORGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Why a forge operation failed.
 #[derive(Debug, Error)]
 pub enum ForgeError {
@@ -111,6 +114,11 @@ pub trait Forge {
     fn newest(&self, _head: &str) -> Result<Option<PrLook>, ForgeError> {
         Ok(None)
     }
+
+    /// Tells the forge the branch `head` was just pushed, so anything it
+    /// remembers about that branch's pull request is stale. A forge that
+    /// remembers nothing ignores it.
+    fn invalidate(&self, _head: &str) {}
 
     /// When the forge's rate limit resets, in seconds since the Unix epoch, for
     /// a forge that can say. `None` when it does not know.
@@ -249,6 +257,10 @@ impl std::fmt::Debug for Token {
     }
 }
 
+/// What `gh pr view` answers: approved, merged, head, and the checks verdict
+/// when the reply carried the rollup.
+type PrView = (bool, bool, String, Option<Option<bool>>);
+
 impl GhForge {
     /// A forge that runs `gh` in `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -312,7 +324,8 @@ impl GhForge {
         if let Some(token) = self.pinned_token()? {
             command.env("GH_TOKEN", token);
         }
-        spawn::output(&mut command).map_err(|source| ForgeError::Spawn { source })
+        spawn::output_timeout(&mut command, FORGE_TIMEOUT)
+            .map_err(|source| ForgeError::Spawn { source })
     }
 
     /// The pinned account's token, read once with `gh auth token -u <user>`;
@@ -339,7 +352,8 @@ impl GhForge {
             .env("LC_ALL", "C")
             .env_remove("GH_TOKEN")
             .stdin(Stdio::null());
-        let output = spawn::output(&mut command).map_err(|source| ForgeError::Spawn { source })?;
+        let output = spawn::output_timeout(&mut command, FORGE_TIMEOUT)
+            .map_err(|source| ForgeError::Spawn { source })?;
         let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !output.status.success() || token.is_empty() {
             return Err(ForgeError::Failed {
@@ -368,20 +382,97 @@ impl GhForge {
     }
 
     /// `gh pr view <n> --json reviewDecision,state,headRefOid`, parsed.
-    fn view(&self, number: u64) -> Result<(bool, bool, String), ForgeError> {
+    fn view(&self, number: u64) -> Result<PrView, ForgeError> {
         let args = vec![
             "pr".to_string(),
             "view".to_string(),
             number.to_string(),
             "--json".to_string(),
-            "reviewDecision,state,headRefOid".to_string(),
+            "reviewDecision,state,headRefOid,statusCheckRollup".to_string(),
         ];
         let text = self.run(&args)?;
         let value: Value = self.parse(&text, "pr view")?;
         let approved = matches!(value.get("reviewDecision"), Some(Value::String(decision)) if decision == "APPROVED");
         let merged = matches!(value.get("state"), Some(Value::String(state)) if state == "MERGED");
         let head_sha = self.text(&value, "headRefOid")?;
-        Ok((approved, merged, head_sha))
+        // One call answers the checks too; a reply without the rollup (an old
+        // `gh`) leaves them to `gh pr checks`.
+        let verdict = value
+            .get("statusCheckRollup")
+            .and_then(Value::as_array)
+            .map(|rows| Self::rollup_verdict(rows));
+        Ok((approved, merged, head_sha, verdict))
+    }
+
+    /// The verdict of a `statusCheckRollup`, as `gh pr checks` would give it:
+    /// red only once every check has finished, `None` while any runs or when
+    /// there are none.
+    ///
+    /// A cancelled run is not a result (GitHub cancels duplicate runs of one
+    /// commit, and a coordinator cancels hung ones): a check run counts by its
+    /// latest completed non-cancelled run, is pending while a run is queued or
+    /// running or when it only ever has cancelled runs, and is red only on a
+    /// real failure.
+    fn rollup_verdict(rows: &[Value]) -> Option<bool> {
+        let mut failed = false;
+        let mut pending = false;
+        // Per check: whether a run is unfinished, and the newest real result.
+        type Newest = Option<(String, bool)>;
+        let mut runs: Vec<(String, bool, Newest)> = Vec::new();
+        for row in rows {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            // A check run has a status and a conclusion; a commit status a state.
+            let state = text("state");
+            if !state.is_empty() {
+                match state {
+                    "FAILURE" | "ERROR" => failed = true,
+                    "PENDING" | "EXPECTED" => pending = true,
+                    _ => {}
+                }
+                continue;
+            }
+            let key = format!("{}\u{0}{}", text("workflowName"), text("name"));
+            let at = match runs.iter().position(|run| run.0 == key) {
+                Some(at) => at,
+                None => {
+                    runs.push((key, false, None));
+                    runs.len() - 1
+                }
+            };
+            if text("status") != "COMPLETED" {
+                runs[at].1 = true;
+                continue;
+            }
+            let conclusion = text("conclusion");
+            if conclusion == "CANCELLED" {
+                continue;
+            }
+            let bad = matches!(
+                conclusion,
+                "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
+            );
+            let when = text("completedAt").to_string();
+            if runs[at]
+                .2
+                .as_ref()
+                .is_none_or(|(newest, _)| when >= *newest)
+            {
+                runs[at].2 = Some((when, bad));
+            }
+        }
+        for (_, running, result) in &runs {
+            match result {
+                _ if *running => pending = true,
+                None => pending = true,
+                Some((_, true)) => failed = true,
+                Some((_, false)) => {}
+            }
+        }
+        if rows.is_empty() || pending {
+            None
+        } else {
+            Some(!failed)
+        }
     }
 
     /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
@@ -403,14 +494,81 @@ impl GhForge {
                 stderr: stderr.trim().to_string(),
             });
         }
-        let failed = Self::failed_rows(&String::from_utf8_lossy(&output.stdout));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let failed = Self::failed_rows(&stdout);
+        // A cancelled row is not a result: it leaves its check pending unless
+        // another run of the same check passed.
+        let pending = Self::has_pending_rows(&stdout) || Self::has_unanswered_cancel(&stdout);
         let verdict = match output.status.code() {
             Some(0) => Some(true),
-            // 8 is `gh`'s "checks still pending": no verdict unless a row failed.
-            Some(8) if failed.is_empty() => None,
-            _ => Some(false),
+            // A failed row is red only once the run has finished: reading it
+            // while other checks still run fetches a log that is not there yet.
+            Some(1 | 8) if !failed.is_empty() && !pending => Some(false),
+            Some(1 | 8) if !failed.is_empty() => None,
+            // Only cancelled duplicates left (exit 1): another run decides.
+            Some(1) if Self::has_unanswered_cancel(&stdout) => None,
+            // Cancelled duplicates beside passes: passed, unless a check is
+            // still pending, which stays no verdict.
+            Some(1) if Self::has_cancel_rows(&stdout) => (!pending).then_some(true),
+            // 8 is `gh`'s "checks still pending".
+            Some(8) => None,
+            // "No checks reported" (a repository with no CI, or a workflow the
+            // pull request does not match) is its own answer: nothing failed,
+            // so it is never read as red.
+            Some(1) if stderr.to_ascii_lowercase().contains("no checks reported") => None,
+            // Anything else (auth, network, a killed call) is an error: it is
+            // not a verdict about the checks.
+            _ => {
+                return Err(ForgeError::Failed {
+                    args,
+                    code: output.status.code(),
+                    stderr: stderr.trim().to_string(),
+                });
+            }
         };
         Ok((verdict, failed))
+    }
+
+    /// Whether any row of `gh pr checks` output is still pending or running.
+    fn has_pending_rows(stdout: &str) -> bool {
+        stdout.lines().any(|line| {
+            line.split('\t').nth(1).is_some_and(|state| {
+                ["pending", "queued", "in_progress", "waiting"]
+                    .iter()
+                    .any(|s| state.trim().eq_ignore_ascii_case(s))
+            })
+        })
+    }
+
+    /// Whether any row of `gh pr checks` output is a cancelled run.
+    fn has_cancel_rows(stdout: &str) -> bool {
+        Self::rows_in_state(stdout, &["cancel", "cancelled"])
+            .next()
+            .is_some()
+    }
+
+    /// Whether a check has a cancelled run and no other run that finished.
+    fn has_unanswered_cancel(stdout: &str) -> bool {
+        Self::rows_in_state(stdout, &["cancel", "cancelled"]).any(|name| {
+            !Self::rows_in_state(
+                stdout,
+                &["pass", "success", "fail", "failure", "error", "timed_out"],
+            )
+            .any(|other| other == name)
+        })
+    }
+
+    /// The names of the `gh pr checks` rows whose state is one of `states`.
+    fn rows_in_state<'a>(stdout: &'a str, states: &'a [&str]) -> impl Iterator<Item = &'a str> {
+        stdout.lines().filter_map(move |line| {
+            let mut cells = line.split('\t');
+            let name = cells.next()?.trim();
+            let state = cells.next()?.trim();
+            states
+                .iter()
+                .any(|s| state.eq_ignore_ascii_case(s))
+                .then_some(name)
+        })
     }
 
     /// The link of the check named `check` on pull request `number`.
@@ -439,16 +597,9 @@ impl GhForge {
                 let name = cells.next()?.trim();
                 let state = cells.next()?.trim();
                 (!name.is_empty()
-                    && [
-                        "fail",
-                        "failure",
-                        "cancel",
-                        "cancelled",
-                        "error",
-                        "timed_out",
-                    ]
-                    .iter()
-                    .any(|bad| state.eq_ignore_ascii_case(bad)))
+                    && ["fail", "failure", "error", "timed_out"]
+                        .iter()
+                        .any(|bad| state.eq_ignore_ascii_case(bad)))
                 .then(|| name.to_string())
             })
             .collect()
@@ -579,10 +730,13 @@ impl Forge for GhForge {
     }
 
     fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
-        let (approved, merged, head_sha) = self.view(number)?;
+        let (approved, merged, head_sha, rollup) = self.view(number)?;
         Ok(PrStatus {
             approved,
-            checks_passed: self.checks(number)?.0,
+            checks_passed: match rollup {
+                Some(verdict) => verdict,
+                None => self.checks(number)?.0,
+            },
             merged,
             head_sha,
         })
@@ -669,8 +823,17 @@ impl Forge for GhForge {
 }
 
 /// Whether a forge client's complaint says GitHub's API rate limit is spent.
+///
+/// Recognised from the words "rate limit", an HTTP 429, "too many requests",
+/// abuse detection, or an HTTP 403 that talks of a limit or a retry.
 pub fn is_rate_limited(stderr: &str) -> bool {
-    stderr.to_ascii_lowercase().contains("rate limit")
+    let s = stderr.to_ascii_lowercase();
+    s.contains("rate limit")
+        || s.contains("http 429")
+        || s.contains("too many requests")
+        || s.contains("abuse detection")
+        || (s.contains("http 403")
+            && (s.contains("limit") || s.contains("abuse") || s.contains("retry")))
 }
 
 /// A forge that records what it was asked and answers from a script.
@@ -717,6 +880,8 @@ struct FakeState {
     /// `create`: `create` then fails as the forge does ("already exists") and
     /// the pull request is open from then on.
     rival: Option<Pr>,
+    /// The branches `invalidate` was told were pushed.
+    invalidated: Vec<String>,
 }
 
 impl Default for FakeState {
@@ -733,6 +898,7 @@ impl Default for FakeState {
             failing: BTreeMap::new(),
             newest: None,
             rival: None,
+            invalidated: Vec::new(),
         }
     }
 }
@@ -837,7 +1003,12 @@ impl FakeForge {
         }
     }
 
-    /// The calls made so far, in order.
+    /// The branches `invalidate` was told about, in order.
+    pub fn invalidated(&self) -> Vec<String> {
+        self.state.borrow().invalidated.clone()
+    }
+
+    /// Every call made so far, in order.
     pub fn calls(&self) -> Vec<String> {
         self.state.borrow().calls.clone()
     }
@@ -904,6 +1075,10 @@ impl Default for FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn invalidate(&self, head: &str) {
+        self.state.borrow_mut().invalidated.push(head.to_string());
+    }
+
     fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
         // Not journaled: it is a look, and the landing's call sequence is the
         // thing the tests read.
@@ -1064,6 +1239,17 @@ impl Forge for FakeForge {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_rate_limit_is_read_from_http_429_and_403_text() {
+        assert!(is_rate_limited("API rate limit exceeded"));
+        assert!(is_rate_limited("gh: HTTP 429: Too Many Requests"));
+        assert!(is_rate_limited(
+            "HTTP 403: You have exceeded a secondary limit"
+        ));
+        assert!(!is_rate_limited("HTTP 403: Resource not accessible"));
+        assert!(!is_rate_limited("no checks reported"));
+    }
+
     /// A directory holding a fake `gh` and the files that script its answers.
     struct Script {
         /// Keeps the directory alive.
@@ -1100,7 +1286,7 @@ mod tests {
                   list) cat \"$dir/list.json\" ;;\n\
                   create) echo 'https://example.invalid/pull/8' ;;\n\
                   view) cat \"$dir/view.json\" ;;\n\
-                  checks) cat \"$dir/checks.txt\" 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
+                  checks) cat \"$dir/checks.txt\" 2>/dev/null; cat \"$dir/checks_err\" >&2 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
                   edit|merge) exit 0 ;;\n\
                   *) echo 'unknown verb' >&2; exit 3 ;;\n\
                 esac\n";
@@ -1304,11 +1490,124 @@ mod tests {
         let pending = Script::new("8");
         assert_eq!(status_of(&pending).checks_passed, None, "exit 8 is pending");
         let failed = Script::new("1");
-        assert_eq!(
-            status_of(&failed).checks_passed,
-            Some(false),
-            "any other exit is a failure"
+        failed.write("checks.txt", "lint\tfail\t2s\thttps://x/2\n");
+        assert_eq!(status_of(&failed).checks_passed, Some(false));
+    }
+
+    #[test]
+    fn no_checks_is_no_verdict_and_any_other_failure_is_an_error() {
+        let none = Script::new("1");
+        none.write("checks_err", "no checks reported on the 'shprd/x' branch\n");
+        assert_eq!(status_of(&none).checks_passed, None, "no CI is not red");
+        let broken = Script::new("1");
+        broken.write("checks_err", "HTTP 502: bad gateway\n");
+        assert!(broken.forge().and_then(|f| f.status(7)).is_err());
+        let silent = Script::new("1");
+        assert!(
+            silent.forge().and_then(|f| f.status(7)).is_err(),
+            "exit 1 with no rows and no words is not a verdict"
         );
+    }
+
+    /// Writes a `pr view` answer whose rollup holds `rows`.
+    fn rollup(script: &Script, rows: &str) {
+        script.write(
+            "view.json",
+            &format!(
+                "{{\"reviewDecision\":\"APPROVED\",\"state\":\"OPEN\",\"headRefOid\":\"abc1234\",\"statusCheckRollup\":[{rows}]}}"
+            ),
+        );
+    }
+
+    /// One check-run row of a rollup.
+    fn run_row(status: &str, conclusion: &str, at: &str) -> String {
+        format!(
+            "{{\"name\":\"test\",\"workflowName\":\"ci\",\"status\":\"{status}\",\"conclusion\":\"{conclusion}\",\"completedAt\":\"{at}\"}}"
+        )
+    }
+
+    #[test]
+    fn a_cancelled_duplicate_run_beside_a_pass_still_lands() {
+        let script = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "SUCCESS", "2026-12-01T10:00:00Z"),
+            run_row("COMPLETED", "CANCELLED", "2026-12-01T10:05:00Z"),
+        ]
+        .join(",");
+        rollup(&script, &rows);
+        assert_eq!(status_of(&script).checks_passed, Some(true));
+    }
+
+    #[test]
+    fn only_cancelled_or_a_rerun_in_flight_stays_pending() {
+        let only = Script::new("0");
+        rollup(
+            &only,
+            &run_row("COMPLETED", "CANCELLED", "2026-12-01T10:05:00Z"),
+        );
+        assert_eq!(status_of(&only).checks_passed, None);
+        let rerun = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "SUCCESS", "2026-12-01T10:00:00Z"),
+            run_row("IN_PROGRESS", "", ""),
+        ]
+        .join(",");
+        rollup(&rerun, &rows);
+        assert_eq!(status_of(&rerun).checks_passed, None);
+    }
+
+    #[test]
+    fn a_real_failure_fails_even_beside_a_cancelled_run() {
+        let script = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "FAILURE", "2026-12-01T10:00:00Z"),
+            run_row("COMPLETED", "CANCELLED", "2026-12-01T10:05:00Z"),
+        ]
+        .join(",");
+        rollup(&script, &rows);
+        assert_eq!(status_of(&script).checks_passed, Some(false));
+    }
+
+    #[test]
+    fn a_later_pass_after_a_failure_wins() {
+        let script = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "FAILURE", "2026-12-01T10:00:00Z"),
+            run_row("COMPLETED", "SUCCESS", "2026-12-01T10:30:00Z"),
+        ]
+        .join(",");
+        rollup(&script, &rows);
+        assert_eq!(status_of(&script).checks_passed, Some(true));
+    }
+
+    #[test]
+    fn checks_text_with_a_cancelled_duplicate_is_pass_or_pending() {
+        let both = Script::new("1");
+        both.write(
+            "checks.txt",
+            "test\tpass\t1m\thttps://x/1\ntest\tcancel\t1m\thttps://x/2\n",
+        );
+        assert_eq!(status_of(&both).checks_passed, Some(true));
+        assert!(
+            both.forge()
+                .and_then(|f| f.failing_checks(7))
+                .is_ok_and(|v| v.is_empty())
+        );
+        let only = Script::new("1");
+        only.write("checks.txt", "test\tcancel\t1m\thttps://x/2\n");
+        assert_eq!(status_of(&only).checks_passed, None);
+    }
+
+    #[test]
+    fn a_pass_with_a_cancelled_duplicate_beside_a_pending_check_is_pending() {
+        for code in ["1", "8"] {
+            let script = Script::new(code);
+            script.write(
+                "checks.txt",
+                "A\tpass\t1m\thttps://x/1\nA\tcancel\t1m\thttps://x/2\nB\tpending\t0\thttps://x/3\n",
+            );
+            assert_eq!(status_of(&script).checks_passed, None, "exit {code}");
+        }
     }
 
     const ROWS: &str = "build\tpass\t1m\thttps://x/1\nlint\tfail\t2s\thttps://x/2\ntest\tpending\t0\thttps://x/3\n";
@@ -1323,6 +1622,9 @@ mod tests {
                 Err(err) => panic!("forge: {err}"),
             };
             assert_eq!(forge.failing_checks(7).ok(), Some(vec!["lint".to_string()]));
+            // A check still running: not red yet, so no log is fetched early.
+            assert_eq!(status_of(&script).checks_passed, None, "exit {code}");
+            script.write("checks.txt", ROWS.replace("pending", "pass").as_str());
             assert_eq!(status_of(&script).checks_passed, Some(false), "exit {code}");
         }
     }

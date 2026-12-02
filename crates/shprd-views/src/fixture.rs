@@ -171,6 +171,8 @@ pub fn events() -> Vec<Event> {
                 task: "M1.2".to_string(),
                 rule: "integrate_after_failed_gate".to_string(),
                 reason: "the finding is cosmetic".to_string(),
+                attempt: None,
+                gate: None,
             },
         ),
         ev(
@@ -179,6 +181,8 @@ pub fn events() -> Vec<Event> {
                 task: String::new(),
                 rule: "no_main_push".to_string(),
                 reason: "release branch".to_string(),
+                attempt: None,
+                gate: None,
             },
         ),
     ]

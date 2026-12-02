@@ -144,6 +144,35 @@ impl Fixture {
         }
     }
 
+    /// The service reading a copy of the shipped data in which kilo has no
+    /// `[transcript]` section: a program whose record shprd cannot read.
+    fn with_kilo_unreadable(mut self) -> Self {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).expect("a data copy");
+            for entry in std::fs::read_dir(from).expect("the data dir").flatten() {
+                let path = entry.path();
+                let target = to.join(entry.file_name());
+                if path.is_dir() {
+                    copy(&path, &target);
+                } else {
+                    std::fs::copy(&path, &target).expect("a data file");
+                }
+            }
+        }
+        let data = self.home.path().join("data-copy");
+        copy(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+            &data,
+        );
+        let kilo = data.join("harness").join("kilo.toml");
+        let text = std::fs::read_to_string(&kilo).expect("kilo.toml");
+        let start = text.find("[transcript]").expect("a transcript section");
+        let end = start + text[start..].find("[quota]").expect("the section after it");
+        std::fs::write(&kilo, format!("{}{}", &text[..start], &text[end..])).expect("write");
+        self.app = self.app.with_data(data);
+        self
+    }
+
     /// The service with a host that refuses every write, as a space with no
     /// open pane does.
     fn with_a_refusing_host(mut self) -> Self {
@@ -573,7 +602,7 @@ async fn a_task_nobody_added_is_a_typed_refusal() {
 
 #[tokio::test]
 async fn a_program_with_no_reader_says_so() {
-    let fixture = Fixture::new("kilo");
+    let fixture = Fixture::new("kilo").with_kilo_unreadable();
     let reply = fixture.chat("coordinator", "").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert!(

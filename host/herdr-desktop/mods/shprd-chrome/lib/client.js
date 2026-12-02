@@ -58,6 +58,7 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
+import { needsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
 
 /** The first look at a service gives up after this many ms. */
@@ -77,6 +78,12 @@ export const WRITE_WAIT = 6000;
 export const ROSTER_WAIT = 20_000;
 /** How long the long poll waits at the service before it answers `204`. */
 export const POLL_WAIT = 20;
+
+/**
+ * What a conditional read answers when the service said `304`: the caller's copy
+ * is still the board, and no body was sent (D17).
+ */
+export const UNCHANGED = Object.freeze({ unchanged: true });
 
 /** The error a failed call raises, carrying what the service said. */
 export class ServiceError extends Error {
@@ -222,11 +229,13 @@ export function parseServiceRecord(text) {
     pid: Number.isInteger(record.pid) ? record.pid : 0,
     version: typeof record.version === "string" ? record.version : "",
     root: typeof record.root === "string" ? record.root : "",
+    // Where the service keeps the person's user key (the path only; `userkey.js`).
+    userKey: typeof record.user_key === "string" ? record.user_key : "",
   };
 }
 
 /**
- * Reads and checks `service.json`: `{port, id, pid, version, root}` or null.
+ * Reads and checks `service.json`: `{port, id, pid, version, root, userKey}` or null.
  *
  * `read` is injected so a test can drive it without Herdr (`readTextFile`
  * otherwise).
@@ -264,9 +273,15 @@ export function repoName(folder) {
  */
 export async function gitBranch(folder, read = readTextFile) {
   let dir = normalizeFolder(folder);
+  // A folder outside any repository costs sixteen failed reads (eight parents,
+  // two files each) on every refresh, and the answer does not change between
+  // two refreshes a second apart: "no branch" is remembered for a while.
+  const remembered = NOT_A_REPO.get(dir);
+  if (remembered !== undefined && Date.now() - remembered < NOT_A_REPO_TTL_MS) return null;
   for (let depth = 0; dir && depth < 8; depth += 1) {
     const dotgit = `${dir}/.git`;
     let head = await read(`${dotgit}/HEAD`).catch(() => null);
+    // A worktree has no `.git` folder, only a file naming one.
     if (head == null) {
       const pointer = await read(dotgit).catch(() => null);
       const target = /^gitdir:\s*(.+)$/m.exec(pointer ?? "")?.[1]?.trim();
@@ -285,8 +300,15 @@ export async function gitBranch(folder, read = readTextFile) {
     if (cut <= 0) break;
     dir = dir.slice(0, cut);
   }
+  NOT_A_REPO.set(normalizeFolder(folder), Date.now());
   return null;
 }
+
+/** How long "this folder is in no repository" is remembered, ms. */
+const NOT_A_REPO_TTL_MS = 10_000;
+
+/** The folders last found to be in no repository, and when. */
+const NOT_A_REPO = new Map();
 
 /** The folder of the space the window shows, or null. */
 export function activeFolder() {
@@ -396,17 +418,49 @@ export function syncRepo(owner) {
   owner.state = owner.cache.get();
 }
 
-/** Keeps a board for the repository `client` read it from, drawing it when that one is shown. */
+/**
+ * Keeps a board for the repository `client` read it from, drawing it when that one is shown.
+ *
+ * [`UNCHANGED`] (a `304`) keeps the board held, the same object, so nothing drawn
+ * from it is rebuilt, and only says the read was answered (`readAt`, which is what
+ * [`canHold`] measures). Answers whether the board changed, so a pane repaints only
+ * when it did (D19).
+ */
 export function remember(owner, client, board) {
+  if (board === UNCHANGED) {
+    owner.readAt = Date.now();
+    owner.holding = null;
+    return false;
+  }
   if (!owner.cache) {
     owner.state = board;
-    return;
+    owner.readAt = Date.now();
+    owner.holding = null;
+    return true;
   }
   owner.cache.set(client?.folder ?? null, board);
+  owner.readAt = Date.now();
+  owner.holding = null;
   if (owner.cache.key(client?.folder ?? null) === owner.cache.key()) {
     owner.shownKey = owner.cache.key();
     owner.state = owner.cache.get();
   }
+  return true;
+}
+
+/** The `version` of the board `owner` holds for `client`'s repository, or null when it holds none. */
+export function heldVersion(owner, client = owner.client) {
+  const board = owner.cache ? owner.cache.raw(client?.folder ?? null) : owner.state;
+  return typeof board?.version === "string" && board.version !== "" ? board.version : null;
+}
+
+/**
+ * Reads the board for `client`'s repository as a conditional read: the service
+ * sends no body when the version held is still its own (D17). Answers whether the
+ * board changed ([`remember`]).
+ */
+export async function readBoard(owner, client = owner.client) {
+  return remember(owner, client, await client.state(heldVersion(owner, client)));
 }
 
 /** Throws every cached board away: the service they came from is gone. */
@@ -538,6 +592,82 @@ export function downNotice(folder = activeFolder()) {
   return "The shprd service is not up yet";
 }
 
+/** How long a board read stays drawn while the service is being replaced (D23). */
+export const HOLD_MS = 60_000;
+
+/** Whether `err` is "nothing answered" (a slow read, a restart) and not the service refusing. */
+export function isMiss(err) {
+  return err instanceof ServiceError && err.code === "no-answer";
+}
+
+/**
+ * Whether a panel may keep drawing the board it has: the service is up or being
+ * reconnected (the footer says so under [`SERVICE_STATUS`] as `up`, `reconnecting` or `starting`), and what was read is
+ * younger than [`HOLD_MS`]. `owner.state` is the shown board, `owner.readAt` when it was read.
+ */
+export function canHold(owner) {
+  if (!owner.state) return false;
+  const phase = shared(SERVICE_STATUS)?.phase;
+  // "starting" is the footer's word for a restart in flight; the status bar calls it reconnecting too.
+  if (phase !== "up" && phase !== "reconnecting" && phase !== "starting") return false;
+  return Date.now() - (owner.readAt ?? 0) < HOLD_MS;
+}
+
+/**
+ * What a panel does when a read misses (D2, D23): a slow read or a restart keeps its
+ * client (`attach` already notices a new service by its id) and keeps drawing the
+ * cached board under one quiet line, `owner.holding`; any other failure is `owner.failure`.
+ * Returns true when the miss was held.
+ */
+export function onReadError(owner, err) {
+  owner.holding = null;
+  if (isMiss(err)) {
+    // The client stays: `attach` reads `service.json` before the next read and swaps it
+    // when the service is a new one.
+    if (canHold(owner)) {
+      owner.holding = "Reconnecting…";
+      owner.failure = null;
+      return true;
+    }
+    owner.failure = reason(err);
+    return false;
+  }
+  owner.client = null;
+  owner.failure = reason(err);
+  return false;
+}
+
+/**
+ * When no service answers at all: keeps the cached board under a quiet line while it may
+ * ([`canHold`]) and returns true; else the caller throws the board away.
+ */
+export function onNoService(owner) {
+  owner.client = null;
+  if (!canHold(owner)) {
+    owner.holding = null;
+    return false;
+  }
+  owner.holding = "Reconnecting…";
+  owner.failure = null;
+  return true;
+}
+
+/**
+ * The client a verb sends with (D2): the panel's own, or one found now. A press while the
+ * panel has no client looks for the service instead of doing nothing; null when none is up.
+ */
+export async function ensureClient(owner) {
+  if (owner.client) return owner.client;
+  const cx = owner.cx;
+  try {
+    const next = await attach(null, cx ? { wait: (ms) => cx.sleep(ms) } : {});
+    if (next.client) owner.client = next.client;
+  } catch {
+    // Said by the caller as the notice below.
+  }
+  return owner.client ?? null;
+}
+
 /**
  * Reads the bearer token, or null when there is none.
  *
@@ -586,6 +716,22 @@ function guard(work, wait, ms) {
   return Promise.race([settled, deadline.promise.then(() => null)])
     .catch(() => null)
     .finally(() => deadline.cancel());
+}
+
+/** What a write that ran out of time says: the outcome is unknown, so the row is looked at first. */
+export const WRITE_UNKNOWN = "shprd did not answer; check the row before pressing again";
+
+/** `call`, or a [`noAnswer`] with [`WRITE_UNKNOWN`] once `wait(ms)` resolves first; a rejection passes through. */
+async function boundedWrite(call, wait, ms) {
+  const deadline = after(wait, ms);
+  call.catch(() => {});
+  try {
+    const won = await Promise.race([call.then((value) => ({ value })), deadline.promise.then(() => null)]);
+    if (won === null) throw noAnswer(WRITE_UNKNOWN);
+    return won.value;
+  } finally {
+    deadline.cancel();
+  }
 }
 
 /** How long the shared clock sleeps at most, so a nearer deadline is met late by this much. */
@@ -744,7 +890,13 @@ const registered = new Map();
 /** How often a repository with no running coordinator is asked to start one, at most. */
 export const WAKE_EVERY_MS = 20_000;
 
-/** When each repository (by service and id) was last asked, in epoch milliseconds. */
+/**
+ * When each repository (by service and id) was last asked, in epoch milliseconds.
+ *
+ * Module state is per mod (each mod has its own copy of this file), so only the
+ * window's one board reader asks ([`wakeCoordinator`] is called from `lib/feed.js`):
+ * eight copies used to each send their own `POST /api/repos` (D21).
+ */
 const woken = new Map();
 
 /** Forgets when repositories were asked to start their coordinator (a test's). */
@@ -843,14 +995,28 @@ export class Client {
    * for that, because a service that went away is exactly a read that never
    * answers.
    */
-  async call(method, path, { body = null, wait = READ_WAIT, strict = false } = {}) {
+  async call(method, path, { body = null, wait = READ_WAIT, strict = false, headers = null } = {}) {
     const write = method !== "GET";
     const url = `${this.base}${this.scoped(path)}`;
-    const init = { method, headers: this.headers(write) };
+    const init = { method, headers: { ...this.headers(write), ...(headers ?? {}) } };
     if (body !== null) init.body = JSON.stringify(body);
     const call = (async () => {
-      const answer = await this.fetch(url, init);
-      const text = await answer.text();
+      let answer;
+      let text;
+      try {
+        answer = await this.fetch(url, init);
+        // A conditional read whose version is current: nothing was sent, the
+        // caller's copy stands ([`UNCHANGED`]).
+        if (answer.status === 304) return UNCHANGED;
+        text = await answer.text();
+      } catch (err) {
+        // The connection was refused or dropped (a service restarting, D32): that
+        // is nothing answering, not the service refusing, so it is a
+        // [`noAnswer`] — for a write, one whose outcome is unknown — and a
+        // caller never undoes or reports it as a refusal.
+        if (err instanceof ServiceError) throw err;
+        throw noAnswer(write ? WRITE_UNKNOWN : undefined);
+      }
       let parsed = null;
       if (typeof text === "string" && text.trim() !== "") {
         try {
@@ -868,9 +1034,11 @@ export class Client {
       }
       return parsed;
     })();
-    // A write is never given up on by the client: the person pressed a button and
-    // has to hear what happened, so it waits for the service's own answer.
-    if (write || !this.wait) return call;
+    if (!this.wait) return call;
+    // A write is bounded too (D3): a POST a dying service accepted and never answered would
+    // freeze the control that sent it. Its refusal is kept (a rejection is the service
+    // talking); only a wait that ran out is a [`noAnswer`], and the outcome is then unknown.
+    if (write) return boundedWrite(call, this.wait, WRITE_WAIT);
     const bounded = guard(call, this.wait, wait);
     return strict ? answered(bounded) : bounded;
   }
@@ -881,11 +1049,14 @@ export class Client {
    * A panel paints this, so it is read strictly: the answer is the board or a
    * [`noAnswer`], never `null` left to be mistaken for "nothing new" (bug 5 of
    * the M10 gate: a panel kept painting a service that had restarted).
+   *
+   * `since` is the `version` of the board the caller holds: when it is still the
+   * service's, the answer is [`UNCHANGED`] and no body is sent (D17). Waking a
+   * coordinator is the window's one reader's job (`lib/feed.js`), not every read's.
    */
-  async state() {
-    const board = await this.call("GET", "/api/state", { strict: true });
-    this.wakeCoordinator(board);
-    return board;
+  async state(since = null) {
+    const path = since ? `/api/state?since=${encodeURIComponent(since)}` : "/api/state";
+    return this.call("GET", path, { strict: true });
   }
 
   /**
@@ -943,8 +1114,12 @@ export class Client {
   }
 
   /** `POST /api/action`: one of the person's actions on a task. */
-  action(payload) {
-    return this.call("POST", "/api/action", { body: payload });
+  async action(payload) {
+    // Accept and override are the person's own decision: over this token the service
+    // also wants the user key Settings had it write when the login password was set
+    // (`userkey.js`). It is read fresh and sent in a header, never in the body.
+    const headers = needsUserKey(payload?.kind) ? await userKeyHeader(this.record?.userKey || userKeyFile()) : null;
+    return this.call("POST", "/api/action", { body: payload, headers });
   }
 
   /** `POST /api/action` `need.dismiss`: take one notice or decision card off the board. */

@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 
 import * as herdr from "herdr";
 
-import { ServiceError, reason } from "../mods/lib/client.js";
+import { Client, ServiceError, pendingDeadlines, reason } from "../mods/lib/client.js";
 import {
   BUILTIN,
   CHANGED_HERE,
@@ -71,6 +71,8 @@ import {
   stepped,
   withRole,
   withoutRole,
+  removeRoleWrites,
+  cleanTitle,
   workflowRows,
 } from "../mods/lib/settings.js";
 import {
@@ -474,7 +476,7 @@ test("the level switch says what a write to each layer does", () => {
   assert.deepEqual(
     SCOPES.map((scope) => [scope.id, scope.word]),
     [
-      ["you", "You"],
+      ["you", "Everywhere"],
       ["repo", "This repo"],
     ],
   );
@@ -716,14 +718,16 @@ test("opening the window again keeps the one copy that is up", async () => {
   assert.equal(herdr.OVERLAYS.length, 2);
 });
 
-test("a window that stopped saying it is open is believed for twenty seconds only", () => {
+test("a window that stopped saying it is open is believed for a few minutes only", () => {
   herdr.reset();
   const id = openSettings();
   assert.equal(settingsWindow().id, id);
   // The record the dialog renews on every read is stamped: one older than half a
   // minute is a window that went away without saying so, and it does not shut the
   // settings out of the rest of the app's run.
-  herdr.setShared("shprd.settings.window", { id: "overlay-9", at: Date.now() - 21_000 });
+  // It is renewed once a minute (each renewal repaints every mod, D45), so it is
+  // believed for two and a half.
+  herdr.setShared("shprd.settings.window", { id: "overlay-9", at: Date.now() - 151_000 });
   assert.equal(settingsWindow(), null);
   openSettings();
   assert.equal(herdr.OVERLAYS.length, 2);
@@ -824,7 +828,7 @@ test("a window whose service is down still renews its place", async () => {
   // stacked a second window.
   const { view } = await settled();
   assert.equal(settingsWindow().id, "ov-1");
-  herdr.setShared("shprd.settings.window", { id: "ov-1", at: Date.now() - 9_000 });
+  herdr.setShared("shprd.settings.window", { id: "ov-1", at: Date.now() - 61_000 });
   await view.refresh();
   assert.ok(Date.now() - settingsWindow().at < 1_000, "the failed read renewed it anyway");
 
@@ -1151,7 +1155,7 @@ test("the remote page's words: a masked link, ages, devices and the tunnel", () 
   assert.equal(tunnelView(status).needsPassword, false);
   const pub = tunnelView(status, "ngrok");
   assert.equal(pub.needsPassword, true);
-  assert.match(pub.note, /shprd web password set/);
+  assert.match(pub.note, /Login password/);
   assert.equal(pub.why, "cloudflared exited");
   assert.equal(pub.word, "Off");
   const up = tunnelView({ ...status, on: true, link: "https://x.example/y", provider: "ngrok" });
@@ -1237,4 +1241,179 @@ test("every page, Remote included, draws without throwing", async () => {
     view.revealed = true;
     assert.ok(view.pageBody(t, colors).length > 0, `${page} with the link showing`);
   }
+});
+
+// -- SHP-106: settings writes ---------------------------------------------------
+
+test("D27: a prompt save during a reset waits for the reset and then ends", async () => {
+  const view = await editing();
+  let release;
+  view.client.resetPrompt = () => new Promise((resolve) => (release = () => resolve({ id: "worker", text: "shipped words", state: "default" })));
+  const reset = view.resetPrompt();
+  const saving = view.savePrompt();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  release();
+  await Promise.all([reset, saving]);
+  assert.equal(view.writing, null);
+});
+
+test("D28: words the service refused are not sent again until they change", async () => {
+  const service = new ServiceError("refused", { status: 409, code: "refused" });
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  view.client = client(null, service);
+  const key = "roles.worker.title";
+  view.boxOf(key, "").state.set_value("Bad");
+  await view.writeBox(key);
+  await view.writeBox(key);
+  assert.equal(view.client.calls.length, 1, "one refusal, one write");
+  view.boxes.get(key).state.set_value("Good");
+  await view.writeBox(key);
+  assert.equal(view.client.calls.length, 2, "changed words are sent");
+});
+
+test("D28: a role name is cut by code point, never inside an emoji", () => {
+  const name = cleanTitle("😀".repeat(30));
+  assert.equal(Array.from(name).length, 24);
+  assert.doesNotMatch(name, /[\ud800-\udbff](?![\udc00-\udfff])/);
+});
+
+/** A real client whose `fetch` is `fetch_`, the way a mod builds one. */
+function realClient(fetch_, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
+  return new Client(
+    { base: "http://127.0.0.1:7788", dir: "/state/shprd", record: { port: 7788, id: "abc" }, token: "token-1" },
+    { fetch: fetch_, wait },
+  );
+}
+
+/**
+ * Lets the client's shared deadline clock go idle. A real client here sleeps in
+ * real time (up to one 500 ms tick after its last deadline); bun runs every test
+ * file in one process, so a sleep left running would skew the clock-bound tests
+ * of another file.
+ */
+async function settleClock() {
+  while (pendingDeadlines() > 0) await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+}
+
+/** A `fetch` answer carrying `body` as JSON. */
+function answer(body, status = 200) {
+  return { ok: status < 400, status, text: async () => JSON.stringify(body) };
+}
+
+test("D32: the client calls a refused connection on a write no answer, not a refusal", async () => {
+  const refused = realClient(async () => {
+    throw new TypeError("fetch failed");
+  });
+  await assert.rejects(
+    () => refused.putSetting("tasks.max_running", 3),
+    (err) => err instanceof ServiceError && err.code === "no-answer" && /check the row/.test(err.message),
+  );
+  // A PUT nothing answers runs out of time the same way (the write deadline, D3).
+  const silent = realClient(() => new Promise(() => {}), async () => null);
+  await assert.rejects(
+    () => silent.putSetting("tasks.max_running", 3),
+    (err) => err instanceof ServiceError && err.code === "no-answer",
+  );
+  // A refusal is still the service's own sentence and code.
+  const no = realClient(async () => answer({ error: "no", code: "refused" }, 409));
+  await assert.rejects(
+    () => no.putSetting("tasks.max_running", 3),
+    (err) => err instanceof ServiceError && err.code === "refused",
+  );
+  await settleClock();
+});
+
+test("D32: a service that goes away mid-switch leaves the rest queued, and undoes nothing", async () => {
+  const sent = [];
+  let up = true;
+  const fetch_ = async (url, init) => {
+    if (!up) throw new TypeError("fetch failed");
+    sent.push(JSON.parse(init.body).key);
+    // The first write lands; the service dies before the second.
+    up = false;
+    return answer({ outcome: "stored", settings: SETTINGS });
+  };
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  view.client = realClient(fetch_);
+  await view.applyBatch([
+    { key: "roles.worker.agent", value: "codex" },
+    { key: "roles.worker.model", value: "gpt" },
+    { key: "roles.worker.effort", value: "high" },
+  ]);
+  assert.deepEqual(sent, ["roles.worker.agent"], "one write reached the service");
+  assert.equal(view.client, null, "the dead client is dropped");
+  assert.deepEqual(
+    view.queue.map((write) => write.key),
+    ["roles.worker.model", "roles.worker.effort"],
+    "the rest of the switch waits for the service, in order",
+  );
+  assert.ok(view.queue.every((write) => !write.undo), "nothing is put back against a dead client");
+  // The service is back: the read that gets an answer (refresh -> retryWrites)
+  // sends the rest, and only the rest.
+  up = true;
+  view.client = realClient(async (url, init) => {
+    sent.push(JSON.parse(init.body).key);
+    return answer({ outcome: "stored", settings: SETTINGS });
+  });
+  await view.retryWrites();
+  assert.deepEqual(sent, ["roles.worker.agent", "roles.worker.model", "roles.worker.effort"]);
+  assert.deepEqual(view.queue, []);
+  await settleClock();
+});
+
+test("D30: removing a role clears every key a layer holds for it, then the order", () => {
+  const doc = {
+    values: [
+      { key: "roles.order", value: ["worker", "docs"], source: "you" },
+      { key: "roles.docs.agent", value: "pi", source: "you" },
+      { key: "roles.docs.title", value: "Docs", source: "repo_entry" },
+      { key: "roles.worker.agent", value: "claude", source: "you" },
+    ],
+  };
+  assert.deepEqual(removeRoleWrites(doc, "docs"), [
+    { key: "roles.docs.agent", value: null, for_repo: false },
+    { key: "roles.docs.title", value: null, for_repo: true },
+    { key: "roles.order", value: ["worker"] },
+  ]);
+});
+
+test("D33: closing with words the service did not take asks first", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  view.client = null;
+  view.queue.push({ key: "tasks.max_running", value: 2, for_repo: false, batch: 1 });
+  await view.dismiss();
+  assert.deepEqual(herdr.CLOSED, [], "the window stays up");
+  assert.match(view.refusal.text, /not saved/);
+  await view.dismiss();
+  assert.deepEqual(herdr.CLOSED, ["ov-1"], "the next press closes");
+});
+
+test("a write to every repository that this repo overrides says so, in the switch's own words", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  const overridden = {
+    ...SETTINGS,
+    values: [...SETTINGS.values.filter((row) => row.key !== "tasks.max_running"), { key: "tasks.max_running", value: 5, source: "repo_entry" }],
+  };
+  view.client = client({ outcome: "stored", settings: overridden });
+  await view.apply("tasks.max_running", 2);
+  assert.equal(view.refusal?.key, "tasks.max_running");
+  assert.match(view.refusal.text, /this repo sets its own value/);
+  assert.ok(view.refusal.text.includes(`“${LEVEL.label}” to “${scopeOf("repo").word}”`), view.refusal.text);
+});
+
+// -- SHP-125: Settings in a narrow pane ---------------------------------------------
+
+test("the window keeps a narrow pane usable: the page list shrinks, rows wrap by word", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-settings/main.js", import.meta.url)), "utf8");
+  const num = (name) => Number(new RegExp(`const ${name} = (\\d+);`).exec(src)?.[1]);
+  assert.ok(num("NAV_MIN_W") < num("NAV_W"), "the page list can shrink to a rail");
+  assert.ok(num("PAGE_MIN_W") >= 240, "the page keeps a readable column");
+  assert.ok(num("TEXT_MIN_W") >= 120, "a row's words keep a floor, so the control wraps under them instead");
+  assert.ok(src.includes(".min_w(PAGE_MIN_W)") && src.includes(".min_w(NAV_MIN_W)"));
+  assert.equal((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 2, true, "role rows and the generic row wrap");
 });

@@ -21,6 +21,67 @@ pub struct FileStat {
     pub binary: bool,
 }
 
+/// Whether the commits after `reviewed` up to `head` are only merges of `base`
+/// that brought in nothing of the task's own.
+///
+/// That holds when `reviewed` is an ancestor of `head`, every commit on the
+/// first-parent line from `reviewed` to `head` is a merge, and the task's diff
+/// against `base` (`base...reviewed` and `base...head`) is the same patch at both
+/// commits, ignoring line numbers and blob ids (which a merge of `base` shifts).
+/// A review of `reviewed` then says the same thing about `head`.
+///
+/// # Errors
+///
+/// Fails when git cannot read one of the commits.
+pub fn only_base_merged_since(
+    repo: &Path,
+    base: &str,
+    reviewed: &str,
+    head: &str,
+) -> Result<bool, GitError> {
+    let git = Git::new(repo);
+    if reviewed == head {
+        return Ok(true);
+    }
+    if git
+        .run(&["merge-base", "--is-ancestor", reviewed, head])
+        .is_err()
+    {
+        return Ok(false);
+    }
+    let range = format!("{reviewed}..{head}");
+    let plain = git.run(&["rev-list", "--first-parent", "--no-merges", &range])?;
+    if !plain.trim().is_empty() {
+        return Ok(false);
+    }
+    let own = |rev: &str| -> Result<String, GitError> {
+        let diff = git.run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            &format!("{base}...{rev}"),
+        ])?;
+        Ok(normalize_patch(&diff))
+    };
+    Ok(own(reviewed)? == own(head)?)
+}
+
+/// A patch with its blob ids and hunk line numbers removed, so two patches of
+/// the same change at different places compare equal.
+fn normalize_patch(diff: &str) -> String {
+    diff.lines()
+        .filter(|line| !line.starts_with("index "))
+        .map(|line| match line.strip_prefix("@@") {
+            Some(rest) => match rest.split_once("@@") {
+                Some((_, tail)) => format!("@@{tail}"),
+                None => line.to_string(),
+            },
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The protected paths `branch` really changes against `base` that the task's
 /// `declared` paths do not name (see [`shprd_core::gate::protected_undeclared`]).
 ///
@@ -63,6 +124,7 @@ pub fn protected_for_task(
 ///
 /// A declared path is not flagged as a surprise ([`protected_for_task`]), but it
 /// is still the person's to accept: this is what the land step's hold reads.
+/// When git cannot answer, the result is [`PROTECTED_UNKNOWN`], never empty.
 pub fn protected_hold_for_task(
     repo: &Path,
     state: &shprd_core::state::RunState,
@@ -71,8 +133,17 @@ pub fn protected_hold_for_task(
     let (Some(run), Some(attempt)) = (state.run.as_ref(), task.latest_attempt()) else {
         return Vec::new();
     };
-    protected_touches(repo, &run.integration_branch, &attempt.branch, &[]).unwrap_or_default()
+    // Fails closed: a git error (a killed call, a ref that does not resolve, a
+    // worktree being recreated) must never read as "touches nothing protected".
+    // The unknown mark is a non-empty answer, so every caller holds the task
+    // for the person and shows why.
+    protected_touches(repo, &run.integration_branch, &attempt.branch, &[])
+        .unwrap_or_else(|_| vec![PROTECTED_UNKNOWN.to_string()])
 }
+
+/// What [`protected_hold_for_task`] returns when git could not say what the
+/// branch changed: the task is held, and this line tells the person why.
+pub const PROTECTED_UNKNOWN: &str = "(unknown: git could not list what this branch changes)";
 
 /// The protected paths the run's integration branch changes against its base
 /// branch that no task of the run declared: the one line the milestone pull
@@ -116,32 +187,86 @@ pub fn changed_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>,
 /// Fails when git cannot find a merge base or list the diff.
 pub fn task_changes(repo: &Path, base: &str, branch: &str) -> Result<Vec<String>, GitError> {
     let git = Git::new(repo);
-    let merge_base = crate::sync::attempt_base(&git, base, branch, false)?;
-    let paths = changed_paths(repo, &merge_base, branch)?;
     let tracking = format!("refs/remotes/{}", crate::sync::remote_ref(base));
-    let has_tracking = git
-        .run(&[
+    let rev = |name: &str| {
+        git.run(&[
             "rev-parse",
             "--verify",
             "--quiet",
-            &format!("{tracking}^{{commit}}"),
+            &format!("{name}^{{commit}}"),
         ])
-        .is_ok();
-    Ok(paths
-        .into_iter()
-        .filter(|path| {
-            let mine = blob(&git, branch, path);
-            let same = |rev: &str| blob(&git, rev, path) == mine;
-            !(same(base) || (has_tracking && same(&tracking)))
-        })
-        .collect())
-}
-
-/// The blob id of `path` at `rev`, [`None`] when it is not there.
-fn blob(git: &Git, rev: &str, path: &str) -> Option<String> {
-    git.run(&["rev-parse", "--verify", "--quiet", &format!("{rev}:{path}")])
         .ok()
         .map(|out| out.trim().to_string())
+    };
+    let tracking_sha = rev(&tracking);
+    // The answer cannot change while the branch tip, the base tip and the
+    // tracking tip are all unchanged, so it is kept per that triple.
+    let key = match (rev(branch), rev(base)) {
+        (Some(tip), Some(base_sha)) => Some((
+            repo.to_path_buf(),
+            base.to_string(),
+            tip,
+            base_sha,
+            tracking_sha.clone(),
+        )),
+        _ => None,
+    };
+    if let Some(key) = &key
+        && let Ok(memo) = task_changes_memo().lock()
+        && let Some(hit) = memo.get(key)
+    {
+        return Ok(hit.clone());
+    }
+    #[cfg(test)]
+    MISSES.with(|misses| misses.set(misses.get() + 1));
+    let merge_base = crate::sync::attempt_base(&git, base, branch, false)?;
+    let paths = changed_paths(repo, &merge_base, branch)?;
+    // Two tree diffs replace a blob lookup per path and per ref: a path whose
+    // content at `branch` equals the base's (or the tracking ref's) is not in
+    // that diff, which is the "came from the base" rule.
+    let differs = |from: &str| -> Result<std::collections::HashSet<String>, GitError> {
+        let raw = git.run(&["diff", "--name-only", "-z", "--no-renames", from, branch])?;
+        Ok(split_nul(&raw).into_iter().collect())
+    };
+    let from_base = differs(base)?;
+    let from_tracking = if tracking_sha.is_some() {
+        Some(differs(&tracking)?)
+    } else {
+        None
+    };
+    let out: Vec<String> = paths
+        .into_iter()
+        .filter(|path| {
+            from_base.contains(path) && from_tracking.as_ref().is_none_or(|set| set.contains(path))
+        })
+        .collect();
+    if let Some(key) = key
+        && let Ok(mut memo) = task_changes_memo().lock()
+    {
+        if memo.len() > 512 {
+            memo.clear();
+        }
+        memo.insert(key, out.clone());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many [`task_changes`] calls on this thread ran git rather than the memo.
+    static MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The memo key: repo, base name, branch tip, base tip, tracking tip.
+type ChangesKey = (std::path::PathBuf, String, String, String, Option<String>);
+
+/// The per-process memo behind [`task_changes`].
+fn task_changes_memo()
+-> &'static std::sync::Mutex<std::collections::HashMap<ChangesKey, Vec<String>>> {
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<ChangesKey, Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
 }
 
 /// The files that differ between `base` and `head`, with their line counts.
@@ -233,5 +358,155 @@ mod tests {
     fn nul_separated_output_splits_into_paths() {
         assert_eq!(split_nul("a\0b/c\0"), strings(&["a", "b/c"]));
         assert!(split_nul("").is_empty());
+    }
+}
+
+/// Whether `path` looks like something that holds a secret.
+///
+/// A whole-folder commit — the first commit of a folder a person just added to
+/// the window, or the checkpoint a hand-off makes — would otherwise commit a
+/// key file or a cloud credential, which is the one mistake a person cannot undo
+/// by editing a file. `.env` files are on this list through
+/// [`shprd_core::scope::forbidden`]; this adds the files a credential usually
+/// lives in. Only the name is read: what a file holds is not.
+pub fn looks_secret(path: &str) -> bool {
+    if shprd_core::scope::forbidden(path).is_some() {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    let named = matches!(
+        lower.as_str(),
+        "id_rsa"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_ed25519"
+            | ".netrc"
+            | ".pgpass"
+            | ".npmrc"
+            | ".pypirc"
+            | "credentials"
+            | "credentials.json"
+            | "secrets.json"
+            | "secrets.toml"
+            | "auth.json"
+            | "service-account.json"
+    );
+    named
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".keystore")
+        || lower.ends_with(".jks")
+        || lower.contains("service-account")
+        || lower.contains("service_account")
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    #[test]
+    fn a_credential_by_name_is_a_secret_and_an_ordinary_file_is_not() {
+        for path in [
+            ".env",
+            ".env.local",
+            "deploy/id_ed25519",
+            "certs/server.pem",
+            "deploy/service-account.json",
+            ".netrc",
+            ".shprd/briefs/r1/T1.md",
+        ] {
+            assert!(looks_secret(path), "{path}");
+        }
+        for path in [
+            "README.md",
+            "src/main.rs",
+            ".env.example",
+            "key.rs",
+            "certs/README.md",
+            "Cargo.toml",
+        ] {
+            assert!(!looks_secret(path), "{path}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{MISSES, task_changes};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn commit(dir: &Path, path: &str, body: &str) {
+        std::fs::write(dir.join(path), body).unwrap();
+        git(dir, &["add", "--", path]);
+        git(dir, &["commit", "-q", "-m", path]);
+    }
+
+    fn misses() -> u64 {
+        MISSES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_second_call_is_answered_by_the_memo_until_a_tip_moves() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.name", "shprd test"]);
+        git(dir, &["config", "user.email", "test@example.invalid"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        commit(dir, "seed.txt", "seed\n");
+        git(dir, &["checkout", "-q", "-b", "t1"]);
+        commit(dir, "a.txt", "a\n");
+
+        let start = misses();
+        let first = task_changes(dir, "main", "t1").unwrap();
+        assert_eq!(first, vec!["a.txt".to_string()]);
+        assert_eq!(misses(), start + 1, "the first call runs git");
+        assert_eq!(task_changes(dir, "main", "t1").unwrap(), first);
+        assert_eq!(misses(), start + 1, "the second is the memo's");
+
+        // The branch tip moves: the answer is worked out again.
+        commit(dir, "b.txt", "b\n");
+        let mut moved = task_changes(dir, "main", "t1").unwrap();
+        moved.sort();
+        assert_eq!(moved, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        assert_eq!(misses(), start + 2);
+
+        // The base tip moves (it lands `a.txt` as is): worked out again.
+        git(dir, &["checkout", "-q", "main"]);
+        commit(dir, "a.txt", "a\n");
+        assert_eq!(
+            task_changes(dir, "main", "t1").unwrap(),
+            vec!["b.txt".to_string()]
+        );
+        assert_eq!(misses(), start + 3);
+
+        // A tracking ref appears: part of the key, so worked out again.
+        git(dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+        assert_eq!(
+            task_changes(dir, "main", "t1").unwrap(),
+            vec!["b.txt".to_string()]
+        );
+        assert_eq!(misses(), start + 4);
+        assert_eq!(
+            task_changes(dir, "main", "t1").unwrap(),
+            vec!["b.txt".to_string()]
+        );
+        assert_eq!(misses(), start + 4);
     }
 }

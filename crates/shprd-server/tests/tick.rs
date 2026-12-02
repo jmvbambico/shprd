@@ -38,8 +38,29 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A repository holding `events` as its run log.
+    /// The folder this repository's review packets live under.
+    fn reviews(&self) -> std::path::PathBuf {
+        shprd_git::worktree::Layout::from_settings(&self.home, &self.repo).reviews_root()
+    }
+
+    /// A repository holding `events` as its run log, with the run's branches
+    /// seeded in git (all at one commit).
+    ///
+    /// The protected-path check reads git, and holds a landing it cannot read.
     fn new(events: Vec<Event>) -> Fixture {
+        let fixture = Fixture::plain(events);
+        let repo = &fixture.repo;
+        git_in(repo, &["init", "-b", "main"]);
+        git_in(repo, &["commit", "--allow-empty", "-m", "start"]);
+        for branch in ["integration/m8", "shprd/r1/A", "shprd/r1/B", "shprd/r1/T1"] {
+            git_in(repo, &["branch", branch]);
+        }
+        fixture
+    }
+
+    /// A repository holding `events` as its run log and no git history, for a
+    /// test that builds its own.
+    fn plain(events: Vec<Event>) -> Fixture {
         let temp = TempDir::new().expect("temp dir");
         let repo = temp.path().join("repo");
         let home = temp.path().join("home");
@@ -352,6 +373,7 @@ fn ready_task(
                 reviewer: String::from("codex"),
                 degraded: false,
                 note: None,
+                head: None,
             },
         ),
         ev(
@@ -473,8 +495,10 @@ fn a_forge_that_cannot_be_asked_yields_no_action_that_depends_on_it() {
         recording_start(Arc::new(Mutex::new(Vec::new()))),
     );
     let report = worker.tick().expect("the pass ran");
+    // The only step allowed is the card for a branch that has moved: it needs
+    // the worktree, not the forge.
     assert!(
-        report.steps.is_empty(),
+        report.steps.iter().all(|step| step.action == "needs_you"),
         "nothing may depend on a forge that said nothing: {:?}",
         report.steps
     );
@@ -929,6 +953,7 @@ fn a_review_that_fails_after_its_request_is_escalated_once() {
                 reviewer: String::from("codex"),
                 degraded: false,
                 note: None,
+                head: None,
             },
             &SystemClock,
         )
@@ -1078,7 +1103,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
     // Bug 2 of the M9 gate: a review that failed with a round left must send the
     // task back by itself, with the reviewer's findings in the new brief, and
     // the attempt after it lands under `auto` with no hand work at all.
-    let fixture = Fixture::new(vec![started(), added(2, "A")]);
+    let fixture = Fixture::plain(vec![started(), added(2, "A")]);
     // A repository a landing can merge into: no remote, so the run's own
     // integration worktree is where `auto` lands.
     git_in(&fixture.repo, &["init", "-b", "main"]);
@@ -1156,6 +1181,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     write_findings_for_attempt(
@@ -1263,6 +1289,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     write_findings_for_attempt(&fixture, "A", 2, "[]");
@@ -1354,7 +1381,8 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .expect("the repo has a name");
-    let held = shprd_git::integrate::lock_land(&fixture.home, &repo_name, "A").expect("lock");
+    let layout = shprd_git::worktree::Layout::from_settings(&fixture.home, &fixture.repo);
+    let held = shprd_git::integrate::lock_land_in(&layout, &repo_name, "A").expect("lock");
     let report = std::thread::scope(|scope| {
         let pass = scope.spawn(|| worker.tick().expect("the pass ran"));
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1396,7 +1424,7 @@ fn a_second_land_of_one_task_waits_then_finds_it_landed_and_records_no_failure()
 
 #[test]
 fn the_idle_sweep_leaves_the_integration_branch_alone_while_a_landing_holds_the_lock() {
-    let fixture = Fixture::new(vec![started(), added(2, "A")]);
+    let fixture = Fixture::plain(vec![started(), added(2, "A")]);
     git_in(&fixture.repo, &["init", "-b", "main"]);
     std::fs::write(fixture.repo.join("seed.txt"), "the seed\n").expect("write the seed");
     git_in(&fixture.repo, &["add", "seed.txt"]);
@@ -1638,8 +1666,16 @@ fn a_failing_step_does_not_stop_the_loop() {
     ));
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {
-        let stop = async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        // Stop once a second attempt is seen, with a generous ceiling: a pass
+        // reads git, so a loaded CI machine can take far longer than 200 ms.
+        let watched = Arc::clone(&attempts);
+        let stop = async move {
+            for _ in 0..600 {
+                if watched.load(Ordering::SeqCst) > 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         };
         tick::run(worker, Duration::from_millis(10), None, stop).await;
     });
@@ -1751,8 +1787,11 @@ impl FallbackSource for ScriptedFallback {
         self.installed.clone()
     }
 
-    fn signed_in(&self) -> BTreeSet<String> {
-        self.signed_in.clone()
+    fn sign_ins(&self, _lines: &[String]) -> shprd_watch::fallback::SignIns {
+        shprd_watch::fallback::SignIns {
+            signed_in: self.signed_in.clone(),
+            unverified: BTreeSet::new(),
+        }
     }
 
     fn nudge(&self, task: &str, agent: &str, text: &str) -> Result<String, String> {
@@ -1804,6 +1843,7 @@ fn cut_facts(kind: ErrorKind, tries: u32, age_ms: u64, role: Role) -> AgentFacts
         task: String::from("A"),
         attempt: 1,
         agent: String::from("claude"),
+        model: None,
         role,
         working: false,
         cut: Some(Cut {
@@ -2081,8 +2121,7 @@ fn write_findings(fixture: &Fixture, task: &str, body: &str) {
 
 /// [`write_findings`] for one named attempt.
 fn write_findings_for_attempt(fixture: &Fixture, task: &str, attempt: u32, body: &str) {
-    let reviews = fixture.home.join(".shprd").join("reviews");
-    let path = shprd_core::review::findings_path(&reviews, "r1", task, attempt);
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", task, attempt);
     std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
     std::fs::write(&path, body).expect("write the findings");
     let file = std::fs::File::options()
@@ -2105,6 +2144,7 @@ fn handed_in_and_reviewed() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     Fixture::new(log)
@@ -2251,6 +2291,7 @@ fn two_spent_rounds() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     log.push(review_failed(6, "A", 1, 5));
@@ -2263,6 +2304,7 @@ fn two_spent_rounds() -> Fixture {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     log.push(review_failed(10, "A", 2, 9));
@@ -2463,6 +2505,7 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
             reviewer: String::from("codex"),
             degraded: false,
             note: None,
+            head: None,
         },
         &SystemClock,
     )
@@ -2547,8 +2590,7 @@ fn an_unreadable_findings_file_is_escalated_once_and_left_to_a_person() {
     let waiting = worker.tick().expect("the pass ran");
     assert!(waiting.steps.iter().all(|step| step.ok), "{waiting:?}");
     assert!(escalations(&fixture).is_empty(), "no card inside the grace");
-    let reviews = fixture.home.join(".shprd").join("reviews");
-    let path = shprd_core::review::findings_path(&reviews, "r1", "A", 1);
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
     shprd_server::tick::backdate_bad_findings(
         &path,
         shprd_core::review::REWRITE_GRACE + Duration::from_secs(5),
@@ -2917,6 +2959,7 @@ fn reviewer_out() -> Fixture {
             reviewer: String::from("opencode"),
             degraded: false,
             note: None,
+            head: None,
         },
     ));
     Fixture::new(log)
@@ -2973,10 +3016,48 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
             reviewer: String::from("opencode"),
             degraded: false,
             note: None,
+            head: None,
         },
     );
     worker.watch_reviews(later + shprd_core::review::STUCK_AFTER_MS + 1);
     assert_eq!(fixture.state().asks.len(), 2);
+}
+
+#[test]
+fn a_verdict_after_the_stuck_card_is_recorded_and_closes_the_card() {
+    let fixture = reviewer_out();
+    let worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    let later = SystemClock.now_ms() + shprd_core::review::STUCK_AFTER_MS + 1;
+    worker.watch_reviews(later);
+    let state = fixture.state();
+    assert!(shprd_core::review::stuck_card_open(&state, "A"));
+    // The reviewer finishes after the card: the gate is recorded.
+    let request = state.tasks["A"].latest_attempt().unwrap().reviews[0].clone();
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: String::from("A"),
+            attempt: 1,
+            gate: String::from("review"),
+            findings: Vec::new(),
+            source: Some(ReviewSource {
+                reviewer: request.reviewer.clone(),
+                findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                request_seq: request.seq,
+            }),
+        },
+    );
+    let state = fixture.state();
+    assert!(!shprd_core::review::stuck_card_open(&state, "A"));
+    let ask = state.asks.values().next().expect("the card");
+    assert_eq!(
+        ask.answer.as_ref().map(|a| a.text.as_str()),
+        Some("reviewed")
+    );
 }
 
 #[test]
@@ -3022,6 +3103,78 @@ fn a_review_with_no_reviewer_left_is_one_plain_card_asked_again_once_answered() 
     );
     worker.watch_reviews(now);
     assert_eq!(fixture.state().asks.len(), 2);
+}
+
+#[test]
+fn a_reviewer_that_ended_without_a_verdict_is_a_card_at_once_and_not_a_loop() {
+    let fixture = reviewer_out();
+    let mut worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    worker.switch_reviewers = Some(Arc::new(|_repo: &Path| {
+        vec![shprd_core::review::ReviewSwitch::Ended {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("pi"),
+            cut_off: false,
+        }]
+    }));
+    let now = SystemClock.now_ms();
+
+    // At once, not after half an hour, and only once while it waits.
+    worker.watch_reviews(now);
+    worker.watch_reviews(now);
+    let state = fixture.state();
+    assert_eq!(state.asks.len(), 1, "{:?}", state.asks);
+    let ask = state.asks.values().next().expect("the card");
+    assert!(
+        ask.text.contains("the reviewer finished without a verdict"),
+        "{}",
+        ask.text
+    );
+    assert!(!ask.text.contains("hung"), "{}", ask.text);
+    assert!(
+        ask.options
+            .iter()
+            .any(|choice| choice == shprd_core::review::REVIEW_AGAIN_CHOICE)
+    );
+
+    // `review again`, and the same reviewer ends the same way: the second card
+    // no longer offers the loop.
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::AskAnswered {
+            task: String::from("A"),
+            ask: shprd_core::review::stuck_ask(1, 1),
+            answer: String::from(shprd_core::review::REVIEW_AGAIN_CHOICE),
+        },
+    );
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("pi"),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    );
+    worker.watch_reviews(now);
+    let state = fixture.state();
+    assert_eq!(state.asks.len(), 2, "{:?}", state.asks);
+    let second = state
+        .asks
+        .values()
+        .find(|ask| ask.id == shprd_core::review::stuck_ask(1, 2))
+        .expect("the second card");
+    assert_eq!(
+        second.options,
+        vec![shprd_core::review::STUCK_DROP_CHOICE.to_string()]
+    );
 }
 
 /// A task added with an explicit scope.
@@ -3185,7 +3338,7 @@ fn a_hand_in_that_clashes_goes_back_before_its_review_and_spends_no_round() {
     // since deleted. The pass finds that before it starts a reviewer: A gets
     // the landing's failed integrate gate, no reviewer runs, and the next pass
     // redoes it without counting a review round.
-    let fixture = Fixture::new(vec![started()]);
+    let fixture = Fixture::plain(vec![started()]);
     let [(tree_a, _), _] = clashing_and_clean(&fixture);
     git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
     for event in [
@@ -3307,8 +3460,10 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
     // gate the planner sends back on (with the file named), the stale pull
     // request is closed, and an approved task that merges cleanly lands in the
     // very same pass: one task's failed landing never starves another's.
-    let fixture = Fixture::new(vec![started()]);
+    let fixture = Fixture::plain(vec![started()]);
     let [(tree_a, head_a), (tree_b, head_b)] = clashing_and_clean(&fixture);
+    // The integration branch the protected-path check diffs against.
+    git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
     let mut log = Vec::new();
     log.extend(ready_task(
         2,
@@ -3620,6 +3775,20 @@ fn checks_policy_with_a_failed_check_sends_the_task_back_naming_the_check() {
         .filter(|note| note.task.as_deref() == Some("A") && note.body.contains("test (ubuntu)"))
         .collect();
     assert_eq!(news.len(), 1, "{:?}", state.escalations);
+    // The pull request the pass closed is no longer read as open (audit S38).
+    assert!(
+        forge.calls().iter().any(|c| c.starts_with("close 1")),
+        "{:?}",
+        forge.calls()
+    );
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::TaskPrClosed { task, number: 1 } if task == "A"
+        )),
+        "the close is on the log"
+    );
+    assert!(task.pr.is_none(), "{:?}", task.pr);
 
     // The next pass sends the task back at once: a new attempt is started.
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -3688,7 +3857,7 @@ fn a_protected_path_declared_in_scope_is_held_for_accept_then_lands_once_approve
     {
         scope.push("AGENTS.md".to_string());
     }
-    let fixture = Fixture::new(log);
+    let fixture = Fixture::plain(log);
     // The worker runs in the fixture's own repo: put the git history there.
     let fixture = {
         let target = fixture.repo.clone();
@@ -3982,4 +4151,92 @@ fn a_recorded_pull_request_the_newest_look_calls_closed_reads_as_none() {
 fn a_recorded_pull_request_the_newest_look_calls_open_is_kept() {
     let facts = live_pr_facts(false, false, Some(true));
     assert_eq!(facts.number, Some(7));
+}
+
+/// A worktree on a task branch that did its own work, and the integration branch
+/// it forked from: `(guard, path, reviewed sha)`. The test then moves it.
+fn moved_branch() -> (TempDir, String, String) {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path();
+    git_in(path, &["init", "-b", "main"]);
+    git_in(path, &["commit", "--allow-empty", "-m", "start"]);
+    git_in(path, &["branch", "integration/m8"]);
+    git_in(path, &["checkout", "-b", "task"]);
+    std::fs::write(path.join("own.txt"), "mine\n").expect("write");
+    git_in(path, &["add", "own.txt"]);
+    git_in(path, &["commit", "-m", "task work"]);
+    let reviewed = git_in(path, &["rev-parse", "HEAD"]).trim().to_string();
+    git_in(path, &["checkout", "integration/m8"]);
+    std::fs::write(path.join("other.txt"), "theirs\n").expect("write");
+    git_in(path, &["add", "other.txt"]);
+    git_in(path, &["commit", "-m", "integration moves"]);
+    git_in(path, &["checkout", "task"]);
+    let shown = path.display().to_string();
+    (dir, shown, reviewed)
+}
+
+#[test]
+fn a_merge_of_the_integration_branch_alone_re_pins_the_review_and_says_so() {
+    // SHP-118: only integration was merged in after the review, so the task's
+    // diff is the one that was reviewed: the pass moves the pin, records it, and
+    // raises no 'new commits' card.
+    let (guard, path, reviewed) = moved_branch();
+    git_in(guard.path(), &["merge", "--no-edit", "integration/m8"]);
+    let head = git_in(guard.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_ne!(reviewed, head);
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", &reviewed, &path, "task", 1));
+    let fixture = Fixture::plain(log);
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.tick().expect("the pass ran");
+    let events = fixture.events();
+    let repinned: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ReviewRepinned { from, head, .. } => Some((from.clone(), head.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repinned, vec![(reviewed, head.clone())]);
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    assert_eq!(shprd_core::rules::reviewed_head(task), Some(head.as_str()));
+    assert!(
+        !state
+            .escalations
+            .iter()
+            .any(|e| e.body.contains("new commits after its review")),
+        "no card for a merge that changed nothing"
+    );
+}
+
+#[test]
+fn a_commit_of_the_tasks_own_after_the_review_is_not_re_pinned() {
+    let (guard, path, reviewed) = moved_branch();
+    std::fs::write(guard.path().join("own.txt"), "mine, changed\n").expect("write");
+    git_in(guard.path(), &["commit", "-a", "-m", "more task work"]);
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", &reviewed, &path, "task", 1));
+    let fixture = Fixture::plain(log);
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.tick().expect("the pass ran");
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewRepinned { .. })),
+        "a new commit of the task's own needs a new review"
+    );
 }

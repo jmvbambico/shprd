@@ -13,6 +13,7 @@
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
 import type { EventNoticeDto, SnapshotDto } from "../gen";
+import { isMine } from "./board";
 
 /** How many toasts are on screen at once. */
 export const SHOWN = 3;
@@ -79,9 +80,14 @@ export function eventId(seq: number): string {
   return `ev:${seq}`;
 }
 
-/** The toast id of "a pass failed", keyed by that pass's timestamp. */
-export function passId(at: number): string {
-  return `tick:${at}`;
+/**
+ * The toast id of "a pass failed". It names the failure (step, task, error), not
+ * the pass: a step that fails the same way on every pass is one toast, not one
+ * per pass. Kept identical to the desktop's `lib/toasts.js`.
+ */
+export function passId(at: number, failure?: { step?: string; task?: string | null; error?: string }): string {
+  if (!failure) return `tick:${at}`;
+  return `tick:${failure.step ?? ""}:${failure.task ?? ""}:${String(failure.error ?? "").slice(0, 80)}`;
 }
 
 function taskOf(state: SnapshotDto | null, id: string) {
@@ -124,6 +130,11 @@ export function newsItems(changes: EventNoticeDto[], state: SnapshotDto | null):
       if (row?.status === "integrated" || row?.status === "dropped") {
         continue;
       }
+      // "Needs you" is For you's word: a card the coordinator settles, or the
+      // run-wide card (no task row), is not told to the person.
+      if (!row || !isMine(row)) {
+        continue;
+      }
       const card = (state?.needs ?? []).find((n) => n.task === task);
       items.push({
         id: eventId(change.seq),
@@ -147,6 +158,12 @@ export function newsItems(changes: EventNoticeDto[], state: SnapshotDto | null):
   return items;
 }
 
+/** A failed step in words: a land step's own sentence, else `step on task: error`. */
+export function failureText(step: { step: string; error: string }, where = ""): string {
+  if (step.step === "land" && /^Couldn't /.test(step.error ?? "")) return step.error;
+  return `${step.step}${where}: ${step.error}`;
+}
+
 /** The toast a failed pass asks for, or null when the last pass was clean. */
 export function passItem(state: SnapshotDto | null): NewsItem | null {
   const tick = state?.last_tick;
@@ -157,11 +174,23 @@ export function passItem(state: SnapshotDto | null): NewsItem | null {
   }
   const where = first.task ? ` on ${first.task}` : "";
   const others = failed.length - 1;
+  // A task that could not start is said in plain words, as the desktop says it.
+  if (first.step === "start" && first.task) {
+    return {
+      id: passId(tick.at_ms, first),
+      level: "error",
+      title: "A task could not start",
+      body: clip(
+        `${first.task} could not start. Nothing was lost; it is still waiting to be started again.${others > 0 ? ` (+${others} more)` : ""}`,
+      ),
+      task: first.task,
+    };
+  }
   return {
-    id: passId(tick.at_ms),
+    id: passId(tick.at_ms, first),
     level: "error",
     title: "The last pass failed",
-    body: clip(`${first.step}${where}: ${first.error}${others > 0 ? ` (+${others})` : ""}`),
+    body: clip(`${failureText(first, where)}${others > 0 ? ` (+${others})` : ""}`),
     task: first.task ?? "",
   };
 }

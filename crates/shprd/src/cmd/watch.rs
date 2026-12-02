@@ -49,13 +49,27 @@ fn process_alive(pid: u32) -> bool {
 /// pane inside that window would close a card whose prompt is about to appear.
 const PROMPT_DRAW_GRACE_MS: u64 = 15_000;
 
+/// How many lines of a pane a prompt check reads.
+///
+/// A prompt is taller than the twenty lines a stale card used to look at: a
+/// dialog with several choices, or one that wraps, moved "(y/n)" out of the
+/// tail and its card was answered "deny" under a live prompt.
+const PROMPT_SCREEN_LINES: usize = 120;
+
 /// Screen text that means a permission prompt is waiting for a keypress.
-const PERMISSION_PROMPT_MARKERS: [&str; 5] = [
+///
+/// The match is on the whole screen, never on the agent's own output: a line a
+/// worker printed with "(y/n)" in it is not a prompt, and a prompt that has
+/// moved up the screen still is. Only the lines below the last prompt-like
+/// marker count, so the answer already typed above a still-open dialog is not
+/// read as the dialog being gone.
+const PERMISSION_PROMPT_MARKERS: [&str; 6] = [
     "do you want to",
     "esc to cancel",
     "(y/n)",
     "don't ask again",
     "allow this",
+    "waiting for your input",
 ];
 
 /// Whether the pane of `task` is readable and shows no permission prompt.
@@ -75,7 +89,7 @@ fn prompt_is_gone(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
     if matches!(mux.agent_state(&pane), Ok(AgentState::Blocked)) {
         return false;
     }
-    let Ok(screen) = mux.read(&pane, 20) else {
+    let Ok(screen) = mux.read(&pane, PROMPT_SCREEN_LINES) else {
         return false;
     };
     let screen = screen.to_lowercase();
@@ -121,18 +135,21 @@ fn close_stale_asks(
         if !hook_gone && !pane_gone {
             continue;
         }
-        let answer = record
-            .options
-            .iter()
-            .find(|option| {
-                matches!(
-                    option.trim().to_ascii_lowercase().as_str(),
-                    "deny" | "reject" | "no"
-                )
-            })
-            .or(record.options.last())
-            .cloned()
-            .unwrap_or_else(|| String::from("no longer waiting"));
+        // Only a refusal (or a free-text ask) is recorded for the person: a card
+        // with choices and no refusal among them is left to expire, because
+        // picking one of its choices would log a decision nobody made.
+        let answer = if record.options.is_empty() {
+            String::from("no longer waiting")
+        } else if let Some(refusal) = record.options.iter().find(|option| {
+            matches!(
+                option.trim().to_ascii_lowercase().as_str(),
+                "deny" | "reject" | "no"
+            )
+        }) {
+            refusal.clone()
+        } else {
+            continue;
+        };
         let _ = queue.answer(task, ask, &answer, now_ms);
         match engine.commit(EventKind::AskAnswered {
             task: task.clone(),
@@ -199,12 +216,46 @@ fn pi_record(home: &Path, worktree: &Path) -> Option<PathBuf> {
 /// A record that cannot be read is not an error here: a missing or
 /// half-written transcript is not evidence that the agent is dry, and codex
 /// keeps no record we can classify, so both answer `None`.
-fn record_error(
+/// What a worker's own record says: the cut it ends on, if any, and its
+/// newest activity.
+///
+/// The cut is [`shprd_watch::records::locate::cut_since`] from when the current
+/// worker started (`started_ms`), so a cut the previous session in the same
+/// worktree ended on is not read as this worker's. The activity is the scan's
+/// newest timestamp since the attempt began (`since_ms`), kept only when it is
+/// not ahead of `now_ms`.
+fn record_facts(
+    program: &Program,
+    roots: &shprd_agents::transcript::Roots,
+    worktree: &Path,
+    (since_ms, started_ms): (u64, u64),
+    now_ms: u64,
+) -> (Option<RecordError>, Option<u64>) {
+    let cut = shprd_watch::records::locate::cut_since(
+        &program.spec.id,
+        &roots.home,
+        worktree,
+        Some(started_ms),
+    )
+    .map(|cut| RecordError {
+        kind: cut.kind,
+        message: cut.message,
+        at_ms: Some(cut.at_ms),
+        resets_at_ms: cut.resets_at_ms,
+    });
+    let activity = record_scan(program, roots, worktree, since_ms)
+        .and_then(|scan| scan.last_activity_ms)
+        .filter(|at| *at <= now_ms);
+    (cut, activity)
+}
+
+/// The scan of a worker's record since `since_ms`, for its activity.
+fn record_scan(
     program: &Program,
     roots: &shprd_agents::transcript::Roots,
     worktree: &Path,
     since_ms: u64,
-) -> Option<RecordError> {
+) -> Option<shprd_watch::records::Scan> {
     let home = roots.home.as_path();
     let scan = match program.spec.id.as_str() {
         "claude" => scan_claude(&claude_record(home, worktree)?, since_ms),
@@ -221,7 +272,7 @@ fn record_error(
         ),
         _ => return None,
     };
-    scan.ok()?.last_error
+    scan.ok()
 }
 
 /// The reason an [`EventKind::Available`] event carries.
@@ -231,6 +282,51 @@ fn record_error(
 /// record says so rather than claiming a reset the provider never gave, so a
 /// reader of the log is not told about a check that never happened.
 const CANARY_REASON: &str = "cooldown elapsed, unprobed";
+
+/// The reason an [`EventKind::Available`] event carries when the program's
+/// own quota probe said it has capacity again.
+const CANARY_PROBED_REASON: &str = "quota probe says it has capacity again";
+
+/// What a due canary found out about a dry program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanaryWord {
+    /// Re-admit it, for the reason given.
+    Recovered(&'static str),
+    /// Its quota probe still says it is spent: keep it dry for another backoff.
+    Spent,
+}
+
+/// The canary a watcher asks: the program's quota probe, for the programs that
+/// have one (`claude`, `codex`, `kilo`). `None` is a program no probe answers
+/// for, which is re-admitted when its cooldown ends, as before.
+pub type CanaryProbe = fn(&str, &Path, u64) -> Option<shprd_agents::quota::QuotaState>;
+
+/// The real canary: one quota probe, which reads the program's own usage
+/// endpoint and spends nothing.
+fn quota_canary(agent: &str, home: &Path, now_ms: u64) -> Option<shprd_agents::quota::QuotaState> {
+    let program = shprd_watch::fallback::program_of(agent);
+    if !matches!(program, "claude" | "codex" | "kilo") {
+        return None;
+    }
+    let mut ctx = shprd_agents::quota::ProbeContext::new(home.to_path_buf());
+    ctx.now_ms = now_ms;
+    Some(shprd_agents::quota::probe(program, &ctx).state)
+}
+
+/// The canary of a program no probe answers for: its cooldown is the word.
+fn no_canary(_: &str, _: &Path, _: u64) -> Option<shprd_agents::quota::QuotaState> {
+    None
+}
+
+/// What a canary's answer means for a dry program.
+fn canary_word(answer: Option<shprd_agents::quota::QuotaState>) -> CanaryWord {
+    match answer {
+        Some(shprd_agents::quota::QuotaState::Ok) => CanaryWord::Recovered(CANARY_PROBED_REASON),
+        Some(shprd_agents::quota::QuotaState::Dry) => CanaryWord::Spent,
+        // No probe, or one that could not answer: the cooldown is the word.
+        _ => CanaryWord::Recovered(CANARY_REASON),
+    }
+}
 
 /// How long the orchestrator may sit on a prompt of its own before the
 /// watchdog says so.
@@ -270,6 +366,8 @@ pub struct Watcher {
     /// A pane that is gone cannot be read, so the output a crash card quotes is
     /// the last sample taken while the reviewer was alive.
     reviewer_tails: BTreeMap<String, String>,
+    /// When a review request was first seen with no reviewer tab recorded.
+    untabbed_since: BTreeMap<(String, u32, u64), std::time::Instant>,
     /// When the orchestrator was first seen waiting on a prompt of its own.
     ///
     /// `None` while it is not, so the clock starts the first tick that finds
@@ -280,6 +378,8 @@ pub struct Watcher {
     /// A human who leaves the prompt for an hour has one thing to read, not
     /// one line per tick.
     orchestrator_escalated: bool,
+    /// The probe a due canary asks (the quota probe; a test injects its own).
+    canary: CanaryProbe,
 }
 
 impl Watcher {
@@ -292,9 +392,21 @@ impl Watcher {
             rejected: BTreeMap::new(),
             rewrite_asked: BTreeMap::new(),
             reviewer_tails: BTreeMap::new(),
+            untabbed_since: BTreeMap::new(),
             orchestrator_blocked_since: None,
             orchestrator_escalated: false,
+            // A test never asks a real usage endpoint; one that needs a canary
+            // sets its own with `with_canary`.
+            canary: if cfg!(test) { no_canary } else { quota_canary },
         }
+    }
+
+    /// This watcher with `probe` as its canary, for a test that must not call
+    /// a real quota endpoint.
+    #[cfg(test)]
+    fn with_canary(mut self, probe: CanaryProbe) -> Self {
+        self.canary = probe;
+        self
     }
 
     /// Polls every working attempt once at `now_ms`, returning what it did.
@@ -415,7 +527,19 @@ impl Watcher {
                 lines.push(format!("escalated {}: invalid findings.json", task.id));
                 continue;
             }
-            let outcome = verdict::submit_verdict(mux, &engine, home_of(env), &task.id, attempt)?;
+            // One review that cannot be decided is that task's trouble: say so
+            // and carry on with the others.
+            let outcome =
+                match verdict::submit_verdict(mux, &engine, home_of(env), &task.id, attempt) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        lines.push(format!(
+                            "{}: its review could not be decided: {err}",
+                            task.id
+                        ));
+                        continue;
+                    }
+                };
             let word = match outcome {
                 verdict::Outcome::Passed => "passed",
                 verdict::Outcome::SentBack { .. } | verdict::Outcome::Escalated { .. } => "failed",
@@ -448,6 +572,36 @@ impl Watcher {
             .map(|text| text.trim().to_string())
             .filter(|tab| !tab.is_empty())
         else {
+            // A request with no tab record and no findings: the start failed
+            // half-way or the service died between the launch and the record.
+            // Give a start in flight the rewrite grace, then call it a crashed
+            // reviewer so a person (or `review --again`) can recover it.
+            let request = state
+                .tasks
+                .get(task)
+                .and_then(|found| found.latest_attempt())
+                .and_then(|found| found.reviews.last())
+                .map_or(0, |request| request.seq);
+            let since = *self
+                .untabbed_since
+                .entry((task.to_string(), attempt, request))
+                .or_insert_with(std::time::Instant::now);
+            let marker = verdict::reviewer_crash_marker(task, attempt, "none");
+            if since.elapsed() >= shprd_core::review::REWRITE_GRACE
+                && !state
+                    .escalations
+                    .iter()
+                    .any(|card| card.body.starts_with(&marker) && card.seq > request)
+            {
+                verdict::record_reviewer_crash(
+                    env.ctx,
+                    task,
+                    attempt,
+                    "none",
+                    "no reviewer tab was recorded for this review request",
+                )?;
+                lines.push(format!("escalated {task}: its reviewer never started"));
+            }
             return Ok(());
         };
         let marker = verdict::reviewer_crash_marker(task, attempt, &tab);
@@ -496,6 +650,7 @@ impl Watcher {
             serve: None,
             screen: None,
             process_exited: false,
+            record_activity_ms: None,
             report_or_gate_ms: None,
         };
         let mut finished: Vec<String> = Vec::new();
@@ -511,10 +666,17 @@ impl Watcher {
             if !probe_due {
                 continue;
             }
-            // No quota call is wired yet, so a probe that is due reads as
-            // recovered because the cooldown is over, not because anything
-            // asked the agent: the dry mark existed to make it wait, and the
-            // wait is over. The recorded reason says exactly that.
+            // The program's quota probe is asked (A29). A program it cannot
+            // answer for is re-admitted because the cooldown is over, and the
+            // recorded reason says exactly that.
+            let reason = match canary_word((self.canary)(agent, &env.transcript_roots.home, now_ms))
+            {
+                CanaryWord::Recovered(reason) => reason,
+                CanaryWord::Spent => {
+                    watch.canary_result(false, now_ms, &policy);
+                    continue;
+                }
+            };
             let follow = watch.canary_result(true, now_ms, &policy);
             if !follow
                 .iter()
@@ -529,7 +691,7 @@ impl Watcher {
                 .as_actor(Actor::Engine)
                 .commit(EventKind::Available {
                     agent: agent.clone(),
-                    reason: String::from(CANARY_REASON),
+                    reason: String::from(reason),
                 })?;
             lines.push(format!("available again: {agent}"));
             finished.push(agent.clone());
@@ -1032,11 +1194,16 @@ fn tick_task(
     if process_exited {
         stop_lost_attempt(env, events, &task.id, attempt.n, true, lines);
     }
-    let record_error = record_error(
+    // The record is read for what it *ends* on (A6): one 429 two minutes into
+    // a two-hour attempt that the agent carried on past is not a cut, and a
+    // cut an earlier worker's session ended on (the same program handed back
+    // to in the same worktree) is not this worker's.
+    let (record_error, record_activity_ms) = record_facts(
         program,
         &env.transcript_roots,
         Path::new(&attempt.worktree),
-        since_ms,
+        (since_ms, started_at),
+        now_ms,
     );
     let inputs = Inputs {
         now_ms,
@@ -1044,10 +1211,12 @@ fn tick_task(
         serve: None,
         screen,
         process_exited,
+        record_activity_ms,
         report_or_gate_ms: reported_or_gated_ms(events, &task.id, attempt.n, now_ms),
     };
     let mut queue = watch.step(&inputs, &watcher.policy);
     let mut handed_off: Option<(String, bool)> = None;
+    let mut canary_reason = CANARY_REASON;
     queue.reverse();
     while let Some(action) = queue.pop() {
         match action {
@@ -1100,16 +1269,26 @@ fn tick_task(
                 })?;
                 lines.push(format!("escalated {}: {reason}", task.id));
             }
-            // No quota call is wired yet, so a probe that is due reads as
-            // recovered because the cooldown is over, not because anything
-            // asked the agent. The recorded reason says exactly that.
+            // The program's quota probe is asked; a program no probe answers
+            // for is re-admitted because its cooldown is over, and the
+            // recorded reason says exactly that.
             Action::Canary => {
                 let due = matches!(
                     &watch.health,
                     Health::Dry { retry_at_ms, .. } if now_ms >= *retry_at_ms
                 );
                 if due {
-                    let mut follow = watch.canary_result(true, now_ms, &watcher.policy);
+                    let word =
+                        canary_word((watcher.canary)(&agent, &env.transcript_roots.home, now_ms));
+                    canary_reason = match word {
+                        CanaryWord::Recovered(reason) => reason,
+                        CanaryWord::Spent => CANARY_REASON,
+                    };
+                    let mut follow = watch.canary_result(
+                        matches!(word, CanaryWord::Recovered(_)),
+                        now_ms,
+                        &watcher.policy,
+                    );
                     follow.reverse();
                     queue.extend(follow);
                 }
@@ -1117,7 +1296,7 @@ fn tick_task(
             Action::MarkAvailable => {
                 env.ctx.commit(EventKind::Available {
                     agent: agent.clone(),
-                    reason: String::from(CANARY_REASON),
+                    reason: String::from(canary_reason),
                 })?;
                 lines.push(format!("available again: {agent}"));
             }
@@ -1213,13 +1392,22 @@ fn recorded_tab(env: &SpawnEnv<'_>, task: &str, attempt: u32) -> Option<String> 
 }
 
 /// The home directory the environment's briefs sit under.
+///
+/// The briefs are keyed on the repository (`<home>/.shprd/briefs/<repo key>`),
+/// so the home is not a fixed number of parents up: it is the state
+/// directory's parent, which the layout knows.
 fn home_of<'a>(env: &'a SpawnEnv<'_>) -> Option<&'a Path> {
-    env.briefs_dir.parent()?.parent()
+    Some(env.home.as_path())
 }
 
-/// The directory review packets live under, `<home>/.shprd/reviews`.
+/// The directory review packets live under, keyed on the repository as well as
+/// the run: `<home>/.shprd/reviews/<repo key>`.
+///
+/// It is derived from the environment's layout, which already carries the
+/// repository key its briefs do, so one service's several repositories never
+/// read one another's findings.
 fn reviews_dir(env: &SpawnEnv<'_>) -> Option<PathBuf> {
-    Some(home_of(env)?.join(".shprd").join("reviews"))
+    Some(env.layout.reviews_root())
 }
 
 /// The mtime of `path`, when the file is old enough for the watchdog to read.
@@ -1305,10 +1493,16 @@ pub(crate) fn pane_for(
 /// cannot say gives.
 fn every_tab(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, MuxError> {
     let mut tabs = Vec::new();
-    if let Ok(spaces) = mux.list_spaces() {
-        for space in spaces {
-            tabs.extend(mux.list_tabs(&space.id)?);
+    // A host with headless agents only has no spaces to list; any other error
+    // is "could not ask", never "no tabs".
+    match mux.list_spaces() {
+        Ok(spaces) => {
+            for space in spaces {
+                tabs.extend(mux.list_tabs(&space.id)?);
+            }
         }
+        Err(MuxError::Unsupported(_)) => {}
+        Err(err) => return Err(err),
     }
     // Headless agents have no tab in any space: the host lists them by label.
     tabs.extend(mux.list_agents()?.into_iter().map(|agent| agent.tab));
@@ -1635,12 +1829,16 @@ fn lock_error(path: &Path, source: std::io::Error) -> CliError {
     ))
 }
 
+/// How many passes in a row may fail before the watchdog gives up.
+const MAX_CONSECUTIVE_FAILURES: u32 = 10;
+
 /// The `watch` verb: poll every working agent once per interval.
 ///
 /// The loop only ends when the caller stops it: an unattended run wants the
 /// watchdog up for as long as the run lasts, and `--once` is how a caller asks
 /// for a single pass.
 pub fn run_verb(ctx: &Ctx, args: &WatchArgs, home: Option<&Path>) -> Result<(), CliError> {
+    crate::cmd::drive_guard::check(ctx, &crate::ctx::resolve_home(home)?, "watch")?;
     // The claim comes first, before the watchdog reads anything: a duplicate
     // must do nothing but step aside, and a second reading of the run's state
     // is already a second watchdog's work.
@@ -1651,10 +1849,23 @@ pub fn run_verb(ctx: &Ctx, args: &WatchArgs, home: Option<&Path>) -> Result<(), 
     let mux = spawn::real_mux();
     let env = spawn::build_env(ctx, home)?;
     let mut watcher = Watcher::new(Policy::default());
+    let mut failures = 0_u32;
     loop {
         let now_ms = SystemClock.now_ms();
-        for line in watcher.tick(&mux, &env, now_ms)? {
-            println!("{line}");
+        match watcher.tick(&mux, &env, now_ms) {
+            Ok(lines) => {
+                failures = 0;
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            // One transient log or lock error must not end the watchdog for the
+            // rest of the run; only a streak of them does.
+            Err(err) if !args.once && failures + 1 < MAX_CONSECUTIVE_FAILURES => {
+                failures += 1;
+                eprintln!("watch: pass failed ({failures}/{MAX_CONSECUTIVE_FAILURES}): {err}");
+            }
+            Err(err) => return Err(err),
         }
         if args.once {
             return Ok(());
@@ -1906,7 +2117,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m5".to_string(),
             })
@@ -1931,8 +2142,8 @@ project_dirs = []
             let transcript_roots = shprd_agents::transcript::Roots::for_launch(&base_env);
             SpawnEnv {
                 ctx,
-                layout: Layout::default_for_home(self.home.path()),
-                briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                layout: Layout::from_settings(self.home.path(), &ctx.root),
+                briefs_dir: Layout::from_settings(self.home.path(), &ctx.root).briefs_dir(),
                 prompts_dir: shprd_core::prompts::prompts_dir(&self.home.path().join(".config")),
                 home: self.home.path().to_path_buf(),
                 settings: shprd_core::settings::Loaded::default(),
@@ -2021,6 +2232,7 @@ project_dirs = []
     fn pane_of_tab(mux: &FakeMux, scratch: &Scratch, tab: &str) -> PaneId {
         let _ = scratch;
         spawn::all_handles(mux)
+            .unwrap_or_default()
             .into_iter()
             .find(|listed| listed.id.as_str() == tab)
             .unwrap_or_else(|| panic!("no tab {tab}"))
@@ -2074,7 +2286,7 @@ project_dirs = []
 
     /// The events the run log holds now.
     fn events(ctx: &Ctx) -> Vec<Event> {
-        ctx.load().unwrap_or_else(|err| panic!("{err}")).1
+        ctx.load().unwrap_or_else(|err| panic!("{err}")).1.to_vec()
     }
 
     /// True when `fresh` holds an event matching `wanted`.
@@ -2116,13 +2328,19 @@ project_dirs = []
             reviewer: "codex".to_string(),
             degraded: false,
             note: None,
+            head: None,
         })
         .unwrap_or_else(|err| panic!("{err}"));
     }
 
     /// Writes `T1`'s `findings.json`, optionally aged past the settle window.
-    fn write_findings(env: &SpawnEnv<'_>, scratch: &Scratch, text: &str, age: Duration) -> PathBuf {
-        let dir = scratch.home.path().join(".shprd").join("reviews");
+    fn write_findings(
+        env: &SpawnEnv<'_>,
+        _scratch: &Scratch,
+        text: &str,
+        age: Duration,
+    ) -> PathBuf {
+        let dir = env.layout.reviews_root();
         let path = review::findings_path(&dir, &env.run, "T1", 1);
         std::fs::create_dir_all(path.parent().unwrap_or(&dir))
             .unwrap_or_else(|err| panic!("{err}"));
@@ -2151,52 +2369,33 @@ project_dirs = []
         (lines, events(ctx)[before..].to_vec())
     }
 
-    /// The M5 gate: a stuck agent is marked dry and handed off, in one tick.
+    /// A5: a quiet agent the host still calls working (a long test run with a
+    /// static screen) is never marked dry or handed off for its silence.
     #[test]
-    fn a_stalled_agent_goes_dry_and_is_handed_off_in_one_tick() {
+    fn a_quiet_working_agent_is_never_dried_or_handed_off() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let env = scratch.env(&ctx, &["sh", "pi"]);
         let mux = mux_with_workspace(&scratch);
         seed(&mux, &env);
         let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
-        // The same screen on every poll, and an agent the host still calls
-        // working: only silence can explain the lack of movement.
         mux.set_screen(&pane, "step 1\nstep 2\n");
         mux.set_state(&pane, AgentState::Working);
 
         let mut watcher = Watcher::new(Policy::default());
         let t0 = 1_700_000_000_000u64;
-        let mut dry_after_ms = None;
-        for step in 0..=30u64 {
-            let before = events(&ctx).len();
+        for step in 0..=60u64 {
             watcher
                 .tick(&mux, &env, t0 + 10_000 * step)
                 .unwrap_or_else(|err| panic!("{err}"));
-            let log = events(&ctx);
-            let fresh = &log[before..];
-            if let Some(EventKind::Dry { reset_at_ms, .. }) = fresh
-                .iter()
-                .map(|event| &event.kind)
-                .find(|kind| matches!(kind, EventKind::Dry { .. }))
-            {
-                assert!(
-                    reset_at_ms.is_some_and(|reset| reset > t0),
-                    "a dry mark with no reset would be dry for ever"
-                );
-                dry_after_ms = Some(10_000 * step);
-                eprintln!("DRY_AT {dry_after_ms:?}");
-                assert!(
-                    appended(fresh, |kind| matches!(kind, EventKind::HandedOff { .. })),
-                    "the tick that marks the agent dry must hand the task off too"
-                );
-                break;
-            }
         }
-        assert_eq!(
-            dry_after_ms,
-            Some(300_000),
-            "the agent must go dry 120s after it is merely suspect"
+        let log = events(&ctx);
+        assert!(
+            !appended(&log, |kind| matches!(
+                kind,
+                EventKind::Dry { .. } | EventKind::HandedOff { .. }
+            )),
+            "ten silent minutes of work dried or handed off the agent"
         );
     }
 
@@ -2716,17 +2915,17 @@ project_dirs = []
     fn a_dry_hand_off_moves_the_watch_to_the_new_agent() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
-        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let env = dry_sh_env(&scratch, &ctx);
         let mux = mux_with_workspace(&scratch);
         seed(&mux, &env);
         let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
-        mux.set_screen(&pane, "step 1\nstep 2\n");
-        mux.set_state(&pane, AgentState::Working);
+        mux.set_screen(&pane, "step 1\nusage limit reached\n");
+        mux.set_state(&pane, AgentState::Idle);
         let policy = Policy::default();
         let t0 = 1_700_000_000_000u64;
         let mut watcher = Watcher::new(policy.clone());
 
-        // Silence takes the idle `sh` out of play and hands the task to `pi`.
+        // A spent allowance takes `sh` out of play and hands the task to `pi`.
         let mut handed_to = None;
         for step in 0..=30u64 {
             let before = events(&ctx).len();
@@ -3453,36 +3652,77 @@ project_dirs = []
         );
     }
 
+    /// The environment of [`dry_sh`]: `sh` with a dry phrase, and `pi` to
+    /// take over.
+    fn dry_sh_env<'a>(scratch: &'a Scratch, ctx: &'a Ctx) -> SpawnEnv<'a> {
+        let mut env = scratch.env(ctx, &["sh", "pi"]);
+        env.programs[0].spec.dry_patterns = vec![String::from("usage limit reached")];
+        env
+    }
+
+    /// Runs `watcher` until `sh` stops on a usage-limit line and goes dry, and
+    /// answers the watcher and when that happened.
+    fn dry_sh(
+        scratch: &Scratch,
+        ctx: &Ctx,
+        env: &SpawnEnv<'_>,
+        mut watcher: Watcher,
+    ) -> (Watcher, FakeMux, u64) {
+        let mux = mux_with_workspace(scratch);
+        seed(&mux, env);
+        let pane = pane_of_tab(&mux, scratch, &tab_id(env));
+        mux.set_screen(&pane, "step 1\nusage limit reached\n");
+        mux.set_state(&pane, AgentState::Idle);
+        let t0 = 1_700_000_000_000u64;
+        for step in 0..=30u64 {
+            let now_ms = t0 + 10_000 * step;
+            watcher
+                .tick(&mux, env, now_ms)
+                .unwrap_or_else(|err| panic!("{err}"));
+            let dry = events(ctx)
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::Dry { agent, .. } if agent == "sh"));
+            if dry {
+                return (watcher, mux, now_ms);
+            }
+        }
+        panic!("the agent never went dry");
+    }
+
+    /// A29: a due canary that finds the quota still spent keeps the program
+    /// dry instead of re-admitting it because the cooldown ended.
+    #[test]
+    fn a_spent_canary_keeps_the_program_dry() {
+        fn spent(_: &str, _: &Path, _: u64) -> Option<shprd_agents::quota::QuotaState> {
+            Some(shprd_agents::quota::QuotaState::Dry)
+        }
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let watcher = Watcher::new(Policy::default()).with_canary(spent);
+        let env = dry_sh_env(&scratch, &ctx);
+        let (mut watcher, mux, dry_at) = dry_sh(&scratch, &ctx, &env, watcher);
+        let before = events(&ctx).len();
+        watcher
+            .tick(&mux, &env, dry_at + 910_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let log = events(&ctx);
+        assert!(
+            !log[before..]
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::Available { .. })),
+            "a spent canary re-admitted the program"
+        );
+    }
+
     /// A hand-off ends the attempt, not the outgoing agent's cooldown: once its
     /// retry time passes, the roster must see it as available again.
     #[test]
     fn a_handed_off_agent_is_available_again_after_its_retry_time() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
-        let env = scratch.env(&ctx, &["sh", "pi"]);
-        let mux = mux_with_workspace(&scratch);
-        seed(&mux, &env);
-        let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
-        mux.set_screen(&pane, "step 1\nstep 2\n");
-        mux.set_state(&pane, AgentState::Working);
-
-        let mut watcher = Watcher::new(Policy::default());
-        let t0 = 1_700_000_000_000u64;
-        let mut dry_at = None;
-        for step in 0..=30u64 {
-            let now_ms = t0 + 10_000 * step;
-            watcher
-                .tick(&mux, &env, now_ms)
-                .unwrap_or_else(|err| panic!("{err}"));
-            let dry = events(&ctx)
-                .iter()
-                .any(|event| matches!(&event.kind, EventKind::Dry { agent, .. } if agent == "sh"));
-            if dry {
-                dry_at = Some(now_ms);
-                break;
-            }
-        }
-        let dry_at = dry_at.unwrap_or_else(|| panic!("the agent never went dry"));
+        let env = dry_sh_env(&scratch, &ctx);
+        let (mut watcher, mux, dry_at) =
+            dry_sh(&scratch, &ctx, &env, Watcher::new(Policy::default()));
 
         // The first dry backoff is 900s; a tick past it is the probe.
         let before = events(&ctx).len();
@@ -3721,6 +3961,7 @@ project_dirs = []
             reviewer: "codex".to_string(),
             degraded: false,
             note: None,
+            head: None,
         })
         .unwrap_or_else(|err| panic!("{err}"));
         write_findings(&env, &scratch, "[]", Duration::from_secs(10));

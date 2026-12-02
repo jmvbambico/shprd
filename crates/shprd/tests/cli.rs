@@ -204,8 +204,6 @@ fn happy_path_reaches_integrated() {
             "cargo test",
             "--changed",
             "crates/shprd/src/main.rs",
-            "--commit",
-            "abc123",
             "--skill-used",
             "tdd",
         ],
@@ -234,6 +232,11 @@ fn a_hand_in_records_its_proofs_apart_from_the_summary() {
     start(root);
     add_task(root, "T1", "crates/shprd");
     spawn(root, "T1");
+    std::fs::create_dir_all(root.join("proof")).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(root.join("proof/menu.png"), "not really a picture")
+        .unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(root.join("proof/tests.txt"), "ok 9 passed")
+        .unwrap_or_else(|err| panic!("{err}"));
 
     let printed = ok(
         root,
@@ -346,6 +349,13 @@ fn a_proof_inside_the_worktree_is_recorded() {
     start(root);
     add_task(root, "T1", "crates/shprd");
     spawn(root, "T1");
+    // The hand-in checks the proof is there: a path a reviewer cannot open is
+    // refused before the review starts.
+    std::fs::create_dir_all(root.join("proof")).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(root.join("proof/tests.txt"), "ok 9 passed")
+        .unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(root.join("proof/menu.png"), "not really a picture")
+        .unwrap_or_else(|err| panic!("{err}"));
 
     let printed = ok(
         root,

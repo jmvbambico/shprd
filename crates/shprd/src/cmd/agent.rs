@@ -27,7 +27,7 @@ pub fn dispatch(
             TaskCommand::Report(args) => report(ctx, &args),
         },
         AgentCommand::Spawn(args) => spawn_cmd(ctx, &args, home),
-        AgentCommand::Prompt(args) => prompt_cmd(ctx, &args),
+        AgentCommand::Prompt(args) => prompt_cmd(ctx, &args, home),
         AgentCommand::Report(args) => report(ctx, &args),
         AgentCommand::Gate(args) => gate(ctx, &args),
         AgentCommand::ReviewVerdict(args) => crate::cmd::verdict::verdict_verb(ctx, &args, home),
@@ -152,6 +152,10 @@ fn spawn_cmd(ctx: &Ctx, args: &SpawnArgs, home: Option<&Path>) -> Result<(), Cli
     }
     let mux = spawn::real_mux();
     let env = spawn::build_env(ctx, home)?;
+    // The start lock is held from the cap check to the recorded attempt, so two
+    // starts cannot both see a free slot.
+    let name = spawn::repo_name(&ctx.root)?;
+    let _lock = crate::cmd::run_lock::lock_start_in(&env.home, &ctx.root, &name, &env.run)?;
     if let Some(queued) = spawn::queued_for_slot(&env, &ctx.state()?, &args.task) {
         println!("{}", spawn::queue_start(ctx, home, &args.task, queued));
         return Ok(());
@@ -161,7 +165,7 @@ fn spawn_cmd(ctx: &Ctx, args: &SpawnArgs, home: Option<&Path>) -> Result<(), Cli
         agent: args.agent.clone(),
         effort: args.effort.clone(),
     };
-    let report = spawn::spawn(&mux, &env, &request)?;
+    let report = spawn::spawn_locked(&mux, &env, &request)?;
     print_report(ctx, &report);
     sync_dagr(ctx);
     Ok(())
@@ -355,9 +359,9 @@ pub(crate) fn deliver_notes_with(
 }
 
 /// Types one turn of input into the tab a spawned agent is working in.
-fn prompt_cmd(ctx: &Ctx, args: &PromptArgs) -> Result<(), CliError> {
+fn prompt_cmd(ctx: &Ctx, args: &PromptArgs, home: Option<&Path>) -> Result<(), CliError> {
     let mux = spawn::real_mux();
-    spawn::prompt(&mux, &ctx.root, &args.task, &args.text)?;
+    spawn::prompt(&mux, &ctx.root, home, &args.task, &args.text)?;
     if ctx.json {
         let value = serde_json::json!({ "task": args.task, "prompted": true });
         println!("{value}");
@@ -378,7 +382,12 @@ fn prompt_cmd(ctx: &Ctx, args: &PromptArgs) -> Result<(), CliError> {
 /// tab or a CLI. Only a test sets it: the integration tests have no multiplexer
 /// and no installed agent, and what they assert is that the tick started the
 /// task, not that a terminal appeared.
-pub(crate) fn start_for_tick(ctx: &Ctx, home: &Path, task: &str) -> Result<String, String> {
+pub(crate) fn start_for_tick(
+    ctx: &Ctx,
+    home: &Path,
+    task: &str,
+    _held: &crate::cmd::run_lock::RunLock,
+) -> Result<String, String> {
     if record_only_for_tick() {
         return record_attempt_only(ctx, home, task);
     }
@@ -393,7 +402,7 @@ pub(crate) fn start_for_tick(ctx: &Ctx, home: &Path, task: &str) -> Result<Strin
         agent: None,
         effort: None,
     };
-    let report = spawn::spawn(&mux, &env, &request).map_err(|err| err.to_string())?;
+    let report = spawn::spawn_locked(&mux, &env, &request).map_err(|err| err.to_string())?;
     let warnings = match report.warnings.is_empty() {
         true => String::new(),
         false => format!(" ({})", report.warnings.join("; ")),
@@ -523,6 +532,8 @@ fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     let proofs = proof_paths(ctx, args)?;
     if matches!(args.status, crate::cli::StatusArg::Completed) {
         refuse_forbidden_commits(ctx, args)?;
+        refuse_commit_not_head(ctx, args)?;
+        refuse_uncommitted_hand_in(ctx, args)?;
     }
     let kind = EventKind::Reported {
         task: args.task.clone(),
@@ -582,6 +593,47 @@ fn label_pre_existing(
         .collect()
 }
 
+/// Refuses a completed hand-in whose `--commit` is not the branch's `HEAD`.
+///
+/// The review, the approval and the landing all judge the commit a hand-in
+/// names; one that is not the tip leaves the task held for good. It fails
+/// closed: a state, an attempt or a worktree this cannot read refuses the
+/// hand-in rather than letting an unchecked commit through.
+fn refuse_commit_not_head(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
+    let Some(commit) = args.commit.as_deref() else {
+        return Ok(());
+    };
+    let state = ctx.state().map_err(|err| {
+        CliError::Invalid(anyhow!(
+            "cannot check --commit {commit} against the branch: the run state is unreadable ({err})"
+        ))
+    })?;
+    let attempt = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+        .ok_or_else(|| {
+            CliError::Invalid(anyhow!(
+                "cannot check --commit {commit}: {} attempt {} is not on record",
+                args.task,
+                args.attempt
+            ))
+        })?;
+    let head = shprd_git::git::Git::new(&attempt.worktree)
+        .head_sha()
+        .map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "cannot check --commit {commit}: the worktree's HEAD is unreadable ({err}); omit --commit if there is nothing to name"
+            ))
+        })?;
+    if shprd_core::tick::same_commit(commit, &head) {
+        return Ok(());
+    }
+    Err(CliError::Invalid(anyhow!(
+        "refusing --commit {commit}: the branch is at {head}; commit your work and pass the HEAD commit, or omit --commit"
+    )))
+}
+
 /// Refuses a completed hand-in whose branch commits a path no task may commit
 /// (see [`shprd_core::scope::forbidden`]), back to the worker, with no card.
 ///
@@ -622,6 +674,41 @@ fn refuse_forbidden_commits(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError
     Ok(())
 }
 
+/// Refuses a completed hand-in whose worktree still holds a tracked change that
+/// was never committed.
+///
+/// Uncommitted work exists nowhere else: it would be reviewed as an empty diff
+/// and settle as "nothing to merge", and the cleanup that follows would delete
+/// the only copy. A branch with no commit at all is still accepted: "nothing
+/// to change" is a real outcome the landing records as such. Best effort,
+/// like [`refuse_forbidden_commits`]: a worktree or branch git cannot read
+/// leaves the judging to the rules.
+fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
+    let Ok(state) = ctx.state() else {
+        return Ok(());
+    };
+    let Some(attempt) = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+    else {
+        return Ok(());
+    };
+    let tree = Path::new(&attempt.worktree);
+    if tree.is_dir()
+        && let Ok(dirty) =
+            shprd_git::git::Git::new(tree).run(&["status", "--porcelain", "--untracked-files=no"])
+        && !dirty.trim().is_empty()
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {} is not handed in: its worktree has uncommitted changes to tracked \
+             files. Commit them, then report again",
+            args.task
+        )));
+    }
+    Ok(())
+}
+
 /// The proofs a hand-in records, refused when one is outside the worktree.
 ///
 /// The attempt's worktree is the root a worker's relative paths are taken from
@@ -655,6 +742,37 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
                  and proof notes never live in the repository\n\
                  write the artifact under `.shprd/proof/` in the worktree (e.g. \
                  `--proof .shprd/proof/tests.txt`), which git ignores, and pass that path"
+            )));
+        }
+        // Checked here rather than only where the packet is built: a review
+        // that goes ahead without its proof is a review nobody can believe, and
+        // the worker is the one who can still fix it.
+        let meta = std::fs::metadata(&absolute).map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: it cannot be read ({err})\n\
+                 the file has to exist in the worktree when you hand in"
+            ))
+        })?;
+        if meta.is_dir() {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: it is a folder, and a proof is one file"
+            )));
+        }
+        if !shprd_core::event::is_proof_file(proof) {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: a proof is an image or a text file \
+                 (png, jpg, gif, webp, svg, txt, log, md, diff, json), and this is neither\n\
+                 name the artifact with one of those extensions, and never hand in a credential"
+            )));
+        }
+        if meta.len() > shprd_core::event::PROOF_MAX_BYTES {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: it weighs {} and a proof may weigh at \
+                 most {}\n\
+                 downscale the screenshot (a full-window retina one is often 3 to 8 MB) and pass \
+                 the smaller copy — the reviewer reads the copy, never yours",
+                shprd_git::janitor::human_size(meta.len()),
+                shprd_git::janitor::human_size(shprd_core::event::PROOF_MAX_BYTES)
             )));
         }
     }

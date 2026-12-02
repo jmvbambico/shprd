@@ -84,6 +84,11 @@ fn approve_task(ctx: &Ctx, args: &ApproveArgs, task_id: &str) -> Result<(), CliE
             attempt.branch, attempt.worktree
         )))
     })?;
+    // What a person approves is what a reviewer saw: the one rule every landing
+    // path asks, at the tip a landing would push.
+    if let Err(refusal) = shprd_core::rules::may_land(task, &head) {
+        return Err(CliError::Invalid(anyhow!("not approved: {refusal}")));
+    }
     let question = format!("approve {label} at {}? [y/N] ", land::short(&head));
     if !confirm::answered(args.yes, "shprd approve", &question)? {
         return Err(CliError::Invalid(anyhow!(
@@ -125,7 +130,7 @@ fn approve_run(ctx: &Ctx, args: &ApproveArgs, home: Option<&Path>) -> Result<(),
     let repo_name = land::repo_name(ctx)?;
     // Held from the head read to the recorded approval: the head is what the
     // approval is about, so it must not move between the two.
-    let _lock = run_lock::lock_run(&home, &repo_name, &run_id)?;
+    let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     let worktree =
         integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base_branch)
             .map_err(|err| {

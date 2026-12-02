@@ -15,7 +15,6 @@ use shprd_git::worktree::Layout;
 use shprd_mux::Host;
 
 use crate::cli::IntegrateArgs;
-use crate::cmd::run_lock::lock_run;
 use crate::cmd::{emit, spawn};
 use crate::ctx::{CliError, Ctx, resolve_home};
 
@@ -40,6 +39,21 @@ pub fn verb(
         commits: Vec::new(),
     };
     ctx.check(&landed)?;
+    let home = resolve_home(home)?;
+    let layout = Layout::from_settings(&home, &ctx.root);
+    let repo_name = repo_name(ctx)?;
+    // The run id only picks the lock, so it is the one thing read before it.
+    let run_id = ctx
+        .state()?
+        .run
+        .as_ref()
+        .map(|run| run.run_id.clone())
+        .ok_or_else(|| CliError::other(anyhow!("no run has started")))?;
+    // The log is read *under* the lock and never before it: a landing that
+    // finished between the read and the picks would have its commits picked
+    // again on a re-run, and the crash the finding names is exactly a pick that
+    // happened but whose event was never recorded.
+    let _lock = crate::cmd::run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
     let state = ctx.state()?;
     let run = state
         .run
@@ -50,11 +64,13 @@ pub fn verb(
         .get(&args.task)
         .cloned()
         .ok_or_else(|| CliError::other(anyhow!("unknown task {:?}", args.task)))?;
+    if task.status == shprd_core::state::TaskStatus::Integrated {
+        // A re-run after a pick whose event was never recorded: the task is in,
+        // and picking it again would duplicate the commits.
+        println!("{} is already integrated", args.task);
+        return Ok(());
+    }
     let branch = latest_branch(&task)?;
-    let home = resolve_home(home)?;
-    let layout = Layout::from_settings(&home, &ctx.root);
-    let repo_name = repo_name(ctx)?;
-    let _lock = lock_run(&home, &repo_name, &run.run_id)?;
     let worktree = integrate::open_integration(
         &ctx.root,
         &layout,
@@ -130,7 +146,8 @@ fn close_worker_tab(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>, task: &str) 
     let Some(run) = state.run.as_ref().map(|run| run.run_id.clone()) else {
         return;
     };
-    let briefs = home.join(".shprd").join("briefs");
+    let layout = shprd_git::worktree::Layout::from_settings(&home, &ctx.root);
+    let briefs = layout.briefs_dir();
     if let Err(err) = spawn::stop_task_agents(mux, &briefs, &run, task) {
         eprintln!("warning: {err}");
     }
@@ -298,9 +315,10 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        /// The briefs directory the run records its tabs under.
+        /// The briefs directory the run records its tabs under, keyed on the
+        /// repository as the verb's own lookup is.
         fn briefs(&self) -> PathBuf {
-            self.home.path().join(".shprd").join("briefs")
+            shprd_git::worktree::Layout::from_settings(self.home.path(), self.root()).briefs_dir()
         }
 
         /// A run with `T1` spawned on the task branch, unreported.
@@ -308,7 +326,7 @@ mod tests {
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "shprd/t1/int".to_string(),
             })
@@ -366,6 +384,7 @@ mod tests {
                 reviewer: "codex/m1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             })
             .unwrap_or_else(|err| panic!("{err}"));
             let request_seq = ctx
@@ -432,6 +451,7 @@ mod tests {
         fn still_open(&self, mux: &FakeMux, tab: &str) -> bool {
             let _ = self;
             spawn::all_handles(mux)
+                .unwrap_or_default()
                 .iter()
                 .any(|open| open.id == TabId::new(tab))
         }

@@ -864,9 +864,12 @@ mod tests {
             Ok(ctx)
         }
 
-        /// Where the run's tab records belong.
+        /// Where the run's tab records belong: keyed on the repository, as the
+        /// spawn that wrote them keys them.
         fn briefs(&self) -> std::path::PathBuf {
-            self.home.path().join(".shprd").join("briefs").join(RUN)
+            shprd_git::worktree::Layout::from_settings(self.home.path(), self.repo.path())
+                .briefs_dir()
+                .join(RUN)
         }
 
         /// Writes a tab record, the way a spawn leaves one beside the brief.
@@ -881,7 +884,8 @@ mod tests {
     fn escalations(ctx: &Ctx) -> Result<Vec<(Option<String>, String)>> {
         let (_, events) = ctx.load().map_err(|err| anyhow!("{err}"))?;
         Ok(events
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|event| match event.kind {
                 EventKind::Escalated { task, body, .. } => Some((task, body)),
                 _ => None,
@@ -984,6 +988,7 @@ mod tests {
                 reviewer: "codex/m1".to_string(),
                 degraded: false,
                 note: None,
+                head: None,
             })
             .map_err(failed)?;
         engine

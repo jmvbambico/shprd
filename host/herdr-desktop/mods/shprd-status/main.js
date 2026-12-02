@@ -7,7 +7,7 @@
 //
 // - Source: <https://github.com/eliasstravik/shepherdr>
 // - Paths: `mods/workspace-status-chat/main.js` (the shown space at the left, the
-//   red needs-you count, the palette key built from `keys()`), `core/tasks.js`
+//   amber needs-you count, the palette key built from `keys()`), `core/tasks.js`
 //   (`STATUS`, the words a count is named by)
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
@@ -22,15 +22,15 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { keys, run, shared, spaces, theme, window } from "herdr";
 
-import { SEND_PROBLEM, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { counts, lastFailure, runShort, since } from "./lib/board.js";
 import { needTask } from "./lib/asks.js";
 import { badge, countBadge, icon, openNeeds, openSettings } from "./lib/panel.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
 
-/** How often the bar reads the board even when nothing wakes it. */
-const FLOOR_MS = 5000;
+/** How often the bar looks at the shown folder's git branch (a file read, no request), ms. */
+const BRANCH_MS = 5000;
 /**
  * How wide the last pass's failure may be: one line of it, cut, never wider.
  *
@@ -48,14 +48,19 @@ export default class Status extends View {
     this.service = null;
     this.client = null;
     this.cx = cx;
-    this.watching = false;
     this.branch = null;
     this.refresh();
-    // The change file is the live arm, exactly as in the panels: a bar that only
-    // polled would be a minute behind the board beside it. The timer is the
-    // floor, so a service that started after the window did is found anyway.
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17): this bar reads
+    // only when the reader's token names a board it does not hold, and on its own slow floor.
+    followFeed(this, cx);
     watchSwitch(this, cx);
+    // The branch is a file of the folder's own, not the service's: it keeps its own beat.
+    cx.timer.every(BRANCH_MS, (cx) => {
+      const was = this.branch;
+      this.readBranch().then(() => {
+        if (this.branch !== was) cx.notify();
+      });
+    });
   }
 
   /**
@@ -77,7 +82,9 @@ export default class Status extends View {
    * repository's `.git/HEAD`, so a space Herdr did not detect still shows it.
    */
   async readBranch() {
-    const given = spaces().find((space) => space.active)?.branch;
+    // `spaces()` may answer nothing (no Herdr window yet): an unguarded `find`
+    // threw on every refresh, and the pane's own read never ran (D16).
+    const given = (spaces() ?? []).find((space) => space?.active)?.branch;
     if (given) {
       this.branch = given;
       return;
@@ -92,39 +99,28 @@ export default class Status extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
-        this.service = null;
-        forgetAll(this);
-        this.failure = downNotice();
+        // A service being replaced is not "down" for the first minute: the bar keeps its
+        // last word and the board it read (D23).
+        if (!onNoService(this)) {
+          this.service = null;
+          forgetAll(this);
+          this.failure = downNotice();
+        }
         cx.notify();
         return;
       }
       this.client = next.client;
-      this.follow();
       this.service = this.client.record;
-      remember(this, this.client, await this.client.state());
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.failure = null;
+      // A 304 is the board this pane already draws: no repaint (D19).
+      if (!changed && quiet) return;
     } catch (err) {
-      // A service that restarted or went away: forget the client so the next
-      // look finds the new one instead of dialling a dead port.
-      this.client = null;
-      this.service = null;
-      this.failure = reason(err);
+      // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
+      if (!onReadError(this, err)) this.service = null;
     }
     cx.notify();
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   /**
@@ -184,12 +180,20 @@ export default class Status extends View {
    * service is up. Clicking opens shprd's settings; the footer mod is what finds
    * and starts the service.
    */
-  chip(t, colors, live) {
+  chip(t, colors, ownLive) {
+    // One source for the service's state: the footer's `service.status` phase. The bar's own read
+    // is only the fallback while the footer has published nothing (D50).
+    const phase = shared(SERVICE_STATUS)?.phase;
+    const live = phase === "up" ? true : phase === "reconnecting" || phase === "starting" || phase === "failed" ? false : ownLive;
     const problem = shared(SEND_PROBLEM);
     const stuck =
       live && problem?.text && normalizeFolder(problem.folder ?? "") === normalizeFolder(activeFolder() ?? "") ? String(problem.text).slice(0, 140) : null;
-    const bad = Boolean(stuck) || !live;
-    const word = stuck ?? (live ? "shprd · up" : "shprd · down");
+    // The footer owns the service's state (`service.status`): a service it is bringing back is
+    // reconnecting, not down (D23).
+    const reconnecting = !live && ["reconnecting", "starting"].includes(shared(SERVICE_STATUS)?.phase);
+    const bad = Boolean(stuck) || (!live && !reconnecting);
+    const hue = reconnecting && !stuck ? t.dim : bad ? colors.red : colors.green;
+    const word = stuck ?? (live ? "shprd · up" : reconnecting ? "shprd · reconnecting" : "shprd · down");
     return h_flex()
       .id("status-service")
       .flex_none()
@@ -202,8 +206,8 @@ export default class Status extends View {
       .hover((style) => style.bg(t.hover))
       .on_click(() => openSettings())
       // The plug the sidebar's old footer row wore, coloured with the state.
-      .child(icon("plug", 14, bad ? colors.red : colors.green))
-      .child(div().text_color(bad ? colors.red : colors.green).child(word));
+      .child(icon("plug", 14, hue))
+      .child(div().text_color(hue).child(word));
   }
 
   render() {
@@ -215,7 +219,7 @@ export default class Status extends View {
     const need = counts(this.state).needs;
     const branch = spaces().find((space) => space.active)?.branch || this.branch;
     // Shepherdr's bar (`mods/workspace-status-chat/main.js:37-44`): the machine,
-    // the shown space's branch, the red badge and "Needs you", then the key hint.
+    // the shown space's branch, the amber badge and "Needs you", then the key hint.
     // shprd adds the run beside the machine and the service's state when it is
     // down; the failure line stays.
     return h_flex()
@@ -251,7 +255,7 @@ export default class Status extends View {
             // Takes you to the oldest waiting item: its task's chat, or the
             // coordinator's for a decision of the whole run.
             .on_click(() => this.goToNeed())
-            .child(badge(t, countBadge(need), colors.red, colors.on))
+            .child(badge(t, countBadge(need), colors.amber, colors.on))
             .child(div().child("Needs you")),
         ),
       )

@@ -207,6 +207,98 @@ pub const CHECK_OUTPUT_LINES: usize = 20;
 /// every command, so the tail is capped by characters as well as by lines.
 pub const CHECK_OUTPUT_TAIL_CHARS: usize = 2000;
 
+/// The most a proof image may weigh and still be handed in, in bytes.
+///
+/// A retina screenshot of a whole window is commonly 3 to 8 MB, so a limit of
+/// 2 MiB refused the very artifact a UI task owes its reviewer. The hand-in now
+/// refuses an image over this before the review copies it, with the reason; a
+/// proof that is not an image at all is refused too, because a packet cannot
+/// show a binary or a credential to a reader.
+pub const PROOF_MAX_BYTES: u64 = 24 * 1024 * 1024;
+
+/// The largest a downscaled copy of a proof image may weigh, in bytes.
+pub const PROOF_COPY_MAX_BYTES: u64 = 6 * 1024 * 1024;
+
+/// Whether `path` looks like something that holds a secret (see
+/// [`crate::scope::forbidden`] and the key files a whole-folder commit refuses).
+fn looks_secret(path: &str) -> bool {
+    // `.dagr/` and `.shprd/` are shprd's own state; `.env` is the one part of
+    // that list a proof must never be.
+    if path == ".dagr" || path.starts_with(".dagr/") {
+        return true;
+    }
+    if crate::scope::forbidden(path).is_some() && path != ".shprd/config.toml" {
+        let under_state = path == ".shprd" || path.starts_with(".shprd/");
+        if !under_state || path.rsplit('/').next() == Some(".env") {
+            return true;
+        }
+        if path
+            .rsplit('/')
+            .any(|part| part == ".env" || part.starts_with(".env."))
+        {
+            return path.split('/').any(|part| part.starts_with(".env"));
+        }
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "id_rsa" | ".netrc" | ".pgpass" | "credentials" | "credentials.json" | ".npmrc"
+    ) || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.contains("service-account")
+}
+
+/// The extensions a proof may carry: a picture, or text a reader can read.
+pub const PROOF_EXTENSIONS: [&str; 12] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "txt", "log", "md", "diff", "json",
+];
+
+/// Whether `path` names something a review packet can carry as proof.
+///
+/// A proof is what a person looks at to believe the work: an image, or a text
+/// file. Anything else — a database, a key, a `.env` — is refused by the
+/// hand-in, because copying it would send a secret to a reviewer.
+pub fn is_proof_file(path: &str) -> bool {
+    // `.shprd/proof/` is where proof belongs, so shprd's own state is not
+    // refused here; an environment file or a key is, wherever it sits.
+    if looks_secret(path) {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((_, ext)) => PROOF_EXTENSIONS.contains(&ext),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn a_proof_is_a_picture_or_a_text_file_and_never_a_credential() {
+        for path in [
+            ".shprd/proof/shot.png",
+            ".shprd/proof/tests.txt",
+            ".shprd/proof/diff.diff",
+            ".shprd/proof/trace.json",
+            ".shprd/proof/window.JPG",
+        ] {
+            assert!(is_proof_file(path), "{path}");
+        }
+        for path in [
+            ".shprd/proof/.env",
+            ".shprd/proof/key.pem",
+            ".shprd/proof/out.bin",
+            ".shprd/proof/deploy/service-account.json",
+            ".shprd/proof/no-extension",
+        ] {
+            assert!(!is_proof_file(path), "{path}");
+        }
+    }
+}
+
 /// The last few lines of `text`, capped for the log.
 ///
 /// At most [`CHECK_OUTPUT_LINES`] lines and [`CHECK_OUTPUT_TAIL_CHARS`]
@@ -236,7 +328,6 @@ pub fn output_tail(text: &str) -> String {
 /// of trusting the summary. A hand-in that names no check is refused, and so is
 /// one whose check did not pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CheckReport {
     /// Gate name, e.g. `format`, `lint`, `tests`.
     pub gate: String,
@@ -286,8 +377,12 @@ pub enum Severity {
 }
 
 /// One finding reported by a gate.
+///
+/// Unknown fields are ignored here, as on every type the log holds, so a field
+/// a newer build adds does not make the log unreadable to an older one. The
+/// reviewer's findings file is a file an agent writes and is parsed strictly
+/// ([`crate::review::parse_report`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Finding {
     /// How bad it is.
     pub severity: Severity,
@@ -305,7 +400,6 @@ pub struct Finding {
 /// without the machine that ran it: the command string, its exit code (`None`
 /// when a timeout killed it) and the tail of what it printed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GateStep {
     /// The command, as the config spelled it.
     pub command: String,
@@ -666,6 +760,26 @@ pub enum EventKind {
         /// instead". Empty for an ordinary review.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The commit the reviewer's diff ends at: the branch was resolved to
+        /// this commit once and the packet's diff was taken up to it, so a
+        /// landing can tell a review of this work from one of an older head.
+        /// Absent on requests recorded before it was kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+    },
+    /// The engine moved a passed task's reviewed commit to the branch's head
+    /// without a new review, because the only commits since the review were
+    /// merges of the integration branch that brought in no change of the
+    /// task's own (its diff against the integration tip is the same).
+    ReviewRepinned {
+        /// The task.
+        task: TaskId,
+        /// Attempt number.
+        attempt: u32,
+        /// The commit the review had seen.
+        from: String,
+        /// The commit the review now stands for.
+        head: String,
     },
     /// Review is off for this repository, so a hand-in that passed its own
     /// checks passes on them alone.
@@ -680,6 +794,11 @@ pub enum EventKind {
         task: TaskId,
         /// Attempt number.
         attempt: u32,
+        /// The settings that turned review off (for example
+        /// `tasks.review_rounds = 0` or `no reviewer configured`). Empty in a
+        /// line an older engine wrote.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        settings: String,
     },
     /// An agent was put on cooldown (rate limit, quota, auth).
     Dry {
@@ -751,6 +870,15 @@ pub enum EventKind {
         rule: String,
         /// Why it was overridden.
         reason: String,
+        /// The attempt whose failure the person was asked about, when the
+        /// override answers a card that names one (`review-out-<n>`): it then
+        /// accepts that attempt's failure and no later one's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        /// The failed gate the person was asked about, when known: the override
+        /// accepts that gate's failure and no other's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<String>,
     },
     /// A resource was created, archived or removed.
     Resource {
@@ -823,6 +951,15 @@ pub enum EventKind {
         url: String,
         /// The branch the pull request proposes to merge.
         head: String,
+    },
+    /// A task's pull request was closed on the forge without merging (its CI
+    /// failed, or it clashed with what landed), so the task has no open pull
+    /// request: the next landing opens a fresh one for the current head.
+    TaskPrClosed {
+        /// The task.
+        task: TaskId,
+        /// The forge's number for the closed pull request.
+        number: u64,
     },
     /// A human approved a task's pull request in shprd itself.
     ///
@@ -960,8 +1097,16 @@ pub enum EventKind {
         attempt: u32,
         /// The program handing the task over.
         from_agent: AgentId,
+        /// The model the program handing over ran, when known: with
+        /// `from_agent` it is the program line the task left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_model: Option<String>,
         /// The program taking it over.
         to_agent: AgentId,
+        /// The model of the line taking over, when it names one: the newcomer
+        /// starts with this model, never the outgoing program's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_model: Option<String>,
         /// The cut that ended the ladder.
         cut: String,
         /// What kind of provider trouble ended it.
@@ -1005,6 +1150,44 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         abandoned: Vec<TaskId>,
     },
+    /// An event whose kind this build does not know: a newer build wrote it.
+    ///
+    /// The log reader keeps such a line as this opaque event instead of failing
+    /// the whole read, and the fold skips it (the rules refuse it as a new
+    /// event), so rolling back after an update does not lock a person out of
+    /// their run. It is never deserialized from the log by serde and cannot be
+    /// serialized, so it is never written.
+    #[serde(skip)]
+    Unknown {
+        /// The `kind` the line carried.
+        name: String,
+    },
+}
+
+/// The event with sequence `seq` in a log read in order.
+///
+/// A log's `seq` is its 1-based position (the reader refuses a log where it is
+/// not), so this is an index, not a search; a slice that is not a whole log
+/// falls back to one.
+pub fn by_seq(events: &[Event], seq: u64) -> Option<&Event> {
+    let index = usize::try_from(seq).ok()?.checked_sub(1)?;
+    match events.get(index) {
+        Some(event) if event.seq == seq => Some(event),
+        _ => events.iter().find(|event| event.seq == seq),
+    }
+}
+
+/// Whether `name` is the `kind` of an event this build knows.
+///
+/// Asked of serde rather than a list, so it cannot drift from [`EventKind`]: a
+/// known kind with no fields fails for a missing field, an unknown one for its
+/// name.
+pub fn is_known_kind(name: &str) -> bool {
+    let probe = serde_json::json!({ "kind": name });
+    match serde_json::from_value::<EventKind>(probe) {
+        Ok(_) => true,
+        Err(err) => !err.to_string().starts_with("unknown variant"),
+    }
 }
 
 impl EventKind {
@@ -1031,10 +1214,12 @@ impl EventKind {
             | Self::TaskStopped { task, .. }
             | Self::TaskReopened { task, .. }
             | Self::ReviewRequested { task, .. }
+            | Self::ReviewRepinned { task, .. }
             | Self::ReviewSkipped { task, .. }
             | Self::HandedOff { task, .. }
             | Self::Override { task, .. }
             | Self::TaskPrOpened { task, .. }
+            | Self::TaskPrClosed { task, .. }
             | Self::TaskApproved { task, .. }
             | Self::TaskLanded { task, .. }
             | Self::Nudged { task, .. }
@@ -1234,9 +1419,16 @@ mod tests {
                 task: "M1.3".to_string(),
                 attempt: 1,
             },
+            EventKind::ReviewRepinned {
+                task: "M1.1".to_string(),
+                attempt: 1,
+                from: "abc1234".to_string(),
+                head: "def5678".to_string(),
+            },
             EventKind::ReviewSkipped {
                 task: "M1.1".to_string(),
                 attempt: 1,
+                settings: String::new(),
             },
             EventKind::ReviewRequested {
                 task: "M1.1".to_string(),
@@ -1244,6 +1436,7 @@ mod tests {
                 reviewer: "codex".to_string(),
                 degraded: true,
                 note: None,
+                head: None,
             },
             EventKind::Dry {
                 agent: "codex".to_string(),
@@ -1268,6 +1461,8 @@ mod tests {
                 task: "M1.1".to_string(),
                 rule: "no_main_push".to_string(),
                 reason: "release branch".to_string(),
+                attempt: None,
+                gate: None,
             },
             EventKind::Resource {
                 action: ResourceAction::Created,
@@ -1339,7 +1534,9 @@ mod tests {
                 task: "M1.1".to_string(),
                 attempt: 1,
                 from_agent: "claude".to_string(),
+                from_model: None,
                 to_agent: "codex".to_string(),
+                to_model: None,
                 cut: "cut-5".to_string(),
                 class: ProviderClass::RateLimit,
                 reason: "Rate limited, still after 5 tries".to_string(),
@@ -1365,7 +1562,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 32, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 33, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {
@@ -1524,9 +1721,45 @@ mod tests {
     }
 
     #[test]
-    fn finding_rejects_unknown_fields() {
+    fn a_log_type_reads_a_field_a_newer_build_added() {
         let text = "{\"severity\":\"minor\",\"title\":\"t\",\"location\":null,\
                     \"detail\":\"d\",\"extra\":1}";
-        assert!(serde_json::from_str::<Finding>(text).is_err());
+        assert!(serde_json::from_str::<Finding>(text).is_ok());
+        let step =
+            r#"{"command":"cargo test","exit_code":0,"duration_ms":1,"output_tail":"","new":true}"#;
+        assert!(serde_json::from_str::<GateStep>(step).is_ok());
+        let check = r#"{"gate":"tests","command":"cargo test","exit_code":0,"new":"x"}"#;
+        assert!(serde_json::from_str::<CheckReport>(check).is_ok());
+    }
+
+    #[test]
+    fn an_event_kind_is_known_or_not_by_its_name() {
+        assert!(is_known_kind("run_finished"));
+        assert!(is_known_kind("task_added"));
+        assert!(!is_known_kind("from_a_newer_build"));
+        assert!(!is_known_kind("unknown"), "the opaque kind is never read");
+    }
+
+    #[test]
+    fn the_opaque_kind_is_never_written() {
+        let event = Event {
+            seq: 1,
+            at_ms: 1,
+            actor: Actor::Engine,
+            kind: EventKind::Unknown {
+                name: "from_a_newer_build".to_string(),
+            },
+        };
+        assert!(serde_json::to_string(&event).is_err());
+    }
+
+    #[test]
+    fn an_event_is_found_by_its_seq() {
+        let log = [added(1, "T1"), added(2, "T2"), added(3, "T3")];
+        assert_eq!(by_seq(&log, 2).map(|event| event.seq), Some(2));
+        assert!(by_seq(&log, 0).is_none());
+        assert!(by_seq(&log, 4).is_none());
+        // A slice that does not start at seq 1 is searched.
+        assert_eq!(by_seq(&log[1..], 3).map(|event| event.seq), Some(3));
     }
 }

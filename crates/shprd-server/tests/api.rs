@@ -84,6 +84,11 @@ impl Fixture {
             .await
             .expect("the router answers");
         let status = response.status();
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let bytes = response
             .into_body()
             .collect()
@@ -95,7 +100,7 @@ impl Fixture {
         } else {
             Some(serde_json::from_slice(&bytes).expect("the body is JSON"))
         };
-        Reply { status, body }
+        Reply { status, body, etag }
     }
 
     /// Adds one task and returns the reply.
@@ -116,6 +121,7 @@ struct Call {
     token: Option<String>,
     write_header: bool,
     origin: Option<String>,
+    if_none_match: Option<String>,
     body: Option<Value>,
 }
 
@@ -127,6 +133,7 @@ impl Call {
             token: None,
             write_header: false,
             origin: None,
+            if_none_match: None,
             body: None,
         }
     }
@@ -138,6 +145,7 @@ impl Call {
             token: None,
             write_header: false,
             origin: None,
+            if_none_match: None,
             body: Some(body),
         }
     }
@@ -157,6 +165,11 @@ impl Call {
         self
     }
 
+    fn with_if_none_match(mut self, tag: &str) -> Self {
+        self.if_none_match = Some(tag.to_string());
+        self
+    }
+
     fn request(&self) -> Request<Body> {
         let mut builder = Request::builder()
             .method(self.method.clone())
@@ -167,6 +180,9 @@ impl Call {
         }
         if self.write_header {
             builder = builder.header("x-shprd", "1");
+        }
+        if let Some(tag) = &self.if_none_match {
+            builder = builder.header(header::IF_NONE_MATCH, tag);
         }
         if let Some(origin) = &self.origin {
             builder = builder.header(header::ORIGIN, origin);
@@ -186,6 +202,7 @@ impl Call {
 struct Reply {
     status: StatusCode,
     body: Option<Value>,
+    etag: Option<String>,
 }
 
 impl Reply {
@@ -284,6 +301,84 @@ async fn every_other_route_needs_the_token() {
         .send(Call::get("/api/state").with_token(&fixture.token))
         .await;
     assert_eq!(right.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_board_answers_a_conditional_read_with_not_modified() {
+    let fixture = Fixture::new();
+    let first = fixture
+        .send(Call::get("/api/state").with_token(&fixture.token))
+        .await;
+    assert_eq!(first.status, StatusCode::OK);
+    let tag = first.etag.clone().expect("the board carries a version");
+    // The body names the same version, for a client that cannot read headers (a
+    // Herdr mod's `fetch`), and it is still the board.
+    let body = first.body.clone().expect("a body");
+    assert_eq!(
+        body["version"].as_str(),
+        Some(tag.trim_matches('"')),
+        "the body's version is the ETag"
+    );
+    assert!(body["tasks"].is_array());
+    let typed: shprd_server::dto::SnapshotDto =
+        serde_json::from_value(body).expect("the board still reads as a snapshot");
+    assert_eq!(typed.version.as_deref(), Some(tag.trim_matches('"')));
+
+    // Nothing changed: no body.
+    let same = fixture
+        .send(
+            Call::get("/api/state")
+                .with_token(&fixture.token)
+                .with_if_none_match(&tag),
+        )
+        .await;
+    assert_eq!(same.status, StatusCode::NOT_MODIFIED);
+    assert!(same.body.is_none());
+    assert_eq!(same.etag.as_deref(), Some(tag.as_str()));
+
+    // The same version by `?since=` (the quotes are optional).
+    let since = fixture
+        .send(
+            Call::get(&format!("/api/state?since={}", tag.trim_matches('"')))
+                .with_token(&fixture.token),
+        )
+        .await;
+    assert_eq!(since.status, StatusCode::NOT_MODIFIED);
+
+    // A write moves the version and the board comes back whole.
+    assert_eq!(fixture.add_task("T9").await.status, StatusCode::OK);
+    let changed = fixture
+        .send(
+            Call::get("/api/state")
+                .with_token(&fixture.token)
+                .with_if_none_match(&tag),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK);
+    assert_ne!(changed.etag.as_deref(), Some(tag.as_str()));
+    assert!(changed.body.is_some());
+}
+
+#[tokio::test]
+async fn a_rebuilt_board_that_did_not_change_keeps_its_version() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.add_task("T9").await.status, StatusCode::OK);
+    let first = fixture
+        .send(Call::get("/api/state").with_token(&fixture.token))
+        .await;
+    let tag = first.etag.clone().expect("the board carries a version");
+    // Past the cache's lifetime the board is built again; nothing moved, so the
+    // version is the same and the caller still gets no body.
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let again = fixture
+        .send(
+            Call::get("/api/state")
+                .with_token(&fixture.token)
+                .with_if_none_match(&tag),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(again.etag.as_deref(), Some(tag.as_str()));
 }
 
 #[tokio::test]
@@ -1496,6 +1591,7 @@ fn put_review_requested(log: &mut EventLog, attempt: u32) -> u64 {
             reviewer: "codex".into(),
             degraded: false,
             note: None,
+            head: None,
         },
         &SystemClock,
     )
@@ -2205,5 +2301,149 @@ async fn an_answer_that_is_not_a_choice_is_refused_and_the_card_stays_open() {
             .iter()
             .any(|event| matches!(event.kind, EventKind::AskAnswered { .. })),
         "nothing was recorded"
+    );
+}
+
+/// `refused_hand_in_repo` plus an open question `q-1` (`yes`/`no`) whose
+/// answer `logged` is already in the log while no answer file is queued: the
+/// state a card's answer meets when the service's reconcile pass logged the
+/// same ask between the card claiming the answer file and committing its event.
+fn answer_logged_first_repo(logged: &str) -> TempDir {
+    let repo = refused_hand_in_repo();
+    let path = repo.path().join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&path).expect("open");
+    let options = vec![String::from("yes"), String::from("no")];
+    put(
+        &mut log,
+        Actor::Agent {
+            id: "claude".into(),
+        },
+        EventKind::AskRaised {
+            task: "T1".into(),
+            ask: "q-1".into(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: "keep it?".into(),
+            options: options.clone(),
+            created_at_ms: 3,
+            expires_at_ms: None,
+        },
+    );
+    shprd_core::ask::AskQueue::for_repo(repo.path())
+        .raise(
+            &shprd_core::ask::Ask::new(
+                "q-1",
+                "T1",
+                shprd_core::ask::AskKind::Question,
+                "keep it?",
+                3,
+            )
+            .with_options(options),
+        )
+        .expect("the ask file");
+    put(
+        &mut log,
+        Actor::Human,
+        EventKind::AskAnswered {
+            task: "T1".into(),
+            ask: "q-1".into(),
+            answer: logged.into(),
+        },
+    );
+    repo
+}
+
+/// Posts `answer` to `q-1` and returns the reply with the log's answers to it.
+async fn answer_after_reconcile(
+    logged: &str,
+    answer: &str,
+) -> (StatusCode, Option<Value>, Vec<String>, bool) {
+    let fixture = Fixture::prepared(
+        answer_logged_first_repo(logged),
+        tempfile::tempdir().expect("state"),
+    );
+    let reply = fixture
+        .send(
+            Call::post(
+                "/api/asks/answer",
+                json!({"task": "T1", "ask": "q-1", "answer": answer}),
+            )
+            .with_token(&fixture.token)
+            .with_write_header(),
+        )
+        .await;
+    let path = fixture.repo.path().join(".shprd").join("events.jsonl");
+    let answers = EventLog::read_all(&path)
+        .expect("read")
+        .events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::AskAnswered { ask, answer, .. } if ask == "q-1" => Some(answer),
+            _ => None,
+        })
+        .collect();
+    let file = shprd_core::ask::AskQueue::for_repo(fixture.repo.path())
+        .answer_of("T1", "q-1")
+        .expect("the queue reads")
+        .is_some();
+    (reply.status, reply.body, answers, file)
+}
+
+#[tokio::test]
+async fn an_answer_the_reconcile_pass_logged_first_is_accepted_not_refused() {
+    let (status, body, answers, file) = answer_after_reconcile("yes", "yes").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(answers, vec!["yes".to_string()], "logged once, as given");
+    assert!(file, "the answer file a waiting hook reads is kept");
+}
+
+#[tokio::test]
+async fn an_answer_that_differs_from_the_logged_one_is_still_refused() {
+    let (status, body, answers, file) = answer_after_reconcile("yes", "no").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+    assert!(
+        format!("{body:?}").contains("already answered"),
+        "says why: {body:?}"
+    );
+    assert_eq!(answers, vec!["yes".to_string()], "the log keeps the first");
+    assert!(!file, "the refused claim is undone");
+}
+
+#[tokio::test]
+async fn a_spent_card_answer_the_reconcile_pass_logged_first_still_writes_its_consequence() {
+    // Reconcile logs only the answer; the drop it means is still to write.
+    let repo = spent_review_repo();
+    let path = repo.path().join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&path).expect("open");
+    put(
+        &mut log,
+        Actor::Human,
+        EventKind::AskAnswered {
+            task: "T7".into(),
+            ask: "review-out-2".into(),
+            answer: "drop it".into(),
+        },
+    );
+    let fixture = Fixture::prepared(repo, tempfile::tempdir().expect("state"));
+    let reply = fixture
+        .send(
+            Call::post(
+                "/api/asks/answer",
+                json!({"task": "T7", "ask": "review-out-2", "answer": "drop it"}),
+            )
+            .with_token(&fixture.token)
+            .with_write_header(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let events = EventLog::read_all(&path).expect("read").events;
+    let answers = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::AskAnswered { .. }))
+        .count();
+    assert_eq!(answers, 1, "the answer is logged once");
+    let state = shprd_core::state::RunState::fold(&events).expect("folds");
+    assert_eq!(
+        state.tasks.get("T7").expect("T7").status,
+        shprd_core::state::TaskStatus::Dropped
     );
 }

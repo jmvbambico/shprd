@@ -45,7 +45,7 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 
 /** One space's chat. */
 export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator" }: ChatViewProps) {
-  const { loading, chat, failure, refusal, sending, send, retry } = useChat(client, space);
+  const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
   const [draft, setDraft] = useState("");
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
@@ -66,7 +66,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     if (el && pinned.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [rows.length, space]);
+  }, [rows.length, rows[rows.length - 1]?.key, space]);
 
   function toggle(key: string) {
     setOpened((now) => {
@@ -121,7 +121,13 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
             <p className="chat-empty-note">{emptyWords(space)}</p>
           </div>
         ) : (
-          rows.map((row) =>
+          <>
+            {chat.older !== null && chat.older !== "" ? (
+              <button type="button" className="chat-older" data-testid="chat-older" disabled={loadingOlder} onClick={() => void loadOlder()}>
+                {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
+              </button>
+            ) : null}
+          {rows.map((row) =>
             row.kind === "top" ? (
               <p key={row.key} className="chat-top">
                 {WORDS.top}
@@ -130,15 +136,27 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
               <AskCard key={row.key} client={client} card={row.card} onAnswered={async () => void (await onAnswered?.())} />
             ) : (
               <Bubble
-                key={row.key + String(row.message.at_ms)}
+                key={row.key}
                 message={row.message}
                 open={opened.has(row.key)}
                 onToggle={() => toggle(row.key)}
               />
             ),
-          )
+          )}
+          </>
         )}
       </div>
+
+      {chat.question !== null ? (
+        <div className="chat-said" role="status" data-kind="note" data-testid="chat-question">
+          <strong>The agent is waiting on a question in its terminal: </strong>
+          {chat.question.header !== "" ? `${chat.question.header} — ` : ""}
+          {chat.question.question}
+          {chat.question.options.length > 0
+            ? ` (${chat.question.options.map((option) => option.label).join(" / ")})`
+            : ""}
+        </div>
+      ) : null}
 
       {said !== null ? (
         <p className="chat-said" role="status" data-kind={refusal !== null || failure !== null ? "problem" : "note"}>

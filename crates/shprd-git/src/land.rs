@@ -486,9 +486,27 @@ enum Reached {
     NothingToMerge,
 }
 
+/// Whether the log says the task's branch has work of its own, as
+/// [`Landing::has_work`] says it.
+///
+/// A reported commit is the worker's own word, and a merged pull request is the
+/// forge's. A pull request that was only opened proves someone tried: a redo
+/// whose new attempt has no commit and whose earlier pull request was closed
+/// unmerged has nothing in `base`, so reading it as work recorded such a task as
+/// "its work is in" (`AlreadyMerged`) instead of `NothingToMerge`.
+pub fn has_work(task: &shprd_core::state::Task) -> bool {
+    let reported = task.latest_attempt().is_some_and(|attempt| {
+        attempt
+            .report
+            .as_ref()
+            .and_then(|report| report.commit.as_ref())
+            .is_some()
+    });
+    reported || task.pr.as_ref().is_some_and(|pr| pr.merged)
+}
+
 /// Lands one task: pushes its branch, opens or refreshes its pull request, and
 /// merges it as `policy` says.
-///
 /// `approved` says whether a human recorded an approval for the branch's
 /// current tip: only the `ask` policy reads it, and only for that exact commit.
 ///
@@ -518,7 +536,11 @@ pub fn land(
         // the forge) already merged this very commit: adopt it, open nothing.
         return Ok(Landed::AlreadyMerged { pr: Some(pr), head });
     }
-    push(git, landing.branch)?;
+    if push(git, landing.branch)? {
+        // The branch moved: what the forge remembered about its pull request
+        // (a status at the old tip) is stale and would read as `HeadMoved`.
+        forge.invalidate(landing.branch);
+    }
     let pr = open_or_refresh(forge, landing)?;
     let status = forge.status(pr.number)?;
     if status.merged {
@@ -641,7 +663,8 @@ fn trial_conflicts(git: &Git, base: &str, head: &str) -> Option<Vec<String>> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null());
-    let output = shprd_core::spawn::output(&mut command).ok()?;
+    let output =
+        shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT).ok()?;
     if output.status.code() != Some(1) {
         return None;
     }
@@ -741,6 +764,18 @@ fn push_integration(git: &Git, branch: &str) {
     let _ = git.run(&["push", &remote, &format!("HEAD:refs/heads/{branch}")]);
 }
 
+/// The commit `branch` is at in the worktree at `dir`, whatever that worktree
+/// has checked out.
+///
+/// A landing reads the tip of the branch it pushes, not the worktree's `HEAD`:
+/// shprd's own commands detach an integration worktree between lands, and a
+/// person may leave a task's worktree on another branch. Reading `HEAD` there
+/// compared one commit with another and failed every landing with
+/// `HeadMoved`, blaming the person for it.
+pub fn tip_of_branch(dir: &Path, branch: &str) -> Result<String, GitError> {
+    Git::new(dir).rev_parse_branch(branch)
+}
+
 /// Whether the repository has a remote at a GitHub host, or at a host `gh` is
 /// signed in for, where a landing must go through the forge whether or not
 /// `gh` answers right now.
@@ -749,7 +784,30 @@ fn push_integration(git: &Git, branch: &str) {
 /// in a local worktree, which moves the local integration ref apart from the
 /// remote's.
 pub fn forge_expected(git: &Git) -> bool {
-    forge_expected_with(git, |host| gh_authed(git.dir(), host))
+    /// How long an answer for one repository holds: a remote or a sign-in does
+    /// not change within a pass, and a pass asks this several times.
+    const TTL: std::time::Duration = std::time::Duration::from_secs(20);
+    type Memo = std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Instant, bool)>>;
+    static MEMO: Memo = std::sync::Mutex::new(Vec::new());
+    let key = git.dir().to_path_buf();
+    let fresh = |memo: &Memo| {
+        let memo = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.iter()
+            .find(|(dir, at, _)| *dir == key && at.elapsed() < TTL)
+            .map(|(_, _, answer)| *answer)
+    };
+    if let Some(answer) = fresh(&MEMO) {
+        return answer;
+    }
+    let answer = forge_expected_with(git, |host| gh_authed(git.dir(), host));
+    let mut memo = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    memo.retain(|(dir, at, _)| *dir != key && at.elapsed() < TTL);
+    memo.push((key, std::time::Instant::now(), answer));
+    answer
 }
 
 /// [`forge_expected`] with the forge-client check given: a GitHub remote always
@@ -780,16 +838,24 @@ pub fn forge_expected_with(git: &Git, authed: impl Fn(&str) -> bool) -> bool {
 /// `gh auth status` answers from the local configuration, so it makes no
 /// network call; anything it cannot answer counts as "no forge".
 pub fn gh_authed(dir: &Path, host: &str) -> bool {
-    std::process::Command::new("gh")
+    let mut command = std::process::Command::new("gh");
+    command
         .args(["auth", "status", "--hostname", host])
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .env("LC_ALL", "C");
+    shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Whether a landing in `git`'s repository goes to the run's integration branch
+/// locally rather than through a forge's pull request.
+///
+/// It does when no remote is at GitHub or at a host `gh` is signed in for
+/// ([`forge_expected`], [`uses_forge`]). The service's land step and the board
+/// both ask this, so they judge a task by the same branch.
+pub fn lands_locally(git: &Git) -> bool {
+    !(forge_expected(git) || uses_forge(git, |host| gh_authed(git.dir(), host)))
 }
 
 /// Whether landing in `git`'s repository goes through a forge's pull request.
@@ -826,8 +892,8 @@ fn merge_local(
     } else {
         git.run(&["merge", "--no-ff", "--no-edit", "-m", &message, head])
     };
-    if result.is_err() {
-        return Err(undo_failed_merge(git, base, head));
+    if let Err(cause) = result {
+        return Err(undo_failed_merge(git, base, head, cause));
     }
     Ok(git.head_sha()?)
 }
@@ -838,7 +904,7 @@ fn merge_local(
 /// The worktree is put back on `base` and the result is verified rather than
 /// assumed, so a caller that sees [`LandError::Conflict`] can trust the
 /// integration branch is where it was.
-fn undo_failed_merge(git: &Git, base: &str, commit: &str) -> LandError {
+fn undo_failed_merge(git: &Git, base: &str, commit: &str, cause: GitError) -> LandError {
     let files = match git.run(&["diff", "--name-only", "-z", "--diff-filter=U"]) {
         Ok(raw) => split_nul(&raw),
         Err(_) => Vec::new(),
@@ -847,6 +913,13 @@ fn undo_failed_merge(git: &Git, base: &str, commit: &str) -> LandError {
     // is authoritative, and both are needed because a merge that failed before
     // starting leaves no state to abort.
     let _ = git.run(&["merge", "--abort"]);
+    // A branch that moved since `base` was read was moved by someone else's
+    // merge; resetting it to `base` would rewind that work off the branch.
+    if git.head_sha().is_ok_and(|head| head != base) {
+        return LandError::NotRestored {
+            expected: base.to_string(),
+        };
+    }
     let restored = git.run(&["reset", "--hard", base]).is_ok()
         && git.head_sha().ok().as_deref() == Some(base)
         && git.is_clean().unwrap_or(false);
@@ -854,6 +927,12 @@ fn undo_failed_merge(git: &Git, base: &str, commit: &str) -> LandError {
         return LandError::NotRestored {
             expected: base.to_string(),
         };
+    }
+    if files.is_empty() {
+        // No unmerged path: the merge never started (no identity, a refusing
+        // hook, a stale lock, a full disk), so the command's own failure is
+        // the reason and calling it a conflict would hide it.
+        return LandError::Git(cause);
     }
     LandError::Conflict {
         commit: commit.to_string(),
@@ -968,20 +1047,18 @@ fn base_revision(git: &Git, base: &str) -> String {
 /// the remote's own hooks. The push itself may rewrite a branch whose attempt
 /// was replaced, so it is a lease: another writer's commits are never
 /// overwritten silently.
-fn push(git: &Git, branch: &str) -> Result<(), GitError> {
+fn push(git: &Git, branch: &str) -> Result<bool, GitError> {
     let head = git.head_sha()?;
     let remote = remote_of(git).unwrap_or_else(|| DEFAULT_REMOTE.to_string());
+    // The tracking ref our own last push (or fetch) left: no network round
+    // trip. A branch moved by another writer is caught by the lease below
+    // whenever the tip differs.
     let there = git
-        .run(&["ls-remote", &remote, &format!("refs/heads/{branch}")])
-        .ok()
-        .and_then(|out| {
-            out.split_whitespace()
-                .next()
-                .map(|sha| sha == head.as_str())
-        })
+        .rev_parse(&format!("refs/remotes/{remote}/{branch}"))
+        .map(|sha| sha == head)
         .unwrap_or(false);
     if there {
-        return Ok(());
+        return Ok(false);
     }
     git.run(&[
         "push",
@@ -990,7 +1067,7 @@ fn push(git: &Git, branch: &str) -> Result<(), GitError> {
         &remote,
         branch,
     ])
-    .map(|_| ())
+    .map(|_| true)
 }
 
 /// The task's open pull request, with its body refreshed, or a new one.
@@ -1319,6 +1396,21 @@ mod tests {
             &["rev-parse", "refs/remotes/origin/shprd/r1/T1"],
         );
         assert_eq!(pushed, fixture.head);
+    }
+
+    #[test]
+    fn a_branch_advanced_on_an_existing_remote_branch_drops_the_cached_status() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = fixture.forge(Some(true));
+        let _ = land_with(&fixture, &forge, MergePolicy::Ask, false);
+        let first = forge.invalidated().len();
+        // The remote branch now exists; the worker pushes a newer tip.
+        fixture.git_in(
+            &fixture.worktree.clone(),
+            &["commit", "--allow-empty", "-m", "more"],
+        );
+        let _ = land_with(&fixture, &forge, MergePolicy::Ask, false);
+        assert!(forge.invalidated().len() > first);
     }
 
     #[test]
