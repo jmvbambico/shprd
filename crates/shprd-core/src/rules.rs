@@ -945,9 +945,17 @@ fn check_with(
             check_verdict(provenance, state, actor, task, *attempt, gate, source)
         }
         EventKind::ReviewRequested { task, attempt, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a review request")?;
+            }
             check_review_requested(state, task, *attempt, provenance)
         }
         EventKind::ReviewRepinned { task, attempt, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a review re-pin")?;
+            }
             check_review_repinned(state, task, *attempt, provenance)
         }
         EventKind::Integrated { task, .. } => check_integrated(state, task, provenance),
@@ -1077,7 +1085,12 @@ fn check_with(
         }
         // Closing is a fact the forge already holds: it is recorded even for a
         // task a person has since dropped.
-        EventKind::TaskPrClosed { .. } => Ok(()),
+        EventKind::TaskPrClosed { .. } => {
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a task's pull request closing")?;
+            }
+            Ok(())
+        }
         EventKind::TaskApproved {
             task,
             number,
@@ -5582,6 +5595,49 @@ mod tests {
         assert!(attempt.gates.iter().all(|gate| gate.gate != REVIEW_GATE));
         log.push(passed_review(10, "a", 1, 9));
         assert_eq!(status(&folded(&log), "a"), TaskStatus::Passed);
+    }
+
+    /// SHP-133 (NC11): an agent cannot record a re-pin, a review request or a
+    /// pull request closing; the engine can.
+    #[test]
+    fn an_agent_cannot_record_a_repin_a_review_request_or_a_pr_closing() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        let agent = Actor::Agent {
+            id: "w".to_string(),
+        };
+        let kinds = [
+            EventKind::ReviewRepinned {
+                task: "a".to_string(),
+                attempt: 1,
+                from: "old".to_string(),
+                head: "mine".to_string(),
+            },
+            EventKind::TaskPrClosed {
+                task: "a".to_string(),
+                number: 3,
+            },
+        ];
+        for kind in &kinds {
+            assert!(
+                state.check_as(&agent, kind, 9_000).is_err(),
+                "an agent was allowed {kind:?}"
+            );
+            assert!(
+                state.check_as(&Actor::Engine, kind, 9_000).is_ok(),
+                "the engine was refused {kind:?}"
+            );
+            assert!(
+                state.check_as(&Actor::Human, kind, 9_000).is_ok(),
+                "a person was refused {kind:?}"
+            );
+        }
+        let request = review_requested(9, "a", 1, "codex/m1", false).kind;
+        let reported = folded(&reviewable());
+        assert!(reported.check_as(&agent, &request, 9_000).is_err());
+        assert!(reported.check_as(&Actor::Engine, &request, 9_000).is_ok());
+        assert!(reported.check_as(&Actor::Human, &request, 9_000).is_ok());
     }
 
     /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed
