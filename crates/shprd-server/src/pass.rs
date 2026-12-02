@@ -264,7 +264,13 @@ impl Failures {
     /// starts again at one: the error is what the card would name, so a new
     /// error is a new problem.
     pub fn next(previous: Option<&Self>, report: &TickReport, repo: &Path) -> Self {
-        Self::next_at(previous, report, repo, 0, &std::collections::BTreeSet::new())
+        Self::next_at(
+            previous,
+            report,
+            repo,
+            0,
+            &std::collections::BTreeSet::new(),
+        )
     }
 
     /// Like [`Failures::next`], at `now_ms`: a failing step in [`BACKOFF_STEPS`]
@@ -466,6 +472,40 @@ mod tests {
             news: Vec::new(),
             interval_secs: None,
         }
+    }
+
+    #[test]
+    fn a_landing_that_fails_the_same_way_backs_off_and_a_held_pass_keeps_the_run() {
+        use std::collections::BTreeSet;
+        let repo = std::path::Path::new("/repo");
+        assert_eq!(super::backoff_ms(1), 0);
+        assert_eq!(super::backoff_ms(2), 30_000);
+        assert_eq!(super::backoff_ms(3), 60_000);
+        assert_eq!(super::backoff_ms(30), super::BACKOFF_CAP_MS);
+        let report = one_failure("C2", "land", "the forge refused");
+        let none = BTreeSet::new();
+        let first = Failures::next_at(None, &report, repo, 1_000, &none);
+        assert!(
+            first.held("C2", "land", 1_001).is_none(),
+            "the first retry is at once"
+        );
+        let second = Failures::next_at(Some(&first), &report, repo, 2_000, &none);
+        assert_eq!(second.runs[0].passes, 2);
+        assert!(
+            second.held("C2", "land", 3_000).is_some(),
+            "the second waits"
+        );
+        assert!(
+            second.held("C2", "land", 40_000).is_none(),
+            "and then runs again"
+        );
+        // A pass that held the step reports it failed again but changes nothing.
+        let held: BTreeSet<_> = [(String::from("C2"), String::from("land"))].into();
+        let third = Failures::next_at(Some(&second), &report, repo, 3_000, &held);
+        assert_eq!(third, second);
+        // Another step does not back off.
+        let start = Failures::next_at(None, &one_failure("C2", "start", "x"), repo, 1_000, &none);
+        assert_eq!(start.runs[0].retry_after_ms, 0);
     }
 
     #[test]

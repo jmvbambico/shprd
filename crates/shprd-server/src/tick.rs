@@ -693,9 +693,11 @@ impl Worker {
                 .and_then(|failures| failures.held(step.task(), step.action(), now_ms));
             if let Some(run) = hold {
                 held.insert((run.task.clone(), run.step.clone()));
-                report
-                    .steps
-                    .push(StepReport::err(step.action(), step.task(), run.error.clone()));
+                report.steps.push(StepReport::err(
+                    step.action(),
+                    step.task(),
+                    run.error.clone(),
+                ));
                 continue;
             }
             let result = self.run_step(&config, &state, &step, &quiet);
@@ -2423,7 +2425,10 @@ impl Worker {
         // The choices are a card the person answers through the API, which is
         // what makes the escalation something a board can act on rather than
         // read. It is raised once, by the id that names the attempt.
-        if !state.asks.contains_key(&(task.to_string(), ask.to_string())) {
+        if !state
+            .asks
+            .contains_key(&(task.to_string(), ask.to_string()))
+        {
             let seq = self.raise_rounds_card(found, ask, body)?;
             if seq.is_some() {
                 last = seq;
@@ -2462,12 +2467,7 @@ impl Worker {
     /// what the fold, `/api/asks` and the derived status read. The card never
     /// expires, because the decision is the person's to make when they get to
     /// it, and its id names the failed attempt so one failure has one card.
-    fn raise_rounds_card(
-        &self,
-        task: &Task,
-        id: &str,
-        text: &str,
-    ) -> Result<Option<u64>, String> {
+    fn raise_rounds_card(&self, task: &Task, id: &str, text: &str) -> Result<Option<u64>, String> {
         self.raise_card(&task.id, id, text, shprd_core::gate::spent_options(task))
     }
 

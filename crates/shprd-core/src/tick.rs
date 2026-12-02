@@ -3112,6 +3112,62 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_failure_after_a_rounds_card_gets_its_own_card() {
+        // NC3: attempt 2 already has its `review-out-2` card; its landing then
+        // fails with the landing rounds spent. The card of the landing is a
+        // separate one, planned with its own ask, never swallowed by the review's.
+        let mut log = ready_log("A");
+        log.push(landing_failed(7, "A", 1, "ci"));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        log.push(ev(
+            10,
+            EventKind::AskRaised {
+                task: String::from("A"),
+                ask: gate::rounds_spent_ask(2),
+                ask_kind: crate::ask::AskKind::Question,
+                text: String::from("out of rounds"),
+                options: Vec::new(),
+                created_at_ms: 10_000,
+                expires_at_ms: None,
+            },
+        ));
+        log.push(landing_failed(11, "A", 2, "ci"));
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        let [Step::Escalate { ask, body, .. }] = steps.as_slice() else {
+            panic!("the landing is put in front of a person: {steps:?}");
+        };
+        assert_eq!(ask, &gate::landing_spent_ask(2, 2));
+        assert!(body.contains("its landing of"), "{body}");
+        assert_eq!(gate::card_attempt("A", body), Some(2));
+    }
+
+    #[test]
+    fn a_clash_card_does_not_offer_taking_it_as_it_is() {
+        let mut log = ready_log("A");
+        log.push(landing_failed(7, "A", 1, "ci"));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        log.push(landing_failed(10, "A", 2, "integrate"));
+        let state = folded(&log);
+        let task = &state.tasks["A"];
+        assert_eq!(
+            gate::spent_options(task),
+            vec!["retry with another round", "drop it"]
+        );
+        assert!(
+            gate::rounds_spent_followup(task, "review-out-2-landing-2", "take it as it is")
+                .is_none()
+        );
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        let [Step::Escalate { body, .. }] = steps.as_slice() else {
+            panic!("{steps:?}");
+        };
+        assert!(!body.contains("take it as it is"), "{body}");
+    }
+
+    #[test]
     fn a_clash_is_redone_even_while_the_finished_worker_is_still_listed_live() {
         // The live bug: a hand-in clashed before its review, and the worker that
         // handed in sat idle in its pane, so it stayed in the live set. The redo

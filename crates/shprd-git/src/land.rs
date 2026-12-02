@@ -1499,6 +1499,26 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_red_check_merges_under_checks() {
+        // NC4: a person took the red check as it is, so it decides the landing.
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = fixture.forge(Some(false));
+        let mut landing = fixture.landing("shprd/r1/T1");
+        landing.checks_accepted = true;
+        let landed = match land(
+            &forge,
+            &fixture.runner(),
+            &landing,
+            MergePolicy::Checks,
+            false,
+        ) {
+            Ok(landed) => landed,
+            Err(err) => panic!("an accepted red check must merge: {err}"),
+        };
+        assert!(matches!(landed, Landed::Merged { .. }), "{landed:?}");
+    }
+
+    #[test]
     fn failing_checks_refuse_the_landing() {
         let fixture = Fixture::new("shprd/r1/T1");
         let forge = fixture.forge(Some(false));

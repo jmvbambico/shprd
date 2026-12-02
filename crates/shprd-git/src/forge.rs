@@ -1530,6 +1530,34 @@ mod tests {
     }
 
     #[test]
+    fn a_check_with_two_failed_runs_is_named_once_and_stale_is_pending() {
+        let row = |name: &str, conclusion: &str, at: &str| {
+            serde_json::json!({
+                "workflowName": "ci", "name": name, "status": "COMPLETED",
+                "conclusion": conclusion, "completedAt": at,
+            })
+        };
+        // Two runs of the same check: only the newest counts, and the name is
+        // listed once; the verdict and the names come from the same rows.
+        let (verdict, names) = GhForge::rollup_summary(&[
+            row("lint", "FAILURE", "2099-01-01T00:00:00Z"),
+            row("lint", "FAILURE", "2099-01-01T00:05:00Z"),
+            row("test", "SUCCESS", "2099-01-01T00:01:00Z"),
+        ]);
+        assert_eq!(verdict, Some(false));
+        assert_eq!(names, vec!["lint".to_string()]);
+        // A newer pass clears the older failure.
+        let (verdict, names) = GhForge::rollup_summary(&[
+            row("lint", "FAILURE", "2099-01-01T00:00:00Z"),
+            row("lint", "SUCCESS", "2099-01-01T00:05:00Z"),
+        ]);
+        assert_eq!((verdict, names), (Some(true), Vec::new()));
+        // A stale run is no result: it is pending, as `gh` reads it.
+        let (verdict, _) = GhForge::rollup_summary(&[row("lint", "STALE", "2099-01-01T00:00:00Z")]);
+        assert_eq!(verdict, None);
+    }
+
+    #[test]
     fn pending_checks_are_no_verdict_and_failed_checks_are_a_failure() {
         let pending = Script::new("8");
         assert_eq!(status_of(&pending).checks_passed, None, "exit 8 is pending");

@@ -1093,6 +1093,12 @@ fn check_with(
                     .tasks
                     .get(task)
                     .is_some_and(|entry| entry.pr.as_ref().is_some_and(|pr| pr.merged))
+                    // A local landing, or an adoption with no pull request
+                    // number, leaves the task `Integrated` and nothing else.
+                    || state
+                        .tasks
+                        .get(task)
+                        .is_some_and(|entry| entry.status == TaskStatus::Integrated)
                     || state
                         .tasks
                         .get(task)
@@ -5321,6 +5327,66 @@ mod tests {
             ready_to_land(task),
             Err(RuleError::NotPassed { .. })
         ));
+    }
+
+    #[test]
+    fn a_clash_cannot_be_taken_as_it_is() {
+        // NC2: an override after a failed `integrate` gate accepts nothing, so
+        // the landing never opens and closes a pull request for it.
+        let mut log = reviewable();
+        log.push(ev(
+            6,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: LANDING_CONFLICT_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        log.push(by(
+            7,
+            Actor::Human,
+            EventKind::Override {
+                task: "a".to_string(),
+                rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "take it".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        ));
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert!(!accepted_after_failure(task));
+        assert!(!accepted_failed_ci(task));
+    }
+
+    #[test]
+    fn an_accepted_ci_failure_is_recognised() {
+        let mut log = reviewable();
+        log.push(ev(
+            6,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: CI_FAILED_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        log.push(by(
+            7,
+            Actor::Human,
+            EventKind::Override {
+                task: "a".to_string(),
+                rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "flaky".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        ));
+        let state = folded(&log);
+        assert!(accepted_failed_ci(state.tasks.get("a").expect("task a")));
     }
 
     #[test]
