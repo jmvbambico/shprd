@@ -158,6 +158,28 @@ pub fn provenance(task: &Task, attempt: u32, bytes: &[u8]) -> Option<ReviewSourc
 pub const ROUNDS_SPENT_OPTIONS: [&str; 3] =
     ["retry with another round", "take it as it is", "drop it"];
 
+/// The choices a spent landing allowance offers when the newest failure is a
+/// clash with work that landed after the task: a clash cannot be taken as it
+/// is, because the branch does not merge.
+pub const CLASH_SPENT_OPTIONS: [&str; 2] = ["retry with another round", "drop it"];
+
+/// Whether the newest failed gate of `task`'s newest attempt is a clash.
+pub fn newest_failure_is_clash(task: &Task) -> bool {
+    task.latest_attempt()
+        .and_then(|attempt| attempt.gates.iter().rev().find(|gate| !gate.passed))
+        .is_some_and(|gate| gate.gate == crate::rules::LANDING_CONFLICT_GATE)
+}
+
+/// The choices the card of `task`'s spent allowance offers.
+pub fn spent_options(task: &Task) -> Vec<String> {
+    let all: &[&str] = if newest_failure_is_clash(task) {
+        &CLASH_SPENT_OPTIONS
+    } else {
+        &ROUNDS_SPENT_OPTIONS
+    };
+    all.iter().map(|choice| (*choice).to_string()).collect()
+}
+
 /// What every ask id of a dropped-dependency card begins with.
 pub const DEP_DROPPED_ASK_PREFIX: &str = "dep-dropped-";
 
@@ -206,6 +228,43 @@ pub fn rounds_spent_ask(attempt: u32) -> String {
     format!("{ROUNDS_SPENT_ASK_PREFIX}{attempt}")
 }
 
+/// The id of the ask that offers a spent landing allowance's choices.
+///
+/// It begins with the review card's prefix, so every reader of that card's
+/// choices reads this one too, but it is its own id: an attempt that already
+/// has a `review-out-<n>` card (the person took the failed review as it is)
+/// and then fails to land still gets a card for the landing. `rounds` is the
+/// count of failed landings, so a later failure is a new card.
+pub fn landing_spent_ask(attempt: u32, rounds: u32) -> String {
+    format!("{ROUNDS_SPENT_ASK_PREFIX}{attempt}-landing-{rounds}")
+}
+
+/// The words every escalation about a landing that spent its rounds begins with.
+///
+/// Its own marker, so the card of a review that failed on the same attempt is
+/// not mistaken for it.
+pub fn landing_spent_prefix(task: &str, attempt: u32, rounds: u32) -> String {
+    format!(
+        "{task}: its landing of {} failed {rounds} time(s) and no round is left",
+        crate::event::attempt_label(task, attempt)
+    )
+}
+
+/// The card a landing that spent its rounds puts in front of a person.
+pub fn landing_spent_body(task: &Task, attempt: u32, rounds: u32) -> String {
+    let found = findings_line(task);
+    let choices = if newest_failure_is_clash(task) {
+        "retry with another round, or drop it"
+    } else {
+        "retry with another round, take it as it is, or drop it"
+    };
+    format!(
+        "{}: {found}; answer the card `{}`: {choices}",
+        landing_spent_prefix(&task.id, attempt, rounds),
+        landing_spent_ask(attempt, rounds),
+    )
+}
+
 /// The words every escalation about a review that spent its rounds begins with.
 ///
 /// It is the marker that makes one card one card: the verdict step, the planner
@@ -237,7 +296,8 @@ pub fn card_attempt(task: &str, body: &str) -> Option<u32> {
     if !body.starts_with(task) {
         return None;
     }
-    named(&format!("{task}: its review of "), "failed ")
+    named(&format!("{task}: its landing of "), "failed ")
+        .or_else(|| named(&format!("{task}: its review of "), "failed "))
         .or_else(|| named(&format!("{task}: its review of attempt "), "failed "))
         .or_else(|| named(&format!("{task}: sending "), "back did not start: "))
         .or_else(|| named(&format!("{task}: sending attempt "), "back did not start: "))
@@ -466,10 +526,16 @@ pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<Eve
     let choice = answer.trim();
     let lower = choice.to_ascii_lowercase();
     if lower.starts_with("take") && !stuck {
+        // A clash cannot be taken as it is: the card does not offer it, and a
+        // typed answer decides nothing (the branch would still not merge).
+        if newest_failure_is_clash(task) {
+            return None;
+        }
         // The card names the attempt it was raised for: the answer accepts that
         // attempt's failed gate, and no later attempt's.
         let attempt = ask
             .strip_prefix(ROUNDS_SPENT_ASK_PREFIX)
+            .map(|rest| rest.split('-').next().unwrap_or(rest))
             .and_then(|n| n.parse::<u32>().ok());
         let gate = attempt.and_then(|n| {
             task.attempts
