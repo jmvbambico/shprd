@@ -467,8 +467,12 @@ pub(crate) fn truncate(text: &str) -> String {
 ///
 /// `None` when the record cannot be found or its format has no text to read
 /// (the SQLite readers keep no message text in the row this module reads).
-pub fn chat_tail(program: &str, home: &Path, cwd: &Path) -> Option<String> {
-    let record = locate::newest_record(program, home, cwd)?;
+pub fn chat_tail(
+    program: &str,
+    at: &(impl locate::Where + ?Sized),
+    cwd: &Path,
+) -> Option<String> {
+    let record = locate::newest_record(program, at, cwd)?;
     let mut said: Vec<(bool, String)> = Vec::new();
     match program {
         "claude" | "codex" | "pi" => {

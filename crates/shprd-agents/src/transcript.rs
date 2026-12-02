@@ -2179,6 +2179,12 @@ pub struct Roots {
     pub home: PathBuf,
     /// The data home it wrote under, which `{data_home}` names.
     pub data_home: PathBuf,
+    /// Claude's `CLAUDE_CONFIG_DIR`, when the CLI ran with one: where its
+    /// `projects/` folder lives instead of `<home>/.claude`.
+    pub claude_config: Option<PathBuf>,
+    /// Codex's `CODEX_HOME`, when the CLI ran with one: where its `sessions/`
+    /// folder lives instead of `<home>/.codex`.
+    pub codex_home: Option<PathBuf>,
 }
 
 impl Roots {
@@ -2191,7 +2197,38 @@ impl Roots {
                 Some(dir) => dir.to_path_buf(),
                 None => home.join(".local").join("share"),
             },
+            claude_config: None,
+            codex_home: None,
         }
+    }
+
+    /// These roots with Claude's and Codex's own directory variables read off
+    /// `base`, an environment map (empty values are unset).
+    pub fn with_cli_dirs(mut self, base: &std::collections::BTreeMap<String, String>) -> Roots {
+        let read = |name: &str| {
+            base.get(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        self.claude_config = read("CLAUDE_CONFIG_DIR");
+        self.codex_home = read("CODEX_HOME");
+        self
+    }
+
+    /// Where Claude keeps its `projects/` folder's parent: `CLAUDE_CONFIG_DIR`,
+    /// else `<home>/.claude`.
+    pub fn claude_dir(&self) -> PathBuf {
+        self.claude_config
+            .clone()
+            .unwrap_or_else(|| self.home.join(".claude"))
+    }
+
+    /// Where Codex keeps its `sessions/` folder's parent: `CODEX_HOME`, else
+    /// `<home>/.codex`.
+    pub fn codex_dir(&self) -> PathBuf {
+        self.codex_home
+            .clone()
+            .unwrap_or_else(|| self.home.join(".codex"))
     }
 
     /// The roots for a machine with no `$XDG_DATA_HOME` of its own.
@@ -2218,13 +2255,15 @@ impl Roots {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
         match home {
-            Some(home) => Roots::new(&home, data_home.as_deref()),
+            Some(home) => Roots::new(&home, data_home.as_deref()).with_cli_dirs(base),
             // No `HOME` in the base environment at all is a launch nothing can
             // read a record from; `""` makes every lookup miss rather than
             // reaching some other directory.
             None => Roots {
                 home: PathBuf::new(),
                 data_home: data_home.unwrap_or_default(),
+                claude_config: None,
+                codex_home: None,
             },
         }
     }
