@@ -77,8 +77,10 @@ export function useChat(client: ApiClient, space: string): ChatState {
     try {
       for (let page = 0; page < PAGES; page += 1) {
         const answer = await client.chat(asked, held.current.cursor);
-        // The person moved to another space while this was in flight.
-        if (asked !== current.current) {
+        // The person moved to another space while this was in flight, or away and
+        // back (A to B to A): the generation tells a read of the first A from the
+        // fresh chat's (D42).
+        if (asked !== current.current || mine !== generation.current) {
           return;
         }
         held.current = fold(held.current, answer);
@@ -89,14 +91,14 @@ export function useChat(client: ApiClient, space: string): ChatState {
       }
       setFailure(null);
     } catch (err) {
-      if (asked === current.current) {
+      if (asked === current.current && mine === generation.current) {
         setFailure(wording(err));
       }
     } finally {
       if (busy.current === mine) {
         busy.current = -1;
       }
-      if (asked === current.current) {
+      if (asked === current.current && mine === generation.current) {
         setLoading(false);
       }
     }
@@ -181,7 +183,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
         setFailure(null);
       }
     } catch (err) {
-      if (asked === current.current) {
+      if (asked === current.current && mine === generation.current) {
         setFailure(wording(err));
       }
     } finally {

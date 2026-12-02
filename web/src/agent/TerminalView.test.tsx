@@ -96,12 +96,12 @@ describe("TerminalView", () => {
     expect(screen.getByText(STATUS_WORDS.reconnecting)).toBeDefined();
   });
 
-  it("says the terminal could not be opened after three refused handshakes", () => {
+  it("says the terminal could not be opened after six refused handshakes", () => {
     vi.useFakeTimers();
     try {
       const t = setup();
       render(<TerminalView client={t.client} space="T9" screenFactory={t.factory} />);
-      for (let i = 0; i < 3; i += 1) {
+      for (let i = 0; i < 6; i += 1) {
         act(() => t.sockets.at(-1)?.handlers.close?.(1006));
         act(() => vi.advanceTimersByTime(20_000));
       }
