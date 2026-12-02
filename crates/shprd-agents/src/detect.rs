@@ -1261,6 +1261,32 @@ project_dirs = []
         assert_grandchild_dead(&pid);
     }
 
+    /// NA29: a probe that exits cleanly while a background child holds its
+    /// pipe keeps what it printed, and the child is killed with the group.
+    #[test]
+    fn a_clean_exit_with_a_pipe_held_open_keeps_the_output_and_kills_the_holder() {
+        let dir = match TempDir::new() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let pidfile = dir.path().join("holder.pid");
+        write_script(
+            dir.path(),
+            "holder",
+            &format!(
+                "echo hello\nsleep 30 & echo $! > {}\nexit 0",
+                pidfile.display()
+            ),
+        );
+        let out = match run_with_timeout(&dir.path().join("holder"), &[], &[], PROBE_TIMEOUT) {
+            Ok(out) => out,
+            Err(error) => panic!("expected output, got {error}"),
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
+        let pid = script_child_pid(&pidfile);
+        assert_grandchild_dead(&pid);
+    }
+
     /// Carries the fixture directory from
     /// [`a_timeout_ignores_a_kill_on_the_path`] to the ignored test it runs in
     /// a child process.

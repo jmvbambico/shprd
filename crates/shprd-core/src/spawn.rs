@@ -165,11 +165,13 @@ impl Capture {
                 let mut chunk = [0_u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
                         Ok(count) => {
-                            if let Ok(mut held) = shared.lock() {
-                                held.extend_from_slice(&chunk[..count]);
-                            }
+                            // A poisoned lock still holds the bytes read so far.
+                            let mut held = shared.lock().unwrap_or_else(|p| p.into_inner());
+                            held.extend_from_slice(&chunk[..count]);
                         }
                     }
                 }
@@ -193,10 +195,8 @@ impl Capture {
 
     /// Everything read so far.
     pub fn take(&self) -> Vec<u8> {
-        self.buffer
-            .lock()
-            .map(|mut held| std::mem::take(&mut *held))
-            .unwrap_or_default()
+        let mut held = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *held)
     }
 }
 
@@ -435,6 +435,42 @@ mod tests {
             .expect_err("a sleep that outlives the deadline must time out");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A pipe that is interrupted once, then yields bytes.
+    struct Interrupted(u8);
+    impl Read for Interrupted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(std::io::ErrorKind::Interrupted.into()),
+                2 => {
+                    buf[..2].copy_from_slice(b"ok");
+                    Ok(2)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried_not_the_end_of_the_pipe() {
+        let capture = Capture::start(Some(Interrupted(0)));
+        assert!(capture.wait_closed(Instant::now() + Duration::from_secs(5)));
+        assert_eq!(capture.take(), b"ok");
+    }
+
+    #[test]
+    fn a_poisoned_buffer_still_gives_up_its_chunks() {
+        let capture = Capture::start(None::<std::io::Empty>);
+        let shared = std::sync::Arc::clone(&capture.buffer);
+        let _ = thread::spawn(move || {
+            let mut held = shared.lock().unwrap_or_else(|p| p.into_inner());
+            held.extend_from_slice(b"kept");
+            panic!("poison");
+        })
+        .join();
+        assert_eq!(capture.take(), b"kept");
     }
 
     /// A descendant that keeps stdout open must not cost the output the child
