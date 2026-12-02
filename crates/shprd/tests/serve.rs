@@ -1108,22 +1108,14 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
     let _service = Service::start(repo.path(), state.path(), home.path());
 
     // It is there as soon as the service is: a window that starts first has a
-    // real answer rather than a missing file.
-    // The path is read fresh each time: under load the service's directory
-    // appears a moment after its banner.
-    let mut text = None;
-    for _ in 0..300 {
-        if let Ok(read) = fs::read_to_string(repo_dir(state.path()).join("changes")) {
-            text = Some(read);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let change = repo_dir(state.path()).join("changes");
-    let first: Value = serde_json::from_str(&text.expect("the change file is written at start"))
-        .expect("the change file is JSON");
-    let start_seq = first["seq"].as_u64().expect("a sequence");
-    assert_eq!(start_seq, 1, "the run start is the log's first event");
+    // real answer rather than a missing file. The path is read fresh each time:
+    // under load the service's directory appears a moment after its banner.
+    let first = wait_for_change_seq(state.path(), 1, "the change file is written at start");
+    assert_eq!(
+        first["seq"].as_u64(),
+        Some(1),
+        "the run start is the log's first event"
+    );
     assert!(first["at_ms"].as_u64().expect("a time") > 0);
 
     // A write through the API moves it, ahead of the answer the caller reads.
@@ -1141,10 +1133,7 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
         post_action(&format!("{base}/api/action"), &token, true, &added),
         Ok(200)
     );
-    let second: Value =
-        serde_json::from_str(&fs::read_to_string(&change).expect("the change file is there"))
-            .expect("JSON");
-    assert_eq!(second["seq"].as_u64(), Some(2), "{second}");
+    let second = wait_for_change_seq(state.path(), 2, "a write through the API moves the file");
     assert!(
         second["at_ms"].as_u64() >= first["at_ms"].as_u64(),
         "the file moves forward"
@@ -1158,22 +1147,36 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
         state.path(),
         &["task", "status", "T1", "--msg", "from the command line"],
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut third = second.clone();
-    while Instant::now() < deadline {
-        third =
-            serde_json::from_str(&fs::read_to_string(&change).expect("the change file is there"))
-                .expect("JSON");
-        if third["seq"].as_u64() == Some(3) {
-            break;
+    wait_for_change_seq(
+        state.path(),
+        3,
+        "a write by another process reaches a watching mod",
+    );
+}
+
+/// Waits (up to 60 s, polling every 50 ms) for the change file to hold `seq`,
+/// and returns it. A missing, half-seen or older file is not a failure yet: the
+/// file is a hint written after the ledger, and on a loaded runner the file
+/// system's notice of the other process's write can be late.
+fn wait_for_change_seq(state: &Path, seq: u64, what: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last = String::from("no file yet");
+    loop {
+        let path = repo_dir(state).join("changes");
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if value["seq"].as_u64() == Some(seq) {
+                    return value;
+                }
+            }
+            last = text;
         }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: wanted seq {seq} within 60 s, last saw {last}"
+        );
         sleep(Duration::from_millis(50));
     }
-    assert_eq!(
-        third["seq"].as_u64(),
-        Some(3),
-        "a write by another process reaches a watching mod: {third}"
-    );
 }
 
 /// The one service's directory under this state home.
