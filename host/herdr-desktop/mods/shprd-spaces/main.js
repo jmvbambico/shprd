@@ -49,6 +49,7 @@ import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle 
 import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
 import { followFeed } from "./lib/feed.js";
+import { writePick } from "./lib/picks.js";
 
 /** The face shprd's ids are set in. */
 const MONO = "JetBrains Mono";
@@ -189,12 +190,12 @@ export default class Spaces extends View {
       // A plain space in a served repository's folder shows that space's tasks
       // (the Tasks list resolves it); any other has none, so those go empty and
       // "All spaces" brings them back.
-      setShared("spaces.picked", space.id);
+      writePick(space.id);
       run("space.select", { id: space.herdr });
       return;
     }
     pickOpen(this.opened, space, this.selected);
-    setShared("spaces.picked", space.id);
+    writePick(space.id);
     // Herdr's real space for the row, as the service reported it; a service that
     // did not falls back to the space named `shprd · <repo>`.
     const home = space.herdr

@@ -952,7 +952,7 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
     #[cfg(test)]
     BOARD_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    let version = content_version(&body);
+    let version = snapshot_version(&mut snapshot, &body)?;
     let body = with_version(body, &version);
     let board = Arc::new(Board {
         version: version.into(),
@@ -976,6 +976,28 @@ fn content_version(body: &[u8]) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// The version of a built snapshot, whose serialization is `body`.
+///
+/// A clean pass moves its time (`last_tick.at_ms`) every tick, which gave an idle
+/// board a new version (and a full body read for every client) every pass. So the
+/// time is zeroed on the struct and the snapshot serialized again for the hash. A
+/// pass that failed keeps its time in the version: a client toasts each failed pass.
+fn snapshot_version(snapshot: &mut SnapshotDto, body: &[u8]) -> Result<String, ApiReject> {
+    let clean_pass = snapshot
+        .last_tick
+        .as_ref()
+        .is_some_and(|tick| tick.failed.is_empty());
+    if !clean_pass {
+        return Ok(content_version(body));
+    }
+    if let Some(tick) = snapshot.last_tick.as_mut() {
+        tick.at_ms = 0;
+    }
+    let timeless =
+        serde_json::to_vec(&*snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
+    Ok(content_version(&timeless))
 }
 
 /// `body` (a snapshot's JSON object, serialized with no `version`) with
@@ -1523,6 +1545,14 @@ async fn open_agent(
     Ok(Json(AgentTabDto::from(opened?)))
 }
 
+/// The most screen lines one output read returns.
+const MAX_OUTPUT_LINES: usize = 2000;
+
+/// Clamp a `lines=` value to a sane range (at least 1, at most `MAX_OUTPUT_LINES`).
+fn clamp_output_lines(lines: usize) -> usize {
+    lines.clamp(1, MAX_OUTPUT_LINES)
+}
+
 /// `GET /api/agents/{id}/output?lines=N`: one agent's recent screen.
 async fn agent_output(
     State(state): State<AppState>,
@@ -1533,6 +1563,7 @@ async fn agent_output(
         .get("lines")
         .and_then(|lines| lines.parse::<usize>().ok())
         .unwrap_or(120);
+    let lines = clamp_output_lines(lines);
     let live = state.live.clone();
     Ok(Json(blocking(move || live.output(&id, lines)).await??))
 }
@@ -1869,6 +1900,53 @@ mod board_cache_tests {
         // And is cached in its turn.
         let hit = cached_board(&app.state).await.unwrap();
         assert!(Arc::ptr_eq(&renamed, &hit));
+    }
+
+    #[test]
+    fn the_last_pass_time_is_cut_from_the_version_and_a_huge_lines_value_is_clamped() {
+        use shprd_api::dto::{FailedStepDto, LastTickDto};
+        let tick = |at_ms: u64, failed: Vec<FailedStepDto>| LastTickDto {
+            at_ms,
+            steps: 0,
+            failed,
+        };
+        // The server's real serialization of a snapshot, with the tick on it.
+        let build = |tick: LastTickDto, seq: u64| {
+            let mut snapshot =
+                crate::snapshot::snapshot(&shprd_core::state::RunState::default(), 0);
+            snapshot.seq = seq;
+            snapshot.last_tick = Some(tick);
+            let body = serde_json::to_vec(&snapshot).unwrap();
+            super::snapshot_version(&mut snapshot, &body).unwrap()
+        };
+        assert_eq!(
+            build(tick(1_796_188_560_062, vec![]), 0),
+            build(tick(1_796_188_575_067, vec![]), 0),
+            "an idle pass moves nothing"
+        );
+        assert_ne!(
+            build(tick(1, vec![]), 0),
+            build(tick(1, vec![]), 1),
+            "a real change still moves the version"
+        );
+        let failed = || {
+            vec![FailedStepDto {
+                task: "SHP-1".to_string(),
+                step: "tick".to_string(),
+                error: "boom".to_string(),
+            }]
+        };
+        assert_ne!(
+            build(tick(1, failed()), 0),
+            build(tick(2, failed()), 0),
+            "a failed pass keeps its time in the version"
+        );
+        assert_eq!(
+            super::clamp_output_lines(usize::MAX),
+            super::MAX_OUTPUT_LINES
+        );
+        assert_eq!(super::clamp_output_lines(0), 1);
+        assert_eq!(super::clamp_output_lines(120), 120);
     }
 
     #[tokio::test]

@@ -51,6 +51,7 @@ import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAc
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
 import { followFeed } from "./lib/feed.js";
+import { updatePick } from "./lib/picks.js";
 
 /** The reason "Clear old tasks" records when the person types none. */
 const CLEAR_REASON = "Old tasks from an earlier session";
@@ -311,7 +312,8 @@ export default class Tasks extends View {
     const shown = this.cache.get();
     const both = { ...(this.state ?? {}), spaces: [...(this.state?.spaces ?? []), ...(shown?.spaces ?? [])] };
     const next = followPick(both, picked, list, this.lastActive ?? null);
-    if (next !== picked) setShared("spaces.picked", next);
+    // A compare on the value: a pick another pane made since `picked` was read wins.
+    if (next !== picked) updatePick((now) => (now === picked ? next : followPick(both, now, list, this.lastActive ?? null)));
     this.lastActive = now ?? this.lastActive ?? null;
   }
 

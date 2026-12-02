@@ -20,6 +20,7 @@ import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./l
 import { H, RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { agentRows, herdrSpaceOf } from "./lib/tree.js";
 import { followFeed } from "./lib/feed.js";
+import { writePick } from "./lib/picks.js";
 
 
 export default class Agents extends View {
@@ -133,7 +134,7 @@ export default class Agents extends View {
       // the click does nothing visible — the space may already be shown, and a
       // picked space with no tab selected shows whatever was selected before
       // (D13).
-      setShared("spaces.picked", row.space);
+      writePick(row.space);
       const found = (spaces() ?? []).find((entry) => entry?.id === row.space);
       // The tab shprd made for a space's coordinator names it (`shprd-coordinator-<space>`).
       const tab = (found?.tabs ?? []).find((entry) => /(^|\/)shprd-coordinator(-|$)/.test(String(entry?.id ?? "")));

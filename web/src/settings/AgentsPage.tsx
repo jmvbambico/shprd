@@ -279,6 +279,7 @@ function RoleRow({
                     menus={menus}
                     sel={line}
                     disabled={loading || none}
+                    onOpen={() => void state.reloadRoster()}
                     taken={lines.filter((_, i) => i !== at).map((other) => other.agent ?? "")}
                     blocked={reviewBlocks(state.settings, state.roster, role.id, at)}
                     blockedModels={reviewModelBlocks(state.settings, state.roster, role.id, at)}
@@ -319,6 +320,7 @@ function RoleRow({
                   menus={menus}
                   sel={sel}
                   disabled={loading || none}
+                  onOpen={() => void state.reloadRoster()}
                   onChange={(next) => void choose(next)}
                 />
                 <span className="x-slot" />

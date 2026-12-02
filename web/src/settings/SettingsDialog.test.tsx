@@ -82,6 +82,25 @@ describe("SettingsDialog: Agents", () => {
     expect(screen.getByText("reads only")).toBeDefined();
   });
 
+  it("a model menu reads the roster again when it opens, so a program installed since shows (D45)", async () => {
+    let reads_ = 0;
+    const { calls } = open(
+      reads({
+        "GET /api/roster": () => {
+          reads_ += 1;
+          return json(200, reads_ === 1 ? ROSTER : { programs: [...ROSTER.programs, { ...ROSTER.programs[1]!, id: "pi", name: "Pi" }] });
+        },
+      }),
+    );
+    const worker = await screen.findByRole("region", { name: "Worker (s)" });
+    const rosterReads = () => calls.filter((call) => call.url.includes("/api/roster")).length;
+    await waitFor(() => expect(rosterReads()).toBe(1));
+    fireEvent.click(await within(worker).findByRole("button", { name: "Worker (s) program 1" }));
+    await waitFor(() => expect(rosterReads()).toBe(2));
+    fireEvent.click(screen.getByRole("button", { name: "Program" }));
+    expect(await screen.findByRole("option", { name: /Pi/ })).toBeDefined();
+  });
+
   it("the model button opens the menu on a click, with only the detected programs in a dropdown", async () => {
     const roster = {
       programs: [
