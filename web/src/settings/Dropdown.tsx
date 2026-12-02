@@ -150,6 +150,7 @@ export function ModelMenu({
   taken = [],
   blocked = {},
   blockedModels = {},
+  onOpen,
 }: {
   label: string;
   shown: string;
@@ -164,6 +165,8 @@ export function ModelMenu({
   blocked?: Record<string, string>;
   /** `{ "program/model": reason }`: models of a multi-model program the line cannot pick. */
   blockedModels?: Record<string, string>;
+  /** Called when the menu opens: the roster is read again then (the server caches it). */
+  onOpen?: () => void;
 }) {
   const { open, setOpen, root } = usePopover();
   const [tab, setTab] = useState<string | null>(null);
@@ -185,6 +188,9 @@ export function ModelMenu({
     setQuery("");
     setPermOpen(false);
     setProgOpen(false);
+    if (!open) {
+      onOpen?.();
+    }
     setOpen(!open);
   }
 

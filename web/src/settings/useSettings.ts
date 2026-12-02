@@ -69,6 +69,8 @@ export interface SettingsState {
   settings: SettingsDto | null;
   /** The programs and their models. */
   roster: RosterDto | null;
+  /** Reads the roster again (the server answers from its cache when it is fresh): a model menu opening. */
+  reloadRoster: () => Promise<void>;
   /** The prompt list. */
   prompts: PromptListDto | null;
   /** Why nothing could be read, when nothing could. */
@@ -302,6 +304,20 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
     [write],
   );
 
+  const reloadRoster = useCallback(async () => {
+    try {
+      const read = client.roster();
+      rosters.set(client, read);
+      const next = await read;
+      if (alive.current) {
+        setRoster(next);
+      }
+    } catch {
+      // The roster on screen stays; a failed read is tried again at the next open.
+      rosters.delete(client);
+    }
+  }, [client]);
+
   const reloadPrompts = useCallback(async () => {
     try {
       const list = await client.prompts();
@@ -325,6 +341,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
     writeAll,
     restartNotice: restartNotice({ changed: coordChanged, running: coordRunning }),
     reloadPrompts,
+    reloadRoster,
     setPrompts,
     refuse: (key, error) => setRefusal({ key, text: reason(error) }),
     restartCoordinator: async () => {
