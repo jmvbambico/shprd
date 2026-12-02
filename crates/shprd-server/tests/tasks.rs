@@ -1988,6 +1988,15 @@ async fn unlocking_trades_the_password_for_a_grant_that_accepts_with_no_prompt()
         "{:?}",
         with_secret.body
     );
+    // Lock ends the pairing: the popup's secret is refused again.
+    let locked = fixture
+        .act_with_path("/api/password/lock", json!({"pair": hash}), "POST")
+        .await;
+    assert_eq!(locked.status, StatusCode::OK);
+    let after_lock = fixture
+        .act_with(accept.clone(), &[("x-shprd-grant", secret.to_string())])
+        .await;
+    assert_eq!(after_lock.status, StatusCode::UNAUTHORIZED);
     // With no password set the grant stands for nothing.
     shprd_remote::PasswordStore::new(fixture._state.path())
         .clear()

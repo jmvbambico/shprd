@@ -276,6 +276,23 @@ fn grant_reply(grant: &shprd_remote::Grant, now: u64) -> Response {
         .into_response()
 }
 
+/// `POST /api/password/lock`: Settings' Lock ends its own grant and the pairing of
+/// the Accept popup that opened it. Body `{grant?, pair?}`. It needs no password:
+/// it only takes a right away.
+pub(crate) async fn password_lock(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    state.remote.grants().revoke(&text("grant"), &text("pair"));
+    Json(serde_json::json!({ "ok": true }))
+}
+
 /// `POST /api/password/unlock`: the desktop's Settings trades the login password
 /// for an accept grant, over the token door only.
 ///

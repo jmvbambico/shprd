@@ -784,6 +784,7 @@ pub(crate) fn router(state: AppState) -> Router {
             get(login::password_state).post(login::password_write),
         )
         .route("/api/password/unlock", post(login::password_unlock))
+        .route("/api/password/lock", post(login::password_lock))
         .route("/api/sessions", get(login::sessions))
         .route("/api/sessions/{id}", delete(login::revoke))
         .route("/api/tunnels", get(tunnels::list))

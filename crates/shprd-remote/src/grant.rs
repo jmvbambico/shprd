@@ -113,6 +113,19 @@ impl Grants {
         self.with(|live| live.get(hash).is_some_and(|end| *end > now))
     }
 
+    /// Ends one grant: `secret` (a grant handed out) and `hash` (a pairing), either may be empty.
+    pub fn revoke(&self, secret: &str, hash: &str) {
+        let by_secret = (!secret.is_empty()).then(|| digest(secret));
+        self.with(|live| {
+            if let Some(key) = by_secret {
+                live.remove(&key);
+            }
+            if !hash.is_empty() {
+                live.remove(hash);
+            }
+        });
+    }
+
     /// Ends every grant (the password changed or was cleared).
     pub fn revoke_all(&self) {
         self.with(HashMap::clear);
@@ -149,8 +162,13 @@ mod tests {
         );
         assert!(!grants.pair("short", 5));
         assert!(!grants.pair(&"Z".repeat(64), 5));
-        grants.revoke_all();
-        assert!(!grants.check(secret, 5));
+        assert!(grants.pair(&digest(secret), 5));
+        let other = grants.issue(5).expect("issues");
+        grants.revoke("", &digest(secret));
+        assert!(!grants.check(secret, 5), "Lock ends the pairing");
+        assert!(grants.check(&other.secret, 5), "and only it");
+        grants.revoke(&other.secret, "");
+        assert!(!grants.check(&other.secret, 5));
     }
 
     #[test]

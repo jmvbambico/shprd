@@ -988,9 +988,16 @@ export default class Settings extends View {
   async passwordCall(mode) {
     if (!this.client || this.remoteBusy !== null) return;
     if (mode === "lock") {
+      // Ends Settings' own grant and the pairing of the popup that opened it, on the service too.
+      const grant = grantHeader()?.["x-shprd-grant"] ?? "";
       forgetGrant();
+      try {
+        await this.client.call("POST", "/api/password/lock", { body: { grant, pair: this.pair ?? "" } });
+      } catch {
+        // A lock the service did not hear: the grant still ends on its own within 12 hours.
+      }
       this.passwordSaid = "Locked";
-      this.cx.notify();
+      await this.readRemote();
       return;
     }
     const set = this.passwordRead?.data?.set === true;
@@ -2318,7 +2325,7 @@ export default class Settings extends View {
                     onClick: () => this.passwordCall("unlock"),
                   }),
                 )
-                .when(until !== null, (el) =>
+                .when(until !== null || read.data.unlocked === true, (el) =>
                   el.child(button(t, "password-lock", "Lock", { disabled: busy, onClick: () => this.passwordCall("lock") })),
                 )
                 .child(said()),
