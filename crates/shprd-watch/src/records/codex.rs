@@ -12,7 +12,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, cut_incremental,
+    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded, cut_incremental,
+    status_of,
     each_json_line, parse_rfc3339_ms, secs_to_ms, truncate,
 };
 
@@ -102,7 +103,7 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                     .unwrap_or_else(|| format!("codex-{at}"));
                 *cut = Some(Cut {
                     id,
-                    kind: classify(&format!("{code} {message}")),
+                    kind: classify_coded(code, status_of(Some(error)), message),
                     message: truncate(message),
                     at_ms: at,
                     resets_at_ms: None,

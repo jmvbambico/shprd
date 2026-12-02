@@ -13,8 +13,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify, cut_incremental, each_json_line,
-    parse_rfc3339_ms, truncate, utc_year, zoned_ms,
+    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify_coded, cut_incremental,
+    each_json_line, parse_rfc3339_ms, status_of, truncate, utc_year, zoned_ms,
 };
 
 /// Scan one Claude session record for errors and usage.
@@ -42,7 +42,7 @@ pub fn scan_claude(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
         let api_error = text_of(line.get("apiError"));
         let text = message_text(line);
         let found = RecordError {
-            kind: classify(&format!("{error} {api_error} {text}")),
+            kind: classify_coded(&error, status_of(line.get("apiError")), &format!("{api_error} {text}")),
             message: truncated_message(&text, &error, &api_error),
             at_ms: Some(at),
             resets_at_ms: parse_reset(&text, at),
@@ -93,7 +93,7 @@ pub fn cut_claude(path: &Path) -> Result<Option<Cut>, ReadError> {
                         .unwrap_or_else(|| format!("claude-{at}"));
                     *cut = Some(Cut {
                         id,
-                        kind: classify(&format!("{error} {api_error} {text}")),
+                        kind: classify_coded(&error, status_of(line.get("apiError")), &format!("{api_error} {text}")),
                         message: truncated_message(&text, &error, &api_error),
                         at_ms: at,
                         resets_at_ms: parse_reset(&text, at),

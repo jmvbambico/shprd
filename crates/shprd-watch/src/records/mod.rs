@@ -203,6 +203,11 @@ const AUTH: &[&str] = &[
     "not logged in",
     "logged out",
     "oauth token",
+    // Claude's `oauth_org_not_allowed`: "your organization has disabled Claude
+    // subscription access". The login stands but cannot be used, which only
+    // another program gets past.
+    "oauth org not allowed",
+    "disabled claude subscription access",
 ];
 /// Rate-limit keywords: checked before the allowance group, because
 /// "rate limit reached" contains "limit reached" too.
@@ -284,6 +289,84 @@ pub fn classify(text: &str) -> ErrorKind {
     } else {
         ErrorKind::Other
     }
+}
+
+/// Error codes and names the CLIs write as structured fields, mapped to a kind.
+///
+/// Claude writes `error` (`rate_limit`, `authentication_failed`,
+/// `billing_error`, `oauth_org_not_allowed`, ...), Codex writes
+/// `codex_error_info`, and opencode and kilo write `error.name`
+/// (`ProviderAuthError`, `APIError`). A code is a field, not prose, so it is
+/// read before the words: a reworded message must not change the kind.
+/// Lowercased, `_`, `-` and spaces dropped.
+const CODES: &[(&str, ErrorKind)] = &[
+    ("authenticationfailed", ErrorKind::Auth),
+    ("authenticationerror", ErrorKind::Auth),
+    ("permissionerror", ErrorKind::Auth),
+    ("oauthorgnotallowed", ErrorKind::Auth),
+    ("providerautherror", ErrorKind::Auth),
+    ("unauthorized", ErrorKind::Auth),
+    ("billingerror", ErrorKind::Quota),
+    ("insufficientquota", ErrorKind::Quota),
+    ("usagelimitexceeded", ErrorKind::Quota),
+    ("usagelimitreached", ErrorKind::Quota),
+    ("quotaexceeded", ErrorKind::Quota),
+    ("ratelimit", ErrorKind::RateLimit),
+    ("ratelimiterror", ErrorKind::RateLimit),
+    ("ratelimitexceeded", ErrorKind::RateLimit),
+    ("overloadederror", ErrorKind::Overloaded),
+    ("servererror", ErrorKind::Overloaded),
+    ("internalservererror", ErrorKind::Overloaded),
+    ("serviceunavailable", ErrorKind::Overloaded),
+    ("httpconnectionfailed", ErrorKind::Overloaded),
+    ("responsestreamdisconnected", ErrorKind::Overloaded),
+    ("responsestreamconnectionfailed", ErrorKind::Overloaded),
+];
+
+/// Classify an error from its structured fields first, then its words.
+///
+/// `code` is the CLI's own error code or name and `status` an HTTP status the
+/// record carries as a number. Either decides when it is one this knows; the
+/// words of `text` are the fallback ([`classify`]). Two codes are refined by
+/// the words: a `rate_limit` code over a message about an exhausted allowance
+/// is the allowance (Claude writes `rate_limit` for "You've hit your limit"),
+/// and so is a 429 that says so.
+pub fn classify_coded(code: &str, status: Option<u64>, text: &str) -> ErrorKind {
+    let squashed: String = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let words = classify(&format!("{code} {text}"));
+    let by_code = CODES
+        .iter()
+        .find(|(known, _)| *known == squashed)
+        .map(|(_, kind)| *kind);
+    let by_status = status.and_then(|status| match status {
+        401 | 403 => Some(ErrorKind::Auth),
+        402 => Some(ErrorKind::Quota),
+        429 => Some(ErrorKind::RateLimit),
+        500..=599 => Some(ErrorKind::Overloaded),
+        _ => None,
+    });
+    match by_code.or(by_status) {
+        // A limit code over allowance words is the allowance.
+        Some(ErrorKind::RateLimit) if words == ErrorKind::Quota => ErrorKind::Quota,
+        Some(kind) => kind,
+        None => words,
+    }
+}
+
+/// An HTTP status a JSON value carries as a number, under the names the CLIs
+/// use (`status`, `statusCode`, `status_code`), at its top or under `data`.
+pub(crate) fn status_of(value: Option<&serde_json::Value>) -> Option<u64> {
+    let value = value?;
+    let read = |value: &serde_json::Value| {
+        ["status", "statusCode", "status_code"]
+            .iter()
+            .find_map(|key| value.get(key).and_then(serde_json::Value::as_u64))
+    };
+    read(value).or_else(|| value.get("data").and_then(read))
 }
 
 /// Whether `text` carries an HTTP 5xx status as its own number.
@@ -622,6 +705,34 @@ pub(crate) fn utc_year(at_ms: Option<u64>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+
+    #[test]
+    fn a_structured_code_decides_before_the_words() {
+        // A28: the field is read first, the words only refine a limit code.
+        assert_eq!(classify_coded("authentication_failed", None, "something happened"), ErrorKind::Auth);
+        assert_eq!(classify_coded("billing_error", None, ""), ErrorKind::Quota);
+        assert_eq!(classify_coded("ProviderAuthError", None, "nope"), ErrorKind::Auth);
+        assert_eq!(classify_coded("APIError", Some(429), "slow down"), ErrorKind::RateLimit);
+        assert_eq!(classify_coded("APIError", Some(503), "x"), ErrorKind::Overloaded);
+        assert_eq!(classify_coded("APIError", Some(401), "x"), ErrorKind::Auth);
+        assert_eq!(classify_coded("rate_limit", None, "You've hit your limit"), ErrorKind::Quota);
+        assert_eq!(classify_coded("rate_limit", None, "slow down please"), ErrorKind::RateLimit);
+        // An unknown code falls back to the words.
+        assert_eq!(classify_coded("whatever", None, "Overloaded"), ErrorKind::Overloaded);
+    }
+
+    #[test]
+    fn an_organisation_that_disabled_subscription_access_is_signed_out() {
+        // A16: seen on this machine; a backup, not the person, is the answer.
+        assert_eq!(classify("oauth_org_not_allowed"), ErrorKind::Auth);
+        assert_eq!(
+            classify("Your organization has disabled Claude subscription access"),
+            ErrorKind::Auth
+        );
+        assert_eq!(classify_coded("oauth_org_not_allowed", None, ""), ErrorKind::Auth);
+    }
+
 
     use super::*;
 
