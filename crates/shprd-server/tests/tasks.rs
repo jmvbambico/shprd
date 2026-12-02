@@ -1846,3 +1846,17 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     assert_eq!(cleared.status, StatusCode::OK);
     assert!(!store.is_set().expect("is_set"));
 }
+
+#[tokio::test]
+async fn a_blank_password_is_refused_with_a_400_and_nothing_is_stored() {
+    let fixture = Fixture::new();
+    let store = shprd_remote::PasswordStore::new(fixture._state.path());
+    store.clear().expect("clears");
+    for blank in ["", "   ", "\t\n  \t  \n  "] {
+        let reply = fixture
+            .act_with_path("/api/password", json!({"password": blank}), "POST")
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{blank:?}");
+    }
+    assert!(!store.is_set().expect("is_set"));
+}

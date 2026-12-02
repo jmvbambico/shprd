@@ -290,6 +290,10 @@ pub(crate) async fn password_write(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let password = text("password");
+    // An empty or blank password is no password: refused before anything is written.
+    if !clear && password.trim().is_empty() {
+        return Err(ApiReject::bad_request("the password cannot be empty"));
+    }
     let result = tokio::task::spawn_blocking(move || {
         if clear {
             store.clear()
@@ -303,5 +307,71 @@ pub(crate) async fn password_write(
     if had && let Err(err) = state.remote.sessions().revoke_all() {
         return Err(reject(GateError::Failed(err.to_string())));
     }
+    // Every change is told to the person on the board, so a set they did not make is seen.
+    // While no password is set the token door cannot tell the person from an agent, so the
+    // first set is the one this notice matters most for. The notice carries no password.
+    let what = if clear {
+        "cleared"
+    } else if had {
+        "changed"
+    } else {
+        "set"
+    };
+    let body = format!(
+        "The login password was {what} from the desktop (the local token door), at {}",
+        clock_text(std::time::SystemTime::now())
+    );
+    match crate::ledger::commit(
+        &state.repo,
+        &state.actor,
+        shprd_core::event::EventKind::Escalated {
+            task: None,
+            body,
+            default_action: "none".to_string(),
+        },
+    ) {
+        Ok(event) => state.hub.publish(event.seq),
+        Err(err) => tracing::warn!(%err, "could not post the login password notice"),
+    }
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `YYYY-MM-DD HH:MM UTC` for `time`, with no calendar crate: civil date from days
+/// since the epoch (Howard Hinnant's algorithm).
+fn clock_text(time: std::time::SystemTime) -> String {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::clock_text;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_notice_time_reads_as_utc() {
+        assert_eq!(clock_text(UNIX_EPOCH), "1970-01-01 00:00 UTC");
+        assert_eq!(
+            clock_text(UNIX_EPOCH + Duration::from_secs(4_102_444_800 + 3_661)),
+            "2100-01-01 01:01 UTC"
+        );
+    }
 }

@@ -2123,7 +2123,7 @@ export default class Settings extends View {
         );
     blocks.push(
       this.row(t, {
-        title: "Login password",
+        title: set ? "Password" : "No password yet",
         about: set
           ? "Asked for when you Accept a task and when the web app signs in. Type the current one to change or clear it."
           : "Not set yet. Set one to Accept tasks here and to sign in on the web.",

@@ -90,7 +90,7 @@ def seed(binary, folder, home, env):
         git(folder, "worktree", "add", "-q", f"{folder}-wt/{tid}", branch)
         shprd("agent", "task", "add", "--id", tid, "--title", f"Change {os.path.basename(path)}", "--scope", "x.txt", "--acceptance", "it works")
         shprd("agent", "spawn", "--record-only", "--task", tid, "--attempt", "1", "--agent", f"w{tid}", "--worktree", f"{folder}-wt/{tid}", "--branch", branch)
-        shprd("agent", "report", "--check", "tests|true|0", "--task", tid, "--attempt", "1", "--status", "completed", "--summary", "done", "--changed", path, "--commit", git(folder, "rev-parse", branch))
+        shprd("agent", "report", "--check", "tests|cargo test -p shop|0", "--task", tid, "--attempt", "1", "--status", "completed", "--summary", "done", "--changed", path, "--commit", git(folder, "rev-parse", branch))
         evp = f"{folder}/.shprd/events.jsonl"
         text = open(evp).read()
         seq = len(text.splitlines()) + 1
@@ -184,26 +184,26 @@ def main():
             p = sc.shot(e, out, "2b-settings-remote")
             if rc.find(p, "Tunnel"):
                 break
-        for what in ("Password", "Type"):
-            pass
-        pw = rc.find(p, "Password", nth=0, region=(0, 0, 10_000, 10_000))
-        sc.say(f"password words found: {pw}")
         # Fill: click the first masked box (placeholder "Password"), type, Tab-free: click the second ("Type it again").
-        boxes = [w for w in ws if w[4] in ("Password",)]
-        px1 = rc.find(p, "Password")
-        if px1:
-            click((px1[0], px1[1] + 28), size, "first password box")
-            rc.type_text(pids, PASSWORD, log=sc.say)
+        ws, size = rc.words(p)
+        px1 = rc.find(p, "New")  # the first masked box's placeholder, "New password"
+        assert px1, "no first password box on the Login password row"
+        click(px1, size, "first password box")
+        rc.type_text(pids, PASSWORD, log=sc.say)
         p = sc.shot(e, out, "2c-settings-typed-first")
         ag = rc.find(p, "again")
-        if ag:
-            click((ag[0], ag[1] + 28), size, "second password box")
-            rc.type_text(pids, PASSWORD, log=sc.say)
+        assert ag, "no second password box on the Login password row"
+        click((ag[0], ag[1] + 28), size, "second password box")
+        rc.type_text(pids, PASSWORD, log=sc.say)
         p = sc.shot(e, out, "2d-settings-masked-row")
         st = rc.find(p, "Set")
-        if st:
-            click(st, size, "Set")
-            time.sleep(3)
+        assert st, "no Set button"
+        click(st, size, "Set")
+        # A debug build hashes slowly (argon2): wait for the service to say it is set.
+        try:
+            sc.wait_for(lambda: (sc.api(e, "GET", "/api/password", folder) or {}).get("set"), "the password is set", 150, 3.0)
+        except Exception:
+            sc.say("the typed Set did not finish in time")
         sc.shot(e, out, "2e-settings-set")
         # If the typed set did not take, set it the way the Settings row posts it (same route, same body).
         state = sc.api(e, "GET", "/api/password", folder)
@@ -243,6 +243,16 @@ def main():
         field = rc.find(p, "password")
         sc.say(f"dialog password step words: {[w[4] for w in rc.words(p)[0] if w[1] > 0.6 * rc.words(p)[1][1]][:30]}")
         assert tasks()["T1"]["status"] != "integrated", "T1 must not have landed before the password"
+        # A wrong password first: one plain line, the field kept.
+        rc.type_text(pids, "not the password\n", log=sc.say)
+
+        def said_wrong():
+            q = sc.shot(e, out, "3c-dialog-wrong-password")
+            ws_, _ = rc.words(q)
+            return any(w[4].strip(".,") == "work" for w in ws_) and not any(w[4] == "Working…" for w in ws_)
+
+        sc.wait_for(said_wrong, "the dialog says the password did not work", 240, 4.0)
+        assert tasks()["T1"]["status"] != "integrated", "a wrong password must land nothing"
         rc.type_text(pids, PASSWORD + "\n", log=sc.say)
         time.sleep(4)
 
@@ -250,13 +260,13 @@ def main():
             x = tasks()[tid]
             return x if x["derived"]["status"] in ("merging", "done") or x["status"] == "integrated" else None
 
-        after = sc.wait_for(lambda: moved("T1"), "T1 merging or done", 90, 2.0)
+        after = sc.wait_for(lambda: moved("T1"), "T1 merging or done", 240, 2.0)
         sc.shot(e, out, "4-t1-landed")
         sc.say(f"T1 after: {after and after['derived']}")
         # 4. T2 within the window: Accept, no password.
         apx, size = open_dialog("T2")
         click(apx, size, "T2 Accept")
-        after2 = sc.wait_for(lambda: moved("T2"), "T2 merging or done", 90, 2.0)
+        after2 = sc.wait_for(lambda: moved("T2"), "T2 merging or done", 240, 2.0)
         p = sc.shot(e, out, "5-t2-landed-without-password")
         sc.say(f"T2 after: {after2 and after2['derived']}")
         ok = bool(after and after2)
