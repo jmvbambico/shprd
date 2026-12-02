@@ -128,14 +128,20 @@ pub fn reset_hint(screen: &str) -> Option<String> {
     None
 }
 
+/// How many of the bottom lines are a status area whose digits are masked
+/// before hashing (a timer, a token counter, a percentage).
+const STATUS_LINES: usize = 3;
+
 /// A hash of the screen with trailing whitespace trimmed on each line and
 /// trailing blank lines dropped, so a blinking cursor or a resize's padding is
 /// not a change: equal screens hash equal.
 ///
-/// Digits are hashed as one placeholder each: a status line with a ticking
-/// timer or a token counter is not the agent producing anything, and must not
-/// keep a silent pane reading as busy. An agent at work moves its record and
-/// its host state, which the watch reads beside this.
+/// Digits are hashed as one placeholder each on the bottom [`STATUS_LINES`]
+/// lines only: a status line with a ticking timer or a token counter is not the
+/// agent producing anything, and must not keep a silent pane reading as busy.
+/// A counter higher up the screen ("files 12/500") is output, and its change
+/// counts. An agent at work moves its record and its host state, which the
+/// watch reads beside this.
 fn screen_hash(screen: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     // Line by line: no joined copy of the screen is built to be hashed.
@@ -144,9 +150,11 @@ fn screen_hash(screen: &str) -> u64 {
     while end > 0 && lines[end - 1].is_empty() {
         end -= 1;
     }
-    for line in &lines[..end] {
+    let status_from = end.saturating_sub(STATUS_LINES);
+    for (index, line) in lines[..end].iter().enumerate() {
+        let masked = index >= status_from;
         for c in line.chars() {
-            if c.is_ascii_digit() { '#' } else { c }.hash(&mut hasher);
+            if masked && c.is_ascii_digit() { '#' } else { c }.hash(&mut hasher);
         }
         '\n'.hash(&mut hasher);
     }
@@ -279,6 +287,16 @@ mod tests {
         assert_ne!(
             screen_hash("working\nstep one"),
             screen_hash("working\nstep two")
+        );
+    }
+
+    /// NA26: a counter above the status area is output, not a ticking clock.
+    #[test]
+    fn a_counter_in_the_body_is_a_change() {
+        let tail = "\n\n\n\nstatus 1\nstatus 2\nstatus 3";
+        assert_ne!(
+            screen_hash(&format!("files 12/500{tail}")),
+            screen_hash(&format!("files 13/500{tail}"))
         );
     }
 
