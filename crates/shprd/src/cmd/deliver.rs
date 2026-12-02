@@ -971,7 +971,10 @@ mod tests {
         };
         let delivery = deliver_brief(&mux, &pane, "the brief", &readiness, Duration::from_secs(5));
         assert_eq!(keys_sent(&mux), [Key::Esc]);
-        assert!(matches!(delivery, Delivery::Delivered { .. }), "{delivery:?}");
+        assert!(
+            matches!(delivery, Delivery::Delivered { .. }),
+            "{delivery:?}"
+        );
         assert_eq!(prompts(&mux), ["the brief".to_string()]);
     }
 
@@ -993,7 +996,10 @@ mod tests {
             &readiness,
             Duration::from_secs(5),
         );
-        assert!(matches!(delivery, Delivery::NotDelivered(_)), "{delivery:?}");
+        assert!(
+            matches!(delivery, Delivery::NotDelivered(_)),
+            "{delivery:?}"
+        );
         assert_eq!(keys_sent(&mux), [Key::Enter], "one retry, no more");
     }
 
