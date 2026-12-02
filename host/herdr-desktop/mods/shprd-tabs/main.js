@@ -48,7 +48,8 @@ import {
   window,
 } from "herdr";
 
-import { attach, isMiss, reason, singleFlight } from "./lib/client.js";
+import { attach, isMiss, readBoard, reason, singleFlight } from "./lib/client.js";
+import { followFeed } from "./lib/feed.js";
 import {
   MENU,
   appMenu,
@@ -63,8 +64,8 @@ import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpac
 import { panelButtons, pillRelease, rememberPanel, seenWith, shownPanel, strayTab, tabRows, coordinatorProgram } from "./lib/tabstrip.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 
-/** How often the bar re-reads the board the pills borrow their words from. */
-const FLOOR_MS = 5000;
+/** How often the bar keeps a shprd space on its coordinator's tab, ms (Herdr's own data, no request). */
+const KEEP_MS = 1000;
 
 /**
  * How wide the bar has to be for a panel button to keep its word.
@@ -129,7 +130,18 @@ export default class Tabs extends View {
     // a release on the same one is a `tab.select`.
     this.pressed = null;
     this.refresh();
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17), and the settings
+    // are read again only when the change file moved (a settings write touches it), not
+    // on every beat (D17 (3)).
+    followFeed(this, cx, {
+      onStamp: (cx) => {
+        this.settingsDue = true;
+        this.refresh(cx);
+      },
+    });
+    // Keeping the coordinator's tab selected may select a tab and write shared state:
+    // that is a beat's work, never `render`'s (D19).
+    cx.timer.every(KEEP_MS, () => this.keepCoordinator(this.space()));
     // The keys' way in (`layout:shprd` in keys.json): Ctrl+Shift+N comes here as
     // `new-task`, because this bar is always on screen and the Tasks panel's own
     // mod is not when the panel is hidden — so it is shown first, then asked for
@@ -177,11 +189,24 @@ export default class Tabs extends View {
         cx.notify();
         return;
       }
+      const restarted = next.client !== this.client && this.client !== null;
       this.client = next.client;
-      this.state = await this.client.state();
-      // Read each beat, so a role's new program shows without a restart.
-      this.settings = await this.client.settings().catch(() => this.settings);
+      const changed = await readBoard(this);
+      // Once, then when the change file moved: a role's new program shows without a
+      // restart, and an idle bar asks nothing.
+      let settingsMoved = false;
+      if (this.settings === null || this.settingsDue || restarted) {
+        this.settingsDue = false;
+        const before = this.settings;
+        this.settings = await this.client.settings().catch(() => {
+          this.settingsDue = true;
+          return this.settings;
+        });
+        settingsMoved = this.settings !== before;
+      }
       await this.readIcons();
+      // A 304 is the board the bar already draws: nothing to sweep and no repaint (D19).
+      if (!changed && !settingsMoved && this.roster !== undefined) return;
       // The first sweep after a start also closes a restored tab of a task that
       // landed meanwhile, shown or not; leftover focus requests are cleared.
       sweepTaskTabs(this.state, { startup: !this.startupSwept });
@@ -424,7 +449,6 @@ export default class Tabs extends View {
     // The buttons are data until they are drawn: the same list is what says which
     // stacks the panel has, and each becomes one element below.
     this.syncPanel();
-    this.keepCoordinator(space);
     const buttons = panelButtons(this.state, shownPanel(layout()));
     const w = window();
     // A bare window with its own title bar keeps the traffic lights clear: the

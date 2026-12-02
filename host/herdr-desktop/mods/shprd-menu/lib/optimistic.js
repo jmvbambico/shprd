@@ -24,6 +24,12 @@
 //   cannot do (`last_tick.failed`, step `land`) ends an Accept the same way.
 // - **Double presses are ignored**: `begin` answers null while the task has a
 //   live op.
+// - **No lost ops** (D24). Several runtimes write the one list: every write is a
+//   compare on `v` with one retry ([`update`]), so two panes acting in the same beat
+//   both land. A confirmed Accept steps aside as soon as a pass newer than the
+//   confirm shows the task still waiting, with that pass's words ([`resolved`]), and
+//   any pane that sees an op still pending past the write deadline marks it failed
+//   ([`sweep`]): the pane that pressed may have closed before the answer came.
 // - **No timers.** Ops expire by their timestamps, checked when drawn.
 //
 // Shared: the source is `mods/lib/optimistic.js`; `bin/sync-shared` copies it into
@@ -47,6 +53,20 @@ export const ACCEPT_MS = 60_000;
 export const FAILED_MS = 8_000;
 /** A Review is a local act (it opens the card): its word lasts until the card closes, at most this long, ms. */
 export const REVIEW_MS = 60_000;
+/**
+ * A pending op older than this was never answered by the pane that pressed it (a
+ * write gives up after 6 s, `WRITE_WAIT` in `lib/client.js`): any pane marks it
+ * failed ([`sweep`]), ms.
+ */
+export const STALE_MS = 10_000;
+/**
+ * How much newer than an Accept's confirm a pass must be before the board's "still
+ * Ready" counts as that pass's answer: a pass that began before the approval was
+ * recorded and ended just after it never saw it, ms.
+ */
+export const PASS_GRACE_MS = 3_000;
+/** What a pending op says when nobody answered it. */
+export const UNANSWERED = "shprd did not answer; check the row before pressing again";
 
 /** The words a pressed action shows while it waits. */
 export const LABELS = {
@@ -167,13 +187,42 @@ export function alive(op, now = Date.now()) {
   return now - (op.since ?? op.at ?? 0) < lifeOf(op);
 }
 
+/** A token for one write, so a writer can tell its own write from another's. */
+function writer() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+/**
+ * Writes `edit(ops)` as the next list: a compare on `v` with one retry (D24).
+ *
+ * The list is one shared key that several runtimes read, change and write. A write
+ * that read `v` and finds another `v` before it puts is retried on the newer list; a
+ * write whose read-back names another writer was overwritten by a pane that read
+ * before it, and is applied again on top of that pane's list. `edit` answers the new
+ * list, or null to write nothing. Answers what `edit` last answered.
+ *
+ * Dead ops were dropped only by the next `begin`, and `confirm`/`fail` wrote them
+ * back, so a pane that only ever answered left them in `shared.json` for ever (D22).
+ * A write keeps the newest few: an op that old can be shown by nothing, and the cap
+ * does not read a clock a test may be moving by hand.
+ */
+export function update(edit, put = setShared, get = shared) {
+  let next = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const { v, ops } = read(get);
+    next = edit(ops);
+    if (next === null) return null;
+    if (read(get).v !== v) continue;
+    const by = writer();
+    put(KEY, { v: v + 1, by, ops: next.slice(-OPS_KEPT) });
+    const after = get(KEY);
+    if (!after || after.by === by || after.by === undefined) return next;
+  }
+  return next;
+}
+
 function write(ops, put = setShared, get = shared) {
-  const { v } = read(get);
-  // Dead ops were dropped only by the next `begin`, and `confirm`/`fail` wrote
-  // them back, so a pane that only ever answered left them in `shared.json` for
-  // ever (D22). A write keeps the newest few: an op that old can be shown by
-  // nothing, and the cap does not read a clock a test may be moving by hand.
-  put(KEY, { v: v + 1, ops: ops.slice(-OPS_KEPT) });
+  update(() => ops, put, get);
 }
 
 /** How many optimistic ops the shared file keeps, newest last. */
@@ -190,12 +239,25 @@ const OPS_KEPT = 50;
 export function begin({ kind, tasks, board, folder, extra = {}, now = Date.now(), get = shared, put = setShared }) {
   const key = folderKey(folder);
   const ids = [...new Set(tasks)];
-  const { ops } = read(get);
+  let made = null;
+  update((ops) => {
+    made = admit(ops, { kind, ids, key, board, extra, now });
+    return made === null ? null : [...ops.filter((op) => alive(op, now) && !supersedesOp(op, kind, key, ids)), made];
+  }, put, get);
+  return made;
+}
+
+/** Whether a new `kind` op on `ids` ends `op` (a Review's card is where the verb was pressed). */
+function supersedesOp(op, kind, key, ids) {
+  return kind !== "review" && op.kind === "review" && op.folder === key && op.tasks.some((id) => ids.includes(id));
+}
+
+/** The op a press makes, or null when a task already has one under way (see [`begin`]). */
+function admit(ops, { kind, ids, key, board, extra, now }) {
   // A Review only opens the card (no answer to wait for): a verb pressed from that card
   // (Accept, Send back, Drop) ends it instead of being turned away by it. Without this the
   // Accept the person presses in the dialog they just opened is ignored, and nothing says so.
-  const supersedes = (op) => kind !== "review" && op.kind === "review" && op.folder === key && op.tasks.some((id) => ids.includes(id));
-  const live = ops.filter((op) => alive(op, now) && !supersedes(op));
+  const live = ops.filter((op) => alive(op, now) && !supersedesOp(op, kind, key, ids));
   const askKey = extra.ask ? `${ids[0]}/${extra.ask}` : null;
   // A task with an action still waiting for its answer takes no second press; once
   // confirmed, only the same verb again is a double press (Stop right after Start is
@@ -208,7 +270,7 @@ export function begin({ kind, tasks, board, folder, extra = {}, now = Date.now()
       (op.phase === "pending" || op.kind === kind),
   );
   if (busy) return null;
-  const op = {
+  return {
     id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     kind,
     folder: key,
@@ -219,18 +281,10 @@ export function begin({ kind, tasks, board, folder, extra = {}, now = Date.now()
     at: now,
     since: now,
   };
-  write([...live, op], put, get);
-  return op;
 }
 
 function change(id, edit, { get = shared, put = setShared } = {}) {
-  const { ops } = read(get);
-  if (!ops.some((op) => op.id === id)) return;
-  write(
-    ops.map((op) => (op.id === id ? edit(op) : op)),
-    put,
-    get,
-  );
+  update((ops) => (ops.some((op) => op.id === id) ? ops.map((op) => (op.id === id ? edit(op) : op)) : null), put, get);
 }
 
 /** The service accepted it: the effect stays until a board shows the outcome (or [`CONFIRMED_MS`]). */
@@ -245,14 +299,47 @@ export function fail(id, text, now = Date.now(), io = {}) {
 
 /** Ends an op with no outcome to show (a Review whose card closed). */
 export function finish(id, io = {}) {
-  const { ops } = read(io.get ?? shared);
-  if (!ops.some((op) => op.id === id)) return;
-  write(
-    ops.filter((op) => op.id !== id),
-    io.put ?? setShared,
-    io.get ?? shared,
-  );
+  update((ops) => (ops.some((op) => op.id === id) ? ops.filter((op) => op.id !== id) : null), io.put ?? setShared, io.get ?? shared);
 }
+
+/**
+ * Marks failed every op still pending past [`STALE_MS`] (a Review excepted: it has
+ * no answer to wait for). The pane that pressed it answers it, but that pane may
+ * have been closed before the answer came (a row's pill, then a drill-in that
+ * unloads the list), and then nobody would: any pane's beat calls this (D24).
+ * Answers how many it marked.
+ */
+export function sweep(now = Date.now(), io = {}) {
+  const get = io.get ?? shared;
+  const stale = (op) => op.phase === "pending" && op.kind !== "review" && now - (op.at ?? 0) >= STALE_MS && alive(op, now);
+  if (!read(get).ops.some(stale)) return 0;
+  let count = 0;
+  update(
+    (ops) => {
+      count = ops.filter(stale).length;
+      return count === 0 ? null : ops.map((op) => (stale(op) ? { ...op, phase: "failed", since: now, error: `${LABEL_VERB[op.kind] ?? "Action"} ${op.tasks[0] ?? ""}: ${UNANSWERED}`.replace(/\s+:/, ":") } : op));
+    },
+    io.put ?? setShared,
+    get,
+  );
+  return count;
+}
+
+/** The verbs' words for a line about an op ("Accept SHPR-3: …"), as the client's refusal lines say them. */
+const LABEL_VERB = {
+  "task.accept": "Accept",
+  "task.start": "Start",
+  "task.retry": "Retry",
+  "task.review_again": "Retry review",
+  "task.stop": "Stop",
+  "task.drop": "Drop",
+  "task.reopen": "Reopen",
+  "task.override": "Override",
+  "task.drop_many": "Drop",
+  "ask.answer": "Answer",
+  "task.resend_brief": "Resend brief",
+  "need.dismiss": "Dismiss",
+};
 
 /** Ends a task's Review op, whichever it is (the card is closed). */
 export function finishReview(task, folder, io = {}) {
@@ -301,8 +388,34 @@ export function resolved(op, board) {
   if (op.kind === "task.accept" && op.phase === "confirmed" && tried) {
     const bad = (tried.failed ?? []).find((entry) => entry.step === "land" && op.tasks.includes(entry.task));
     if (bad && Number(tried.at_ms) >= (op.confirmedAt ?? Infinity)) return "failed";
+    // A pass that ran after the approval was recorded and left the task as it was at
+    // the press (Ready): the merge waits on something else (a base that is behind, a
+    // gate run again, a forge that cannot be reached). "Merging…" steps aside now, with
+    // that pass's words, rather than holding for a minute and then snapping back (D24).
+    const self = op.items?.[0];
+    const raw = find(board, op.tasks[0]);
+    if (
+      raw &&
+      self &&
+      Number(tried.at_ms) >= (op.confirmedAt ?? Infinity) + PASS_GRACE_MS &&
+      raw.status === self.from?.status &&
+      word(raw) === self.from?.word
+    ) {
+      return "stalled";
+    }
   }
   return "waiting";
+}
+
+/** The plain line for an Accept a pass did not merge: that pass's own words for the task. */
+function stallLine(op, board) {
+  const id = op.tasks[0] ?? "";
+  const raw = find(board, id);
+  const step = (board?.last_tick?.failed ?? []).find((entry) => entry.task === id);
+  const said = [step?.error, raw?.derived?.reason, raw?.last_status?.message]
+    .map((text) => String(text ?? "").replace(/^Waiting:\s*/, "").trim())
+    .find((text) => text !== "");
+  return said ? `Accepted ${id}; not merged yet: ${said}` : `Accepted ${id}; the last pass did not merge it yet`;
 }
 
 /** The plain line for a failed land, like the status bar's. */
@@ -339,8 +452,13 @@ export function overlay(board, folder, ops, now = Date.now()) {
       error = { op: op.id, task: op.tasks[0] ?? null, text: op.error ?? "" };
       continue;
     }
-    if (resolved(op, board) === "failed") {
+    const outcome = resolved(op, board);
+    if (outcome === "failed") {
       error = { op: op.id, task: op.tasks[0] ?? null, text: landError(op, board) };
+      continue;
+    }
+    if (outcome === "stalled") {
+      error = { op: op.id, task: op.tasks[0] ?? null, text: stallLine(op, board) };
       continue;
     }
     notes.push({ op: op.id, kind: op.kind, tasks: op.tasks, text: `${NOTICE[op.kind] ?? "Working on"} ${op.tasks.join(", ")}…` });

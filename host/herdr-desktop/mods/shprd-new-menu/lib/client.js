@@ -78,6 +78,12 @@ export const ROSTER_WAIT = 20_000;
 /** How long the long poll waits at the service before it answers `204`. */
 export const POLL_WAIT = 20;
 
+/**
+ * What a conditional read answers when the service said `304`: the caller's copy
+ * is still the board, and no body was sent (D17).
+ */
+export const UNCHANGED = Object.freeze({ unchanged: true });
+
 /** The error a failed call raises, carrying what the service said. */
 export class ServiceError extends Error {
   /**
@@ -409,11 +415,25 @@ export function syncRepo(owner) {
   owner.state = owner.cache.get();
 }
 
-/** Keeps a board for the repository `client` read it from, drawing it when that one is shown. */
+/**
+ * Keeps a board for the repository `client` read it from, drawing it when that one is shown.
+ *
+ * [`UNCHANGED`] (a `304`) keeps the board held, the same object, so nothing drawn
+ * from it is rebuilt, and only says the read was answered (`readAt`, which is what
+ * [`canHold`] measures). Answers whether the board changed, so a pane repaints only
+ * when it did (D19).
+ */
 export function remember(owner, client, board) {
+  if (board === UNCHANGED) {
+    owner.readAt = Date.now();
+    owner.holding = null;
+    return false;
+  }
   if (!owner.cache) {
     owner.state = board;
-    return;
+    owner.readAt = Date.now();
+    owner.holding = null;
+    return true;
   }
   owner.cache.set(client?.folder ?? null, board);
   owner.readAt = Date.now();
@@ -422,6 +442,22 @@ export function remember(owner, client, board) {
     owner.shownKey = owner.cache.key();
     owner.state = owner.cache.get();
   }
+  return true;
+}
+
+/** The `version` of the board `owner` holds for `client`'s repository, or null when it holds none. */
+export function heldVersion(owner, client = owner.client) {
+  const board = owner.cache ? owner.cache.raw(client?.folder ?? null) : owner.state;
+  return typeof board?.version === "string" && board.version !== "" ? board.version : null;
+}
+
+/**
+ * Reads the board for `client`'s repository as a conditional read: the service
+ * sends no body when the version held is still its own (D17). Answers whether the
+ * board changed ([`remember`]).
+ */
+export async function readBoard(owner, client = owner.client) {
+  return remember(owner, client, await client.state(heldVersion(owner, client)));
 }
 
 /** Throws every cached board away: the service they came from is gone. */
@@ -851,7 +887,13 @@ const registered = new Map();
 /** How often a repository with no running coordinator is asked to start one, at most. */
 export const WAKE_EVERY_MS = 20_000;
 
-/** When each repository (by service and id) was last asked, in epoch milliseconds. */
+/**
+ * When each repository (by service and id) was last asked, in epoch milliseconds.
+ *
+ * Module state is per mod (each mod has its own copy of this file), so only the
+ * window's one board reader asks ([`wakeCoordinator`] is called from `lib/feed.js`):
+ * eight copies used to each send their own `POST /api/repos` (D21).
+ */
 const woken = new Map();
 
 /** Forgets when repositories were asked to start their coordinator (a test's). */
@@ -960,6 +1002,9 @@ export class Client {
       let text;
       try {
         answer = await this.fetch(url, init);
+        // A conditional read whose version is current: nothing was sent, the
+        // caller's copy stands ([`UNCHANGED`]).
+        if (answer.status === 304) return UNCHANGED;
         text = await answer.text();
       } catch (err) {
         // The connection was refused or dropped (a service restarting, D32): that
@@ -1001,11 +1046,14 @@ export class Client {
    * A panel paints this, so it is read strictly: the answer is the board or a
    * [`noAnswer`], never `null` left to be mistaken for "nothing new" (bug 5 of
    * the M10 gate: a panel kept painting a service that had restarted).
+   *
+   * `since` is the `version` of the board the caller holds: when it is still the
+   * service's, the answer is [`UNCHANGED`] and no body is sent (D17). Waking a
+   * coordinator is the window's one reader's job (`lib/feed.js`), not every read's.
    */
-  async state() {
-    const board = await this.call("GET", "/api/state", { strict: true });
-    this.wakeCoordinator(board);
-    return board;
+  async state(since = null) {
+    const path = since ? `/api/state?since=${encodeURIComponent(since)}` : "/api/state";
+    return this.call("GET", path, { strict: true });
   }
 
   /**

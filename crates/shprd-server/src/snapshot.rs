@@ -31,6 +31,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
     let index = shprd_views::cards::EscalationIndex::new(state);
     SnapshotDto {
         seq: state.last_seq,
+        version: None,
         run: state.run.as_ref().map(|run| RunDto {
             id: run.run_id.clone(),
             repo: run.repo.clone(),

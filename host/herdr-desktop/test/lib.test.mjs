@@ -281,6 +281,8 @@ test("every call carries the token, and a write carries x-shprd too", async () =
 });
 
 test("a shown repository with no running coordinator asks the service to start one, at most once in a while", async () => {
+  // Only the window's one board reader asks (`lib/feed.js`, D21): a read of the board
+  // asks nothing by itself.
   forgetWoken();
   let live = [];
   const calls = [];
@@ -295,14 +297,17 @@ test("a shown repository with no running coordinator asks the service to start o
     { fetch: doFetch },
   );
   await client.state();
-  await client.state();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(calls.filter((c) => c === "POST /api/repos").length, 0, `a plain read wakes nothing: ${calls}`);
+  client.wakeCoordinator(await client.state());
+  client.wakeCoordinator(await client.state());
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(calls.filter((c) => c === "POST /api/repos").length, 1, `${calls}`);
   // A running coordinator is left alone.
   forgetWoken();
   calls.length = 0;
   live = [{ role: "coordinator", program: "claude" }];
-  await client.state();
+  client.wakeCoordinator(await client.state());
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(calls.filter((c) => c === "POST /api/repos").length, 0, `${calls}`);
   assert.ok(WAKE_EVERY_MS >= 10_000);
@@ -505,7 +510,7 @@ test("the change file is read through the injected reader", async () => {
   assert.equal(await readChange("/nowhere"), null);
 });
 
-test("following reports the first reading and then only real changes", async () => {
+test("following takes the first reading as its baseline and reports only real changes", async () => {
   const dir = "/state/shprd";
   const file = changeFile(dir);
   let text = '{"seq": 1, "at_ms": 10}';
@@ -540,10 +545,9 @@ test("following reports the first reading and then only real changes", async () 
     { read, watch },
   );
   await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.deepEqual(seen, [
-    { seq: 1, at: 10 },
-    { seq: 2, at: 20 },
-  ]);
+  // The caller has just read what the file says when the loop starts: that is not a
+  // change, or every attach reads the board twice (D21).
+  assert.deepEqual(seen, [{ seq: 2, at: 20 }]);
   void loop;
 });
 
@@ -561,7 +565,22 @@ test("a watcher that rejects ends the loop instead of the panel", async () => {
       },
     },
   );
-  assert.equal(read, 1, "the first reading still happened");
+  assert.equal(read, 0, "the baseline is not a change, and the loop ended");
+  let initial = 0;
+  await followChanges(
+    "/state/shprd",
+    () => {
+      initial += 1;
+    },
+    {
+      initial: true,
+      read: async () => '{"seq": 1, "at_ms": 1}',
+      watch: async () => {
+        throw new Error("the folder is not there");
+      },
+    },
+  );
+  assert.equal(initial, 1, "a caller that asks for the first reading gets it");
 });
 
 // SHPR-19: a mod's only clock is `cx.sleep` and the runtime allows 1024

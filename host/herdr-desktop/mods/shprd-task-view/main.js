@@ -15,18 +15,16 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { props, shared, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { VIEW_WORDS, artifactSections, streamLines } from "./lib/taskview.js";
 import { threadAgent } from "./lib/accept.js";
 import { card as surface, cardHeader, note } from "./lib/panel.js";
 import { TEXT, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
 
 /** How often the stream re-reads the agent's screen, ms. */
 const STREAM_MS = 1500;
-/** How often the board is read when the change file says nothing, ms. */
-const FLOOR_MS = 4000;
 
 export default class TaskView extends View {
   init(_props, cx) {
@@ -37,11 +35,13 @@ export default class TaskView extends View {
     adoptCache(this);
     this.client = null;
     this.failure = null;
-    this.watching = false;
     this.screen = null;
     this.screenFor = null;
     this.refresh();
-    cx.timer.every(this.kind === "stream" ? STREAM_MS : FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (D17, D20); the stream's screen is
+    // read on its own fast beat, never with the board.
+    followFeed(this, cx);
+    if (this.kind === "stream") cx.timer.every(STREAM_MS, (cx) => this.screenBeat(cx));
     watchSwitch(this, cx);
   }
 
@@ -73,15 +73,35 @@ export default class TaskView extends View {
         return;
       }
       this.client = next.client;
-      this.follow();
-      remember(this, this.client, await this.client.state());
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.failure = null;
+      // A 304 is the board this pane already draws: no repaint (D19).
+      if (!changed && quiet) return;
       if (this.kind === "stream") await this.readScreen();
     } catch (err) {
       // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
       onReadError(this, err);
     }
     cx.notify();
+  }
+
+  /**
+   * The stream's own beat: the agent's screen only, once at a time, and a repaint
+   * only when it changed. The board is not read here (D20): it comes from the
+   * window's one reader when it moves.
+   */
+  async screenBeat(cx) {
+    if (this.screenBusy || !this.client || !this.state) return;
+    this.screenBusy = true;
+    try {
+      const before = this.screenFor === null ? null : `${this.screenFor}\n${(this.screen ?? []).join("\n")}`;
+      await this.readScreen();
+      const after = this.screenFor === null ? null : `${this.screenFor}\n${(this.screen ?? []).join("\n")}`;
+      if (after !== before) cx.notify();
+    } finally {
+      this.screenBusy = false;
+    }
   }
 
   /** The agent's recent screen, for the task and agent that are open. */
@@ -100,19 +120,6 @@ export default class TaskView extends View {
     } catch {
       // A screen that cannot be read now is kept as it was.
     }
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   render() {

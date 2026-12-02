@@ -29,7 +29,8 @@ mods_for() {
     board.js) echo "shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-chat shprd-tabs shprd-pane shprd-spaces shprd-toasts shprd-jump shprd-agents shprd-task-view shprd-menu shprd-new-menu shprd-prompt" ;;
     client.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view" ;;
     optimistic.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view" ;;
-    watch.js) echo "shprd-tasks shprd-chat shprd-status shprd-spaces shprd-toasts shprd-accept shprd-task-pr shprd-agents shprd-task-view" ;;
+    watch.js) echo "shprd-tasks shprd-chat shprd-status shprd-spaces shprd-toasts shprd-accept shprd-task-pr shprd-agents shprd-task-view shprd-chrome shprd-tabs" ;;
+    feed.js) echo "shprd-chrome shprd-tasks shprd-chat shprd-status shprd-spaces shprd-toasts shprd-accept shprd-task-pr shprd-agents shprd-task-view shprd-tabs" ;;
     spaces.js) echo "shprd-status shprd-spaces shprd-toasts shprd-jump shprd-tasks shprd-accept shprd-chat shprd-pane" ;;
     newspace.js) echo "shprd-newspace" ;;
     tree.js) echo "shprd-spaces shprd-agents shprd-tasks shprd-accept shprd-toasts shprd-task-view shprd-jump shprd-chat" ;;

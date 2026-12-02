@@ -22,6 +22,14 @@ export type SnapshotDto = {
  */
 seq: number, 
 /**
+ * The version of this board as served: the `ETag` of `GET /api/state`, which a
+ * client sends back as `?since=` (or `If-None-Match`) to get a `304` while
+ * nothing changed. It is in the body too, for a client that cannot read a
+ * response's headers (a Herdr mod's `fetch`). `None` when the board was not
+ * served through the cache (a fold read directly, a test).
+ */
+version?: string, 
+/**
  * The run's identity, once it has started; `null` before `shprd run start`.
  */
 run: RunDto | null, 

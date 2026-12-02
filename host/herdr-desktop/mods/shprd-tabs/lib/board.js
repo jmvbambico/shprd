@@ -682,7 +682,7 @@ export function extraActions(task, state = null) {
   if (!task?.accepted_failure && /gate/i.test(blocked)) extra.push({ ...CARD_ACTS.override });
   if (/behind|out of date|sync/i.test(String(task?.derived?.reason ?? ""))) extra.push({ ...CARD_ACTS.sync });
   // Readmit: one per agent of this task's attempts that the run marks dry.
-  const dry = new Set((state?.agents ?? []).filter((agent) => agent?.dry).map((agent) => agent.id));
+  const dry = drySet(state);
   const seen = new Set();
   for (const attempt of task?.attempts ?? []) {
     const id = attempt?.agent;
@@ -691,6 +691,18 @@ export function extraActions(task, state = null) {
     extra.push({ ...CARD_ACTS.readmit, id: `readmit-${id}`, label: `Readmit ${id}`, agent: id });
   }
   return extra;
+}
+
+/** The agents a board marks dry, worked out once per board rather than once per row (D19). */
+const DRY = new WeakMap();
+function drySet(state) {
+  if (!state || typeof state !== "object") return new Set();
+  let dry = DRY.get(state);
+  if (!dry) {
+    dry = new Set((state.agents ?? []).filter((agent) => agent?.dry).map((agent) => agent.id));
+    DRY.set(state, dry);
+  }
+  return dry;
 }
 
 /** A needs-you row's acts from its newest decision card, or null to use the default. */

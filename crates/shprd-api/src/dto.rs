@@ -814,6 +814,14 @@ impl From<shprd_views::cards::CardKind> for CardKindDto {
 pub struct SnapshotDto {
     /// The log sequence this snapshot was folded up to.
     pub seq: u64,
+    /// The version of this board as served: the `ETag` of `GET /api/state`, which a
+    /// client sends back as `?since=` (or `If-None-Match`) to get a `304` while
+    /// nothing changed. It is in the body too, for a client that cannot read a
+    /// response's headers (a Herdr mod's `fetch`). `None` when the board was not
+    /// served through the cache (a fold read directly, a test).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
     /// The run's identity, once it has started; `null` before `shprd run start`.
     #[serde(default)]
     pub run: Option<RunDto>,

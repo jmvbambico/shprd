@@ -22,15 +22,15 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { keys, run, shared, spaces, theme, window } from "herdr";
 
-import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, onNoService, onReadError, reason, remember, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { counts, lastFailure, runShort, since } from "./lib/board.js";
 import { needTask } from "./lib/asks.js";
 import { badge, countBadge, icon, openNeeds, openSettings } from "./lib/panel.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { followChanges } from "./lib/watch.js";
+import { followFeed } from "./lib/feed.js";
 
-/** How often the bar reads the board even when nothing wakes it. */
-const FLOOR_MS = 5000;
+/** How often the bar looks at the shown folder's git branch (a file read, no request), ms. */
+const BRANCH_MS = 5000;
 /**
  * How wide the last pass's failure may be: one line of it, cut, never wider.
  *
@@ -48,14 +48,19 @@ export default class Status extends View {
     this.service = null;
     this.client = null;
     this.cx = cx;
-    this.watching = false;
     this.branch = null;
     this.refresh();
-    // The change file is the live arm, exactly as in the panels: a bar that only
-    // polled would be a minute behind the board beside it. The timer is the
-    // floor, so a service that started after the window did is found anyway.
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx));
+    // The board comes from the window's one reader (`lib/feed.js`, D17): this bar reads
+    // only when the reader's token names a board it does not hold, and on its own slow floor.
+    followFeed(this, cx);
     watchSwitch(this, cx);
+    // The branch is a file of the folder's own, not the service's: it keeps its own beat.
+    cx.timer.every(BRANCH_MS, (cx) => {
+      const was = this.branch;
+      this.readBranch().then(() => {
+        if (this.branch !== was) cx.notify();
+      });
+    });
   }
 
   /**
@@ -105,28 +110,17 @@ export default class Status extends View {
         return;
       }
       this.client = next.client;
-      this.follow();
       this.service = this.client.record;
-      remember(this, this.client, await this.client.state());
+      const quiet = this.failure === null && !this.holding;
+      const changed = await readBoard(this);
       this.failure = null;
+      // A 304 is the board this pane already draws: no repaint (D19).
+      if (!changed && quiet) return;
     } catch (err) {
       // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
       if (!onReadError(this, err)) this.service = null;
     }
     cx.notify();
-  }
-
-  /** Follows the service's change file for as long as this copy lives. */
-  follow() {
-    if (!this.client || this.watching === this.client.dir) return;
-    // The service follows the shown repository: a new directory is a new watch,
-    // and the loop on the old one ends at its next look.
-    this.watching = this.client.dir;
-    const cx = this.cx;
-    const dir = this.client.dir;
-    cx.spawn(async () => {
-      await followChanges(dir, () => this.refresh(cx), { stop: () => this.watching !== dir });
-    });
   }
 
   /**

@@ -33,9 +33,9 @@
 //! Nothing typed is ever logged, and nothing is replayed: input that did not
 //! reach the pane is the person's to retype, which the page says.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -70,8 +70,35 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many lines of the pane one read asks for.
 pub const READ_LINES: usize = 200;
 
-/// How often the pane is looked at.
+/// How often the pane is looked at while its screen moves.
 const POLL: Duration = Duration::from_millis(400);
+
+/// How many unchanged looks in a row keep the fast pace before it slows down.
+const STILL_FAST: u32 = 5;
+
+/// The slowest a pane whose screen stands still is looked at.
+///
+/// Each socket used to ask the multiplexer every [`POLL`] whether or not the
+/// screen had changed: up to 20 blocking reads a second with eight sockets open
+/// (audit S22). A screen that has not moved for two seconds is now looked at
+/// less and less often, down to this; a key or text from the page, or a screen
+/// that moved, brings the fast pace back at once.
+const POLL_IDLE: Duration = Duration::from_secs(2);
+
+/// How long one read of a pane serves every socket that watches it.
+///
+/// Two pages on the same pane (a phone and a laptop) share one read instead of
+/// each asking for their own.
+const SHARE: Duration = POLL;
+
+/// When to look again after `still` unchanged looks in a row.
+fn poll_after(still: u32) -> Duration {
+    if still < STILL_FAST {
+        return POLL;
+    }
+    let doublings = (still - STILL_FAST + 1).min(8);
+    POLL.saturating_mul(1 << doublings).min(POLL_IDLE)
+}
 
 /// A key the page may press, parsed from the word it sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,12 +181,17 @@ pub trait TerminalHost: Send + Sync {
     fn keys(&self, pane: &str, keys: &[TermKey]) -> Result<(), String>;
 }
 
+/// One pane's last read: when, and what it answered.
+type Screen = (Instant, Result<String, String>);
+
 /// The host a service holds, with a `Debug` that never prints one, and the count
 /// of terminals open right now.
 #[derive(Clone, Default)]
 pub struct TerminalPort {
     host: Option<Arc<dyn TerminalHost>>,
     open: Arc<AtomicUsize>,
+    /// The last read of each watched pane, shared by every socket on it ([`SHARE`]).
+    screens: Arc<Mutex<HashMap<String, Screen>>>,
 }
 
 impl TerminalPort {
@@ -172,13 +204,31 @@ impl TerminalPort {
     pub fn with(host: Arc<dyn TerminalHost>) -> Self {
         Self {
             host: Some(host),
-            open: Arc::new(AtomicUsize::new(0)),
+            ..Self::default()
         }
     }
 
     /// The host, when one is wired.
     pub fn get(&self) -> Option<&Arc<dyn TerminalHost>> {
         self.host.as_ref()
+    }
+
+    /// `pane`'s screen, from a read another socket made less than [`SHARE`] ago
+    /// or from `host` now. Blocking: call it off the runtime.
+    fn read_shared(&self, host: &dyn TerminalHost, pane: &str) -> Result<String, String> {
+        if let Ok(screens) = self.screens.lock()
+            && let Some((at, screen)) = screens.get(pane)
+            && at.elapsed() < SHARE
+        {
+            return screen.clone();
+        }
+        let screen = host.read(pane, READ_LINES);
+        if let Ok(mut screens) = self.screens.lock() {
+            // A pane nobody has looked at for a while is forgotten.
+            screens.retain(|_, (at, _)| at.elapsed() < POLL_IDLE * 5);
+            screens.insert(pane.to_owned(), (Instant::now(), screen.clone()));
+        }
+        screen
     }
 }
 
@@ -320,6 +370,7 @@ async fn pump(
     let mut poll_at = opened;
     let mut input_open = false;
     let mut seq: u64 = 0;
+    let mut still: u32 = 0;
     let mut last: Option<String> = None;
     let mut times: VecDeque<Instant> = VecDeque::new();
     loop {
@@ -333,7 +384,16 @@ async fn pump(
                         return;
                     }
                     match client_message(&mut socket, &host, &pane, &mut input_open, &text, &state, &door).await {
-                        Next::Go => {}
+                        Next::Go => {
+                            // Something was typed: its echo is worth seeing soon.
+                            if matches!(
+                                serde_json::from_str::<TerminalClientMsg>(&text),
+                                Ok(TerminalClientMsg::Input { .. } | TerminalClientMsg::Key { .. })
+                            ) {
+                                still = 0;
+                                poll_at = poll_at.min(Instant::now() + POLL);
+                            }
+                        }
                         Next::Close(code, reason) => {
                             close(&mut socket, code, reason).await;
                             return;
@@ -379,11 +439,12 @@ async fn pump(
         if now < poll_at {
             continue;
         }
-        poll_at = now + POLL;
+        poll_at = now + poll_after(still);
         let read = {
             let host = host.clone();
             let pane = pane.clone();
-            tokio::task::spawn_blocking(move || host.read(&pane, READ_LINES)).await
+            let port = state.terminal.clone();
+            tokio::task::spawn_blocking(move || port.read_shared(host.as_ref(), &pane)).await
         };
         let text = match read {
             Ok(Ok(text)) => text,
@@ -395,7 +456,13 @@ async fn pump(
             Err(_) => return,
         };
         if last.as_deref() == Some(text.as_str()) {
+            still = still.saturating_add(1);
+            poll_at = now + poll_after(still);
             continue;
+        }
+        if still > 0 {
+            still = 0;
+            poll_at = now + POLL;
         }
         let (shown, cut) = cap_screen(&text);
         seq += 1;
@@ -582,6 +649,65 @@ mod tests {
         assert_eq!(TermKey::parse("enter"), Some(TermKey::Enter));
         assert_eq!(TermKey::parse("ctrl+d"), None);
         assert_eq!(TermKey::parse("a"), None);
+    }
+
+    #[test]
+    fn a_still_screen_is_looked_at_less_and_less_often() {
+        assert_eq!(poll_after(0), POLL);
+        assert_eq!(
+            poll_after(STILL_FAST - 1),
+            POLL,
+            "two seconds at the fast pace"
+        );
+        assert_eq!(poll_after(STILL_FAST), POLL * 2);
+        assert_eq!(poll_after(STILL_FAST + 1), POLL * 4);
+        assert_eq!(poll_after(STILL_FAST + 2), POLL_IDLE);
+        assert_eq!(poll_after(u32::MAX), POLL_IDLE);
+    }
+
+    /// A host that counts its reads.
+    struct Counting(AtomicUsize);
+
+    impl TerminalHost for Counting {
+        fn resolve(&self, _space: &str, _pane: Option<&str>) -> Result<String, String> {
+            Ok("p1".into())
+        }
+        fn read(&self, pane: &str, _lines: usize) -> Result<String, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("screen of {pane}"))
+        }
+        fn write(&self, _pane: &str, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn keys(&self, _pane: &str, _keys: &[TermKey]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn sockets_on_one_pane_share_a_read() {
+        let host = Arc::new(Counting(AtomicUsize::new(0)));
+        let port = TerminalPort::with(host.clone());
+        assert_eq!(
+            port.read_shared(host.as_ref(), "p1").unwrap(),
+            "screen of p1"
+        );
+        assert_eq!(
+            port.read_shared(host.as_ref(), "p1").unwrap(),
+            "screen of p1"
+        );
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            1,
+            "the second socket used the first read"
+        );
+        port.read_shared(host.as_ref(), "p2").unwrap();
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            2,
+            "another pane is its own read"
+        );
     }
 
     #[test]
