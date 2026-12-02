@@ -59,4 +59,33 @@ describe("useBoard", () => {
     await waitFor(() => expect(result.current.state?.version).toBe("v2"));
     expect(asked).toHaveLength(3);
   });
+
+  it("toasts no old news when a page opened during an outage reads its first board (ND8)", async () => {
+    const calls: ((value: SnapshotDto | null) => void)[] = [];
+    const rejects: ((error: unknown) => void)[] = [];
+    const sockets: SocketHandlers[] = [];
+    const client = {
+      stateSince: () =>
+        new Promise<SnapshotDto | null>((resolve, reject) => {
+          calls.push(resolve);
+          rejects.push(reject);
+        }),
+      connect: (handlers: SocketHandlers): Socket => {
+        sockets.push(handlers);
+        return { send: () => undefined, close: () => undefined };
+      },
+      changes: () => new Promise<ChangeDto | null>(() => undefined),
+    } as unknown as ApiClient;
+    const { result } = renderHook(() => useBoard(client));
+    await act(async () => rejects[0]?.(new Error("down")));
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+    // The service is back: the poll from 0 brings the whole log with one notice.
+    const old = Array.from({ length: 3 }, (_, n) => ({ seq: n + 1, at_ms: 1, kind: "task_landed", task: `T${n}` }));
+    act(() => {
+      sockets[0]?.change?.({ seq: 3, events: old } as unknown as ChangeDto);
+    });
+    await act(async () => calls[1]?.({ ...board("v1", 200), tasks: [{ id: "T0", title: "x", status: "integrated", derived: {} }] } as unknown as SnapshotDto));
+    await waitFor(() => expect(result.current.phase).toBe("ready"));
+    expect(result.current.toasts).toEqual([]);
+  });
 });
