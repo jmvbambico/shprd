@@ -1165,6 +1165,7 @@ export function passwordRequest({ set, mode, current = "", next = "", again = ""
  */
 export function passwordWord(read) {
   if (!read?.data) return null;
+  if (read.data.unreadable === true) return `The password file could not be read: ${read.data.path ?? "unknown path"}`;
   if (read.data.set !== true) return "Not set";
   return read.data.key === true ? "Set" : "Set · enter it once here";
 }

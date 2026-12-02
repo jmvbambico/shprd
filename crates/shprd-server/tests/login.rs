@@ -846,3 +846,38 @@ async fn the_token_alone_cannot_accept_or_override_when_no_password_is_set() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_unreadable_password_file_reads_the_same_in_settings_and_at_accept() {
+    let fixture = Fixture::new();
+    // A directory where the file belongs: it exists but cannot be read as one.
+    let file = PasswordStore::new(fixture.state.path())
+        .path()
+        .to_path_buf();
+    std::fs::create_dir(&file).expect("a directory in the file's place");
+
+    let state = fixture
+        .send(Call::get("/api/password").with_token(&fixture.token))
+        .await;
+    assert_eq!(state.status, StatusCode::OK, "{:?}", state.body);
+    assert_eq!(state.json()["set"], json!(false));
+    assert_eq!(state.json()["unreadable"], json!(true));
+    assert_eq!(
+        state.json()["path"],
+        json!(file.display().to_string()),
+        "Settings names the file"
+    );
+
+    let reply = fixture
+        .send(
+            Call::post(
+                "/api/action",
+                json!({"kind": "task.accept", "task": "T1", "reason": "x"}),
+            )
+            .with_token(&fixture.token)
+            .with_origin(ORIGIN)
+            .with_write_header(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
+}

@@ -68,6 +68,17 @@ pub struct PasswordStore {
     path: PathBuf,
 }
 
+/// What reading the password file found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordState {
+    /// A password is set.
+    Set,
+    /// There is no password file.
+    NotSet,
+    /// The file is there but could not be read or understood.
+    Unreadable,
+}
+
 /// What `web-auth.json` holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
@@ -98,6 +109,23 @@ impl PasswordStore {
     /// anything about the password.
     pub fn is_set(&self) -> Result<bool, RemoteError> {
         Ok(self.read()?.is_some())
+    }
+
+    /// What the password file says, with an unreadable file kept apart from
+    /// "not set". Every gate and every display answers from this one reading.
+    pub fn state(&self) -> PasswordState {
+        match self.is_set() {
+            Ok(true) => PasswordState::Set,
+            Ok(false) => PasswordState::NotSet,
+            Err(_) => PasswordState::Unreadable,
+        }
+    }
+
+    /// Whether a password is set, failing closed: an unreadable file is not set.
+    ///
+    /// The Accept/Override gate and Settings both use this, so they agree.
+    pub fn is_set_closed(&self) -> bool {
+        self.state() == PasswordState::Set
     }
 
     /// Sets `password`, replacing any earlier one.
