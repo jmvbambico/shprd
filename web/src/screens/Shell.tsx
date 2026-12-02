@@ -107,6 +107,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
     if (task && canReview(task)) {
       setSelected("tasks");
       setThread(task.id);
+      setDropFirst(false);
       setAccepting(task.id);
     } else if (task && toast.level === "warning") {
       openThread(task.id);
@@ -163,6 +164,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             onSpace={setAgentSpace}
             board={board.state}
             onReload={board.reload}
+            onReview={review}
           />
         ) : screen === "tasks" ? (
           thread !== null && layout !== "phone" ? (
@@ -227,7 +229,10 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
           taskId={accepting}
           startDropping={dropFirst}
           device={layout}
-          onClose={() => setAccepting(null)}
+          onClose={() => {
+            setAccepting(null);
+            setDropFirst(false);
+          }}
         />
       ) : null}
 

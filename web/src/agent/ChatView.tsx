@@ -34,6 +34,8 @@ export interface ChatViewProps {
   cards?: Card[];
   /** An answer to a card went through: the board should be read again. */
   onAnswered?: () => Promise<void> | void;
+  /** A card's Review: opens the task's Accept card. */
+  onReview?: (task: string) => void;
   /** What the person calls the coordinator (its role's name). */
   coordinatorName?: string;
 }
@@ -44,7 +46,7 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 }
 
 /** One space's chat. */
-export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator" }: ChatViewProps) {
+export function ChatView({ client, space, cards = [], onAnswered, onReview, coordinatorName = "the coordinator" }: ChatViewProps) {
   const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
   const [draft, setDraft] = useState("");
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
@@ -133,7 +135,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
                 {WORDS.top}
               </p>
             ) : row.kind === "card" ? (
-              <AskCard key={row.key} client={client} card={row.card} onAnswered={async () => void (await onAnswered?.())} />
+              <AskCard key={row.key} client={client} card={row.card} onAnswered={async () => void (await onAnswered?.())} onReview={onReview} />
             ) : (
               <Bubble
                 key={row.key}
