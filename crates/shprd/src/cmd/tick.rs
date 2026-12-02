@@ -62,6 +62,20 @@ use crate::ctx::{CliError, Ctx, resolve_home};
 /// variable `shprd land` honours, so a test drives one forge through both paths.
 pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 
+/// The roots the agent CLIs write their records under: the environment they
+/// inherit (`HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`), which
+/// is not the engine's own home. A process with no `HOME` falls back to the
+/// engine's home, as the transcript routes do.
+pub(crate) fn agent_roots(engine_home: &Path) -> shprd_agents::transcript::Roots {
+    let base: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let roots = shprd_agents::transcript::Roots::for_launch(&base);
+    if roots.home.as_os_str().is_empty() {
+        shprd_agents::transcript::Roots::at(engine_home)
+    } else {
+        roots
+    }
+}
+
 /// Runs one advance pass.
 pub fn tick_verb(ctx: &Ctx, args: &TickArgs, home: Option<&Path>) -> Result<(), CliError> {
     let home = resolve_home(home)?;
@@ -211,8 +225,11 @@ pub(crate) fn worker_with_hub(
         // The run is read on each call, not now, so a run that starts after the
         // service does gets its own ladder and briefs directory.
         Some(
-            std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(&repo, home))
-                as shprd_server::FallbackSourceArc,
+            std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(
+                &repo,
+                home,
+                agent_roots(home),
+            )) as shprd_server::FallbackSourceArc,
         )
     };
     // The news' delivery: the coordinator's pane, through the host adapter. A
@@ -225,6 +242,7 @@ pub(crate) fn worker_with_hub(
                 Box::new(std::sync::Arc::clone(&host)),
                 home,
                 &repo,
+                agent_roots(home),
             )),
             settle_ms: settle_ms(home, &repo),
             clock: Arc::new(shprd_core::log::SystemClock),
