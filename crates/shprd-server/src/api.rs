@@ -989,21 +989,16 @@ fn content_version(body: &[u8]) -> String {
 
 /// The version of a built snapshot, whose serialization is `body`.
 ///
-/// A clean pass moves its time (`last_tick.at_ms`) every tick, which gave an idle
-/// board a new version (and a full body read for every client) every pass. So the
-/// time is zeroed on the struct and the snapshot serialized again for the hash. A
-/// pass that failed keeps its time in the version: a client toasts each failed pass.
+/// A pass moves its time (`last_tick.at_ms`) every tick, which gave an idle board
+/// (or a board whose pass keeps failing the same way) a new version, and a full
+/// body read for every client, every pass. So the time is zeroed on the struct and
+/// the snapshot serialized again for the hash. What failed stays in the hash: a
+/// pass that fails differently is a new version; the same failure again is not.
 fn snapshot_version(snapshot: &mut SnapshotDto, body: &[u8]) -> Result<String, ApiReject> {
-    let clean_pass = snapshot
-        .last_tick
-        .as_ref()
-        .is_some_and(|tick| tick.failed.is_empty());
-    if !clean_pass {
+    let Some(tick) = snapshot.last_tick.as_mut() else {
         return Ok(content_version(body));
-    }
-    if let Some(tick) = snapshot.last_tick.as_mut() {
-        tick.at_ms = 0;
-    }
+    };
+    tick.at_ms = 0;
     let timeless =
         serde_json::to_vec(&*snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
     Ok(content_version(&timeless))
@@ -1959,10 +1954,15 @@ mod board_cache_tests {
                 error: "boom".to_string(),
             }]
         };
-        assert_ne!(
+        assert_eq!(
             build(tick(1, failed()), 0),
             build(tick(2, failed()), 0),
-            "a failed pass keeps its time in the version"
+            "the same failure again is no new version"
+        );
+        assert_ne!(
+            build(tick(1, failed()), 0),
+            build(tick(1, vec![]), 0),
+            "a pass that stops failing is one"
         );
         assert_eq!(
             super::clamp_output_lines(usize::MAX),

@@ -484,7 +484,7 @@ fn watch_transcript(state: &AppState, transcript: &Transcript) {
             let now = size(&path);
             if now != last {
                 last = now;
-                hub.poke();
+                hub.poke_transcript();
             }
         }
         if let Ok(mut held) = shared.watched.lock() {
