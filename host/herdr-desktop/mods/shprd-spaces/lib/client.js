@@ -533,6 +533,9 @@ export async function press(owner, { kind, tasks, send, extra = {} }) {
   }
 }
 
+/** What a card says when no login password was set in Settings yet (SHP-124). */
+export const NO_USER_KEY = "A password must be set in Settings first to answer this here.";
+
 /** The terminal the one service runs in (`hc` takes 1-32 of `a-z 0-9 - _`). */
 export const SERVICE_TERMINAL = "shprd-service";
 
@@ -1097,8 +1100,19 @@ export class Client {
   }
 
   /** `POST /api/asks/answer`: answer one card, exactly once. */
-  answerAsk(task, ask, answer) {
-    return this.call("POST", "/api/asks/answer", { body: { task, ask, answer } });
+  async answerAsk(task, ask, answer) {
+    // Taking a review as it is, dropping, confirming a proposal are the person's own
+    // decision: the service wants the user key (read fresh, as Accept does) on every
+    // card answer. With none, say where to set the password, never "enter it again".
+    const headers = await this.userKeyHeader();
+    try {
+      return await this.call("POST", "/api/asks/answer", { body: { task, ask, answer }, headers });
+    } catch (err) {
+      if (headers === null && err?.code === "reauth") {
+        throw new ServiceError(NO_USER_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
   }
 
   /**

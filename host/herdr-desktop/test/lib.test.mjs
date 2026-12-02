@@ -915,3 +915,27 @@ test("the login password rows ask for what each change needs, and the user key i
   assert.ok(settingNeedsUserKey("tasks.merge") && settingNeedsUserKey("roles.worker.perm"));
   assert.ok(!settingNeedsUserKey("web.tunnel") && !settingNeedsUserKey("roles.worker.title") && !settingNeedsUserKey(undefined));
 });
+
+test("answerAsk carries the user key, and says where to set the password without one", async () => {
+  const doFetch = oneService({
+    "/api/asks/answer": (_url, init) =>
+      init.headers["x-shprd-user-key"]
+        ? { body: { ok: true } }
+        : { status: 401, body: { code: "reauth", message: "enter your password again to do this" } },
+  });
+  forgetRegistered();
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const { userKeyFile } = await import("../mods/lib/userkey.js");
+  const { NO_USER_KEY } = await import("../mods/lib/client.js");
+  herdr.FILES.delete(userKeyFile());
+  await assert.rejects(client.answerAsk("T1", "review-out-6", "take it as it is"), (err) => {
+    assert.equal(err.code, "no-user-key");
+    assert.equal(err.message, NO_USER_KEY);
+    assert.doesNotMatch(err.message, /again/);
+    return true;
+  });
+  herdr.putFile(userKeyFile(), "key-2099\n");
+  assert.deepEqual(await client.answerAsk("T1", "review-out-6", "take it as it is"), { ok: true });
+  const sent = doFetch.calls.filter((c) => c.url.includes("/api/asks/answer")).pop();
+  assert.equal(sent.init.headers["x-shprd-user-key"], "key-2099");
+});
