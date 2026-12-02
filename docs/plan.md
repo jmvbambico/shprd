@@ -239,7 +239,7 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
 
 ```
 M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr desktop ─┬─► M11 web + remote ─┐
-                                                                              └─► M12 herdr TUI ────┴─► M13 audit hardening ─► M14 release ─► (later) rex ─► (last) tuios
+                                                                              └─► M12 herdr TUI ────┴─► M13 audit hardening ─► M13.5 re-audit hardening ─► M14 release ─► (later) rex ─► (last) tuios
 ```
 
 ### Workspace changes
@@ -546,7 +546,7 @@ stream.
 
 ---
 
-## M13 · Audit hardening
+## M13 · Audit hardening (done)
 
 The maintainer's decision (2026-12-01): M13 is the hardening milestone. It fixes
 everything in the full code audit of 2026-12-01
@@ -589,6 +589,56 @@ The L tasks follow: L1 after P1 (same `forge.rs` status code); L3 and L4 after
 P13 (a DTO change regenerates `web/src/gen`).
 
 **Gate:** every audit finding is fixed or recorded as declined in
+[Decisions](decisions.md); the M12 flow still passes.
+
+---
+
+## M13.5 · Re-audit hardening
+
+The maintainer's decision (2026-12-02): M13 is done, and M13.5 fixes everything
+in the re-audit of M13 (`shprd-audit-2026-12-02.html`: four read-only audit
+sections, written at `7c63b1f`, 107 new findings plus the old items M13 left
+partly fixed). It runs on `integration/m13.5`. M13.5 sits between M13 and M14:
+no milestone is renumbered, so M14 (v0.1.0) and every later milestone keep
+their numbers.
+
+**20 fix tasks, SHP-133 to SHP-152:** the re-audit's plan rows T1-T20, in order.
+The audit marked T1-T13 must-fix and T14-T20 later; the maintainer put all of
+them in M13.5.
+
+| Row | Task | Fix |
+|---|---|---|
+| T1 | SHP-133 | fix(security): an ask answer that overrides, drops or confirms a proposal passes the same person check as `/api/action`; three events become engine-only |
+| T2 | SHP-134 | fix(review): findings count only when written after the review was requested; a verdict must end the reviewer's message; the PR body states the real review outcome |
+| T3 | SHP-135 | fix(land): a landing failure after the rounds card gets its own card; a clash cannot be 'taken as it is'; an accepted red check lands; a failing step backs off |
+| T4 | SHP-136 | fix(land): pending or missing checks get a deadline and a card; one tip read for planner, board, Accept and land; a merging row says what it waits for |
+| T5 | SHP-137 | fix(locks): one run-lock path for the CLI and the service; `try_` locks in the pass; TERM before KILL; the service's claim is a lock, not a pid |
+| T6 | SHP-138 | fix(git): finish never-delete-uncommitted-work: untracked files at hand-in, a worktree off its branch, the strict archive |
+| T7 | SHP-139 | fix(host): one checked host reading per pass; an error is 'unknown', not 'not live'; an unreported program stays Working |
+| T8 | SHP-140 | fix(deliver): Claude's Autocompact dialog is answered; delivery confirms the kickoff was taken; a model that looks like flags is refused |
+| T9 | SHP-141 | fix(service): the service closes cards whose prompt is gone and watches reviewers; an expiry publishes a change |
+| T10 | SHP-142 | fix(spawn): Start, Retry, Retry review and Resend brief answer when the spawn is admitted; an adopted worker gets its brief; a timed-out reviewer launch is checked before a retry |
+| T11 | SHP-143 | fix(security): remote and password hardening: a card for the first password and a token-door tunnel; one rate-limited password check; the tunnel can be stopped |
+| T12 | SHP-144 | docs+design(security): decide the agent threat model for Accept and where the user key lives |
+| T13 | SHP-145 | perf(desktop): a transcript poke is not a settings change; a failed pass does not re-send the board to every pane |
+| T14 | SHP-146 | fix(ui): the service sends one needs list with its count; desktop, web and TUI draw it |
+| T15 | SHP-147 | fix(ui): card buttons do what they say; a stale board says so; the tab bar follows a switch; the web banner tells the truth |
+| T16 | SHP-148 | fix(desktop): menus, Settings and the small desktop leftovers |
+| T17 | SHP-149 | fix(agents): limits and the backup ladder: the record decides 'spent', Codex cuts are read, signed-out lines are skipped, the coordinator joins the ladder |
+| T18 | SHP-150 | perf(forge+core): skip finished tasks on the forge; wait for a child without a 20 ms poll; one child-output helper that never returns empty |
+| T19 | SHP-151 | fix(service): ask files archived at run close; a deferred self-update is applied; two small traps |
+| T20 | SHP-152 | chore: hygiene sweep 2 (core and CLI small items, TUI, a log reader that survives a newer build) |
+
+**Order** (from the audit): wave 1 in parallel: T1, T5, T6, T8, T11, T13, and
+the T12 decision. Wave 2: T3 (after T5), T2 (after T1), T10 (after T8). Wave 3:
+T4 (after T3), then T7 (after T4), then T9 (after T7). T2, T3, T4, T5, T7 and T9
+all edit `crates/shprd-server/src/tick.rs`, so land them one after another:
+T5, T3, T4, T2, T7, T9. The later rows follow: T14 after T9; T15 after T13
+(same feed code), then T16 after T15; T17 after T8; T18 after T3; T19 after T9;
+T20 any time. T12 is the maintainer's call, not a worker's. T4, T10 and T14
+change a DTO, so they regenerate `web/src/gen`.
+
+**Gate:** every re-audit finding is fixed or recorded as declined in
 [Decisions](decisions.md); the M12 flow still passes.
 
 ---
