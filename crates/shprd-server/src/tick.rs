@@ -1862,6 +1862,7 @@ impl Worker {
             installed: source.installed(),
             signed_in: sign_ins.signed_in,
             unverified: sign_ins.unverified,
+            signed_out: sign_ins.signed_out,
         };
         let actions = fallback::plan(&ladder_state(state), &agents, SystemClock.now_ms(), &config);
         let waits = config.waits().to_vec();

@@ -109,6 +109,10 @@ pub struct Config {
     /// Programs or lines whose probe could not answer (it timed out, needs a
     /// model, or was killed): not proven signed out, so still eligible.
     pub unverified: BTreeSet<String>,
+    /// Programs or lines whose probe proved them signed out. An entry here wins
+    /// over a program-level `unverified` one: pi's own probe always answers
+    /// "needs a model", but one of its lines may be proven without credentials.
+    pub signed_out: BTreeSet<String>,
 }
 
 /// What this machine's sign-in probes said, as the ladder reads it.
@@ -118,6 +122,8 @@ pub struct SignIns {
     pub signed_in: BTreeSet<String>,
     /// Programs or lines whose probe could not answer: still eligible.
     pub unverified: BTreeSet<String>,
+    /// Programs or lines whose probe proved them signed out: never chosen.
+    pub signed_out: BTreeSet<String>,
 }
 
 impl Config {
@@ -397,7 +403,7 @@ pub fn plan(state: &State, facts: &[AgentFacts], now_ms: u64, config: &Config) -
                     .iter()
                     .flat_map(|backup| [backup.from.as_str(), backup.to.as_str()])
                     .collect();
-                match choose_backup(config, fact.role, &line, &tried) {
+                match choose_backup_after(config, fact.role, &line, &tried, cut.kind) {
                     Some(to) => actions.push(Action::Backup {
                         task: fact.task.clone(),
                         attempt: fact.attempt,
@@ -411,13 +417,13 @@ pub fn plan(state: &State, facts: &[AgentFacts], now_ms: u64, config: &Config) -
                     }),
                     None => {
                         let why = match backups.last() {
-                            Some(last) if !has_untried(config, fact.role, &line, &tried) => {
+                            Some(last) if !has_untried(config, fact.role, &line, &tried, cut.kind) => {
                                 format!(
                                     "every line was tried: {} took over from {}",
                                     last.to, last.from
                                 )
                             }
-                            _ => no_backup_why(config, fact.role, &line, &tried),
+                            _ => no_backup_why(config, fact.role, &line, &tried, cut.kind),
                         };
                         actions.push(give_up(fact, cut, outcome.reason, &why, config));
                     }
@@ -472,6 +478,19 @@ pub fn choose_backup(
     from: &str,
     tried: &BTreeSet<&str>,
 ) -> Option<String> {
+    choose_backup_after(config, role, from, tried, ErrorKind::Overloaded)
+}
+
+/// [`choose_backup`] for a cut of `kind`: an allowance or sign-in cut is the
+/// account's, so another model of the same single-provider program (`claude`,
+/// `codex`) is skipped, since the account behind it is the one that is spent.
+pub fn choose_backup_after(
+    config: &Config,
+    role: Role,
+    from: &str,
+    tried: &BTreeSet<&str>,
+    kind: ErrorKind,
+) -> Option<String> {
     let list = config.fallbacks_for(role);
     let lines = role
         .key()
@@ -486,13 +505,22 @@ pub fn choose_backup(
     list[start..]
         .iter()
         .chain(&list[..start])
-        .find(|raw| untried(raw, from, tried) && blocker(config, raw).is_none())
+        .find(|raw| untried(raw, from, tried, kind) && blocker(config, raw).is_none())
         .cloned()
 }
 
-/// Whether `raw` is neither the line the task runs nor one it already tried.
-fn untried(raw: &str, from: &str, tried: &BTreeSet<&str>) -> bool {
-    !same_line(raw, from) && !tried.iter().any(|done| same_line(raw, done))
+/// Programs with one account behind every model: a spent allowance or a lost
+/// login there is the program's, not the model's.
+const SINGLE_PROVIDER: &[&str] = &["claude", "codex"];
+
+/// Whether `raw` is neither the line the task runs nor one it already tried,
+/// and, after an account-wide cut (`Quota`, `Auth`), not another model of the
+/// same single-provider program.
+fn untried(raw: &str, from: &str, tried: &BTreeSet<&str>, kind: ErrorKind) -> bool {
+    let same_account = matches!(kind, ErrorKind::Quota | ErrorKind::Auth)
+        && program_of(raw) == program_of(from)
+        && SINGLE_PROVIDER.contains(&program_of(raw));
+    !same_line(raw, from) && !same_account && !tried.iter().any(|done| same_line(raw, done))
 }
 
 /// Why `raw` cannot take over on this machine, or `None` when it can.
@@ -504,8 +532,19 @@ fn blocker(config: &Config, raw: &str) -> Option<&'static str> {
     if !config.installed.contains(program) {
         return Some("backup not installed");
     }
-    let known = |set: &BTreeSet<String>| set.contains(raw) || set.contains(program);
-    if known(&config.signed_in) || known(&config.unverified) {
+    // The most specific answer wins: a line proven signed out is out even when
+    // its program-level probe could only say "unverified", and a line that
+    // answered for itself outranks its program's answer.
+    if config.signed_out.contains(raw) {
+        return Some("backup signed out");
+    }
+    if config.signed_in.contains(raw) || config.unverified.contains(raw) {
+        return None;
+    }
+    if config.signed_out.contains(program) {
+        return Some("backup signed out");
+    }
+    if config.signed_in.contains(program) || config.unverified.contains(program) {
         None
     } else {
         Some("backup signed out")
@@ -513,11 +552,17 @@ fn blocker(config: &Config, raw: &str) -> Option<&'static str> {
 }
 
 /// Whether any line is left that was not tried (installed or not).
-fn has_untried(config: &Config, role: Role, from: &str, tried: &BTreeSet<&str>) -> bool {
+fn has_untried(
+    config: &Config,
+    role: Role,
+    from: &str,
+    tried: &BTreeSet<&str>,
+    kind: ErrorKind,
+) -> bool {
     config
         .fallbacks_for(role)
         .iter()
-        .any(|raw| untried(raw, from, tried))
+        .any(|raw| untried(raw, from, tried, kind))
 }
 
 /// Whether a cut is one only another program gets past.
@@ -530,11 +575,17 @@ pub fn takes_over(cut: &Cut) -> bool {
 
 /// Why no backup could be chosen, in Shepherdr's few words: the first
 /// untried line's reason, the one the chain would have taken.
-fn no_backup_why(config: &Config, role: Role, from: &str, tried: &BTreeSet<&str>) -> String {
+fn no_backup_why(
+    config: &Config,
+    role: Role,
+    from: &str,
+    tried: &BTreeSet<&str>,
+    kind: ErrorKind,
+) -> String {
     config
         .fallbacks_for(role)
         .iter()
-        .filter(|raw| untried(raw, from, tried))
+        .filter(|raw| untried(raw, from, tried, kind))
         .find_map(|raw| blocker(config, raw))
         .unwrap_or("no backup")
         .to_string()
@@ -729,6 +780,7 @@ mod tests {
             installed: BTreeSet::from([String::from("claude"), String::from("codex")]),
             signed_in: BTreeSet::from([String::from("claude"), String::from("codex")]),
             unverified: BTreeSet::new(),
+            signed_out: BTreeSet::new(),
         }
     }
 
@@ -1015,12 +1067,14 @@ mod tests {
 
     #[test]
     fn two_lines_of_one_program_back_each_other_up() {
+        // A passing cut whose tries ran out: another model may still answer
+        // (a Quota or Auth cut is the account's: see NA20).
         let mut cfg = config();
         cfg.fallbacks = BTreeMap::from([(
             String::from("worker"),
             vec![String::from("claude/opus"), String::from("claude/sonnet")],
         )]);
-        let mut fact = facts("claude", Some(cut(ErrorKind::Quota, NOW, 1)));
+        let mut fact = facts("claude", Some(cut(ErrorKind::Overloaded, NOW, 5)));
         fact.model = Some(String::from("opus"));
         let actions = plan(&State::default(), std::slice::from_ref(&fact), NOW, &cfg);
         assert!(
@@ -1029,7 +1083,7 @@ mod tests {
         );
         // Once sonnet took over and is cut too, opus was tried: the person.
         let state = state_with(vec![done("claude/opus", "claude/sonnet")]);
-        let mut second = facts("claude", Some(cut(ErrorKind::Quota, NOW, 1)));
+        let mut second = facts("claude", Some(cut(ErrorKind::Overloaded, NOW, 5)));
         second.model = Some(String::from("sonnet"));
         let actions = plan(&state, &[second], NOW, &cfg);
         assert!(
@@ -1184,5 +1238,68 @@ mod tests {
         assert!(text.contains("agent: I am halfway"));
         assert!(text.contains("same worktree (/wt/T1) and branch shprd/r1/T1"));
         assert!(text.ends_with("</shprd-backup>"));
+    }
+
+    /// pi's program-level probe is always "unverified"; a line proven signed out
+    /// must still be refused (NA13).
+    #[test]
+    fn a_line_proven_signed_out_beats_the_programs_unverified_entry() {
+        let mut cfg = config();
+        cfg.fallbacks = BTreeMap::from([(
+            String::from("worker"),
+            vec![String::from("pi/nokey/model"), String::from("codex")],
+        )]);
+        cfg.installed.insert(String::from("pi"));
+        cfg.unverified.insert(String::from("pi"));
+        cfg.signed_out.insert(String::from("pi/nokey/model"));
+        assert_eq!(
+            choose_backup(&cfg, Role::Worker, "claude", &BTreeSet::new()).as_deref(),
+            Some("codex"),
+            "the signed-out pi line is skipped"
+        );
+        cfg.signed_out.clear();
+        assert_eq!(
+            choose_backup(&cfg, Role::Worker, "claude", &BTreeSet::new()).as_deref(),
+            Some("pi/nokey/model"),
+            "without the proof the unverified program is eligible"
+        );
+    }
+
+    /// An account-wide cut must not hand over to another model of the same
+    /// single-provider program (NA20).
+    #[test]
+    fn a_quota_cut_skips_other_models_of_the_same_program() {
+        let mut cfg = config();
+        cfg.fallbacks = BTreeMap::from([(
+            String::from("worker"),
+            vec![
+                String::from("claude/opus"),
+                String::from("claude/sonnet"),
+                String::from("codex"),
+            ],
+        )]);
+        let none = BTreeSet::new();
+        assert_eq!(
+            choose_backup_after(&cfg, Role::Worker, "claude/opus", &none, ErrorKind::Quota)
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            choose_backup_after(&cfg, Role::Worker, "claude/opus", &none, ErrorKind::Auth)
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            choose_backup_after(
+                &cfg,
+                Role::Worker,
+                "claude/opus",
+                &none,
+                ErrorKind::Overloaded
+            )
+            .as_deref(),
+            Some("claude/sonnet"),
+            "a passing cut that ran out of tries may still try another model"
+        );
     }
 }
