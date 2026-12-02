@@ -55,3 +55,9 @@ test("the new space opens on the chat view, not a shell (SHPR-75)", () => {
   assert.equal(madeOf({}), null);
   assert.equal(madeOf(null), null);
 });
+
+test("D34: ~name is another user's home, not a folder to make", () => {
+  assert.equal(pathOf("~bob/shop", "/home/me"), null);
+  assert.equal(pathOf("~", "/home/me"), "/home/me");
+  assert.equal(pathOf("~/shop", "/home/me"), "/home/me/shop");
+});

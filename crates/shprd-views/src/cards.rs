@@ -274,14 +274,31 @@ pub fn card_at_indexed(
     // one new needs-you card per pass.
     // An unchanged failure is the card already drawn (the earliest with those
     // words), never a new one; a changed error replaces it in place.
-    if let Some(family) = repeated_failure_family(&escalation.body)
-        && index.of_task(id).iter().any(|other| {
-            repeated_failure_family(&other.body) == Some(family)
-                && ((other.seq > escalation.seq && other.body != escalation.body)
-                    || (other.seq < escalation.seq && other.body == escalation.body))
-        })
-    {
-        return None;
+    if let Some(family) = repeated_failure_family(&escalation.body) {
+        // The family is the step and attempt (the text before the error), so
+        // X and Y of an alternating X, Y, X are one family and the last X's
+        // immediate predecessor in it is Y. Cards about other things raised in
+        // between are not part of the sequence: they never make a repeat look new.
+        let family_seq: Vec<&Escalation> = index
+            .of_task(id)
+            .iter()
+            .copied()
+            .filter(|other| repeated_failure_family(&other.body) == Some(family))
+            .collect();
+        // A later card with other words replaces this one.
+        let replaced = family_seq
+            .iter()
+            .any(|other| other.seq > escalation.seq && other.body != escalation.body);
+        // Only an identical immediate predecessor is a duplicate: the card
+        // already drawn.
+        let repeat = family_seq
+            .iter()
+            .filter(|other| other.seq < escalation.seq)
+            .max_by_key(|other| other.seq)
+            .is_some_and(|prev| prev.body == escalation.body);
+        if replaced || repeat {
+            return None;
+        }
     }
     // An engine card that names no attempt is about the attempt that was latest when it was
     // raised: an attempt spawned after it (a redo, a send-back) is what it was waiting for.
@@ -1170,6 +1187,54 @@ mod tests {
             .iter()
             .map(|action| action.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn alternating_failure_texts_keep_the_newest_card_drawn() {
+        use super::{EscalationIndex, card_at_indexed, repeated_failure_family};
+        let body = |what: &str| {
+            format!(
+                "T1: its `land` step has failed the same way 3 passes in a row (attempt 1): {what}"
+            )
+        };
+        // Exercise card_at_indexed with the index built over the full log, as
+        // the board does.
+        let drawn = |state: &RunState, escalation: &Escalation| {
+            card_at_indexed(state, &EscalationIndex::new(state), escalation, 0).is_some()
+        };
+        let mut state = run_with(TaskStatus::Passed);
+        let x1 = raised(5, &body("X"), "retry");
+        let y = raised(6, &body("Y"), "retry");
+        let x2 = raised(7, &body("X"), "retry");
+        let x3 = raised(8, &body("X"), "retry");
+        // X and Y are one family: the step and attempt, not the error.
+        assert_eq!(
+            repeated_failure_family(&x1.body),
+            repeated_failure_family(&y.body)
+        );
+        state.escalations = vec![x1.clone(), y.clone(), x2.clone()];
+        assert!(!drawn(&state, &x1), "replaced by Y");
+        assert!(!drawn(&state, &y), "replaced by the last X");
+        assert!(
+            drawn(&state, &x2),
+            "the newest X is drawn: its predecessor is Y"
+        );
+        // X, Y, X, X: the third X repeats its immediate predecessor; the second
+        // X stays the one card.
+        state.escalations = vec![x1.clone(), y.clone(), x2.clone(), x3.clone()];
+        assert!(drawn(&state, &x2));
+        assert!(!drawn(&state, &x3));
+        // An identical immediate predecessor is the card already drawn.
+        state.escalations = vec![x1.clone(), x2.clone(), x3.clone()];
+        assert!(drawn(&state, &x1));
+        assert!(!drawn(&state, &x2));
+        assert!(!drawn(&state, &x3));
+        // A card about something else raised in between is not part of the
+        // family's sequence: the repeat is still the card already drawn.
+        let other = raised(6, "T1 is ready to land: Review and Accept it", "wait");
+        state.escalations = vec![x1.clone(), other, x2.clone()];
+        assert!(drawn(&state, &x1));
+        assert!(!drawn(&state, &x2));
     }
 
     #[test]

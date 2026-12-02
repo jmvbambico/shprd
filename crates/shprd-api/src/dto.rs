@@ -1665,6 +1665,15 @@ pub struct SettingsValueDto {
     pub value: Option<Value>,
     /// The layer that set it, or `null`.
     pub source: Option<SettingsSourceDto>,
+    /// On a row this repository's entry sets, the person's own value for the
+    /// key underneath it, when they set one.
+    ///
+    /// Clearing the repository's value lets this one through, so a client that
+    /// clears a key in "this repo" (a program switch clearing the old program's
+    /// model) can tell the key will not be left unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string | number | boolean | Array<string>")]
+    pub yours: Option<Value>,
 }
 
 /// Every setting the service resolved, with where each value came from.
@@ -2159,11 +2168,26 @@ impl SettingsDto {
                     key: row.key,
                     value: row.value.as_ref().map(shprd_core::settings::Value::to_json),
                     source: row.source.map(SettingsSourceDto::from),
+                    yours: None,
                 })
                 .collect(),
             problems,
             not_checked,
         }
+    }
+
+    /// Mark each row this repository's entry sets with the person's own value
+    /// for the key underneath it (`yours`), read from their defaults layer.
+    #[must_use]
+    pub fn with_yours(mut self, you: &shprd_core::settings::Layer) -> Self {
+        for row in &mut self.values {
+            if row.source == Some(SettingsSourceDto::RepoEntry) {
+                row.yours = you
+                    .get_named(&row.key)
+                    .map(shprd_core::settings::Value::to_json);
+            }
+        }
+        self
     }
 }
 

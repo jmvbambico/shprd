@@ -541,9 +541,12 @@ impl News {
             // question rather than a fact.
             let mut deferred = false;
             let mut stop_track: Option<(u64, u64)> = None;
-            if prev.status != reading.status
-                && let Some(event) = event_of(prev, reading)
-            {
+            // The change is keyed on the status and, while it stays Needs you,
+            // on what is needed: a task that moves from a question to a stop
+            // is news although the word did not change.
+            let changed = prev.status != reading.status
+                || (reading.status == DerivedStatus::NeedsYou && prev.need != reading.need);
+            if changed && let Some(event) = event_of(prev, reading) {
                 if says_stopped(reading) && event == NewsEvent::Failed {
                     let key = stop_key(reading);
                     let continuing = prev.stop_seen == Some(key);
@@ -600,8 +603,21 @@ impl News {
                 && prev.stop_seen.is_none_or(|n| Some(n) == reading.attempt)
                 && reading.status == DerivedStatus::Working
             {
-                // A stop that was told and then the task went on working.
+                // A stop that was told and then the task went on working: the
+                // alarm is retracted with a line of its own. A stop still
+                // waiting in the outbox was never told, so it is only dropped.
                 self.stops_contradicted = self.stops_contradicted.saturating_add(1);
+                let waiting = self.outbox.iter().any(|item| {
+                    item.task == *task
+                        && matches!(item.holds, Holds::Stopped(_) | Holds::StopQuestion { .. })
+                });
+                if !waiting {
+                    lines.push((
+                        NewsEvent::WorkingAgain,
+                        line(task, reading, NewsEvent::WorkingAgain, None),
+                        Holds::Status(reading.status),
+                    ));
+                }
             }
             if let Some(stall) = &stall
                 && prev.stall.as_deref() != Some(stall.id.as_str())
@@ -841,7 +857,14 @@ fn event_of(prev: &Seen, now: &Reading) -> Option<NewsEvent> {
         // verdict's own mark (see `observe()`): the status change it caused is
         // not a second line, and must not replace that one with a hold on a
         // status the worker is about to leave.
-        DerivedStatus::NeedsYou if now.review_failed.is_some() => None,
+        // A task that lost its agent after that is a stop all the same: only a
+        // review's own failure is left to its line.
+        DerivedStatus::NeedsYou
+            if now.review_failed.is_some()
+                && !matches!(now.need, Some(Need::Stopped | Need::Provider)) =>
+        {
+            None
+        }
         DerivedStatus::NeedsYou => {
             // An agent that stopped, could not start, or whose provider kept
             // failing is a failure rather than a question (`news.py:141-144`).
@@ -1663,6 +1686,50 @@ mod tests {
         reading.stop_confirmed = false;
         reading.last_activity_ms = last;
         reading
+    }
+
+    /// A stop that was told and then recovered is retracted with a line of its
+    /// own, so a person who was told it stopped is also told it works again.
+    #[test]
+    fn a_told_stop_that_recovers_is_retracted() {
+        let mut news = after_first_look(snapshot(vec![("C2", working_on(1))]));
+        let gone = snapshot(vec![("C2", gone_on(1))]);
+        news.observe(NOW + 4_000, &gone);
+        news.observe(NOW + 8_000, &gone);
+        let told = settled_at(&mut news, NOW + 30_000, &gone);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].items[0].event, NewsEvent::Failed);
+        news.told(&told[0]);
+        let back = snapshot(vec![("C2", working_on(1))]);
+        news.observe(NOW + 40_000, &back);
+        let again = settled_at(&mut news, NOW + 60_000, &back);
+        assert_eq!(again.len(), 1, "the stop is retracted");
+        assert_eq!(again[0].items[0].event, NewsEvent::WorkingAgain);
+    }
+
+    /// A task whose failed review was told and then loses its agent is a stop
+    /// all the same, and a change of need under one status is a change.
+    #[test]
+    fn a_stop_is_told_although_a_failed_review_is_set() {
+        let mut review_failed = reading("repo", DerivedStatus::NeedsYou);
+        review_failed.need = Some(Need::Attention);
+        review_failed.attempt = Some(1);
+        let mut news = after_first_look(snapshot(vec![("C2", review_failed)]));
+        let mut gone = gone_on(1);
+        gone.review_failed = Some(Mark {
+            id: String::from("r1"),
+            words: String::from("the review found problems"),
+        });
+        let gone = snapshot(vec![("C2", gone)]);
+        news.observe(NOW + 4_000, &gone);
+        news.observe(NOW + 8_000, &gone);
+        let told = settled_at(&mut news, NOW + 30_000, &gone);
+        assert!(
+            told.iter()
+                .flat_map(|batch| &batch.items)
+                .any(|item| item.event == NewsEvent::Failed),
+            "the stop is news"
+        );
     }
 
     /// Sweatbrain's C2: a worker silent for 308 s while the host did not list

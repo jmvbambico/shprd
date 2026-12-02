@@ -508,37 +508,8 @@ fn head_of(repo: &Path, task: &Task) -> Result<String, ApiReject> {
 /// Every ask still open for the run's tasks at `now_ms`, oldest first.
 pub(crate) fn list_asks(repo: &Path, now_ms: u64) -> Result<AskListDto, ApiReject> {
     let (state, _) = ledger::load(repo).map_err(read_error)?;
-    let mut asks: Vec<&shprd_core::state::AskRecord> = state
-        .asks
-        .values()
-        .filter(|ask| ask.is_open_at(now_ms))
-        .filter(|ask| {
-            state.tasks.get(&ask.task).is_none_or(|task| {
-                !matches!(
-                    task.status,
-                    shprd_core::state::TaskStatus::Integrated
-                        | shprd_core::state::TaskStatus::Dropped
-                )
-            })
-        })
-        .filter(|ask| {
-            state
-                .tasks
-                .get(&ask.task)
-                .is_none_or(|task| !ask.is_retired_by_newer_attempt(task))
-        })
-        // A scope card an older build raised is moot: declared paths are a
-        // hint now, so no client draws one.
-        .filter(|ask| !shprd_core::ask::is_scope_card(&ask.id))
-        .collect();
-    asks.sort_by(|left, right| {
-        left.created_at_ms
-            .cmp(&right.created_at_ms)
-            .then_with(|| left.task.cmp(&right.task))
-            .then_with(|| left.id.cmp(&right.id))
-    });
     Ok(AskListDto {
-        asks: asks.into_iter().map(snapshot::ask).collect(),
+        asks: snapshot::open_asks(&state, now_ms),
     })
 }
 
