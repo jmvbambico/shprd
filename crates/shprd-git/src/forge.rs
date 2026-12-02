@@ -407,9 +407,17 @@ impl GhForge {
     /// The verdict of a `statusCheckRollup`, as `gh pr checks` would give it:
     /// red only once every check has finished, `None` while any runs or when
     /// there are none.
+    ///
+    /// A cancelled run is not a result (GitHub cancels duplicate runs of one
+    /// commit, and a coordinator cancels hung ones): a check run counts by its
+    /// latest completed non-cancelled run, is pending while a run is queued or
+    /// running or when it only ever has cancelled runs, and is red only on a
+    /// real failure.
     fn rollup_verdict(rows: &[Value]) -> Option<bool> {
         let mut failed = false;
         let mut pending = false;
+        // Per check: whether a run is unfinished, and the newest real result.
+        let mut runs: Vec<(String, bool, Option<(String, bool)>)> = Vec::new();
         for row in rows {
             let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
             // A check run has a status and a conclusion; a commit status a state.
@@ -422,13 +430,41 @@ impl GhForge {
                 }
                 continue;
             }
+            let key = format!("{}\u{0}{}", text("workflowName"), text("name"));
+            let at = match runs.iter().position(|run| run.0 == key) {
+                Some(at) => at,
+                None => {
+                    runs.push((key, false, None));
+                    runs.len() - 1
+                }
+            };
             if text("status") != "COMPLETED" {
-                pending = true;
-            } else if matches!(
-                text("conclusion"),
-                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
-            ) {
-                failed = true;
+                runs[at].1 = true;
+                continue;
+            }
+            let conclusion = text("conclusion");
+            if conclusion == "CANCELLED" {
+                continue;
+            }
+            let bad = matches!(
+                conclusion,
+                "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
+            );
+            let when = text("completedAt").to_string();
+            if runs[at]
+                .2
+                .as_ref()
+                .is_none_or(|(newest, _)| when >= *newest)
+            {
+                runs[at].2 = Some((when, bad));
+            }
+        }
+        for (_, running, result) in &runs {
+            match result {
+                _ if *running => pending = true,
+                None => pending = true,
+                Some((_, true)) => failed = true,
+                Some((_, false)) => {}
             }
         }
         if rows.is_empty() || pending {
@@ -459,13 +495,18 @@ impl GhForge {
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let failed = Self::failed_rows(&stdout);
-        let pending = Self::has_pending_rows(&stdout);
+        // A cancelled row is not a result: it leaves its check pending unless
+        // another run of the same check passed.
+        let pending = Self::has_pending_rows(&stdout) || Self::has_unanswered_cancel(&stdout);
         let verdict = match output.status.code() {
             Some(0) => Some(true),
             // A failed row is red only once the run has finished: reading it
             // while other checks still run fetches a log that is not there yet.
             Some(1 | 8) if !failed.is_empty() && !pending => Some(false),
             Some(1 | 8) if !failed.is_empty() => None,
+            // Only cancelled duplicates left (exit 1): another run decides.
+            Some(1) if Self::has_unanswered_cancel(&stdout) => None,
+            Some(1) if Self::has_cancel_rows(&stdout) => Some(true),
             // 8 is `gh`'s "checks still pending".
             Some(8) => None,
             // "No checks reported" (a repository with no CI, or a workflow the
@@ -496,6 +537,37 @@ impl GhForge {
         })
     }
 
+    /// Whether any row of `gh pr checks` output is a cancelled run.
+    fn has_cancel_rows(stdout: &str) -> bool {
+        Self::rows_in_state(stdout, &["cancel", "cancelled"])
+            .next()
+            .is_some()
+    }
+
+    /// Whether a check has a cancelled run and no other run that finished.
+    fn has_unanswered_cancel(stdout: &str) -> bool {
+        Self::rows_in_state(stdout, &["cancel", "cancelled"]).any(|name| {
+            !Self::rows_in_state(
+                stdout,
+                &["pass", "success", "fail", "failure", "error", "timed_out"],
+            )
+            .any(|other| other == name)
+        })
+    }
+
+    /// The names of the `gh pr checks` rows whose state is one of `states`.
+    fn rows_in_state<'a>(stdout: &'a str, states: &'a [&str]) -> impl Iterator<Item = &'a str> {
+        stdout.lines().filter_map(move |line| {
+            let mut cells = line.split('\t');
+            let name = cells.next()?.trim();
+            let state = cells.next()?.trim();
+            states
+                .iter()
+                .any(|s| state.eq_ignore_ascii_case(s))
+                .then_some(name)
+        })
+    }
+
     /// The link of the check named `check` on pull request `number`.
     fn check_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
         let args = vec![
@@ -522,16 +594,9 @@ impl GhForge {
                 let name = cells.next()?.trim();
                 let state = cells.next()?.trim();
                 (!name.is_empty()
-                    && [
-                        "fail",
-                        "failure",
-                        "cancel",
-                        "cancelled",
-                        "error",
-                        "timed_out",
-                    ]
-                    .iter()
-                    .any(|bad| state.eq_ignore_ascii_case(bad)))
+                    && ["fail", "failure", "error", "timed_out"]
+                        .iter()
+                        .any(|bad| state.eq_ignore_ascii_case(bad)))
                 .then(|| name.to_string())
             })
             .collect()
@@ -1439,6 +1504,95 @@ mod tests {
             silent.forge().and_then(|f| f.status(7)).is_err(),
             "exit 1 with no rows and no words is not a verdict"
         );
+    }
+
+    /// Writes a `pr view` answer whose rollup holds `rows`.
+    fn rollup(script: &Script, rows: &str) {
+        script.write(
+            "view.json",
+            &format!(
+                "{{\"reviewDecision\":\"APPROVED\",\"state\":\"OPEN\",\"headRefOid\":\"abc1234\",\"statusCheckRollup\":[{rows}]}}"
+            ),
+        );
+    }
+
+    /// One check-run row of a rollup.
+    fn run_row(status: &str, conclusion: &str, at: &str) -> String {
+        format!(
+            "{{\"name\":\"test\",\"workflowName\":\"ci\",\"status\":\"{status}\",\"conclusion\":\"{conclusion}\",\"completedAt\":\"{at}\"}}"
+        )
+    }
+
+    #[test]
+    fn a_cancelled_duplicate_run_beside_a_pass_still_lands() {
+        let script = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "SUCCESS", "2026-12-01T10:00:00Z"),
+            run_row("COMPLETED", "CANCELLED", "2026-12-01T10:05:00Z"),
+        ]
+        .join(",");
+        rollup(&script, &rows);
+        assert_eq!(status_of(&script).checks_passed, Some(true));
+    }
+
+    #[test]
+    fn only_cancelled_or_a_rerun_in_flight_stays_pending() {
+        let only = Script::new("0");
+        rollup(
+            &only,
+            &run_row("COMPLETED", "CANCELLED", "2026-12-01T10:05:00Z"),
+        );
+        assert_eq!(status_of(&only).checks_passed, None);
+        let rerun = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "SUCCESS", "2026-12-01T10:00:00Z"),
+            run_row("IN_PROGRESS", "", ""),
+        ]
+        .join(",");
+        rollup(&rerun, &rows);
+        assert_eq!(status_of(&rerun).checks_passed, None);
+    }
+
+    #[test]
+    fn a_real_failure_fails_even_beside_a_cancelled_run() {
+        let script = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "FAILURE", "2026-12-01T10:00:00Z"),
+            run_row("COMPLETED", "CANCELLED", "2026-12-01T10:05:00Z"),
+        ]
+        .join(",");
+        rollup(&script, &rows);
+        assert_eq!(status_of(&script).checks_passed, Some(false));
+    }
+
+    #[test]
+    fn a_later_pass_after_a_failure_wins() {
+        let script = Script::new("0");
+        let rows = [
+            run_row("COMPLETED", "FAILURE", "2026-12-01T10:00:00Z"),
+            run_row("COMPLETED", "SUCCESS", "2026-12-01T10:30:00Z"),
+        ]
+        .join(",");
+        rollup(&script, &rows);
+        assert_eq!(status_of(&script).checks_passed, Some(true));
+    }
+
+    #[test]
+    fn checks_text_with_a_cancelled_duplicate_is_pass_or_pending() {
+        let both = Script::new("1");
+        both.write(
+            "checks.txt",
+            "test\tpass\t1m\thttps://x/1\ntest\tcancel\t1m\thttps://x/2\n",
+        );
+        assert_eq!(status_of(&both).checks_passed, Some(true));
+        assert!(
+            both.forge()
+                .and_then(|f| f.failing_checks(7))
+                .is_ok_and(|v| v.is_empty())
+        );
+        let only = Script::new("1");
+        only.write("checks.txt", "test\tcancel\t1m\thttps://x/2\n");
+        assert_eq!(status_of(&only).checks_passed, None);
     }
 
     const ROWS: &str = "build\tpass\t1m\thttps://x/1\nlint\tfail\t2s\thttps://x/2\ntest\tpending\t0\thttps://x/3\n";
