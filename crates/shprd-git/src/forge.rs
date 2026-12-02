@@ -507,7 +507,9 @@ impl GhForge {
             Some(1 | 8) if !failed.is_empty() => None,
             // Only cancelled duplicates left (exit 1): another run decides.
             Some(1) if Self::has_unanswered_cancel(&stdout) => None,
-            Some(1) if Self::has_cancel_rows(&stdout) => Some(true),
+            // Cancelled duplicates beside passes: passed, unless a check is
+            // still pending, which stays no verdict.
+            Some(1) if Self::has_cancel_rows(&stdout) => (!pending).then_some(true),
             // 8 is `gh`'s "checks still pending".
             Some(8) => None,
             // "No checks reported" (a repository with no CI, or a workflow the
@@ -1594,6 +1596,18 @@ mod tests {
         let only = Script::new("1");
         only.write("checks.txt", "test\tcancel\t1m\thttps://x/2\n");
         assert_eq!(status_of(&only).checks_passed, None);
+    }
+
+    #[test]
+    fn a_pass_with_a_cancelled_duplicate_beside_a_pending_check_is_pending() {
+        for code in ["1", "8"] {
+            let script = Script::new(code);
+            script.write(
+                "checks.txt",
+                "A\tpass\t1m\thttps://x/1\nA\tcancel\t1m\thttps://x/2\nB\tpending\t0\thttps://x/3\n",
+            );
+            assert_eq!(status_of(&script).checks_passed, None, "exit {code}");
+        }
     }
 
     const ROWS: &str = "build\tpass\t1m\thttps://x/1\nlint\tfail\t2s\thttps://x/2\ntest\tpending\t0\thttps://x/3\n";
