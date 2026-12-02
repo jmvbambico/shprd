@@ -348,8 +348,14 @@ mod tests {
             Some("anthropic")
         );
         // A model name is still matched by prefix, and a Bedrock id by its word.
-        assert_eq!(families.family_of("us.anthropic.claude-x"), Some("anthropic"));
-        assert_eq!(families.family_of("openai-compatible/qwen3-coder"), Some("alibaba"));
+        assert_eq!(
+            families.family_of("us.anthropic.claude-x"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            families.family_of("openai-compatible/qwen3-coder"),
+            Some("alibaba")
+        );
     }
 
     #[test]

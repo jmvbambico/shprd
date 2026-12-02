@@ -50,8 +50,12 @@ pub(crate) fn held_by_limit(
         cut.kind,
         ErrorKind::Quota | ErrorKind::RateLimit | ErrorKind::Auth
     );
-    (limited && cut.resets_at_ms.is_none_or(|at| at > now_ms))
-        .then(|| format!("the coordinator is limited ({}): the line waits", cut.reason()))
+    (limited && cut.resets_at_ms.is_none_or(|at| at > now_ms)).then(|| {
+        format!(
+            "the coordinator is limited ({}): the line waits",
+            cut.reason()
+        )
+    })
 }
 
 /// The mux seam the news is delivered through.

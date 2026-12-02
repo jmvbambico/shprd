@@ -960,7 +960,10 @@ levels = ["off", "low", "high"]"#,
         assert!(catalog.efforts_for("local/tiny").is_empty());
         // NA24: the images column is the catalog's own word, read before any name.
         assert_eq!(catalog.reads_images("local/tiny"), Some(false));
-        assert_eq!(catalog.reads_images("anthropic/claude-opus-4-8"), Some(true));
+        assert_eq!(
+            catalog.reads_images("anthropic/claude-opus-4-8"),
+            Some(true)
+        );
         assert_eq!(catalog.reads_images("not/listed-1"), None);
     }
 

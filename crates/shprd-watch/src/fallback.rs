@@ -421,7 +421,9 @@ pub fn plan(state: &State, facts: &[AgentFacts], now_ms: u64, config: &Config) -
                     }),
                     None => {
                         let why = match backups.last() {
-                            Some(last) if !has_untried(config, fact.role, &line, &tried, cut.kind) => {
+                            Some(last)
+                                if !has_untried(config, fact.role, &line, &tried, cut.kind) =>
+                            {
                                 format!(
                                     "every line was tried: {} took over from {}",
                                     last.to, last.from

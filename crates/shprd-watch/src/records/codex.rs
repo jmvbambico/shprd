@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, SHPRD_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded,
+    Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, Usage, classify, classify_coded,
     cut_incremental, each_json_line, parse_rfc3339_ms, secs_to_ms, status_of, truncate,
 };
 
