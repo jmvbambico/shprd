@@ -1903,6 +1903,9 @@ impl Worker {
             if task.latest_attempt().is_none() {
                 continue;
             }
+            if !wants_forge_facts(task.status) {
+                continue;
+            }
             if let Some(facts) = self.facts.pr(task, state) {
                 prs.insert(id.clone(), facts);
             }
@@ -4213,6 +4216,36 @@ pub(crate) fn read_tips(state: &RunState) -> Tips {
         }
     }
     read
+}
+
+/// Whether the forge is asked about a task in `status` this pass.
+///
+/// A landed or dropped task has no pull request question left: the planner
+/// reads facts only for the rest (NC6), and asking the forge about each
+/// finished task cost a `gh pr list` every pass for ever.
+fn wants_forge_facts(status: TaskStatus) -> bool {
+    !matches!(status, TaskStatus::Integrated | TaskStatus::Dropped)
+}
+
+#[cfg(test)]
+mod forge_skip_tests {
+    use super::wants_forge_facts;
+    use shprd_core::state::TaskStatus;
+
+    #[test]
+    fn finished_tasks_are_not_asked_about_on_the_forge() {
+        for (status, asked) in [
+            (TaskStatus::Queued, true),
+            (TaskStatus::Working, true),
+            (TaskStatus::Reported, true),
+            (TaskStatus::Passed, true),
+            (TaskStatus::Failed, true),
+            (TaskStatus::Integrated, false),
+            (TaskStatus::Dropped, false),
+        ] {
+            assert_eq!(wants_forge_facts(status), asked, "{status:?}");
+        }
+    }
 }
 
 #[cfg(test)]
