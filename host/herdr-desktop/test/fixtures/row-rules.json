@@ -1,0 +1,10 @@
+[
+  { "why": "needs you, for you", "task": { "derived": { "status": "needs_you", "for_you": true } }, "mine": true, "verb": "Accept" },
+  { "why": "the coordinator settles it", "task": { "derived": { "status": "needs_you", "for_you": false } }, "mine": false, "verb": "Accept" },
+  { "why": "an old service sends no for_you", "task": { "derived": { "status": "needs_you" } }, "mine": true, "verb": "Accept" },
+  { "why": "ready, not awaiting accept", "task": { "derived": { "status": "ready", "for_you": false } }, "mine": false, "verb": "Review" },
+  { "why": "ready, awaits accept", "task": { "awaits_accept": true, "derived": { "status": "ready", "for_you": false } }, "mine": false, "verb": "Accept" },
+  { "why": "working", "task": { "derived": { "status": "working", "for_you": false } }, "mine": false, "verb": "Review" },
+  { "why": "the service's row_action accept wins", "task": { "row_action": "accept", "derived": { "status": "working", "for_you": false } }, "mine": false, "verb": "Accept" },
+  { "why": "the service's row_action review wins", "task": { "row_action": "review", "derived": { "status": "needs_you", "for_you": true } }, "mine": true, "verb": "Review" }
+]

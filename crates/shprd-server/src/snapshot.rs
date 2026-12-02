@@ -12,8 +12,8 @@ use shprd_views::status;
 
 use crate::dto::{
     AgentDto, AskDto, AttemptDto, CardKindDto, DerivedStatusDto, FindingDto, GateDto,
-    IntegrationPrDto, NeedDto, NeedKindDto, PrStateDto, ReportDto, ReviewDto, RunDto, SnapshotDto,
-    TaskDerivedDto, TaskDto, TaskPrDto, TaskProgressDto,
+    IntegrationPrDto, NeedDto, NeedKindDto, PrStateDto, ReportDto, ReviewDto, RowActionDto, RunDto,
+    SnapshotDto, TaskDerivedDto, TaskDto, TaskPrDto, TaskProgressDto,
 };
 
 /// What `GET /api/state` answers with when the repository has no run yet.
@@ -28,6 +28,7 @@ pub const NO_RUN_HINT: &str = "no tasks yet: say what you want in the chat";
 /// not an event — so [`SnapshotDto::last_tick`] is left to the caller that can
 /// read it ([`crate::pass`]). Everything else here is the fold's.
 pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
+    let index = shprd_views::cards::EscalationIndex::new(state);
     SnapshotDto {
         seq: state.last_seq,
         run: state.run.as_ref().map(|run| RunDto {
@@ -41,7 +42,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
         tasks: state
             .tasks
             .values()
-            .map(|task| task_of(state, task, now_ms))
+            .map(|task| task_of_indexed(state, &index, task, now_ms))
             .collect(),
         agents: state
             .agents
@@ -57,15 +58,17 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
             .escalations
             .iter()
             .filter_map(|escalation| {
-                shprd_views::cards::card_at(state, escalation, now_ms).map(|card| NeedDto {
-                    task: escalation.task.clone(),
-                    body: card.body,
-                    default_action: card.default_action,
-                    seq: escalation.seq,
-                    kind: CardKindDto::from(card.kind),
-                    actions: card.actions.into_iter().map(|action| action.id).collect(),
-                    key: card.key,
-                    for_you: !shprd_views::cards::is_operational_run_wide(escalation),
+                shprd_views::cards::card_at_indexed(state, &index, escalation, now_ms).map(|card| {
+                    NeedDto {
+                        task: escalation.task.clone(),
+                        body: card.body,
+                        default_action: card.default_action,
+                        seq: escalation.seq,
+                        kind: CardKindDto::from(card.kind),
+                        actions: card.actions.into_iter().map(|action| action.id).collect(),
+                        key: card.key,
+                        for_you: !shprd_views::cards::is_operational_run_wide(escalation),
+                    }
                 })
             })
             .collect(),
@@ -424,6 +427,27 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
     }
 }
 
+/// Sets each task's `row_action` from its derived status, `for_you` and
+/// `awaits_accept`: the one place the review button's word is decided. Run last,
+/// after every pass that changes those.
+pub(crate) fn apply_row_action(snapshot: &mut SnapshotDto) {
+    for task in &mut snapshot.tasks {
+        task.row_action = row_action_of(task);
+    }
+}
+
+/// The review button's word for one task: Accept when it waits on the person.
+pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
+    if task.derived.status == DerivedStatusDto::NeedsYou
+        || task.derived.for_you
+        || task.awaits_accept
+    {
+        RowActionDto::Accept
+    } else {
+        RowActionDto::Review
+    }
+}
+
 /// Words for a failed task whose retry already waits for a worker slot.
 pub const RETRY_QUEUED: &str = "Retry waits for a worker slot";
 
@@ -525,7 +549,22 @@ pub(crate) fn ask(record: &shprd_core::state::AskRecord) -> AskDto {
 /// is open. A task the fold has no signal for — impossible for one in the plan
 /// — reads as nothing started rather than failing the whole snapshot.
 pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: u64) -> TaskDto {
-    let derived = status::reading(state, &task.id, now_ms).unwrap_or_default();
+    task_of_indexed(
+        state,
+        &shprd_views::cards::EscalationIndex::new(state),
+        task,
+        now_ms,
+    )
+}
+
+/// [`task_of`] with the escalations indexed once per fold.
+fn task_of_indexed(
+    state: &RunState,
+    index: &shprd_views::cards::EscalationIndex<'_>,
+    task: &shprd_core::state::Task,
+    now_ms: u64,
+) -> TaskDto {
+    let derived = status::reading_indexed(state, index, &task.id, now_ms).unwrap_or_default();
     TaskDto {
         id: task.id.clone(),
         title: task.title.clone(),
@@ -559,6 +598,7 @@ pub(crate) fn task_of(state: &RunState, task: &shprd_core::state::Task, now_ms: 
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
         awaits_accept: false,
+        row_action: RowActionDto::Review,
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
     }
@@ -2254,6 +2294,29 @@ mod tests {
             Some(shprd_views::derived::LANDING)
         );
         assert!(!snap.tasks[0].derived.for_you);
+    }
+
+    #[test]
+    fn row_action_reads_accept_only_where_the_task_waits_on_the_person() {
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let words = |snap: &mut crate::dto::SnapshotDto| {
+            crate::snapshot::apply_row_action(snap);
+            snap.tasks[0].row_action
+        };
+        // Ready and the engine lands it: Review.
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].derived.for_you = false;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
+        // Ready and it waits for the person's Accept.
+        snap.tasks[0].awaits_accept = true;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
+        // Needs you reads Accept even when the coordinator settles it.
+        snap.tasks[0].awaits_accept = false;
+        snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
+        // A task still working is Review.
+        snap.tasks[0].derived.status = DerivedStatusDto::Working;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
     }
 
     #[test]

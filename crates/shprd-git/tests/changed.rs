@@ -2,7 +2,7 @@
 
 mod support;
 
-use shprd_git::changed::{changed_paths, protected_touches, task_changes};
+use shprd_git::changed::{changed_paths, only_base_merged_since, protected_touches, task_changes};
 
 use support::Repo;
 
@@ -177,4 +177,54 @@ fn the_repos_own_list_and_the_built_ins_flag_undeclared_protected_paths() {
         strings(&["AGENTS.md"]),
         "a declared path is not flagged"
     );
+}
+
+#[test]
+fn a_merge_of_the_base_that_adds_nothing_of_the_tasks_own_is_not_a_change() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "mine\n", "t1 own");
+    let reviewed = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("other.txt", "theirs\n", "main moves");
+    repo.git(&["checkout", "t1"]);
+    repo.git(&["merge", "--no-edit", "main"]);
+    let head = repo.head_sha();
+    assert_ne!(reviewed, head);
+    let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert!(only, "only main was merged in");
+}
+
+#[test]
+fn a_commit_of_the_tasks_own_after_the_review_is_a_change() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "mine\n", "t1 own");
+    let reviewed = repo.head_sha();
+    repo.commit("own.txt", "mine again\n", "t1 own again");
+    let head = repo.head_sha();
+    let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert!(!only, "a plain commit is the task's own change");
+}
+
+#[test]
+fn a_merge_that_comes_with_an_edit_of_the_tasks_own_is_a_change() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "mine\n", "t1 own");
+    let reviewed = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("other.txt", "theirs\n", "main moves");
+    repo.git(&["checkout", "t1"]);
+    repo.git(&["merge", "--no-edit", "main"]);
+    // Amend the merge so it also rewrites the task's own file.
+    std::fs::write(repo.path.join("own.txt"), "changed in the merge\n")
+        .unwrap_or_else(|err| panic!("{err}"));
+    repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+    let head = repo.head_sha();
+    let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert!(!only, "the task's own diff changed");
 }

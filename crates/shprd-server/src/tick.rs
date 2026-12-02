@@ -605,7 +605,7 @@ impl Worker {
     /// A log that cannot be read is the one failure that ends the pass: there is
     /// nothing to plan from. Everything after that is per step.
     pub fn tick(&self) -> Result<TickReport, ServerError> {
-        let (state, _) = match ledger::load(&self.repo) {
+        let (mut state, _) = match ledger::load(&self.repo) {
             Ok(loaded) => loaded,
             Err(err) => {
                 // Nothing else can move until the log can be read, so this is
@@ -619,6 +619,14 @@ impl Worker {
                 return Err(ServerError::Tick(err.to_string()));
             }
         };
+        // A passed task whose branch only merged the integration branch since its
+        // review has the same change as the one reviewed: its reviewed commit is
+        // moved to the head, on the log, so it is not held as moved.
+        if self.repin_unchanged(&state)
+            && let Ok((fresh, _)) = ledger::load(&self.repo)
+        {
+            state = fresh;
+        }
         // A worktree an older build made has no `info/exclude` entries, so its
         // worker would see shprd's own state as an untracked change. The repair
         // is one file read per live worktree and writes nothing when the entries
@@ -1618,6 +1626,58 @@ impl Worker {
             .collect()
     }
 
+    /// Moves the reviewed commit of each passed task whose branch only merged
+    /// the integration branch since its review, and records that it did.
+    ///
+    /// The commits after the review must all be merges and the task's diff
+    /// against the integration branch must be unchanged
+    /// ([`shprd_git::changed::only_base_merged_since`]); anything else, or a git
+    /// read that fails, leaves the task held for a new review. Returns whether
+    /// anything was recorded.
+    fn repin_unchanged(&self, state: &RunState) -> bool {
+        let Some(base) = state.run.as_ref().map(|run| run.integration_branch.clone()) else {
+            return false;
+        };
+        let mut any = false;
+        for task in state
+            .tasks
+            .values()
+            .filter(|task| task.status == TaskStatus::Passed)
+        {
+            let (Some(attempt), Some(reviewed)) = (
+                task.latest_attempt(),
+                shprd_core::rules::reviewed_head(task),
+            ) else {
+                continue;
+            };
+            let git = Git::new(PathBuf::from(&attempt.worktree));
+            let Ok(tip) = git.head_sha() else { continue };
+            if !shprd_core::rules::moved_after_review(task, &tip) {
+                continue;
+            }
+            let unchanged = shprd_git::changed::only_base_merged_since(
+                Path::new(&attempt.worktree),
+                &base,
+                reviewed,
+                &tip,
+            );
+            if !matches!(unchanged, Ok(true)) {
+                continue;
+            }
+            let recorded = self.commit(EventKind::ReviewRepinned {
+                task: task.id.clone(),
+                attempt: attempt.n,
+                from: reviewed.to_string(),
+                head: tip,
+            });
+            match recorded {
+                Ok(_) => any = true,
+                Err(err) => tracing::warn!(task = %task.id, %err, "could not re-pin the review"),
+            }
+        }
+        any
+    }
+
     /// The branch tips of the tasks that could land, and the ones of those that
     /// must not land at their tip ([`read_tips`]); an unreadable tip is told to
     /// the coordinator once.
@@ -1879,11 +1939,18 @@ impl Worker {
                     .map(|(_, events)| news::started_at(&events))
                     .unwrap_or_default()
             });
+        let index = shprd_views::cards::EscalationIndex::new(state);
         state
             .tasks
             .keys()
             .map(|id| {
-                let mut signal = TaskSignal::from_state(state, id).unwrap_or_default();
+                let mut signal = TaskSignal::from_state_indexed(
+                    state,
+                    &index,
+                    id,
+                    shprd_views::cards::wall_ms(),
+                )
+                .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
                 if signal.started_ms.is_none()
