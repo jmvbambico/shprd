@@ -239,12 +239,12 @@ fn with_cookie(mut response: Response, cookie: String) -> Response {
     response
 }
 
-/// The accept key file for this service's person, when it knows its home.
-pub(crate) fn accept_key(state: &AppState) -> Option<shprd_remote::AcceptKey> {
+/// The user key file for this service's person, when it knows its home.
+pub(crate) fn user_key(state: &AppState) -> Option<shprd_remote::UserKey> {
     state
         .home
         .as_deref()
-        .map(|home| shprd_remote::AcceptKey::new(shprd_remote::accept_key_file(home)))
+        .map(|home| shprd_remote::UserKey::new(shprd_remote::user_key_file(home)))
 }
 
 /// `GET /api/password`: whether a login password is set, and whether the accept
@@ -252,7 +252,7 @@ pub(crate) fn accept_key(state: &AppState) -> Option<shprd_remote::AcceptKey> {
 /// itself is never in an answer.
 pub(crate) async fn password_state(State(state): State<AppState>) -> Response {
     let set = state.remote.password().is_set().unwrap_or(true);
-    let key = set && accept_key(&state).is_some_and(|key| key.exists());
+    let key = set && user_key(&state).is_some_and(|key| key.exists());
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "set": set, "key": key })),
@@ -261,7 +261,7 @@ pub(crate) async fn password_state(State(state): State<AppState>) -> Response {
 }
 
 /// `POST /api/password/unlock`: Settings' "enter it once" when a password is set
-/// but no accept key is in place (a key removed by hand, or a password set with
+/// but no user key is in place (a key removed by hand, or a password set with
 /// the CLI). Over the token door only.
 ///
 /// Body `{password}`. A wrong or missing password is one plain refusal, counted
@@ -287,7 +287,7 @@ pub(crate) async fn password_unlock(
         .check_password(&password)
         .await
         .map_err(reject)?;
-    let key = accept_key(&state)
+    let key = user_key(&state)
         .ok_or_else(|| ApiReject::internal("this service does not know the person's home"))?;
     key.ensure()
         .map_err(|err| ApiReject::internal(err.to_string()))?;
@@ -302,7 +302,7 @@ pub(crate) async fn password_unlock(
 /// a process holding only the bearer token can never replace the second factor
 /// Accept asks for. A session (a browser) is refused. The answer is `{ok}` and
 /// never carries a password or the key; nothing here logs either. A set or a change
-/// writes a new accept key, a clear removes it. Changing or clearing ends every
+/// writes a new user key, a clear removes it. Changing or clearing ends every
 /// session, as `shprd web password set` does.
 pub(crate) async fn password_write(
     State(state): State<AppState>,
@@ -352,9 +352,9 @@ pub(crate) async fn password_write(
     if had && let Err(err) = state.remote.sessions().revoke_all() {
         return Err(reject(GateError::Failed(err.to_string())));
     }
-    // The accept key stands for the password: a set or a change writes a new one, so
+    // The user key stands for the password: a set or a change writes a new one, so
     // Accept and Override work in the desktop at once; a clear removes it.
-    let key = accept_key(&state)
+    let key = user_key(&state)
         .ok_or_else(|| ApiReject::internal("this service does not know the person's home"))?;
     if clear { key.remove() } else { key.renew() }
         .map_err(|err| ApiReject::internal(err.to_string()))?;

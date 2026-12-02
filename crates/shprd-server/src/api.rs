@@ -1380,8 +1380,8 @@ async fn action(
     // The bearer token is readable by any process of the person's user, agents
     // included, so on its own it must not land or override a task as the
     // person (S34). Accept and override over the token door also carry proof the
-    // agents are not handed: the accept key the service wrote when the person set
-    // the login password in the desktop's Settings (`X-Shprd-Accept-Key`), or the
+    // agents are not handed: the user key the service wrote when the person set
+    // the login password in the desktop's Settings (`X-Shprd-User-Key`), or the
     // password itself (`X-Shprd-Password`). With no password set both are refused.
     // Sessions already proved it through the fresh rule.
     if matches!(
@@ -1399,9 +1399,9 @@ async fn action(
                 .unwrap_or("")
                 .to_string()
         };
-        let key = header_text("x-shprd-accept-key");
+        let key = header_text("x-shprd-user-key");
         let given = header_text("x-shprd-password");
-        let key_ok = !key.is_empty() && login::accept_key(&state).is_some_and(|k| k.matches(&key));
+        let key_ok = !key.is_empty() && login::user_key(&state).is_some_and(|k| k.matches(&key));
         let ok = set
             && (key_ok
                 || (!given.is_empty()

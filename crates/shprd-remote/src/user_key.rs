@@ -1,10 +1,11 @@
-//! The accept key: what the desktop sends, instead of the password, to land or
-//! override a task over the token door.
+//! The user key: the person's login, as a file. It stands for "the person, not an
+//! agent" at the person-only door: the desktop sends it, instead of the password,
+//! with Accept and Override (and anything else that door needs later).
 //!
 //! The bearer token is readable by any process of the person's user, agents
 //! included, so on its own it never lands a task (S34). When the person sets the
 //! login password in the desktop's Settings (or types it there once), the service
-//! writes a random key to `<home>/.config/shprd/accept.key` (`0600`). The desktop's
+//! writes a random key to `<home>/.config/shprd/user.key` (`0600`). The desktop's
 //! mods read it the way they read the token and send it with Accept and Override.
 //!
 //! * **Set once.** It has no expiry and survives restarts of the desktop and the
@@ -20,18 +21,18 @@ use std::path::{Path, PathBuf};
 use crate::error::RemoteError;
 use crate::fsutil::{random_hex, secret_eq, write_private};
 
-/// The key file under `home`: `<home>/.config/shprd/accept.key`.
+/// The key file under `home`: `<home>/.config/shprd/user.key`.
 pub fn key_file(home: &Path) -> PathBuf {
-    home.join(".config").join("shprd").join("accept.key")
+    home.join(".config").join("shprd").join("user.key")
 }
 
-/// The accept key on disk.
+/// The user key on disk.
 #[derive(Debug, Clone)]
-pub struct AcceptKey {
+pub struct UserKey {
     path: PathBuf,
 }
 
-impl AcceptKey {
+impl UserKey {
     /// The key at `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -99,7 +100,7 @@ mod tests {
     #[test]
     fn a_key_is_written_private_matched_replaced_and_removed() {
         let dir = tempfile::tempdir().expect("dir");
-        let key = AcceptKey::new(key_file(dir.path()));
+        let key = UserKey::new(key_file(dir.path()));
         assert!(!key.exists());
         assert!(!key.matches(""));
         key.ensure().expect("writes");

@@ -1788,7 +1788,7 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     let fixture = Fixture::new();
     let store = shprd_remote::PasswordStore::new(fixture._state.path());
     store.clear().expect("clears");
-    let key_file = shprd_remote::accept_key_file(fixture.home.path());
+    let key_file = shprd_remote::user_key_file(fixture.home.path());
     let read_key = || {
         fs::read_to_string(&key_file)
             .map(|k| k.trim().to_string())
@@ -1809,8 +1809,8 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         .await;
     assert_eq!(set.status, StatusCode::OK, "{:?}", set.body);
     assert!(!format!("{:?}", set.body).contains("passphrase"));
-    // The set writes the accept key in the person's shprd config, 0600, and Accept takes it.
-    let first_key = read_key().expect("the set writes the accept key");
+    // The set writes the user key in the person's shprd config, 0600, and Accept takes it.
+    let first_key = read_key().expect("the set writes the user key");
     assert_eq!(first_key.len(), 64);
     assert!(
         !format!("{:?}", set.body).contains(&first_key),
@@ -1833,7 +1833,7 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     assert!(!format!("{:?}", state.body).contains(&first_key));
     let accept = json!({"kind": "task.accept", "task": "T9"});
     let with_first = fixture
-        .act_with(accept.clone(), &[("x-shprd-accept-key", first_key.clone())])
+        .act_with(accept.clone(), &[("x-shprd-user-key", first_key.clone())])
         .await;
     assert_eq!(
         with_first.status,
@@ -1874,14 +1874,11 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     let second_key = read_key().expect("a new key");
     assert_ne!(second_key, first_key);
     let old_one = fixture
-        .act_with(accept.clone(), &[("x-shprd-accept-key", first_key.clone())])
+        .act_with(accept.clone(), &[("x-shprd-user-key", first_key.clone())])
         .await;
     assert_eq!(old_one.status, StatusCode::UNAUTHORIZED);
     let new_one = fixture
-        .act_with(
-            accept.clone(),
-            &[("x-shprd-accept-key", second_key.clone())],
-        )
+        .act_with(accept.clone(), &[("x-shprd-user-key", second_key.clone())])
         .await;
     assert_eq!(new_one.status, StatusCode::NOT_FOUND, "{:?}", new_one.body);
     // Clearing needs the current one too, and removes the key.
@@ -1900,7 +1897,7 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     assert!(!store.is_set().expect("is_set"));
     assert!(read_key().is_none(), "a clear removes the key");
     let after_clear = fixture
-        .act_with(accept.clone(), &[("x-shprd-accept-key", second_key)])
+        .act_with(accept.clone(), &[("x-shprd-user-key", second_key)])
         .await;
     assert_eq!(after_clear.status, StatusCode::UNAUTHORIZED);
     // Each set, change and clear is told on the board, and no notice carries a password.
@@ -1939,14 +1936,14 @@ async fn a_blank_password_is_refused_with_a_400_and_nothing_is_stored() {
 }
 
 #[tokio::test]
-async fn the_accept_key_lands_a_task_and_without_it_the_token_never_does() {
+async fn the_user_key_lands_a_task_and_without_it_the_token_never_does() {
     let fixture = Fixture::new();
-    let key_file = shprd_remote::accept_key_file(fixture.home.path());
+    let key_file = shprd_remote::user_key_file(fixture.home.path());
     let accept = json!({"kind": "task.accept", "task": "T9"});
     // No key, or a made-up one: refused as the token alone (S34).
     for key in ["", "made up"] {
         let refused = fixture
-            .act_with(accept.clone(), &[("x-shprd-accept-key", key.to_string())])
+            .act_with(accept.clone(), &[("x-shprd-user-key", key.to_string())])
             .await;
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{key:?}");
         assert_eq!(refused.json()["code"], "reauth");
@@ -1994,7 +1991,7 @@ async fn the_accept_key_lands_a_task_and_without_it_the_token_never_does() {
         json!({"kind": "task.override", "task": "T9", "reason": "r"}),
     ] {
         let reply = fixture
-            .act_with(body.clone(), &[("x-shprd-accept-key", key.clone())])
+            .act_with(body.clone(), &[("x-shprd-user-key", key.clone())])
             .await;
         // Past the second factor: the engine answers that T9 is not on the board.
         assert_ne!(reply.status, StatusCode::UNAUTHORIZED, "{body}");
@@ -2009,8 +2006,6 @@ async fn the_accept_key_lands_a_task_and_without_it_the_token_never_does() {
     shprd_remote::PasswordStore::new(fixture._state.path())
         .clear()
         .expect("clears");
-    let none = fixture
-        .act_with(accept, &[("x-shprd-accept-key", key)])
-        .await;
+    let none = fixture.act_with(accept, &[("x-shprd-user-key", key)]).await;
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 }
