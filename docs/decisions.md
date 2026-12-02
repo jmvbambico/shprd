@@ -177,8 +177,9 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
 ## 2026-12-03
 
 - **Accept guards against accidents, not a hostile agent (audit NS2, S34).**
-  The person chose this threat model: ask 1796249273168.92737.0 (SHP-144, asked again
-  in attempt 2) was answered "(a) Accidents only". The first ask,
+  The person chose this threat model: ask 1796249273168.92737.0 (SHP-144, raised again
+  in attempt 1 after the first ask expired; event seq 426) was answered by the
+  person "(a) Accidents only" (seq 427, actor human). The first ask,
   1796229249988.46327.0, expired unanswered. The user key stays a `0600` file in
   `~/.config/shprd`; it keeps an agent that only holds the bearer token, or that
   acts by mistake, from landing a task. It is not a control against an agent
