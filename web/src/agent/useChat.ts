@@ -183,7 +183,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
         setFailure(null);
       }
     } catch (err) {
-      if (asked === current.current && mine === generation.current) {
+      if (asked === current.current) {
         setFailure(wording(err));
       }
     } finally {
