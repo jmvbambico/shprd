@@ -116,6 +116,11 @@ import { H, RADIUS, SPACE, TEXT, tone } from "./lib/tokens.js";
 const BTN_W = 124;
 const GUTTER_W = 22;
 const X_SLOT = 24;
+/** Narrow-window layout: the page list's width and its floor, the page's floor, and the least a row's words get before the control wraps under them. */
+const NAV_W = 190;
+const NAV_MIN_W = 52;
+const PAGE_MIN_W = 280;
+const TEXT_MIN_W = 160;
 const LINE_W = GUTTER_W + BTN_W + X_SLOT;
 
 /** How often the window re-reads the service, so another window's write shows. */
@@ -1428,9 +1433,13 @@ export default class Settings extends View {
         .child(div().flex_1().min_w(0).truncate().child(page.title));
       return base;
     };
+    // A narrow window (Settings as a tab in a half-width pane) squeezes the page
+    // list first: it shrinks from 190 toward an icon rail, so the page keeps room.
     return v_flex()
-      .flex_none()
-      .w(190)
+      .flex_shrink_1()
+      .w(NAV_W)
+      .min_w(NAV_MIN_W)
+      .overflow_hidden()
       .h_full()
       .p(10)
       .gap(2)
@@ -1483,7 +1492,7 @@ export default class Settings extends View {
     if (this.settings === null) blocks.push(note(t, "Reading the settings…"));
     return v_flex()
       .flex_1()
-      .min_w(0)
+      .min_w(PAGE_MIN_W)
       .min_h(0)
       .overflow_y_scrollbar()
       .child(div().px(28).py(22).child(this.levelBar(t, colors)).children(blocks).children(this.pageBody(t, colors)));
@@ -1576,12 +1585,13 @@ export default class Settings extends View {
       .child(
         h_flex()
           .w_full()
+          .flex_wrap()
           .gap(12)
           .items_center()
           .child(
             v_flex()
               .flex_1()
-              .min_w(0)
+              .min_w(TEXT_MIN_W)
               .gap(3)
               .child(
                 h_flex()
