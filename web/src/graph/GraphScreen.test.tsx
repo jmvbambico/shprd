@@ -162,6 +162,15 @@ describe("GraphScreen", () => {
     expect(screen.getByRole("button", { name: "B: task B. Working." })).toBeDefined();
   });
 
+  it("draws the legend with the colours the nodes use: Working is sky, not amber (D47)", async () => {
+    const { api } = client(() => json(200, runDocument([task("A", []), task("B", ["A"], "working")])));
+    render(<GraphScreen client={api} />);
+    await screen.findByRole("heading", { name: "shprd · r1" });
+    const legend = screen.getByRole("list", { name: "Legend" });
+    const working = Array.from(legend.querySelectorAll("li")).find((li) => li.textContent?.includes("Working"));
+    expect(working?.className).toContain("tone-sky");
+  });
+
   it("opens a task's detail from its node, and closes it again", async () => {
     const { api } = client(() =>
       json(
