@@ -53,6 +53,8 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   const [accepting, setAccepting] = useState<string | null>(null);
   // Whether the card opens on its Drop step: a row's Drop goes straight there.
   const [dropFirst, setDropFirst] = useState(false);
+  // Counts the passwords entered again, for a row verb that waits to be re-sent.
+  const [reauthed, setReauthed] = useState(0);
   const review = (id: string) => {
     setDropFirst(false);
     setAccepting(id);
@@ -176,7 +178,14 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
               onReview={review}
             />
           ) : (
-            <TasksScreen client={client} board={board} onOpen={openThread} onReview={review} onDrop={dropTask} />
+            <TasksScreen
+              client={client}
+              board={board}
+              onOpen={openThread}
+              onReview={review}
+              onDrop={dropTask}
+              reauthed={reauthed}
+            />
           )
         ) : null}
       </main>
@@ -262,6 +271,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             reauth
             onSignedIn={() => {
               onReauthClose();
+              setReauthed((count) => count + 1);
             }}
           />
         </div>

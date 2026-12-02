@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ApiClient, type FetchLike, type WebSocketLike, type WebSocketLikeCtor } from "../api/client";
+import { taskTone } from "../api/rundoc";
 import { GraphScreen } from "./GraphScreen";
 
 /** A socket that opens and then says nothing, so the feed stays on it. */
@@ -169,6 +170,20 @@ describe("GraphScreen", () => {
     const legend = screen.getByRole("list", { name: "Legend" });
     const working = Array.from(legend.querySelectorAll("li")).find((li) => li.textContent?.includes("Working"));
     expect(working?.className).toContain("tone-sky");
+  });
+
+  it("the legend lists every state a node can show, each in its node's tone (D47)", async () => {
+    const { api } = client(() => json(200, runDocument([task("A", [])])));
+    render(<GraphScreen client={api} />);
+    await screen.findByRole("heading", { name: "shprd · r1" });
+    const legend = screen.getByRole("list", { name: "Legend" });
+    for (const state of ["working", "review", "blocked", "done"]) {
+      const { word, tone } = taskTone(state);
+      const entry = Array.from(legend.querySelectorAll("li")).find((li) => li.textContent?.includes(word));
+      expect(entry?.className, word).toContain(`tone-${tone}`);
+    }
+    // The old key said "Needs you"; the table's word for a blocked node still is.
+    expect(taskTone("blocked").word).toBe("Needs you");
   });
 
   it("opens a task's detail from its node, and closes it again", async () => {

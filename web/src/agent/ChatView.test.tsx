@@ -26,6 +26,45 @@ function chatPage(over: Record<string, unknown> = {}) {
   };
 }
 
+describe("ChatView: the terminal's question", () => {
+  const question = {
+    id: "q1",
+    header: "Pick",
+    question: "Which one?",
+    options: [
+      { label: "First", description: "" },
+      { label: "Second", description: "" },
+    ],
+    multi_select: false,
+    more: 0,
+    answerable: true,
+  };
+
+  it("answers with the option pressed, through the service, and says it was sent (D50)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Second" }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 1 });
+  });
+
+  it("puts the buttons back and says why when the answer did not go through", async () => {
+    const { api } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": refusal(409, "conflict", "the question has moved on"),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "First" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("the question has moved on"));
+    expect(screen.getByRole("button", { name: "First" })).toBeDefined();
+  });
+});
+
 describe("ChatView", () => {
   it("says it is reading, before the first page", () => {
     const { api } = scripted({ "GET /api/chat": () => new Promise<Response>(() => undefined), "GET /api/changes": QUIET });

@@ -49,13 +49,30 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 export function ChatView({ client, space, cards = [], onAnswered, onReview, coordinatorName = "the coordinator" }: ChatViewProps) {
   const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
   const [draft, setDraft] = useState("");
+  // The terminal question just answered (its id), until the record moves on; and why a press failed.
+  const [answered, setAnswered] = useState<string | null>(null);
+  const [answerFailure, setAnswerFailure] = useState<string | null>(null);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
 
+  async function answer(id: string, option: number) {
+    setAnswerFailure(null);
+    setAnswered(id);
+    try {
+      await client.answerChat({ space, id, option });
+      retry();
+    } catch (failure) {
+      setAnswered(null);
+      setAnswerFailure(failure instanceof Error ? failure.message : "The answer did not go through.");
+    }
+  }
+
   // A different space starts with an empty composer and folds closed.
   useEffect(() => {
     setDraft("");
+    setAnswered(null);
+    setAnswerFailure(null);
     setOpened(new Set());
     pinned.current = true;
   }, [space]);
@@ -154,9 +171,37 @@ export function ChatView({ client, space, cards = [], onAnswered, onReview, coor
           <strong>The agent is waiting on a question in its terminal: </strong>
           {chat.question.header !== "" ? `${chat.question.header} — ` : ""}
           {chat.question.question}
-          {chat.question.options.length > 0
-            ? ` (${chat.question.options.map((option) => option.label).join(" / ")})`
-            : ""}
+          {chat.question.answerable ? null : (
+            <span className="dim">
+              {chat.question.options.length > 0
+                ? ` (${chat.question.options.map((option) => option.label).join(" / ")})`
+                : ""}
+            </span>
+          )}
+          {chat.question.answerable ? (
+            <span className="chat-question-options">
+              {answered === chat.question.id ? (
+                <span className="dim"> Sent, waiting for the agent.</span>
+              ) : (
+                chat.question.options.map((option, index) => (
+                  <button
+                    key={option.label}
+                    type="button"
+                    className="plain-button"
+                    title={option.description}
+                    onClick={() => void answer(chat.question!.id, index)}
+                  >
+                    {option.label}
+                  </button>
+                ))
+              )}
+            </span>
+          ) : null}
+          {answerFailure !== null ? (
+            <span className="chat-said" role="alert" data-kind="problem">
+              {answerFailure}
+            </span>
+          ) : null}
         </div>
       ) : null}
 

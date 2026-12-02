@@ -53,6 +53,18 @@ describe("AcceptDialog", () => {
     expect(screen.getByText("T5-usage.txt")).toBeDefined();
   });
 
+  it("a task that keeps reporting is not re-read, nor blanked to Reading…", async () => {
+    const { api, calls } = scripted(routes());
+    const at = (seq: number) =>
+      board(snapshot([task("T1", "ready", { attempts: [attemptWithReport()], last_status: { message: "m", progress: 1, seq } })]));
+    const props = { client: api, taskId: "T1", device: "desktop" as const, onClose: vi.fn() };
+    const view = render(<AcceptDialog {...props} board={at(1)} />);
+    await waitFor(() => expect(screen.getByText("src/a.rs")).toBeDefined());
+    view.rerender(<AcceptDialog {...props} board={at(2)} />);
+    expect(screen.getByText("src/a.rs")).toBeDefined();
+    expect(calls.filter((c) => c.url.includes("/changes"))).toHaveLength(1);
+  });
+
   it("is a modal on a desktop and a sheet on a phone", () => {
     const { api } = scripted(routes());
     const view = render(

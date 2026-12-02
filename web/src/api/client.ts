@@ -24,6 +24,8 @@ import type {
   ChatDto,
   ChatSendDto,
   ChatSendReply,
+  ChatAnswerDto,
+  ChatAnswerReply,
   ClientMessage,
   LoginReply,
   LoginRequest,
@@ -413,6 +415,11 @@ export class ApiClient {
   /** `POST /api/tasks`: add a task, as `shprd agent task add` does. */
   addTask(body: NewTaskDto): Promise<ActionReply> {
     return this.#write<ActionReply>("/api/tasks", body);
+  }
+
+  /** `POST /api/chat/answer`: answer the question a space's terminal waits on (the service presses the keys). */
+  answerChat(body: ChatAnswerDto): Promise<ChatAnswerReply> {
+    return this.#write<ChatAnswerReply>("/api/chat/answer", body);
   }
 
   /** `POST /api/chat`: type one turn into a space's agent. */
