@@ -69,6 +69,8 @@ struct Memory {
     mergeable: BTreeMap<u64, Entry<Option<bool>>>,
     /// `failing_checks` answers by pull request number.
     failing: BTreeMap<u64, Entry<Vec<String>>>,
+    /// The hash of the body last written to each pull request, by number.
+    bodies: BTreeMap<u64, u64>,
     /// No question reaches the forge before this time (epoch milliseconds).
     backoff_until: Option<u64>,
     /// The notice the coordinator has not yet heard.
@@ -271,19 +273,25 @@ impl<F: Forge> CachingForge<F> {
         }
     }
 
-    /// Forgets every answer about pull request `number` and the branch lookups.
-    fn forget(&self, number: Option<u64>) {
+    /// Forgets what is remembered about one pull request: its status, its
+    /// mergeability, its failing checks, and the branch lookups that name it.
+    /// Other branches' lookups stay.
+    fn forget(&self, number: u64) {
         let now = (self.now)();
         let mut memory = self.cache.lock();
-        memory.find.clear();
-        memory.newest.clear();
-        if let Some(number) = number {
-            memory.status.remove(&number);
-            memory.mergeable.remove(&number);
-            memory.failing.remove(&number);
-        }
-        // `status`, `mergeable` and `failing` are keyed by pull request number,
-        // and one run opens one per task: they were never pruned (C23). An
+        memory
+            .find
+            .retain(|_, e| e.value.as_ref().is_none_or(|pr| pr.number != number));
+        memory.newest.retain(|_, e| {
+            e.value
+                .as_ref()
+                .is_none_or(|look| look.url.rsplit('/').next() != Some(number.to_string().as_str()))
+        });
+        memory.status.remove(&number);
+        memory.mergeable.remove(&number);
+        memory.failing.remove(&number);
+        memory.bodies.remove(&number);
+        // The tables keyed by pull request number were never pruned (C23): an
         // answer older than the longest time it may hold can be shown by
         // nothing, so it goes with the mutation that noticed.
         memory
@@ -300,7 +308,7 @@ impl<F: Forge> CachingForge<F> {
     /// A mutation never rides on memory: it reaches the forge unless backing off.
     fn write<T>(
         &self,
-        number: Option<u64>,
+        forget: impl FnOnce(&Self),
         call: impl FnOnce() -> Result<T, ForgeError>,
     ) -> Result<T, ForgeError> {
         let now = (self.now)();
@@ -315,7 +323,7 @@ impl<F: Forge> CachingForge<F> {
             self.enter_backoff(now);
             return result;
         }
-        self.forget(number);
+        forget(self);
         result
     }
 
@@ -401,11 +409,38 @@ impl<F: Forge> Forge for CachingForge<F> {
         title: &str,
         body_file: &Path,
     ) -> Result<Pr, ForgeError> {
-        self.write(None, || self.inner.create(base, head, title, body_file))
+        self.write(
+            |this| {
+                // A new pull request makes this branch's lookups stale, no other's.
+                let mut memory = this.cache.lock();
+                memory.find.remove(head);
+                memory.newest.remove(head);
+            },
+            || self.inner.create(base, head, title, body_file),
+        )
     }
 
     fn edit_body(&self, number: u64, body_file: &Path) -> Result<(), ForgeError> {
-        self.write(None, || self.inner.edit_body(number, body_file))
+        // A body the pull request already carries is not written again: an edit
+        // is a mutation that re-notifies subscribers and counts against GitHub's
+        // limit on content-creating requests.
+        let hash = std::fs::read(body_file).ok().map(|bytes| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            hasher.finish()
+        });
+        if let Some(hash) = hash
+            && self.cache.lock().bodies.get(&number) == Some(&hash)
+        {
+            return Ok(());
+        }
+        // An edit changes no lookup, so nothing is forgotten.
+        let result = self.write(|_| {}, || self.inner.edit_body(number, body_file));
+        if let (Ok(()), Some(hash)) = (&result, hash) {
+            self.cache.lock().bodies.insert(number, hash);
+        }
+        result
     }
 
     fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
@@ -432,7 +467,10 @@ impl<F: Forge> Forge for CachingForge<F> {
     }
 
     fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
-        self.write(Some(number), || self.inner.merge(number, head_sha))
+        self.write(
+            |this| this.forget(number),
+            || self.inner.merge(number, head_sha),
+        )
     }
 
     fn mergeable(&self, number: u64) -> Result<Option<bool>, ForgeError> {
@@ -488,7 +526,32 @@ impl<F: Forge> Forge for CachingForge<F> {
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
-        self.write(Some(number), || self.inner.close(number, comment))
+        self.write(
+            |this| this.forget(number),
+            || self.inner.close(number, comment),
+        )
+    }
+
+    fn invalidate(&self, head: &str) {
+        let mut memory = self.cache.lock();
+        // A push moves the tip, not the branch's pull request: the lookups stay.
+        let number = memory
+            .find
+            .get(head)
+            .and_then(|e| e.value.as_ref().map(|pr| pr.number));
+        match number {
+            Some(number) => {
+                memory.status.remove(&number);
+                memory.mergeable.remove(&number);
+                memory.failing.remove(&number);
+            }
+            // Not known which pull request the branch has: drop them all.
+            None => {
+                memory.status.clear();
+                memory.mergeable.clear();
+                memory.failing.clear();
+            }
+        }
     }
 
     fn rate_limit_reset(&self) -> Option<u64> {
@@ -553,8 +616,8 @@ mod tests {
         fn create(&self, _: &str, _: &str, _: &str, _: &Path) -> Result<Pr, ForgeError> {
             unreachable!()
         }
-        fn edit_body(&self, _: u64, _: &Path) -> Result<(), ForgeError> {
-            Ok(())
+        fn edit_body(&self, number: u64, _: &Path) -> Result<(), ForgeError> {
+            self.log(format!("edit_body {number}"))
         }
         fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
             self.log(format!("status {number}"))?;
@@ -594,6 +657,58 @@ mod tests {
         let forge = CachingForge::new(Arc::clone(inner), Arc::new(ForgeCache::new()))
             .with_clock(Arc::new(move || t.load(Ordering::SeqCst)));
         (forge, time)
+    }
+
+    #[test]
+    fn an_unchanged_body_is_not_written_again_and_keeps_every_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("body.md");
+        std::fs::write(&body, "one").unwrap();
+        let inner = Counting::new();
+        let (forge, _time) = clocked(&inner, 1_000_000);
+        forge.find_open("a").unwrap();
+        forge.find_open("bb").unwrap();
+        forge.edit_body(1, &body).unwrap();
+        forge.edit_body(1, &body).unwrap();
+        let edits = |n: &Counting| {
+            n.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.starts_with("edit_body"))
+                .count()
+        };
+        assert_eq!(edits(&inner), 1, "the same body is written once");
+        forge.find_open("a").unwrap();
+        forge.find_open("bb").unwrap();
+        assert_eq!(inner.count(), 3, "a body edit forgets no lookup");
+        std::fs::write(&body, "two").unwrap();
+        forge.edit_body(1, &body).unwrap();
+        assert_eq!(edits(&inner), 2, "a changed body is written");
+    }
+
+    #[test]
+    fn a_push_drops_the_cached_status_of_that_branch_only() {
+        let inner = Counting::new();
+        *inner.checks.lock().unwrap() = Some(true);
+        let (forge, _time) = clocked(&inner, 1_000_000);
+        let pr = forge.find_open("a").unwrap().unwrap();
+        let other = forge.find_open("bb").unwrap().unwrap();
+        forge.status(pr.number).unwrap();
+        forge.status(other.number).unwrap();
+        let before = inner.count();
+        forge.invalidate("a");
+        forge.status(other.number).unwrap();
+        assert_eq!(inner.count(), before, "the other branch's status stays");
+        forge.status(pr.number).unwrap();
+        assert_eq!(
+            inner.count(),
+            before + 1,
+            "the pushed branch is asked again"
+        );
+        let after = inner.count();
+        forge.find_open("a").unwrap();
+        assert_eq!(inner.count(), after, "a push keeps the branch lookup");
     }
 
     #[test]
@@ -669,6 +784,30 @@ mod tests {
         assert_eq!(forge.find_open("x").unwrap(), found);
         assert!(forge.status(7).is_ok());
         assert_eq!(inner.count(), before, "answers came from memory");
+    }
+
+    #[test]
+    fn a_back_off_is_shared_with_another_process_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("forge-backoff");
+        let make = |inner: &Arc<Counting>| {
+            CachingForge::new(
+                Arc::clone(inner),
+                Arc::new(ForgeCache::with_backoff_file(file.clone())),
+            )
+            .with_clock(Arc::new(|| 1_000_000))
+        };
+        let first = Arc::new(Counting {
+            reset: 1_000 + 1_800,
+            ..Arc::try_unwrap(Counting::new()).ok().unwrap()
+        });
+        *first.limited.lock().unwrap() = true;
+        let _ = make(&first).find_open("a");
+        assert!(file.exists(), "the deadline is written down");
+        // A second process, with its own empty memory, asks nothing.
+        let second = Counting::new();
+        assert!(make(&second).find_open("a").is_err());
+        assert_eq!(second.count(), 0, "the other process backs off too");
     }
 
     #[test]
