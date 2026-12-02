@@ -3,10 +3,10 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { json, refusal, scripted, type Answer } from "../settings/testkit";
-import { ChatView } from "./ChatView";
+import { ANSWER_GRACE_MS, ChatView } from "./ChatView";
 
 afterEach(cleanup);
 
@@ -39,6 +39,31 @@ describe("ChatView: the terminal's question", () => {
     more: 0,
     answerable: true,
   };
+
+  it("draws the buttons again when the record still shows the question after the grace (a3 minor)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": () => json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": () => json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    const second = await screen.findByRole("button", { name: "Second" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(second);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(screen.getByText(/Sent, waiting for the agent/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Second" })).toBeNull();
+      await vi.advanceTimersByTimeAsync(ANSWER_GRACE_MS + 10);
+      expect(screen.getByRole("button", { name: "Second" })).toBeTruthy();
+      expect(screen.queryByText(/Sent, waiting for the agent/)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "First" }));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls.filter((c) => c.method === "POST" && c.url.startsWith("/api/chat/answer")).length).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("answers with the option pressed, through the service, and says it was sent (D50)", async () => {
     const { api, calls } = scripted({
