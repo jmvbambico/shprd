@@ -8,6 +8,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import type { ApiClient } from "../api/client";
+import type { SnapshotDto } from "../gen";
 import { useLayout } from "../layout/useLayout";
 import { AgentsPage } from "./AgentsPage";
 import {
@@ -37,17 +38,19 @@ export interface SettingsDialogProps {
   onSignedOut: () => void;
   /** The page to open on (desktop widths), `agents` when absent. */
   page?: Page["id"];
+  /** The shell's board, which says whether a coordinator runs; read once when absent. */
+  board?: SnapshotDto | null;
 }
 
 /** The settings dialog. */
-export function SettingsDialog({ client, onClose, onSignedOut, page: first }: SettingsDialogProps) {
+export function SettingsDialog({ client, onClose, onSignedOut, page: first, board }: SettingsDialogProps) {
   const layout = useLayout();
   const phone = layout === "phone";
   const [page, setPage] = useState<Page["id"]>(first ?? "agents");
   // On a phone the page list is the first screen; a page is a second one.
   const [listing, setListing] = useState(first === undefined);
   const [scope, setScope] = useState<ScopeId>("you");
-  const state = useSettings(client);
+  const state = useSettings(client, board);
   const titleId = useId();
   const panel = useRef<HTMLDivElement>(null);
 

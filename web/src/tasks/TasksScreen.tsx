@@ -13,7 +13,7 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useCallback, useId, useRef, useState, type FormEvent } from "react";
+import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import type { ApiClient } from "../api/client";
 import type { TaskDto } from "../gen";
@@ -69,12 +69,17 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
   // A row verb in flight: a second click on the same task posts nothing.
   const sending = useRef(new Set<string>());
 
-  const tally = counts(state);
-  const chips = filterChips(state);
+  // The passes over the tasks run when the board or a choice changed, not on
+  // every paint (audit D44): a 304 keeps the very board, so nothing reruns.
+  const tally = useMemo(() => counts(state), [state]);
+  const chips = useMemo(() => filterChips(state), [state]);
   // A chip kept for a word nobody is in any more would show an empty list: fall back.
   const known = [...chips.primary, ...chips.more].some((c) => c.key === filter);
   const active = known ? filter : "all";
-  const view = listView(state, { query, filter: active, shut, doneOpen, allDone, olderOpen });
+  const view = useMemo(
+    () => listView(state, { query, filter: active, shut, doneOpen, allDone, olderOpen }),
+    [state, query, active, shut, doneOpen, allDone, olderOpen],
+  );
   const searching = query.trim() !== "";
   const nothing = view.groups.length === 0 && view.doneLine === null;
 
