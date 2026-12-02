@@ -20,7 +20,7 @@ use crate::state::{
 };
 
 /// Why an event was refused.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum RuleError {
     /// A run was already started; a run has exactly one start.
     #[error("the run has already started")]
@@ -635,6 +635,15 @@ pub enum RuleError {
         /// Tasks the list names that are not abandonable.
         extra: Vec<TaskId>,
     },
+    /// An event of a kind this build does not know is not written.
+    ///
+    /// The reader keeps a newer build's event as an opaque one and the fold
+    /// skips it; it is never recorded as a new event.
+    #[error("an event of kind {kind:?} is not one this shprd knows, so it is not recorded")]
+    UnknownKind {
+        /// The kind it carried.
+        kind: String,
+    },
     /// A run was finished by something that may not finish one.
     ///
     /// A human ends a run, and so does the orchestrator, whose brief ends it
@@ -813,8 +822,12 @@ pub(crate) fn check_as(
 /// Checks one event already in the log, as the fold replays it.
 ///
 /// History is not re-judged: a review verdict recorded before provenance
-/// existed would otherwise stop a run's log from folding at all. Every other
-/// rule still holds, because a log that broke one of those was never valid.
+/// existed would otherwise stop a run's log from folding at all. Nor is what
+/// depends on when or by which build an event was checked: the clock (an ask's
+/// expiry, an agent's cooldown), a cap that may change (a status line's
+/// length), the choices on a card, and a kind this build does not know. Every
+/// other rule still holds, because a log that broke one of those was never
+/// valid.
 pub(crate) fn replay_as(
     state: &RunState,
     actor: &Actor,
@@ -841,6 +854,14 @@ fn check_with(
     now_ms: u64,
     provenance: Provenance,
 ) -> Result<(), RuleError> {
+    if let EventKind::Unknown { name } = kind {
+        // A newer build's event: history keeps it (the fold skips it), and
+        // nothing records one now.
+        return match provenance {
+            Provenance::Required => Err(RuleError::UnknownKind { kind: name.clone() }),
+            Provenance::Historical => Ok(()),
+        };
+    }
     if let EventKind::RunStarted { run_id, .. } = kind {
         // An unsafe run id is refused however the event is checked: a run id
         // names folders, so it is never read back as history either.
@@ -857,7 +878,7 @@ fn check_with(
         return Err(RuleError::RunFinished);
     }
     match kind {
-        EventKind::RunStarted { .. } => Ok(()),
+        EventKind::RunStarted { .. } | EventKind::Unknown { .. } => Ok(()),
         EventKind::TaskAdded {
             task,
             title,
@@ -1416,11 +1437,20 @@ fn check_resource(
     if let Some(task) = task {
         task_in(state, task)?;
     }
-    let found = state
-        .resources
-        .get(&(kind, name.to_string()))
-        .map(|record| record.status);
+    let record = state.resources.get(&(kind, name.to_string()));
+    let found = record.map(|record| record.status);
     match action {
+        // Recording again a resource that is live for the same task is a no-op,
+        // not a clash: a crash between the two events of an archive leaves the
+        // first one written, and the retry that finds the ref already there
+        // records it again.
+        ResourceAction::Created
+            if record.is_some_and(|record| {
+                record.status == ResourceStatus::Live && record.task.as_deref() == task
+            }) =>
+        {
+            Ok(())
+        }
         ResourceAction::Created => match found {
             Some(ResourceStatus::Live | ResourceStatus::Archived) => {
                 Err(RuleError::ResourceExists {
@@ -1580,7 +1610,9 @@ fn check_spawned(
             expected,
         });
     }
-    if is_dry(state.agents.get(agent), now_ms) {
+    // Time is judged when the spawn is written, never on replay: the clock a
+    // reader folds with is not the one the writer checked against.
+    if provenance == Provenance::Required && is_dry(state.agents.get(agent), now_ms) {
         return Err(RuleError::AgentDry {
             agent: agent.clone(),
         });
@@ -1726,8 +1758,10 @@ fn check_task_status(
     } else {
         ENGINE_STATUS_MAX_CHARS
     };
+    // The cap is judged when the line is written: lowering it later must not
+    // refuse lines a run already holds.
     let found = trimmed.chars().count();
-    if found > max {
+    if provenance == Provenance::Required && found > max {
         return Err(RuleError::StatusMessageTooLong {
             task: task.to_string(),
             found,
@@ -1800,7 +1834,12 @@ fn check_ask_answered(
             ask: ask.to_string(),
         });
     }
-    if let Some(until) = record.expires_at_ms
+    // Expiry is judged when the answer is written, never on replay: the
+    // writer checked it against the same time it stamped the event with, and a
+    // reader re-judging it against that stamp must not turn a log every verb
+    // reads into one none can.
+    if provenance == Provenance::Required
+        && let Some(until) = record.expires_at_ms
         && until <= now_ms
     {
         return Err(RuleError::AskExpired {
@@ -2318,7 +2357,7 @@ fn check_handed_off(
             found: found.status,
         });
     }
-    if is_dry(state.agents.get(to_agent), now_ms) {
+    if provenance == Provenance::Required && is_dry(state.agents.get(to_agent), now_ms) {
         return Err(RuleError::AgentDry {
             agent: to_agent.clone(),
         });
@@ -3977,7 +4016,13 @@ mod tests {
             dried(3, "agent-1", Some(5000)),
             spawned(4, "a", 1, "agent-1"),
         ];
-        assert!(matches!(refused(&blocked), RuleError::AgentDry { .. }));
+        assert!(matches!(
+            refused_append(&blocked),
+            RuleError::AgentDry { .. }
+        ));
+        // A spawn already in the log is history: the clock it was checked
+        // against is not the reader's.
+        assert!(RunState::fold(&blocked).is_ok());
         let allowed = vec![
             started(1),
             added(2, "a", &["src/a"], &[]),
@@ -3995,7 +4040,7 @@ mod tests {
             dried(3, "agent-1", None),
             spawned(4, "a", 1, "agent-1"),
         ];
-        assert!(matches!(refused(&log), RuleError::AgentDry { .. }));
+        assert!(matches!(refused_append(&log), RuleError::AgentDry { .. }));
     }
 
     #[test]
@@ -4006,7 +4051,7 @@ mod tests {
             dried(3, "agent-1", None),
             spawned(4, "a", 1, "agent-1"),
         ];
-        assert!(matches!(refused(&log), RuleError::AgentDry { .. }));
+        assert!(matches!(refused_append(&log), RuleError::AgentDry { .. }));
         let readmitted = vec![
             started(1),
             added(2, "a", &["src/a"], &[]),
@@ -5648,6 +5693,103 @@ mod tests {
                 answer: "allow".to_string(),
             },
         )
+    }
+
+    #[test]
+    fn an_expired_answer_is_refused_when_written_and_read_back_when_logged() {
+        let mut raised = ask_raised(3, "a", "q1");
+        if let EventKind::AskRaised { expires_at_ms, .. } = &mut raised.kind {
+            *expires_at_ms = Some(5_000);
+        }
+        let mut answered = ask_answered(4, "a", "q1");
+        answered.at_ms = 5_000;
+        let log = vec![started(1), added(2, "a", &["src/a"], &[]), raised, answered];
+        assert!(matches!(refused_append(&log), RuleError::AskExpired { .. }));
+        // A writer that checked just before the expiry and stamped at it left
+        // a log every reader must still fold.
+        let state = folded(&log);
+        assert!(
+            state.asks[&("a".to_string(), "q1".to_string())]
+                .answer
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_status_line_over_a_lowered_cap_still_folds() {
+        let worker = Actor::Agent {
+            id: "w".to_string(),
+        };
+        let long = Event {
+            seq: 3,
+            at_ms: 3,
+            actor: worker.clone(),
+            kind: EventKind::TaskStatus {
+                task: "a".to_string(),
+                message: "x".repeat(TASK_STATUS_MAX_CHARS + 5),
+                progress: None,
+            },
+        };
+        let log = vec![started(1), added(2, "a", &["src/a"], &[]), long];
+        assert!(matches!(
+            refused_append(&log),
+            RuleError::StatusMessageTooLong { .. }
+        ));
+        assert!(RunState::fold(&log).is_ok());
+    }
+
+    #[test]
+    fn an_event_of_an_unknown_kind_is_skipped_on_replay_and_never_written() {
+        let unknown = ev(
+            3,
+            EventKind::Unknown {
+                name: "from_a_newer_build".to_string(),
+            },
+        );
+        let log = vec![started(1), added(2, "a", &["src/a"], &[]), unknown];
+        assert!(matches!(
+            refused_append(&log),
+            RuleError::UnknownKind { .. }
+        ));
+        let state = folded(&log);
+        assert_eq!(state.skipped, vec![(3, "from_a_newer_build".to_string())]);
+    }
+
+    #[test]
+    fn a_live_resource_recorded_again_for_its_task_is_a_no_op() {
+        let created = |seq| {
+            ev(
+                seq,
+                EventKind::Resource {
+                    action: ResourceAction::Created,
+                    kind: ResourceKind::ArchiveRef,
+                    name: "refs/shprd/archive/a".to_string(),
+                    task: Some("a".to_string()),
+                },
+            )
+        };
+        let log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            created(3),
+            created(4),
+        ];
+        let state = folded(&log);
+        let record =
+            &state.resources[&(ResourceKind::ArchiveRef, "refs/shprd/archive/a".to_string())];
+        assert_eq!(record.created_seq, 3, "the first creation is kept");
+        // For another task, or once archived, it is still a clash.
+        let mut other = created(4);
+        if let EventKind::Resource { task, .. } = &mut other.kind {
+            *task = None;
+        }
+        let clash = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            created(3),
+            other,
+        ];
+        assert!(matches!(refused(&clash), RuleError::ResourceExists { .. }));
     }
 
     #[test]
