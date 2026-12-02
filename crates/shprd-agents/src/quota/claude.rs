@@ -226,11 +226,13 @@ mod tests {
     #[test]
     fn a_payload_in_percent_reads_its_small_window_as_percent() {
         // A42: 0.5 beside 35 is half a percent, not fifty.
-        let report = parse(
+        let report = match parse(
             r#"{"five_hour": {"utilization": 0.5}, "seven_day": {"utilization": 35.0}}"#,
             0,
-        )
-        .unwrap();
+        ) {
+            Ok(report) => report,
+            Err(error) => panic!("the payload should parse: {error:?}"),
+        };
         let used: Vec<f64> = report.windows.iter().map(|w| w.used_percent).collect();
         assert_eq!(used, vec![0.5, 35.0]);
     }

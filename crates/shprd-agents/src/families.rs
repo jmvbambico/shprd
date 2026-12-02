@@ -346,6 +346,14 @@ mod tests {
         }
     }
 
+    /// The `claude` harness spec, which the shipped table must hold.
+    fn claude_spec(specs: &[HarnessSpec]) -> &HarnessSpec {
+        match specs.iter().find(|spec| spec.id == "claude") {
+            Some(spec) => spec,
+            None => panic!("the shipped specs hold claude"),
+        }
+    }
+
     /// NA23: a provider segment counts by its whole name, never by prefix.
     #[test]
     fn a_gateway_provider_is_not_a_vendor() {
@@ -372,15 +380,16 @@ mod tests {
     fn a_harness_may_declare_a_gateway_family() {
         let families = shipped();
         let mut specs = harness_specs();
-        let agent = AgentRef::parse("claude/glm-5", &specs).unwrap();
+        let agent = parse("claude/glm-5", &specs);
         // Shipped: refused, no vendor.
-        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap();
+        let claude = claude_spec(&specs);
         assert!(families.foreign_model(claude, "glm-5").is_some());
         assert_eq!(agent_vendor(&agent, &specs, &families), None);
         // Declared: run, and counted as the gateway family's.
-        let claude = specs.iter_mut().find(|spec| spec.id == "claude").unwrap();
-        claude.gateway_families = vec!["zhipu".to_owned()];
-        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap();
+        for spec in specs.iter_mut().filter(|spec| spec.id == "claude") {
+            spec.gateway_families = vec!["zhipu".to_owned()];
+        }
+        let claude = claude_spec(&specs);
         assert!(families.foreign_model(claude, "glm-5").is_none());
         assert!(families.foreign_model(claude, "deepseek-v4").is_some());
         assert_eq!(
