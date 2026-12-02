@@ -1212,14 +1212,47 @@ fn serve_in(cwd: &Path, repo: Option<&Path>, state: &Path, home: &Path) -> std::
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local").join("share"))
         .env_remove("SHPRD_REPO")
-        .output()
-        .expect("serve runs")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A refused start exits at once. One that is not refused would serve for
+    // ever, so it gets a deadline (SHP-123: this call once held a macOS CI job
+    // for six hours) and the test fails with what it printed.
+    let mut child = command.spawn().expect("serve runs");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if child.try_wait().expect("waiting for serve").is_some() {
+            return child.wait_with_output().expect("serve's output");
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("serve's output");
+    panic!(
+        "serve was neither refused nor stopped within 60 seconds; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Waits for the repository's claim, which a service writes when it takes the
+/// run on. That is after `service.json`, so a second start that goes the moment
+/// the record appears can beat the claim and be served instead of refused.
+fn wait_for_claim(repo: &Path) {
+    let claim = repo.join(".shprd").join("engine.json");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if claim.exists() {
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    panic!("the service never wrote {}", claim.display());
 }
 
 #[test]
 fn a_second_serve_on_the_same_run_is_refused_whatever_its_state_directory() {
     let (repo, state, home) = repo_with_a_run();
     let first = Service::start(repo.path(), state.path(), home.path());
+    wait_for_claim(repo.path());
     // The repository names its holder: a second engine with its own state
     // directory and home still finds the first, and says where it is.
     let (state2, home2) = (
