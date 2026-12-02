@@ -220,9 +220,10 @@ answer = "Yes, I trust this folder"
 
 [[blocking_prompts]]
 name = "autocompact"
-pattern = "autocompact"
-# Claude Code's start-up Autocompact dialog (Apply / Keep 1M). Its layout is not
-# captured from a live build, so it is answered by Esc, which closes a dialog
-# without taking either choice, not by moving a highlight. Without it the kickoff
+pattern = "Esc to close"
+# Claude Code's start-up "Autocompact now defaults to ..." dialog (Apply / Keep 1M,
+# footer "Enter to confirm · Esc to close"); the real screen is the fixture
+# crates/shprd/tests/fixtures/claude-autocompact.txt. Matched on the footer, not
+# the token counts, and answered by Esc, which closes it without taking a choice. Without it the kickoff
 # and Enter were typed onto the dialog and the worker sat there (NA3).
 answer = "key:Esc"

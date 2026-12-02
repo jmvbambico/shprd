@@ -354,6 +354,13 @@ fn await_ready(
             }
             return Ok(Ready::Blocked(prompt.name.clone()));
         }
+        // A menu on the screen is a dialog, whatever else is visible: a ready
+        // line left above it must not send the kickoff onto its highlight (A52).
+        if let Ok(screen) = mux.read(pane, READY_LINES)
+            && looks_like_menu(&screen)
+        {
+            return Ok(Ready::Blocked(String::from(UNKNOWN_MENU)));
+        }
         if own_word {
             // The program's own status says a TUI is up, not that it reads
             // input: pi reports `idle` while it is still drawing, and a kickoff
@@ -446,7 +453,42 @@ pub fn looks_like_menu(screen: &str) -> bool {
             highlighted |= marked;
         }
     }
-    options >= 2 && highlighted
+    (options >= 2 && highlighted) || unnumbered_menu(tail)
+}
+
+/// An unnumbered menu (A52): a line led by a highlight marker (`❯`, `>`) that
+/// carries text, with another short option lined up under that text. A bare
+/// `> ` input line has no text and no peer, so it is never one.
+fn unnumbered_menu(tail: &[&str]) -> bool {
+    let cells: Vec<(usize, &str, bool)> = tail
+        .iter()
+        .map(|line| {
+            let lead = line.len() - line.trim_start().len();
+            let framed = line.trim_start().starts_with(['│', '┃', '|']);
+            let body = if framed {
+                line.trim_start().trim_start_matches(['│', '┃', '|'])
+            } else {
+                &line[..]
+            }
+            .trim_end_matches(['│', '┃', '|']);
+            let _ = lead;
+            let indent = body.len() - body.trim_start().len();
+            let text = body.trim();
+            let marked = text.starts_with('\u{276f}') || text.starts_with("> ");
+            (indent, text, marked)
+        })
+        .collect();
+    cells.iter().any(|&(indent, text, marked)| {
+        let rest = text
+            .strip_prefix('\u{276f}')
+            .or_else(|| text.strip_prefix('>'))
+            .map_or("", str::trim);
+        marked
+            && !rest.is_empty()
+            && cells
+                .iter()
+                .any(|&(i, t, m)| !m && i == indent + 2 && !t.is_empty() && t.chars().count() <= 60)
+    })
 }
 
 /// Whether the host reports an agent in `pane` at all: any state but
@@ -979,6 +1021,54 @@ mod tests {
     }
 
     #[test]
+    fn the_real_autocompact_screen_is_closed_with_esc() {
+        // The dialog as captured from a live Claude Code (hc read).
+        let real = include_str!("../../tests/fixtures/claude-autocompact.txt");
+        let text = include_str!("../../../../data/harness/claude.toml");
+        assert!(text.contains("pattern = \"Esc to close\""));
+        let (mux, pane) = fixture();
+        mux.set_screen_after(&pane, 1, real);
+        mux.set_screen(&pane, "claude ready\n> ");
+        mux.set_state(&pane, AgentState::Idle);
+        let patterns = vec![BlockingPrompt {
+            name: "autocompact".to_string(),
+            pattern: "Esc to close".to_string(),
+            answer: Some("key:Esc".to_string()),
+        }];
+        let readiness = Readiness {
+            lines: &[],
+            prompts: &patterns,
+            own_status: true,
+        };
+        let delivery = deliver_brief(&mux, &pane, "the brief", &readiness, Duration::from_secs(5));
+        assert_eq!(keys_sent(&mux), [Key::Esc]);
+        assert!(
+            matches!(delivery, Delivery::Delivered { .. }),
+            "{delivery:?}"
+        );
+    }
+
+    #[test]
+    fn a_highlighted_menu_under_a_ready_line_is_not_typed_over() {
+        // A52: the ready line is still visible above an unknown dialog.
+        let (mux, pane) = fixture();
+        mux.set_screen(&pane, "claude ready\nPick one\n\u{276f} Yes\n  No, exit");
+        mux.set_state(&pane, AgentState::Idle);
+        let lines = vec!["claude ready".to_string()];
+        let readiness = Readiness {
+            lines: &lines,
+            prompts: &[],
+            own_status: false,
+        };
+        let delivery = deliver_brief(&mux, &pane, "the brief", &readiness, Duration::from_secs(1));
+        assert!(
+            !matches!(delivery, Delivery::Delivered { .. }),
+            "{delivery:?}"
+        );
+        assert!(prompts(&mux).is_empty());
+    }
+
+    #[test]
     fn a_kickoff_left_in_the_input_box_is_retried_then_reported() {
         // A44: the write returned but the program never submitted it.
         let (mux, pane) = fixture();
@@ -1432,6 +1522,12 @@ mod tests {
         assert!(looks_like_menu("│ > 1. Yes\n│   2. No"));
         assert!(!looks_like_menu("1. first step\n2. second step\ndone"));
         assert!(!looks_like_menu("> 1. only one option"));
+        // A52: unnumbered, highlighted menu; a bare input line is not one.
+        assert!(looks_like_menu(
+            "Trust this folder?\n\u{276f} Yes, trust\n  No, exit"
+        ));
+        assert!(!looks_like_menu("\u{2502} > \n  ? for shortcuts"));
+        assert!(!looks_like_menu("done\n> "));
     }
 
     #[test]

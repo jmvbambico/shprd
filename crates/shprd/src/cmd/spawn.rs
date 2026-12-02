@@ -4751,6 +4751,21 @@ project_dirs = []
     }
 
     #[test]
+    fn a_launch_with_a_flag_shaped_model_is_refused_at_spawn() {
+        // NA5: `opus --effort high` as one model string reached the CLI.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mut pick =
+            choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
+        pick.model = Some("opus --effort high".to_string());
+        let refused = refuse_bad_model(&env, &pick).expect_err("a flag-shaped model is refused");
+        assert_eq!(refused.exit_code(), 2);
+        pick.model = Some("opus".to_string());
+        assert!(refuse_bad_model(&env, &pick).is_ok());
+    }
+
+    #[test]
     fn a_configured_worker_that_does_not_parse_is_skipped() {
         let workers = vec!["pi/bare".to_string(), "sh".to_string()];
         let pick = choose_agent(None, &workers, &programs()).unwrap_or_else(|err| panic!("{err}"));
