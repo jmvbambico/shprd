@@ -5605,7 +5605,7 @@ mod tests {
         log.push(passed_review(6, "a", 1, 5));
         let state = folded(&log);
         let agent = Actor::Agent {
-            id: "w".to_string().into(),
+            id: "w".to_string(),
         };
         let kinds = [
             EventKind::ReviewRepinned {
