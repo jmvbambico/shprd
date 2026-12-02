@@ -43,7 +43,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { heldLine, adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
@@ -294,7 +294,8 @@ export default class Spaces extends View {
     const t = theme();
     const colors = tone(t);
     const tree = this.state ? spaceTree(this.state, spaces()) : null;
-    const sections = this.holding ? [note(t, this.holding)] : [];
+    const line = heldLine(this);
+    const sections = line ? [note(t, line)] : [];
     if (!tree) {
       // The service is down or has no run: Herdr's own spaces still show.
       const plain = plainSpaces([], spaces());
