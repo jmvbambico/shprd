@@ -256,7 +256,7 @@ pub fn spawn(
     // waits here, then reads the log the first one wrote, so it adopts a live
     // worker only once its attempt is recorded and the cap counts it.
     let name = repo_name(&env.ctx.root)?;
-    let _lock = super::run_lock::lock_start(&env.home, &name, &env.run)?;
+    let _lock = super::run_lock::lock_start_in(&env.home, &env.ctx.root, &name, &env.run)?;
     spawn_locked(mux, env, req)
 }
 
@@ -1372,7 +1372,7 @@ pub(crate) fn close_run_tabs(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>) -> 
     let Some(run) = state.run.as_ref().map(|run| run.run_id.clone()) else {
         return Vec::new();
     };
-    let briefs = home.join(".shprd").join("briefs");
+    let briefs = Layout::from_settings(&home, &ctx.root).briefs_dir();
     let mut leftovers = Vec::new();
     if let Err(err) = sweep_records(mux, &briefs, &run, |_| true, &mut leftovers) {
         eprintln!("warning: {err}");
@@ -2805,7 +2805,7 @@ fn build_env_with<'a>(
     Ok(SpawnEnv {
         ctx,
         layout: Layout::from_settings(&home, &ctx.root),
-        briefs_dir: home.join(".shprd").join("briefs"),
+        briefs_dir: Layout::from_settings(&home, &ctx.root).briefs_dir(),
         prompts_dir: prompts::prompts_dir(&crate::ctx::resolve_config_home(&home)),
         home,
         settings,
@@ -2894,7 +2894,7 @@ pub(crate) fn resend_brief(
     task: &str,
 ) -> Result<String, CliError> {
     let run = active_run(ctx)?;
-    let briefs = home.join(".shprd").join("briefs");
+    let briefs = Layout::from_settings(home, &ctx.root).briefs_dir();
     let record = latest_tab_record(&briefs, &run, task).ok_or_else(|| no_open_tab(task))?;
     let brief = record.with_extension("md");
     let text = std::fs::read_to_string(&brief).map_err(|err| {
@@ -2916,8 +2916,12 @@ pub(crate) fn task_pane(
     // The record names the handle the attempt's agent was started with, looked
     // up among everything the host has (tabs and headless agents alike), so a
     // prompt can only reach the agent that attempt started.
-    let record = latest_tab_record(&home.join(".shprd").join("briefs"), &run, task)
-        .ok_or_else(|| no_open_tab(task))?;
+    let record = latest_tab_record(
+        &Layout::from_settings(home, &ctx.root).briefs_dir(),
+        &run,
+        task,
+    )
+    .ok_or_else(|| no_open_tab(task))?;
     let wanted = std::fs::read_to_string(&record).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("reading {}", record.display())))
     })?;
@@ -4300,7 +4304,10 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
         return Some((live, idle, odd));
     };
     let tabs = all_handles(mux).ok()?;
-    let briefs = home.join(".shprd").join("briefs");
+    // The run names the repository it works on, so the records are keyed on the
+    // same repository the spawn wrote them for.
+    let repo = Path::new(&run.repo);
+    let briefs = Layout::from_settings(home, repo).briefs_dir();
     for (id, task) in &state.tasks {
         // A task that cannot have an agent at work is not asked about: a long
         // plan would otherwise cost one host call per task per pass.
@@ -4605,7 +4612,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m4".to_string(),
             })
@@ -4632,7 +4639,7 @@ project_dirs = []
             SpawnEnv {
                 ctx,
                 layout: Layout::default_for_home(self.home.path()),
-                briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                briefs_dir: Layout::from_settings(self.home.path(), self.root()).briefs_dir(),
                 prompts_dir: shprd_core::prompts::prompts_dir(&self.home.path().join(".config")),
                 home: self.home.path().to_path_buf(),
                 settings: Loaded::default(),
@@ -6467,7 +6474,7 @@ project_dirs = []
         // The tab id is recorded beside the brief, so a later prompt reaches
         // this exact tab even when another tab carries the same title.
         let recorded = tab_path(
-            &scratch.home.path().join(".shprd").join("briefs"),
+            &Layout::from_settings(scratch.home.path(), scratch.root()).briefs_dir(),
             "t1",
             "T1",
             1,
@@ -7500,8 +7507,13 @@ project_dirs = []
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let env = scratch.spawn_env(&ctx);
-        let held = super::super::run_lock::lock_start(&env.home, &env.repo_name, &env.run)
-            .unwrap_or_else(|err| panic!("{err}"));
+        let held = super::super::run_lock::lock_start_in(
+            &env.home,
+            &env.ctx.root,
+            &env.repo_name,
+            &env.run,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -7878,7 +7890,7 @@ project_dirs = []
     /// Writes the tab record a spawn would have written for one attempt.
     fn record_tab(scratch: &Scratch, run: &str, task: &str, attempt: u32, tab: &shprd_mux::TabId) {
         let path = tab_path(
-            &scratch.home.path().join(".shprd").join("briefs"),
+            &Layout::from_settings(scratch.home.path(), scratch.root()).briefs_dir(),
             run,
             task,
             attempt,
@@ -7952,7 +7964,7 @@ project_dirs = []
         // never replaced by an older attempt's tab.
         write_tab(
             &tab_path(
-                &scratch.home.path().join(".shprd").join("briefs"),
+                &Layout::from_settings(scratch.home.path(), scratch.root()).briefs_dir(),
                 "t1",
                 first,
                 2,

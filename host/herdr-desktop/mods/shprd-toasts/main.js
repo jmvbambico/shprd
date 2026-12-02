@@ -56,6 +56,9 @@ const EXPIRE_MS = 1000;
 /** How long to wait before looking for a service that is not there, ms. */
 const RETRY_MS = 5000;
 
+/** How many dismissed toast ids the copy remembers. */
+const DISMISSED_KEPT = 200;
+
 export default class Toasts extends View {
   init(_props, cx) {
     this.cx = cx;
@@ -264,6 +267,13 @@ export default class Toasts extends View {
     // The toast under the pointer is gone, so the pointer has left it.
     this.hover(id, false, null);
     this.dismissed.add(id);
+    // The list is bounded, and an id names a toast that is gone for good: only
+    // the newest matter, so a window left open for days does not remember every
+    // × ever pressed (D22).
+    if (this.dismissed.size > DISMISSED_KEPT) {
+      const keep = [...this.dismissed].slice(-DISMISSED_KEPT);
+      this.dismissed = new Set(keep);
+    }
     this.items = dismiss(this.items, id);
     this.shown = "";
     cx?.notify?.();

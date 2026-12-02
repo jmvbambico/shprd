@@ -486,9 +486,27 @@ enum Reached {
     NothingToMerge,
 }
 
+/// Whether the log says the task's branch has work of its own, as
+/// [`Landing::has_work`] says it.
+///
+/// A reported commit is the worker's own word, and a merged pull request is the
+/// forge's. A pull request that was only opened proves someone tried: a redo
+/// whose new attempt has no commit and whose earlier pull request was closed
+/// unmerged has nothing in `base`, so reading it as work recorded such a task as
+/// "its work is in" (`AlreadyMerged`) instead of `NothingToMerge`.
+pub fn has_work(task: &shprd_core::state::Task) -> bool {
+    let reported = task.latest_attempt().is_some_and(|attempt| {
+        attempt
+            .report
+            .as_ref()
+            .and_then(|report| report.commit.as_ref())
+            .is_some()
+    });
+    reported || task.pr.as_ref().is_some_and(|pr| pr.merged)
+}
+
 /// Lands one task: pushes its branch, opens or refreshes its pull request, and
 /// merges it as `policy` says.
-///
 /// `approved` says whether a human recorded an approval for the branch's
 /// current tip: only the `ask` policy reads it, and only for that exact commit.
 ///
@@ -744,6 +762,18 @@ fn push_integration(git: &Git, branch: &str) {
         return;
     }
     let _ = git.run(&["push", &remote, &format!("HEAD:refs/heads/{branch}")]);
+}
+
+/// The commit `branch` is at in the worktree at `dir`, whatever that worktree
+/// has checked out.
+///
+/// A landing reads the tip of the branch it pushes, not the worktree's `HEAD`:
+/// shprd's own commands detach an integration worktree between lands, and a
+/// person may leave a task's worktree on another branch. Reading `HEAD` there
+/// compared one commit with another and failed every landing with
+/// `HeadMoved`, blaming the person for it.
+pub fn tip_of_branch(dir: &Path, branch: &str) -> Result<String, GitError> {
+    Git::new(dir).rev_parse_branch(branch)
 }
 
 /// Whether the repository has a remote at a GitHub host, or at a host `gh` is

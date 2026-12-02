@@ -13,6 +13,7 @@
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
 import type { EventNoticeDto, SnapshotDto } from "../gen";
+import { isMine } from "./board";
 
 /** How many toasts are on screen at once. */
 export const SHOWN = 3;
@@ -127,6 +128,11 @@ export function newsItems(changes: EventNoticeDto[], state: SnapshotDto | null):
     } else if (level === "warning") {
       // A task that is over needs nothing: the board does not show a card for it.
       if (row?.status === "integrated" || row?.status === "dropped") {
+        continue;
+      }
+      // "Needs you" is For you's word: a card the coordinator settles, or the
+      // run-wide card (no task row), is not told to the person.
+      if (!row || !isMine(row)) {
         continue;
       }
       const card = (state?.needs ?? []).find((n) => n.task === task);

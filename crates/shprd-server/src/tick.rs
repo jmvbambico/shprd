@@ -605,7 +605,7 @@ impl Worker {
     /// A log that cannot be read is the one failure that ends the pass: there is
     /// nothing to plan from. Everything after that is per step.
     pub fn tick(&self) -> Result<TickReport, ServerError> {
-        let (state, _) = match ledger::load(&self.repo) {
+        let (mut state, _) = match ledger::load(&self.repo) {
             Ok(loaded) => loaded,
             Err(err) => {
                 // Nothing else can move until the log can be read, so this is
@@ -619,6 +619,14 @@ impl Worker {
                 return Err(ServerError::Tick(err.to_string()));
             }
         };
+        // A passed task whose branch only merged the integration branch since its
+        // review has the same change as the one reviewed: its reviewed commit is
+        // moved to the head, on the log, so it is not held as moved.
+        if self.repin_unchanged(&state)
+            && let Ok((fresh, _)) = ledger::load(&self.repo)
+        {
+            state = fresh;
+        }
         // A worktree an older build made has no `info/exclude` entries, so its
         // worker would see shprd's own state as an untracked change. The repair
         // is one file read per live worktree and writes nothing when the entries
@@ -1023,7 +1031,8 @@ impl Worker {
         } else {
             BTreeSet::from([run.run_id])
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         for dir in clean::expire_review_packets(
             &reviews,
             std::time::SystemTime::now(),
@@ -1031,6 +1040,13 @@ impl Worker {
             &keep,
         ) {
             tracing::info!(dir = %dir.display(), "removed old review packets");
+        }
+        // A chat message's attachments are copies in the agent's folder, and
+        // nothing removed them: a message may carry 250 MB and the live
+        // repository held fifteen such folders (S23). They are the agent's to
+        // read for as long as it works on the message, so the sweep is a day.
+        for dir in crate::attachments::sweep(&self.repo, std::time::SystemTime::now()) {
+            tracing::info!(dir = %dir.display(), "removed an old chat attachment folder");
         }
     }
 
@@ -1565,7 +1581,8 @@ impl Worker {
         let Some(run) = state.run.as_ref() else {
             return BTreeSet::new();
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         state
             .tasks
             .values()
@@ -1587,7 +1604,8 @@ impl Worker {
         let Some(run) = state.run.as_ref() else {
             return BTreeSet::new();
         };
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         state
             .tasks
             .values()
@@ -1606,6 +1624,58 @@ impl Worker {
             })
             .map(|task| task.id.clone())
             .collect()
+    }
+
+    /// Moves the reviewed commit of each passed task whose branch only merged
+    /// the integration branch since its review, and records that it did.
+    ///
+    /// The commits after the review must all be merges and the task's diff
+    /// against the integration branch must be unchanged
+    /// ([`shprd_git::changed::only_base_merged_since`]); anything else, or a git
+    /// read that fails, leaves the task held for a new review. Returns whether
+    /// anything was recorded.
+    fn repin_unchanged(&self, state: &RunState) -> bool {
+        let Some(base) = state.run.as_ref().map(|run| run.integration_branch.clone()) else {
+            return false;
+        };
+        let mut any = false;
+        for task in state
+            .tasks
+            .values()
+            .filter(|task| task.status == TaskStatus::Passed)
+        {
+            let (Some(attempt), Some(reviewed)) = (
+                task.latest_attempt(),
+                shprd_core::rules::reviewed_head(task),
+            ) else {
+                continue;
+            };
+            let git = Git::new(PathBuf::from(&attempt.worktree));
+            let Ok(tip) = git.head_sha() else { continue };
+            if !shprd_core::rules::moved_after_review(task, &tip) {
+                continue;
+            }
+            let unchanged = shprd_git::changed::only_base_merged_since(
+                Path::new(&attempt.worktree),
+                &base,
+                reviewed,
+                &tip,
+            );
+            if !matches!(unchanged, Ok(true)) {
+                continue;
+            }
+            let recorded = self.commit(EventKind::ReviewRepinned {
+                task: task.id.clone(),
+                attempt: attempt.n,
+                from: reviewed.to_string(),
+                head: tip,
+            });
+            match recorded {
+                Ok(_) => any = true,
+                Err(err) => tracing::warn!(task = %task.id, %err, "could not re-pin the review"),
+            }
+        }
+        any
     }
 
     /// The branch tips of the tasks that could land, and the ones of those that
@@ -1869,11 +1939,18 @@ impl Worker {
                     .map(|(_, events)| news::started_at(&events))
                     .unwrap_or_default()
             });
+        let index = shprd_views::cards::EscalationIndex::new(state);
         state
             .tasks
             .keys()
             .map(|id| {
-                let mut signal = TaskSignal::from_state(state, id).unwrap_or_default();
+                let mut signal = TaskSignal::from_state_indexed(
+                    state,
+                    &index,
+                    id,
+                    shprd_views::cards::wall_ms(),
+                )
+                .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
                 if signal.started_ms.is_none()
@@ -2603,7 +2680,8 @@ impl Worker {
             .run
             .as_ref()
             .ok_or_else(|| String::from("the run has not started"))?;
-        let reviews = self.home.join(".shprd").join("reviews");
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let reviews = layout.reviews_root();
         let path = shprd_core::review::findings_path(&reviews, &run.run_id, task, attempt);
         let bytes =
             std::fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
@@ -2711,7 +2789,7 @@ impl Worker {
         let run = state.run.as_ref()?;
         let attempt = tick::awaiting_verdict(state.tasks.get(task)?)?;
         let path = shprd_core::review::findings_path(
-            &self.home.join(".shprd").join("reviews"),
+            &Layout::from_settings(&self.home, &self.repo).reviews_root(),
             &run.run_id,
             task,
             attempt,
@@ -2871,7 +2949,8 @@ impl Worker {
             })?;
         // One land of a task at a time across processes: a hand-run `shprd tick`
         // or `shprd land` waits here, then finds the task landed.
-        let _land = integrate::lock_land(&self.home, &repo_name, task)
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let _land = integrate::lock_land_in(&layout, &repo_name, task)
             .map_err(|err| LandFail::at(task, "taking the land lock", err))?;
         // What the pass planned from is older than whatever landed while this
         // one waited, so the log is read again under the lock.
@@ -2913,8 +2992,8 @@ impl Worker {
             .ok_or_else(|| String::from("the run has not started"))?;
         let worktree = PathBuf::from(&attempt.worktree);
         let git = Git::new(&worktree);
-        let head = git
-            .head_sha()
+        // The branch's tip, not the worktree's `HEAD` (see `land::tip_of_branch`).
+        let head = land::tip_of_branch(&worktree, &attempt.branch)
             .map_err(|err| LandFail::at(task, "reading the branch tip", err))?;
         // The tip read here is what this landing pushes and merges: it lands
         // only if it is the commit the review saw, under every policy (a task
@@ -2922,12 +3001,7 @@ impl Worker {
         // if it names it.
         shprd_core::rules::may_land(found, &head).map_err(|err| err.to_string())?;
         let approved = shprd_core::rules::approved_at(found, &head);
-        let has_work = attempt
-            .report
-            .as_ref()
-            .and_then(|report| report.commit.as_ref())
-            .is_some()
-            || found.pr.is_some();
+        let has_work = land::has_work(found);
         if self.local {
             return self.land_locally(
                 &step,

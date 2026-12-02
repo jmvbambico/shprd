@@ -222,6 +222,39 @@ pub fn stuck_body(task: &str, attempt: u32, reviewer: &str, minutes: u64) -> Str
     )
 }
 
+/// Extra minutes a review may take for each path the attempt changed.
+const STUCK_EXTRA_PER_PATH_MS: u64 = 2 * 60 * 1000;
+/// The most the stuck threshold grows to, whatever the diff size.
+const STUCK_MAX_MS: u64 = 3 * 60 * 60 * 1000;
+
+/// How long a review of an attempt that changed `paths` files may take before a
+/// card is raised: `base_ms`, plus two minutes per changed path, at most three
+/// hours. A big diff takes a reviewer longer to read.
+pub fn stuck_after_ms(base_ms: u64, paths: usize) -> u64 {
+    base_ms
+        .saturating_add(STUCK_EXTRA_PER_PATH_MS.saturating_mul(paths as u64))
+        .min(STUCK_MAX_MS.max(base_ms))
+}
+
+/// Whether a stuck card was raised for the task's current review request and is
+/// still open: the review is being waited on, so its verdict is still collected.
+pub fn stuck_card_open(state: &RunState, task: &str) -> bool {
+    let Some(request) = state
+        .tasks
+        .get(task)
+        .and_then(|found| found.latest_attempt())
+        .and_then(|current| current.reviews.last())
+    else {
+        return false;
+    };
+    state.asks.values().any(|ask| {
+        ask.task == task
+            && ask.id.starts_with(STUCK_ASK_PREFIX)
+            && ask.raised_seq > request.seq
+            && ask.answer.is_none()
+    })
+}
+
 /// A review that has been out too long.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StuckReview {
@@ -268,7 +301,11 @@ pub fn stuck_reviews(
             continue;
         };
         let age = now_ms.saturating_sub(asked_at);
-        if age < after_ms {
+        let paths = task
+            .latest_attempt()
+            .and_then(|current| current.report.as_ref())
+            .map_or(0, |report| report.changed_paths.len());
+        if age < stuck_after_ms(after_ms, paths) {
             continue;
         }
         let prefix = format!("{STUCK_ASK_PREFIX}{attempt}-");
@@ -330,7 +367,10 @@ pub fn invalid_findings_prefix(task: &str) -> String {
 /// findings mid-write (`review --again`) reads the answer from here too.
 pub fn settled_mtime(path: &Path) -> Option<SystemTime> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let age = SystemTime::now().duration_since(modified).ok()?;
+    // A mtime in the future (clock skew) would never settle: read it as settled.
+    let age = SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or(FINDINGS_SETTLE);
     (age >= FINDINGS_SETTLE).then_some(modified)
 }
 
@@ -395,7 +435,15 @@ pub fn parse_report(bytes: &[u8], path: &Path) -> Result<ReviewReport, FindingsE
     #[serde(untagged)]
     enum Shape {
         Bare(Vec<Finding>),
-        Report(ReviewReport),
+        Report(StrictReport),
+    }
+    // The object form must carry `findings`: `{}` is a reviewer that wrote
+    // nothing, not one that found nothing.
+    #[derive(Deserialize)]
+    struct StrictReport {
+        findings: Vec<Finding>,
+        #[serde(default)]
+        decisions: Vec<Decision>,
     }
     let shape: Shape = serde_json::from_slice(bytes).map_err(|source| FindingsError::Parse {
         path: path.to_path_buf(),
@@ -406,7 +454,10 @@ pub fn parse_report(bytes: &[u8], path: &Path) -> Result<ReviewReport, FindingsE
             findings,
             decisions: Vec::new(),
         },
-        Shape::Report(report) => report,
+        Shape::Report(report) => ReviewReport {
+            findings: report.findings,
+            decisions: report.decisions,
+        },
     })
 }
 
@@ -666,6 +717,14 @@ pub enum FindingsError {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    #[test]
+    fn the_stuck_threshold_grows_with_the_diff_and_is_capped() {
+        let base = super::STUCK_AFTER_MS;
+        assert_eq!(super::stuck_after_ms(base, 0), base);
+        assert_eq!(super::stuck_after_ms(base, 10), base + 20 * 60 * 1000);
+        assert_eq!(super::stuck_after_ms(base, 10_000), 3 * 60 * 60 * 1000);
+    }
+
     use std::io::Write;
     use std::path::Path;
     use std::time::Duration;
@@ -701,8 +760,11 @@ mod tests {
         .expect("the object is valid");
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.decisions[0].title, "Titan card stays dark");
-        let only = parse_report(br#"{"decisions":[{"title":"x"}]}"#, path).expect("valid");
-        assert!(only.findings.is_empty(), "decisions alone are no defect");
+        assert!(
+            parse_report(br#"{"decisions":[{"title":"x"}]}"#, path).is_err(),
+            "an object without findings is not a review"
+        );
+        assert!(parse_report(b"{}", path).is_err());
         let bare = parse_report(b"[]", path).expect("the bare array still reads");
         assert!(bare.findings.is_empty() && bare.decisions.is_empty());
         assert!(
@@ -711,7 +773,13 @@ mod tests {
                 .is_empty(),
             "a decision never reaches the verdict"
         );
-        assert!(parse_report(br#"{"findings":[],"other":1}"#, path).is_err());
+        // An extra key a vendor adds is not a refusal: only `findings` is required.
+        assert!(
+            parse_report(br#"{"findings":[],"schema_version":2}"#, path)
+                .expect("an extra key still parses")
+                .findings
+                .is_empty()
+        );
     }
 
     #[test]

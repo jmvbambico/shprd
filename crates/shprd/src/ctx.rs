@@ -536,6 +536,8 @@ pub fn resolve_data_dir() -> DataDir {
 /// janitor can never be pointed at someone else's branches by a stale flag, and
 /// a spawn and the janitor never disagree about what a task's branch is called.
 pub fn resolve_layout(home: Option<&Path>, repo: &Path) -> Result<Layout, CliError> {
+    // The repository is part of the layout: one service serves several, and a
+    // run id and a task id are not enough to tell their records apart.
     Ok(Layout::from_settings(&resolve_home(home)?, repo))
 }
 

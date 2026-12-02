@@ -57,12 +57,24 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     async fn call(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.call_with_header(method, uri, body, ("x-shprd", "1"))
+            .await
+    }
+
+    /// One request with `extra` in place of the default `x-shprd` header.
+    async fn call_with_header(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        extra: (&str, &str),
+    ) -> (StatusCode, Value) {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
             .header("host", "127.0.0.1")
             .header("authorization", format!("Bearer {}", self.token))
-            .header("x-shprd", "1");
+            .header(extra.0, extra.1);
         let body = match body {
             Some(body) => {
                 request = request.header("content-type", "application/json");
@@ -393,12 +405,39 @@ async fn the_health_check_folds_every_repository_and_names_one_that_cannot_be_re
     assert_eq!(bad["failed"].as_array().unwrap().len(), 1, "{bad}");
 }
 
+/// The named folder is folded only when it holds shprd's own state, and a page
+/// in a browser can trigger no fold at all: an unregistered directory is not a
+/// lever to make the service read and parse arbitrary folders.
+#[tokio::test]
+async fn the_health_check_refuses_a_folder_with_no_log_and_a_page() {
+    let fx = fixture().await;
+    let (_dir, plain) = folder("not-a-repo");
+    let uri = format!("/api/health/repos?folder={plain}");
+    let (status, out) = fx.call("GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        out["checked"], 0,
+        "a folder with no log is not folded: {out}"
+    );
+
+    // The same request sent by a page: a cross-origin GET still runs, so the
+    // answer is a plain 404 rather than a folded log.
+    let (_dir, repo) = folder("shprd");
+    let uri = format!("/api/health/repos?folder={repo}");
+    let (status, _) = fx
+        .call_with_header("GET", &uri, None, ("origin", "https://evil.example"))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn the_health_check_folds_a_named_repository_the_service_has_not_registered_yet() {
     // A service that has only just started has registered nothing: the check
     // used to fold nothing and pass any build. The updater names its repository.
     let fx = fixture().await;
     let (_dir, repo) = folder("shprd");
+    // The updater names a repository shprd has run in, so it holds the state.
+    std::fs::create_dir_all(Path::new(&repo).join(".shprd")).unwrap();
     let uri = format!("/api/health/repos?folder={repo}");
     let (_, ok) = fx.call("GET", &uri, None).await;
     assert_eq!(ok["ok"], true, "{ok}");

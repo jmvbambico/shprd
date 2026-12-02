@@ -777,6 +777,11 @@ fn dangerous_rm_denial(payload: &Payload) -> Option<Value> {
 }
 
 /// Whether an answer means "no".
+///
+/// An ask raised with `--kind permission` and no options takes free text, and
+/// this is what reads it: anything that did not start with a refusing word
+/// allowed, so "don't", "not this one" or "please don't" allowed. Only the first
+/// word decides, and the ways a person says no are all of them.
 fn is_denial(answer: &str) -> bool {
     let word = answer
         .split_whitespace()
@@ -784,10 +789,36 @@ fn is_denial(answer: &str) -> bool {
         .unwrap_or_default()
         .trim_matches(|c: char| !c.is_ascii_alphabetic())
         .to_ascii_lowercase();
+    // An elision of a refusal ("don't", "doesn't", "won't", "can't") is a
+    // refusal: the apostrophe is not an alphabetic character.
+    let elided = answer.trim_start().to_ascii_lowercase();
     matches!(
         word.as_str(),
-        "deny" | "denied" | "reject" | "rejected" | "decline" | "declined" | "no"
-    )
+        "deny"
+            | "denied"
+            | "reject"
+            | "rejected"
+            | "decline"
+            | "declined"
+            | "no"
+            | "nope"
+            | "never"
+            | "stop"
+            | "cancel"
+            | "cancelled"
+            | "refuse"
+            | "refused"
+            | "not"
+            | "negative"
+    ) || elided.starts_with("don't")
+        || elided.starts_with("do not")
+        || elided.starts_with("dont")
+        || elided.starts_with("won't")
+        || elided.starts_with("can't")
+        || elided.starts_with("doesn't")
+        || elided.starts_with("isn't")
+        || elided.starts_with("shouldn't")
+        || elided.starts_with("mustn't")
 }
 
 /// An ask id: the time, the process and a counter, so two callers in one
@@ -947,7 +978,26 @@ mod tests {
 
     #[test]
     fn an_answer_is_denied_only_when_it_says_no() {
-        for answer in ["deny", "Deny", "rejected", "no", "No."] {
+        // A `--kind permission` with no options takes free text: every way a
+        // person writes "no" must be one, or the answer allows what they refused.
+        for answer in [
+            "deny",
+            "Deny",
+            "rejected",
+            "no",
+            "No.",
+            "don't",
+            "Don't do that",
+            "dont",
+            "do not",
+            "won't",
+            "can't allow this",
+            "doesn't look right",
+            "never",
+            "stop",
+            "Not this one",
+            "nope",
+        ] {
             assert!(is_denial(answer), "{answer}");
         }
         for answer in ["allow", "approve", "yes", "use SQLite"] {

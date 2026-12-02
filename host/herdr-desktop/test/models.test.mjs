@@ -375,6 +375,8 @@ test("adding a line writes agents with the next free program; removing one write
   assert.deepEqual(lineWrites(SETTINGS, "worker", added).map((w) => [w.key, w.value]), [
     ["roles.worker.agents", ["claude|||"+"|"]],
   ]);
+  // A line past the end is appended (the first program of an unset role).
+  assert.deepEqual(withLine([], 0, "x"), ["x"]);
   const doc = withRows([["roles.worker.agents", ["claude|||", "codex|||"]]]);
   const lines = workerLines(doc);
   const removed = withLine(lines, 1, null);

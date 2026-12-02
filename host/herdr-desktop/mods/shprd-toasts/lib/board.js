@@ -98,6 +98,9 @@ export function isLive(task) {
  * "Accept" when the task waits on the person, else "Review".
  */
 export function rowVerb(task) {
+  // The service decides it once (`row_action`); an older service sent none, so read its fields as that one did.
+  if (task?.row_action === "accept") return "Accept";
+  if (task?.row_action === "review") return "Review";
   const word = task?.derived?.status;
   return word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
 }
@@ -143,6 +146,11 @@ export function integrationUrl(row) {
   return row?.synthetic === "integration_pr" && typeof row.url === "string" && row.url.startsWith("http") ? row.url : null;
 }
 
+/** How many of the state's needs name no task and are the person's (`for_you` absent counts as theirs). */
+export function runWideNeeds(state) {
+  return (state?.needs ?? []).filter((need) => !need?.task && need?.for_you !== false && need?.kind !== "notice").length;
+}
+
 /** The counts a badge or the status bar shows, over the live tasks. */
 export function counts(state, now = Date.now()) {
   const tally = { needs: 0, ready: 0, working: 0, done: 0, total: 0, open_asks: 0 };
@@ -161,6 +169,8 @@ export function counts(state, now = Date.now()) {
   }
   // The integration pull request is the person's too.
   if (state?.integration_pr) tally.needs += 1;
+  // A need with no task (a run-wide escalation) is the person's too, unless the coordinator settles it.
+  tally.needs += runWideNeeds(state);
   tally.open_asks = (state?.asks ?? []).length;
   return tally;
 }

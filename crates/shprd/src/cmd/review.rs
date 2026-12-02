@@ -100,9 +100,13 @@ impl ReviewEnv<'_> {
         if let Ok(state) = spawn.ctx.state() {
             reviewer.dry = dry_programs(&state, now_ms);
         }
+        // Keyed on the repository as well as the run: one service serves
+        // several, and two of them can both hold a run whose reviewer writes
+        // findings into the same packet name.
+        let layout = shprd_git::worktree::Layout::from_settings(&home, &ctx.root);
         Ok(ReviewEnv {
             spawn,
-            reviews_dir: real_dir(&home).join(".shprd").join("reviews"),
+            reviews_dir: real_dir(&layout.reviews_root()),
             reviewer,
             brief_retry_wait: BRIEF_RETRY_WAIT,
         })
@@ -349,7 +353,8 @@ fn proof_section(copies: &[(String, Option<String>)]) -> String {
         match copy {
             Some(copy) => out.push_str(&format!("- `{named}` is at `{copy}`\n")),
             None => out.push_str(&format!(
-                "- `{named}` could not be copied into the packet: it is missing, outside the worktree or too large\n"
+                "- `{named}` could not be copied into the packet: {}`{named}`\n",
+                "it is missing, not under the worktree's proof/ or .shprd/proof/ folder, not an image (png, jpg, jpeg, gif, webp) or .md/.txt file, or too large: "
             )),
         }
     }
@@ -402,7 +407,32 @@ fn withheld_section(withheld: &[String]) -> String {
 }
 
 /// The most a single proof file may weigh to be copied into a packet.
-const PROOF_COPY_LIMIT: u64 = 2 * 1024 * 1024;
+///
+/// A full-window retina screenshot is commonly 3 to 8 MB: the hand-in accepts
+/// one up to [`shprd_core::event::PROOF_MAX_BYTES`], and a picture is copied
+/// downscaled so the reviewer still reads it.
+const PROOF_COPY_LIMIT: u64 = shprd_core::event::PROOF_MAX_BYTES;
+
+/// The longest side a proof image is downscaled to, in pixels: a window at
+/// retina resolution reads at this size, and the copy stays a few hundred KB.
+const PROOF_IMAGE_SIDE: u32 = 1600;
+
+/// Whether `relative` (a path inside the worktree) may be copied into a review
+/// packet: an image (png, jpg, jpeg, gif, webp) or a `.md`/`.txt` note, under
+/// the worktree's `proof/` or `.shprd/proof/` folder. A log may hold an older,
+/// wider proof list, so the packet applies this itself: it goes to another
+/// vendor and must never carry a stray file from the tree.
+fn is_packet_proof(relative: &Path) -> bool {
+    let in_proof_folder = relative.starts_with("proof") || relative.starts_with(".shprd/proof");
+    let allowed_type = relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"].contains(&ext.as_str())
+        });
+    in_proof_folder && allowed_type
+}
 
 /// Copies the proof files an attempt named from its worktree into
 /// `<packet>/proof/`, and returns where each one went.
@@ -437,16 +467,83 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
                     .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
                     .unwrap_or(false)
             })
+            .filter(|real| is_packet_proof(real.strip_prefix(&root).unwrap_or(real)))
+            .filter(|real| {
+                // The hand-in refuses these, but a log may hold an older one: a
+                // proof the reader cannot open is not copied at all.
+                shprd_core::event::is_proof_file(&real.display().to_string())
+            })
             .and_then(|real| {
                 let name = real.file_name()?.to_string_lossy().into_owned();
                 std::fs::create_dir_all(&target).ok()?;
                 let relative = format!("proof/{index}-{name}");
-                std::fs::copy(&real, packet.join(&relative)).ok()?;
+                let into = packet.join(&relative);
+                // An image is copied downscaled: a full-window screenshot is
+                // megabytes and a reader only needs to recognise what it shows.
+                // A copy still over the limit is made again at half the side.
+                let mut side = PROOF_IMAGE_SIDE;
+                let mut written = false;
+                loop {
+                    if write_smaller(&real, &into, side).is_err() {
+                        break;
+                    }
+                    written = true;
+                    let heavy = std::fs::metadata(&into)
+                        .map(|meta| meta.len() > shprd_core::event::PROOF_COPY_MAX_BYTES)
+                        .unwrap_or(false);
+                    if !heavy || side <= 400 {
+                        break;
+                    }
+                    side /= 2;
+                }
+                if written {
+                    return Some(relative);
+                }
+                std::fs::copy(&real, &into).ok()?;
                 Some(relative)
             });
         out.push((named.clone(), copied));
     }
     out
+}
+
+/// Writes a downscaled copy of the image at `from` to `into`.
+///
+/// Only when `from` really is an image this build can decode and it is larger
+/// than [`PROOF_IMAGE_SIDE`]: a small screenshot is copied as it is. A file that
+/// will not decode — an SVG, a truncated PNG — is an error here and the caller
+/// falls back to a plain copy.
+fn write_smaller(from: &Path, into: &Path, side: u32) -> Result<(), image::ImageError> {
+    let image = image::open(from)?;
+    let (width, height) = (image.width(), image.height());
+    let longest = width.max(height);
+    let copy = if longest <= side {
+        image
+    } else {
+        let scale = f64::from(side) / f64::from(longest);
+        let to = (
+            (f64::from(width) * scale).round().max(1.0) as u32,
+            (f64::from(height) * scale).round().max(1.0) as u32,
+        );
+        image::DynamicImage::ImageRgba8(image::imageops::resize(
+            &image,
+            to.0,
+            to.1,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    };
+    // A format the reviewer's own viewer opens: the extension the worker named
+    // decides it, and anything else is a PNG.
+    let name = into
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match name.as_str() {
+        "jpg" | "jpeg" => copy.save_with_format(into, image::ImageFormat::Jpeg),
+        "gif" | "webp" | "bmp" => copy.save_with_format(into, image::ImageFormat::Png),
+        _ => copy.save_with_format(into, image::ImageFormat::Png),
+    }
 }
 
 /// Whether an ask is a scope card an older build raised (a refused hand-in or a
@@ -718,6 +815,46 @@ fn reviewed_attempt(task: &Task) -> Result<&Attempt, CliError> {
             attempt.n
         ))),
     }
+}
+
+/// The attempt of a passed task that a review may look at again, or the refusal.
+///
+/// A passed task has a verdict on the commit its review saw; when its branch has
+/// moved since, that verdict no longer covers the head, so the same attempt is
+/// reviewed again at the current head. It needs the completed report a review
+/// reads.
+fn passed_attempt<'a>(env: &ReviewEnv<'_>, task: &'a Task) -> Result<&'a Attempt, CliError> {
+    let attempt = task
+        .attempts
+        .last()
+        .ok_or_else(|| CliError::Invalid(anyhow!("task {:?} has no attempt to review", task.id)))?;
+    if !matches!(
+        attempt.report.as_ref(),
+        Some(report) if report.status == ReportStatus::Completed
+    ) {
+        return Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} has no completed report: there is nothing to review again",
+            task.id,
+            attempt.n
+        )));
+    }
+    // A verdict that covers the branch's current head is final: a second review
+    // of the same commit would only spend a round. The head that cannot be read
+    // goes on to the review, whose diff reads it again and fails loudly.
+    let head = Git::new(&env.spawn.ctx.root)
+        .rev_parse(&format!("{}^{{commit}}", attempt.branch))
+        .ok();
+    if let (Some(head), Some(reviewed)) = (head, shprd_core::rules::reviewed_head(task))
+        && shprd_core::tick::same_commit(reviewed, &head)
+    {
+        return Err(CliError::Invalid(anyhow!(
+            "task {:?} attempt {} already has a review verdict for the branch's current head: \
+             there is nothing to review again until the branch moves",
+            task.id,
+            attempt.n
+        )));
+    }
+    Ok(attempt)
 }
 
 /// The attempt a review may restart, or the refusal saying why not.
@@ -1759,7 +1896,12 @@ pub fn review(
 ) -> Result<ReviewReport, CliError> {
     let state = env.spawn.ctx.state()?;
     let task = spawn::task_of(&state, &req.task)?;
-    let attempt = if req.again {
+    // A passed task whose branch moved after its review is reviewed again at its
+    // current head: the same attempt, its old verdict replaced by the new one.
+    let rereview = task.status == TaskStatus::Passed;
+    let attempt = if rereview {
+        passed_attempt(env, task)?
+    } else if req.again {
         restartable_attempt(task)?
     } else {
         let attempt = reviewed_attempt(task)?;
@@ -1787,7 +1929,7 @@ pub fn review(
     // A restart replaces the review it restarts: the old reviewer's tab is
     // closed and any findings it half-wrote are removed before the packet is
     // rebuilt, so nothing reads a stale verdict as this review's.
-    if req.again {
+    if req.again || rereview {
         // Refused before the first side effect, because a closed tab and a
         // removed file are not undone by an error on the next line.
         check_restartable_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
@@ -2145,8 +2287,7 @@ pub fn switch_exhausted(
     ctx: &Ctx,
     home: &Path,
 ) -> Vec<shprd_core::review::ReviewSwitch> {
-    use shprd_core::review::ReviewSwitch;
-    let mut out = Vec::new();
+    let out = Vec::new();
     let Ok(state) = ctx.state() else {
         return out;
     };
@@ -2166,11 +2307,44 @@ pub fn switch_exhausted(
     let Ok(env) = ReviewEnv::build(ctx, Some(home)) else {
         return out;
     };
+    switch_exhausted_in(mux, ctx, home, &env, &state, waiting, now_ms)
+}
+
+/// The body of [`switch_exhausted`] over an already built environment and the
+/// reviews it found waiting.
+fn switch_exhausted_in(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    home: &Path,
+    env: &ReviewEnv<'_>,
+    state: &shprd_core::state::RunState,
+    waiting: Vec<(String, u32, String)>,
+    now_ms: u64,
+) -> Vec<shprd_core::review::ReviewSwitch> {
+    use shprd_core::review::ReviewSwitch;
+    let mut out = Vec::new();
     for (task, attempt, reviewer) in waiting {
         // A verdict on its way is not a reviewer to move.
         let findings = findings_path(&env.reviews_dir, &env.spawn.run, &task, attempt);
         if findings.exists() {
             continue;
+        }
+        // A review that already has its stuck card is still waited on: its
+        // verdict is collected from the reviewer's record whatever its pane
+        // says, and the gate it records closes the card.
+        if shprd_core::review::stuck_card_open(state, &task)
+            && let Some(program) = env
+                .spawn
+                .programs
+                .iter()
+                .find(|program| program.spec.id == reviewer)
+        {
+            let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+            if let Some(text) = last_reviewer_text(env, &program.spec, &dir)
+                && collect_verdict(env, &task, attempt, &text)
+            {
+                continue;
+            }
         }
         let Ok(tab) = std::fs::read_to_string(tab_record_path(
             &env.spawn.briefs_dir,
@@ -2185,7 +2359,7 @@ pub fn switch_exhausted(
             // Only a host that answered without the tab says the reviewer is
             // gone; one that failed to answer says nothing.
             Ok(None) => {
-                if let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, true) {
+                if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, true) {
                     out.push(ended);
                 }
                 continue;
@@ -2212,7 +2386,7 @@ pub fn switch_exhausted(
             if matches!(
                 agent_state,
                 shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
-            ) && let Some(ended) = reviewer_ended(&env, &task, attempt, &reviewer, false)
+            ) && let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false)
             {
                 out.push(ended);
             }
@@ -2294,6 +2468,90 @@ mod tests {
         let text = proof_section(&copies);
         assert!(text.contains(&format!("`.shprd/proof/run.txt` is at `{first}`")));
         assert!(text.contains("`.shprd/proof/missing.txt` could not be copied"));
+    }
+
+    #[test]
+    fn only_images_and_notes_under_a_proof_folder_reach_the_packet() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir_all(tree.join(".shprd/proof")).unwrap();
+        std::fs::create_dir_all(tree.join("proof")).unwrap();
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        for file in [
+            ".shprd/proof/a.md",
+            "proof/b.txt",
+            ".shprd/proof/c.json",
+            ".shprd/proof/d.diff",
+            "src/notes.txt",
+            "src/shot.png",
+            "README.md",
+        ] {
+            std::fs::write(tree.join(file), "x").unwrap();
+        }
+        let packet = dir.path().join("packet");
+        std::fs::create_dir(&packet).unwrap();
+        let named: Vec<String> = [
+            ".shprd/proof/a.md",
+            "proof/b.txt",
+            ".shprd/proof/c.json",
+            ".shprd/proof/d.diff",
+            "src/notes.txt",
+            "src/shot.png",
+            "README.md",
+        ]
+        .map(String::from)
+        .to_vec();
+        let copies = copy_proofs(&tree, &named, &packet);
+        let copied: Vec<bool> = copies.iter().map(|(_, copy)| copy.is_some()).collect();
+        assert_eq!(copied, [true, true, false, false, false, false, false]);
+        let text = proof_section(&copies);
+        assert!(text.contains("`src/notes.txt` could not be copied"));
+        assert!(text.contains("not under the worktree's proof/ or .shprd/proof/ folder"));
+    }
+
+    /// A full-window retina screenshot is commonly 3 to 8 MB: it was dropped
+    /// with a message that did not say why, so the reviewer went without the one
+    /// artifact a UI task owes. A picture is now copied downscaled instead.
+    #[test]
+    fn a_large_image_proof_is_copied_downscaled() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("wt");
+        std::fs::create_dir_all(tree.join(".shprd/proof")).unwrap();
+        // A screenshot-sized picture, which weighs megabytes as a PNG.
+        let mut pixels = image::RgbaImage::new(4000, 2500);
+        for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x % 256) as u8, (y % 256) as u8, 200, 255]);
+        }
+        let shot = tree.join(".shprd/proof/window.png");
+        image::DynamicImage::ImageRgba8(pixels)
+            .save_with_format(&shot, image::ImageFormat::Png)
+            .unwrap();
+        let packet = dir.path().join("packet");
+        std::fs::create_dir(&packet).unwrap();
+        let copies = copy_proofs(&tree, &[".shprd/proof/window.png".to_string()], &packet);
+        let copy = copies[0].1.clone().expect("the screenshot is copied");
+        let copied = image::open(packet.join(&copy)).expect("the copy is a picture");
+        assert_eq!(
+            (copied.width(), copied.height()),
+            (PROOF_IMAGE_SIDE, 1000),
+            "the copy is downscaled, not dropped"
+        );
+        assert!(
+            std::fs::metadata(packet.join(&copy)).unwrap().len() < 2 * 1024 * 1024,
+            "the copy is small enough to send"
+        );
+    }
+
+    /// A secret is never a proof: the hand-in refuses one, and a packet never
+    /// copies one to a reviewer.
+    #[test]
+    fn a_proof_that_is_not_a_picture_or_text_is_refused() {
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/.env"));
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/key.pem"));
+        assert!(!shprd_core::event::is_proof_file(".shprd/proof/out.bin"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/shot.png"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/tests.txt"));
+        assert!(shprd_core::event::is_proof_file(".shprd/proof/diff.diff"));
     }
 
     #[test]
@@ -2500,7 +2758,7 @@ project_dirs = []
             let ctx = Ctx::new(self.root().to_path_buf(), Actor::Human, false, true);
             ctx.commit(EventKind::RunStarted {
                 run_id: "t1".to_string(),
-                repo: self.repo_name(),
+                repo: self.root().display().to_string(),
                 base_branch: "main".to_string(),
                 integration_branch: "integration/m4".to_string(),
             })
@@ -2594,8 +2852,8 @@ project_dirs = []
             ReviewEnv {
                 spawn: SpawnEnv {
                     ctx,
-                    layout: Layout::default_for_home(self.home.path()),
-                    briefs_dir: self.home.path().join(".shprd").join("briefs"),
+                    layout: Layout::from_settings(self.home.path(), &ctx.root),
+                    briefs_dir: Layout::from_settings(self.home.path(), &ctx.root).briefs_dir(),
                     prompts_dir: shprd_core::prompts::prompts_dir(
                         &self.home.path().join(".config"),
                     ),
@@ -2617,7 +2875,7 @@ project_dirs = []
                     ready_wait: Duration::ZERO,
                     transcript_roots,
                 },
-                reviews_dir: self.home.path().join(".shprd").join("reviews"),
+                reviews_dir: Layout::from_settings(self.home.path(), &ctx.root).reviews_root(),
                 reviewer: reviewer_role(reviewer),
                 // No wait before the retry either, so the two delivery tests run
                 // through the same path without sleeping.
@@ -3436,11 +3694,10 @@ project_dirs = []
         assert_eq!(cwd, real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1)));
         assert_eq!(
             cwd,
-            real_dir(scratch.home.path())
-                .join(".shprd")
-                .join("reviews")
+            real_dir(&env.spawn.layout.reviews_root())
                 .join("t1")
-                .join("T1-a1")
+                .join("T1-a1"),
+            "the packet is keyed on the repository as well as the run"
         );
         assert_ne!(
             cwd,
@@ -4126,6 +4383,60 @@ project_dirs = []
             closed_tabs(&mux).is_empty(),
             "the decided reviewer stays open"
         );
+    }
+
+    /// Records a passing review verdict for the newest request, as the engine does.
+    fn pass_review(ctx: &Ctx) {
+        let request = recorded_reviews(ctx)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("the review request is missing"));
+        ctx.as_actor(Actor::Engine)
+            .commit(EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: REVIEW_GATE.to_string(),
+                findings: Vec::new(),
+                source: Some(ReviewSource {
+                    reviewer: request.reviewer.clone(),
+                    findings_sha256: "ba7816bf".to_string(),
+                    request_seq: request.seq,
+                }),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// SHP-118: the card and the news offer a review of a passed task whose
+    /// branch moved; it reviews the current head of the same attempt.
+    #[test]
+    fn a_passed_task_whose_branch_moved_is_reviewed_again_at_its_new_head() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let env = scratch.review_env(&ctx, Some("codex/m1"));
+        let mux = scratch.mux();
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        pass_review(&ctx);
+        // Nothing moved: the verdict covers the head, so a plain review is refused.
+        let err = review(&mux, &env, &request(false)).expect_err("nothing moved");
+        assert!(format!("{err}").contains("already has a review verdict"));
+
+        let root = scratch.root();
+        git(root, &["checkout", "-q", "feature/t1"]);
+        std::fs::write(root.join("README.md"), "scratch\nand more change\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "t1 more work"]);
+        git(root, &["checkout", "-q", "main"]);
+        let moved = Git::new(root).rev_parse("feature/t1").unwrap();
+
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Passed);
+        review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = &state.tasks["T1"];
+        assert_eq!(task.status, TaskStatus::Reported, "the review is out again");
+        assert_eq!(task.attempts.len(), 1, "the same attempt");
+        assert_eq!(shprd_core::rules::reviewed_head(task), Some(moved.as_str()));
+        assert_eq!(recorded_reviews(&ctx).len(), 2);
     }
 
     /// A restart never deletes findings the reviewer finished writing.
@@ -4913,6 +5224,108 @@ project_dirs = []
             marker.contains("the engine wrote findings.json"),
             "{marker}"
         );
+    }
+
+    /// A task with a pi review requested, optionally with its stuck card raised.
+    fn pi_review_waiting(scratch: &Scratch, ctx: &Ctx, stuck: bool) {
+        scratch.reported(ctx);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "pi".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        if stuck {
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: shprd_core::review::stuck_ask(1, 1),
+                ask_kind: shprd_core::ask::AskKind::Question,
+                text: "not finished after 30 minutes".to_string(),
+                options: shprd_core::review::stuck_options(),
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+
+    const FENCED_CLEAN: &str = "Done.\n```json\n[]\n```";
+
+    #[test]
+    fn a_verdict_said_after_the_stuck_card_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        let state = ctx.state().unwrap();
+        assert!(shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        let out = switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
+        assert!(packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn a_stuck_review_with_no_verdict_yet_collects_nothing() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, true);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, "still reading the diff");
+        let state = ctx.state().unwrap();
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    #[test]
+    fn a_verdict_said_while_the_review_is_merely_pending_is_collected_by_the_pass() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, false);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        // The reviewer's tab is recorded, and the host no longer has it.
+        let record = tab_record_path(&env.spawn.briefs_dir, "t1", "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        write_file(&record, "gone-tab\n").unwrap();
+        let state = ctx.state().unwrap();
+        assert!(!shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            waiting,
+            0,
+        );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
     }
 
     #[test]

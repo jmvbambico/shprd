@@ -508,7 +508,7 @@ export class ApiClient {
       throw new ApiError(0, "unsupported", "this browser has no WebSocket");
     }
     const query = new URLSearchParams({ space });
-    const socket = new Ctor(`${this.#socketUrl().replace(/\/api\/ws$/, "")}/api/terminal?${query.toString()}`);
+    const socket = new Ctor(`${this.#socketUrl().replace(/\/api\/ws(\?.*)?$/, "")}${scopedPath(`/api/terminal?${query.toString()}`, this.#repo ?? null)}`);
     socket.onopen = () => handlers.open?.();
     socket.onclose = (event) => handlers.close?.(event?.code ?? 0);
     socket.onerror = () => {

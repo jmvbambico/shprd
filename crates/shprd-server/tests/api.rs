@@ -84,6 +84,11 @@ impl Fixture {
             .await
             .expect("the router answers");
         let status = response.status();
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let bytes = response
             .into_body()
             .collect()
@@ -95,7 +100,7 @@ impl Fixture {
         } else {
             Some(serde_json::from_slice(&bytes).expect("the body is JSON"))
         };
-        Reply { status, body }
+        Reply { status, body, etag }
     }
 
     /// Adds one task and returns the reply.
@@ -116,6 +121,7 @@ struct Call {
     token: Option<String>,
     write_header: bool,
     origin: Option<String>,
+    if_none_match: Option<String>,
     body: Option<Value>,
 }
 
@@ -127,6 +133,7 @@ impl Call {
             token: None,
             write_header: false,
             origin: None,
+            if_none_match: None,
             body: None,
         }
     }
@@ -138,6 +145,7 @@ impl Call {
             token: None,
             write_header: false,
             origin: None,
+            if_none_match: None,
             body: Some(body),
         }
     }
@@ -157,6 +165,11 @@ impl Call {
         self
     }
 
+    fn with_if_none_match(mut self, tag: &str) -> Self {
+        self.if_none_match = Some(tag.to_string());
+        self
+    }
+
     fn request(&self) -> Request<Body> {
         let mut builder = Request::builder()
             .method(self.method.clone())
@@ -167,6 +180,9 @@ impl Call {
         }
         if self.write_header {
             builder = builder.header("x-shprd", "1");
+        }
+        if let Some(tag) = &self.if_none_match {
+            builder = builder.header(header::IF_NONE_MATCH, tag);
         }
         if let Some(origin) = &self.origin {
             builder = builder.header(header::ORIGIN, origin);
@@ -186,6 +202,7 @@ impl Call {
 struct Reply {
     status: StatusCode,
     body: Option<Value>,
+    etag: Option<String>,
 }
 
 impl Reply {
@@ -284,6 +301,72 @@ async fn every_other_route_needs_the_token() {
         .send(Call::get("/api/state").with_token(&fixture.token))
         .await;
     assert_eq!(right.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_board_answers_a_conditional_read_with_not_modified() {
+    let fixture = Fixture::new();
+    let first = fixture
+        .send(Call::get("/api/state").with_token(&fixture.token))
+        .await;
+    assert_eq!(first.status, StatusCode::OK);
+    let tag = first.etag.clone().expect("the board carries a version");
+
+    // Nothing changed: no body.
+    let same = fixture
+        .send(
+            Call::get("/api/state")
+                .with_token(&fixture.token)
+                .with_if_none_match(&tag),
+        )
+        .await;
+    assert_eq!(same.status, StatusCode::NOT_MODIFIED);
+    assert!(same.body.is_none());
+    assert_eq!(same.etag.as_deref(), Some(tag.as_str()));
+
+    // The same version by `?since=` (the quotes are optional).
+    let since = fixture
+        .send(
+            Call::get(&format!("/api/state?since={}", tag.trim_matches('"')))
+                .with_token(&fixture.token),
+        )
+        .await;
+    assert_eq!(since.status, StatusCode::NOT_MODIFIED);
+
+    // A write moves the version and the board comes back whole.
+    assert_eq!(fixture.add_task("T9").await.status, StatusCode::OK);
+    let changed = fixture
+        .send(
+            Call::get("/api/state")
+                .with_token(&fixture.token)
+                .with_if_none_match(&tag),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK);
+    assert_ne!(changed.etag.as_deref(), Some(tag.as_str()));
+    assert!(changed.body.is_some());
+}
+
+#[tokio::test]
+async fn a_rebuilt_board_that_did_not_change_keeps_its_version() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.add_task("T9").await.status, StatusCode::OK);
+    let first = fixture
+        .send(Call::get("/api/state").with_token(&fixture.token))
+        .await;
+    let tag = first.etag.clone().expect("the board carries a version");
+    // Past the cache's lifetime the board is built again; nothing moved, so the
+    // version is the same and the caller still gets no body.
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let again = fixture
+        .send(
+            Call::get("/api/state")
+                .with_token(&fixture.token)
+                .with_if_none_match(&tag),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(again.etag.as_deref(), Some(tag.as_str()));
 }
 
 #[tokio::test]

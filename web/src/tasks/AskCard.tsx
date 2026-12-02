@@ -11,7 +11,7 @@
 import { useEffect, useState } from "react";
 
 import type { ApiClient } from "../api/client";
-import { answerBody, footer, type Card } from "./asks";
+import { answerBody, footer, type Card, type CardButton } from "./asks";
 import { reason } from "./useBoard";
 
 /** A question, permission or plan card (or an escalation) in the timeline. */
@@ -47,6 +47,24 @@ export function AskCard({
       } catch {
         // The refusal stays on the card.
       }
+    }
+    setBusy(false);
+  }
+
+  async function act(button: CardButton) {
+    if (button.payload === null || busy) {
+      return;
+    }
+    if (button.confirm && !window.confirm(`${button.label.replace(/\u2026$/, "")}? This cannot be undone.`)) {
+      return;
+    }
+    setBusy(true);
+    setRefusal(null);
+    try {
+      await client.action(button.payload);
+      await onAnswered();
+    } catch (error) {
+      setRefusal(reason(error));
     }
     setBusy(false);
   }
@@ -117,25 +135,22 @@ export function AskCard({
           </button>
         )
       ) : null}
-      {card.seq !== null ? (
-        <button
-          type="button"
-          className="plain-button"
-          disabled={busy}
-          onClick={() => {
-            if (card.seq === null || busy) {
-              return;
-            }
-            setBusy(true);
-            client
-              .action({ kind: "need.dismiss", seq: card.seq })
-              .then(() => onAnswered())
-              .catch((error) => setRefusal(reason(error)))
-              .finally(() => setBusy(false));
-          }}
-        >
-          Dismiss
-        </button>
+      {card.buttons.some((button) => button.payload !== null) ? (
+        <div className="ask-card-options">
+          {card.buttons.map((button) =>
+            button.payload === null ? null : (
+              <button
+                key={button.id}
+                type="button"
+                className="plain-button"
+                disabled={busy}
+                onClick={() => void act(button)}
+              >
+                {button.label}
+              </button>
+            ),
+          )}
+        </div>
       ) : null}
       {refusal !== null ? (
         <p className="accept-error" role="alert">

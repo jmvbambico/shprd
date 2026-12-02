@@ -40,7 +40,7 @@ pub mod action {
     pub const REVIEW: &str = "review";
     /// Send the task back to a new attempt (`task.retry`); the task must be failed.
     pub const RETRY: &str = "retry";
-    /// Start the task's review again (`task.review_again`); the task must be reported.
+    /// Start the task's review again (`task.review_again`); the task must be reported, or passed with its branch moved.
     pub const RETRY_REVIEW: &str = "retry_review";
     /// Deliver the task's brief again (`task.resend_brief`).
     pub const RESEND_BRIEF: &str = "resend_brief";
@@ -153,7 +153,7 @@ pub fn card(state: &RunState, escalation: &Escalation) -> Option<Card> {
 }
 
 /// The wall clock, in ms since the epoch.
-pub(crate) fn wall_ms() -> u64 {
+pub fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
@@ -176,6 +176,50 @@ pub(crate) fn wall_ms() -> u64 {
 /// A card about no single task (a run's own) is kept unless it is a self-update
 /// card that a success or a newer failure settled.
 pub fn card_at(state: &RunState, escalation: &Escalation, now_ms: u64) -> Option<Card> {
+    card_at_indexed(state, &EscalationIndex::new(state), escalation, now_ms)
+}
+
+/// A state's escalations looked up by task, built once per fold.
+///
+/// [`card_at`] asks, per escalation, about the others of the same task and about
+/// the newest failed self-update; a caller that draws every card (or every task)
+/// builds this once and uses [`card_at_indexed`] so those questions cost a lookup
+/// and not a scan of the whole log.
+#[derive(Debug, Default)]
+pub struct EscalationIndex<'a> {
+    /// Each task's escalations, oldest first.
+    by_task: std::collections::HashMap<&'a str, Vec<&'a Escalation>>,
+    /// The sequence of the newest failed self-update card.
+    newest_update_failure: Option<u64>,
+}
+
+impl<'a> EscalationIndex<'a> {
+    /// Index every escalation in `state` in one pass.
+    pub fn new(state: &'a RunState) -> Self {
+        let mut index = Self::default();
+        for escalation in &state.escalations {
+            if let Some(task) = escalation.task.as_deref() {
+                index.by_task.entry(task).or_default().push(escalation);
+            } else if is_update_failure(escalation) {
+                index.newest_update_failure = index.newest_update_failure.max(Some(escalation.seq));
+            }
+        }
+        index
+    }
+
+    /// The escalations raised about `task`, in log order.
+    pub fn of_task(&self, task: &str) -> &[&'a Escalation] {
+        self.by_task.get(task).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// [`card_at`] with the escalations already indexed (see [`EscalationIndex`]).
+pub fn card_at_indexed(
+    state: &RunState,
+    index: &EscalationIndex<'_>,
+    escalation: &Escalation,
+    now_ms: u64,
+) -> Option<Card> {
     // A person dismissed it: nothing more is asked of them.
     if state.dismissed_needs.contains(&escalation.seq) {
         return None;
@@ -187,10 +231,9 @@ pub fn card_at(state: &RunState, escalation: &Escalation, now_ms: u64) -> Option
         }
         // Only the newest failed update is drawn: every self-update card shares one key.
         if is_update_failure(escalation)
-            && state
-                .escalations
-                .iter()
-                .any(|later| later.seq > escalation.seq && is_update_failure(later))
+            && index
+                .newest_update_failure
+                .is_some_and(|newest| newest > escalation.seq)
         {
             return None;
         }
@@ -226,9 +269,8 @@ pub fn card_at(state: &RunState, escalation: &Escalation, now_ms: u64) -> Option
     // An unchanged failure is the card already drawn (the earliest with those
     // words), never a new one; a changed error replaces it in place.
     if let Some(family) = repeated_failure_family(&escalation.body)
-        && state.escalations.iter().any(|other| {
-            other.task == escalation.task
-                && repeated_failure_family(&other.body) == Some(family)
+        && index.of_task(id).iter().any(|other| {
+            repeated_failure_family(&other.body) == Some(family)
                 && ((other.seq > escalation.seq && other.body != escalation.body)
                     || (other.seq < escalation.seq && other.body == escalation.body))
         })
@@ -444,6 +486,14 @@ fn task_card(task: &shprd_core::state::Task, escalation: &Escalation, now_ms: u6
         ))
     {
         return decision(plain_body(body), &[retry_review, action::DROP]);
+    }
+    // A passed task whose branch moved after its review: its review runs again at
+    // the new head (the same button), or the person drops it.
+    if (*body == shprd_core::tick::needs_you_body_moved(id)
+        || *body == shprd_core::tick::needs_you_body_unpinned(id))
+        && task.status == TaskStatus::Passed
+    {
+        return decision(plain_body(body), &[action::RETRY_REVIEW, action::DROP]);
     }
     if spent_review_attempt(id, body).is_some() {
         return decision(plain_body(body), &[action::REVIEW, action::DROP]);
@@ -759,6 +809,58 @@ mod tests {
     }
 
     #[test]
+    fn a_passed_task_whose_branch_moved_offers_a_review_that_can_run() {
+        // SHP-118: the card offered no review button; the news told the person to
+        // review a Passed task, which was refused. A review of a passed task is
+        // now allowed, and the card lists it.
+        let mut state = RunState::default();
+        state.tasks.insert(
+            String::from("T1"),
+            task(TaskStatus::Passed, vec![attempt(1)]),
+        );
+        for body in [
+            shprd_core::tick::needs_you_body_moved("T1"),
+            shprd_core::tick::needs_you_body_unpinned("T1"),
+        ] {
+            let escalation = Escalation {
+                task: Some(String::from("T1")),
+                body,
+                default_action: String::from("wait for a human"),
+                seq: 9,
+                by_agent: false,
+                at_ms: 0,
+            };
+            let drawn = card(&state, &escalation).expect("the card stands");
+            let ids: Vec<&str> = drawn.actions.iter().map(|a| a.id.as_str()).collect();
+            assert_eq!(ids, [super::action::RETRY_REVIEW, super::action::DROP]);
+        }
+    }
+
+    #[test]
+    fn another_escalation_of_a_passed_task_is_not_offered_a_review() {
+        let mut state = RunState::default();
+        state.tasks.insert(
+            String::from("T1"),
+            task(TaskStatus::Passed, vec![attempt(1)]),
+        );
+        let escalation = Escalation {
+            task: Some(String::from("T1")),
+            body: String::from("T1: the engine's review did not start: no reviewer"),
+            default_action: String::from("wait for a human"),
+            seq: 9,
+            by_agent: false,
+            at_ms: 0,
+        };
+        let drawn = card(&state, &escalation).expect("the card stands");
+        assert!(
+            drawn
+                .actions
+                .iter()
+                .all(|a| a.id != super::action::RETRY_REVIEW)
+        );
+    }
+
+    #[test]
     fn old_logs_with_the_command_wording_read_as_the_desktop_words() {
         assert_eq!(
             super::plain_body("T1 is ready to land: run `shprd approve T1`"),
@@ -990,6 +1092,41 @@ mod tests {
             .tasks
             .insert(String::from("T1"), task(status, vec![attempt(1)]));
         state
+    }
+
+    #[test]
+    fn many_tasks_and_escalations_read_from_one_index_and_match_the_plain_form() {
+        use super::{EscalationIndex, card_at_indexed};
+        let mut state = RunState::default();
+        for n in 0..200 {
+            let id = format!("T{n}");
+            state
+                .tasks
+                .insert(id.clone(), task(TaskStatus::Failed, vec![attempt(1)]));
+            for k in 0..5u64 {
+                state.escalations.push(Escalation {
+                    task: Some(id.clone()),
+                    body: format!(
+                        "{id} lint step has failed the same way (attempt 1): boom {}",
+                        u64::from(k == 4)
+                    ),
+                    default_action: "wait".into(),
+                    seq: 10 + n * 5 + k,
+                    by_agent: false,
+                    at_ms: 0,
+                });
+            }
+        }
+        let index = EscalationIndex::new(&state);
+        assert_eq!(index.of_task("T7").len(), 5);
+        assert!(index.of_task("nope").is_empty());
+        let mut drawn = 0;
+        for escalation in &state.escalations {
+            let fast = card_at_indexed(&state, &index, escalation, 0);
+            assert_eq!(fast, card_at(&state, escalation, 0));
+            drawn += usize::from(fast.is_some());
+        }
+        assert!(drawn > 0 && drawn < state.escalations.len());
     }
 
     #[test]

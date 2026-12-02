@@ -33,6 +33,7 @@
 // Shared: the source is `mods/lib/tabstrip.js`; `bin/sync-shared` copies it into
 // every mod folder that imports it. Edit the source, never a copy.
 
+import { runWideNeeds } from "./board.js";
 import { roleTitle, statusColor, status as statusOf } from "./tokens.js";
 
 /** The separator shprd's tab titles are built from (`worker_title`). */
@@ -385,6 +386,7 @@ export function panelButtons(state, shown = "tasks") {
     else if (task?.derived?.status === "ready") tally.ready += 1;
   }
   if (state?.integration_pr) tally.needs += 1;
+  tally.needs += runWideNeeds(state);
   return PANELS.map((panel) => ({
     ...panel,
     active: panel.id === shown,

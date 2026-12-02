@@ -239,13 +239,44 @@ fn print_event(ctx: &Ctx, event: &Event) -> Result<(), CliError> {
 ///
 /// With no run yet there is nothing to project, so this skips silently: an
 /// event written before `run started` is not a failure.
+///
+/// Each projection folds the whole log, and a verb that writes several events
+/// called it once per event (S48). The document only has to be right when the
+/// process answers, so a projection already made for the log's newest seq is
+/// not made again: the last one a process wrote stands, and the next verb's
+/// first event projects.
 fn auto_sync(ctx: &Ctx) {
     if ctx.no_dagr {
         return;
     }
+    let seen = ctx
+        .load()
+        .ok()
+        .and_then(|(_, events)| events.last().map(|event| event.seq));
+    if let Some(seq) = seen
+        && projected()
+            .lock()
+            .map(|projected| projected.get(&ctx.root) == Some(&seq))
+            .unwrap_or(false)
+    {
+        return;
+    }
     if let Err(err) = dagr::sync(ctx) {
         eprintln!("warning: dagr sync failed: {err}");
+    } else if let Some(seq) = seen
+        && let Ok(mut projected) = projected().lock()
+    {
+        projected.insert(ctx.root.clone(), seq);
     }
+}
+
+/// The newest log sequence each repository's document was projected at, by this
+/// process.
+fn projected() -> &'static std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> {
+    static PROJECTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>>,
+    > = std::sync::OnceLock::new();
+    PROJECTED.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 /// The snake-case name of an event kind, as it appears in the log.
@@ -266,6 +297,7 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::TaskStopped { .. } => "task_stopped",
         EventKind::TaskReopened { .. } => "task_reopened",
         EventKind::ReviewRequested { .. } => "review_requested",
+        EventKind::ReviewRepinned { .. } => "review_repinned",
         EventKind::ReviewSkipped { .. } => "review_skipped",
         EventKind::Dry { .. } => "dry",
         EventKind::Available { .. } => "available",
