@@ -22,6 +22,12 @@ export const LOST_INPUT = "Reconnected. The last input may not have arrived.";
 
 /** The longest the page waits to reconnect, ms. */
 export const MAX_BACKOFF_MS = 15_000;
+/**
+ * How many handshakes that never opened it takes to say the terminal is refused:
+ * about 45 s of trying (2, 4, 8, 15, 15 s), so a terminal first opened while the
+ * service restarts finds it again (D46) and a real refusal still says so.
+ */
+export const REFUSED_AFTER = 6;
 
 /** Where the connection is, for the status line. */
 export type TerminalStatus = "connecting" | "watching" | "typing" | "reconnecting" | "refused";
@@ -232,10 +238,10 @@ export class TerminalSession {
         this.#sentInput = false;
         this.#failures = wasLive ? 0 : this.#failures + 1;
         // A handshake that never opened is a refusal (no pane, no host, not
-        // signed in): three of them and the page stops asking — unless this
+        // signed in): `REFUSED_AFTER` of them and the page stops asking — unless this
         // terminal was live before, when it is an outage (a restart) and the
         // page keeps trying on the backoff.
-        if (!opened && !wasLive && !this.#everLive && this.#failures >= 3) {
+        if (!opened && !wasLive && !this.#everLive && this.#failures >= REFUSED_AFTER) {
           this.#events.status("refused");
           return;
         }
