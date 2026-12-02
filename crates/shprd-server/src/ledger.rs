@@ -73,9 +73,50 @@ pub fn load(repo: &Path) -> Result<(RunState, Vec<Event>), ReadError> {
     Ok((state, outcome.events))
 }
 
+/// The log's events, parsed once per [`Stamp`] and shared.
+///
+/// A socket asks every tick; the log only changes when something is appended,
+/// so the parse (not the fold: these readers never need the state) is kept
+/// until the stamp moves.
+fn events_cached(repo: &Path) -> Result<std::sync::Arc<Vec<Event>>, ReadError> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Entry = (Option<Stamp>, Arc<Vec<Event>>);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    // Stamp first: an append after this point changes the next stamp, so a
+    // newer parse is never filed under an older stamp.
+    let now = stamp(repo).ok().flatten();
+    if now.is_some()
+        && let Ok(map) = cache.lock()
+        && let Some((at, events)) = map.get(repo)
+        && *at == now
+    {
+        return Ok(events.clone());
+    }
+    let path = log_path(repo);
+    let events = if path.exists() {
+        Arc::new(EventLog::read_all(&path)?.events)
+    } else {
+        Arc::new(Vec::new())
+    };
+    if now.is_some()
+        && let Ok(mut map) = cache.lock()
+    {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(repo.to_path_buf(), (now, events.clone()));
+    }
+    Ok(events)
+}
+
 /// The sequence of the log's last event, or 0 before the first.
+///
+/// It reads the events without folding them: the fold is what the other readers
+/// are for, and this answers one number.
 pub fn last_seq(repo: &Path) -> Result<u64, ReadError> {
-    Ok(load(repo)?.0.last_seq)
+    Ok(events_cached(repo)?.last().map_or(0, |event| event.seq))
 }
 
 /// The most events one change answer carries.
@@ -88,13 +129,15 @@ pub const MAX_CHANGE_EVENTS: usize = 200;
 /// Every event after `since`, in log order, up to [`MAX_CHANGE_EVENTS`].
 ///
 /// A `since` past the end is an empty answer, not an error: a client that is
-/// ahead of the log (a restarted run, a stale file) simply waits.
+/// ahead of the log (a restarted run, a stale file) simply waits. The log is
+/// parsed, not folded, and the parse is shared until the file changes.
 pub fn read_since(repo: &Path, since: u64) -> Result<Vec<Event>, ReadError> {
-    let (_, events) = load(repo)?;
+    let events = events_cached(repo)?;
     Ok(events
-        .into_iter()
+        .iter()
         .filter(|event| event.seq > since)
         .take(MAX_CHANGE_EVENTS)
+        .cloned()
         .collect())
 }
 

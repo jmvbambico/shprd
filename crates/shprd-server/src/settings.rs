@@ -64,6 +64,31 @@ pub(crate) fn read(state: &AppState) -> Result<SettingsDto, ApiReject> {
     Ok(document(state, &loaded, loaded.resolve(None)))
 }
 
+/// How many settings writes this process has made: part of the board cache's
+/// key, so a write is seen even when it leaves the file's length and time alone.
+pub(crate) static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The stamps of every file the settings are read from (the person's file, their
+/// pre-M9 config and the repository's committed file), plus [`WRITES`]. Equal
+/// keys mean the settings read the same, so a reader can skip the read.
+pub(crate) fn files_key(state: &AppState) -> (u64, Vec<Option<crate::ledger::Stamp>>) {
+    use shprd_core::settings::{repo_file, user_config, user_file};
+    let mut files = vec![repo_file(&state.repo)];
+    if let Some(home) = state.home.as_deref() {
+        files.push(user_file(home));
+        files.push(user_config(home));
+    }
+    let stamps = files
+        .iter()
+        .map(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+        })
+        .collect();
+    (WRITES.load(std::sync::atomic::Ordering::Relaxed), stamps)
+}
+
 /// What every role is called, by role id: the person's names, else the built-in
 /// ones. A service that cannot read the settings answers the built-in names, so
 /// a screen never has to guess a word.
@@ -184,6 +209,9 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
     let written = loaded
         .write(place.home, &scope, &key, value, None)
         .map_err(read_failure)?;
+    // The board is cached on the settings files' stamps; this also moves it
+    // when a write lands inside the file system's time resolution.
+    WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // A settings write is a change a window has to see: the change file is what
     // a mod follows, and a role's name shows on the coordinator's tab at once.
     let _ = crate::changes::touch(
