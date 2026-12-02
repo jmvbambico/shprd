@@ -1028,7 +1028,9 @@ project_dirs = []
             SignIn::SignedIn
         );
         assert_eq!(
-            pi_signin("{\"status\":\"not_ready\",\"provider\":\"x\",\"reason\":\"credentials_not_configured\"}"),
+            pi_signin(
+                "{\"status\":\"not_ready\",\"provider\":\"x\",\"reason\":\"credentials_not_configured\"}"
+            ),
             SignIn::SignedOut
         );
         assert!(matches!(
@@ -1047,7 +1049,10 @@ project_dirs = []
             provider_list_signin("\u{2514}  2 credentials\n"),
             SignIn::SignedIn
         );
-        assert!(matches!(provider_list_signin("usage: opencode"), SignIn::Unknown(_)));
+        assert!(matches!(
+            provider_list_signin("usage: opencode"),
+            SignIn::Unknown(_)
+        ));
         assert!(!SignIn::Unknown(NOT_INSTALLED.to_owned()).eligible());
         assert!(!SignIn::SignedOut.eligible());
     }

@@ -1242,7 +1242,10 @@ mod tests {
             own_status: true,
         };
         let delivery = deliver_brief(&mux, &pane, "go", &readiness, Duration::from_secs(10));
-        assert!(matches!(delivery, Delivery::Delivered { .. }), "{delivery:?}");
+        assert!(
+            matches!(delivery, Delivery::Delivered { .. }),
+            "{delivery:?}"
+        );
         let reads_before_write = mux
             .calls()
             .into_iter()
@@ -1285,13 +1288,18 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::expect_used)]
     fn a_brief_file_that_is_not_there_is_refused() {
-        let template = vec!["--append-system-prompt".to_string(), "{prompt_file}".to_string()];
-        let dir = tempfile::tempdir().expect("temp dir");
+        let template = vec![
+            "--append-system-prompt".to_string(),
+            "{prompt_file}".to_string(),
+        ];
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("temp dir: {err}"));
         let brief = dir.path().join("T1-a1.md");
-        assert!(check_brief_file(Some(&template), &brief).is_err(), "missing");
-        std::fs::write(&brief, "the brief").expect("write");
+        assert!(
+            check_brief_file(Some(&template), &brief).is_err(),
+            "missing"
+        );
+        std::fs::write(&brief, "the brief").unwrap_or_else(|err| panic!("write: {err}"));
         assert!(check_brief_file(Some(&template), &brief).is_ok());
         assert!(
             check_brief_file(Some(&template), std::path::Path::new("T1-a1.md")).is_err(),

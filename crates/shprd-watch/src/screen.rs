@@ -250,12 +250,21 @@ mod tests {
     #[test]
     fn an_input_box_line_is_an_echo() {
         // A16: the agent CLIs draw their input inside a box.
-        for line in ["$ ls", "> rate limit", "│ > usage limit", "\u{276f} quota", "┃ \u{203a} x"] {
+        for line in [
+            "$ ls",
+            "> rate limit",
+            "│ > usage limit",
+            "\u{276f} quota",
+            "┃ \u{203a} x",
+        ] {
             assert!(is_echo(line), "{line}");
         }
         assert!(!is_echo("Error: usage limit reached"));
         assert_eq!(
-            match_dry("│ > the usage limit reached text", &["usage limit reached".to_string()]),
+            match_dry(
+                "│ > the usage limit reached text",
+                &["usage limit reached".to_string()]
+            ),
             None
         );
     }
@@ -267,7 +276,10 @@ mod tests {
             screen_hash("working\n  12s · 1.2k tokens"),
             screen_hash("working\n  13s · 1.3k tokens")
         );
-        assert_ne!(screen_hash("working\nstep one"), screen_hash("working\nstep two"));
+        assert_ne!(
+            screen_hash("working\nstep one"),
+            screen_hash("working\nstep two")
+        );
     }
 
     use super::{Sampler, VERDICT_LINES, is_echo, match_dry, reset_hint, sample, screen_hash};

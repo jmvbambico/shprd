@@ -428,7 +428,10 @@ mod tests {
             ("codestral-2501", Some("mistral")),
             ("meta/llama-4-70b", Some("meta")),
             ("us.anthropic.claude-sonnet-4-v1:0", Some("anthropic")),
-            ("amazon-bedrock/us.anthropic.claude-sonnet-4", Some("anthropic")),
+            (
+                "amazon-bedrock/us.anthropic.claude-sonnet-4",
+                Some("anthropic"),
+            ),
             ("anthropic/sonnet-latest", Some("anthropic")),
             // A router names no family, and neither does a free tier.
             ("kilo-auto/free", None),
@@ -554,12 +557,18 @@ prefixes = []
             Some("deepseek")
         );
         assert_eq!(families.foreign_model(spec("claude"), "opus"), None);
-        assert_eq!(families.foreign_model(spec("claude"), "claude-opus-5-5"), None);
+        assert_eq!(
+            families.foreign_model(spec("claude"), "claude-opus-5-5"),
+            None
+        );
         assert_eq!(
             families.foreign_model(spec("codex"), "sonnet-4").as_deref(),
             None,
             "an alias the table does not know is the program's to resolve"
         );
-        assert_eq!(families.foreign_model(spec("pi"), "anthropic/claude-x"), None);
+        assert_eq!(
+            families.foreign_model(spec("pi"), "anthropic/claude-x"),
+            None
+        );
     }
 }

@@ -965,7 +965,12 @@ mod tests {
         // A quota cut from before a restart (A10): no handover built from
         // yesterday's chat, the person is told it is stale.
         let fact = facts("claude", Some(cut(ErrorKind::Quota, NOW, 1)));
-        let actions = plan(&State::default(), &[fact], NOW + STALE_CUT_MS + 1, &config());
+        let actions = plan(
+            &State::default(),
+            &[fact],
+            NOW + STALE_CUT_MS + 1,
+            &config(),
+        );
         assert_eq!(actions.len(), 1);
         assert!(
             matches!(&actions[0], Action::GiveUp { reason, .. } if reason.ends_with("stale")),
@@ -1049,10 +1054,16 @@ mod tests {
         // A line probed with its own model is found by the whole line.
         cfg.fallbacks = BTreeMap::from([(
             String::from("worker"),
-            vec![String::from("claude"), String::from("pi/anthropic/claude-x")],
+            vec![
+                String::from("claude"),
+                String::from("pi/anthropic/claude-x"),
+            ],
         )]);
         cfg.installed.insert(String::from("pi"));
-        assert_eq!(choose_backup(&cfg, Role::Worker, "claude", &BTreeSet::new()), None);
+        assert_eq!(
+            choose_backup(&cfg, Role::Worker, "claude", &BTreeSet::new()),
+            None
+        );
         cfg.signed_in.insert(String::from("pi/anthropic/claude-x"));
         assert_eq!(
             choose_backup(&cfg, Role::Worker, "claude", &BTreeSet::new()).as_deref(),

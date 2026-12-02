@@ -706,20 +706,40 @@ pub(crate) fn utc_year(at_ms: Option<u64>) -> Option<i32> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-
     #[test]
     fn a_structured_code_decides_before_the_words() {
         // A28: the field is read first, the words only refine a limit code.
-        assert_eq!(classify_coded("authentication_failed", None, "something happened"), ErrorKind::Auth);
+        assert_eq!(
+            classify_coded("authentication_failed", None, "something happened"),
+            ErrorKind::Auth
+        );
         assert_eq!(classify_coded("billing_error", None, ""), ErrorKind::Quota);
-        assert_eq!(classify_coded("ProviderAuthError", None, "nope"), ErrorKind::Auth);
-        assert_eq!(classify_coded("APIError", Some(429), "slow down"), ErrorKind::RateLimit);
-        assert_eq!(classify_coded("APIError", Some(503), "x"), ErrorKind::Overloaded);
+        assert_eq!(
+            classify_coded("ProviderAuthError", None, "nope"),
+            ErrorKind::Auth
+        );
+        assert_eq!(
+            classify_coded("APIError", Some(429), "slow down"),
+            ErrorKind::RateLimit
+        );
+        assert_eq!(
+            classify_coded("APIError", Some(503), "x"),
+            ErrorKind::Overloaded
+        );
         assert_eq!(classify_coded("APIError", Some(401), "x"), ErrorKind::Auth);
-        assert_eq!(classify_coded("rate_limit", None, "You've hit your limit"), ErrorKind::Quota);
-        assert_eq!(classify_coded("rate_limit", None, "slow down please"), ErrorKind::RateLimit);
+        assert_eq!(
+            classify_coded("rate_limit", None, "You've hit your limit"),
+            ErrorKind::Quota
+        );
+        assert_eq!(
+            classify_coded("rate_limit", None, "slow down please"),
+            ErrorKind::RateLimit
+        );
         // An unknown code falls back to the words.
-        assert_eq!(classify_coded("whatever", None, "Overloaded"), ErrorKind::Overloaded);
+        assert_eq!(
+            classify_coded("whatever", None, "Overloaded"),
+            ErrorKind::Overloaded
+        );
     }
 
     #[test]
@@ -730,9 +750,11 @@ mod tests {
             classify("Your organization has disabled Claude subscription access"),
             ErrorKind::Auth
         );
-        assert_eq!(classify_coded("oauth_org_not_allowed", None, ""), ErrorKind::Auth);
+        assert_eq!(
+            classify_coded("oauth_org_not_allowed", None, ""),
+            ErrorKind::Auth
+        );
     }
-
 
     use super::*;
 

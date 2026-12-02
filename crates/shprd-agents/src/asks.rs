@@ -901,12 +901,19 @@ mod tests {
         installer.install(&paths).expect("install");
         let text = std::fs::read_to_string(&config).expect("read");
         let parsed: toml::Table = toml::from_str(&text).expect("still TOML");
-        assert_eq!(parsed.get("hooks").and_then(toml::Value::as_bool), Some(true), "{text}");
+        assert_eq!(
+            parsed.get("hooks").and_then(toml::Value::as_bool),
+            Some(true),
+            "{text}"
+        );
         let table = parsed
             .get("mcp_servers")
             .and_then(|servers| servers.get("x"))
             .expect("the table is kept");
-        assert_eq!(table.get("command").and_then(toml::Value::as_str), Some("x"));
+        assert_eq!(
+            table.get("command").and_then(toml::Value::as_str),
+            Some("x")
+        );
         assert_eq!(
             installer.install(&paths).expect("install again"),
             AskHookInstall::AlreadyThere

@@ -669,7 +669,8 @@ impl Watcher {
             // The program's quota probe is asked (A29). A program it cannot
             // answer for is re-admitted because the cooldown is over, and the
             // recorded reason says exactly that.
-            let reason = match canary_word((self.canary)(agent, &env.transcript_roots.home, now_ms)) {
+            let reason = match canary_word((self.canary)(agent, &env.transcript_roots.home, now_ms))
+            {
                 CanaryWord::Recovered(reason) => reason,
                 CanaryWord::Spent => {
                     watch.canary_result(false, now_ms, &policy);
@@ -1277,7 +1278,8 @@ fn tick_task(
                     Health::Dry { retry_at_ms, .. } if now_ms >= *retry_at_ms
                 );
                 if due {
-                    let word = canary_word((watcher.canary)(&agent, &env.transcript_roots.home, now_ms));
+                    let word =
+                        canary_word((watcher.canary)(&agent, &env.transcript_roots.home, now_ms));
                     canary_reason = match word {
                         CanaryWord::Recovered(reason) => reason,
                         CanaryWord::Spent => CANARY_REASON,

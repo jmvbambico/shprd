@@ -1599,8 +1599,11 @@ fn open_reviewer(
         &text,
         brief_path,
     )?;
-    deliver::check_brief_file(reviewer.spec.launch.system_prompt_args.as_deref(), brief_path)
-        .map_err(|why| CliError::other(anyhow!("cannot start the reviewer: {why}")))?;
+    deliver::check_brief_file(
+        reviewer.spec.launch.system_prompt_args.as_deref(),
+        brief_path,
+    )
+    .map_err(|why| CliError::other(anyhow!("cannot start the reviewer: {why}")))?;
     let pairs = env_pairs(launch_env(
         &env.spawn.base_env,
         EnvRole::Reviewer,
@@ -2459,12 +2462,11 @@ fn switch_exhausted_in(
             let program = shprd_watch::fallback::program_of(&reviewer);
             let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
             let home = &env.spawn.transcript_roots.home;
-            let record = shprd_watch::records::locate::cut(program, home, &packet)
-                .map(|cut| cut.kind);
+            let record =
+                shprd_watch::records::locate::cut(program, home, &packet).map(|cut| cut.kind);
             // The record answers first; the probe (a network call) only when
             // the record says nothing.
-            corroborates(record, None)
-                || corroborates(record, quota_state(program, home, now_ms))
+            corroborates(record, None) || corroborates(record, quota_state(program, home, now_ms))
         });
         let Some(spent) = spent else {
             // A reviewer that stopped without a verdict is not hung: it is
@@ -5102,7 +5104,10 @@ project_dirs = []
         use shprd_watch::records::ErrorKind;
         // A reviewer that wrote "rate limit" in its last turn: nothing agrees.
         assert!(!corroborates(None, None));
-        assert!(!corroborates(Some(ErrorKind::Overloaded), Some(QuotaState::Ok)));
+        assert!(!corroborates(
+            Some(ErrorKind::Overloaded),
+            Some(QuotaState::Ok)
+        ));
         assert!(!corroborates(None, Some(QuotaState::Unknown)));
         // Its own record, or its quota probe, says it is spent.
         assert!(corroborates(Some(ErrorKind::Quota), None));
@@ -5110,7 +5115,15 @@ project_dirs = []
         assert!(corroborates(Some(ErrorKind::Auth), None));
         assert!(corroborates(None, Some(QuotaState::Dry)));
         // A pane that only talks about rate limits is not a phrase at all.
-        assert!(spent_pane(&[], "Summary: the change adds a rate limit to the API", false, 0).is_none());
+        assert!(
+            spent_pane(
+                &[],
+                "Summary: the change adds a rate limit to the API",
+                false,
+                0
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -12,9 +12,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded, cut_incremental,
-    status_of,
-    each_json_line, parse_rfc3339_ms, secs_to_ms, truncate,
+    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded,
+    cut_incremental, each_json_line, parse_rfc3339_ms, secs_to_ms, status_of, truncate,
 };
 
 /// Scan one Codex rollout for errors and usage.

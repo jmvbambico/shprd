@@ -515,7 +515,9 @@ mod tests {
     fn a_screen_that_prints_an_error_object_is_still_a_screen() {
         // A16: `pane read` of an agent that printed an API error as JSON.
         let answer = super::Answer {
-            stdout: String::from("$ curl api\n{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}\n"),
+            stdout: String::from(
+                "$ curl api\n{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}\n",
+            ),
             stderr: String::new(),
             ok: true,
         };
@@ -526,9 +528,12 @@ mod tests {
             stderr: String::from("{\"error\":{\"code\":\"pane_not_found\",\"message\":\"gone\"}}"),
             ok: false,
         };
-        assert!(failed.text_status().is_err_and(|failure| failure.is_not_found()));
+        assert!(
+            failed
+                .text_status()
+                .is_err_and(|failure| failure.is_not_found())
+        );
     }
-
 
     #[test]
     fn a_busy_spawn_is_retried_until_it_succeeds() {

@@ -34,8 +34,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::data::DataDir;
-use crate::families::Families;
 use crate::env::{self, EnvContext, LaunchEnv, Role as EnvRole};
+use crate::families::Families;
 use crate::harness::Harness;
 use crate::models::{self, Catalog, ModelError};
 use crate::spec::{
@@ -331,7 +331,11 @@ impl Pick {
     /// `Command Code/deepseek/deepseek-v4.1-flash` (a hand-off that kept the
     /// previous program's model) is a launch that cannot work; it is refused
     /// here, by the family table, instead of at the launch or at review.
-    pub fn validate_with(&self, harness: &Harness, families: &Families) -> Result<(), AdapterError> {
+    pub fn validate_with(
+        &self,
+        harness: &Harness,
+        families: &Families,
+    ) -> Result<(), AdapterError> {
         self.validate(harness)?;
         if let Some(model) = &self.model
             && let Some(family) = families.foreign_model(harness.spec(), model)
@@ -910,7 +914,10 @@ mod tests {
             model: Some("Command Code/deepseek/deepseek-v4.1-flash".to_owned()),
             ..pick("claude")
         };
-        assert!(choice.validate(&harness("claude")).is_ok(), "no table, no check");
+        assert!(
+            choice.validate(&harness("claude")).is_ok(),
+            "no table, no check"
+        );
         assert!(matches!(
             choice.validate_with(&harness("claude"), &families),
             Err(AdapterError::ForeignModel { ref family, .. }) if family == "deepseek"

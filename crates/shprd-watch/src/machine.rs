@@ -476,7 +476,9 @@ impl Watch {
             let spoke = i.report_or_gate_ms.is_some_and(|at| at > since_ms)
                 || (reason == SILENCE_ESCALATION_REASON
                     && (i.record_activity_ms.is_some_and(|at| at > since_ms)
-                        || i.screen.as_ref().is_some_and(|screen| screen.liveness.changed)));
+                        || i.screen
+                            .as_ref()
+                            .is_some_and(|screen| screen.liveness.changed)));
             if !(quiet && spoke) {
                 return Vec::new();
             }
@@ -574,7 +576,10 @@ impl Watch {
         // The host says the agent is at work or waiting on a prompt: a static
         // screen over a long build, a test run or a permission prompt is not
         // silence, and nothing is decided from it.
-        if matches!(screen.agent_state, AgentState::Working | AgentState::Blocked) {
+        if matches!(
+            screen.agent_state,
+            AgentState::Working | AgentState::Blocked
+        ) {
             self.health = Health::Working;
             return Vec::new();
         }
