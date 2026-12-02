@@ -221,6 +221,30 @@ pub struct FailureRun {
     pub error: String,
     /// How many passes in a row failed this way, this one included.
     pub passes: u32,
+    /// The time before which the step is not run again (milliseconds since the
+    /// epoch), or 0 for none: a step that fails the same way waits longer each
+    /// time, so a stuck landing is not retried every pass.
+    #[serde(default)]
+    pub retry_after_ms: u64,
+}
+
+/// The step names that back off when they fail the same way: the ones that
+/// make a change on the forge every time they run.
+pub const BACKOFF_STEPS: [&str; 1] = ["land"];
+
+/// The longest a failing step waits before it runs again.
+pub const BACKOFF_CAP_MS: u64 = 300_000;
+
+/// The wait after a step failed the same way `passes` passes in a row: none
+/// for the first, then doubling from 30 s up to [`BACKOFF_CAP_MS`].
+pub fn backoff_ms(passes: u32) -> u64 {
+    if passes < 2 {
+        return 0;
+    }
+    let doublings = (passes - 2).min(16);
+    30_000u64
+        .saturating_mul(1u64 << doublings)
+        .min(BACKOFF_CAP_MS)
 }
 
 /// How many passes a step must fail the same way before the run asks a person.
@@ -240,10 +264,33 @@ impl Failures {
     /// starts again at one: the error is what the card would name, so a new
     /// error is a new problem.
     pub fn next(previous: Option<&Self>, report: &TickReport, repo: &Path) -> Self {
+        Self::next_at(previous, report, repo, 0, &std::collections::BTreeSet::new())
+    }
+
+    /// Like [`Failures::next`], at `now_ms`: a failing step in [`BACKOFF_STEPS`]
+    /// gets a `retry_after_ms`, and a step in `held` was not run this pass (it
+    /// is waiting out its back-off), so its run is carried over unchanged.
+    pub fn next_at(
+        previous: Option<&Self>,
+        report: &TickReport,
+        repo: &Path,
+        now_ms: u64,
+        held: &std::collections::BTreeSet<(String, String)>,
+    ) -> Self {
         let failures: Vec<&StepReport> = report.steps.iter().filter(|step| !step.ok).collect();
         let runs = failures
             .iter()
             .map(|step| {
+                if held.contains(&(step.task.clone(), step.action.clone()))
+                    && let Some(kept) = previous.and_then(|previous| {
+                        previous
+                            .runs
+                            .iter()
+                            .find(|run| run.task == step.task && run.step == step.action)
+                    })
+                {
+                    return kept.clone();
+                }
                 let passes = previous
                     .and_then(|previous| {
                         previous.runs.iter().find(|run| {
@@ -258,6 +305,15 @@ impl Failures {
                     step: step.action.clone(),
                     error: step.detail.clone(),
                     passes,
+                    // A refusal that says it is waiting (a lock another command
+                    // holds) clears itself: it is retried next pass.
+                    retry_after_ms: if BACKOFF_STEPS.contains(&step.action.as_str())
+                        && !step.detail.starts_with(crate::tick::WAITING_PREFIX)
+                    {
+                        now_ms.saturating_add(backoff_ms(passes))
+                    } else {
+                        0
+                    },
                 }
             })
             .collect();
@@ -265,6 +321,13 @@ impl Failures {
             repo: repo.display().to_string(),
             runs,
         }
+    }
+
+    /// Whether `task`'s `step` is waiting out a back-off at `now_ms`, and what
+    /// it failed with.
+    pub fn held(&self, task: &str, step: &str, now_ms: u64) -> Option<&FailureRun> {
+        self.run_of(task, step)
+            .filter(|run| run.retry_after_ms > now_ms)
     }
 
     /// The run for one task's step on this pass, when it failed.

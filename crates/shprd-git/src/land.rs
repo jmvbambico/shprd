@@ -70,6 +70,10 @@ pub struct Landing<'a> {
     /// the base's history. This is the fact that separates them, and it is only
     /// read in that case.
     pub has_work: bool,
+    /// Whether a person accepted a failed CI check for this attempt (an
+    /// `integrate_after_failed_gate` override after the failed `ci` gate): red
+    /// or pending checks then no longer hold the merge under `checks`.
+    pub checks_accepted: bool,
 }
 
 /// One task's landing when the repository has no forge.
@@ -565,6 +569,9 @@ pub fn land(
         MergePolicy::Auto => None,
         MergePolicy::Ask if approved => None,
         MergePolicy::Ask => Some(WaitReason::Approval),
+        // An accepted red check is a decision: it merges at the reviewed head,
+        // it does not wait for a fresh CI run that may fail the same way.
+        MergePolicy::Checks if landing.checks_accepted => None,
         MergePolicy::Checks => match status.checks_passed {
             Some(true) => None,
             Some(false) => {
@@ -1245,6 +1252,7 @@ mod tests {
                 title: "T1: a task",
                 body: &self.body,
                 has_work: true,
+                checks_accepted: false,
             }
         }
 
@@ -1576,6 +1584,7 @@ mod tests {
                 title: "T1: a task",
                 body: &fixture.body,
                 has_work: false,
+                checks_accepted: false,
             },
             MergePolicy::Auto,
             false,

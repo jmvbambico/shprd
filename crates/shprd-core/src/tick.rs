@@ -287,6 +287,8 @@ pub enum Step {
         task: String,
         /// What failed, and the person's choices, in one line.
         body: String,
+        /// The id of the ask that carries the choices.
+        ask: String,
         /// The action taken if nobody answers.
         default_action: String,
     },
@@ -744,13 +746,28 @@ fn after_failed_review(
         // is planned until it can be answered: the choices are an ask, which is
         // what a board answers through the API.
         Next::Escalate => {
-            let ask = gate::rounds_spent_ask(attempt);
-            if state.asks.contains_key(&(task.id.clone(), ask)) {
+            // A landing failure has its own card: the attempt may already
+            // carry the review's `review-out-<n>` card (taken as it is), and
+            // sharing its id would plan nothing.
+            let (ask, body) = if conflict {
+                let rounds = gate::failed_landing_rounds(task);
+                (
+                    gate::landing_spent_ask(attempt, rounds),
+                    gate::landing_spent_body(task, attempt, rounds),
+                )
+            } else {
+                (
+                    gate::rounds_spent_ask(attempt),
+                    gate::rounds_spent_body(task, attempt, gate::failed_review_rounds(task)),
+                )
+            };
+            if state.asks.contains_key(&(task.id.clone(), ask.clone())) {
                 return None;
             }
             Some(Step::Escalate {
                 task: task.id.clone(),
-                body: gate::rounds_spent_body(task, attempt, gate::failed_review_rounds(task)),
+                body,
+                ask,
                 default_action: gate::ESCALATION_ACTION.to_string(),
             })
         }
@@ -2901,6 +2918,7 @@ mod tests {
             task,
             body,
             default_action,
+            ..
         } = &steps[0]
         else {
             panic!("a task out of rounds asks a person: {steps:?}");

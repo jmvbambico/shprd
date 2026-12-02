@@ -1154,10 +1154,12 @@ fn check_landing_gate_once(state: &RunState, task: &str, attempt: u32) -> Result
         .get(task)
         .and_then(|found| found.attempts.iter().find(|current| current.n == attempt))
         .is_some_and(|current| {
+            // The attempt's newest gate: a clash recorded and then followed by
+            // another gate result is a new fact, not a repeat of the first.
             current
                 .gates
-                .iter()
-                .any(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
+                .last()
+                .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
         });
     if ended_on_it {
         Err(RuleError::LandingGateAlreadyFailed {
@@ -2109,6 +2111,18 @@ pub fn accepted_after_failure(task: &Task) -> bool {
         .any(|record| override_answers(record, attempt.n, failed))
 }
 
+/// Whether a person accepted a failed CI check on the newest attempt.
+///
+/// Such a landing merges at the reviewed head under `checks` without waiting
+/// for the checks to pass.
+pub fn accepted_failed_ci(task: &Task) -> bool {
+    accepted_after_failure(task)
+        && task
+            .latest_attempt()
+            .and_then(|attempt| attempt.gates.iter().rfind(|gate| !gate.passed))
+            .is_some_and(|gate| gate.gate == CI_FAILED_GATE)
+}
+
 /// Whether `record` accepts the failure of gate `failed` on attempt `attempt`.
 ///
 /// It is an `integrate_after_failed_gate` override recorded after that failure
@@ -2117,7 +2131,11 @@ pub fn accepted_after_failure(task: &Task) -> bool {
 /// answer does), those are this attempt and this gate: a card about an earlier
 /// attempt answered after a later attempt failed accepts nothing.
 fn override_answers(record: &OverrideRecord, attempt: u32, failed: &GateResult) -> bool {
-    record.rule == INTEGRATE_AFTER_FAILED_GATE
+    // A clash cannot be taken as it is: the branch does not merge, so an
+    // acceptance would only make the landing open and close a pull request
+    // every pass. The task goes back (or to a card) instead.
+    failed.gate != LANDING_CONFLICT_GATE
+        && record.rule == INTEGRATE_AFTER_FAILED_GATE
         && record.seq > failed.seq
         && record.attempt.is_none_or(|n| n == attempt)
         && record

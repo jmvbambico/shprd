@@ -248,6 +248,7 @@ fn land_task(
         title: &title,
         body: &body_file,
         has_work,
+        checks_accepted: rules::accepted_failed_ci(task),
     };
     let forge = forge(&worktree, &gh_user(&home, &ctx.root))?;
     let policy = config.land.policy_for(&base);
@@ -256,6 +257,9 @@ fn land_task(
         // A branch that clashes with what landed after it is closed out and
         // sent back for a fresh attempt: the planner does the sending.
         Err(err @ land::LandError::Conflict { pr, .. }) => {
+            // Recorded first: a record the rules refuse must not leave the pull
+            // request closed with nothing changed.
+            record_conflict(ctx, task, task_id, &base, &err)?;
             if let Some(number) = pr {
                 // Best effort: a pull request that cannot be closed is left for
                 // a human, and the new attempt opens its own.
@@ -268,7 +272,6 @@ fn land_task(
                     });
                 }
             }
-            record_conflict(ctx, task, task_id, &base, &err)?;
             return Err(CliError::Invalid(anyhow!(conflict_message(task_id, &err))));
         }
         // These three leave the pull request where a human can look at it, and
