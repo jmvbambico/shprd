@@ -165,3 +165,15 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   (fix plan P1-P13 and L1-L8, tasks SHP-71 to SHP-91). The release is now M14;
   rex, tuios and the two cross-machine spikes follow it. See
   [plan.md](plan.md#m13--audit-hardening).
+
+## 2026-12-03
+
+- **Accept guards against accidents, not a hostile agent (audit NS2, S34).**
+  The maintainer chose this threat model. The user key stays a `0600` file in
+  `~/.config/shprd`; it keeps an agent that only holds the bearer token, or that
+  acts by mistake, from landing a task. It is not a control against an agent
+  running as the same user that reads the key or the other state files. Not
+  chosen, and still open if the threat changes: the key in the macOS keychain
+  behind user presence (Touch ID or password), or agents under a separate uid
+  or a sandbox profile that denies `~/.config/shprd`. See
+  [remote.md](remote.md#what-accept-guards-against).
