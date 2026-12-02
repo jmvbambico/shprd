@@ -3699,6 +3699,7 @@ fn provider_class(kind: CutKind) -> ProviderClass {
         CutKind::Quota => ProviderClass::Quota,
         CutKind::Auth => ProviderClass::Auth,
         CutKind::Overloaded => ProviderClass::Overloaded,
+        CutKind::ModelNotFound => ProviderClass::ModelNotFound,
         CutKind::Other => ProviderClass::Other,
     }
 }

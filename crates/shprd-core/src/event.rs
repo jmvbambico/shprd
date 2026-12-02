@@ -182,6 +182,8 @@ pub enum ProviderClass {
     Auth,
     /// The provider is down or overloaded.
     Overloaded,
+    /// The model the launch named does not exist for the provider.
+    ModelNotFound,
     /// Anything else the reader could not classify.
     Other,
 }
