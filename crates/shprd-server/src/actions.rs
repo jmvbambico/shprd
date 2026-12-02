@@ -1204,6 +1204,60 @@ mod tests {
         assert!(!answer_is_logged(repo, "T1", "A1", "no"));
     }
 
+    /// NS12: an answer file whose card confirms a person-only decision is never
+    /// logged by reconcile; the card stays open for the person.
+    #[test]
+    fn reconcile_leaves_a_confirming_answer_file_open() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let text = "T1: run `drop`?\nreason: stuck";
+        let options = vec!["confirm drop".to_string(), "leave it".to_string()];
+        let start = [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "propose-drop-1".to_string(),
+                ask_kind: AskKind::Question,
+                text: text.to_string(),
+                options: options.clone(),
+                created_at_ms: shprd_core::log::Clock::now_ms(&SystemClock),
+                expires_at_ms: None,
+            },
+        ];
+        for kind in start {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(
+                &shprd_core::ask::Ask::new("propose-drop-1", "T1", AskKind::Question, text, 1)
+                    .with_options(options),
+            )
+            .unwrap();
+        // A hand-written answer that confirms the drop.
+        queue
+            .answer("T1", "propose-drop-1", "confirm drop", 2)
+            .unwrap();
+        assert_eq!(reconcile_answers(repo), 0);
+        let (state, _) = ledger::load(repo).unwrap();
+        let record = &state.asks[&("T1".to_string(), "propose-drop-1".to_string())];
+        assert!(record.answer.is_none(), "the card stays open");
+    }
+
     /// A run with task `T1` and one proposal card on it.
     fn state_with(ask: &str, text: &str, options: &[&str]) -> RunState {
         let kinds = vec![

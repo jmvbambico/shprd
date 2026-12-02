@@ -1659,6 +1659,32 @@ async fn taking_a_spent_review_as_it_is_records_the_override_that_lets_it_land()
     );
 }
 
+/// S42: `task.override` names the attempt and the failed gate it accepts.
+#[tokio::test]
+async fn an_override_names_the_attempt_and_gate_it_accepts() {
+    let fixture = Fixture::prepared(spent_review_repo(), tempfile::tempdir().expect("state"));
+    let reply = fixture
+        .send(
+            Call::post(
+                "/api/action",
+                json!({"kind": "task.override", "task": "T7", "reason": "shprd test"}),
+            )
+            .with_token(&fixture.token)
+            .with_password()
+            .with_write_header(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let events = EventLog::read_all(&fixture.repo.path().join(".shprd").join("events.jsonl"))
+        .expect("read the log")
+        .events;
+    let state = shprd_core::state::RunState::fold(&events).expect("folds");
+    let record = state.tasks.get("T7").expect("T7").overrides.last().cloned();
+    let record = record.expect("an override");
+    assert_eq!(record.attempt, Some(2));
+    assert_eq!(record.gate.as_deref(), Some("review"));
+}
+
 /// Sends one spent-review answer with the bare token (no person proof) and
 /// returns the status and the run folded afterwards.
 async fn answer_spent_card_bare(answer: &str) -> (StatusCode, shprd_core::state::RunState) {

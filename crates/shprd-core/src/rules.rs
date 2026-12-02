@@ -5632,6 +5632,7 @@ mod tests {
         let request = review_requested(9, "a", 1, "codex/m1", false).kind;
         let reported = folded(&reviewable());
         assert!(reported.check_as(&agent, &request, 9_000).is_err());
+        assert!(reported.check_as(&Actor::Engine, &request, 9_000).is_ok());
     }
 
     /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed
