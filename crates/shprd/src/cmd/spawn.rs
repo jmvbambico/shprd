@@ -2897,7 +2897,7 @@ pub(crate) fn resend_brief(
 ) -> Result<String, CliError> {
     let run = active_run(ctx)?;
     let briefs = Layout::from_settings(home, &ctx.root).briefs_dir();
-    let record = current_tab_record(ctx, home, &briefs, &run, task)?;
+    let record = latest_tab_record(&briefs, &run, task).ok_or_else(|| no_open_tab(task))?;
     let brief = record.with_extension("md");
     let text = std::fs::read_to_string(&brief).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("reading {}", brief.display())))
@@ -2918,13 +2918,12 @@ pub(crate) fn task_pane(
     // The record names the handle the attempt's agent was started with, looked
     // up among everything the host has (tabs and headless agents alike), so a
     // prompt can only reach the agent that attempt started.
-    let record = current_tab_record(
-        ctx,
-        home,
+    let record = latest_tab_record(
         &Layout::from_settings(home, &ctx.root).briefs_dir(),
         &run,
         task,
-    )?;
+    )
+    .ok_or_else(|| no_open_tab(task))?;
     let wanted = std::fs::read_to_string(&record).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("reading {}", record.display())))
     })?;
@@ -2940,46 +2939,6 @@ pub(crate) fn task_pane(
         .find(|tab| tab.id.as_str() == wanted.trim())
         .map(|tab| tab.root_pane)
         .ok_or_else(|| no_open_tab(task))
-}
-
-/// The tab record of the attempt the ledger says `task` is on, and only that
-/// attempt's.
-///
-/// The newest record on disk is not enough: a start the cap queued (or one
-/// still starting) has no record yet, and the newest record is then an older
-/// attempt's, whose tab may still be open. A brief or a prompt typed there
-/// reaches an agent that is not this attempt's (M13). So a task waiting in the
-/// start queue, one that is not on an attempt (queued, landed or dropped), or
-/// one whose current attempt has no record yet, has no tab to reach.
-fn current_tab_record(
-    ctx: &Ctx,
-    home: &Path,
-    briefs: &Path,
-    run: &str,
-    task: &str,
-) -> Result<PathBuf, CliError> {
-    let state = ctx.state()?;
-    let found = state.tasks.get(task).ok_or_else(|| no_open_tab(task))?;
-    if matches!(
-        found.status,
-        TaskStatus::Queued | TaskStatus::Integrated | TaskStatus::Dropped
-    ) {
-        return Err(no_open_tab(task));
-    }
-    let state_dir = shprd_server::repo_state_dir(&crate::ctx::resolve_state_home(home), &ctx.root);
-    if shprd_server::start_queue::waiting(&state_dir)
-        .iter()
-        .any(|waiting| waiting == task)
-    {
-        return Err(no_open_tab(task));
-    }
-    let attempt = found.latest_attempt().ok_or_else(|| no_open_tab(task))?.n;
-    let record = tab_path(briefs, run, task, attempt);
-    if record.is_file() {
-        Ok(record)
-    } else {
-        Err(no_open_tab(task))
-    }
 }
 
 /// Every tab and every headless agent the host has, as the handles an attempt's
@@ -4360,13 +4319,10 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
         ) {
             continue;
         }
-        // The attempt the ledger is on, never an older one whose tab is still
-        // open: a queued restart has no record of its own yet.
-        let Some(attempt) = task.latest_attempt() else {
+        let Some(record) = latest_tab_record(&briefs, &run.run_id, id) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(tab_path(&briefs, &run.run_id, id, attempt.n))
-        else {
+        let Ok(text) = std::fs::read_to_string(&record) else {
             continue;
         };
         let wanted = text.trim();

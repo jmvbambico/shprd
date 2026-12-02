@@ -1233,8 +1233,10 @@ mod tests {
         // its footer, and `10.0%/` (a session in use) is not `0.0%/`.
         let (mux, pane) = fixture();
         mux.set_state(&pane, AgentState::Idle);
-        mux.set_screen(&pane, "pi\n10.0%/1.0M (auto)   (Command Code) deepseek");
-        mux.set_screen_after(&pane, 3, "pi\n0.0%/1.0M (auto)   (Command Code) deepseek");
+        // The first three reads show a footer that only looks like the ready
+        // line; the one after them shows the fresh session's.
+        mux.set_screen(&pane, "pi\n0.0%/1.0M (auto)   (Command Code) deepseek");
+        mux.set_screen_after(&pane, 3, "pi\n10.0%/1.0M (auto)   (Command Code) deepseek");
         let lines = vec!["0.0%/".to_string()];
         let readiness = Readiness {
             lines: &lines,

@@ -2369,52 +2369,33 @@ project_dirs = []
         (lines, events(ctx)[before..].to_vec())
     }
 
-    /// The M5 gate: a stuck agent is marked dry and handed off, in one tick.
+    /// A5: a quiet agent the host still calls working (a long test run with a
+    /// static screen) is never marked dry or handed off for its silence.
     #[test]
-    fn a_stalled_agent_goes_dry_and_is_handed_off_in_one_tick() {
+    fn a_quiet_working_agent_is_never_dried_or_handed_off() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let env = scratch.env(&ctx, &["sh", "pi"]);
         let mux = mux_with_workspace(&scratch);
         seed(&mux, &env);
         let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
-        // The same screen on every poll, and an agent the host still calls
-        // working: only silence can explain the lack of movement.
         mux.set_screen(&pane, "step 1\nstep 2\n");
         mux.set_state(&pane, AgentState::Working);
 
         let mut watcher = Watcher::new(Policy::default());
         let t0 = 1_700_000_000_000u64;
-        let mut dry_after_ms = None;
-        for step in 0..=30u64 {
-            let before = events(&ctx).len();
+        for step in 0..=60u64 {
             watcher
                 .tick(&mux, &env, t0 + 10_000 * step)
                 .unwrap_or_else(|err| panic!("{err}"));
-            let log = events(&ctx);
-            let fresh = &log[before..];
-            if let Some(EventKind::Dry { reset_at_ms, .. }) = fresh
-                .iter()
-                .map(|event| &event.kind)
-                .find(|kind| matches!(kind, EventKind::Dry { .. }))
-            {
-                assert!(
-                    reset_at_ms.is_some_and(|reset| reset > t0),
-                    "a dry mark with no reset would be dry for ever"
-                );
-                dry_after_ms = Some(10_000 * step);
-                eprintln!("DRY_AT {dry_after_ms:?}");
-                assert!(
-                    appended(fresh, |kind| matches!(kind, EventKind::HandedOff { .. })),
-                    "the tick that marks the agent dry must hand the task off too"
-                );
-                break;
-            }
         }
-        assert_eq!(
-            dry_after_ms,
-            Some(300_000),
-            "the agent must go dry 120s after it is merely suspect"
+        let log = events(&ctx);
+        assert!(
+            !appended(&log, |kind| matches!(
+                kind,
+                EventKind::Dry { .. } | EventKind::HandedOff { .. }
+            )),
+            "ten silent minutes of work dried or handed off the agent"
         );
     }
 
@@ -2934,17 +2915,17 @@ project_dirs = []
     fn a_dry_hand_off_moves_the_watch_to_the_new_agent() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
-        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let env = dry_sh_env(&scratch, &ctx);
         let mux = mux_with_workspace(&scratch);
         seed(&mux, &env);
         let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
-        mux.set_screen(&pane, "step 1\nstep 2\n");
-        mux.set_state(&pane, AgentState::Working);
+        mux.set_screen(&pane, "step 1\nusage limit reached\n");
+        mux.set_state(&pane, AgentState::Idle);
         let policy = Policy::default();
         let t0 = 1_700_000_000_000u64;
         let mut watcher = Watcher::new(policy.clone());
 
-        // Silence takes the idle `sh` out of play and hands the task to `pi`.
+        // A spent allowance takes `sh` out of play and hands the task to `pi`.
         let mut handed_to = None;
         for step in 0..=30u64 {
             let before = events(&ctx).len();
