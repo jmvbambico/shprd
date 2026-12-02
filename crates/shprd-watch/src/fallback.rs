@@ -62,6 +62,15 @@ Carry on where you left off within your existing authorization.";
 /// task of the run, so its nudge and card are never events of a task.
 pub const COORDINATOR_TASK: &str = "coordinator";
 
+/// The reason tail of a give-up for a lasting cut first seen after the stale
+/// window: old news, which the service answers with no card for the coordinator.
+pub const STALE_WHY: &str = "stale";
+
+/// Whether a give-up `reason` is the stale-window one (see [`STALE_WHY`]).
+pub fn is_stale_give_up(reason: &str) -> bool {
+    reason.ends_with(&format!(", {STALE_WHY}"))
+}
+
 /// The role an agent fills. Only a worker's or coordinator's cut is retried.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Role {
@@ -395,7 +404,7 @@ pub fn plan(state: &State, facts: &[AgentFacts], now_ms: u64, config: &Config) -
         if now_ms.saturating_sub(cut.at_ms) > STALE_CUT_MS
             && !agent.is_some_and(|agent| agent.nudged.contains(&cut.id))
         {
-            actions.push(give_up(fact, cut, outcome.reason, "stale", config));
+            actions.push(give_up(fact, cut, outcome.reason, STALE_WHY, config));
             continue;
         }
         if outcome.over {
@@ -1031,7 +1040,7 @@ mod tests {
         );
         assert_eq!(actions.len(), 1);
         assert!(
-            matches!(&actions[0], Action::GiveUp { reason, .. } if reason.ends_with("stale")),
+            matches!(&actions[0], Action::GiveUp { reason, .. } if is_stale_give_up(reason)),
             "{actions:?}"
         );
     }

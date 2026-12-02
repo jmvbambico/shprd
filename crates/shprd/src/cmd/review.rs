@@ -373,12 +373,28 @@ fn is_image_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
+/// Whether `model` reads images: the program's own catalog column first (pi's
+/// `images`), the name table when the catalog has none (NA24).
+pub(crate) fn reviewer_reads_images(
+    catalog: Option<&shprd_agents::models::Catalog>,
+    model: &str,
+) -> Option<bool> {
+    match catalog {
+        Some(catalog) => catalog.reads_images(model),
+        None => shprd_agents::detect::model_reads_images(model),
+    }
+}
+
 /// The image proofs among `proofs` a reviewer on `model` cannot see: all of
 /// them when the model is known not to read images, none otherwise (an unknown
 /// model is never guessed blind).
-fn withheld_images(proofs: &[String], model: Option<&str>) -> Vec<String> {
+fn withheld_images(
+    proofs: &[String],
+    model: Option<&str>,
+    catalog: Option<&shprd_agents::models::Catalog>,
+) -> Vec<String> {
     let blind = model
-        .map(|model| shprd_agents::detect::model_reads_images(model) == Some(false))
+        .map(|model| reviewer_reads_images(catalog, model) == Some(false))
         .unwrap_or(false);
     if !blind {
         return Vec::new();
@@ -1947,11 +1963,13 @@ pub fn review(
         )?;
         clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
     }
-    let withheld = attempt
-        .report
-        .as_ref()
-        .map(|report| withheld_images(&report.proofs, reviewer.model.as_deref()))
-        .unwrap_or_default();
+    let withheld = match attempt.report.as_ref() {
+        Some(report) if report.proofs.iter().any(|proof| is_image_path(proof)) => {
+            let catalog = spawn::catalog_for(&env.spawn, &reviewer.agent);
+            withheld_images(&report.proofs, reviewer.model.as_deref(), catalog.as_ref())
+        }
+        _ => Vec::new(),
+    };
     let (dir, head) = write_packet(env, task, attempt, &withheld)?;
     let brief_path = brief_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n);
     let brief = ReviewBrief {
@@ -5915,11 +5933,38 @@ project_dirs = []
             ".shprd/proof/run.txt".to_string(),
         ];
         assert_eq!(
-            withheld_images(&proofs, Some("z-ai/glm-5.3-flash")),
+            withheld_images(&proofs, Some("z-ai/glm-5.3-flash"), None),
             vec![".shprd/proof/ui.png".to_string()]
         );
-        assert!(withheld_images(&proofs, Some("claude-opus-5-5")).is_empty());
-        assert!(withheld_images(&proofs, None).is_empty());
+        assert!(withheld_images(&proofs, Some("claude-opus-5-5"), None).is_empty());
+        assert!(withheld_images(&proofs, None, None).is_empty());
+        // NA24: pi's own `images` column outranks the name table, both ways.
+        let catalog = shprd_agents::models::Catalog {
+            models: vec![
+                shprd_agents::models::CatalogModel {
+                    id: "z-ai/glm-5.3-flash".into(),
+                    name: "glm".into(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    fast: false,
+                    images: Some(true),
+                },
+                shprd_agents::models::CatalogModel {
+                    id: "acme/claude-lookalike".into(),
+                    name: "x".into(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    fast: false,
+                    images: Some(false),
+                },
+            ],
+            efforts: Vec::new(),
+        };
+        assert!(withheld_images(&proofs, Some("z-ai/glm-5.3-flash"), Some(&catalog)).is_empty());
+        assert_eq!(
+            withheld_images(&proofs, Some("acme/claude-lookalike"), Some(&catalog)),
+            vec![".shprd/proof/ui.png".to_string()]
+        );
         let text = withheld_section(&[".shprd/proof/ui.png".to_string()]);
         assert!(
             text.contains("cannot see") || text.contains("does not read images"),

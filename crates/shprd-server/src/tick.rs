@@ -293,7 +293,11 @@ fn coordinator_nudged(repo: &Path, cut: &str) -> bool {
 /// Remembers that the coordinator was nudged for `cut` in `repo`.
 fn remember_coordinator_nudge(repo: &Path, cut: &str) {
     if let Ok(mut set) = coordinator_nudges().lock() {
-        set.insert(format!("{}|{cut}", repo.display()));
+        // A newer cut replaces the repository's older ones: the set holds one
+        // entry per repository, so it never grows with the service's life.
+        let prefix = format!("{}|", repo.display());
+        set.retain(|entry| !entry.starts_with(&prefix));
+        set.insert(format!("{prefix}{cut}"));
     }
 }
 
@@ -1905,7 +1909,7 @@ impl Worker {
             }
             match action {
                 LadderAction::Nudge { cut, .. } => !coordinator_nudged(&self.repo, cut),
-                LadderAction::GiveUp { reason, .. } => !reason.contains("stale"),
+                LadderAction::GiveUp { reason, .. } => !fallback::is_stale_give_up(reason),
                 LadderAction::Backup { .. } => false,
             }
         });
@@ -4477,6 +4481,30 @@ pub fn backdate_bad_findings(path: &Path, by: std::time::Duration) {
         && let Some(earlier) = entry.1.checked_sub(by)
     {
         entry.1 = earlier;
+    }
+}
+
+#[cfg(test)]
+mod coordinator_nudge_tests {
+    use super::*;
+
+    #[test]
+    fn the_nudge_memory_keeps_one_cut_per_repository() {
+        let repo = Path::new("/private/tmp/shprd-nudge-prune-test-repo");
+        for n in 0..50 {
+            remember_coordinator_nudge(repo, &format!("cut-{n}"));
+        }
+        assert!(coordinator_nudged(repo, "cut-49"));
+        assert!(!coordinator_nudged(repo, "cut-0"), "an older cut is pruned");
+        let held = coordinator_nudges()
+            .lock()
+            .map(|set| {
+                set.iter()
+                    .filter(|entry| entry.starts_with("/private/tmp/shprd-nudge-prune-test-repo|"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(held, 1);
     }
 }
 
