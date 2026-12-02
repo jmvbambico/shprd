@@ -476,17 +476,47 @@ fn unnumbered_menu(tail: &[&str]) -> bool {
             (indent, text, marked)
         })
         .collect();
-    cells.iter().any(|&(indent, text, marked)| {
-        let rest = text
-            .strip_prefix('\u{276f}')
-            .or_else(|| text.strip_prefix('>'))
-            .map_or("", str::trim);
-        marked
-            && !rest.is_empty()
-            && cells
-                .iter()
-                .any(|&(i, t, m)| !m && i == indent + 2 && !t.is_empty() && t.chars().count() <= 60)
-    })
+    cells
+        .iter()
+        .enumerate()
+        .any(|(at, &(indent, text, marked))| {
+            // The input box is never a menu, typed into or not: its line sits
+            // against a border rule, and the line lined up under it is the
+            // footer or hint, not an option.
+            if marked
+                && (at > 0 && is_rule(cells[at - 1].1)
+                    || cells.get(at + 1).is_some_and(|c| is_rule(c.1)))
+            {
+                return false;
+            }
+            let rest = text
+                .strip_prefix('\u{276f}')
+                .or_else(|| text.strip_prefix('>'))
+                .map_or("", str::trim);
+            marked
+                && !rest.is_empty()
+                && cells.iter().any(|&(i, t, m)| {
+                    !m && i == indent + 2
+                        && !t.is_empty()
+                        && t.chars().count() <= 60
+                        && !is_footer_hint(t)
+                })
+        })
+}
+
+/// A border line of an input box: only box-drawing rule or corner characters.
+fn is_rule(text: &str) -> bool {
+    text.chars().count() >= 3
+        && text
+            .chars()
+            .all(|c| matches!(c, '─' | '━' | '╭' | '╮' | '╰' | '╯' | '│' | '┃' | '-' | '═'))
+}
+
+/// A footer or hint line under an input box, never a menu option.
+fn is_footer_hint(text: &str) -> bool {
+    text.starts_with('\u{23f5}')
+        || text.starts_with("? for shortcuts")
+        || text.starts_with("esc to ")
 }
 
 /// Whether the host reports an agent in `pane` at all: any state but
@@ -1016,6 +1046,40 @@ mod tests {
             "{delivery:?}"
         );
         assert_eq!(prompts(&mux), ["the brief".to_string()]);
+    }
+
+    const EMPTY_PROMPT: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} Try \"fix lint errors\"\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle)\n";
+    const TYPED_PROMPT: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} Start now: follow the brief in your system prompt.\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle)\n";
+
+    #[test]
+    fn claude_input_box_is_never_a_menu() {
+        assert!(!looks_like_menu(EMPTY_PROMPT));
+        assert!(!looks_like_menu(TYPED_PROMPT));
+        assert!(!looks_like_menu(
+            "\u{256d}\u{2500}\u{2500}\u{2500}\u{256e}\n\u{2502} > Try \"x\" \u{2502}\n\u{2570}\u{2500}\u{2500}\u{2500}\u{256f}\n  ? for shortcuts\n"
+        ));
+        let real = include_str!("../../tests/fixtures/claude-autocompact.txt");
+        assert!(looks_like_menu(real));
+    }
+
+    #[test]
+    fn a_kickoff_left_in_claude_input_box_gets_enter_again() {
+        let (mux, pane) = fixture();
+        mux.set_screen(&pane, TYPED_PROMPT);
+        mux.set_state(&pane, AgentState::Idle);
+        let readiness = Readiness {
+            lines: &[],
+            prompts: &[],
+            own_status: true,
+        };
+        let _ = deliver_brief(
+            &mux,
+            &pane,
+            "Start now: follow the brief in your system prompt.",
+            &readiness,
+            Duration::from_secs(5),
+        );
+        assert!(keys_sent(&mux).contains(&Key::Enter));
     }
 
     #[test]
