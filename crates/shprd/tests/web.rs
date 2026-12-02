@@ -150,6 +150,26 @@ fn a_password_is_typed_twice_and_stored_private() {
 }
 
 #[test]
+fn the_cli_password_writes_a_new_user_key_and_a_clear_removes_it() {
+    let fixture = Fixture::new();
+    let key = fixture.home.path().join(".config/shprd/user.key");
+    ok(&fixture.run(
+        &["web", "password", "set"],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    ));
+    let first = std::fs::read_to_string(&key).expect("a set writes the user key");
+    assert_eq!(first.trim().len(), 64, "32 random bytes as hex");
+    ok(&fixture.run(
+        &["web", "password", "set"],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    ));
+    let second = std::fs::read_to_string(&key).expect("still there");
+    assert_ne!(first, second, "a change replaces the key");
+    ok(&fixture.run(&["web", "password", "clear"], ""));
+    assert!(!key.exists(), "a clear removes the key");
+}
+
+#[test]
 fn the_two_entries_must_match_and_nothing_is_written_when_they_do_not() {
     let fixture = Fixture::new();
     let output = fixture.run(

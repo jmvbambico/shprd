@@ -148,6 +148,65 @@ impl Fixture {
         }
     }
 
+    /// An action over the token with exactly these extra headers (no password
+    /// unless one is named), as the desktop's mods send it.
+    async fn act_with(&self, body: Value, extra: &[(&str, String)]) -> Reply {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/action")
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in extra {
+            request = request.header(*name, value);
+        }
+        let request = request
+            .body(Body::from(body.to_string()))
+            .expect("the request");
+        let response = self.app.router().oneshot(request).await.expect("an answer");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body reads")
+            .to_bytes();
+        Reply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+        }
+    }
+
+    /// Any route over the token with no password header.
+    async fn act_with_path(&self, path: &str, body: Value, method: &str) -> Reply {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header(header::CONTENT_TYPE, "application/json");
+        if method == "GET" {
+            request = request.header("x-none", "1");
+        }
+        let request = request
+            .body(Body::from(body.to_string()))
+            .expect("the request");
+        let response = self.app.router().oneshot(request).await.expect("an answer");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body reads")
+            .to_bytes();
+        Reply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+        }
+    }
+
     /// `POST /api/action`, as a client sends it.
     async fn act(&self, body: Value) -> Reply {
         self.send(Method::POST, "/api/action", Some(body)).await
@@ -1686,4 +1745,267 @@ async fn a_hyphenated_id_survives_spawn_and_land() {
         |event| matches!(&event.kind, EventKind::TaskApproved { task, .. } if task == "SHP-12"),
     );
     assert!(approved, "the landing names SHP-12");
+}
+
+#[tokio::test]
+async fn accept_and_override_over_the_token_still_need_the_web_password() {
+    let fixture = Fixture::new();
+    for body in [
+        json!({"kind": "task.accept", "task": "T9"}),
+        json!({"kind": "task.override", "task": "T9", "reason": "r"}),
+    ] {
+        let bare = fixture.act_with(body.clone(), &[]).await;
+        assert_eq!(bare.status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(bare.json()["code"], "reauth");
+        let wrong = fixture
+            .act_with(body.clone(), &[("x-shprd-password", "not it".to_string())])
+            .await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    // The right password passes the second factor: the engine answers instead.
+    let right = fixture
+        .act_with(
+            json!({"kind": "task.accept", "task": "T9"}),
+            &[("x-shprd-password", "shprd test password".to_string())],
+        )
+        .await;
+    assert_eq!(right.status, StatusCode::NOT_FOUND, "{:?}", right.body);
+    // With no password set the bearer alone is refused, whatever it sends.
+    shprd_remote::PasswordStore::new(fixture._state.path())
+        .clear()
+        .expect("clears");
+    let none = fixture
+        .act_with(
+            json!({"kind": "task.accept", "task": "T9"}),
+            &[("x-shprd-password", "shprd test password".to_string())],
+        )
+        .await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
+    let fixture = Fixture::new();
+    let store = shprd_remote::PasswordStore::new(fixture._state.path());
+    store.clear().expect("clears");
+    let key_file = shprd_remote::user_key_file(fixture.home.path());
+    let read_key = || {
+        fs::read_to_string(&key_file)
+            .map(|k| k.trim().to_string())
+            .ok()
+    };
+    let state = fixture
+        .act_with_path("/api/password", json!({}), "GET")
+        .await;
+    assert_eq!(state.json()["set"], false);
+    assert_eq!(state.json()["key"], false);
+    // First set needs no current password; the answer never carries it or the key.
+    let set = fixture
+        .act_with_path(
+            "/api/password",
+            json!({"password": "first long passphrase"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{:?}", set.body);
+    assert!(!format!("{:?}", set.body).contains("passphrase"));
+    // The set writes the user key in the person's shprd config, 0600, and Accept takes it.
+    let first_key = read_key().expect("the set writes the user key");
+    assert_eq!(first_key.len(), 64);
+    assert!(
+        !format!("{:?}", set.body).contains(&first_key),
+        "never in an answer"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&key_file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(
+        !fixture.repo.path().join(".config").exists(),
+        "never under the repository"
+    );
+    let state = fixture
+        .act_with_path("/api/password", json!({}), "GET")
+        .await;
+    assert_eq!(state.json()["key"], true);
+    assert!(!format!("{:?}", state.body).contains(&first_key));
+    let accept = json!({"kind": "task.accept", "task": "T9"});
+    let with_first = fixture
+        .act_with(accept.clone(), &[("x-shprd-user-key", first_key.clone())])
+        .await;
+    assert_eq!(
+        with_first.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        with_first.body
+    );
+    // A change without, or with a wrong, current password is refused and changes nothing.
+    for current in [None, Some("wrong one")] {
+        let mut body = json!({"password": "second long passphrase"});
+        if let Some(current) = current {
+            body["current"] = json!(current);
+        }
+        let refused = fixture.act_with_path("/api/password", body, "POST").await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+        assert!(!format!("{:?}", refused.body).contains("passphrase"));
+    }
+    assert_eq!(read_key().as_deref(), Some(first_key.as_str()));
+    assert!(
+        store
+            .verify_blocking("first long passphrase")
+            .expect("verify")
+    );
+    // With the current one it changes, and the key is replaced.
+    let changed = fixture
+        .act_with_path(
+            "/api/password",
+            json!({"password": "second long passphrase", "current": "first long passphrase"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    assert!(
+        store
+            .verify_blocking("second long passphrase")
+            .expect("verify")
+    );
+    let second_key = read_key().expect("a new key");
+    assert_ne!(second_key, first_key);
+    let old_one = fixture
+        .act_with(accept.clone(), &[("x-shprd-user-key", first_key.clone())])
+        .await;
+    assert_eq!(old_one.status, StatusCode::UNAUTHORIZED);
+    let new_one = fixture
+        .act_with(accept.clone(), &[("x-shprd-user-key", second_key.clone())])
+        .await;
+    assert_eq!(new_one.status, StatusCode::NOT_FOUND, "{:?}", new_one.body);
+    // Clearing needs the current one too, and removes the key.
+    let no_clear = fixture
+        .act_with_path("/api/password", json!({"clear": true}), "POST")
+        .await;
+    assert_eq!(no_clear.status, StatusCode::CONFLICT, "{:?}", no_clear.body);
+    let cleared = fixture
+        .act_with_path(
+            "/api/password",
+            json!({"clear": true, "current": "second long passphrase"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert!(!store.is_set().expect("is_set"));
+    assert!(read_key().is_none(), "a clear removes the key");
+    let after_clear = fixture
+        .act_with(accept.clone(), &[("x-shprd-user-key", second_key)])
+        .await;
+    assert_eq!(after_clear.status, StatusCode::UNAUTHORIZED);
+    // Each set, change and clear is told on the board, and no notice carries a password.
+    let notices: Vec<String> = fixture
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            shprd_core::event::EventKind::Escalated {
+                task: None, body, ..
+            } if body.contains("login password") => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    for (notice, what) in notices
+        .iter()
+        .zip(["was set", "was changed", "was cleared"])
+    {
+        assert!(notice.contains(what), "{notice}");
+        assert!(!notice.contains("passphrase"), "{notice}");
+    }
+}
+
+#[tokio::test]
+async fn a_blank_password_is_refused_with_a_400_and_nothing_is_stored() {
+    let fixture = Fixture::new();
+    let store = shprd_remote::PasswordStore::new(fixture._state.path());
+    store.clear().expect("clears");
+    for blank in ["", "   ", "\t\n  \t  \n  "] {
+        let reply = fixture
+            .act_with_path("/api/password", json!({"password": blank}), "POST")
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{blank:?}");
+    }
+    assert!(!store.is_set().expect("is_set"));
+}
+
+#[tokio::test]
+async fn the_user_key_lands_a_task_and_without_it_the_token_never_does() {
+    let fixture = Fixture::new();
+    let key_file = shprd_remote::user_key_file(fixture.home.path());
+    let accept = json!({"kind": "task.accept", "task": "T9"});
+    // No key, or a made-up one: refused as the token alone (S34).
+    for key in ["", "made up"] {
+        let refused = fixture
+            .act_with(accept.clone(), &[("x-shprd-user-key", key.to_string())])
+            .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{key:?}");
+        assert_eq!(refused.json()["code"], "reauth");
+    }
+    // Entering the password once (a password set with the CLI, no key yet): a wrong or
+    // empty one writes nothing and says no more than that.
+    for wrong in ["", "not it"] {
+        let reply = fixture
+            .act_with_path("/api/password/unlock", json!({"password": wrong}), "POST")
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{wrong:?}");
+        assert!(!key_file.exists());
+    }
+    let unlocked = fixture
+        .act_with_path(
+            "/api/password/unlock",
+            json!({"password": "shprd test password"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(unlocked.status, StatusCode::OK, "{:?}", unlocked.body);
+    let key = fs::read_to_string(&key_file)
+        .expect("the key is written")
+        .trim()
+        .to_string();
+    assert!(
+        !format!("{:?}", unlocked.body).contains(&key),
+        "never in an answer"
+    );
+    // Entering it again keeps the same key (the desktop already reads it).
+    fixture
+        .act_with_path(
+            "/api/password/unlock",
+            json!({"password": "shprd test password"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(
+        fs::read_to_string(&key_file).expect("still there").trim(),
+        key
+    );
+    // Accept and Override now pass the second factor with the key alone.
+    for body in [
+        accept.clone(),
+        json!({"kind": "task.override", "task": "T9", "reason": "r"}),
+    ] {
+        let reply = fixture
+            .act_with(body.clone(), &[("x-shprd-user-key", key.clone())])
+            .await;
+        // Past the second factor: the engine answers that T9 is not on the board.
+        assert_ne!(reply.status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(
+            format!("{:?}", reply.body).contains("does not exist")
+                || reply.status == StatusCode::NOT_FOUND,
+            "{body}: {:?}",
+            reply.body
+        );
+    }
+    // With no password set the key stands for nothing.
+    shprd_remote::PasswordStore::new(fixture._state.path())
+        .clear()
+        .expect("clears");
+    let none = fixture.act_with(accept, &[("x-shprd-user-key", key)]).await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 }

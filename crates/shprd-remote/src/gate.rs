@@ -259,6 +259,32 @@ impl Gateway {
         &self.sessions
     }
 
+    /// The desktop's check of the login password (Settings' "enter it once").
+    ///
+    /// It goes through the same per-address limit as a sign-in from loopback, so
+    /// a process holding only the bearer token cannot guess the password at
+    /// speed; a wrong password is [`GateError::Unauthorized`] with no other word.
+    pub async fn check_password(&self, password: &str) -> Result<(), GateError> {
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let ticket = self
+            .limits
+            .login(ip, true)
+            .map_err(|retry| GateError::TooManyRequests {
+                after_ms: retry.after_ms,
+            })?;
+        let matched = !password.is_empty()
+            && self
+                .password
+                .verify(password)
+                .await
+                .map_err(|err| GateError::Failed(err.to_string()))?;
+        if !matched {
+            return Err(GateError::Unauthorized);
+        }
+        self.limits.login_succeeded(ip, ticket);
+        Ok(())
+    }
+
     /// Reports the sign-in limits that mean "someone is guessing" to `storm`.
     ///
     /// The tunnel manager holds the same handle and stops the tunnel when it

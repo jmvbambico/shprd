@@ -275,6 +275,10 @@ impl Shared {
             Some(root) => ServiceFiles::prepare(state_dir)?.with_root(root),
             None => ServiceFiles::prepare(state_dir)?,
         };
+        let files = match &paths.home {
+            Some(home) => files.with_user_key(&shprd_remote::user_key_file(home)),
+            None => files,
+        };
         // The gate is prepared before the record, so a client that finds the
         // record finds a service that can already answer it.
         let gateway = shprd_remote::Gateway::new(state_dir, Arc::new(SystemClock))
@@ -779,6 +783,11 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/ws", get(socket))
         .route("/api/session", get(login::session))
         .route("/api/logout", post(login::logout))
+        .route(
+            "/api/password",
+            get(login::password_state).post(login::password_write),
+        )
+        .route("/api/password/unlock", post(login::password_unlock))
         .route("/api/sessions", get(login::sessions))
         .route("/api/sessions/{id}", delete(login::revoke))
         .route("/api/tunnels", get(tunnels::list))
@@ -1421,9 +1430,11 @@ async fn action(
 
     // The bearer token is readable by any process of the person's user, agents
     // included, so on its own it must not land or override a task as the
-    // person (S34). Accept and override over the
-    // token door also carry the web password (and are refused when none is set), in `X-Shprd-Password`: a second factor the
-    // agents do not hold. Sessions already proved it through the fresh rule.
+    // person (S34). Accept and override over the token door also carry proof the
+    // agents are not handed: the user key the service wrote when the person set
+    // the login password in the desktop's Settings (`X-Shprd-User-Key`), or the
+    // password itself (`X-Shprd-Password`). With no password set both are refused.
+    // Sessions already proved it through the fresh rule.
     if matches!(
         action,
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
@@ -1432,13 +1443,25 @@ async fn action(
         // Fail closed: with no password set there is no second factor, so the
         // bearer alone is refused, and so is an unreadable password file.
         let set = state.remote.password().is_set().unwrap_or(false);
-        let given = headers
-            .get("x-shprd-password")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let header_text = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let key = header_text("x-shprd-user-key");
+        let given = header_text("x-shprd-password");
+        let key_ok = !key.is_empty() && login::user_key(&state).is_some_and(|k| k.matches(&key));
         let ok = set
-            && !given.is_empty()
-            && state.remote.password().verify(given).await.unwrap_or(false);
+            && (key_ok
+                || (!given.is_empty()
+                    && state
+                        .remote
+                        .password()
+                        .verify(&given)
+                        .await
+                        .unwrap_or(false)));
         if !ok {
             return Err(ApiReject::reauth());
         }

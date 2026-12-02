@@ -88,6 +88,26 @@ for o in req.results ?? [] {
 }
 '''
 
+SWIFT_TYPE = r'''
+import Cocoa
+let a = CommandLine.arguments
+guard a.count >= 3, let pid = Int32(a[1]) else { print("usage"); exit(2) }
+// Keystrokes posted to the private window's own process only, so no other app can receive them.
+for ch in a[2] {
+  if ch == "\n" {
+    for down in [true, false] { let e = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: down)!; e.postToPid(pid); usleep(40000) }
+    continue
+  }
+  let u = Array(String(ch).utf16)
+  for down in [true, false] {
+    let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)!
+    e.keyboardSetUnicodeString(stringLength: u.count, unicodeString: u)
+    e.postToPid(pid); usleep(40000)
+  }
+}
+print("typed")
+'''
+
 _tools = {}
 
 
@@ -96,7 +116,7 @@ def tools(folder):
     if _tools:
         return _tools
     os.makedirs(folder, exist_ok=True)
-    for name, src in (("click", SWIFT_CLICK), ("ocr", SWIFT_OCR)):
+    for name, src in (("click", SWIFT_CLICK), ("ocr", SWIFT_OCR), ("type", SWIFT_TYPE)):
         path = f"{folder}/{name}"
         if not os.path.exists(path):
             open(f"{path}.swift", "w").write(src)
@@ -176,4 +196,17 @@ def click_px(pids, px, size, log=print, mode="--topid", waits=6):
                 return False
         time.sleep(2)
     log(f"  click not sent: {last or 'no window on screen for the private Herdr'}")
+    return False
+
+
+def type_text(pids, text, log=print):
+    """Types `text` into the private window (keystrokes posted to its own pid; "\n" is Return)."""
+    for pid in pids:
+        b = subprocess.run([_tools["click"], str(pid), "0", "0", "--bounds"], capture_output=True, text=True).stdout.split()
+        if len(b) < 4:
+            continue
+        r = subprocess.run([_tools["type"], str(pid), text], capture_output=True, text=True)
+        log(f"  typed {len(text)} characters into pid {pid}: {(r.stdout + r.stderr).strip()}")
+        return r.returncode == 0
+    log("  nothing typed: no window on screen")
     return False

@@ -778,7 +778,7 @@ export function openAccept(p) {
     height: 640,
     // `snapshot`: the task as the panel has it, so the dialog draws it at once and
     // refreshes from the service in place instead of starting empty.
-    props: { task: p.task, title: p.title ?? "", ...(p.drop ? { drop: true } : {}), ...(p.snapshot ? { snapshot: p.snapshot } : {}) },
+    props: { task: p.task, title: p.title ?? "", ...(p.drop ? { drop: true } : {}), ...(p.press ? { press: p.press } : {}), ...(p.snapshot ? { snapshot: p.snapshot } : {}) },
   });
 }
 

@@ -36,6 +36,9 @@ export const FILES_SHOWN = 8;
 /** The card's words, in one place so the header, the sections and the tests agree. */
 export const WORDS = {
   title: "Accept",
+  // Accept or Override refused for want of the user key (no login password set yet).
+  locked: "A login password must be set in Settings first to accept or override tasks here.",
+  openSettings: "Open Settings",
   question: (ref) => `Accept ${ref}?`,
   reading: "Reading the task…",
   notYet: "not acceptable right now",

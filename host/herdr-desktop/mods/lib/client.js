@@ -58,6 +58,7 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
+import { needsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
 
 /** The first look at a service gives up after this many ms. */
@@ -228,11 +229,13 @@ export function parseServiceRecord(text) {
     pid: Number.isInteger(record.pid) ? record.pid : 0,
     version: typeof record.version === "string" ? record.version : "",
     root: typeof record.root === "string" ? record.root : "",
+    // Where the service keeps the person's user key (the path only; `userkey.js`).
+    userKey: typeof record.user_key === "string" ? record.user_key : "",
   };
 }
 
 /**
- * Reads and checks `service.json`: `{port, id, pid, version, root}` or null.
+ * Reads and checks `service.json`: `{port, id, pid, version, root, userKey}` or null.
  *
  * `read` is injected so a test can drive it without Herdr (`readTextFile`
  * otherwise).
@@ -992,10 +995,10 @@ export class Client {
    * for that, because a service that went away is exactly a read that never
    * answers.
    */
-  async call(method, path, { body = null, wait = READ_WAIT, strict = false } = {}) {
+  async call(method, path, { body = null, wait = READ_WAIT, strict = false, headers = null } = {}) {
     const write = method !== "GET";
     const url = `${this.base}${this.scoped(path)}`;
-    const init = { method, headers: this.headers(write) };
+    const init = { method, headers: { ...this.headers(write), ...(headers ?? {}) } };
     if (body !== null) init.body = JSON.stringify(body);
     const call = (async () => {
       let answer;
@@ -1111,8 +1114,12 @@ export class Client {
   }
 
   /** `POST /api/action`: one of the person's actions on a task. */
-  action(payload) {
-    return this.call("POST", "/api/action", { body: payload });
+  async action(payload) {
+    // Accept and override are the person's own decision: over this token the service
+    // also wants the user key Settings had it write when the login password was set
+    // (`userkey.js`). It is read fresh and sent in a header, never in the body.
+    const headers = needsUserKey(payload?.kind) ? await userKeyHeader(this.record?.userKey || userKeyFile()) : null;
+    return this.call("POST", "/api/action", { body: payload, headers });
   }
 
   /** `POST /api/action` `need.dismiss`: take one notice or decision card off the board. */

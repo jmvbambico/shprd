@@ -56,7 +56,9 @@ import {
   whereNow,
   words,
 } from "./lib/accept.js";
-import { button as panelButton, openAccept, segmented, statusGlyph } from "./lib/panel.js";
+import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
+import { needsUserKey } from "./lib/userkey.js";
+import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
 import { H, RADIUS, TEXT, ref, tone } from "./lib/tokens.js";
 import { followFeed } from "./lib/feed.js";
@@ -120,6 +122,11 @@ export default class Accept extends View {
     if (this.dropping) this.openDrop(this.dropFrom);
     this.busy = null;
     this.error = null;
+    // Set when Accept or Override was refused for want of the login password: the
+    // footer says, in one line, to set or enter it in Settings, with a button there.
+    this.locked = false;
+    // Opened by a row's or the chat's Accept: the press happens here, once the task is read.
+    this.pressOnOpen = props()?.press === "task.accept" ? "task.accept" : null;
     this.refresh();
     // The board comes from the window's one reader (`lib/feed.js`, D17).
     followFeed(this, cx);
@@ -212,6 +219,12 @@ export default class Accept extends View {
       const changed = await readBoard(this);
       this.state = this.cache.get();
       this.failure = null;
+      // A row's or the chat's Accept opened this popup to press it: once, now the task is read.
+      if (this.pressOnOpen && !this.headCopy && this.selected()) {
+        const action = this.pressOnOpen;
+        this.pressOnOpen = null;
+        void this.verb(action);
+      }
       // A 304 on the head is the board it already draws: no repaint (D19).
       if (this.headCopy && !changed && quiet) return;
       // Only the dialog needs the merge policy and the branch's changes: the head
@@ -301,6 +314,7 @@ export default class Accept extends View {
     if (!task || this.busy) return;
     this.busy = action;
     this.error = null;
+    this.locked = false;
     this.cx.notify();
     // A press while the dialog has no client looks for the service first (D2).
     if (!(this.client || (await ensureClient(this)))) {
@@ -317,8 +331,15 @@ export default class Accept extends View {
     const sent = await press(this, {
       kind: action,
       tasks: [task.id],
-      send: () =>
-        this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra }),
+      send: async () => {
+        try {
+          return await this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra });
+        } catch (err) {
+          // No user key (no login password set here yet, or cleared): say where to set it.
+          if (err?.code === "reauth" && needsUserKey(action)) this.locked = true;
+          throw err;
+        }
+      },
     });
     this.busy = null;
     if (sent.ignored) {
@@ -332,10 +353,14 @@ export default class Accept extends View {
       this.close();
       return;
     }
-    // Refused: the panes are back as they were and one plain line says why.
-    this.error = sent.error;
+    // Refused: the panes are back as they were and one plain line says why. A refusal
+    // for want of the login password is the Settings line instead; the task is not
+    // touched, and the op that recorded the press ends so no other pane shows it.
+    if (this.locked && sent.op) finish(sent.op.id);
+    this.error = this.locked ? null : sent.error;
     this.cx.notify();
   }
+
 
   /** Opens the card on a task, its row saying "Reviewing…" meanwhile. */
   review(task) {
@@ -793,7 +818,7 @@ export default class Accept extends View {
       );
   }
 
-  /** Checks: the gates the hand-in ran, with the state each ended in. */
+  /** Checks: the gates the hand-in ran, by name ("Passed tests", never "Passed true"), with the state each ended in. */
   checksBody(t, colors, task) {
     const checked = checks(task);
     return v_flex()
@@ -811,7 +836,7 @@ export default class Accept extends View {
                 .text_color(row.state === "passed" ? colors.green : row.state === "failed" ? colors.red : t.dim)
                 .child(row.word),
             )
-            .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.foreground).child(row.command))
+            .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.foreground).child(row.name))
             .when(row.detail !== "", (el) => el.child(div().flex_none().text_size(TEXT.id).text_color(t.dim).child(row.detail))),
         ),
         ...(checked.rows.length === 0
@@ -996,6 +1021,7 @@ export default class Accept extends View {
     return v_flex()
       .flex_none()
       .gap(10)
+      .when(this.locked, (el) => el.child(this.lockedLine(t, colors)))
       .child(
         h_flex()
           .h(H.lg)
@@ -1011,6 +1037,24 @@ export default class Accept extends View {
               .child(this.error ?? wired.note ?? ""),
           )
           .children(buttons),
+      );
+  }
+
+  /**
+   * Accept or Override was refused for want of the login password: one plain line,
+   * and a button that opens Settings > Remote at the Login password row. The popup
+   * never asks for the password itself.
+   */
+  lockedLine(t, colors) {
+    return h_flex()
+      .gap(12)
+      .items_center()
+      .child(div().flex_1().min_w(0).text_size(TEXT.label).text_color(colors.red).child(WORDS.locked))
+      .child(
+        panelButton(t, "locked-settings", WORDS.openSettings, {
+          kind: "secondary",
+          onClick: () => openSettings({ page: "remote", focus: "password" }),
+        }),
       );
   }
 

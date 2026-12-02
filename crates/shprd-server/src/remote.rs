@@ -238,3 +238,191 @@ fn with_cookie(mut response: Response, cookie: String) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
+
+/// The user key file for this service's person, when it knows its home.
+pub(crate) fn user_key(state: &AppState) -> Option<shprd_remote::UserKey> {
+    state
+        .home
+        .as_deref()
+        .map(|home| shprd_remote::UserKey::new(shprd_remote::user_key_file(home)))
+}
+
+/// `GET /api/password`: whether a login password is set, and whether the accept
+/// key is in place, for the desktop's Settings. Two bare yes-or-nos; the key
+/// itself is never in an answer.
+pub(crate) async fn password_state(State(state): State<AppState>) -> Response {
+    let set = state.remote.password().is_set().unwrap_or(true);
+    let key = set && user_key(&state).is_some_and(|key| key.exists());
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "set": set, "key": key })),
+    )
+        .into_response()
+}
+
+/// `POST /api/password/unlock`: Settings' "enter it once" when a password is set
+/// but no user key is in place (a key removed by hand, or a password set with
+/// the CLI). Over the token door only.
+///
+/// Body `{password}`. A wrong or missing password is one plain refusal, counted
+/// against the same per-address limit as a sign-in, so a process holding only the
+/// bearer token cannot guess at speed. A right one writes the key if there is none.
+pub(crate) async fn password_unlock(
+    State(state): State<AppState>,
+    Extension(door): Extension<Door>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiReject> {
+    if !matches!(door, Door::Token) {
+        return Err(ApiReject::refused(
+            "the login password is entered in the desktop's Settings, not a browser",
+        ));
+    }
+    let password = body
+        .get("password")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    state
+        .remote
+        .check_password(&password)
+        .await
+        .map_err(reject)?;
+    let key = user_key(&state)
+        .ok_or_else(|| ApiReject::internal("this service does not know the person's home"))?;
+    key.ensure()
+        .map_err(|err| ApiReject::internal(err.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `POST /api/password`: the desktop's Settings sets, changes or clears the web
+/// password, over the token door only.
+///
+/// Body `{password, current?}` sets it; `{clear: true, current}` removes it. With
+/// no password yet, no `current` is needed; with one, `current` must be right, so
+/// a process holding only the bearer token can never replace the second factor
+/// Accept asks for. A session (a browser) is refused. The answer is `{ok}` and
+/// never carries a password or the key; nothing here logs either. A set or a change
+/// writes a new user key, a clear removes it. Changing or clearing ends every
+/// session, as `shprd web password set` does.
+pub(crate) async fn password_write(
+    State(state): State<AppState>,
+    Extension(door): Extension<Door>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiReject> {
+    if !matches!(door, Door::Token) {
+        return Err(ApiReject::refused(
+            "the login password is set in the desktop's Settings, not a browser",
+        ));
+    }
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let store = state.remote.password().clone();
+    let had = store.is_set().unwrap_or(true);
+    if had {
+        let current = text("current");
+        if current.is_empty() || !store.verify(&current).await.unwrap_or(false) {
+            return Err(ApiReject::refused(
+                "the current password is needed to change or clear it, and that one is not right",
+            ));
+        }
+    }
+    let clear = body
+        .get("clear")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let password = text("password");
+    // An empty or blank password is no password: refused before anything is written.
+    if !clear && password.trim().is_empty() {
+        return Err(ApiReject::bad_request("the password cannot be empty"));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        if clear {
+            store.clear()
+        } else {
+            store.set(&password)
+        }
+    })
+    .await
+    .map_err(|err| ApiReject::internal(err.to_string()))?;
+    result.map_err(|err| ApiReject::bad_request(err.to_string()))?;
+    if had && let Err(err) = state.remote.sessions().revoke_all() {
+        return Err(reject(GateError::Failed(err.to_string())));
+    }
+    // The user key stands for the password: a set or a change writes a new one, so
+    // Accept and Override work in the desktop at once; a clear removes it.
+    let key = user_key(&state)
+        .ok_or_else(|| ApiReject::internal("this service does not know the person's home"))?;
+    if clear { key.remove() } else { key.renew() }
+        .map_err(|err| ApiReject::internal(err.to_string()))?;
+    // Every change is told to the person on the board, so a set they did not make is seen.
+    // While no password is set the token door cannot tell the person from an agent, so the
+    // first set is the one this notice matters most for. The notice carries no password.
+    let what = if clear {
+        "cleared"
+    } else if had {
+        "changed"
+    } else {
+        "set"
+    };
+    let body = format!(
+        "The login password was {what} from the desktop (the local token door), at {}",
+        clock_text(std::time::SystemTime::now())
+    );
+    match crate::ledger::commit(
+        &state.repo,
+        &state.actor,
+        shprd_core::event::EventKind::Escalated {
+            task: None,
+            body,
+            default_action: "none".to_string(),
+        },
+    ) {
+        Ok(event) => state.hub.publish(event.seq),
+        Err(err) => tracing::warn!(%err, "could not post the login password notice"),
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `YYYY-MM-DD HH:MM UTC` for `time`, with no calendar crate: civil date from days
+/// since the epoch (Howard Hinnant's algorithm).
+fn clock_text(time: std::time::SystemTime) -> String {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::clock_text;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_notice_time_reads_as_utc() {
+        assert_eq!(clock_text(UNIX_EPOCH), "1970-01-01 00:00 UTC");
+        assert_eq!(
+            clock_text(UNIX_EPOCH + Duration::from_secs(4_102_444_800 + 3_661)),
+            "2100-01-01 01:01 UTC"
+        );
+    }
+}

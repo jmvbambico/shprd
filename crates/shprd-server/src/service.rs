@@ -103,6 +103,12 @@ pub struct ServiceRecord {
     /// record an older service wrote.
     #[serde(default)]
     pub root: String,
+    /// Where the person's user key file is (`<home>/.config/shprd/user.key`), so the
+    /// desktop reads the very file this service writes and checks, whatever home it
+    /// runs with. Only the path: the key itself is never in the record. Empty when the
+    /// service has no home, and in a record an older service wrote.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_key: String,
 }
 
 /// A step the binary runs after an action appended an event.
@@ -141,6 +147,8 @@ pub struct ServiceFiles {
     id: String,
     /// The repository this service serves, written into the record.
     root: String,
+    /// The user key file's path, written into the record (never the key).
+    user_key: String,
     /// The lock this service holds for its state directory, for its whole life.
     ///
     /// Only one service can be found through one `service.json`, so only one is
@@ -180,6 +188,7 @@ impl ServiceFiles {
             token,
             id: random_hex(16)?,
             root: String::new(),
+            user_key: String::new(),
             _lock: lock,
         })
     }
@@ -189,6 +198,13 @@ impl ServiceFiles {
     pub fn with_root(mut self, root: &Path) -> Self {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         self.root = root.display().to_string();
+        self
+    }
+
+    /// Names the user key file, so `service.json` carries its path (never the key).
+    #[must_use]
+    pub fn with_user_key(mut self, path: &Path) -> Self {
+        self.user_key = path.display().to_string();
         self
     }
 
@@ -225,6 +241,7 @@ impl ServiceFiles {
             pid: std::process::id(),
             version: VERSION.to_string(),
             root: self.root.clone(),
+            user_key: self.user_key.clone(),
         };
         let text = serde_json::to_string(&record).map_err(|source| ServerError::Json {
             what: "service.json",
@@ -1015,6 +1032,34 @@ mod tests {
     }
 
     #[test]
+    fn the_record_names_the_user_key_file_but_never_carries_a_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = tempfile::tempdir().expect("home");
+        let path = shprd_remote::user_key_file(home.path());
+        shprd_remote::UserKey::new(&path)
+            .renew()
+            .expect("write a key");
+        let key = shprd_remote::UserKey::new(&path).read().expect("the key");
+        let files = ServiceFiles::prepare(dir.path())
+            .expect("prepare")
+            .with_user_key(&path);
+        let record = files.write_record(4321).expect("write");
+        assert_eq!(record.user_key, path.display().to_string());
+        let text = fs::read_to_string(files.service_json_path()).expect("read");
+        assert!(
+            text.contains("user.key"),
+            "the path is in the record: {text}"
+        );
+        assert!(!text.contains(&key), "the key itself never is");
+        // A service with no home writes no field at all.
+        drop(files);
+        let bare = prepare_once_released(dir.path()).expect("prepare again");
+        bare.write_record(4321).expect("write");
+        let text = fs::read_to_string(bare.service_json_path()).expect("read");
+        assert!(!text.contains("user_key"), "{text}");
+    }
+
+    #[test]
     fn the_record_round_trips_and_is_removed() {
         let dir = tempfile::tempdir().expect("temp dir");
         let files = ServiceFiles::prepare(dir.path()).expect("prepare");
@@ -1086,6 +1131,7 @@ mod tests {
             pid: dead,
             version: VERSION.to_string(),
             root: String::new(),
+            user_key: String::new(),
         };
         let path = dir.path().join("service.json");
         fs::write(
@@ -1121,6 +1167,7 @@ mod tests {
             pid: dead_pid(),
             version: VERSION.to_string(),
             root: String::new(),
+            user_key: String::new(),
         };
         fs::write(
             dir.path().join("service.json"),
@@ -1153,6 +1200,7 @@ mod tests {
             pid: std::process::id(),
             version: VERSION.to_string(),
             root: String::new(),
+            user_key: String::new(),
         };
         fs::write(
             dir.path().join("service.json"),

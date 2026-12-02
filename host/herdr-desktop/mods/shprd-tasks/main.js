@@ -47,6 +47,7 @@ import {
   integrationUrl,
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
+import { needsUserKey } from "./lib/userkey.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
@@ -468,6 +469,14 @@ export default class Tasks extends View {
    * status the engine's own pass would give it.
    */
   async verb(task, action, act = null) {
+    // Accept and Override are the person's decision and go through the Accept popup,
+    // which shows what is being accepted (a protected path too): an Accept is pressed
+    // there at once and goes straight through with the user key, or the popup shows
+    // the one line that says to set the login password in Settings.
+    if (needsUserKey(action)) {
+      openAccept({ task: task.id, title: task.title, snapshot: task, ...(action === "task.accept" ? { press: "task.accept" } : {}) });
+      return;
+    }
     // A press while the pane has no client looks for the service first (D2).
     if (!(this.client || (await ensureClient(this)))) {
       this.actionError = downNotice();

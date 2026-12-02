@@ -29,6 +29,7 @@ pub mod limits;
 pub mod password;
 pub mod session;
 pub mod tunnel;
+pub mod user_key;
 
 mod error;
 mod fsutil;
@@ -40,3 +41,4 @@ pub use hosts::AllowedHosts;
 pub use limits::{RateLimiter, Retry, StormSignal};
 pub use password::{MIN_LENGTH, PasswordStore};
 pub use session::{Revoked, SessionRecord, Sessions, UaClass};
+pub use user_key::{UserKey, key_file as user_key_file};

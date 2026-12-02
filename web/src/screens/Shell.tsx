@@ -61,8 +61,13 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
     setDropFirst(true);
     setAccepting(id);
   };
-  // Counts up each time the password was entered again, so a refused verb is sent again.
-  const [reauthTick, setReauthTick] = useState(0);
+  // The Accept card asks for the password itself, in its footer; the app's own
+  // prompt is for every other refused action.
+  useEffect(() => {
+    if (reauth && accepting !== null) {
+      onReauthClose();
+    }
+  }, [reauth, accepting, onReauthClose]);
 
   // Escape closes the password prompt, and only it: the dialog under it keeps its
   // pending verb instead of closing with it.
@@ -222,7 +227,6 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
           taskId={accepting}
           startDropping={dropFirst}
           device={layout}
-          reauthTick={reauthTick}
           onClose={() => setAccepting(null)}
         />
       ) : null}
@@ -243,7 +247,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
         />
       ) : null}
 
-      {reauth ? (
+      {reauth && accepting === null ? (
         <div className="overlay" role="dialog" aria-modal="true" aria-label="Enter your password again">
           <button type="button" className="overlay-cancel" onClick={onReauthClose}>
             Cancel
@@ -253,7 +257,6 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             reauth
             onSignedIn={() => {
               onReauthClose();
-              setReauthTick((n) => n + 1);
             }}
           />
         </div>

@@ -97,7 +97,12 @@ test("service.json is accepted only with a usable port and an id", async () => {
   const good = '{"port": 7788, "id": "abc", "pid": 12, "version": "0.1.0"}';
   assert.deepEqual(
     await readServiceRecord("/f", async () => good),
-    { port: 7788, id: "abc", pid: 12, version: "0.1.0", root: "" },
+    { port: 7788, id: "abc", pid: 12, version: "0.1.0", root: "", userKey: "" },
+  );
+  // A service names where it keeps the user key (the path, never the key).
+  assert.equal(
+    (await readServiceRecord("/f", async () => '{"port": 7788, "id": "abc", "user_key": "/h/.config/shprd/user.key"}')).userKey,
+    "/h/.config/shprd/user.key",
   );
 
   const read = (text) => async () => text;
@@ -865,4 +870,38 @@ test("a prefixed task id (SHP-12) reads as it is, and an attempt label keeps its
   assert.equal(ref("SHP-12"), "SHP-12");
   assert.equal(ref("JMN-3"), "JMN-3");
   assert.equal(ref("SHP-12·a2"), "SHP-12·a2");
+});
+
+test("the login password rows ask for what each change needs, and the user key is read from the person's shprd config", async () => {
+  const { passwordRequest, passwordWord } = await import("../mods/lib/settings.js");
+  const { userKeyFile, readUserKey, userKeyHeader, needsUserKey } = await import("../mods/lib/userkey.js");
+  assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a", again: "a" }).body, { password: "a" });
+  assert.match(passwordRequest({ set: false, mode: "set", next: "  ", again: "  " }).error, /new password/);
+  assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "b" }).error, /not the same/);
+  assert.match(passwordRequest({ set: true, mode: "set", next: "a", again: "a" }).error, /current/);
+  assert.deepEqual(passwordRequest({ set: true, mode: "set", current: "c", next: "a", again: "a" }).body, { password: "a", current: "c" });
+  assert.match(passwordRequest({ set: true, mode: "clear" }).error, /current/);
+  assert.deepEqual(passwordRequest({ set: true, mode: "clear", current: "c" }).body, { clear: true, current: "c" });
+  assert.deepEqual(passwordRequest({ set: true, mode: "unlock", current: "c" }), { path: "/api/password/unlock", body: { password: "c" } });
+  assert.match(passwordRequest({ set: true, mode: "unlock" }).error, /login password/);
+  assert.match(passwordRequest({ set: false, mode: "unlock", current: "c" }).error, /Set a password/);
+  assert.equal(passwordWord({ data: { set: false } }), "Not set");
+  assert.equal(passwordWord({ data: { set: true, key: true } }), "Set");
+  assert.equal(passwordWord({ data: { set: true, key: false } }), "Set · enter it once here");
+  assert.equal(passwordWord(null), null);
+  // The key: <home>/.config/shprd/user.key, read fresh, trimmed, sent only for Accept and Override.
+  herdr.setHome("/private/tmp/shprd-test-2099-home");
+  assert.equal(userKeyFile(), "/private/tmp/shprd-test-2099-home/.config/shprd/user.key");
+  assert.equal(await readUserKey(), null, "no file, no key");
+  assert.equal(await userKeyHeader(), null);
+  herdr.putFile(userKeyFile(), "  \n");
+  assert.equal(await readUserKey(), null, "an empty file is no key");
+  herdr.putFile(userKeyFile(), "abc123\n");
+  assert.deepEqual(await userKeyHeader(), { "x-shprd-user-key": "abc123" });
+  herdr.putFile(userKeyFile(), () => {
+    throw new Error("denied");
+  });
+  assert.equal(await readUserKey(), null, "an unreadable file is no key");
+  assert.ok(needsUserKey("task.accept") && needsUserKey("task.override"));
+  assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
 });

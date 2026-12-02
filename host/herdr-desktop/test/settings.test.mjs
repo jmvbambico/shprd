@@ -1155,7 +1155,7 @@ test("the remote page's words: a masked link, ages, devices and the tunnel", () 
   assert.equal(tunnelView(status).needsPassword, false);
   const pub = tunnelView(status, "ngrok");
   assert.equal(pub.needsPassword, true);
-  assert.match(pub.note, /shprd web password set/);
+  assert.match(pub.note, /Login password/);
   assert.equal(pub.why, "cloudflared exited");
   assert.equal(pub.word, "Off");
   const up = tunnelView({ ...status, on: true, link: "https://x.example/y", provider: "ngrok" });
