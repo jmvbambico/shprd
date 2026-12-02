@@ -48,7 +48,7 @@ import {
   window,
 } from "herdr";
 
-import { attach, isMiss, readBoard, reason, singleFlight } from "./lib/client.js";
+import { adoptCache, attach, isMiss, readBoard, reason, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { followFeed } from "./lib/feed.js";
 import {
   MENU,
@@ -131,6 +131,10 @@ export default class Tabs extends View {
     // The pill a left press went down on: a drag to another pill is a `tab.move`,
     // a release on the same one is a `tab.select`.
     this.pressed = null;
+    // One board per repository, as every board pane keeps (ND19): a switch of space
+    // draws the shown repository's board at once, and the bar reads it from the
+    // reader's entry for that repository, not for the one just left.
+    adoptCache(this);
     this.refresh();
     // The board comes from the window's one reader (`lib/feed.js`, D17), and the settings
     // are read again only when the change file moved (a settings write touches it), not
@@ -143,6 +147,7 @@ export default class Tabs extends View {
     });
     // Keeping the coordinator's tab selected may select a tab and write shared state:
     // that is a beat's work, never `render`'s (D19).
+    watchSwitch(this, cx);
     cx.timer.every(KEEP_MS, () => this.keepCoordinator(this.space()));
     cx.timer.every(LOOK_MS, () => this.look());
     // The keys' way in (`layout:shprd` in keys.json): Ctrl+Shift+N comes here as
@@ -458,6 +463,7 @@ export default class Tabs extends View {
   }
 
   render() {
+    syncRepo(this);
     const t = theme();
     const colors = tone(t);
     const space = this.space();
