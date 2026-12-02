@@ -1068,7 +1068,7 @@ impl Host for FakeMux {
         }
         let timing_out = self
             .timeout_launches
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |left| left.checked_sub(1),
