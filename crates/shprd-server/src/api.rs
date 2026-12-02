@@ -904,8 +904,11 @@ fn board_key(state: &AppState) -> Option<BoardKey> {
     Some((log, settings_api::files_key(state)))
 }
 
-/// How many boards this process has built, for the cache's tests.
-static BOARD_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    /// How many boards this thread has built, for the cache's tests.
+    static BOARD_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The board from the cache, built when a stamp it depends on has moved.
 async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
@@ -950,7 +953,8 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     let titles_state = state.clone();
     snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
     let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
-    BOARD_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    BOARD_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let board = Arc::new(Board {
         version: content_version(&body).into(),
         body: Bytes::from(body),
@@ -1776,7 +1780,6 @@ mod board_cache_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     use shprd_core::event::{Actor, EventKind};
     use shprd_core::log::{EventLog, SystemClock};
@@ -1810,11 +1813,11 @@ mod board_cache_tests {
     async fn a_hit_reuses_the_built_board_and_a_settings_change_rebuilds_it() {
         let (app, _repo, _state, home) = app();
         let first = cached_board(&app.state).await.unwrap();
-        let builds = BOARD_BUILDS.load(Ordering::Relaxed);
+        let builds = BOARD_BUILDS.with(std::cell::Cell::get);
         let again = cached_board(&app.state).await.unwrap();
         // The same board, version and body: nothing was built for the hit.
         assert!(Arc::ptr_eq(&first, &again));
-        assert_eq!(BOARD_BUILDS.load(Ordering::Relaxed), builds);
+        assert_eq!(BOARD_BUILDS.with(std::cell::Cell::get), builds);
 
         // A rename in the person's settings file is seen without a log write.
         let file = shprd_core::settings::user_file(home.path());
@@ -1822,6 +1825,7 @@ mod board_cache_tests {
         std::fs::write(&file, "version = 1\n\n[roles.worker]\ntitle = \"Dev\"\n").unwrap();
         let renamed = cached_board(&app.state).await.unwrap();
         assert!(!Arc::ptr_eq(&first, &renamed));
+        assert_eq!(BOARD_BUILDS.with(std::cell::Cell::get), builds + 1);
         assert_ne!(renamed.version, first.version);
         let body: serde_json::Value = serde_json::from_slice(&renamed.body).unwrap();
         assert_eq!(body["role_titles"]["worker"], "Dev");

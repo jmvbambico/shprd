@@ -348,6 +348,28 @@ async fn the_board_answers_a_conditional_read_with_not_modified() {
 }
 
 #[tokio::test]
+async fn a_rebuilt_board_that_did_not_change_keeps_its_version() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.add_task("T9").await.status, StatusCode::OK);
+    let first = fixture
+        .send(Call::get("/api/state").with_token(&fixture.token))
+        .await;
+    let tag = first.etag.clone().expect("the board carries a version");
+    // Past the cache's lifetime the board is built again; nothing moved, so the
+    // version is the same and the caller still gets no body.
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let again = fixture
+        .send(
+            Call::get("/api/state")
+                .with_token(&fixture.token)
+                .with_if_none_match(&tag),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(again.etag.as_deref(), Some(tag.as_str()));
+}
+
+#[tokio::test]
 async fn an_action_write_needs_the_custom_header() {
     let fixture = Fixture::new();
     let reply = fixture
