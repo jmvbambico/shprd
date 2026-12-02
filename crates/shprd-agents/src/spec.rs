@@ -242,6 +242,28 @@ pub struct DetectSpec {
     /// probe may use `{model}` when the answer depends on the model. It must
     /// never print a credential: the output is not shown.
     pub signin_args: Option<Vec<String>>,
+    /// How the sign-in probe's answer is read: its exit code alone, or what it
+    /// prints. A probe that exits 0 with no credentials (`opencode auth list`)
+    /// or that says why it failed in JSON (`pi auth check --json`) is read from
+    /// its output, so a crash or a missing provider is not "signed in".
+    #[serde(default)]
+    pub signin_output: SigninOutput,
+}
+
+/// How a sign-in probe's answer is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigninOutput {
+    /// Exit 0 is signed in, any other exit is signed out.
+    #[default]
+    ExitCode,
+    /// `pi auth check --json` (1.4.0): one JSON object whose `status` is
+    /// `ready`, `not_ready` or `invalid`.
+    PiJson,
+    /// `opencode auth list` and `kilo auth list`: a box that ends in
+    /// `N credentials`, and an `Environment` box that ends in
+    /// `N environment variable(s)`. Both exit 0, credentials or not.
+    ProviderList,
 }
 
 /// Argument templates for starting the CLI and injecting session settings.

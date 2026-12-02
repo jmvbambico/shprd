@@ -35,6 +35,10 @@ signin_hint = "opencode auth login"
 # `opencode providers` (`auth` is an alias) lists the credentials a person has;
 # the list command is what 1.18.35 answers, and it prints no secret.
 signin_args = ["auth", "list"]
+# `auth list` exits 0 with no credentials too, so the counts it prints decide:
+# "N credentials" and "N environment variable(s)" (checked live on a private
+# home, 2026-12-02).
+signin_output = "provider_list"
 
 [launch]
 interactive = ["opencode"]

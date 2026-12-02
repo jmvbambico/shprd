@@ -173,35 +173,58 @@ fn is_word(text: &str) -> bool {
 impl Families {
     /// The family of `model`, which is a model id with no program in front.
     ///
-    /// The id is split on `/`: its last segment is the model's own name, and its
-    /// first segment is often a provider, so both are tried, last first. A match
-    /// is a case-insensitive prefix, which is why `claude-opus-5-5` reads as
-    /// anthropic and `gpt-5-codex` as openai. [`None`] means the table knows the
-    /// model no better than chance.
+    /// The id is split on `/` and every segment is tried, last first: the last
+    /// is the model's own name, and the ones before it are providers and
+    /// routers (`anthropic/<alias>`, `openrouter/anthropic/...`), any of which
+    /// may be the only one naming the vendor. Inside a segment each
+    /// `.`-separated word is tried too, so a Bedrock id such as
+    /// `us.anthropic.claude-...` reads as anthropic. A match is a
+    /// case-insensitive prefix of a word, which is why `claude-opus-5-5` reads
+    /// as anthropic and `gpt-5-codex` as openai. [`None`] means the table knows
+    /// the model no better than chance.
     pub fn family_of(&self, model: &str) -> Option<&str> {
-        let segments: Vec<&str> = model
+        model
             .split('/')
             .map(str::trim)
             .filter(|segment| !segment.is_empty())
-            .collect();
-        let last = segments.last()?;
-        let first = segments.first()?;
-        self.match_segment(last)
-            .or_else(|| self.match_segment(first))
+            .rev()
+            .find_map(|segment| self.match_segment(segment))
     }
 
-    /// The first family one of whose prefixes `segment` starts with.
+    /// The first family one of whose prefixes a word of `segment` starts with:
+    /// the whole segment first, then its `.`-separated words, last first.
     fn match_segment(&self, segment: &str) -> Option<&str> {
         let lowered = segment.to_ascii_lowercase();
-        self.families
-            .iter()
-            .find(|family| {
-                family
-                    .prefixes
+        std::iter::once(lowered.as_str())
+            .chain(lowered.split('.').rev().filter(|word| !word.is_empty()))
+            .find_map(|word| {
+                self.families
                     .iter()
-                    .any(|prefix| lowered.starts_with(prefix.as_str()))
+                    .find(|family| {
+                        family
+                            .prefixes
+                            .iter()
+                            .any(|prefix| word.starts_with(prefix.as_str()))
+                    })
+                    .map(|family| family.name.as_str())
             })
-            .map(|family| family.name.as_str())
+    }
+
+    /// The vendor family `model` belongs to when it is not `program`'s own.
+    ///
+    /// A single-vendor program (`claude`, `codex`) runs only its own vendor's
+    /// models, so a model the table places in another family is one it cannot
+    /// run: `claude/deepseek/deepseek-v4.1-flash` is the hand-off that kept the
+    /// previous program's model. [`None`] when the program runs anyone's models,
+    /// when the model is its own vendor's, or when the table does not know the
+    /// model (an alias such as `opus` is the program's to resolve).
+    pub fn foreign_model(&self, spec: &HarnessSpec, model: &str) -> Option<String> {
+        if spec.multi_model {
+            return None;
+        }
+        let own = vendor_name(spec.vendor);
+        let family = self.family_of(model)?;
+        (family != own).then(|| family.to_owned())
     }
 }
 
@@ -225,27 +248,19 @@ pub fn agent_vendor(
 ) -> Option<String> {
     let spec = agent.spec(specs)?;
     if !spec.multi_model {
+        // A model of another vendor's is one this program will not run, so
+        // the program's vendor says nothing about what would answer.
+        if let Some(model) = agent.model.as_deref()
+            && families.foreign_model(spec, model).is_some()
+        {
+            return None;
+        }
         return Some(vendor_name(spec.vendor).to_owned());
     }
     let model = agent.model.as_deref()?;
-    families
-        .family_of(model_body(model, spec.models.provider_qualified))
-        .map(str::to_owned)
-}
-
-/// The part of `model` that names the model itself.
-///
-/// A provider-qualified harness writes `<provider>/<model>`, so the first
-/// segment is the provider and not the model's name. The rest may still hold
-/// slashes, which [`Families::family_of`] handles.
-fn model_body(model: &str, provider_qualified: bool) -> &str {
-    if !provider_qualified {
-        return model;
-    }
-    match model.split_once('/') {
-        Some((_, rest)) => rest,
-        None => model,
-    }
+    // Every segment is read, the provider too: `pi/anthropic/<alias>` names
+    // its vendor only in the provider. The model's own name is tried first.
+    families.family_of(model).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -325,6 +340,18 @@ mod tests {
             ("pi/openrouter/anthropic/claude-opus-5-5", Some("anthropic")),
             ("pi/Claude Code/claude-sonnet-4", Some("anthropic")),
             ("opencode/deepseek-v4.1-flash-free", Some("deepseek")),
+            // The provider names the vendor when the model's alias does not
+            // (A41), and a Bedrock id names it in a `.`-separated word.
+            ("pi/anthropic/sonnet-latest", Some("anthropic")),
+            (
+                "pi/amazon-bedrock/us.anthropic.claude-sonnet-4-v1:0",
+                Some("anthropic"),
+            ),
+            // A single-vendor CLI handed another vendor's model will not run
+            // it, so its vendor proves nothing (A31).
+            ("claude/deepseek/deepseek-v4.1-flash", None),
+            ("codex/claude-opus-5-5", None),
+            ("claude/opus", Some("anthropic")),
             // A router names no family at all.
             ("kilo/kilo-auto/free", None),
             // No model named, so no family to name.
@@ -363,8 +390,13 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| panic!("claude must have a spec")),
         ];
+        // Read as a single-vendor program, a model of another family is one
+        // it would not run, so the vendor is unknown; an alias the table does
+        // not know reads as the program's own vendor.
+        assert_eq!(agent_vendor(&deepseek, &as_single, &families), None);
+        let alias = parse("pi/Command Code/house-alias", &specs);
         assert_eq!(
-            agent_vendor(&deepseek, &as_single, &families).as_deref(),
+            agent_vendor(&alias, &as_single, &families).as_deref(),
             Some("pi")
         );
         let unknown = AgentRef {
@@ -395,6 +427,9 @@ mod tests {
             ("MiniMax-M2", Some("minimax")),
             ("codestral-2501", Some("mistral")),
             ("meta/llama-4-70b", Some("meta")),
+            ("us.anthropic.claude-sonnet-4-v1:0", Some("anthropic")),
+            ("amazon-bedrock/us.anthropic.claude-sonnet-4", Some("anthropic")),
+            ("anthropic/sonnet-latest", Some("anthropic")),
             // A router names no family, and neither does a free tier.
             ("kilo-auto/free", None),
             ("free", None),
@@ -500,5 +535,31 @@ prefixes = []
             Err(FamilyError::ReadFile { path: named, .. }) => assert_eq!(named, path),
             other => panic!("a missing file must be a read error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_single_vendor_program_refuses_another_vendors_model() {
+        let specs = harness_specs();
+        let families = shipped();
+        let spec = |id: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.id == id)
+                .unwrap_or_else(|| panic!("{id} must have a spec"))
+        };
+        assert_eq!(
+            families
+                .foreign_model(spec("claude"), "Command Code/deepseek/deepseek-v4.1-flash")
+                .as_deref(),
+            Some("deepseek")
+        );
+        assert_eq!(families.foreign_model(spec("claude"), "opus"), None);
+        assert_eq!(families.foreign_model(spec("claude"), "claude-opus-5-5"), None);
+        assert_eq!(
+            families.foreign_model(spec("codex"), "sonnet-4").as_deref(),
+            None,
+            "an alias the table does not know is the program's to resolve"
+        );
+        assert_eq!(families.foreign_model(spec("pi"), "anthropic/claude-x"), None);
     }
 }

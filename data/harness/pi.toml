@@ -16,7 +16,7 @@ multi_model = true
 verified_version = "1.4.0"
 # Whole phrases only, and always a fallback: the screen is read when the record
 # and the retry signal say nothing, and only from the bottom lines of a stopped
-# agent's pane. Bare "quota" and "429" are not patterns, because a file, a diff
+# agent's pane. Bare "quota", "429" and "rate limit" are not patterns, because a file, a diff
 # or a tool output the agent is reading must never dry its program.
 # "429 Too Many Requests" is HTTP status text and the snake_case names are API
 # error types; the plain English lines are conservative guesses at the CLI's
@@ -37,6 +37,10 @@ signin_hint = "run `pi` and sign in to a provider, then `pi auth check --provide
 # `pi auth check` takes `--model`, `--json` and `--no-refresh` (1.4.0) and exits
 # 0 only when the provider behind that model has credentials.
 signin_args = ["auth", "check", "--model", "{model}", "--no-refresh", "--json"]
+# Read from the JSON, not the exit code: `status` is `ready`, `not_ready` or
+# `invalid` (1.4.0's `checkProviderAuth`), and `invalid` is pi's own state, not
+# the account's.
+signin_output = "pi_json"
 
 [launch]
 # pi cannot ask for approval, so there is no auto-approve flag.

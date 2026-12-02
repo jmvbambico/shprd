@@ -32,6 +32,10 @@ binary = "kilo"
 version_args = ["--version"]
 signin_hint = "kilo auth login"
 signin_args = ["auth", "list"]
+# `auth list` exits 0 with no credentials too, so the counts it prints decide:
+# "N credentials" and "N environment variable(s)" (checked live on a private
+# home, 2026-12-02).
+signin_output = "provider_list"
 
 [launch]
 interactive = ["kilo"]
