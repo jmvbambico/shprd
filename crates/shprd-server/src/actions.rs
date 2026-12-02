@@ -595,8 +595,11 @@ pub(crate) fn answer_ask(
         // gap between the claim and this commit. The answer is then recorded
         // exactly as given, so it is not undone (that would delete a file a
         // waiting caller reads) and not refused: only what it confirms, if
-        // anything, is still to write.
-        Err(_) if answer_is_logged(ctx.repo, task, ask, answer) => {
+        // anything, is still to write. Only that refusal is taken this way: any
+        // other failure, or a logged answer in other words, is still refused.
+        Err(CommitError::Refused(shprd_core::rules::RuleError::AskAlreadyAnswered { .. }))
+            if answer_is_logged(ctx.repo, task, ask, answer) =>
+        {
             if rest.is_empty() {
                 Vec::new()
             } else {
