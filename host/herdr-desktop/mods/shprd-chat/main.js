@@ -401,6 +401,9 @@ export default class Chat extends View {
    */
   async bounded(cx) {
     const start = Date.now();
+    // The clock `revalidate` looks at moves when a read starts, whoever started it
+    // (the timer, a token, a paint), and again when it ends (D18).
+    this.loadedAt = start;
     // Each read has a generation; a read given up on is stale and changes nothing
     // if it ever finishes (a newer read owns the state by then).
     this.gen = (this.gen ?? 0) + 1;
@@ -1264,7 +1267,9 @@ export default class Chat extends View {
    * floor keeps a repaint from becoming a poll.
    */
   revalidate() {
-    if (this.loading || Date.now() - this.loadedAt < FLOOR_MS) return;
+    // A read in flight, whoever started it, is the catch-up: a paint during the
+    // timer's read used to queue a second one after it (D18).
+    if (this.loading || this.__flight || Date.now() - this.loadedAt < FLOOR_MS) return;
     this.loading = true;
     this.refresh().finally(() => {
       this.loading = false;
