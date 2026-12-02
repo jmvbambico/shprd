@@ -465,3 +465,28 @@ test("the tab bar's paint sweeps no tab and puts back no panel: its own beat doe
   bar.look();
   assert.deepEqual(calls, ["syncPanel"], "the beat's look does");
 });
+
+test("the tab bar follows a switch of space: it draws the shown repository's board and keys its feed on it (ND19)", async () => {
+  const { default: Tabs } = await import("../mods/shprd-tabs/main.js");
+  const { feedBeat } = await import("../mods/lib/feed.js");
+  herdr.reset();
+  const space = (id, folder, active) => ({ id, active, folder, tabs: [{ id: `${id}t`, name: "zsh", active: true, panes: 1 }] });
+  herdr.setSpaces([space("a", "/repo/a", true), space("b", "/repo/b", false)]);
+  const bar = new Tabs();
+  const ctx = context();
+  bar.init({}, ctx.cx);
+  const boardA = { version: "a1", tasks: [{ id: "A1", status: "needs_you" }] };
+  const boardB = { version: "b1", tasks: [{ id: "B1", status: "working" }] };
+  bar.cache.set("/repo/a", boardA);
+  bar.cache.set("/repo/b", boardB);
+  bar.render();
+  assert.equal(bar.state, boardA, "A is shown");
+  herdr.setSpaces([space("a", "/repo/a", false), space("b", "/repo/b", true)]);
+  bar.refresh = () => {};
+  for (const timer of ctx.every) timer.fn(ctx.cx);
+  assert.equal(bar.state, boardB, "one beat after the switch the bar draws B, not A's board for up to 30 s");
+  const seen = [];
+  feedBeat(bar, ctx.cx, { get: () => ({ sid: "s", boards: { "/repo/b": { v: "b2" } } }), now: 1_000, sweep: false });
+  assert.equal(bar.feedSeen.split("|")[1], "/repo/b", "the feed token is read for B");
+  void seen;
+});
