@@ -201,9 +201,10 @@ impl HerdrMux {
     /// Pretend the probe saw this server (tests only).
     #[cfg(test)]
     pub(crate) fn set_detected_for_test(&self, probe: crate::Probe) {
+        let at = std::time::Instant::now();
         match self.probed.lock() {
-            Ok(mut slot) => *slot = Some(probe),
-            Err(poisoned) => *poisoned.into_inner() = Some(probe),
+            Ok(mut slot) => *slot = Some((probe, at)),
+            Err(poisoned) => *poisoned.into_inner() = Some((probe, at)),
         }
     }
 

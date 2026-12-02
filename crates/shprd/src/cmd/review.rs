@@ -1599,6 +1599,8 @@ fn open_reviewer(
         &text,
         brief_path,
     )?;
+    deliver::check_brief_file(reviewer.spec.launch.system_prompt_args.as_deref(), brief_path)
+        .map_err(|why| CliError::other(anyhow!("cannot start the reviewer: {why}")))?;
     let pairs = env_pairs(launch_env(
         &env.spawn.base_env,
         EnvRole::Reviewer,
@@ -2154,7 +2156,7 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
         .saturating_sub(shprd_watch::screen::VERDICT_LINES)..]
         .iter()
         .copied()
-        .filter(|line| !line.starts_with("$ ") && !line.starts_with("> "))
+        .filter(|line| !shprd_watch::screen::is_echo(line))
         .collect();
     let text = tail.join("\n");
     let phrase = shprd_agents::exhausted::exhausted_pane(patterns, &text)?;
@@ -2176,6 +2178,30 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
         reason: format!("{state}: {phrase}"),
         reset_at_ms: reset_at_ms.or(Some(now_ms + cooldown)),
     })
+}
+
+/// Whether a second signal agrees with a spent pane: the reviewer's own record
+/// ends on an allowance, rate-limit or sign-in error, or its quota probe says
+/// the account is spent.
+fn corroborates(
+    record: Option<shprd_watch::records::ErrorKind>,
+    quota: Option<shprd_agents::quota::QuotaState>,
+) -> bool {
+    use shprd_watch::records::ErrorKind;
+    matches!(
+        record,
+        Some(ErrorKind::Quota | ErrorKind::RateLimit | ErrorKind::Auth)
+    ) || quota == Some(shprd_agents::quota::QuotaState::Dry)
+}
+
+/// The quota probe's word on `program`, for a program that has one.
+fn quota_state(program: &str, home: &Path, now_ms: u64) -> Option<shprd_agents::quota::QuotaState> {
+    if !matches!(program, "claude" | "codex" | "kilo") {
+        return None;
+    }
+    let mut ctx = shprd_agents::quota::ProbeContext::new(home.to_path_buf());
+    ctx.now_ms = now_ms;
+    Some(shprd_agents::quota::probe(program, &ctx).state)
 }
 
 /// How long a reviewer's record must sit untouched before its last message is
@@ -2380,7 +2406,22 @@ fn switch_exhausted_in(
             .map(|program| program.spec.dry_patterns.clone())
             .unwrap_or_default();
         let working = agent_state == shprd_mux::AgentState::Working;
-        let Some(spent) = spent_pane(&patterns, &screen, working, now_ms) else {
+        // The pane's words are one signal; a reviewer that ends its turn with
+        // "the change adds a rate limit" is not out of anything. Its program is
+        // only stopped and remembered as dry when its own record or its quota
+        // probe says so too (A50).
+        let spent = spent_pane(&patterns, &screen, working, now_ms).filter(|_| {
+            let program = shprd_watch::fallback::program_of(&reviewer);
+            let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+            let home = &env.spawn.transcript_roots.home;
+            let record = shprd_watch::records::locate::cut(program, home, &packet)
+                .map(|cut| cut.kind);
+            // The record answers first; the probe (a network call) only when
+            // the record says nothing.
+            corroborates(record, None)
+                || corroborates(record, quota_state(program, home, now_ms))
+        });
+        let Some(spent) = spent else {
             // A reviewer that stopped without a verdict is not hung: it is
             // finished, and a card says so at once.
             if matches!(
@@ -5008,6 +5049,23 @@ project_dirs = []
             err.contains(NO_REVIEWER_LEFT) && err.contains("codex is out of quota until Dec 18"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_spent_pane_needs_a_second_signal() {
+        use shprd_agents::quota::QuotaState;
+        use shprd_watch::records::ErrorKind;
+        // A reviewer that wrote "rate limit" in its last turn: nothing agrees.
+        assert!(!corroborates(None, None));
+        assert!(!corroborates(Some(ErrorKind::Overloaded), Some(QuotaState::Ok)));
+        assert!(!corroborates(None, Some(QuotaState::Unknown)));
+        // Its own record, or its quota probe, says it is spent.
+        assert!(corroborates(Some(ErrorKind::Quota), None));
+        assert!(corroborates(Some(ErrorKind::RateLimit), None));
+        assert!(corroborates(Some(ErrorKind::Auth), None));
+        assert!(corroborates(None, Some(QuotaState::Dry)));
+        // A pane that only talks about rate limits is not a phrase at all.
+        assert!(spent_pane(&[], "Summary: the change adds a rate limit to the API", false, 0).is_none());
     }
 
     #[test]

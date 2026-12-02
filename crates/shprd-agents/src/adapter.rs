@@ -902,6 +902,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used)]
     fn a_model_the_program_cannot_run_is_refused_at_the_choice() {
         let families = shipped().families().expect("the family table loads");
         // A hand-off from pi that kept pi's model (A31).

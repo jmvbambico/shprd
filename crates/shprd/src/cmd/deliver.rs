@@ -290,13 +290,19 @@ fn await_ready(
             return Ok(Ready::Blocked(prompt.name.clone()));
         }
         if own_word {
-            if host_is_up(mux, pane) {
+            // The program's own status says a TUI is up, not that it reads
+            // input: pi reports `idle` while it is still drawing, and a kickoff
+            // typed then is lost (A44). So a program that names a ready line
+            // needs the line as well as the status; one that names none has
+            // only the status to go on.
+            let line = screen_ready(mux, pane, readiness.lines);
+            if host_is_up(mux, pane) && (!named || line.is_some()) {
                 return Ok(Ready::Ready(ReadyBy::HostStatus));
             }
             // A program that reports itself and does not, on a host that can
             // hear it, is still given the chance its screen offers: a build that
             // stops reporting must not lose its brief.
-            if let Some(ready) = screen_ready(mux, pane, readiness.lines) {
+            if let Some(ready) = line {
                 return Ok(Ready::Ready(ready));
             }
         } else if named {
@@ -315,10 +321,15 @@ fn await_ready(
             // something, so a program whose prompt wording changed still gets
             // its brief rather than costing the run its agent. Anything else is
             // a lost brief, reported with why.
-            let painted = mux
-                .read(pane, READY_LINES)
-                .map(|screen| !screen.trim().is_empty())
-                .unwrap_or(false);
+            let screen = mux.read(pane, READY_LINES).unwrap_or_default();
+            let painted = !screen.trim().is_empty();
+            // A menu at the bottom of the pane is a dialog whose wording no
+            // pattern knew (a reworded folder-trust prompt, a start-up question
+            // of a program that names none): typing the brief and Enter there
+            // would pick its highlighted answer, which may be "No, exit" (A52).
+            if painted && looks_like_menu(&screen) {
+                return Ok(Ready::Blocked(String::from(UNKNOWN_MENU)));
+            }
             if named && painted && host_reports && host_is_up(mux, pane) {
                 return Ok(Ready::Ready(ReadyBy::HostStatus));
             }
@@ -326,6 +337,51 @@ fn await_ready(
         }
         std::thread::sleep(READY_POLL.min(wait - waited));
     }
+}
+
+/// The prompt name a delivery reports for a menu no pattern named.
+pub const UNKNOWN_MENU: &str = "start-up menu";
+
+/// How many lines at the bottom of a pane the menu check reads.
+const MENU_LINES: usize = 15;
+
+/// Whether the bottom of a screen is a menu waiting for a choice: at least two
+/// numbered options (`1. Yes`, `2) No`), one of them highlighted with the `❯`
+/// or `>` marker the agent CLIs draw a selection with.
+///
+/// It is the shape of a dialog, not its words, so a prompt whose wording
+/// changed in a newer build is still recognised.
+pub fn looks_like_menu(screen: &str) -> bool {
+    let lines: Vec<&str> = screen
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(MENU_LINES)..];
+    let mut options = 0;
+    let mut highlighted = false;
+    for line in tail {
+        let trimmed = line
+            .trim_start()
+            .trim_start_matches(['│', '┃', '|'])
+            .trim_start();
+        let (marked, rest) = match trimmed
+            .strip_prefix('\u{276f}')
+            .or_else(|| trimmed.strip_prefix('>'))
+        {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, trimmed),
+        };
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let numbered = digits > 0
+            && rest[digits..].starts_with(['.', ')'])
+            && rest[digits + 1..].starts_with(' ')
+            && !rest[digits + 1..].trim().is_empty();
+        if numbered {
+            options += 1;
+            highlighted |= marked;
+        }
+    }
+    options >= 2 && highlighted
 }
 
 /// Whether the host reports an agent in `pane` at all: any state but
@@ -352,8 +408,55 @@ fn screen_ready(mux: &dyn Host, pane: &PaneId, lines: &[String]) -> Option<Ready
     let screen = mux.read(pane, READY_LINES).ok()?.to_lowercase();
     lines
         .iter()
-        .any(|line| screen.contains(&line.to_lowercase()))
+        .any(|line| shows_line(&screen, &line.to_lowercase()))
         .then_some(ReadyBy::ReadyLine)
+}
+
+/// Whether `screen` shows `line` starting at a word boundary: pi's `0.0%/`
+/// is a substring of `10.0%/`, which is a session already in use, not one that
+/// just started (A44).
+fn shows_line(screen: &str, line: &str) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(offset) = screen[from..].find(line) {
+        let at = from + offset;
+        let before = screen[..at].chars().next_back();
+        if !before.is_some_and(|c| c.is_alphanumeric() || c == '.') {
+            return true;
+        }
+        from = at + line.len();
+    }
+    false
+}
+
+/// Refuses a launch whose brief travels as a file that is not there.
+///
+/// pi's `--append-system-prompt` reads the value as a file when it names one
+/// and appends it as *text* otherwise, so a missing or relative path starts
+/// the program with a path for a brief and the delivery still looks done
+/// (A44). Checked after the brief is written and before the program starts.
+pub fn check_brief_file(template: Option<&[String]>, path: &std::path::Path) -> Result<(), String> {
+    let Some(template) = template else {
+        return Ok(());
+    };
+    if !template.iter().any(|arg| arg.contains("{prompt_file}")) {
+        return Ok(());
+    }
+    if !path.is_absolute() {
+        return Err(format!(
+            "the brief {} is not an absolute path, so the program would read the path as its brief",
+            path.display()
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!(
+            "the brief {} is missing, so the program would read the path as its brief",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The reason a wait that never saw a ready program gives the human.
@@ -1122,5 +1225,81 @@ mod tests {
             prompts(&mux).is_empty(),
             "nothing may be typed over a prompt"
         );
+    }
+
+    #[test]
+    fn a_program_that_reports_itself_still_waits_for_its_ready_line() {
+        // A44: pi says `idle` while it is still drawing; the kickoff waits for
+        // its footer, and `10.0%/` (a session in use) is not `0.0%/`.
+        let (mux, pane) = fixture();
+        mux.set_state(&pane, AgentState::Idle);
+        mux.set_screen(&pane, "pi\n10.0%/1.0M (auto)   (Command Code) deepseek");
+        mux.set_screen_after(&pane, 3, "pi\n0.0%/1.0M (auto)   (Command Code) deepseek");
+        let lines = vec!["0.0%/".to_string()];
+        let readiness = Readiness {
+            lines: &lines,
+            prompts: &[],
+            own_status: true,
+        };
+        let delivery = deliver_brief(&mux, &pane, "go", &readiness, Duration::from_secs(10));
+        assert!(matches!(delivery, Delivery::Delivered { .. }), "{delivery:?}");
+        let reads_before_write = mux
+            .calls()
+            .into_iter()
+            .take_while(|call| !matches!(call, shprd_mux::fake::Call::Write(..)))
+            .filter(|call| matches!(call, shprd_mux::fake::Call::Read(..)))
+            .count();
+        assert!(reads_before_write >= 3, "typed before the line showed");
+        assert!(!shows_line("x 10.0%/1m", "0.0%/"));
+        assert!(shows_line("x 0.0%/1m", "0.0%/"));
+        assert!(shows_line("0.0%/1m", "0.0%/"));
+    }
+
+    #[test]
+    fn a_menu_no_pattern_knew_is_never_typed_over() {
+        // A52: a reworded folder-trust dialog, after the wait ran out on a
+        // host that reports the agent.
+        let (mux, pane) = fixture();
+        mux.set_state(&pane, AgentState::Idle);
+        mux.set_screen(
+            &pane,
+            "Do you trust the files in this folder?\n \u{276f} 1. No, exit\n   2. Yes, proceed\n",
+        );
+        let lines = vec!["? for shortcuts".to_string()];
+        let readiness = Readiness {
+            lines: &lines,
+            prompts: &[],
+            own_status: false,
+        };
+        let delivery = deliver_brief(&mux, &pane, "the brief", &readiness, Duration::ZERO);
+        assert_eq!(
+            delivery,
+            Delivery::Blocked {
+                prompt: UNKNOWN_MENU.to_string()
+            }
+        );
+        assert!(prompts(&mux).is_empty());
+        assert!(looks_like_menu("│ > 1. Yes\n│   2. No"));
+        assert!(!looks_like_menu("1. first step\n2. second step\ndone"));
+        assert!(!looks_like_menu("> 1. only one option"));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_brief_file_that_is_not_there_is_refused() {
+        let template = vec!["--append-system-prompt".to_string(), "{prompt_file}".to_string()];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let brief = dir.path().join("T1-a1.md");
+        assert!(check_brief_file(Some(&template), &brief).is_err(), "missing");
+        std::fs::write(&brief, "the brief").expect("write");
+        assert!(check_brief_file(Some(&template), &brief).is_ok());
+        assert!(
+            check_brief_file(Some(&template), std::path::Path::new("T1-a1.md")).is_err(),
+            "relative"
+        );
+        // A program that takes the brief typed, or as text, has no file to check.
+        assert!(check_brief_file(None, std::path::Path::new("nope")).is_ok());
+        let text = vec!["--system-prompt".to_string(), "{prompt}".to_string()];
+        assert!(check_brief_file(Some(&text), std::path::Path::new("nope")).is_ok());
     }
 }

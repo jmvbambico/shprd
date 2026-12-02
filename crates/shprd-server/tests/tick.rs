@@ -1787,8 +1787,11 @@ impl FallbackSource for ScriptedFallback {
         self.installed.clone()
     }
 
-    fn signed_in(&self) -> BTreeSet<String> {
-        self.signed_in.clone()
+    fn sign_ins(&self, _lines: &[String]) -> shprd_watch::fallback::SignIns {
+        shprd_watch::fallback::SignIns {
+            signed_in: self.signed_in.clone(),
+            unverified: BTreeSet::new(),
+        }
     }
 
     fn nudge(&self, task: &str, agent: &str, text: &str) -> Result<String, String> {
@@ -1840,6 +1843,7 @@ fn cut_facts(kind: ErrorKind, tries: u32, age_ms: u64, role: Role) -> AgentFacts
         task: String::from("A"),
         attempt: 1,
         agent: String::from("claude"),
+        model: None,
         role,
         working: false,
         cut: Some(Cut {

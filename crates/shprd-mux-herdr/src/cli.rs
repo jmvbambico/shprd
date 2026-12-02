@@ -271,6 +271,23 @@ impl Answer {
     }
 }
 
+impl Answer {
+    /// Interpret the answer of a verb that prints *text* (`pane read`): the
+    /// text is the screen, and a screen may hold JSON with an `error` key of its
+    /// own (a log, an API response the agent printed). So a zero exit is a
+    /// success whatever stdout says; only stderr, or a failed exit, can carry
+    /// herdr's own error (A16).
+    pub(crate) fn text_status(&self) -> std::result::Result<(), Failure> {
+        if self.ok {
+            return match parse_object(&self.stderr) {
+                Some(Err(failure)) => Err(failure),
+                _ => Ok(()),
+            };
+        }
+        self.object().map(|_| ())
+    }
+}
+
 /// Parse one JSON error object out of `text`, ignoring surrounding noise.
 fn parse_object(text: &str) -> Option<std::result::Result<Value, Failure>> {
     let start = text.find('{')?;
@@ -440,8 +457,8 @@ impl HerdrMux {
         let answer = self
             .answer(args)
             .map_err(|failure| failure.into_mux_error(context))?;
-        match answer.object() {
-            Ok(_) => Ok(answer.stdout),
+        match answer.text_status() {
+            Ok(()) => Ok(answer.stdout),
             Err(failure) => Err(failure.into_mux_error(context)),
         }
     }
@@ -460,8 +477,8 @@ impl HerdrMux {
         let answer = self
             .answer(args)
             .map_err(|failure| failure.into_mux_error(context))?;
-        match answer.object() {
-            Ok(_) => Ok(answer.stdout),
+        match answer.text_status() {
+            Ok(()) => Ok(answer.stdout),
             Err(failure) if failure.is_not_found() => Err(MuxError::not_found(what, id)),
             Err(failure) => Err(failure.into_mux_error(context)),
         }
@@ -493,6 +510,25 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_screen_that_prints_an_error_object_is_still_a_screen() {
+        // A16: `pane read` of an agent that printed an API error as JSON.
+        let answer = super::Answer {
+            stdout: String::from("$ curl api\n{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}\n"),
+            stderr: String::new(),
+            ok: true,
+        };
+        assert!(answer.text_status().is_ok());
+        // herdr's own error on stderr, or a failed exit, is still an error.
+        let failed = super::Answer {
+            stdout: String::new(),
+            stderr: String::from("{\"error\":{\"code\":\"pane_not_found\",\"message\":\"gone\"}}"),
+            ok: false,
+        };
+        assert!(failed.text_status().is_err_and(|failure| failure.is_not_found()));
+    }
+
 
     #[test]
     fn a_busy_spawn_is_retried_until_it_succeeds() {
