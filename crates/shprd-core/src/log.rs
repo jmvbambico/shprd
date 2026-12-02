@@ -1349,7 +1349,11 @@ mod tests {
             let snapshot = load(&path);
             let full = read_all(&log);
             assert_eq!(
-                snapshot.events().iter().map(|e| (**e).clone()).collect::<Vec<_>>(),
+                snapshot
+                    .events()
+                    .iter()
+                    .map(|e| (**e).clone())
+                    .collect::<Vec<_>>(),
                 full.events
             );
             let expected = match RunState::fold(&full.events) {

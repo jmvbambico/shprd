@@ -309,7 +309,10 @@ pub fn collect(child: &mut Child, deadline: Instant, strict: bool) -> io::Result
 }
 
 fn timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for the child's output")
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for the child's output",
+    )
 }
 
 #[cfg(test)]
