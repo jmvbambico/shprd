@@ -296,7 +296,7 @@ pub struct Outcome {
 /// review packet folder spent, so that folder is archived and deleted.
 pub fn plan(
     state: &RunState,
-    events: &[Event],
+    events: &[impl std::borrow::Borrow<Event>],
     layout: &Layout,
     now_ms: u64,
     archive_days: u32,
@@ -1051,7 +1051,7 @@ fn cleanup_due(state: &RunState, task: &TaskId) -> bool {
 /// The record carries the seq of its own `Created` event, so a resource that
 /// was removed and created again is aged from the re-creation rather than from
 /// the first time it existed.
-fn created_at(events: &[Event], seq: u64) -> Option<u64> {
+fn created_at(events: &[impl std::borrow::Borrow<Event>], seq: u64) -> Option<u64> {
     shprd_core::event::by_seq(events, seq).map(|event| event.at_ms)
 }
 
@@ -1136,7 +1136,7 @@ mod tests {
                 created_seq: 1,
             },
         );
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let removed = actions
             .iter()
             .filter(|a| matches!(a, Action::RemoveWorktree { path: p, .. } if *p == path))
@@ -1155,7 +1155,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert_eq!(actions.len(), 1, "{actions:?}");
         match &actions[0] {
             Action::ArchiveReviewPackets { run, dir: planned } => {
@@ -1176,7 +1176,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(false, true);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert!(actions.is_empty(), "{actions:?}");
         assert!(
             dir.join("T1-a1/findings.json").is_file(),
@@ -1189,7 +1189,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(false, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert!(actions.is_empty(), "{actions:?}");
         let outcomes = execute(&layout.root, &layout, &actions);
         assert!(outcomes.is_empty(), "{outcomes:?}");
@@ -1204,7 +1204,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let outcomes = execute(&layout.root, &layout, &actions);
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
         let kinds = match &outcomes[0].result {
@@ -1249,7 +1249,7 @@ mod tests {
             panic!("write {}: {err}", blocker.display());
         }
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let outcomes = execute(&layout.root, &layout, &actions);
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
         assert!(outcomes[0].result.is_err(), "{outcomes:?}");
@@ -1268,7 +1268,7 @@ mod tests {
         // is recorded, because a cleanup the log cannot show cannot be audited.
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert_eq!(actions.len(), 1, "{actions:?}");
         let outcomes = execute(&layout.root, &layout, &actions);
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
@@ -1305,7 +1305,7 @@ mod tests {
         let (_home, layout, _dir) = home_with_packets();
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let first = execute(&layout.root, &layout, &actions);
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(

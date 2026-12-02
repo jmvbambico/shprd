@@ -127,7 +127,7 @@ pub enum AppendError {
 /// nothing in the state ([`RunState::apply`] checks before it mutates).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
-    events: Arc<Vec<Event>>,
+    events: Arc<Vec<Arc<Event>>>,
     state: Arc<RunState>,
     skipped: Vec<(u64, RuleError)>,
     truncated_tail: bool,
@@ -135,7 +135,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Every event, in log order; an event's `seq` is its index plus one.
-    pub fn events(&self) -> &Arc<Vec<Event>> {
+    pub fn events(&self) -> &Arc<Vec<Arc<Event>>> {
         &self.events
     }
 
@@ -743,7 +743,7 @@ fn catch_up(cached: &mut Cached, file: &File, path: &Path) -> Result<Snapshot, L
                 state.last_seq = event.seq;
                 snapshot.skipped.push((event.seq, refused));
             }
-            events.push(event);
+            events.push(Arc::new(event));
         }
     }
     cached.snapshot.truncated_tail = truncated_tail;
@@ -1348,7 +1348,10 @@ mod tests {
             append(&mut log, kind);
             let snapshot = load(&path);
             let full = read_all(&log);
-            assert_eq!(**snapshot.events(), full.events);
+            assert_eq!(
+                snapshot.events().iter().map(|e| (**e).clone()).collect::<Vec<_>>(),
+                full.events
+            );
             let expected = match RunState::fold(&full.events) {
                 Ok(state) => state,
                 Err(err) => panic!("fold: {err}"),
@@ -1416,6 +1419,27 @@ mod tests {
             EventLog::load(log.path()),
             Err(LogError::Corrupt { .. })
         ));
+    }
+
+    /// NC15: a new event while an older snapshot is alive must not copy the
+    /// events already held; they are shared, only the pointers are copied.
+    #[test]
+    fn an_append_shares_the_events_an_older_snapshot_holds() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, finished());
+        let older = load(log.path());
+        append(&mut log, status("T1", 1));
+        let newer = load(log.path());
+        assert_eq!(older.events().len(), 2);
+        assert_eq!(newer.events().len(), 3);
+        for index in 0..2 {
+            assert!(
+                std::sync::Arc::ptr_eq(&older.events()[index], &newer.events()[index]),
+                "event {index} was deep-copied"
+            );
+        }
     }
 
     #[test]

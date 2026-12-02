@@ -182,7 +182,10 @@ impl Ctx {
             .state()
             .map_err(|err| CliError::other(anyhow!(err).context("folding the event log")))?;
         warn_skipped(state);
-        Ok((RunState::clone(state), snapshot.events().clone()))
+        // A command runs once and exits, so it takes its own copy of the events
+        // (it already copies the state); the service shares them instead.
+        let events = snapshot.events().iter().map(|e| (**e).clone()).collect();
+        Ok((RunState::clone(state), std::sync::Arc::new(events)))
     }
 
     /// Checks `kind` against the current state, and appends nothing.

@@ -305,7 +305,7 @@ pub struct StuckReview {
 /// again`) starts the clock over.
 pub fn stuck_reviews(
     state: &RunState,
-    events: &[Event],
+    events: &[impl std::borrow::Borrow<Event>],
     now_ms: u64,
     after_ms: u64,
 ) -> Vec<StuckReview> {
