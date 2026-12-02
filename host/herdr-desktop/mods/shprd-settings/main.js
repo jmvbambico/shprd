@@ -118,7 +118,7 @@ const GUTTER_W = 22;
 const X_SLOT = 24;
 /** Narrow-window layout: the page list's width and its floor, the page's floor, and the least a row's words get before the control wraps under them. */
 const NAV_W = 190;
-const NAV_MIN_W = 52;
+const NAV_MIN_W = 56;
 const PAGE_MIN_W = 280;
 const TEXT_MIN_W = 160;
 const LINE_W = GUTTER_W + BTN_W + X_SLOT;
@@ -1415,7 +1415,7 @@ export default class Settings extends View {
             ),
         )
         .child(icon(page.icon, 14, on ? t.foreground : t.muted))
-        .child(div().flex_1().min_w(0).truncate().child(page.title));
+        .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().child(page.title));
       return base;
     };
     // A narrow window (Settings as a tab in a half-width pane) squeezes the page
@@ -1435,6 +1435,8 @@ export default class Settings extends View {
           .px(10)
           .pt(6)
           .pb(12)
+          .overflow_hidden()
+          .whitespace_nowrap()
           .text_size(TEXT.title)
           .font_semibold()
           .text_color(t.foreground)
@@ -1821,12 +1823,13 @@ export default class Settings extends View {
       .child(
         h_flex()
           .w_full()
+          .flex_wrap()
           .gap(12)
           .items_center()
           .child(
             v_flex()
               .flex_1()
-              .min_w(0)
+              .min_w(TEXT_MIN_W)
               .gap(3)
               .child(
                 h_flex()
