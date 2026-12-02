@@ -58,6 +58,7 @@ import {
 } from "./lib/accept.js";
 import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
 import { forget, needsPassword, remember } from "./lib/grant.js";
+import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
 import { H, RADIUS, TEXT, ref, tone } from "./lib/tokens.js";
 import { followChanges } from "./lib/watch.js";
@@ -348,6 +349,8 @@ export default class Accept extends View {
     }
     // Refused: the panes are back as they were and one plain line says why. A refusal
     // that wants the login password is the password step instead, not an error line.
+    // The refusal is not shown in any pane (it would name a password): the op that recorded it ends.
+    if (this.pw != null && sent.op) finish(sent.op.id);
     this.error = this.pw != null ? null : sent.error;
     this.cx.notify();
   }

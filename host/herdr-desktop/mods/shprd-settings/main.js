@@ -214,6 +214,13 @@ export default class Settings extends View {
     this.tunnelRead = null;
     this.passwordRead = null;
     this.passwordSaid = null;
+    // The Login password row's masked boxes are made here: a state cannot be made while drawing.
+    this.pwBoxes = new Map();
+    for (const [name, hint] of [["current", "Current password"], ["next", "New password"], ["again", "Type it again"]]) {
+      const state = InputState.new({ value: "", placeholder: hint });
+      state.set_masked?.(true);
+      this.pwBoxes.set(name, state);
+    }
     this.sessionRead = null;
     /** The provider picked for a start, and whether the link is showing. */
     this.provider = null;
@@ -880,23 +887,16 @@ export default class Settings extends View {
     this.cx.notify();
   }
 
-  /** One masked box of the Login password row, made on first use. The password is typed only in these. */
-  pwBox(name, placeholder) {
-    this.pwBoxes ??= new Map();
-    let state = this.pwBoxes.get(name);
-    if (!state) {
-      state = InputState.new({ value: "", placeholder });
-      state.set_masked?.(true);
-      this.pwBoxes.set(name, state);
-    }
-    return state;
+  /** One masked box of the Login password row (made in the constructor). The password is typed only in these. */
+  pwBox(name) {
+    return this.pwBoxes.get(name);
   }
 
   /** Sets, changes or clears the login password; the service's own sentence is shown if it refuses. */
   async passwordCall(mode) {
     if (!this.client || this.remoteBusy !== null) return;
     const set = this.passwordRead?.data?.set === true;
-    const value = (name) => this.pwBox(name, "").value?.() ?? "";
+    const value = (name) => this.pwBox(name).value?.() ?? "";
     const asked = passwordRequest({ set, mode, current: value("current"), next: value("next"), again: value("again") });
     this.refusal = null;
     this.passwordSaid = null;
@@ -909,7 +909,7 @@ export default class Settings extends View {
     this.cx.notify();
     try {
       await this.client.call("POST", "/api/password", { body: asked.body });
-      for (const name of ["current", "next", "again"]) this.pwBox(name, "").set_value?.("");
+      for (const name of ["current", "next", "again"]) this.pwBox(name).set_value?.("");
       this.passwordSaid = mode === "clear" ? "Password cleared" : "Password saved";
     } catch (err) {
       this.refusal = refused("password", err);
@@ -2110,7 +2110,7 @@ export default class Settings extends View {
         .gap(3)
         .child(div().text_size(TEXT.label).text_color(t.dim).child(label))
         .child(
-          Input.new(this.pwBox(name, label))
+          Input.new(this.pwBox(name))
             .w_full()
             .h(28)
             .px(8)

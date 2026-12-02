@@ -190,10 +190,17 @@ impl Fixture {
         if method == "GET" {
             request = request.header("x-none", "1");
         }
-        let request = request.body(Body::from(body.to_string())).expect("the request");
+        let request = request
+            .body(Body::from(body.to_string()))
+            .expect("the request");
         let response = self.app.router().oneshot(request).await.expect("an answer");
         let status = response.status();
-        let bytes = response.into_body().collect().await.expect("the body reads").to_bytes();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body reads")
+            .to_bytes();
         Reply {
             status,
             body: serde_json::from_slice(&bytes).ok(),
@@ -1740,7 +1747,6 @@ async fn a_hyphenated_id_survives_spawn_and_land() {
     assert!(approved, "the landing names SHP-12");
 }
 
-
 #[tokio::test]
 async fn accept_and_override_over_the_token_still_need_the_web_password() {
     let fixture = Fixture::new();
@@ -1782,11 +1788,17 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
     let fixture = Fixture::new();
     let store = shprd_remote::PasswordStore::new(fixture._state.path());
     store.clear().expect("clears");
-    let state = fixture.act_with_path("/api/password", json!({}), "GET").await;
+    let state = fixture
+        .act_with_path("/api/password", json!({}), "GET")
+        .await;
     assert_eq!(state.json()["set"], false);
     // First set needs no current password; the answer never carries it.
     let set = fixture
-        .act_with_path("/api/password", json!({"password": "first long passphrase"}), "POST")
+        .act_with_path(
+            "/api/password",
+            json!({"password": "first long passphrase"}),
+            "POST",
+        )
         .await;
     assert_eq!(set.status, StatusCode::OK, "{:?}", set.body);
     assert!(!format!("{:?}", set.body).contains("passphrase"));
@@ -1801,7 +1813,11 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         assert_ne!(refused.status, StatusCode::OK);
         assert!(!format!("{:?}", refused.body).contains("passphrase"));
     }
-    assert!(store.verify_blocking("first long passphrase").expect("verify"));
+    assert!(
+        store
+            .verify_blocking("first long passphrase")
+            .expect("verify")
+    );
     // With the current one it changes; clearing needs it too.
     let changed = fixture
         .act_with_path(
@@ -1811,7 +1827,11 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
         )
         .await;
     assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
-    assert!(store.verify_blocking("second long passphrase").expect("verify"));
+    assert!(
+        store
+            .verify_blocking("second long passphrase")
+            .expect("verify")
+    );
     let no_clear = fixture
         .act_with_path("/api/password", json!({"clear": true}), "POST")
         .await;
