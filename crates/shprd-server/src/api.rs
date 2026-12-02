@@ -2086,26 +2086,21 @@ mod board_cache_tests {
     }
 
     #[test]
-    fn a_write_to_a_log_that_does_not_fold_is_a_read_error_not_a_refusal() {
+    fn a_write_to_a_log_with_a_refused_event_still_lands() {
         let (_app, repo, _state, _home) = app();
         let path = repo.path().join(".shprd").join("events.jsonl");
         let first = std::fs::read_to_string(&path).unwrap();
         let second = first.replacen("\"seq\":1", "\"seq\":2", 1);
         std::fs::write(&path, format!("{first}{second}")).unwrap();
-        let err = crate::ledger::commit(
+        // The second start is refused at replay and skipped; later writes work.
+        let event = crate::ledger::commit(
             repo.path(),
             &Actor::Human,
             EventKind::RunFinished {
                 abandoned: Vec::new(),
             },
         )
-        .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                crate::ledger::CommitError::Read(crate::ledger::ReadError::Fold(_))
-            ),
-            "{err:?}"
-        );
+        .unwrap();
+        assert_eq!(event.seq, 3);
     }
 }

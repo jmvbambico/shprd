@@ -291,7 +291,7 @@ fn get_json<T: serde::de::DeserializeOwned>(
 /// client's age; the same version answering something unreadable is a bug.
 fn older_client(err: &serde_json::Error, service_version: Option<&str>) -> String {
     match service_version {
-        Some(version) if version == env!("CARGO_PKG_VERSION") => {
+        Some(env!("CARGO_PKG_VERSION")) => {
             format!("the service answered something this client could not read ({err})")
         }
         _ => format!("this client is older than the service; update shprd ({err})"),
@@ -300,6 +300,8 @@ fn older_client(err: &serde_json::Error, service_version: Option<&str>) -> Strin
 
 #[cfg(test)]
 mod version_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::older_client;
 
     #[test]
