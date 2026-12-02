@@ -60,6 +60,16 @@ export const REVIEW_MS = 60_000;
  */
 export const STALE_MS = 10_000;
 /**
+ * The verbs whose POST answers only once the spawn is done (worktree, program started, prompt
+ * shown, brief taken: up to a minute, ND1). Their write waits [`SPAWN_WRITE_MS`] and their op is
+ * pending that long before it is stale.
+ */
+export const SPAWN_KINDS = new Set(["task.start", "task.retry", "task.review_again", "task.resend_brief"]);
+/** How long a spawn verb's write may take before its outcome is called unknown, ms. */
+export const SPAWN_WRITE_MS = 70_000;
+/** How long a spawn verb's op stays pending, ms: past the write's own wait. */
+export const SPAWN_PENDING_MS = 80_000;
+/**
  * How much newer than an Accept's confirm a pass must be before the board's "still
  * Ready" counts as that pass's answer: a pass that began before the approval was
  * recorded and ended just after it never saw it, ms.
@@ -179,7 +189,8 @@ export function read(get = shared) {
 function lifeOf(op) {
   if (op.phase === "failed") return FAILED_MS;
   if (op.phase === "confirmed") return op.kind === "task.accept" ? ACCEPT_MS : CONFIRMED_MS;
-  return op.kind === "review" ? REVIEW_MS : PENDING_MS;
+  if (op.kind === "review") return REVIEW_MS;
+  return SPAWN_KINDS.has(op.kind) ? SPAWN_PENDING_MS : PENDING_MS;
 }
 
 /** Whether an op still counts at `now`. */
@@ -302,6 +313,11 @@ export function finish(id, io = {}) {
   update((ops) => (ops.some((op) => op.id === id) ? ops.filter((op) => op.id !== id) : null), io.put ?? setShared, io.get ?? shared);
 }
 
+/** How long `op` may stay pending before any pane calls it unanswered, ms. */
+function staleAfter(op) {
+  return SPAWN_KINDS.has(op.kind) ? SPAWN_WRITE_MS + 2_000 : STALE_MS;
+}
+
 /**
  * Marks failed every op still pending past [`STALE_MS`] (a Review excepted: it has
  * no answer to wait for). The pane that pressed it answers it, but that pane may
@@ -311,7 +327,7 @@ export function finish(id, io = {}) {
  */
 export function sweep(now = Date.now(), io = {}) {
   const get = io.get ?? shared;
-  const stale = (op) => op.phase === "pending" && op.kind !== "review" && now - (op.at ?? 0) >= STALE_MS && alive(op, now);
+  const stale = (op) => op.phase === "pending" && op.kind !== "review" && now - (op.at ?? 0) >= staleAfter(op) && alive(op, now);
   if (!read(get).ops.some(stale)) return 0;
   let count = 0;
   update(

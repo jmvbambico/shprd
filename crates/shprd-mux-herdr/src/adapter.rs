@@ -188,8 +188,13 @@ impl Host for HerdrMux {
     /// call a waiting loop makes anyway.
     fn exit_of(&self, pane: &PaneId) -> Result<Option<shprd_mux::Outcome>> {
         match self.process_group_of(pane) {
-            Ok(_) => Ok(None),
-            Err(error) if error.is_gone() => Err(error),
+            // The pane is still there; whether the program in it ended shows in
+            // its agent state (S4: a worker dead at launch used to read as
+            // running here, so it was recorded as a worker).
+            Ok(_) => Ok(match self.state_of(pane) {
+                Ok(shprd_mux::AgentState::Done) => Some(shprd_mux::Outcome::exited(None)),
+                _ => None,
+            }),
             Err(error) => Err(error),
         }
     }
