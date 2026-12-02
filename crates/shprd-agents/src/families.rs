@@ -237,7 +237,8 @@ impl Families {
         }
         let own = vendor_name(spec.vendor);
         let family = self.family_of(model)?;
-        (family != own).then(|| family.to_owned())
+        (family != own && !spec.gateway_families.iter().any(|name| name == family))
+            .then(|| family.to_owned())
     }
 }
 
@@ -267,6 +268,14 @@ pub fn agent_vendor(
             && families.foreign_model(spec, model).is_some()
         {
             return None;
+        }
+        // A gateway family the spec declares is what answers, so a review of
+        // `claude/glm-5` counts as zhipu's, not anthropic's.
+        if let Some(model) = agent.model.as_deref()
+            && let Some(family) = families.family_of(model)
+            && spec.gateway_families.iter().any(|name| name == family)
+        {
+            return Some(family.to_owned());
         }
         return Some(vendor_name(spec.vendor).to_owned());
     }
@@ -355,6 +364,28 @@ mod tests {
         assert_eq!(
             families.family_of("openai-compatible/qwen3-coder"),
             Some("alibaba")
+        );
+    }
+
+    /// NA23: a harness may declare the families a gateway lets it run.
+    #[test]
+    fn a_harness_may_declare_a_gateway_family() {
+        let families = shipped();
+        let mut specs = harness_specs();
+        let agent = AgentRef::parse("claude/glm-5", &specs).unwrap();
+        // Shipped: refused, no vendor.
+        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap();
+        assert!(families.foreign_model(claude, "glm-5").is_some());
+        assert_eq!(agent_vendor(&agent, &specs, &families), None);
+        // Declared: run, and counted as the gateway family's.
+        let claude = specs.iter_mut().find(|spec| spec.id == "claude").unwrap();
+        claude.gateway_families = vec!["zhipu".to_owned()];
+        let claude = specs.iter().find(|spec| spec.id == "claude").unwrap();
+        assert!(families.foreign_model(claude, "glm-5").is_none());
+        assert!(families.foreign_model(claude, "deepseek-v4").is_some());
+        assert_eq!(
+            agent_vendor(&agent, &specs, &families).as_deref(),
+            Some("zhipu")
         );
     }
 
