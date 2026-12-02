@@ -33,7 +33,7 @@ use crate::ctx::{CliError, resolve_home, resolve_state_home};
 pub fn run(cmd: &WebCommand, home: Option<&Path>, json: bool) -> Result<(), CliError> {
     let dir = state_dir(home)?;
     match cmd {
-        WebCommand::Password { cmd } => password(cmd, &dir, json),
+        WebCommand::Password { cmd } => password(cmd, &dir, &resolve_home(home)?, json),
         WebCommand::Token { cmd } => token(cmd, &dir, json),
         WebCommand::Sessions(args) => sessions(args, &dir, json),
         WebCommand::Up(args) => super::web_tunnel::up(args, &dir, json),
@@ -50,8 +50,13 @@ fn state_dir(home: Option<&Path>) -> Result<PathBuf, CliError> {
 }
 
 /// `shprd web password set|clear`.
-fn password(cmd: &PasswordCommand, dir: &Path, json: bool) -> Result<(), CliError> {
+///
+/// The person's user key (`<home>/.config/shprd/user.key`) follows the password,
+/// as it does when the desktop's Settings changes it: a set writes a new one, a
+/// clear removes it, so a key from before never outlives its password.
+fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Result<(), CliError> {
     let store = PasswordStore::new(dir);
+    let user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home));
     match cmd {
         PasswordCommand::Set => {
             let first = ask_hidden("New password: ")?;
@@ -64,6 +69,7 @@ fn password(cmd: &PasswordCommand, dir: &Path, json: bool) -> Result<(), CliErro
             PasswordStore::check_rules(&first, shprd_remote::password::hostname().as_deref())
                 .map_err(|refusal| CliError::Invalid(anyhow!(refusal)))?;
             store.set(&first).map_err(failed)?;
+            user_key.renew().map_err(failed)?;
             // Every session trusted the old password. A change that left them
             // alive would keep a stolen cookie working, which is the one thing a
             // password change is for.
@@ -80,6 +86,7 @@ fn password(cmd: &PasswordCommand, dir: &Path, json: bool) -> Result<(), CliErro
         }
         PasswordCommand::Clear => {
             store.clear().map_err(failed)?;
+            user_key.remove().map_err(failed)?;
             let revoked = sessions_store(dir).revoke_all().map_err(failed)?;
             if json {
                 print_json(json!({"ok": true, "password": "cleared", "revoked": revoked}))?;
