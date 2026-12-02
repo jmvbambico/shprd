@@ -8,7 +8,7 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import { answerBody, footer, type Card, type CardButton } from "./asks";
@@ -19,10 +19,13 @@ export function AskCard({
   client,
   card,
   onAnswered,
+  onReview,
 }: {
   client: ApiClient;
   card: Card;
   onAnswered: () => Promise<void>;
+  /** Opens a task's Accept card: what a card's Review does (it posts nothing). */
+  onReview?: (task: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [typing, setTyping] = useState(false);
@@ -52,6 +55,12 @@ export function AskCard({
   }
 
   async function act(button: CardButton) {
+    if (button.id === "review" && button.payload === null) {
+      if (card.task !== null) {
+        onReview?.(card.task);
+      }
+      return;
+    }
     if (button.payload === null || busy) {
       return;
     }
@@ -65,6 +74,13 @@ export function AskCard({
       await onAnswered();
     } catch (error) {
       setRefusal(reason(error));
+      // A refused action (already decided, the task moved) leaves a card the service
+      // may have retired: read again, as a refused answer does (ND10).
+      try {
+        await onAnswered();
+      } catch {
+        // The refusal stays on the card.
+      }
     }
     setBusy(false);
   }
@@ -79,7 +95,19 @@ export function AskCard({
     const timer = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(timer);
   }, [card.expires]);
+  // A button that posts nothing is drawn only for Review, which opens the Accept card.
+  const drawn = (button: CardButton) =>
+    button.payload !== null || (button.id === "review" && card.task !== null && onReview !== undefined);
   const expired = card.expires !== null && card.expires <= now;
+  // Nothing else re-reads when an ask runs out: the service stops listing it, and
+  // the card goes at the next read instead of staying disabled (ND10).
+  const reread = useRef(onAnswered);
+  reread.current = onAnswered;
+  useEffect(() => {
+    if (expired) {
+      void Promise.resolve(reread.current()).catch(() => undefined);
+    }
+  }, [expired]);
   const note = footer(card, now);
   return (
     <article className="ask-card" data-from={card.from} data-refused={refusal !== null} data-expired={expired} aria-label={card.title}>
@@ -135,10 +163,10 @@ export function AskCard({
           </button>
         )
       ) : null}
-      {card.buttons.some((button) => button.payload !== null) ? (
+      {card.buttons.some((button) => drawn(button)) ? (
         <div className="ask-card-options">
           {card.buttons.map((button) =>
-            button.payload === null ? null : (
+            !drawn(button) ? null : (
               <button
                 key={button.id}
                 type="button"
