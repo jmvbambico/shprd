@@ -147,6 +147,18 @@ pub(crate) fn merge_policy(state: &AppState) -> Option<MergePolicy> {
 }
 
 /// `PUT /api/settings`: write one key, and answer the settings as they now are.
+/// Whether a settings write is one only the person may make over the token door:
+/// the merge mode (`tasks.merge`) and a role's permission mode
+/// (`roles.<id>.perm`), which decide what runs or lands with no one watching. A body that is not a write is not one (the write
+/// refuses it itself).
+pub(crate) fn needs_person(body: &Bytes) -> bool {
+    let Ok(request) = serde_json::from_slice::<SettingsPutDto>(body) else {
+        return false;
+    };
+    let key = request.key.as_str();
+    key == "tasks.merge" || (key.starts_with("roles.") && key.ends_with(".perm"))
+}
+
 pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, ApiReject> {
     let place = Place::of(state)?;
     let request: SettingsPutDto = serde_json::from_slice(body).map_err(|err| {

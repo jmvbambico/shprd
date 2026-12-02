@@ -882,6 +882,37 @@ async fn an_unreadable_password_file_reads_the_same_in_settings_and_at_accept() 
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
 }
 
+/// NS32: the password file's path is shown to the token door (the desktop), never
+/// to a browser session.
+#[tokio::test]
+async fn the_password_file_path_is_not_told_to_a_browser_session() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    // Now the file becomes unreadable (a directory in its place).
+    let file = PasswordStore::new(fixture.state.path())
+        .path()
+        .to_path_buf();
+    std::fs::remove_file(&file).expect("the file goes");
+    std::fs::create_dir(&file).expect("a directory in the file's place");
+
+    let token = fixture
+        .send(Call::get("/api/password").with_token(&fixture.token))
+        .await;
+    assert_eq!(token.json()["unreadable"], json!(true), "{:?}", token.body);
+    assert!(token.json().get("path").is_some(), "{:?}", token.body);
+
+    let session = fixture
+        .send(Call::get("/api/password").with_cookie(&Fixture::cookie(&id)))
+        .await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    assert_eq!(session.json()["unreadable"], json!(true));
+    assert!(
+        session.json().get("path").is_none(),
+        "a browser is not told the path: {:?}",
+        session.body
+    );
+}
+
 /// NS10 (rest of S32): a stale session may not chat, answer an ask or add a
 /// task; entering the password again lets it.
 #[tokio::test]

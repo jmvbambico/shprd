@@ -1176,6 +1176,10 @@ function remoteClient(answers) {
       if (answer instanceof Error) throw answer;
       return answer ?? null;
     },
+    // The real client's `startTunnel` is this call plus the user key header.
+    startTunnel(provider) {
+      return this.call("POST", "/api/tunnels/start", { body: { provider } });
+    },
   };
 }
 
@@ -1241,6 +1245,23 @@ test("every page, Remote included, draws without throwing", async () => {
     view.revealed = true;
     assert.ok(view.pageBody(t, colors).length > 0, `${page} with the link showing`);
   }
+});
+
+test("ND16: the password boxes are masked, and an unreadable file or a binding that cannot mask draws none", async () => {
+  const { view } = await settled({ page: "remote" });
+  assert.equal(view.canMask, true);
+  for (const name of ["unlock", "current", "next", "again"]) assert.equal(view.pwBox(name).masked, true, name);
+  const t = herdr.theme();
+  const colors = tone(t);
+  view.passwordRead = { data: { set: false, key: false, unreadable: true, path: "/x/web-auth.json" } };
+  assert.ok(view.passwordSection(t, colors), "an unreadable file still draws");
+  view.canMask = false;
+  view.client = {};
+  view.remoteBusy = null;
+  view.passwordRead = { data: { set: true, key: true } };
+  assert.ok(view.passwordSection(t, colors), "no masking draws the note");
+  await view.passwordCall("set");
+  assert.match(view.refusal.text, /cannot hide/);
 });
 
 // -- SHP-106: settings writes ---------------------------------------------------

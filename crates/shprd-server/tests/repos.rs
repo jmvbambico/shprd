@@ -428,6 +428,15 @@ async fn the_health_check_refuses_a_folder_with_no_log_and_a_page() {
         .call_with_header("GET", &uri, None, ("origin", "https://evil.example"))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A no-CORS GET from a page has no Origin, only the browser's own
+    // `Sec-Fetch-Site`: that page is refused too (S37).
+    for site in ["cross-site", "same-site"] {
+        let (status, _) = fx
+            .call_with_header("GET", &uri, None, ("sec-fetch-site", site))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{site}");
+    }
 }
 
 #[tokio::test]

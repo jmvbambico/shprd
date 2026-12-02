@@ -237,7 +237,11 @@ fn stage_but_secrets(dir: &Path) -> Result<Vec<String>, String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if looks_secret(path) {
+        // By name, and by what the file holds (S37).
+        let holds = fs::read(dir.join(path))
+            .map(|bytes| shprd_git::changed::holds_secret(&bytes))
+            .unwrap_or(false);
+        if looks_secret(path) || holds {
             skipped.push(path.to_string());
         }
     }
@@ -261,15 +265,31 @@ fn stage_but_secrets(dir: &Path) -> Result<Vec<String>, String> {
         text.push('\n');
     }
     for path in &skipped {
-        if text.lines().any(|line| line.trim() == path) {
+        // A path is a literal here: a glob character or a leading `!` or `#` in
+        // a file name would otherwise change what the line means (NS32).
+        let pattern = ignore_literal(path);
+        if text.lines().any(|line| line.trim() == pattern) {
             continue;
         }
-        text.push_str(path);
+        text.push_str(&pattern);
         text.push('\n');
     }
     fs::write(&ignore, text)
         .map_err(|why| failed("keep the credentials out of the history", &why.to_string()))?;
     Ok(skipped)
+}
+
+/// `path` as a `.gitignore` line that names exactly that file: anchored to the
+/// folder's root, with every character git reads as a pattern escaped.
+fn ignore_literal(path: &str) -> String {
+    let mut line = String::from("/");
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\' | '!' | '#' | ' ') {
+            line.push('\\');
+        }
+        line.push(c);
+    }
+    line
 }
 
 /// The one line the chat says after making the repository.
@@ -324,6 +344,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn an_ignored_path_is_a_literal_line_whatever_its_name_holds() {
+        assert_eq!(super::ignore_literal("id_rsa"), "/id_rsa");
+        assert_eq!(super::ignore_literal("!keep.key"), "/\\!keep.key");
+        assert_eq!(super::ignore_literal("a*b[1].pem"), "/a\\*b\\[1\\].pem");
+        assert_eq!(super::ignore_literal("#x.key"), "/\\#x.key");
+    }
 
     fn out(dir: &Path, args: &[&str]) -> String {
         git(dir, args).expect("git").trim().to_string()

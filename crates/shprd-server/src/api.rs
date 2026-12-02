@@ -1165,7 +1165,7 @@ async fn answer(
         let confirms =
             blocking(move || actions::answer_confirms(&repo, &task, &ask, &text)).await?;
         if confirms {
-            require_person_proof(&state, &headers).await?;
+            login::require_person(&state, &headers).await?;
         }
     }
     let repo = state.repo.clone();
@@ -1418,39 +1418,6 @@ fn malformed_action(kind: &str, detail: &str) -> String {
     }
 }
 
-/// The proof a person-only act over the token door carries: the user key the
-/// service wrote when the password was set (`X-Shprd-User-Key`), or the
-/// password itself (`X-Shprd-Password`).
-///
-/// Fails closed: with no password set there is no second factor, so the bearer
-/// alone is refused, and so is an unreadable password file.
-async fn require_person_proof(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-) -> Result<(), ApiReject> {
-    let set = state.remote.password().is_set_closed();
-    let header_text = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string()
-    };
-    let key = header_text("x-shprd-user-key");
-    let given = header_text("x-shprd-password");
-    let key_ok = !key.is_empty() && login::user_key(state).is_some_and(|k| k.matches(&key));
-    let ok = set
-        && (key_ok
-            || (!given.is_empty()
-                && state
-                    .remote
-                    .password()
-                    .verify(&given)
-                    .await
-                    .unwrap_or(false)));
-    if ok { Ok(()) } else { Err(ApiReject::reauth()) }
-}
-
 /// `POST /api/action`: one envelope, run against the same log the CLI writes.
 async fn action(
     State(state): State<AppState>,
@@ -1495,7 +1462,7 @@ async fn action(
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
     ) && matches!(door, shprd_remote::Door::Token)
     {
-        require_person_proof(&state, &headers).await?;
+        login::require_person(&state, &headers).await?;
     }
 
     // The context borrows the service, and the work runs on a blocking thread,
@@ -1564,9 +1531,16 @@ async fn settings(State(state): State<AppState>) -> Result<Json<SettingsDto>, Ap
 async fn put_settings(
     State(state): State<AppState>,
     Extension(door): Extension<shprd_remote::Door>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<SettingsWriteDto>, ApiReject> {
     state.remote.require_fresh(&door).map_err(login::reject)?;
+    // The merge mode and a role's permission mode decide what lands or runs
+    // without the person: over the token door they carry the same proof Accept
+    // does, or an agent could skip Accept by writing `tasks.merge = auto` (NS2).
+    if matches!(door, shprd_remote::Door::Token) && settings_api::needs_person(&body) {
+        login::require_person(&state, &headers).await?;
+    }
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
     answer.map(Json)
 }

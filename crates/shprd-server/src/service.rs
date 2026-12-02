@@ -908,6 +908,9 @@ impl Service {
         })
         .await;
         registry.stop_all().await;
+        // Whether the tunnel comes back on the next start is settled here, before
+        // it is stopped: only the self-update's restart brings one back (NS7).
+        crate::tunnels::settle_on_shutdown(registry.base());
         // The tunnel dies with the service: stopped here, so a Tailscale mapping
         // is removed too (a child process would also die with the runtime, but
         // `tailscale serve` outlives its command).

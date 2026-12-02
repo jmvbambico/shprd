@@ -878,7 +878,7 @@ test("a prefixed task id (SHP-12) reads as it is, and an attempt label keeps its
 
 test("the login password rows ask for what each change needs, and the user key is read from the person's shprd config", async () => {
   const { passwordRequest, passwordWord } = await import("../mods/lib/settings.js");
-  const { userKeyFile, readUserKey, userKeyHeader, needsUserKey } = await import("../mods/lib/userkey.js");
+  const { userKeyFile, readUserKey, userKeyHeader, needsUserKey, settingNeedsUserKey } = await import("../mods/lib/userkey.js");
   assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a", again: "a" }).body, { password: "a" });
   assert.match(passwordRequest({ set: false, mode: "set", next: "  ", again: "  " }).error, /new password/);
   assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "b" }).error, /not the same/);
@@ -888,6 +888,8 @@ test("the login password rows ask for what each change needs, and the user key i
   assert.deepEqual(passwordRequest({ set: true, mode: "clear", current: "c" }).body, { clear: true, current: "c" });
   assert.deepEqual(passwordRequest({ set: true, mode: "unlock", current: "c" }), { path: "/api/password/unlock", body: { password: "c" } });
   assert.match(passwordRequest({ set: true, mode: "unlock" }).error, /login password/);
+  // An unreadable file sends nothing, whatever the mode (ND16).
+  assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "a", unreadable: true }).error, /could not be read/);
   assert.match(passwordRequest({ set: false, mode: "unlock", current: "c" }).error, /Set a password/);
   assert.equal(passwordWord({ data: { set: false } }), "Not set");
   assert.equal(passwordWord({ data: { set: true, key: true } }), "Set");
@@ -909,4 +911,7 @@ test("the login password rows ask for what each change needs, and the user key i
   assert.equal(await readUserKey(), null, "an unreadable file is no key");
   assert.ok(needsUserKey("task.accept") && needsUserKey("task.override"));
   assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
+  // The merge mode and a role's permission are the person's own decision too (NS2).
+  assert.ok(settingNeedsUserKey("tasks.merge") && settingNeedsUserKey("roles.worker.perm"));
+  assert.ok(!settingNeedsUserKey("web.tunnel") && !settingNeedsUserKey("roles.worker.title") && !settingNeedsUserKey(undefined));
 });

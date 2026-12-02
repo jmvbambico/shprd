@@ -1141,7 +1141,12 @@ export function tunnelView(status, picked = null) {
  * (`current`). The password goes in the request body to the
  * service and nowhere else. `path` is the route it goes to.
  */
-export function passwordRequest({ set, mode, current = "", next = "", again = "" }) {
+export function passwordRequest({ set, mode, current = "", next = "", again = "", unreadable = false }) {
+  // An unreadable password file is neither set nor unset: the service refuses every
+  // change until it is fixed or removed, so say so and send nothing (ND16).
+  if (unreadable) {
+    return { error: "The password file could not be read: fix or remove it, then try again." };
+  }
   if (mode === "unlock") {
     if (!set) return { error: "Set a password first." };
     if (current === "") return { error: "Type the login password." };

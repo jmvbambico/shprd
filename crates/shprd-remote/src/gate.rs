@@ -197,6 +197,10 @@ impl std::fmt::Debug for Gateway {
     }
 }
 
+/// The address the token door's password checks are counted under (a loopback
+/// address no real client has).
+const TOKEN_DOOR_BUCKET: [u8; 4] = [127, 255, 255, 254];
+
 impl Gateway {
     /// A gateway over `state_dir`, counting against `clock`.
     ///
@@ -265,7 +269,9 @@ impl Gateway {
     /// a process holding only the bearer token cannot guess the password at
     /// speed; a wrong password is [`GateError::Unauthorized`] with no other word.
     pub async fn check_password(&self, password: &str) -> Result<(), GateError> {
-        let ip = IpAddr::from([127, 0, 0, 1]);
+        // The token door's own bucket, not the owner's loopback one: a process
+        // guessing here must not lock the owner's sign-in out (NS28).
+        let ip = IpAddr::from(TOKEN_DOOR_BUCKET);
         let ticket = self
             .limits
             .login(ip, true)

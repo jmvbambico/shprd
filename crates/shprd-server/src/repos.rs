@@ -796,6 +796,16 @@ async fn health_repos(
     if headers.contains_key(axum::http::header::ORIGIN) {
         return Err(ApiReject::not_found("not found"));
     }
+    // A no-CORS GET from a page carries no `Origin` but does carry the browser's
+    // own `Sec-Fetch-Site`: a page of another site (or another port) is refused
+    // before it can have the service fold every repository (S37).
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        && !matches!(site, "none" | "same-origin")
+    {
+        return Err(ApiReject::not_found("not found"));
+    }
     if let Some(folder) = params.get("folder").map(PathBuf::from) {
         let canon =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
