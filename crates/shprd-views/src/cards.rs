@@ -128,9 +128,15 @@ fn plain_body(body: &str) -> String {
         && let Some((which, tail)) = rest.split_once(" on the forge, or run `shprd approve ")
         && tail.ends_with('`')
     {
-        return format!(
-            "{head} and its merge policy asks: Review and Accept it in the Tasks pane, or approve {which} on the forge"
-        );
+        let _ = which;
+        return format!("{head} and its merge policy asks: Review and Accept it in the Tasks pane");
+    }
+    // The words a log written before the Tasks pane became the only place named the forge too.
+    if let Some((head, rest)) = body.split_once(
+        " and its merge policy asks: Review and Accept it in the Tasks pane, or approve ",
+    ) && rest.ends_with(" on the forge")
+    {
+        return format!("{head} and its merge policy asks: Review and Accept it in the Tasks pane");
     }
     let plain = body
         .split_once(" step has failed the same way ")
@@ -870,7 +876,13 @@ mod tests {
             super::plain_body(
                 "T1 is ready to land and its merge policy asks: approve pull request #3 on the forge, or run `shprd approve T1`"
             ),
-            "T1 is ready to land and its merge policy asks: Review and Accept it in the Tasks pane, or approve pull request #3 on the forge"
+            "T1 is ready to land and its merge policy asks: Review and Accept it in the Tasks pane"
+        );
+        assert_eq!(
+            super::plain_body(
+                "T1 is ready to land and its merge policy asks: Review and Accept it in the Tasks pane, or approve pull request #3 on the forge"
+            ),
+            "T1 is ready to land and its merge policy asks: Review and Accept it in the Tasks pane"
         );
     }
 

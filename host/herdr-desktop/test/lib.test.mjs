@@ -24,6 +24,7 @@ import {
   ServiceError,
   baseUrl,
   changeFile,
+  desktopKeyFile,
   describe,
   discover,
   downNotice,
@@ -171,7 +172,7 @@ test("discovery answers the address, the token and the health", async () => {
   assert.equal(found.health.id, "abc");
   // It read the record, then health, then the token — in that order, so the
   // token only goes out after the id matched.
-  assert.deepEqual(herdr.READS, [serviceFile(dir), tokenFile(dir)]);
+  assert.deepEqual(herdr.READS, [serviceFile(dir), tokenFile(dir), desktopKeyFile(dir)]);
 });
 
 test("a record with no token beside it is no service", async () => {
@@ -788,6 +789,50 @@ test("a ready task's needs-you words point at the Tasks pane, never a command or
     assert.doesNotMatch(words, /shprd approve|forge/);
   }
   assert.equal(desktopWords("which format?", "T1"), "which format?");
+});
+
+test("a protected-path Accept finishes from the desktop's own key: no password, no browser", async () => {
+  const dir = stateDir("/home/ana", {});
+  herdr.putFile(serviceFile(dir), '{"port": 7788, "id": "abc", "pid": 1}');
+  herdr.putFile(tokenFile(dir), "token-1\n");
+  herdr.putFile(desktopKeyFile(dir), "desk-key-1\n");
+  const opened = [];
+  // A service that answers as the real one does: the bearer alone is refused for
+  // an Accept with `reauth` (which names a password); the window's key is taken.
+  const doFetch = fakeFetch({
+    "/api/health": { body: { ok: true, id: "abc", version: "0.0.0" } },
+    "/api/action": (_url, init) => {
+      const h = init.headers;
+      if (h.authorization !== "Bearer token-1") return { status: 401, body: { code: "unauthorized" } };
+      if (h["x-shprd-desktop"] !== "desk-key-1") {
+        return { status: 401, body: { code: "reauth", message: "enter your password again to do this" } };
+      }
+      return { status: 200, body: { ok: true, seq: 9, task: JSON.parse(init.body).task } };
+    },
+  });
+  const found = await discover({ dir, fetch: doFetch });
+  assert.equal(found.desktopKey, "desk-key-1");
+  const client = new Client(found, { fetch: doFetch });
+  const done = await client.action({ kind: "task.accept", task: "T1" });
+  assert.equal(done.ok, true, "Accept lands");
+  const call = doFetch.calls.find((c) => c.url.endsWith("/api/action"));
+  assert.equal(call.init.headers["x-shprd-desktop"], "desk-key-1");
+  assert.equal(call.init.headers["x-shprd-password"], undefined, "the desktop never sends a password");
+  assert.deepEqual(opened, [], "no browser, no web page");
+  // A service from before the key leaves the window on the token alone.
+  herdr.putFile(desktopKeyFile(dir), "");
+  const old = await discover({ dir, fetch: doFetch });
+  assert.equal(old.desktopKey, null);
+});
+
+test("the decision card's words name only the Tasks pane, in either form a log holds", async () => {
+  const { desktopWords } = await import("../mods/lib/tokens.js");
+  const words = desktopWords(
+    "T1 is ready to land and its merge policy asks: Review and Accept it in the Tasks pane, or approve its pull request on the forge",
+    "T1",
+  );
+  assert.match(words, /Accept it in the Tasks pane/);
+  assert.doesNotMatch(words, /forge|pull request|password|browser/);
 });
 
 // SHPR-75: the sidebar's chevron and name always toggle, picked or not.

@@ -148,6 +148,44 @@ impl Fixture {
         }
     }
 
+    /// An action over the token with exactly these extra headers (no password
+    /// unless one is named), as the desktop's mods send it.
+    async fn act_with(&self, body: Value, extra: &[(&str, String)]) -> Reply {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/action")
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in extra {
+            request = request.header(*name, value);
+        }
+        let request = request
+            .body(Body::from(body.to_string()))
+            .expect("the request");
+        let response = self.app.router().oneshot(request).await.expect("an answer");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body reads")
+            .to_bytes();
+        Reply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+        }
+    }
+
+    /// The desktop key this service made in its state directory.
+    fn desktop_key(&self) -> String {
+        fs::read_to_string(self._state.path().join("desktop-key"))
+            .expect("the desktop key file")
+            .trim()
+            .to_string()
+    }
+
     /// `POST /api/action`, as a client sends it.
     async fn act(&self, body: Value) -> Reply {
         self.send(Method::POST, "/api/action", Some(body)).await
@@ -1686,4 +1724,24 @@ async fn a_hyphenated_id_survives_spawn_and_land() {
         |event| matches!(&event.kind, EventKind::TaskApproved { task, .. } if task == "SHP-12"),
     );
     assert!(approved, "the landing names SHP-12");
+}
+
+#[tokio::test]
+async fn the_desktop_key_takes_an_accept_over_the_token_with_no_password() {
+    let fixture = Fixture::new();
+    let accept = json!({"kind": "task.accept", "task": "T9"});
+    // The bearer alone is not enough: that is the agents' door.
+    let bare = fixture.act_with(accept.clone(), &[]).await;
+    assert_eq!(bare.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bare.json()["code"], "reauth");
+    // A wrong key is the same refusal.
+    let wrong = fixture
+        .act_with(accept.clone(), &[("x-shprd-desktop", "nope".to_string())])
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    // The desktop's own key passes the second factor: what answers now is the
+    // engine's, not a request for a password.
+    let key = fixture.desktop_key();
+    let desktop = fixture.act_with(accept, &[("x-shprd-desktop", key)]).await;
+    assert_eq!(desktop.status, StatusCode::NOT_FOUND, "{:?}", desktop.body);
 }

@@ -1084,13 +1084,13 @@ pub fn needs_you_body_local(task: &str) -> String {
 }
 
 /// What a human is told when a ready task's policy is `ask`.
-pub fn needs_you_body(task: &str, number: Option<u64>) -> String {
-    let which = match number {
-        Some(number) => format!("pull request #{number}"),
-        None => String::from("its pull request"),
-    };
+///
+/// The decision is made in the Tasks pane, whatever the task's pull request, so
+/// the words name only what to press there: the forge is not a second place to
+/// accept (the number stays in the signature for callers that have one).
+pub fn needs_you_body(task: &str, _number: Option<u64>) -> String {
     format!(
-        "{} and its merge policy asks: Review and Accept it in the Tasks pane, or approve {which} on the forge",
+        "{} and its merge policy asks: Review and Accept it in the Tasks pane",
         needs_you_prefix(task)
     )
 }

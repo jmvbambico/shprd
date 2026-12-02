@@ -175,6 +175,7 @@ impl ServiceFiles {
                 token
             }
         };
+        ensure_desktop_key(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             token,
@@ -409,6 +410,42 @@ fn process_alive(pid: u32) -> bool {
         Ok(status) => status.success(),
         Err(_) => true,
     }
+}
+
+/// The file name of the desktop's own key, beside the bearer token.
+pub const DESKTOP_KEY_FILE: &str = "desktop-key";
+
+/// Makes the desktop's key in `dir` when a previous start did not leave one.
+///
+/// It is the person's own window's proof that a decision (Accept, override) was
+/// pressed there: the Herdr desktop's mods read this file and send it as
+/// `x-shprd-desktop`, so the person decides in the desktop with no web password.
+/// The file is `0600` like the token.
+fn ensure_desktop_key(dir: &Path) -> Result<(), ServerError> {
+    let path = dir.join(DESKTOP_KEY_FILE);
+    if read_token(&path)?.is_none() {
+        write_private(&path, random_hex(32)?.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Whether `given` is the desktop key kept in `dir`.
+///
+/// The file is read for each check, so a replaced key takes effect at once. A
+/// missing or empty file is no key, and nothing matches it. The comparison looks
+/// at every byte whatever the first difference is.
+pub fn desktop_key_matches(dir: &Path, given: &str) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join(DESKTOP_KEY_FILE)) else {
+        return false;
+    };
+    let key = text.trim();
+    if key.is_empty() || key.len() != given.len() {
+        return false;
+    }
+    key.bytes()
+        .zip(given.bytes())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
 }
 
 /// Reads a token a previous start wrote, if it is usable.

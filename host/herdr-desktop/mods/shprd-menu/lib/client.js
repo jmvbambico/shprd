@@ -139,6 +139,15 @@ export function tokenFile(dir) {
 }
 
 /**
+ * Where the desktop's own key is, under a state directory: the proof, beside the
+ * token, that a decision (Accept) was pressed in this window, so it needs no web
+ * password.
+ */
+export function desktopKeyFile(dir) {
+  return `${dir}/desktop-key`;
+}
+
+/**
  * Where the service touches a file after every ledger write, under a state
  * directory. A mod watches the *folder* and reads this file, because a Herdr
  * mod only gets "something under this folder changed".
@@ -832,7 +841,9 @@ export async function discover(io = {}) {
   if (!health || health.id !== record.id) return null;
   const token = await readToken(tokenFile(dir), read);
   if (!token) return null;
-  return { base, dir, record, token, health, folder: folder ?? null };
+  // Optional: a service from before the key leaves the window on the token alone.
+  const desktopKey = await readToken(desktopKeyFile(dir), read).catch(() => null);
+  return { base, dir, record, token, desktopKey, health, folder: folder ?? null };
 }
 
 /** The routes that are about one repository: they carry `?repo=` (see the service's `repos.rs`). */
@@ -876,6 +887,7 @@ export class Client {
     this.record = found.record;
     this.folder = found.folder ?? null;
     this.token = found.token;
+    this.desktopKey = found.desktopKey ?? null;
     this.fetch = io.fetch ?? fetch;
     this.wait = io.wait ?? null;
   }
@@ -925,6 +937,9 @@ export class Client {
     if (write) {
       headers["content-type"] = "application/json";
       headers["x-shprd"] = "1";
+      // Accept is the person's decision: this window's own key says it was made
+      // here, so the service asks for no web password.
+      if (this.desktopKey) headers["x-shprd-desktop"] = this.desktopKey;
     }
     return headers;
   }
