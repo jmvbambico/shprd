@@ -1164,10 +1164,10 @@ fn wait_for_change_seq(state: &Path, seq: u64, what: &str) -> Value {
     loop {
         let path = repo_dir(state).join("changes");
         if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                if value["seq"].as_u64() == Some(seq) {
-                    return value;
-                }
+            if let Ok(value) = serde_json::from_str::<Value>(&text)
+                && value["seq"].as_u64() == Some(seq)
+            {
+                return value;
             }
             last = text;
         }
