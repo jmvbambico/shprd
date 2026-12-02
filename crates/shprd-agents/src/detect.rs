@@ -1249,8 +1249,10 @@ project_dirs = []
             Err(error) => panic!("tempdir failed: {error}"),
         };
         write_script(dir.path(), "holder", "echo 1.2.3\n(sleep 5 &)\nexit 0");
-        let out = run_with_timeout(&dir.path().join("holder"), &[], &[], PROBE_TIMEOUT)
-            .expect("the probe exits at once");
+        let out = match run_with_timeout(&dir.path().join("holder"), &[], &[], PROBE_TIMEOUT) {
+            Ok(out) => out,
+            Err(error) => panic!("the probe exits at once: {error}"),
+        };
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1.2.3");
     }
 
