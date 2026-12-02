@@ -121,9 +121,11 @@ struct Block {
 #[derive(Debug, Default)]
 struct Buckets {
     /// Login attempts per address, in the last window.
-    login_ip: HashMap<IpAddr, Vec<u64>>,
-    /// Blocks, by the address that earned them.
-    blocked: HashMap<IpAddr, Block>,
+    login_ip: HashMap<(IpAddr, bool), Vec<u64>>,
+    /// Blocks, by the address that earned them and whether it was a local
+    /// caller: a visitor over a provider that passes no client address shows as
+    /// loopback too, and must not block the owner's own sign-in (NS28).
+    blocked: HashMap<(IpAddr, bool), Block>,
     /// Login attempts from everywhere.
     login_all: Vec<u64>,
     /// Wrong passwords for the one account, in the last hour.
@@ -173,7 +175,7 @@ impl StormSignal {
 /// The attempt a [`RateLimiter::login`] counted, handed back to
 /// [`RateLimiter::login_succeeded`] when the password turns out to be right.
 #[derive(Debug, Clone, Copy)]
-pub struct LoginTicket(u64);
+pub struct LoginTicket(u64, bool);
 
 /// The limiter: one instance per service, shared by every route.
 #[derive(Clone)]
@@ -218,6 +220,7 @@ impl RateLimiter {
     /// by [`RateLimiter::failure`].
     pub fn login(&self, ip: IpAddr, local: bool) -> Result<LoginTicket, Retry> {
         let now = self.now();
+        let who = (ip, local);
         let mut buckets = self.lock();
         // The attempt's own stamp: the time, nudged forward when another attempt
         // already took this millisecond (a window's edge moves by less than that).
@@ -226,7 +229,7 @@ impl RateLimiter {
         // An address in a block is refused until the block ends. The block is
         // not extended by attempts inside it, or a client that retries would
         // never get back in.
-        if let Some(block) = buckets.blocked.get(&ip).copied()
+        if let Some(block) = buckets.blocked.get(&who).copied()
             && now < block.until
         {
             return Err(Retry {
@@ -247,23 +250,23 @@ impl RateLimiter {
 
         // Per address, in its window.
         let window = LOGIN_WINDOW.as_millis() as u64;
-        let recent = buckets.login_ip.entry(ip).or_default();
+        let recent = buckets.login_ip.entry(who).or_default();
         recent.retain(|at| now.saturating_sub(*at) < window);
         if recent.len() as u32 >= LOGIN_PER_IP {
             let previous = buckets
                 .blocked
-                .get(&ip)
+                .get(&who)
                 .map(|block| block.level)
                 .unwrap_or(0);
             let level = previous + 1;
             let length = BACKOFF[level.saturating_sub(1).min(BACKOFF.len() - 1)];
             let until = now + length.as_millis() as u64;
-            buckets.blocked.insert(ip, Block { until, level });
+            buckets.blocked.insert(who, Block { until, level });
             return Err(Retry {
                 after_ms: length.as_millis() as u64,
             });
         }
-        buckets.login_ip.entry(ip).or_default().push(stamp);
+        buckets.login_ip.entry(who).or_default().push(stamp);
         // Only an attempt that is counted takes its stamp, so refused requests
         // cannot push stamps ahead of the clock.
         buckets.last_stamp = stamp;
@@ -277,7 +280,7 @@ impl RateLimiter {
         if !local && buckets.login_all.len() as u32 >= LOGIN_GLOBAL {
             // A refused attempt is not one this address made against the
             // per-address limit.
-            if let Some(recent) = buckets.login_ip.get_mut(&ip)
+            if let Some(recent) = buckets.login_ip.get_mut(&who)
                 && let Some(at) = recent.iter().rposition(|at| *at == stamp)
             {
                 recent.remove(at);
@@ -295,7 +298,7 @@ impl RateLimiter {
         }
 
         self.sweep(&mut buckets, now);
-        Ok(LoginTicket(stamp))
+        Ok(LoginTicket(stamp, local))
     }
 
     /// Takes back the attempt [`RateLimiter::login`] counted for `ip` (the one
@@ -311,7 +314,7 @@ impl RateLimiter {
         // Only this attempt's own entries leave, not the address's other
         // in-flight attempts: a right password racing wrong ones must not wipe
         // them. (Earlier failures therefore age out with the window.)
-        if let Some(recent) = buckets.login_ip.get_mut(&ip)
+        if let Some(recent) = buckets.login_ip.get_mut(&(ip, ticket.1))
             && let Some(at) = recent.iter().rposition(|at| *at == ticket.0)
         {
             recent.remove(at);
@@ -391,11 +394,14 @@ impl RateLimiter {
     pub fn blocked(&self, ip: IpAddr) -> Option<Retry> {
         let now = self.now();
         let buckets = self.lock();
-        buckets.blocked.get(&ip).and_then(|block| {
-            (now < block.until).then_some(Retry {
+        [false, true]
+            .into_iter()
+            .filter_map(|local| buckets.blocked.get(&(ip, local)))
+            .filter(|block| now < block.until)
+            .map(|block| Retry {
                 after_ms: block.until - now,
             })
-        })
+            .max_by_key(|retry| retry.after_ms)
     }
 
     /// Drops keys that can no longer be refused anything, so a long-lived
@@ -513,6 +519,18 @@ mod tests {
     fn limiter() -> (Arc<FakeClock>, RateLimiter) {
         let clock = FakeClock::at(1_700_000_000_000);
         (clock.clone(), RateLimiter::new(clock))
+    }
+
+    /// NS28: a visitor over a provider that shows as loopback, blocked, must not
+    /// block the owner's own local sign-in from the same address.
+    #[test]
+    fn a_blocked_visitor_on_loopback_does_not_block_the_local_owner() {
+        let (_clock, limits) = limiter();
+        for _ in 0..LOGIN_PER_IP + 1 {
+            let _ = limits.login(ip(1), false);
+        }
+        assert!(limits.login(ip(1), false).is_err(), "the visitor is blocked");
+        assert!(limits.login(ip(1), true).is_ok(), "the owner is not");
     }
 
     #[test]
@@ -808,7 +826,7 @@ mod tests {
         limits.login(ip(1), false).expect("the same millisecond");
         limits.login_succeeded(ip(1), first);
         assert_eq!(limits.lock().login_all.len(), 1);
-        assert_eq!(limits.lock().login_ip[&ip(1)].len(), 1);
+        assert_eq!(limits.lock().login_ip[&(ip(1), false)].len(), 1);
     }
 
     #[test]

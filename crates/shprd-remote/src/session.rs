@@ -157,7 +157,9 @@ impl SessionRecord {
     /// Whether the password was entered recently enough for a destructive
     /// action, at `now`.
     pub fn fresh(&self, now: u64) -> bool {
-        now <= self.fresh_until
+        // A stamp further ahead than the window can ever be is not one the
+        // service wrote (a hand-edited sessions file): it counts as stale (NS2).
+        now <= self.fresh_until && self.fresh_until <= now.saturating_add(FRESH_SECS)
     }
 
     /// The first twelve hex digits of the hash: what a list shows, what a
