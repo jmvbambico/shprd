@@ -272,6 +272,9 @@ pub struct FakeMux {
     spawn_failure: Option<String>,
     /// The reason `spawn` is refused, when a test wants tuios without `admin`.
     spawn_forbidden: Option<String>,
+    /// How many agent launches still start the agent and then answer
+    /// [`MuxError::Timeout`], as a host does that answers too late.
+    timeout_launches: std::sync::atomic::AtomicU32,
     /// The group every pane reports until a test scripts its own.
     default_group: Option<u32>,
     /// Whether `split` answers as a host that cannot split.
@@ -308,6 +311,7 @@ impl FakeMux {
             default_screen: None,
             spawn_failure: None,
             spawn_forbidden: None,
+            timeout_launches: std::sync::atomic::AtomicU32::new(0),
             default_group: None,
             split_refused: false,
             close_pane_refused: false,
@@ -353,6 +357,14 @@ impl FakeMux {
     /// host that cannot start the CLI looks to a caller.
     pub fn failing_spawn(mut self, reason: impl Into<String>) -> Self {
         self.spawn_failure = Some(reason.into());
+        self
+    }
+
+    /// Make the next `count` agent launches start the agent and still answer
+    /// [`MuxError::Timeout`]: a host that did the work but answered too late.
+    pub fn timing_out_launches(self, count: u32) -> Self {
+        self.timeout_launches
+            .store(count, std::sync::atomic::Ordering::SeqCst);
         self
     }
 
@@ -1053,6 +1065,17 @@ impl Host for FakeMux {
             inner.exits.insert(tab.root_pane.clone(), code);
             inner.states.insert(tab.root_pane.clone(), AgentState::Done);
             inner.screens.insert(tab.root_pane.clone(), screen);
+        }
+        let timing_out = self
+            .timeout_launches
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok();
+        if timing_out {
+            return Err(MuxError::timeout("spawn", "the host answered too late"));
         }
         Ok(tab)
     }

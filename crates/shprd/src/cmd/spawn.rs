@@ -1209,6 +1209,26 @@ pub(crate) fn unrecorded_agents(
         .collect()
 }
 
+/// The agents of `role` a timed-out launch left up, looked for over a couple of
+/// seconds: the first look that finds any answers, and none is an empty list.
+pub(crate) fn late_agents(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    task: &str,
+    role: shprd_mux::AgentRole,
+) -> Vec<shprd_mux::Tab> {
+    for round in 0..LATE_LAUNCH_ROUNDS {
+        if round > 0 {
+            std::thread::sleep(LATE_LAUNCH_GAP);
+        }
+        let found = unrecorded_agents(mux, env, task, role);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
 /// Closes the worker agent of `task` a timed-out launch left up.
 ///
 /// The host is looked at several times over a couple of seconds, not once: a
@@ -7786,6 +7806,215 @@ project_dirs = []
         let found = unrecorded_agents(&mux, &env, "T1", shprd_mux::AgentRole::Reviewer);
         let ids: Vec<&str> = found.iter().map(|tab| tab.id.as_str()).collect();
         assert_eq!(ids, vec![stray.id.as_str()], "worker {:?}", worker.id);
+    }
+
+    #[test]
+    fn a_reviewer_launch_that_timed_out_but_started_is_adopted_not_launched_twice() {
+        // NS18: the host did the work and answered too late; retrying blind
+        // would put a second reviewer on the same findings file.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent().timing_out_launches(1);
+        let space = mux
+            .create_space("s", scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let launch = shprd_mux::AgentLaunch {
+            space: &space.id,
+            title: "sh-T1-review",
+            argv: &[],
+            env: &[],
+            cwd: scratch.root(),
+            role: shprd_mux::AgentRole::Reviewer,
+            task: Some("T1"),
+            program: "sh",
+            parent: None,
+        };
+        let tab = crate::cmd::review::launch_reviewer(&mux, &env, &launch, &[0, 0])
+            .unwrap_or_else(|err| panic!("{err}"));
+        let agents = mux.list_agents().unwrap_or_default();
+        assert_eq!(agents.len(), 1, "one reviewer, not two: {agents:?}");
+        assert_eq!(
+            agents[0].tab.id, tab.id,
+            "the one that is up is the one adopted"
+        );
+        let launches = mux
+            .calls()
+            .into_iter()
+            .filter(|call| matches!(call, Call::SpawnAgent(..)))
+            .count();
+        assert_eq!(launches, 1, "no second launch");
+    }
+
+    #[test]
+    fn a_reviewer_launch_that_timed_out_and_did_not_start_is_tried_again() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let space = mux
+            .create_space("s", scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let launch = shprd_mux::AgentLaunch {
+            space: &space.id,
+            title: "sh-T1-review",
+            argv: &[],
+            env: &[],
+            cwd: scratch.root(),
+            role: shprd_mux::AgentRole::Reviewer,
+            task: Some("T1"),
+            program: "sh",
+            parent: None,
+        };
+        // A host that fails outright (not a timeout) is retried, then reported.
+        let failing = FakeMux::default().failing_spawn("the host refused");
+        let err = crate::cmd::review::launch_reviewer(&failing, &env, &launch, &[0, 0]);
+        assert!(err.is_err());
+        let tries = failing
+            .calls()
+            .into_iter()
+            .filter(|call| matches!(call, Call::SpawnAgent(..)))
+            .count();
+        assert_eq!(tries, 3, "the first launch and two retries");
+        assert!(
+            crate::cmd::review::launch_reviewer(&mux, &env, &launch, &[0]).is_ok(),
+            "a healthy host launches"
+        );
+    }
+
+    #[test]
+    fn an_agent_a_launch_starts_after_the_first_look_is_still_closed() {
+        // S12: the host answers late and the agent shows up half a second on.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let space = mux
+            .create_space("s", scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(700));
+                let _ = mux.spawn_agent(&shprd_mux::AgentLaunch {
+                    space: &space.id,
+                    title: "sh-T1",
+                    argv: &[],
+                    env: &[],
+                    cwd: scratch.root(),
+                    role: shprd_mux::AgentRole::Worker,
+                    task: Some("T1"),
+                    program: "sh",
+                    parent: None,
+                });
+            });
+            close_leftover_launch(&mux, &env, "T1");
+        });
+        assert!(
+            mux.list_agents().unwrap_or_default().is_empty(),
+            "the late agent was left up"
+        );
+    }
+
+    #[test]
+    fn a_pane_the_host_forgot_counts_as_ended_at_start() {
+        // S4: a vanished pane is a worker that died, not one still running.
+        let mux = FakeMux::default();
+        let said = exited_at_start(&mux, &shprd_mux::PaneId::new("nope"), Duration::ZERO);
+        assert_eq!(said.as_deref(), Some("the pane closed"));
+    }
+
+    /// The worktree and brief an earlier start left, with a worker tab recorded
+    /// for the attempt: what the adopt path finds.
+    fn leave_a_started_worker(
+        scratch: &Scratch,
+        env: &SpawnEnv<'_>,
+        mux: &FakeMux,
+    ) -> std::path::PathBuf {
+        let worktree = env.layout.path(&env.repo_name, &env.run, "T1");
+        let branch = env.layout.branch_name(&env.run, "T1");
+        git(
+            scratch.root(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                &worktree.display().to_string(),
+                "main",
+            ],
+        );
+        let brief = brief_path(&env.briefs_dir, &env.run, "T1", 1);
+        write_brief(&brief, "the brief").unwrap_or_else(|err| panic!("{err}"));
+        let space = mux
+            .create_space(&repo_space_name(&scratch.repo_name()), scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let tab = mux
+            .spawn_agent(&shprd_mux::AgentLaunch {
+                space: &space.id,
+                title: &worker_title("sh", "T1"),
+                argv: &[],
+                env: &[],
+                cwd: &worktree,
+                role: shprd_mux::AgentRole::Worker,
+                task: Some("T1"),
+                program: "sh",
+                parent: None,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        write_tab(&tab_path(&env.briefs_dir, &env.run, "T1", 1), &tab.id);
+        brief
+    }
+
+    fn brief_writes(mux: &FakeMux) -> Vec<String> {
+        mux.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Write(_, text, _) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_adopted_idle_worker_is_pointed_at_its_brief() {
+        // NS19: the start died during the readiness wait; nobody else will.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let brief = leave_a_started_worker(&scratch, &env, &mux);
+        let report = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("already running"))
+        );
+        let writes = brief_writes(&mux);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(
+            writes[0].contains(&brief.display().to_string()),
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    fn an_adopted_working_worker_is_not_given_its_brief_twice() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let _ = leave_a_started_worker(&scratch, &env, &mux);
+        let pane = mux
+            .list_agents()
+            .unwrap_or_default()
+            .remove(0)
+            .tab
+            .root_pane;
+        mux.set_state_after(&pane, 0, shprd_mux::AgentState::Working);
+        spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert!(brief_writes(&mux).is_empty());
     }
 
     #[test]

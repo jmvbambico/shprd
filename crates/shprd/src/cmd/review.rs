@@ -1645,51 +1645,19 @@ fn open_reviewer(
     // A host that does not answer once may answer a moment later: the request
     // is already in the log, and a failed start would otherwise wait for a
     // person to run `review --again`.
-    let mut tries = 0_usize;
-    let tab = loop {
-        let launched = mux.spawn_agent(&shprd_mux::AgentLaunch {
-            space: &space.id,
-            title: &title,
-            argv: &argv,
-            env: &pairs,
-            cwd: &real_cwd,
-            role: shprd_mux::AgentRole::Reviewer,
-            task: Some(task),
-            program: &reviewer.agent,
-            parent: parent.as_ref(),
-        });
-        match launched {
-            Ok(tab) => break tab,
-            Err(err) if tries < LAUNCH_BACKOFF_MS.len() => {
-                std::thread::sleep(std::time::Duration::from_millis(LAUNCH_BACKOFF_MS[tries]));
-                tries += 1;
-                // A launch the host answered too late can have started the
-                // reviewer all the same: retrying blind would put a second one
-                // on the same findings file (NS18). Adopt the one that is up,
-                // close any more, and only launch again when none is.
-                if err.may_have_taken_effect() {
-                    let mut up = spawn::unrecorded_agents(
-                        mux,
-                        &env.spawn,
-                        task,
-                        shprd_mux::AgentRole::Reviewer,
-                    );
-                    if !up.is_empty() {
-                        let adopted = up.remove(0);
-                        for extra in up {
-                            spawn::close_tab(mux, &extra.id);
-                        }
-                        break adopted;
-                    }
-                }
-            }
-            Err(err) => {
-                return Err(CliError::other(
-                    anyhow!(err).context("starting the reviewer"),
-                ));
-            }
-        }
+    let launch = shprd_mux::AgentLaunch {
+        space: &space.id,
+        title: &title,
+        argv: &argv,
+        env: &pairs,
+        cwd: &real_cwd,
+        role: shprd_mux::AgentRole::Reviewer,
+        task: Some(task),
+        program: &reviewer.agent,
+        parent: parent.as_ref(),
     };
+    let tab = launch_reviewer(mux, &env.spawn, &launch, &LAUNCH_BACKOFF_MS)
+        .map_err(|err| CliError::other(anyhow!(err).context("starting the reviewer")))?;
     // The tab is recorded right after the launch, before the brief goes in, so
     // a crash from here on leaves a tab the watchdog can find, not a reviewer
     // nobody tracks.
@@ -1703,6 +1671,44 @@ fn open_reviewer(
             spawn::close_tab(mux, &tab.id);
             let _ = std::fs::remove_file(&record);
             Err(err)
+        }
+    }
+}
+
+/// Starts the reviewer, trying again after each pause in `backoff` when the host
+/// failed the launch.
+///
+/// A launch the host answered too late can have started the reviewer all the
+/// same: retrying blind would put a second one on the same findings file
+/// (NS18). After a timeout the host is looked at for several seconds (as for a
+/// worker, S12); the reviewer that is up is adopted, any more are closed, and
+/// only when none shows up is the launch tried again.
+pub(crate) fn launch_reviewer(
+    mux: &dyn Host,
+    env: &spawn::SpawnEnv<'_>,
+    launch: &shprd_mux::AgentLaunch<'_>,
+    backoff: &[u64],
+) -> Result<shprd_mux::Tab, shprd_mux::MuxError> {
+    let task = launch.task.unwrap_or_default();
+    let mut tries = 0_usize;
+    loop {
+        match mux.spawn_agent(launch) {
+            Ok(tab) => return Ok(tab),
+            Err(err) if tries < backoff.len() => {
+                if err.may_have_taken_effect() {
+                    let mut up = spawn::late_agents(mux, env, task, shprd_mux::AgentRole::Reviewer);
+                    if !up.is_empty() {
+                        let adopted = up.remove(0);
+                        for extra in up {
+                            spawn::close_tab(mux, &extra.id);
+                        }
+                        return Ok(adopted);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(backoff[tries]));
+                tries += 1;
+            }
+            Err(err) => return Err(err),
         }
     }
 }
