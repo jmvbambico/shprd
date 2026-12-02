@@ -2407,3 +2407,43 @@ async fn an_answer_that_differs_from_the_logged_one_is_still_refused() {
     assert_eq!(answers, vec!["yes".to_string()], "the log keeps the first");
     assert!(!file, "the refused claim is undone");
 }
+
+#[tokio::test]
+async fn a_spent_card_answer_the_reconcile_pass_logged_first_still_writes_its_consequence() {
+    // Reconcile logs only the answer; the drop it means is still to write.
+    let repo = spent_review_repo();
+    let path = repo.path().join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&path).expect("open");
+    put(
+        &mut log,
+        Actor::Human,
+        EventKind::AskAnswered {
+            task: "T7".into(),
+            ask: "review-out-2".into(),
+            answer: "drop it".into(),
+        },
+    );
+    let fixture = Fixture::prepared(repo, tempfile::tempdir().expect("state"));
+    let reply = fixture
+        .send(
+            Call::post(
+                "/api/asks/answer",
+                json!({"task": "T7", "ask": "review-out-2", "answer": "drop it"}),
+            )
+            .with_token(&fixture.token)
+            .with_write_header(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let events = EventLog::read_all(&path).expect("read").events;
+    let answers = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::AskAnswered { .. }))
+        .count();
+    assert_eq!(answers, 1, "the answer is logged once");
+    let state = shprd_core::state::RunState::fold(&events).expect("folds");
+    assert_eq!(
+        state.tasks.get("T7").expect("T7").status,
+        shprd_core::state::TaskStatus::Dropped
+    );
+}
