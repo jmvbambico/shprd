@@ -181,6 +181,9 @@ pub trait TerminalHost: Send + Sync {
     fn keys(&self, pane: &str, keys: &[TermKey]) -> Result<(), String>;
 }
 
+/// One pane's last read: when, and what it answered.
+type Screen = (Instant, Result<String, String>);
+
 /// The host a service holds, with a `Debug` that never prints one, and the count
 /// of terminals open right now.
 #[derive(Clone, Default)]
@@ -188,7 +191,7 @@ pub struct TerminalPort {
     host: Option<Arc<dyn TerminalHost>>,
     open: Arc<AtomicUsize>,
     /// The last read of each watched pane, shared by every socket on it ([`SHARE`]).
-    screens: Arc<Mutex<HashMap<String, (Instant, Result<String, String>)>>>,
+    screens: Arc<Mutex<HashMap<String, Screen>>>,
 }
 
 impl TerminalPort {
@@ -682,6 +685,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn sockets_on_one_pane_share_a_read() {
         let host = Arc::new(Counting(AtomicUsize::new(0)));
         let port = TerminalPort::with(host.clone());
