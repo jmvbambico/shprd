@@ -571,7 +571,24 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
     let stdout = String::from_utf8_lossy(&output.stdout);
     match how {
         SigninOutput::ExitCode if output.status.success() => SignIn::SignedIn,
-        SigninOutput::ExitCode => SignIn::SignedOut,
+        SigninOutput::ExitCode => {
+            // A non-zero exit is "signed out" only when the CLI says so: a
+            // usage error (2), a missing command (127), a crash or a config
+            // problem exits non-zero too, and says nothing about the account.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.code() == Some(1) && says_signed_out(&format!("{stdout}\n{stderr}"))
+            {
+                SignIn::SignedOut
+            } else {
+                SignIn::Unknown(format!(
+                    "the probe exited with {} without saying the account is signed out",
+                    output
+                        .status
+                        .code()
+                        .map_or_else(|| String::from("no status"), |code| code.to_string())
+                ))
+            }
+        }
         SigninOutput::PiJson => pi_signin(&stdout),
         SigninOutput::ProviderList => {
             // The box is drawn on stdout by 1.x; stderr is read too, so a build
@@ -580,6 +597,24 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
             provider_list_signin(&format!("{stdout}\n{stderr}"))
         }
     }
+}
+
+/// Whether a probe's words say the account is signed out: `claude auth status`
+/// prints `"loggedIn": false`, `codex login status` prints "Not logged in".
+fn says_signed_out(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    let squeezed: String = lowered.split_whitespace().collect();
+    squeezed.contains("\"loggedin\":false")
+        || [
+            "not logged in",
+            "not signed in",
+            "logged out",
+            "not authenticated",
+            "no credentials",
+            "login required",
+        ]
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
 }
 
 /// `pi auth check --json`: `{"status":"ready"|"not_ready"|"invalid", ...}`
@@ -974,12 +1009,36 @@ project_dirs = []
         write_script(
             dir.path(),
             "fake",
-            "case \"$1\" in\n  auth) exit 1 ;;\nesac",
+            "case \"$1\" in\n  auth) echo '{\"loggedIn\": false}'; exit 1 ;;\nesac",
         );
         let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
         let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.version, None);
         assert_eq!(found.signin, SignIn::SignedOut);
+    }
+
+    /// A53: a bare non-zero exit, or one that is a usage error, is not proof of
+    /// a signed-out account.
+    #[test]
+    fn a_failing_probe_that_does_not_say_signed_out_is_unknown() {
+        for body in [
+            "exit 1",
+            "echo 'error: unrecognized subcommand' >&2; exit 2",
+            "exit 127",
+        ] {
+            let dir = match TempDir::new() {
+                Ok(dir) => dir,
+                Err(error) => panic!("tempdir failed: {error}"),
+            };
+            write_script(dir.path(), "fake", body);
+            let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
+            let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
+            assert!(
+                matches!(found.signin, SignIn::Unknown(_)),
+                "{body}: {:?}",
+                found.signin
+            );
+        }
     }
 
     #[test]
