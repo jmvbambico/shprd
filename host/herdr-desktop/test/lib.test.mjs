@@ -848,9 +848,9 @@ test("a prefixed task id (SHP-12) reads as it is, and an attempt label keeps its
   assert.equal(ref("SHP-12·a2"), "SHP-12·a2");
 });
 
-test("the login password rows ask for what each change needs, and the grant lapses after its time", async () => {
+test("the login password rows ask for what each change needs, and the user key is read from the person's shprd config", async () => {
   const { passwordRequest, passwordWord } = await import("../mods/lib/settings.js");
-  const { remember, recall, forget, unlockedUntil, grantHeader, GRANT_MS } = await import("../mods/lib/grant.js");
+  const { userKeyFile, readUserKey, userKeyHeader, needsUserKey } = await import("../mods/lib/userkey.js");
   assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a", again: "a" }).body, { password: "a" });
   assert.match(passwordRequest({ set: false, mode: "set", next: "  ", again: "  " }).error, /new password/);
   assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "b" }).error, /not the same/);
@@ -859,23 +859,25 @@ test("the login password rows ask for what each change needs, and the grant laps
   assert.match(passwordRequest({ set: true, mode: "clear" }).error, /current/);
   assert.deepEqual(passwordRequest({ set: true, mode: "clear", current: "c" }).body, { clear: true, current: "c" });
   assert.deepEqual(passwordRequest({ set: true, mode: "unlock", current: "c" }), { path: "/api/password/unlock", body: { password: "c" } });
-  assert.match(passwordRequest({ set: true, mode: "unlock" }).error, /unlock/);
+  assert.match(passwordRequest({ set: true, mode: "unlock" }).error, /login password/);
   assert.match(passwordRequest({ set: false, mode: "unlock", current: "c" }).error, /Set a password/);
   assert.equal(passwordWord({ data: { set: false } }), "Not set");
-  assert.equal(passwordWord({ data: { set: true } }, null), "Locked");
-  assert.equal(passwordWord({ data: { set: true, unlocked: true } }, null), "Unlocked", "the service's word for the popup's pairing");
-  assert.equal(passwordWord({ data: { set: true, unlocked: false } }, Date.now()), "Locked");
-  assert.match(passwordWord({ data: { set: true, unlocked: true } }, Date.now()), /^Unlocked until \d\d:\d\d$/);
-  // The service says 12 hours; it is never kept longer than that, and it lapses on time.
-  remember("g1", 43200, 1000);
-  assert.equal(recall(1000 + GRANT_MS - 1), "g1");
-  assert.deepEqual(grantHeader(1000), { "x-shprd-grant": "g1" });
-  assert.equal(unlockedUntil(1000), 1000 + GRANT_MS);
-  assert.equal(recall(1000 + GRANT_MS), null);
-  assert.equal(recall(1000), null, "once lapsed it is gone");
-  remember("g2", 10 * 24 * 3600, 0);
-  assert.equal(unlockedUntil(0), GRANT_MS, "capped at 12 hours");
-  forget();
-  assert.equal(recall(), null);
-  assert.equal(grantHeader(), null);
+  assert.equal(passwordWord({ data: { set: true, key: true } }), "Set");
+  assert.equal(passwordWord({ data: { set: true, key: false } }), "Set · enter it once here");
+  assert.equal(passwordWord(null), null);
+  // The key: <home>/.config/shprd/user.key, read fresh, trimmed, sent only for Accept and Override.
+  herdr.setHome("/private/tmp/shprd-test-2099-home");
+  assert.equal(userKeyFile(), "/private/tmp/shprd-test-2099-home/.config/shprd/user.key");
+  assert.equal(await readUserKey(), null, "no file, no key");
+  assert.equal(await userKeyHeader(), null);
+  herdr.putFile(userKeyFile(), "  \n");
+  assert.equal(await readUserKey(), null, "an empty file is no key");
+  herdr.putFile(userKeyFile(), "abc123\n");
+  assert.deepEqual(await userKeyHeader(), { "x-shprd-user-key": "abc123" });
+  herdr.putFile(userKeyFile(), () => {
+    throw new Error("denied");
+  });
+  assert.equal(await readUserKey(), null, "an unreadable file is no key");
+  assert.ok(needsUserKey("task.accept") && needsUserKey("task.override"));
+  assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
 });

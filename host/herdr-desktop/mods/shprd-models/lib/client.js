@@ -58,7 +58,7 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
-import { grantHeader, needsGrant } from "./grant.js";
+import { needsUserKey, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
 
 /** The first look at a service gives up after this many ms. */
@@ -1064,14 +1064,12 @@ export class Client {
   }
 
   /** `POST /api/action`: one of the person's actions on a task. */
-  action(payload) {
+  async action(payload) {
     // Accept and override are the person's own decision: over this token the service
-    // also wants the accept grant Settings got for the login password (`grant.js`,
-    // memory only). It is sent in a header, never in the body.
-    return this.call("POST", "/api/action", {
-      body: payload,
-      headers: needsGrant(payload?.kind) ? grantHeader() : null,
-    });
+    // also wants the user key Settings had it write when the login password was set
+    // (`userkey.js`). It is read fresh and sent in a header, never in the body.
+    const headers = needsUserKey(payload?.kind) ? await userKeyHeader() : null;
+    return this.call("POST", "/api/action", { body: payload, headers });
   }
 
   /** `POST /api/action` `need.dismiss`: take one notice or decision card off the board. */

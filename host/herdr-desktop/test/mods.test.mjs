@@ -1848,20 +1848,19 @@ test("the integration pull request is the one card For you adds once every task 
   assert.equal(integrationRow({ ...state, integration_pr: undefined }), null);
 });
 
-// SHP-124: Accept and Override over the token carry the accept grant Settings got for the
-// login password; the popup never asks for the password. End to end against a fake service
-// that keeps S34 (the token alone never accepts), with a task that touches a protected path.
+// SHP-124: Accept and Override over the token carry the user key the service writes to
+// ~/.config/shprd/user.key when the login password is set in Settings; the popup never asks
+// for the password. End to end against a fake service that keeps S34 (the token alone never
+// accepts), with a task that touches a protected path.
 
-/** A stand-in for `shprd serve` over real HTTP: password, unlock, grants and S34 on actions. */
-async function grantService({ password = "shprd test 2099" } = {}) {
+/** A stand-in for `shprd serve` over real HTTP: password, enter-once, the user key file and S34. */
+async function keyService({ password = "shprd test 2099" } = {}) {
   const http = await import("node:http");
-  const { createHash } = await import("node:crypto");
-  const sha = (x) => createHash("sha256").update(String(x)).digest("hex");
-  const grants = new Set();
-  // Pairings: hashes of secrets the popup holds; its secret is a grant once paired.
-  const pairs = new Set();
-  const live = (g) => grants.has(g) || pairs.has(sha(g));
-  const seen = { actions: [], landed: [], passwordsInActions: 0 };
+  // The key file lives in the stub's home, which is where the mods read it, as on a real machine.
+  const keyPath = () => `${herdr.home()}/.config/shprd/user.key`;
+  const keyNow = () => herdr.FILES.get(keyPath()) ?? null;
+  const writeKey = () => herdr.putFile(keyPath(), `k-${Date.now()}-${Math.random().toString(16).slice(2)}\n`);
+  const seen = { actions: [], landed: [], passwordsInActions: 0, bodiesWithKey: 0 };
   let set = password !== null;
   let current = password;
   const server = http.createServer(async (req, res) => {
@@ -1874,41 +1873,33 @@ async function grantService({ password = "shprd test 2099" } = {}) {
       res.end(JSON.stringify(value));
     };
     if (req.headers.authorization !== "Bearer t-2099") return send(401, { code: "unauthorized", message: "no" });
-    const grant = req.headers["x-shprd-grant"] ?? "";
-    if (path === "/api/password" && req.method === "GET") {
-      return send(200, { set, unlocked: set && (live(grant) || pairs.has(req.headers["x-shprd-pair"] ?? "")) });
-    }
+    if (path === "/api/password" && req.method === "GET") return send(200, { set, key: keyNow() !== null });
     if (path === "/api/password" && req.method === "POST") {
       if (set && body.current !== current) return send(409, { code: "refused", message: "the current password is needed" });
       if (body.clear) {
         set = false;
         current = null;
-        grants.clear();
-        pairs.clear();
+        herdr.FILES.delete(keyPath());
         return send(200, { ok: true });
       }
       if (String(body.password ?? "").trim() === "") return send(400, { code: "bad_request", message: "the password cannot be empty" });
       set = true;
       current = body.password;
-      grants.clear();
-      pairs.clear();
-      if (body.pair) pairs.add(body.pair);
-      const g = `g-${grants.size + 1}-${Date.now()}`;
-      grants.add(g);
-      return send(200, { ok: true, grant: g, expires_in: 43200 });
+      writeKey();
+      return send(200, { ok: true });
     }
     if (path === "/api/password/unlock") {
       if (!set || body.password !== current) return send(401, { code: "unauthorized", message: "that password did not work" });
-      const g = `u-${Date.now()}-${Math.random()}`;
-      grants.add(g);
-      if (body.pair) pairs.add(body.pair);
-      seen.pairSent = body.pair ?? null;
-      return send(200, { ok: true, grant: g, expires_in: 43200 });
+      if (keyNow() === null) writeKey();
+      return send(200, { ok: true });
     }
     if (path === "/api/action") {
-      seen.actions.push({ kind: body.kind, task: body.task, grant });
+      const given = req.headers["x-shprd-user-key"] ?? "";
+      seen.actions.push({ kind: body.kind, task: body.task, key: given !== "" });
       if (req.headers["x-shprd-password"]) seen.passwordsInActions += 1;
-      if ((body.kind === "task.accept" || body.kind === "task.override") && !(set && live(grant))) {
+      if (keyNow() !== null && raw.includes(keyNow().trim())) seen.bodiesWithKey += 1;
+      const ok = set && keyNow() !== null && given === keyNow().trim();
+      if ((body.kind === "task.accept" || body.kind === "task.override") && !ok) {
         return send(401, { code: "reauth", message: "enter your password again to do this" });
       }
       seen.landed.push(body.task);
@@ -1918,7 +1909,7 @@ async function grantService({ password = "shprd test 2099" } = {}) {
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
-  return { server, port, seen, grants, close: () => new Promise((r) => server.close(r)) };
+  return { server, port, seen, keyPath, keyNow, close: () => new Promise((r) => server.close(r)) };
 }
 
 /** A plain HTTP fetch for the fake service, independent of any global stub another test left. */
@@ -1962,7 +1953,7 @@ async function acceptView(client, task) {
   return view;
 }
 
-async function settingsView(client, pair = null) {
+async function settingsView(client) {
   const { default: Settings } = await import("../mods/shprd-settings/main.js");
   const view = new Settings();
   view.cx = { notify() {} };
@@ -1970,7 +1961,7 @@ async function settingsView(client, pair = null) {
   view.remoteBusy = null;
   view.refusal = null;
   view.passwordSaid = null;
-  view.pair = pair;
+  view.focusPassword = false;
   const box = () => {
     let v = "";
     return { value: () => v, set_value: (x) => (v = x) };
@@ -1985,89 +1976,121 @@ const texts = async (root) => {
   return walk(root).flatMap((n) => n.kids.filter((k) => typeof k === "string"));
 };
 
-test("protected-path Accept, end to end: refused with no grant shows one Settings line; Settings unlock; Accept goes straight through", async () => {
-  const { record } = await import("gpui-kit");
+test("protected-path Accept, end to end: refused with no user key shows one Settings line; Settings sets the password; Accept goes straight through, after a restart too", async () => {
+  const { record, click } = await import("gpui-kit");
+  herdr.reset();
+  herdr.setHome("/private/tmp/shprd-test-2099-home");
+  const service = await keyService({ password: null });
   // Each mod's own copy of the client, as the host loads them.
   const { Client } = await import("../mods/shprd-accept/lib/client.js");
   const { Client: SettingsClient } = await import("../mods/shprd-settings/lib/client.js");
-  herdr.reset();
-  const service = await grantService();
-  // Each mod is its own runtime: the popup's and Settings' grant.js copies share nothing.
-  const popupGrant = await import("../mods/shprd-accept/lib/grant.js");
-  const settingsGrant = await import("../mods/shprd-settings/lib/grant.js");
-  popupGrant.forget();
-  popupGrant.forgetPairing();
-  settingsGrant.forget();
-  const client = new Client({ base: `http://127.0.0.1:${service.port}`, dir: "/x", record: { port: service.port, id: "f" }, token: "t-2099" }, { fetch: httpFetch });
-  const settingsClient = new SettingsClient({ base: `http://127.0.0.1:${service.port}`, dir: "/x", record: { port: service.port, id: "f" }, token: "t-2099" }, { fetch: httpFetch });
+  const discovered = { base: `http://127.0.0.1:${service.port}`, dir: "/x", record: { port: service.port, id: "f" }, token: "t-2099" };
+  const client = new Client(discovered, { fetch: httpFetch });
+  const settingsClient = new SettingsClient(discovered, { fetch: httpFetch });
   record(true);
   try {
-    // 1. No grant: Accept is refused by the service (S34) and the popup shows one plain line,
-    //    with a button to Settings. No password field, nothing landed.
-    const t1 = PROTECTED_TASK("G124-1");
-    const popup = await acceptView(client, t1);
+    // 1. No password set, so no user key: the service refuses Accept (S34) and the popup shows
+    //    one plain line with a button to Settings. No password field, nothing landed.
+    const popup = await acceptView(client, PROTECTED_TASK("K124-1"));
     await popup.verb("task.accept");
     assert.equal(popup.closed, 0);
-    assert.equal(popup.locked, true, `refused for want of a grant, not: ${popup.error}`);
+    assert.equal(popup.locked, true, `refused for want of the user key, not: ${popup.error}`);
     assert.equal(popup.error, null, "the Settings line, not the service's refusal");
     assert.deepEqual(service.seen.landed, []);
+    assert.equal(service.seen.actions[0].key, false, "no key was there to send");
     const first = await texts(popup.render({}));
-    assert.ok(first.includes("In this desktop, a login password must be set or entered in Settings first to accept or override tasks."));
+    assert.ok(first.includes("A login password must be set in Settings first to accept or override tasks here."));
     assert.ok(first.includes("Open Settings"));
     assert.ok(!first.some((x) => /web|browser|forge|log ?in to|enter your password again/i.test(x)), `no web, forge or login words: ${first}`);
     assert.ok(!first.some((x) => /Continue|Enter your login password/.test(x)), "no password form in the popup");
     // The button opens Settings > Remote at the Login password row.
-    //    It carries only the hash of the popup's own secret, never the secret.
     const before = herdr.OVERLAYS.length;
-    const { walk } = await import("gpui-kit");
-    const button = walk(popup.render({})).find((n) => typeof n.props?.on_click === "function" && walk(n).some((k) => k.kids?.includes?.("Open Settings")));
-    const press = button?.props?.on_click ?? null;
-    if (press) press({});
-    else (await import("../mods/shprd-accept/lib/panel.js")).openSettings({ page: "remote", focus: "password", pair: popupGrant.pairing().hash });
+    const ran = click(popup.render({}), "locked-settings");
+    assert.deepEqual(ran.ran, ["locked-settings"], "the Open Settings button is there and opens Settings");
     const spec = herdr.OVERLAYS.at(-1);
     assert.equal(herdr.OVERLAYS.length, before + 1);
     assert.equal(spec.mod, "shprd-settings");
-    assert.equal(spec.props.page, "remote");
-    assert.equal(spec.props.focus, "password");
-    assert.equal(spec.props.pair, popupGrant.pairing().hash);
-    assert.ok(!JSON.stringify(spec.props).includes(popupGrant.pairing().secret), "the secret never leaves the popup");
+    assert.deepEqual({ page: spec.props.page, focus: spec.props.focus, pair: spec.props.pair }, { page: "remote", focus: "password", pair: undefined });
 
-    // 2. Settings: a wrong password unlocks nothing; the right one unlocks, masked boxes emptied.
-    const settings = await settingsView(settingsClient, spec.props.pair);
-    assert.equal(settings.passwordRead.data.set, true);
-    settings.pwBox("unlock").set_value("not it");
-    await settings.passwordCall("unlock");
-    assert.equal(settings.refusal?.text, "That password did not work.");
-    settings.pwBox("unlock").set_value("shprd test 2099");
-    await settings.passwordCall("unlock");
+    // 2. Settings: set the password (twice, masked boxes). The service writes the user key.
+    const settings = await settingsView(settingsClient);
+    assert.equal(settings.passwordRead.data.set, false);
+    settings.pwBox("next").set_value("shprd test 2099");
+    settings.pwBox("again").set_value("shprd test 2099");
+    await settings.passwordCall("set");
     assert.equal(settings.refusal, null);
-    assert.equal(settings.pwBox("unlock").value(), "", "the box is emptied");
-    assert.equal(settings.passwordRead.data.unlocked, true, "the service agrees it is unlocked");
-    assert.equal(settingsGrant.recall()?.includes?.("shprd test 2099") ?? false, false, "the password is never kept");
+    assert.equal(settings.passwordSaid, "Saved: Accept works in this desktop");
+    assert.equal(settings.pwBox("next").value(), "", "the boxes are emptied");
+    assert.equal(settings.passwordRead.data.key, true, "the service says the key is written");
+    assert.ok(service.keyNow(), "the key file is in the person's shprd config");
+    assert.equal(service.keyPath(), "/private/tmp/shprd-test-2099-home/.config/shprd/user.key");
 
     // 3. The same popup (another mod) now lands the task with one press, no prompt.
     await popup.verb("task.accept");
     assert.equal(popup.closed, 1, "Accept went straight through");
     assert.equal(popup.locked, false);
-    assert.deepEqual(service.seen.landed, ["G124-1"]);
-    assert.equal(service.seen.passwordsInActions, 0, "no password ever rides on an action");
-    // 4. A second task in the same desktop: one press again.
-    const popup2 = await acceptView(client, PROTECTED_TASK("G124-2"));
+    assert.deepEqual(service.seen.landed, ["K124-1"]);
+
+    // 4. A desktop restart: new clients and a new popup, nothing kept in memory. The key file
+    //    is still there, so Accept goes straight through again.
+    const { Client: Fresh } = await import("../mods/shprd-tasks/lib/client.js");
+    const restarted = new Fresh(discovered, { fetch: httpFetch });
+    const popup2 = await acceptView(restarted, PROTECTED_TASK("K124-2"));
     await popup2.verb("task.accept");
     assert.equal(popup2.closed, 1);
-    assert.deepEqual(service.seen.landed, ["G124-1", "G124-2"]);
-    // 5. Clearing the password in Settings ends the grant: the next Accept shows the line again.
+    assert.deepEqual(service.seen.landed, ["K124-1", "K124-2"]);
+    assert.equal(service.seen.passwordsInActions, 0, "no password ever rides on an action");
+    assert.equal(service.seen.bodiesWithKey, 0, "the key goes in a header, never a body");
+
+    // 5. Override carries it too.
+    await restarted.action({ kind: "task.override", task: "K124-3", reason: "shprd test" });
+    assert.deepEqual(service.seen.landed, ["K124-1", "K124-2", "K124-3"]);
+
+    // 6. Clearing the password in Settings removes the key: the next Accept shows the line again.
     settings.pwBox("current").set_value("shprd test 2099");
     await settings.passwordCall("clear");
-    const popup3 = await acceptView(client, PROTECTED_TASK("G124-3"));
-    await popup3.verb("task.accept");
-    assert.equal(popup3.locked, true);
-    assert.deepEqual(service.seen.landed, ["G124-1", "G124-2"]);
+    assert.equal(service.keyNow(), null, "clear removes the key file");
+    const popup4 = await acceptView(restarted, PROTECTED_TASK("K124-4"));
+    await popup4.verb("task.accept");
+    assert.equal(popup4.locked, true);
+    assert.deepEqual(service.seen.landed, ["K124-1", "K124-2", "K124-3"]);
   } finally {
     record(false);
-    popupGrant.forget();
-    popupGrant.forgetPairing();
-    settingsGrant.forget();
+    herdr.reset();
+    await service.close();
+  }
+});
+
+test("a password set elsewhere is entered once in Settings: a wrong one writes nothing, the right one writes the key", async () => {
+  herdr.reset();
+  herdr.setHome("/private/tmp/shprd-test-2099-home-b");
+  const service = await keyService();
+  const { Client } = await import("../mods/shprd-settings/lib/client.js");
+  const client = new Client({ base: `http://127.0.0.1:${service.port}`, dir: "/x", record: { port: service.port, id: "f" }, token: "t-2099" }, { fetch: httpFetch });
+  try {
+    const settings = await settingsView(client);
+    const { passwordWord } = await import("../mods/shprd-settings/lib/settings.js");
+    assert.equal(passwordWord(settings.passwordRead), "Set · enter it once here");
+    settings.pwBox("unlock").set_value("not it");
+    await settings.passwordCall("unlock");
+    assert.equal(settings.refusal?.text, "That password did not work.");
+    assert.equal(service.keyNow(), null);
+    settings.pwBox("unlock").set_value("shprd test 2099");
+    await settings.passwordCall("unlock");
+    assert.equal(settings.refusal, null);
+    assert.equal(settings.pwBox("unlock").value(), "", "the box is emptied");
+    assert.ok(service.keyNow());
+    assert.equal(passwordWord(settings.passwordRead), "Set");
+    // Opened from a refused Accept, the cursor waits in the first box the state needs.
+    const focused = [];
+    settings.pwBoxes.set("next", { ...settings.pwBox("next"), focus: () => focused.push("next") });
+    settings.pwBoxes.set("unlock", { ...settings.pwBox("unlock"), focus: () => focused.push("unlock") });
+    herdr.FILES.delete(service.keyPath());
+    settings.focusPassword = true;
+    await settings.readRemote();
+    assert.deepEqual(focused, ["unlock"]);
+  } finally {
+    herdr.reset();
     await service.close();
   }
 });
@@ -2080,14 +2103,14 @@ test("the row's Accept opens the popup, which presses it there, and the row post
   view.client = { action: async () => (posted += 1) };
   view.cx = { notify() {} };
   const before = herdr.OVERLAYS.length;
-  await view.verb(PROTECTED_TASK("G124-4"), "task.accept");
+  await view.verb(PROTECTED_TASK("K124-5"), "task.accept");
   assert.equal(posted, 0);
   const spec = herdr.OVERLAYS.at(-1);
   assert.equal(herdr.OVERLAYS.length, before + 1);
   assert.equal(spec.mod, "shprd-accept");
   assert.equal(spec.props.press, "task.accept");
   // Override opens the popup too, without pressing (its reason is asked there).
-  await view.verb(PROTECTED_TASK("G124-5"), "task.override");
+  await view.verb(PROTECTED_TASK("K124-6"), "task.override");
   assert.equal(posted, 0);
   assert.equal(herdr.OVERLAYS.at(-1).props.press, undefined);
 });

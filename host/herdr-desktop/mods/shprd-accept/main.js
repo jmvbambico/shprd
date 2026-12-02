@@ -57,7 +57,7 @@ import {
   words,
 } from "./lib/accept.js";
 import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
-import { forget, forgetPairing, needsGrant, pairing } from "./lib/grant.js";
+import { needsUserKey } from "./lib/userkey.js";
 import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
 import { H, RADIUS, TEXT, ref, tone } from "./lib/tokens.js";
@@ -339,12 +339,8 @@ export default class Accept extends View {
         try {
           return await this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra });
         } catch (err) {
-          if (err?.code === "reauth" && needsGrant(action)) {
-            // The grant is gone or never was: forget it, and say where to unlock.
-            forget();
-            forgetPairing();
-            this.locked = true;
-          }
+          // No user key (no login password set here yet, or cleared): say where to set it.
+          if (err?.code === "reauth" && needsUserKey(action)) this.locked = true;
           throw err;
         }
       },
@@ -1050,8 +1046,8 @@ export default class Accept extends View {
 
   /**
    * Accept or Override was refused for want of the login password: one plain line,
-   * and a button that opens Settings > Remote with the cursor in the Unlock box.
-   * The popup never asks for the password itself.
+   * and a button that opens Settings > Remote at the Login password row. The popup
+   * never asks for the password itself.
    */
   lockedLine(t, colors) {
     return h_flex()
@@ -1061,8 +1057,7 @@ export default class Accept extends View {
       .child(
         panelButton(t, "locked-settings", WORDS.openSettings, {
           kind: "secondary",
-          // Only the hash of this popup's secret goes to Settings; the secret stays here.
-          onClick: () => openSettings({ page: "remote", focus: "password", pair: pairing().hash }),
+          onClick: () => openSettings({ page: "remote", focus: "password" }),
         }),
       );
   }

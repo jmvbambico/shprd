@@ -17,7 +17,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { closeOverlay, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
+import { openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
 import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
@@ -446,12 +446,7 @@ export function settingsWindowClosed(id) {
  */
 export function openSettings(p = {}) {
   const open = settingsWindow();
-  // Opened with a pairing (from a refused Accept), an open window is reopened so it
-  // gets these props: a window's props are read once, when it opens.
-  if (open !== null && p.pair) {
-    closeOverlay(open.id);
-    settingsWindowClosed(open.id);
-  } else if (open !== null) return open.id;
+  if (open !== null) return open.id;
   const id = openOverlay({
     mod: "shprd-settings",
     kind: "dialog",

@@ -1136,14 +1136,15 @@ export function tunnelView(status, picked = null) {
  * What the Login password rows may send, or the one line that says why not.
  *
  * `set` is whether a password exists. Setting the first one needs the new one twice;
- * changing needs the current one too; clearing needs only the current one; unlocking
- * needs the password once (`current`). The password goes in the request body to the
+ * changing needs the current one too; clearing needs only the current one; entering
+ * it once (`unlock`, when it is set but this machine has no user key) needs it once
+ * (`current`). The password goes in the request body to the
  * service and nowhere else. `path` is the route it goes to.
  */
 export function passwordRequest({ set, mode, current = "", next = "", again = "" }) {
   if (mode === "unlock") {
     if (!set) return { error: "Set a password first." };
-    if (current === "") return { error: "Type the login password to unlock." };
+    if (current === "") return { error: "Type the login password." };
     return { path: "/api/password/unlock", body: { password: current } };
   }
   if (mode === "clear") {
@@ -1157,23 +1158,15 @@ export function passwordRequest({ set, mode, current = "", next = "", again = ""
   return { path: "/api/password", body: set ? { password: next, current } : { password: next } };
 }
 
-/** `HH:MM` for a time in ms, on the person's clock. */
-function clockOf(ms) {
-  const d = new Date(ms);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
-
 /**
- * The Login password row's status word: Not set, Locked, or Unlocked (until a time
- * when this window holds the grant). `until` is when Settings' own grant ends (ms),
- * or null; `read.data.unlocked` is the service's word for the grant or pairing asked about.
+ * The Login password row's status word. `read.data` is the service's `{ set, key }`:
+ * whether a password exists and whether the user key that lets Accept and Override
+ * through from the desktop is written.
  */
-export function passwordWord(read, until = null) {
+export function passwordWord(read) {
   if (!read?.data) return null;
   if (read.data.set !== true) return "Not set";
-  if (read.data.unlocked === false) return "Locked";
-  if (until !== null) return `Unlocked until ${clockOf(until)}`;
-  return read.data.unlocked === true ? "Unlocked" : "Locked";
+  return read.data.key === true ? "Set" : "Set · enter it once here";
 }
 
 /** The signed-in devices, one row each, with this one marked. */

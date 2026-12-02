@@ -90,7 +90,6 @@ import {
   removeRoleWrites,
   workflowRows,
 } from "./lib/settings.js";
-import { forget as forgetGrant, grantHeader, isPairHash, remember as rememberGrant, unlockedUntil } from "./lib/grant.js";
 import {
   badge,
   button,
@@ -250,11 +249,9 @@ export default class Settings extends View {
     // renews it, and `close()` (the app's, below) forgets it.
     this.window_ = props()?.overlay ?? null;
     settingsWindowOpened(this.window_, this.page);
-    // Opened from a refused Accept: the cursor waits in the Unlock box of the Login password row,
-    // and the popup's pairing hash (never its secret) goes with the password, so that
-    // popup's Accept goes straight through once this is unlocked.
-    this.pair = isPairHash(p.pair) ? p.pair : null;
-    if (p.focus === "password") this.pwBoxes.get("unlock")?.focus?.();
+    // Opened from a refused Accept: once the password's state is read, the cursor waits
+    // in the Login password row's first box (`readRemote`).
+    this.focusPassword = p.focus === "password";
     this.refresh();
     this.schedule();
     // No `nextCommand()` loop: a window has no key of its own. Shepherdr's settings
@@ -937,17 +934,20 @@ export default class Settings extends View {
     if (!this.client) return;
     const one = async (path) => {
       try {
-        // The password's read carries the grant, so "Unlocked" is the service's word too.
-        const headers = path === "/api/password" ? { ...(grantHeader() ?? {}), ...(this.pair ? { "x-shprd-pair": this.pair } : {}) } : null;
-        return { data: await this.client.call("GET", path, { strict: true, headers }) };
+        return { data: await this.client.call("GET", path, { strict: true }) };
       } catch (err) {
         return err?.status === 404 ? { unavailable: true } : { error: reason(err) };
       }
     };
     const [tunnel, sessions, password] = await Promise.all([one("/api/tunnels"), one("/api/sessions"), one("/api/password")]);
-    // A grant the service no longer knows (it restarted, or the password changed) is dropped.
-    if (password?.data?.unlocked === false) forgetGrant();
     this.passwordRead = password;
+    if (this.focusPassword && password?.data) {
+      // Not set: the new password's box. Set but not entered on this machine: the
+      // Enter-it-once box. Already entered: nothing to type.
+      this.focusPassword = false;
+      const first = password.data.set !== true ? "next" : password.data.key !== true ? "unlock" : null;
+      if (first) this.pwBox(first)?.focus?.();
+    }
     this.tunnelRead = tunnel;
     this.sessionRead = sessions;
     this.cx.notify();
@@ -980,26 +980,13 @@ export default class Settings extends View {
   }
 
   /**
-   * Sets, changes, clears or unlocks with the login password; the service's own
-   * sentence is shown if it refuses. A set, a change or an unlock hands back an
-   * accept grant, kept in memory only (`grant.js`), so Accept and Override go
-   * straight through; a clear forgets it.
+   * Sets, changes, clears or enters once (`unlock`) the login password; the service's
+   * own sentence is shown if it refuses. A set, a change or an entry has the service
+   * write the user key (`~/.config/shprd/user.key`), which the mods send with Accept
+   * and Override from then on, restarts included; a clear removes it.
    */
   async passwordCall(mode) {
     if (!this.client || this.remoteBusy !== null) return;
-    if (mode === "lock") {
-      // Ends Settings' own grant and the pairing of the popup that opened it, on the service too.
-      const grant = grantHeader()?.["x-shprd-grant"] ?? "";
-      forgetGrant();
-      try {
-        await this.client.call("POST", "/api/password/lock", { body: { grant, pair: this.pair ?? "" } });
-      } catch {
-        // A lock the service did not hear: the grant still ends on its own within 12 hours.
-      }
-      this.passwordSaid = "Locked";
-      await this.readRemote();
-      return;
-    }
     const set = this.passwordRead?.data?.set === true;
     const value = (name) => this.pwBox(name).value?.() ?? "";
     const current = mode === "unlock" ? value("unlock") : value("current");
@@ -1014,19 +1001,9 @@ export default class Settings extends View {
     this.remoteBusy = "password";
     this.cx.notify();
     try {
-      const body = this.pair && mode !== "clear" ? { ...asked.body, pair: this.pair } : asked.body;
-      const reply = await this.client.call("POST", asked.path, { body });
+      await this.client.call("POST", asked.path, { body: asked.body });
       for (const name of ["unlock", "current", "next", "again"]) this.pwBox(name).set_value?.("");
-      if (mode === "clear") forgetGrant();
-      else rememberGrant(reply?.grant, reply?.expires_in);
-      this.passwordSaid =
-        mode === "clear"
-          ? "Password cleared"
-          : this.pair
-            ? "Unlocked: Accept goes straight through"
-            : mode === "unlock"
-              ? "Unlocked"
-              : "Password saved";
+      this.passwordSaid = mode === "clear" ? "Password cleared" : "Saved: Accept works in this desktop";
     } catch (err) {
       this.refusal =
         mode === "unlock" && (err?.status === 401 || err?.code === "unauthorized")
@@ -2273,9 +2250,10 @@ export default class Settings extends View {
 
   /**
    * The Login password: the one password the web app signs in with, and the one
-   * that unlocks Accept and Override in this desktop. Typed only here, in masked
-   * boxes: once to unlock, the new one twice to set, the current one to change or
-   * clear. The Accept popup never asks for it.
+   * that lets Accept and Override through in this desktop. Typed only here, in
+   * masked boxes: the new one twice to set, once to enter it on a machine that has
+   * no user key yet, the current one to change or clear. The Accept popup never
+   * asks for it.
    */
   passwordSection(t, colors) {
     const read = this.passwordRead ?? null;
@@ -2283,8 +2261,9 @@ export default class Settings extends View {
     const blocks = [this.heading(t, "Login password")];
     if (missing) return v_flex().w_full().children([...blocks, missing]);
     const set = read.data.set === true;
+    // Set, but the user key is not written here (another machine set it, or it was removed).
+    const enter = set && read.data.key !== true;
     const busy = this.remoteBusy !== null;
-    const until = set ? unlockedUntil() : null;
     const box = (name, label) =>
       v_flex()
         .gap(3)
@@ -2306,12 +2285,12 @@ export default class Settings extends View {
         .text_size(TEXT.label)
         .text_color(this.refusal?.key === "password" ? colors.red : t.dim)
         .child(this.refusal?.key === "password" ? this.refusal.text : (this.passwordSaid ?? ""));
-    if (set) {
+    if (enter) {
       blocks.push(
         this.row(t, {
-          title: "Unlock Accept",
-          about: "Type it once and Accept and Override go straight through in this desktop, until it restarts or 12 hours pass.",
-          status: passwordWord(read, until),
+          title: "Enter it once",
+          about: "Type it once here and Accept and Override go straight through in this desktop from then on, restarts included.",
+          status: passwordWord(read),
           below: v_flex()
             .gap(8)
             .child(box("unlock", "Login password"))
@@ -2320,13 +2299,10 @@ export default class Settings extends View {
                 .gap(8)
                 .items_center()
                 .child(
-                  button(t, "password-unlock", this.remoteBusy === "password" ? "Checking…" : "Unlock", {
+                  button(t, "password-unlock", this.remoteBusy === "password" ? "Checking…" : "Enter", {
                     disabled: busy,
                     onClick: () => this.passwordCall("unlock"),
                   }),
-                )
-                .when(until !== null || read.data.unlocked === true, (el) =>
-                  el.child(button(t, "password-lock", "Lock", { disabled: busy, onClick: () => this.passwordCall("lock") })),
                 )
                 .child(said()),
             ),
@@ -2338,8 +2314,8 @@ export default class Settings extends View {
         title: set ? "Change or clear" : "Set one",
         about: set
           ? "The web app signs in with it too. Type the current one to change or clear it."
-          : "Accept and Override in this desktop need it, and the web app signs in with it.",
-        status: set ? null : passwordWord(read, until),
+          : "Accept and Override in this desktop need it, and the web app signs in with it. Set it once; it is kept.",
+        status: enter ? null : passwordWord(read),
         below: v_flex()
           .gap(8)
           .when(set, (el) => el.child(box("current", "Current password")))
@@ -2358,7 +2334,7 @@ export default class Settings extends View {
               .when(set, (el) =>
                 el.child(button(t, "password-clear", "Clear", { disabled: busy, onClick: () => this.passwordCall("clear") })),
               )
-              .when(!set, (el) => el.child(said())),
+              .when(!enter, (el) => el.child(said())),
           ),
       }),
     );
