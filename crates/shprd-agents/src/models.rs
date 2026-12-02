@@ -1088,8 +1088,13 @@ parser = "codex_catalog""#,
             "opencode/a b",
             "pi/Command Code/x --y",
         ] {
-            let err = AgentRef::parse(bad, &specs()).unwrap_err();
-            assert!(matches!(err, ModelError::LooksLikeFlags { .. }), "{bad}");
+            assert!(
+                matches!(
+                    AgentRef::parse(bad, &specs()),
+                    Err(ModelError::LooksLikeFlags { .. })
+                ),
+                "{bad}"
+            );
         }
         // A provider name with a space stays valid.
         assert!(AgentRef::parse("pi/Command Code/deepseek/v4", &specs()).is_ok());

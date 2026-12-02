@@ -5144,7 +5144,7 @@ project_dirs = []
             "[roles.worker]\nagent = \"pi\"\nmodel = \"Command Code/deepseek/x\"\neffort = \"high\"\n",
         );
         env.programs.push(Program {
-            spec: fake_spec("pi"),
+            spec: fake_spec_with("pi", true),
             installed: true,
         });
         let catalog = Catalog {
