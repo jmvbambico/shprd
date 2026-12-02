@@ -1523,6 +1523,14 @@ async fn open_agent(
     Ok(Json(AgentTabDto::from(opened?)))
 }
 
+/// The most screen lines one output read returns.
+const MAX_OUTPUT_LINES: usize = 2000;
+
+/// Clamp a `lines=` value to a sane range (at least 1, at most `MAX_OUTPUT_LINES`).
+fn clamp_output_lines(lines: usize) -> usize {
+    lines.clamp(1, MAX_OUTPUT_LINES)
+}
+
 /// `GET /api/agents/{id}/output?lines=N`: one agent's recent screen.
 async fn agent_output(
     State(state): State<AppState>,
@@ -1533,6 +1541,7 @@ async fn agent_output(
         .get("lines")
         .and_then(|lines| lines.parse::<usize>().ok())
         .unwrap_or(120);
+    let lines = clamp_output_lines(lines);
     let live = state.live.clone();
     Ok(Json(blocking(move || live.output(&id, lines)).await??))
 }
