@@ -94,10 +94,13 @@ export function useBoard(client: ApiClient): Board {
         if (board === null) {
           return;
         }
-        absorb(events, board);
+        // The floor is set before the events are absorbed: a page opened during a
+        // restart reads its first board with the whole log a poll from 0 brought,
+        // which is history, not news (ND8).
         if (floor.current === null) {
           floor.current = board.seq;
         }
+        absorb(events, board);
         live.seed(board.seq);
         if (next !== null) {
           held.current = next;
