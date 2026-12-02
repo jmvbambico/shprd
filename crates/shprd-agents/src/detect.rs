@@ -21,6 +21,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a running probe is asked whether it has exited.
+#[cfg(test)]
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How long to wait before each retry of a spawn the kernel refused with
@@ -260,48 +261,42 @@ pub fn run_with_timeout(
     })?;
     // The pipes are drained while the probe runs: a listing larger than the
     // pipe's buffer (codex's model catalog is a quarter of a megabyte) would
-    // otherwise block the child on its own write and read as a timeout.
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            let _ = sender.send(bytes);
-        });
-        receiver
-    };
-    let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-    let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    // otherwise block the child on its own write and read as a timeout. The
+    // readers fill shared buffers, so a descendant that outlives the probe and
+    // holds a pipe costs nothing already written (NA29).
+    let out = shprd_core::spawn::Capture::start(child.stdout.take());
+    let err = shprd_core::spawn::Capture::start(child.stderr.take());
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(source) => {
-                kill(&mut child);
-                return Err(DetectError::Wait {
-                    program: program.to_owned(),
-                    source,
-                });
-            }
-        }
-        if Instant::now() >= deadline {
+    let status = match shprd_core::spawn::wait_until(&mut child, deadline) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
             kill(&mut child);
             return Err(DetectError::Timeout {
                 program: program.to_owned(),
                 timeout,
             });
         }
-        thread::sleep(POLL_INTERVAL);
+        Err(source) => {
+            kill(&mut child);
+            return Err(DetectError::Wait {
+                program: program.to_owned(),
+                source,
+            });
+        }
     };
+    // A descendant may still hold a pipe: wait a short while for the close,
+    // then take what was written and go on without waiting for EOF. The group
+    // is killed so the descendant (and its reader thread) does not linger.
+    let grace = Instant::now() + DRAIN_GRACE;
+    let closed = out.wait_closed(grace) & err.wait_closed(grace);
+    if !closed {
+        #[cfg(unix)]
+        let _group_signalled = kill_group(child.id());
+    }
     Ok(Output {
         status,
-        // A descendant that outlived the probe may still hold the pipe: wait a
-        // short while for what was written, then go on without waiting for EOF.
-        stdout: out.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
-        stderr: err.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
+        stdout: out.take(),
+        stderr: err.take(),
     })
 }
 
@@ -1243,6 +1238,20 @@ project_dirs = []
             !alive(pid),
             "the background child {pid} survived the timeout"
         );
+    }
+
+    /// NA29 / A51: a probe whose child leaves a descendant holding stdout still
+    /// answers with what it printed.
+    #[test]
+    fn a_descendant_holding_the_pipe_keeps_the_probe_output() {
+        let dir = match TempDir::new() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        write_script(dir.path(), "holder", "echo 1.2.3\n(sleep 5 &)\nexit 0");
+        let out = run_with_timeout(&dir.path().join("holder"), &[], &[], PROBE_TIMEOUT)
+            .expect("the probe exits at once");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1.2.3");
     }
 
     #[test]
