@@ -89,6 +89,7 @@ import {
 import { herdrSpaceOf } from "./lib/tree.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { BEAT_MS, PANE_FLOOR_MS, keyOf, readFeed } from "./lib/feed.js";
+import { followDir } from "./lib/watch.js";
 
 /** How often the chat reads the conversation when nothing wakes it, ms. */
 const FLOOR_MS = 3000;
@@ -659,12 +660,49 @@ export default class Chat extends View {
   }
 
   /**
+   * Follows the change file for this chat's own page: the service bumps its `chat`
+   * counter when an agent's transcript grows, and only the chat reads that. The
+   * window's token carries no such poke (ND20), so the reader, the tab bar and the
+   * other panes are left alone while an agent streams.
+   */
+  followTranscript(cx) {
+    const dir = this.client?.dir;
+    if (!dir || typeof cx?.spawn !== "function") return;
+    followDir(
+      this,
+      dir,
+      (change) => {
+        const chat = change.chat ?? null;
+        if (this.chatSeen === undefined) {
+          this.chatSeen = chat;
+          return;
+        }
+        if (chat === null || chat === this.chatSeen) return;
+        this.chatSeen = chat;
+        this.chatDue = true;
+        this.refresh(cx, "feed");
+      },
+      { spawn: (work) => cx.spawn(work) },
+    );
+  }
+
+  /**
    * The chat's short beat: the shared requests it takes (a pick from the model menu,
    * "show the card", "take the keyboard"), here and never from `render`, because a
    * shared write repaints every mod (D19); and the reader's token, which says when
    * the board or the settings moved.
    */
   beat(cx) {
+    // Which conversation is shown is worked out here, not in `render`, which a read
+    // must not start from (D19): the task the panel opened, or another repository's space.
+    if (this.thread || this.fixed === null) this.follow_space();
+    // Another repository's space: its conversation as last read is drawn now and
+    // the read adds what is new (the same service, so its cursors still hold).
+    if (this.slot !== undefined && this.slotKey() !== this.slot) {
+      this.forget(false);
+      this.refresh();
+    }
+    this.followTranscript(cx);
     this.takeReply();
     this.focusCard();
     this.takeComposer();
@@ -1317,13 +1355,6 @@ export default class Chat extends View {
   }
 
   render() {
-    if (this.thread || this.fixed === null) this.follow_space();
-    // Another repository's space: its conversation as last read is drawn now and
-    // the read adds what is new (the same service, so its cursors still hold).
-    if (this.slot !== undefined && this.slotKey() !== this.slot) {
-      this.forget(false);
-      this.refresh();
-    }
     this.revalidate();
     const t = theme();
     const colors = tone(t);

@@ -66,6 +66,8 @@ import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 
 /** How often the bar keeps a shprd space on its coordinator's tab, ms (Herdr's own data, no request). */
 const KEEP_MS = 1000;
+/** How often the bar looks at the shown tab and panel for what a draw used to do, ms. */
+const LOOK_MS = 300;
 
 /**
  * How wide the bar has to be for a panel button to keep its word.
@@ -142,6 +144,7 @@ export default class Tabs extends View {
     // Keeping the coordinator's tab selected may select a tab and write shared state:
     // that is a beat's work, never `render`'s (D19).
     cx.timer.every(KEEP_MS, () => this.keepCoordinator(this.space()));
+    cx.timer.every(LOOK_MS, () => this.look());
     // The keys' way in (`layout:shprd` in keys.json): Ctrl+Shift+N comes here as
     // `new-task`, because this bar is always on screen and the Tasks panel's own
     // mod is not when the panel is hidden — so it is shown first, then asked for
@@ -264,6 +267,26 @@ export default class Tabs extends View {
     const space = this.space()?.id;
     if (space) this.memory.set(space, child);
     this.cx?.notify?.();
+  }
+
+  /**
+   * What the bar used to do while drawing: closing an ended task's tab when the shown
+   * tab changed, and putting a space's panel back. Both close tabs, write shared
+   * state or run layout commands, which is a beat's work and never `render`'s (D19).
+   */
+  look() {
+    try {
+      const rows = tabRows(this.space(), panes(), this.state, coordinatorProgram(this.settings, this.icons), this.icons);
+      // Leaving a tab is when an ended task's tab can close: sweep when the shown tab changes.
+      const shownTab = rows.find((row) => row.active)?.id ?? null;
+      if (shownTab !== this.sweptActive) {
+        this.sweptActive = shownTab;
+        sweepTaskTabs(this.state);
+      }
+      this.syncPanel();
+    } catch {
+      // A window that is changing has nothing to look at; the next beat will.
+    }
   }
 
   /**
@@ -439,16 +462,9 @@ export default class Tabs extends View {
     const colors = tone(t);
     const space = this.space();
     const rows = tabRows(space, panes(), this.state, coordinatorProgram(this.settings, this.icons), this.icons);
-    // Leaving a tab is when an ended task's tab can close: sweep when the shown tab changes.
-    const shownTab = rows.find((row) => row.active)?.id ?? null;
-    if (shownTab !== this.sweptActive) {
-      this.sweptActive = shownTab;
-      sweepTaskTabs(this.state);
-    }
     const pills = rows.map((row) => this.pill(t, colors, row));
     // The buttons are data until they are drawn: the same list is what says which
     // stacks the panel has, and each becomes one element below.
-    this.syncPanel();
     const buttons = panelButtons(this.state, shownPanel(layout()));
     const w = window();
     // A bare window with its own title bar keeps the traffic lights clear: the

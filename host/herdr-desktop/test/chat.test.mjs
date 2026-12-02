@@ -15,7 +15,8 @@ import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { record, walk } from "gpui-kit";
 import Chat from "../mods/shprd-chat/main.js";
-import { serviceFile } from "../mods/lib/client.js";
+import { changeFile, serviceFile } from "../mods/lib/client.js";
+import { stopFollowing } from "../mods/lib/watch.js";
 import {
   BUBBLE_MAX,
   CHAT_MOD,
@@ -225,6 +226,9 @@ test("the next request asks from the cursor the last page answered with", () => 
  * that is running; a client with no record beside it would look like a restart.
  */
 function panel(answers = [page()]) {
+  // A change-file watch that waits, as Herdr's does: the stub's default answers at once,
+  // which a followed change file (the chat's own transcript follow) would spin on.
+  herdr.setWatch(() => new Promise(() => {}));
   const run = context();
   const calls = [];
   const queue = Array.isArray(answers) ? answers.slice() : [answers];
@@ -1147,4 +1151,29 @@ test("a pass moves only the board: the chat reads the board, not its conversatio
   // A send or a switch reads it whatever the floor.
   await view.refresh();
   assert.equal(chats(), 3);
+});
+
+test("a growing transcript reads the chat alone: the chat follows the change file's chat counter (ND20)", async () => {
+  const { view, calls, cx } = panel([page(), page(), page(), page()]);
+  view.loaded = new Set();
+  view.client.state = async () => ({ version: "v1", tasks: [], asks: [] });
+  await view.refresh();
+  const chats = () => calls.filter((call) => call.method === "GET" && call.path.startsWith("/api/chat")).length;
+  const before = chats();
+  const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let n = 0;
+  const write = (chat) => herdr.putFile(changeFile("/state"), JSON.stringify({ seq: 1, at_ms: 100 + chat, stamp: 100, chat }));
+  write(1);
+  herdr.setWatch(() => new Promise((resolve) => setTimeout(() => resolve([changeFile("/state")]), 3)));
+  view.followTranscript({ ...cx, spawn: (work) => work });
+  await settle();
+  assert.equal(chats(), before, "the first look at the file is only a baseline");
+  for (n = 2; n <= 3; n += 1) {
+    write(n);
+    await settle();
+  }
+  assert.ok(chats() > before, "a transcript poke reads the conversation");
+  assert.ok(!view.settingsDue, "and never the settings");
+  herdr.setWatch(() => new Promise(() => {}));
+  stopFollowing(view);
 });

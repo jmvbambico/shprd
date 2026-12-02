@@ -45,6 +45,7 @@ import {
   parseChange,
   readChange,
   sameChange,
+  settingsStamp,
 } from "../mods/lib/watch.js";
 
 /** A fake `fetch`: `routes` maps a URL path to `{status, body}` or a function. */
@@ -482,6 +483,9 @@ test("a refusal body without words still says something", () => {
 
 test("the change file is parsed, and a partial one is not a change", () => {
   assert.deepEqual(parseChange('{"seq": 4, "at_ms": 100}'), { seq: 4, at: 100 });
+  assert.deepEqual(parseChange('{"seq": 4, "at_ms": 100, "stamp": 90, "chat": 2}'), { seq: 4, at: 100, stamp: 90, chat: 2 });
+  assert.equal(settingsStamp({ seq: 4, at: 100, stamp: 90, chat: 2 }), settingsStamp({ seq: 4, at: 250, stamp: 90, chat: 3 }), "a transcript poke is no new stamp");
+  assert.notEqual(settingsStamp({ seq: 4, at: 100 }), settingsStamp({ seq: 4, at: 250 }), "an older service stamps by its write time");
   assert.deepEqual(parseChange('{"seq": 4}'), { seq: 4, at: null });
   assert.deepEqual(parseChange('{"at_ms": 100}'), { seq: null, at: 100 });
   assert.equal(parseChange(""), null);

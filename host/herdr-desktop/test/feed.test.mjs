@@ -200,3 +200,42 @@ test("a change-file loop is one per owner: a round trip between spaces leaves on
   assert.deepEqual(cancelled, ["/a", "/b", "/a"]);
   assert.deepEqual(seen, [], "no loop reported its baseline");
 });
+
+test("a transcript poke is no read: no state request and no token for it (ND20)", async () => {
+  const dir = stateDir("/home/ana", {});
+  herdr.setHome("/home/ana");
+  herdr.putFile(serviceFile(dir), JSON.stringify({ port: 7001, id: "id-one", pid: 1 }));
+  herdr.putFile(tokenFile(dir), "t\n");
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/shop" }]);
+  const state = { board: { seq: 1, version: "v1", tasks: [], live_agents: [] } };
+  const doFetch = boardFetch(state);
+  const writes = [];
+  // The service writes the change file ten times while an agent streams: the stamp
+  // stays, the time and the transcript counter move.
+  const files = [
+    '{"seq":1,"at_ms":100,"stamp":100}',
+    ...Array.from({ length: 10 }, (_, n) => `{"seq":1,"at_ms":${200 + n},"stamp":100,"chat":${n + 1}}`),
+    '{"seq":2,"at_ms":400,"stamp":400,"chat":10}',
+  ];
+  let at = 0;
+  const io = {
+    fetch: doFetch,
+    get: herdr.shared,
+    put: (key, value) => {
+      writes.push(value);
+      herdr.setShared(key, value);
+    },
+    watchIo: { read: async () => files[Math.min(at, files.length - 1)], watch: () => new Promise((resolve) => (at < files.length ? setTimeout(() => resolve([`${dir}/changes`]), 3) : undefined)) },
+  };
+  const reader = new BoardReader(io);
+  const cx = { sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))), spawn: (work) => work(cx), timer: { every() {} } };
+  await reader.read(cx);
+  const before = doFetch.calls.filter((call) => call.startsWith("GET /api/state")).length;
+  const loop = reader.follow(cx, reader.client);
+  for (; at < files.length; at += 1) await new Promise((resolve) => setTimeout(resolve, 15));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const reads = doFetch.calls.filter((call) => call.startsWith("GET /api/state")).length - before;
+  assert.ok(reads <= 2, `the first stamp and the real change read, the ten transcript pokes do not: ${reads} reads`);
+  stopFollowing(reader);
+  void loop;
+});

@@ -27,6 +27,8 @@ pub struct Hub {
     /// The state directory whose change file a publish rewrites, when the service
     /// was given one. A hub a test makes by hand touches no file.
     state_dir: Option<Arc<PathBuf>>,
+    /// How many transcript pokes there have been.
+    chat: Arc<AtomicU64>,
 }
 
 impl Hub {
@@ -45,6 +47,7 @@ impl Hub {
             notify: Arc::new(Notify::new()),
             closing: Arc::new(AtomicBool::new(false)),
             state_dir: Some(Arc::new(state_dir.into())),
+            chat: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -80,6 +83,20 @@ impl Hub {
         let seq = self.last();
         if let Some(dir) = self.change_dir()
             && let Err(err) = crate::changes::touch(dir, seq)
+        {
+            tracing::warn!(%err, dir = %dir.display(), "could not write the change file a watching mod reads");
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Like [`Hub::poke`] for an agent's transcript that grew: it wakes the waiters
+    /// and moves the change file's `at_ms` and `chat`, but not its `stamp`, so a mod
+    /// that re-reads the board or the settings on a moved stamp does not (ND20).
+    pub fn poke_transcript(&self) {
+        let seq = self.last();
+        let chat = self.chat.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(dir) = self.change_dir()
+            && let Err(err) = crate::changes::touch_transcript(dir, seq, chat)
         {
             tracing::warn!(%err, dir = %dir.display(), "could not write the change file a watching mod reads");
         }

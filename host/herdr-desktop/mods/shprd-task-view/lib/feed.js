@@ -28,7 +28,7 @@ import { setShared, shared } from "herdr";
 
 import { UNCHANGED, activeFolder, attach, heldVersion, isMiss, normalizeFolder, singleFlight } from "./client.js";
 import { sweep } from "./optimistic.js";
-import { followDir } from "./watch.js";
+import { followDir, settingsStamp } from "./watch.js";
 
 /** The shared key the reader publishes its token under. */
 export const FEED = "board.feed";
@@ -151,7 +151,11 @@ export class BoardReader {
       this,
       dir,
       (change) => {
-        this.stamps.set(dir, `${change.seq ?? ""}:${change.at ?? ""}`);
+        // A transcript that grew moves neither the board nor the settings: the chats
+        // follow their own transcript, and no token, repaint or read is due (ND20).
+        const stamp = settingsStamp(change);
+        if (this.stamps.get(dir) === stamp) return;
+        this.stamps.set(dir, stamp);
         this.read(cx);
       },
       { spawn: (work) => cx.spawn(work), ...(this.io.watchIo ?? {}) },
