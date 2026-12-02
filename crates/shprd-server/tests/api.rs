@@ -63,6 +63,10 @@ impl Fixture {
     fn prepared(repo: TempDir, state: TempDir) -> Self {
         let app =
             App::prepare(repo.path(), PORT, &Actor::Human, state.path(), None).expect("prepare");
+        // A person-only answer over the token also carries the web password.
+        shprd_remote::PasswordStore::new(state.path())
+            .set_with_cost(TEST_PASSWORD, 8, 1, 1)
+            .expect("the password sets");
         let info = app.info();
         // Read the token the way a client does: from the state directory.
         let token = std::fs::read_to_string(&info.token_path).expect("the token file");
@@ -115,6 +119,9 @@ impl Fixture {
 }
 
 /// One request under construction.
+/// The password the fixture sets and a person-only call sends.
+const TEST_PASSWORD: &str = "shprd test password";
+
 struct Call {
     method: Method,
     uri: String,
@@ -122,6 +129,7 @@ struct Call {
     write_header: bool,
     origin: Option<String>,
     if_none_match: Option<String>,
+    password: Option<String>,
     body: Option<Value>,
 }
 
@@ -134,6 +142,7 @@ impl Call {
             write_header: false,
             origin: None,
             if_none_match: None,
+            password: None,
             body: None,
         }
     }
@@ -146,6 +155,7 @@ impl Call {
             write_header: false,
             origin: None,
             if_none_match: None,
+            password: None,
             body: Some(body),
         }
     }
@@ -157,6 +167,13 @@ impl Call {
 
     fn with_write_header(mut self) -> Self {
         self.write_header = true;
+        self
+    }
+
+    /// Carries the person's password, the proof a person-only answer needs
+    /// over the token door.
+    fn with_password(mut self) -> Self {
+        self.password = Some(TEST_PASSWORD.to_string());
         self
     }
 
@@ -186,6 +203,9 @@ impl Call {
         }
         if let Some(origin) = &self.origin {
             builder = builder.header(header::ORIGIN, origin);
+        }
+        if let Some(password) = &self.password {
+            builder = builder.header("x-shprd-password", password);
         }
         let body = match &self.body {
             Some(value) => {
@@ -1609,6 +1629,7 @@ async fn answer_spent_card(answer: &str) -> (Fixture, shprd_core::state::RunStat
                 json!({"task": "T7", "ask": "review-out-2", "answer": answer}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;
@@ -1636,6 +1657,53 @@ async fn taking_a_spent_review_as_it_is_records_the_override_that_lets_it_land()
         "the task can now land: {:?}",
         shprd_core::rules::ready_to_land(task)
     );
+}
+
+/// Sends one spent-review answer with the bare token (no person proof) and
+/// returns the status and the run folded afterwards.
+async fn answer_spent_card_bare(answer: &str) -> (StatusCode, shprd_core::state::RunState) {
+    let fixture = Fixture::prepared(spent_review_repo(), tempfile::tempdir().expect("state"));
+    let reply = fixture
+        .send(
+            Call::post(
+                "/api/asks/answer",
+                json!({"task": "T7", "ask": "review-out-2", "answer": answer}),
+            )
+            .with_token(&fixture.token)
+            .with_write_header(),
+        )
+        .await;
+    let events = EventLog::read_all(&fixture.repo.path().join(".shprd").join("events.jsonl"))
+        .expect("read the log")
+        .events;
+    (
+        reply.status,
+        shprd_core::state::RunState::fold(&events).expect("folds"),
+    )
+}
+
+#[tokio::test]
+async fn the_bare_token_cannot_take_or_drop_a_spent_review() {
+    for answer in ["take it as it is", "drop it"] {
+        let (status, state) = answer_spent_card_bare(answer).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+        let task = state.tasks.get("T7").expect("T7");
+        assert!(task.overrides.is_empty(), "no override was recorded");
+        assert_ne!(task.status, shprd_core::state::TaskStatus::Dropped);
+        assert!(
+            state
+                .asks
+                .get(&("T7".to_string(), "review-out-2".to_string()))
+                .is_some_and(|ask| ask.answer.is_none()),
+            "the card is still open"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_bare_token_may_still_answer_a_card_that_confirms_nothing() {
+    let (status, _) = answer_spent_card_bare("retry with another round").await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1775,6 +1843,7 @@ async fn review_again_on_a_stuck_review_needs_a_host_and_consumes_nothing_withou
                 json!({"task": "T1", "ask": ask, "answer": "review again"}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;
@@ -1840,6 +1909,7 @@ async fn review_again_on_a_stuck_review_starts_a_new_review_when_the_service_has
                 json!({"task": "T1", "ask": ask, "answer": "review again"}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;
@@ -1965,6 +2035,7 @@ async fn answer_drop_proposal(
                 json!({"task": "T1", "ask": "propose-drop-1", "answer": answer}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;
@@ -2125,6 +2196,7 @@ async fn answer_close_proposal(fixture: &Fixture) -> (Reply, Vec<shprd_core::eve
                 json!({"task": "T1", "ask": "propose-close-1", "answer": "confirm run close"}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;
@@ -2284,6 +2356,7 @@ async fn an_answer_that_is_not_a_choice_is_refused_and_the_card_stays_open() {
                 json!({"task": "T7", "ask": "review-out-2", "answer": "take it"}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;
@@ -2368,6 +2441,7 @@ async fn answer_after_reconcile(
                 json!({"task": "T1", "ask": "q-1", "answer": answer}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;
@@ -2431,6 +2505,7 @@ async fn a_spent_card_answer_the_reconcile_pass_logged_first_still_writes_its_co
                 json!({"task": "T7", "ask": "review-out-2", "answer": "drop it"}),
             )
             .with_token(&fixture.token)
+            .with_password()
             .with_write_header(),
         )
         .await;

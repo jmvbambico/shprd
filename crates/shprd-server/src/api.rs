@@ -1145,9 +1145,34 @@ async fn asks(State(state): State<AppState>) -> Result<Json<AskListDto>, ApiReje
 }
 
 /// `POST /api/asks/answer`: answer one ask, exactly once.
-async fn answer(State(state): State<AppState>, body: Bytes) -> Result<Json<AskReply>, ApiReject> {
+///
+/// An answer is an instruction to an agent, so a stale session may not give one
+/// (NS10). An answer that also records what a person alone may decide (an
+/// override, a drop, a proposal's verb) passes the check `/api/action` applies
+/// to the same event: a fresh session, or the token with the user key or the
+/// password (NS1). The bare token is refused for those.
+async fn answer(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Json<AskReply>, ApiReject> {
     let body: AnswerAsk = serde_json::from_slice(&body)
         .map_err(|err| ApiReject::bad_request(format!("the body is not an answer: {err}")))?;
+    state.remote.require_fresh(&door).map_err(login::reject)?;
+    if matches!(door, shprd_remote::Door::Token) {
+        let (repo, task, ask, text) = (
+            state.repo.clone(),
+            body.task.clone(),
+            body.ask.clone(),
+            body.answer.clone(),
+        );
+        let confirms =
+            blocking(move || actions::answer_confirms(&repo, &task, &ask, &text)).await?;
+        if confirms {
+            require_person_proof(&state, &headers).await?;
+        }
+    }
     let repo = state.repo.clone();
     let actor = state.actor.clone();
     let hub = state.hub.clone();
@@ -1263,6 +1288,8 @@ async fn chat_send(
     // `attachments[].path` names a file on this machine: only the local token
     // door may use it (a session has no business copying the service's files).
     let paths_ok = matches!(door, shprd_remote::Door::Token);
+    // A stale session may not instruct the coordinator (NS10).
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || chat::send(&state, &body, paths_ok)).await?;
     Ok(Json(answer?))
 }
@@ -1396,6 +1423,39 @@ fn malformed_action(kind: &str, detail: &str) -> String {
     }
 }
 
+/// The proof a person-only act over the token door carries: the user key the
+/// service wrote when the password was set (`X-Shprd-User-Key`), or the
+/// password itself (`X-Shprd-Password`).
+///
+/// Fails closed: with no password set there is no second factor, so the bearer
+/// alone is refused, and so is an unreadable password file.
+async fn require_person_proof(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ApiReject> {
+    let set = state.remote.password().is_set_closed();
+    let header_text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let key = header_text("x-shprd-user-key");
+    let given = header_text("x-shprd-password");
+    let key_ok = !key.is_empty() && login::user_key(state).is_some_and(|k| k.matches(&key));
+    let ok = set
+        && (key_ok
+            || (!given.is_empty()
+                && state
+                    .remote
+                    .password()
+                    .verify(&given)
+                    .await
+                    .unwrap_or(false)));
+    if ok { Ok(()) } else { Err(ApiReject::reauth()) }
+}
+
 /// `POST /api/action`: one envelope, run against the same log the CLI writes.
 async fn action(
     State(state): State<AppState>,
@@ -1440,31 +1500,7 @@ async fn action(
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
     ) && matches!(door, shprd_remote::Door::Token)
     {
-        // Fail closed: with no password set there is no second factor, so the
-        // bearer alone is refused, and so is an unreadable password file.
-        let set = state.remote.password().is_set_closed();
-        let header_text = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string()
-        };
-        let key = header_text("x-shprd-user-key");
-        let given = header_text("x-shprd-password");
-        let key_ok = !key.is_empty() && login::user_key(&state).is_some_and(|k| k.matches(&key));
-        let ok = set
-            && (key_ok
-                || (!given.is_empty()
-                    && state
-                        .remote
-                        .password()
-                        .verify(&given)
-                        .await
-                        .unwrap_or(false)));
-        if !ok {
-            return Err(ApiReject::reauth());
-        }
+        require_person_proof(&state, &headers).await?;
     }
 
     // The context borrows the service, and the work runs on a blocking thread,
@@ -1499,8 +1535,11 @@ async fn action(
 /// subordinate, and the same rules check it either way.
 async fn add_task(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ActionReply>, ApiReject> {
+    // A stale session may not queue work for agents (NS10).
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let hub = state.hub.clone();
     let after_write = state.after_write.clone();
     let reply = blocking(move || tasks::add(&state, &hub, after_write.as_ref(), &body)).await?;
