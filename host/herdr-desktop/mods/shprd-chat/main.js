@@ -296,7 +296,7 @@ export default class Chat extends View {
    * `enter` (what the Enter key calls), `send` (what the send button calls), `attach:<path>`,
    * `menu` (the model menu), `pick:<agent>:<model>[:<effort>]` (what the menu's answer does),
    * `terminal` (the Terminal view of the switch), `choose:<n>` and `reply:<words>` (press the waiting terminal question's n-th button, or answer it
-   * with words, as the card's own button and Send do), `stop`, `mic`.
+   * with words, as the card's own button and Send do), `button:<label>` (press the shown card's button of that name, as a click does), `stop`, `mic`.
    */
   command(command, cx) {
     const [name, ...rest] = command.split(":");
@@ -313,6 +313,7 @@ export default class Chat extends View {
       this.applyPick();
     } else if (name === "choose") this.pressShown(Number(arg));
     else if (name === "reply") this.pressShown(null, arg);
+    else if (name === "button") this.pressLabel(arg);
     else if (name === "terminal") this.showTerminal();
     else if (name === "stop") this.stop();
     else if (name === "mic") this.toggleDictation();
@@ -1456,7 +1457,16 @@ export default class Chat extends View {
       .child(this.composer(t, colors));
   }
 
-  /** The waiting terminal question's card, pressed the way its button or Send presses it (live checks). */
+  /** The shown card's button of that name, pressed the way a click presses it (the `button` command; live checks). */
+  pressLabel(label) {
+    for (const card of this.shown ?? []) {
+      const button = card.buttons.find((b) => b.label === label);
+      if (button) return this.choose(card, button);
+    }
+    return null;
+  }
+
+  /** Presses the terminal question's n-th button, or answers it with `words` (the `choose` and `reply` commands). */
   pressShown(n, words = null) {
     const card = (this.shown ?? []).find((c) => c.from === "terminal");
     if (!card) return;
