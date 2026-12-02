@@ -71,9 +71,10 @@ pub fn plan_verb(
     let mut failures = 0u32;
     for outcome in &outcomes {
         match &outcome.result {
+            // One action's events (an archive ref and the branch it archived)
+            // are written together.
             Ok(kinds) => {
-                for kind in kinds {
-                    let event = ctx.commit(kind.clone())?;
+                for event in ctx.commit_batch(kinds.clone())? {
                     emit(ctx, &event)?;
                 }
             }
@@ -339,8 +340,8 @@ mod tests {
                 Err(err) => panic!("load: {err}"),
             };
             events
-                .into_iter()
-                .map(|event| event.kind)
+                .iter()
+                .map(|event| event.kind.clone())
                 .filter(|kind| matches!(kind, EventKind::Resource { .. }))
                 .collect()
         }

@@ -1047,7 +1047,7 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
 async fn graph(State(state): State<AppState>) -> Result<Json<GraphDto>, ApiReject> {
     let repo = state.repo.clone();
     let dagr = state.dagr.clone();
-    let run = blocking(move || ledger::load(&repo).map(|(state, _)| state.run))
+    let run = blocking(move || ledger::load(&repo).map(|(state, _)| state.run.clone()))
         .await?
         .map_err(|err| ApiReject::internal(err.to_string()))?
         .map(|run| run.run_id);
@@ -1615,9 +1615,11 @@ async fn pump(mut socket: WebSocket, state: AppState) {
         return;
     }
 
-    // Anything published between reading the log and the hello above is still
-    // delivered: the socket starts from the furthest of the two watermarks.
-    let mut since = seq.max(state.hub.last());
+    // The socket starts from what the hello told the client, not from the
+    // hub's watermark: an event published between the read and the hello is
+    // after `seq`, so the first read below delivers it. Starting from the hub
+    // would skip it while the client believes it is at `seq`.
+    let mut since = seq;
     let opened = Instant::now();
     let mut heard = opened;
     let mut ping_at = opened + limits.ping;
@@ -1832,5 +1834,42 @@ mod board_cache_tests {
         // And is cached in its turn.
         let hit = cached_board(&app.state).await.unwrap();
         assert!(Arc::ptr_eq(&renamed, &hit));
+    }
+
+    #[tokio::test]
+    async fn an_event_another_writer_appends_moves_the_board_version() {
+        let (app, repo, _state, _home) = app();
+        let first = cached_board(&app.state).await.unwrap();
+        // A second handle, as another process (a worker's verb) would write:
+        // the board's read is incremental, and must still see it.
+        let mut other = EventLog::open(&repo.path().join(".shprd").join("events.jsonl")).unwrap();
+        other
+            .append(
+                Actor::Human,
+                EventKind::TaskAdded {
+                    task: "SHP-1".to_string(),
+                    title: "shprd test task".to_string(),
+                    scope: Vec::new(),
+                    acceptance: vec!["works in 2099".to_string()],
+                    tags: Vec::new(),
+                    skills: Vec::new(),
+                    deps: Vec::new(),
+                },
+                &SystemClock,
+            )
+            .unwrap();
+        let after = cached_board(&app.state).await.unwrap();
+        assert_ne!(
+            after.version, first.version,
+            "a new event moves the version"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&after.body).unwrap();
+        assert!(
+            body.to_string().contains("shprd test task"),
+            "the new task is on the board"
+        );
+        let (state, events) = crate::ledger::load(repo.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(state.tasks.contains_key("SHP-1"));
     }
 }

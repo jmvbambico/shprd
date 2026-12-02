@@ -884,7 +884,8 @@ mod tests {
     fn escalations(ctx: &Ctx) -> Result<Vec<(Option<String>, String)>> {
         let (_, events) = ctx.load().map_err(|err| anyhow!("{err}"))?;
         Ok(events
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|event| match event.kind {
                 EventKind::Escalated { task, body, .. } => Some((task, body)),
                 _ => None,
