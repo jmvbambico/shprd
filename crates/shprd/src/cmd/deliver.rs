@@ -463,7 +463,6 @@ fn unnumbered_menu(tail: &[&str]) -> bool {
     let cells: Vec<(usize, &str, bool)> = tail
         .iter()
         .map(|line| {
-            let lead = line.len() - line.trim_start().len();
             let framed = line.trim_start().starts_with(['│', '┃', '|']);
             let body = if framed {
                 line.trim_start().trim_start_matches(['│', '┃', '|'])
@@ -471,7 +470,6 @@ fn unnumbered_menu(tail: &[&str]) -> bool {
                 &line[..]
             }
             .trim_end_matches(['│', '┃', '|']);
-            let _ = lead;
             let indent = body.len() - body.trim_start().len();
             let text = body.trim();
             let marked = text.starts_with('\u{276f}') || text.starts_with("> ");

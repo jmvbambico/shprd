@@ -2434,9 +2434,12 @@ fn refuse_bad_model(env: &SpawnEnv<'_>, pick: &Pick) -> Result<(), CliError> {
     let program = program_of(env.programs.as_slice(), &pick.agent)?;
     shprd_agents::models::check_model_shape(model, program.spec.models.provider_qualified)
         .map_err(|err| CliError::Invalid(anyhow!(err)))?;
-    if let Ok(families) = env.data_dir.families()
-        && let Some(family) = families.foreign_model(&program.spec, model)
-    {
+    let families = env.data_dir.families().map_err(|err| {
+        CliError::Invalid(anyhow!(
+            "cannot check `{model}` against the model families: {err}"
+        ))
+    })?;
+    if let Some(family) = families.foreign_model(&program.spec, model) {
         return Err(CliError::Invalid(anyhow!(
             "{} cannot run `{model}`: that is a {family} model",
             pick.agent
@@ -4564,6 +4567,7 @@ mod flow_tests {
 id = "{id}"
 name = "Fake {id}"
 vendor = "pi"
+multi_model = {provider_qualified}
 verified_version = "1.0.0"
 dry_patterns = []
 
@@ -4616,6 +4620,13 @@ project_dirs = []
             git(repo.path(), &["add", "."]);
             git(repo.path(), &["commit", "-q", "-m", "first"]);
             git(repo.path(), &["branch", "integration/m4"]);
+            // The data dir is a named one here, so it holds the family table.
+            std::fs::create_dir_all(home.path().join("models")).unwrap_or_default();
+            std::fs::write(
+                home.path().join("models").join("families.toml"),
+                include_str!("../../../../data/models/families.toml"),
+            )
+            .unwrap_or_default();
             Scratch { repo, home }
         }
 
@@ -4765,6 +4776,36 @@ project_dirs = []
         assert_eq!(refused.exit_code(), 2);
         pick.model = Some("opus".to_string());
         assert!(refuse_bad_model(&env, &pick).is_ok());
+    }
+
+    #[test]
+    fn a_launch_with_another_vendors_model_is_refused_at_spawn() {
+        // A31: a single-vendor CLI handed a model of another family.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mut pick =
+            choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
+        pick.model = Some("gpt-5-codex".to_string());
+        let Err(refused) = refuse_bad_model(&env, &pick) else {
+            panic!("a foreign model was accepted");
+        };
+        assert_eq!(refused.exit_code(), 2);
+        assert!(refused.to_string().contains("openai"), "{refused}");
+    }
+
+    #[test]
+    fn an_unreadable_families_file_is_reported_not_skipped() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let path = env.data_dir.path("models/families.toml");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, "not [valid").expect("write");
+        let mut pick =
+            choose_agent(Some("sh/opus"), &[], &programs()).unwrap_or_else(|err| panic!("{err}"));
+        pick.model = Some("gpt-5-codex".to_string());
+        assert!(refuse_bad_model(&env, &pick).is_err());
     }
 
     #[test]

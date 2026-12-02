@@ -115,9 +115,16 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 ///
 /// A pi provider name may hold a space (`Command Code/...`); nothing else may.
 pub fn check_model_shape(model: &str, provider_qualified: bool) -> Result<(), ModelError> {
+    // A provider-qualified model (`Command Code/deepseek/x`) may hold spaces in
+    // its provider name only; the part after the first `/` never does.
+    let checked = if provider_qualified {
+        model.split_once('/').map_or(model, |(_, rest)| rest)
+    } else {
+        model
+    };
     if model.trim_start().starts_with('-')
         || model.contains(" -")
-        || (!provider_qualified && model.contains(char::is_whitespace))
+        || checked.contains(char::is_whitespace)
     {
         return Err(ModelError::LooksLikeFlags {
             model: model.to_owned(),
@@ -169,10 +176,6 @@ impl AgentRef {
                 agent: s.to_owned(),
             });
         }
-        // A flag-shaped model is refused where it is typed (NA5). A space is
-        // valid only in a provider-qualified program's provider name
-        // (pi's `Command Code/...`).
-        check_model_shape(model, spec.models.provider_qualified)?;
         if spec.models.provider_qualified {
             let (provider, rest) = model.split_once('/').unwrap_or_default();
             if provider.trim().is_empty() || rest.trim().is_empty() {
@@ -189,6 +192,10 @@ impl AgentRef {
                 });
             }
         }
+        // A flag-shaped model is refused where it is typed (NA5). A space is
+        // valid only in a provider-qualified program's provider name
+        // (pi's `Command Code/...`).
+        check_model_shape(model, spec.models.provider_qualified)?;
         Ok(AgentRef {
             program: program.to_owned(),
             model: Some(model.to_owned()),
@@ -728,6 +735,15 @@ fn model_names(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn a_space_in_the_model_part_is_refused_for_every_program() {
+        assert!(check_model_shape("Command Code/deepseek/x y", true).is_err());
+        assert!(check_model_shape("Command Code/deepseek/x", true).is_ok());
+        assert!(check_model_shape("opus --effort high", false).is_err());
+        assert!(check_model_shape("opus high", false).is_err());
+        assert!(check_model_shape("pi/x y", true).is_err());
+    }
 
     use tempfile::TempDir;
 
