@@ -409,6 +409,10 @@ impl ViewModel {
         if snapshot.integration_pr.is_some() {
             counts.needs += 1;
         }
+        // The service's own count, when it sends one: the same rule as its list.
+        if let Some(needs_you) = &snapshot.needs_you {
+            counts.needs = needs_you.count;
+        }
         self.view.groups = groups;
         self.view.counts = counts;
     }

@@ -339,6 +339,7 @@ mod tests {
                 agents: vec![],
                 needs: vec![],
                 asks: vec![],
+                needs_you: None,
                 finished: false,
                 integration_pr: None,
                 spaces: vec![],

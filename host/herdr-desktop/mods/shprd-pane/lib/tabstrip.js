@@ -385,8 +385,11 @@ export function panelButtons(state, shown = "tasks") {
     }
     else if (task?.derived?.status === "ready") tally.ready += 1;
   }
-  if (state?.integration_pr) tally.needs += 1;
-  tally.needs += runWideNeeds(state);
+  if (typeof state?.needs_you?.count === "number") tally.needs = state.needs_you.count;
+  else {
+    if (state?.integration_pr) tally.needs += 1;
+    tally.needs += runWideNeeds(state);
+  }
   return PANELS.map((panel) => ({
     ...panel,
     active: panel.id === shown,
