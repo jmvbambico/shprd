@@ -74,6 +74,18 @@ describe("ChatView: the terminal's question", () => {
     render(<ChatView client={api} space="coordinator" />);
     fireEvent.click(await screen.findByRole("button", { name: "Second" }));
     await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 2 });
+  });
+
+  it("counts options from 1: the first button sends 1 and the last sends the option count (SHP-177)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "First" }));
+    await screen.findByText(/Sent, waiting for the agent/);
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 1 });
   });
 
