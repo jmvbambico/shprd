@@ -19,6 +19,7 @@
 //! `missed` is the one bug this shape makes impossible.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -37,8 +38,10 @@ pub struct State {
     /// up. A fresh core's first snapshot can carry `seq: 0`, so the watermark
     /// alone cannot say "no snapshot yet".
     pub synced: bool,
-    /// Every terminal the core has, by address (`t7`, or `machine/t7`).
-    pub terminals: BTreeMap<String, Terminal>,
+    /// Every terminal the core has, by address (`t7`, or `machine/t7`). Each is
+    /// shared: publishing the state copies pointers, and an event copies only
+    /// the one terminal it changes (A23).
+    pub terminals: BTreeMap<String, Arc<Terminal>>,
     /// The window's spaces, from the `herdr-app` document.
     pub spaces: Vec<Space>,
     /// The version last seen of each document that changed, by name.
@@ -57,7 +60,7 @@ impl State {
 
     /// Every terminal, in address order.
     pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
-        self.terminals.values()
+        self.terminals.values().map(|terminal| &**terminal)
     }
 
     /// One terminal by address, comparing bare addresses.
@@ -150,7 +153,7 @@ impl Fold {
         let before = std::mem::take(&mut self.state.terminals);
         self.state.terminals = terminals
             .into_iter()
-            .map(|terminal| (terminal.address.clone(), terminal))
+            .map(|terminal| (terminal.address.clone(), Arc::new(terminal)))
             .collect();
         self.state.seq = self.state.seq.max(seq);
         self.state.synced = true;
@@ -231,7 +234,7 @@ impl Fold {
                 if let Ok(terminal) = serde_json::from_value::<Terminal>(change.data.clone()) {
                     self.state
                         .terminals
-                        .insert(terminal.address.clone(), terminal);
+                        .insert(terminal.address.clone(), Arc::new(terminal));
                     update.changed.push(address.clone());
                 }
             }
@@ -240,7 +243,7 @@ impl Fold {
                 update.changed.push(address.clone());
             }
             ChangeKind::Labels => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 if let Some(record) = change.data.get("record")
@@ -265,7 +268,7 @@ impl Fold {
                 }
             }
             ChangeKind::Status => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 let status = Status::from_event_data(&change.data);
@@ -293,7 +296,7 @@ impl Fold {
                 }
             }
             ChangeKind::Turn => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 if let Some(turn) = change.data.get("turn").and_then(Value::as_u64) {
@@ -309,7 +312,7 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Finished => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 terminal.state = Some("finished".to_string());
@@ -324,14 +327,14 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Lost => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 terminal.pid = None;
                 update.changed.push(address);
             }
             ChangeKind::Size => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 terminal.cols = change
@@ -347,7 +350,7 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Title => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 terminal.title = change
@@ -358,14 +361,14 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Keep => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 terminal.keep = change.data.get("keep").and_then(Value::as_bool);
                 update.changed.push(address);
             }
             ChangeKind::Foreground => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
                     return update;
                 };
                 terminal.foreground = if change.data.is_null() {
