@@ -61,6 +61,7 @@ import {
   reviewModelBlocks,
   promptName,
   lineWrites,
+  lineWritesIn,
   nextLineProgram,
   newLine,
   withLine,
@@ -935,7 +936,12 @@ export default class Settings extends View {
 
   /** Writes the worker's lines as one choice. */
   setLines(roleId, lines) {
-    const writes = lineWrites(this.settings, roleId, lines);
+    const { writes, blocked } = lineWritesIn(this.settings, roleId, lines, forRepo(this.scope));
+    if (blocked) {
+      this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
+      this.cx.notify();
+      return;
+    }
     if (writes.length > 0) this.applyBatch(writes);
   }
 

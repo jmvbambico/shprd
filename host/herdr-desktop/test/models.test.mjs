@@ -31,6 +31,7 @@ import {
   SELECT_HARNESS,
   lineLabel,
   lineWrites,
+  lineWritesIn,
   menuHeight,
   nextLineProgram,
   parseLine,
@@ -762,4 +763,22 @@ test("a putting back that is refused too is named in the failure line", async ()
   // A write that all goes through is no failure.
   const ok = await sendWrites(async () => {}, document, writes, true);
   assert.equal(ok.error, null);
+});
+
+// -- SHP-148 D31: Worker/Reviewer lines check the inherited value like a role row --
+
+test("D31: a line switch in This repo that would keep an inherited model is blocked", () => {
+  const doc = {
+    values: [
+      { key: "roles.worker.agent", value: "claude", source: "you" },
+      { key: "roles.worker.model", value: "opus", source: "you" },
+    ],
+  };
+  const lines = [{ agent: "pi", model: null, effort: null, fast: false, perm: null }];
+  const repo = lineWritesIn(doc, "worker", lines, true);
+  assert.deepEqual(repo.writes, []);
+  assert.match(repo.blocked, /would keep the model/);
+  const everywhere = lineWritesIn(doc, "worker", lines, false);
+  assert.equal(everywhere.blocked, null);
+  assert.ok(everywhere.writes.some((w) => w.key === "roles.worker.agent" && w.value === "pi"));
 });

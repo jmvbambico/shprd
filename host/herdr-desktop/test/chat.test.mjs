@@ -1230,3 +1230,13 @@ test("the `button:<label>` command presses the shown card's button as a click do
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(herdr.OVERLAYS.length, 1, "the Accept card opened");
 });
+
+// -- SHP-148 D9: a task id with no dash is still a task's name --
+
+test("D9: a tab named T37 is a task's, not the coordinator's", async () => {
+  const { looksLikeTask } = await import("../mods/lib/chat.js");
+  assert.equal(looksLikeTask("T37"), true);
+  assert.equal(looksLikeTask("SHP-12"), true);
+  assert.equal(looksLikeTask("Terminal"), false);
+  assert.equal(looksLikeTask("api"), false);
+});

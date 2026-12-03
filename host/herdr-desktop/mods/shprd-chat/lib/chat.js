@@ -577,7 +577,8 @@ export function spaceOfTab(tabId, list = []) {
 
 /** Whether a tab's name is a task id (`SHP-12`). */
 export function looksLikeTask(name) {
-  return /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(String(name ?? "").trim());
+  // `SHP-12` and a short prefix with no dash (`T37`): both are ids a repository can choose (D9).
+  return /^[A-Za-z][A-Za-z0-9]*-?\d+$/.test(String(name ?? "").trim());
 }
 
 /** The words an empty chat shows, by the space it is for (`lost`: a tab that lost its task). */

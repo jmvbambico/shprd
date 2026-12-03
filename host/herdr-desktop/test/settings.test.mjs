@@ -1397,7 +1397,22 @@ test("D30: removing a role clears every key a layer holds for it, then the order
   assert.deepEqual(removeRoleWrites(doc, "docs"), [
     { key: "roles.docs.agent", value: null, for_repo: false },
     { key: "roles.docs.title", value: null, for_repo: true },
-    { key: "roles.order", value: ["worker"] },
+    { key: "roles.order", value: ["worker"], for_repo: false },
+  ]);
+});
+
+test("D30: a key set in both layers is cleared in both, and so is the order", () => {
+  const doc = {
+    values: [
+      { key: "roles.order", value: ["worker", "docs"], source: "repo_entry", yours: ["worker", "docs", "x"] },
+      { key: "roles.docs.agent", value: "claude", source: "repo_entry", yours: "pi" },
+    ],
+  };
+  assert.deepEqual(removeRoleWrites(doc, "docs"), [
+    { key: "roles.docs.agent", value: null, for_repo: true },
+    { key: "roles.docs.agent", value: null, for_repo: false },
+    { key: "roles.order", value: ["worker"], for_repo: true },
+    { key: "roles.order", value: ["worker", "x"], for_repo: false },
   ]);
 });
 
