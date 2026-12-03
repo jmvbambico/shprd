@@ -55,6 +55,7 @@ import {
   appMenu,
   isCoordinator,
   menuHeight,
+  tabMenuHeight,
   newMenu,
   renamable,
   restartable,
@@ -371,7 +372,11 @@ export default class Tabs extends View {
       mod: "shprd-menu",
       kind: "popup",
       width: MENU.tab,
-      height: menuHeight(rows),
+      height: tabMenuHeight(rows, {
+        restartable: restartable(row, panes()),
+        coordinator: isCoordinator(tab),
+        installed: (this.roster?.programs ?? []).filter((program) => program?.installed).length,
+      }),
       props: { tab: "tab", target: { id: row.id, space: this.space()?.id ?? null } },
     });
   }
@@ -402,7 +407,7 @@ export default class Tabs extends View {
       mod: "shprd-new-menu",
       kind: "popup",
       width: MENU.new,
-      height: menuHeight(rows),
+      height: menuHeight(rows, { status: true }),
       props: { roster: this.roster ?? null },
     });
   }

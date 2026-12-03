@@ -86,6 +86,8 @@ export default class Jump extends View {
       if (next.client) {
         this.client = next.client;
         this.state = await this.client.state();
+        // The service answers again: the "down" line goes (ND18).
+        this.down = false;
       } else {
         this.down = true;
       }

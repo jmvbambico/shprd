@@ -239,3 +239,15 @@ test("a transcript poke is no read: no state request and no token for it (ND20)"
   stopFollowing(reader);
   void loop;
 });
+
+// -- SHP-148 ND24: a watch that rejected does not leave the folder "followed" for good --
+
+test("a rejected watch ends the loop and the next followDir starts a new one", async () => {
+  const owner = {};
+  const io = { read: async () => null, watch: () => Promise.reject(new Error("tree too large")) };
+  const first = followDir(owner, "/a", () => {}, io);
+  await first;
+  const again = followDir(owner, "/a", () => {}, io);
+  assert.notEqual(again, false, "the dead loop is not mistaken for a live one");
+  await again;
+});

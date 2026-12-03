@@ -331,3 +331,61 @@ test("any pane ends a press nobody answered once it is past the write deadline",
   assert.equal(by(fresh.id).phase, "pending", "a press still inside its write deadline is left to its pane");
   assert.equal(opt.sweep(now), 0, "nothing more to end: no write");
 });
+
+// -- SHP-148 ND6: a press is not dropped when another writer's list already holds it --
+
+test("a read-back naming another writer whose list holds this op does not drop the press", () => {
+  const raw = board();
+  let store = null;
+  let clobber = true;
+  const get = () => store;
+  const put = (_key, value) => {
+    store = value;
+    if (clobber) {
+      // The other pane read after our put: its list already holds our op.
+      clobber = false;
+      store = { v: value.v, by: "the other pane", ops: [...value.ops] };
+    }
+  };
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER, get, put });
+  assert.ok(op, "begin answers the op, so the press is sent");
+  assert.equal(store.ops.filter((entry) => entry.id === op.id).length, 1);
+});
+
+test("ND6: a refused op is not put back by the next beat", () => {
+  const raw = board();
+  let store = null;
+  const get = () => store;
+  const put = (_key, value) => {
+    store = value;
+  };
+  const now = Date.now();
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER, now, get, put });
+  assert.ok(op);
+  opt.fail(op.id, "refused", now + 100, { get, put });
+  // The other runtime's write drops the failed entry; the refusal must not come back as pending.
+  store = { v: store.v + 1, by: "the other runtime", ops: [] };
+  opt.sweep(now + 1000, { get, put });
+  assert.equal(store.ops.some((entry) => entry.id === op.id), false, "a refused op is not re-asserted");
+});
+
+test("ND6 scenario 2: an op another runtime's write overwrote is put back on the next beat", () => {
+  const raw = board();
+  let store = null;
+  const get = () => store;
+  const put = (_key, value) => {
+    store = value;
+  };
+  const now = Date.now();
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER, now, get, put });
+  assert.ok(op);
+  // A second runtime that read the same version wrote last: our op is gone.
+  store = { v: store.v + 1, by: "the other runtime", ops: [] };
+  assert.equal(store.ops.some((entry) => entry.id === op.id), false);
+  opt.sweep(now + 1000, { get, put });
+  assert.equal(store.ops.filter((entry) => entry.id === op.id).length, 1, "the beat put it back");
+  // An op that finished is not put back, and an old loss is left alone.
+  opt.finish(op.id, { get, put });
+  opt.sweep(now + 1500, { get, put });
+  assert.equal(store.ops.some((entry) => entry.id === op.id), false);
+});

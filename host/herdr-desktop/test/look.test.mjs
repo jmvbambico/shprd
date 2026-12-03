@@ -16,6 +16,7 @@ import { progressOf } from "../mods/lib/board.js";
 import Pane from "../mods/shprd-pane/main.js";
 import { record, walk } from "./stub-gpui.js";
 import Toasts from "../mods/shprd-toasts/main.js";
+import { newsItems } from "../mods/lib/toasts.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -195,7 +196,7 @@ test("D7: a standing failure is not told again once its toast has left the list"
   const view = new Toasts();
   view.items = [];
   view.dismissed = new Set();
-  view.passTold = null;
+  view.passTold = new Map();
   const failing = (at, error = "conflict") => ({
     seq: 1,
     tasks: [],
@@ -214,4 +215,25 @@ test("D7: a standing failure is not told again once its toast has left the list"
   // A different failure is told at once.
   view.absorb([], failing(6000, "forge down"));
   assert.equal(view.items.length, 2);
+});
+
+test("ND24: two repositories with standing failures are each told once, and a passed gate's old event is not news", () => {
+  const view = new Toasts();
+  view.items = [];
+  view.dismissed = new Set();
+  const failing = (task) => ({ seq: 1, tasks: [], last_tick: { at_ms: 1, steps: 1, failed: [{ step: "start", task, error: "x" }] } });
+  view.dir = "/state/a";
+  view.absorb([], failing("T1"));
+  view.dir = "/state/b";
+  view.absorb([], failing("T2"));
+  assert.equal(view.items.length, 2);
+  view.items = [];
+  view.dir = "/state/a";
+  view.absorb([], failing("T1"));
+  view.dir = "/state/b";
+  view.absorb([], failing("T2"));
+  assert.equal(view.items.length, 0, "switching back and forth tells nothing again");
+  // A replayed gate_failed whose gate has since passed.
+  const passed = { tasks: [{ id: "T9", attempts: [{ gates: [{ gate: "review", passed: true }] }] }] };
+  assert.deepEqual(newsItems([{ seq: 5, kind: "gate_failed", task: "T9" }], passed), []);
 });

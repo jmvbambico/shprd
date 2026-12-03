@@ -20,6 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import * as herdr from "herdr";
+import { record, walk } from "gpui-kit";
 
 import { Client, ServiceError, pendingDeadlines, reason } from "../mods/lib/client.js";
 import {
@@ -1397,7 +1398,22 @@ test("D30: removing a role clears every key a layer holds for it, then the order
   assert.deepEqual(removeRoleWrites(doc, "docs"), [
     { key: "roles.docs.agent", value: null, for_repo: false },
     { key: "roles.docs.title", value: null, for_repo: true },
-    { key: "roles.order", value: ["worker"] },
+    { key: "roles.order", value: ["worker"], for_repo: false },
+  ]);
+});
+
+test("D30: a key set in both layers is cleared in both, and so is the order", () => {
+  const doc = {
+    values: [
+      { key: "roles.order", value: ["worker", "docs"], source: "repo_entry", yours: ["worker", "docs", "x"] },
+      { key: "roles.docs.agent", value: "claude", source: "repo_entry", yours: "pi" },
+    ],
+  };
+  assert.deepEqual(removeRoleWrites(doc, "docs"), [
+    { key: "roles.docs.agent", value: null, for_repo: true },
+    { key: "roles.docs.agent", value: null, for_repo: false },
+    { key: "roles.order", value: ["worker"], for_repo: true },
+    { key: "roles.order", value: ["worker", "x"], for_repo: false },
   ]);
 });
 
@@ -1437,4 +1453,115 @@ test("the window keeps a narrow pane usable: the page list shrinks, rows wrap by
   assert.ok(num("TEXT_MIN_W") >= 120, "a row's words keep a floor, so the control wraps under them instead");
   assert.ok(src.includes(".min_w(PAGE_MIN_W)") && src.includes(".min_w(NAV_MIN_W)"));
   assert.equal((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 2, true, "role rows and the generic row wrap");
+});
+
+// -- SHP-148: ND14 ND15 ND18 ----------------------------------------------------------
+
+test("ND14: a read dropped for a write waits for the write instead of looping", async () => {
+  const { view } = await settled();
+  let reads = 0;
+  view.refresh = async () => {
+    reads += 1;
+  };
+  view.writing = "tasks.max_running";
+  const cx = { sleep: (ms) => new Promise((resolve) => setTimeout(resolve, 1)) };
+  view.readAfterWrite(cx);
+  view.readAfterWrite(cx);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reads, 0, "no read while the write is out");
+  view.writing = null;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reads, 1, "one read once it ended");
+});
+
+test("ND15: a verb with no service says so, and a page already read stays under a Reconnecting line", async () => {
+  const { view } = await settled();
+  view.client = null;
+  view.failure = null;
+  await view.tunnelCall("start");
+  assert.notEqual(view.failure, null, "the press is answered with a word");
+  view.settings = SETTINGS;
+  view.failure = "No answer";
+  record(true);
+  const nodes = walk(view.render());
+  record(false);
+  assert.ok(nodes.some((node) => node.kids.some((kid) => typeof kid === "string" && /Reconnecting/.test(kid))), "the line is drawn");
+  assert.ok(nodes.length > 60, "the page is still drawn");
+});
+
+test("ND15: a read that finds no service keeps the page already read", async () => {
+  const { view, cx } = await settled();
+  view.client = null;
+  view.settings = SETTINGS;
+  await view.readOnce(cx);
+  assert.equal(view.settings, SETTINGS, "the page already read is not thrown away");
+  assert.notEqual(view.failure, null, "the line says why");
+});
+
+test("ND18: a renamed role with trailing spaces is not unsaved once its cleaned name is stored", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  const key = "roles.worker.title";
+  view.boxes.set(key, { state: { value: () => "Builder  " }, saved: "Builder", gen: 0 });
+  assert.equal(view.unsaved(), false);
+  view.boxes.get(key).state.value = () => "Other";
+  assert.equal(view.unsaved(), true);
+});
+
+test("ND18: words refused in This repo are sent again after a switch to Everywhere", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  const key = "tasks.branch_prefix";
+  const box = { state: { value: () => "x" }, saved: "y", gen: 0, refused: "repo:x" };
+  view.boxes.set(key, box);
+  view.client = client();
+  view.scope = "you";
+  await view.writeBox(key);
+  assert.ok(view.client.calls.length > 0 || view.queue.length > 0, "the words were sent");
+});
+
+// -- SHP-148: ND7 ND17 ---------------------------------------------------------------
+
+test("ND7: opening Settings while it is up moves the open window to the asked page, once", async () => {
+  const { openSettings, settingsWindowOpened, settingsWindowClosed, SETTINGS_GOTO } = await import("../mods/lib/panel.js");
+  const { view } = await settled();
+  settingsWindowOpened("win-1", "agents");
+  const id = openSettings({ page: "remote", focus: "password" });
+  assert.equal(id, "win-1", "the open window is returned, no second one opened");
+  assert.equal(herdr.shared(SETTINGS_GOTO)?.page, "remote");
+  view.openedAt = 0;
+  view.takeGoto();
+  assert.equal(view.page, "remote");
+  assert.equal(view.focusPassword, true);
+  view.page = "agents";
+  view.takeGoto();
+  assert.equal(view.page, "agents", "the same stamp is not honoured twice");
+  settingsWindowClosed("win-1");
+});
+
+test("ND7: the locked line says what is missing, from GET /api/password", async () => {
+  const { lockedWords, WORDS } = await import("../mods/lib/accept.js");
+  assert.equal(lockedWords({ data: { set: true, key: false } }), WORDS.lockedKey);
+  assert.equal(lockedWords({ set: false, key: false }), WORDS.locked);
+  assert.equal(lockedWords(null), WORDS.locked);
+});
+
+test("ND7: a press asked on open is taken after the first read, pressing nothing when the task is absent", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-accept/main.js", import.meta.url)), "utf8");
+  const at = src.indexOf("if (this.pressOnOpen && !this.headCopy)");
+  assert.ok(at > 0);
+  const block = src.slice(at, at + 260);
+  assert.ok(block.indexOf("this.pressOnOpen = null") < block.indexOf("if (this.selected())"), "consumed before it presses");
+  assert.ok(block.includes("if (this.selected()) void this.verb(action)"), "presses only when the task is on the board");
+});
+
+test("ND17: a narrow pane keeps role rows, the restart line, the prompt row and the failure page usable", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-settings/main.js", import.meta.url)), "utf8");
+  const failure = src.indexOf("Reconnecting");
+  assert.ok(failure > 0);
+  const restart = src.slice(src.indexOf("restartLine("), src.indexOf("restartLine(") + 1800);
+  assert.ok(restart.includes(".flex_wrap()"), "the restart line wraps");
+  assert.ok(/prompt\.path/.test(src) && /truncate\(\)[^\n]*prompt\.path/.test(src), "the prompt path truncates");
+  assert.ok((src.match(/\.min_w\(PAGE_MIN_W\)/g) ?? []).length >= 2, "the failure branch keeps a floor too");
+  assert.ok((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 5, "role rows' right cluster, restart line and prompt row wrap");
 });

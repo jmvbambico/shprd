@@ -61,6 +61,10 @@ export const MENU = {
   sep: 9,
   /** The padding around a menu's rows, each side. */
   pad: 5,
+  /** The line a menu draws under its rows (a refusal, "Saved…"): two label lines. */
+  status: 44,
+  /** Programs a Switch-agent list is sized for before the roster is known. */
+  programs: 6,
 };
 
 /** The "+" menu's fixed words (Shepherdr's `NEW_MENU`, with shprd's New task…). */
@@ -379,11 +383,32 @@ export function tasksMenu({ menu = "group", items = [], current = null } = {}) {
  * function serves every menu here, so a height can never disagree with the rows
  * it is about to draw.
  */
-export function menuHeight(rows) {
+export function menuHeight(rows, { status = false } = {}) {
   const inner = (rows ?? []).reduce((sum, row) => {
     if (row?.sep) return sum + MENU.sep;
     if (row?.heading) return sum + MENU.heading;
     return sum + MENU.row;
   }, 0);
-  return MENU.pad * 2 + inner + 1;
+  // A menu that can answer with a line (a refused Restart, "Saved…") reserves
+  // its height: the popup is opened at this size and never resized (ND12).
+  return MENU.pad * 2 + inner + 1 + (status ? MENU.status : 0);
+}
+
+/**
+ * The height a tab menu is opened at. A restartable agent's menu and the
+ * coordinator's can draw a status line under their rows, and the coordinator's
+ * Switch agent view (Back, a heading and the programs) replaces the rows in the
+ * same popup, so the popup is sized for whichever is taller. `installed` is the count of
+ * installed programs when the roster is known.
+ */
+export function tabMenuHeight(rows, { restartable = false, coordinator = false, installed = 0 } = {}) {
+  const status = restartable || coordinator;
+  const base = menuHeight(rows, { status });
+  if (!coordinator) return base;
+  // The roster's real count when it is known; the popup is never resized, so a larger roster than
+  // the guess must not clip.
+  const count = Math.max(MENU.programs, Number(installed) || 0);
+  const programs = Array.from({ length: count }, (_, i) => ({ id: `p${i}`, label: `p${i}`, installed: true }));
+  const switching = switchAgentMenu({ roster: { programs }, current: null });
+  return Math.max(base, menuHeight(switching, { status: true }));
 }

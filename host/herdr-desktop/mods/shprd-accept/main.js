@@ -35,6 +35,7 @@ import { finishReview, startReview } from "./lib/optimistic.js";
 import { actionBody, extraActions as more, rowVerb } from "./lib/board.js";
 import {
   WORDS,
+  lockedWords,
   card,
   changeRows,
   changeCounts,
@@ -220,10 +221,12 @@ export default class Accept extends View {
       this.state = this.cache.get();
       this.failure = null;
       // A row's or the chat's Accept opened this popup to press it: once, now the task is read.
-      if (this.pressOnOpen && !this.headCopy && this.selected()) {
+      // It is taken after the first read whatever it found: a popup opened for a
+      // task that is not on this board must not press by itself on a later read (ND7).
+      if (this.pressOnOpen && !this.headCopy) {
         const action = this.pressOnOpen;
         this.pressOnOpen = null;
-        void this.verb(action);
+        if (this.selected()) void this.verb(action);
       }
       // A 304 on the head is the board it already draws: no repaint (D19).
       if (this.headCopy && !changed && quiet) return;
@@ -336,13 +339,19 @@ export default class Accept extends View {
           return await this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra });
         } catch (err) {
           // No user key (no login password set here yet, or cleared): say where to set it.
-          if (err?.code === "reauth" && needsUserKey(action)) this.locked = true;
+          if (err?.code === "reauth" && needsUserKey(action)) {
+            this.locked = true;
+            // Is the password missing, or only this machine's key? The line says which (ND7).
+            this.passwordRead = await this.client.call("GET", "/api/password").catch(() => null);
+          }
           throw err;
         }
       },
     });
     this.busy = null;
     if (sent.ignored) {
+      // Another op is live on the task: say so, never a card that did nothing (ND7).
+      this.error = WORDS.underway;
       this.cx.notify();
       return;
     }
@@ -1049,7 +1058,7 @@ export default class Accept extends View {
     return h_flex()
       .gap(12)
       .items_center()
-      .child(div().flex_1().min_w(0).text_size(TEXT.label).text_color(colors.red).child(WORDS.locked))
+      .child(div().flex_1().min_w(0).text_size(TEXT.label).text_color(colors.red).child(lockedWords(this.passwordRead)))
       .child(
         panelButton(t, "locked-settings", WORDS.openSettings, {
           kind: "secondary",

@@ -1230,3 +1230,26 @@ test("the `button:<label>` command presses the shown card's button as a click do
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(herdr.OVERLAYS.length, 1, "the Accept card opened");
 });
+
+// -- SHP-148 D9: a task id with no dash is still a task's name --
+
+test("D9: a tab named T37 is a task's, not the coordinator's", async () => {
+  const { looksLikeTask } = await import("../mods/lib/chat.js");
+  assert.equal(looksLikeTask("T37"), true);
+  assert.equal(looksLikeTask("SHP-12"), true);
+  assert.equal(looksLikeTask("Terminal"), false);
+  assert.equal(looksLikeTask("api"), false);
+  // Ordinary tab names that end in digits are not ids.
+  for (const name of ["Terminal2", "main3", "claude2", "zsh1"]) assert.equal(looksLikeTask(name), false, name);
+});
+
+test("D9: a lone props-less chat pane's own tab is used, not the shown one", () => {
+  herdr.setSpaces([{ id: "sp", active: true, tabs: [{ id: "tabA", name: "Terminal", active: true }, { id: "tabB", name: "T37" }] }]);
+  herdr.setPanes([{ pane: "c1", mod: "shprd-chat", tab: "tabB" }]);
+  const view = new Chat();
+  assert.equal(view.ownTab()?.id, "tabB");
+  herdr.setPanes([{ pane: "c1", mod: "shprd-chat", tab: "tabB" }, { pane: "c2", mod: "shprd-chat", tab: "tabA" }]);
+  assert.equal(view.ownTab()?.id, "tabA", "two such panes: the shown tab stands in");
+  herdr.setPanes([]);
+  herdr.setSpaces([]);
+});

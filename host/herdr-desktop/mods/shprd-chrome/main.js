@@ -72,7 +72,9 @@ const RETRY_MS = 60_000;
 /** How long a start waits for the service to write its record, ms. */
 const UP_WAIT_MS = 12_000;
 /** How long a self-update's `restarting` mark holds the footer's start back, s. */
-const RESTARTING_FRESH_S = 150;
+const RESTARTING_FRESH_S = 60;
+/** The longest one look may take before the next one is allowed, ms: a hung `exec` or `hc` must not hold `looking` for good. */
+const LOOK_DEADLINE_MS = 45_000;
 
 export default class Chrome extends View {
   init(_props, cx) {
@@ -134,12 +136,17 @@ export default class Chrome extends View {
   async inspect(cx) {
     // One look at a time: the beat is 8 s and a start may wait 12 s, so two
     // overlapped and both published (D25).
-    if (this.looking) return;
+    // A look hung on an `exec` or `hc` that never answers does not hold the flag for good: past
+    // the deadline the next beat starts its own look (ND24).
+    if (this.looking && Date.now() - (this.lookAt ?? 0) < LOOK_DEADLINE_MS) return;
     this.looking = true;
+    this.lookAt = Date.now();
+    this.lookSeq = (this.lookSeq ?? 0) + 1;
+    const mine = this.lookSeq;
     try {
       await this.inspectOnce(cx);
     } finally {
-      this.looking = false;
+      if (this.lookSeq === mine) this.looking = false;
     }
   }
 
@@ -267,7 +274,7 @@ export default class Chrome extends View {
     this.publish();
     this.cx.notify();
     const name = SERVICE_TERMINAL;
-    let launched = false;
+    let launched = false; let slow = false;
     try {
       // A record whose process is alive is a service that did not answer in time
       // (busy), not one that is gone: it is left running, never killed — it
@@ -288,7 +295,6 @@ export default class Chrome extends View {
       }
       const dir = stateDir(home(), await stateHome());
       await exec("mkdir", ["-p", dir]).catch(() => null);
-      launched = true;
       // Two windows that find no record both reach here, and the second's kill
       // would end the service the first just started (D25). The record is read
       // again right before the kill, and a service that came up meanwhile is
@@ -299,6 +305,8 @@ export default class Chrome extends View {
         this.cx.notify();
         return;
       }
+      // Set only now: a failure before this point has started nothing, so it kills nothing (ND24).
+      launched = true;
       // A kept terminal that outlived its service still holds the name.
       await hc(["kill", name]).catch(() => null);
       const answer = await hc([
@@ -314,6 +322,9 @@ export default class Chrome extends View {
         if (this.service) break;
         if (waited >= UP_WAIT_MS) {
           const tail = await hc(["read", name, "--lines", "30"]).catch(() => null);
+          // A slow start is left running: killing it would be retried every minute and never
+          // come up. The next look finds its record when it is there (ND24).
+          slow = true;
           throw new Error(lastReason(tail?.stdout) || "it did not come up in time");
         }
       }
@@ -321,7 +332,7 @@ export default class Chrome extends View {
     } catch (err) {
       this.failure = reason(err);
       this.failedAt = Date.now();
-      if (launched) await hc(["kill", name]).catch(() => null);
+      if (launched && !slow) await hc(["kill", name]).catch(() => null);
     }
     this.starting = false;
     this.publish();

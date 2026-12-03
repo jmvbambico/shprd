@@ -411,6 +411,52 @@ export function lineWrites(document, roleId, lines) {
   return writes;
 }
 
+/**
+ * The writes that switch the coordinator to `program` from the tab menu, which has
+ * no "Applies to" control: they go to the layer that answers the program now (the
+ * repo's own entry, else the person's), and nothing is written when the settings
+ * could not be read (`unread`), since the layer and the old model are then unknown
+ * (ND11).
+ *
+ * @returns {{ writes: object[], blocked: string|null, forRepo: boolean, unread: boolean }}
+ */
+export function coordinatorSwitch(settings, program) {
+  if (!settings) return { writes: [], blocked: null, forRepo: false, unread: true };
+  const rows = settings.values ?? [];
+  const value = (key) => rows.find((item) => item?.key === key)?.value ?? null;
+  const before = {
+    agent: value("roles.coordinator.agent"),
+    model: value("roles.coordinator.model"),
+    effort: value("roles.coordinator.effort"),
+    fast: value("roles.coordinator.fast") === true,
+    perm: value("roles.coordinator.perm"),
+  };
+  const after = { agent: program, model: null, effort: null, fast: false, perm: null };
+  const forRepo = rows.find((item) => item?.key === "roles.coordinator.agent")?.source === "repo_entry";
+  const plan = roleWrites(settings, "coordinator", before, after, forRepo);
+  return { ...plan, forRepo, unread: false };
+}
+
+/**
+ * [`lineWrites`] for a scope: the first line goes through [`roleWrites`], so a
+ * program switch that would leave an inherited model, level or access mode in the
+ * repo's layer is refused with the same sentence a role row gives (D31), instead of
+ * being stored half done.
+ *
+ * @returns {{ writes: object[], blocked: string|null }}
+ */
+export function lineWritesIn(document, roleId, lines, repo) {
+  const all = lineWrites(document, roleId, lines);
+  const own = new Set(["agent", "model", "effort", "fast", "perm"].map((field) => `roles.${roleId}.${field}`));
+  const head = all.filter((write) => own.has(write.key));
+  const rest = all.filter((write) => !own.has(write.key));
+  const before = roleSelection(document, roleId);
+  const after = lines[0] ?? before;
+  const plan = roleWrites(document, roleId, before, after, repo);
+  if (plan.blocked) return { writes: [], blocked: plan.blocked };
+  return { writes: [...(head.length > 0 ? plan.writes : []), ...rest], blocked: null };
+}
+
 /** The program a "+" adds a line for: the first detected program no line has, or null. */
 export function nextLineProgram(document, roster, roleId = "worker") {
   const lines = workerLines(document, roleId);
@@ -583,13 +629,28 @@ export function withRole(document, id) {
  */
 export function removeRoleWrites(document, id) {
   const writes = [];
+  const set = (value) => value !== null && value !== undefined;
   for (const row of document?.values ?? []) {
     const found = roleOf(row.key);
     if (!found || found.id !== id) continue;
-    if (row.source === "you") writes.push({ key: row.key, value: null, for_repo: false });
-    else if (row.source === "repo_entry") writes.push({ key: row.key, value: null, for_repo: true });
+    // A key set in both layers shows the repo's value and keeps the person's
+    // under it (`yours`): both go, or the role comes back from the one left (D30).
+    if (row.source === "repo_entry") {
+      writes.push({ key: row.key, value: null, for_repo: true });
+      if (set(row.yours)) writes.push({ key: row.key, value: null, for_repo: false });
+    } else if (row.source === "you") writes.push({ key: row.key, value: null, for_repo: false });
   }
-  writes.push({ key: "roles.order", value: withoutRole(document, id) });
+  const order = (document?.values ?? []).find((row) => row.key === "roles.order");
+  const without = withoutRole(document, id);
+  if (order?.source === "repo_entry") {
+    writes.push({ key: "roles.order", value: without, for_repo: true });
+    // The person's own list under it loses the role too.
+    if (set(order.yours)) {
+      const yours = (Array.isArray(order.yours) ? order.yours : []).filter((role) => role !== id);
+      writes.push({ key: "roles.order", value: yours, for_repo: false });
+    }
+  } else if (order?.source === "you") writes.push({ key: "roles.order", value: without, for_repo: false });
+  else writes.push({ key: "roles.order", value: without });
   return writes;
 }
 
