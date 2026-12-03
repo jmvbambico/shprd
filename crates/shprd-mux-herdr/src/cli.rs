@@ -170,10 +170,33 @@ impl Failure {
     /// True when this is what `pane wait-output` leaves when its timeout ran
     /// out with no match: a bare non-zero exit, or a code naming a timeout,
     /// and not a herdr that failed to run or answered with another error.
+    ///
+    /// The real answer of a `wait-output` that ran out is not recorded in any
+    /// fixture, so a code that is neither a timeout nor one of the failures
+    /// known to be a hard error (the binary would not start, the pane or
+    /// herdr refused or does not know it) is read as the wait running out: the
+    /// slices are short and the caller's own deadline ends the wait.
     pub(crate) fn is_wait_timeout(&self) -> bool {
         match self.code.as_deref() {
             None => true,
-            Some(code) => code.contains("timeout") || code.contains("timed_out"),
+            Some(code) => {
+                if code.contains("timeout") || code.contains("timed_out") {
+                    return true;
+                }
+                let hard = code == "could_not_start"
+                    || code.ends_with("not_found")
+                    || [
+                        "forbidden",
+                        "invalid",
+                        "unknown",
+                        "usage",
+                        "denied",
+                        "unsupported",
+                    ]
+                    .iter()
+                    .any(|word| code.contains(word));
+                !hard
+            }
         }
     }
 
@@ -488,6 +511,10 @@ impl HerdrMux {
 impl Failure {
     /// Turn this failure into the trait error, naming what shprd was doing.
     pub(crate) fn into_mux_error(self, context: &str) -> MuxError {
+        // A call that ran past its deadline may still have been carried out.
+        if self.code.as_deref() == Some("call_timed_out") {
+            return MuxError::timeout(context.to_string(), self.detail());
+        }
         MuxError::command(context.to_string(), self.detail())
     }
 
@@ -510,6 +537,26 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn an_unknown_wait_failure_code_reads_as_the_wait_running_out() {
+        // NA22: the real shape of an exhausted `wait-output` is not recorded.
+        assert!(Failure::coded("wait_expired", "no match").is_wait_timeout());
+        assert!(Failure::coded("pane_wait_timeout", "x").is_wait_timeout());
+        assert!(Failure::new("exit 1").is_wait_timeout());
+        assert!(!Failure::coded("could_not_start", "x").is_wait_timeout());
+        assert!(!Failure::coded("pane_not_found", "x").is_wait_timeout());
+        assert!(!Failure::coded("forbidden", "x").is_wait_timeout());
+    }
+
+    #[test]
+    fn a_call_past_its_deadline_is_a_typed_timeout() {
+        let error =
+            Failure::coded("call_timed_out", "herdr did not answer").into_mux_error("spawn");
+        assert!(error.may_have_taken_effect(), "{error:?}");
+        let error = Failure::coded("could_not_start", "x").into_mux_error("spawn");
+        assert!(!error.may_have_taken_effect());
+    }
 
     #[test]
     fn a_screen_that_prints_an_error_object_is_still_a_screen() {

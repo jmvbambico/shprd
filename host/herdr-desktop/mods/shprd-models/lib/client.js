@@ -995,7 +995,7 @@ export class Client {
    * for that, because a service that went away is exactly a read that never
    * answers.
    */
-  async call(method, path, { body = null, wait = READ_WAIT, strict = false, headers = null } = {}) {
+  async call(method, path, { body = null, wait = READ_WAIT, strict = false, headers = null, writeWait = WRITE_WAIT } = {}) {
     const write = method !== "GET";
     const url = `${this.base}${this.scoped(path)}`;
     const init = { method, headers: { ...this.headers(write), ...(headers ?? {}) } };
@@ -1038,7 +1038,7 @@ export class Client {
     // A write is bounded too (D3): a POST a dying service accepted and never answered would
     // freeze the control that sent it. Its refusal is kept (a rejection is the service
     // talking); only a wait that ran out is a [`noAnswer`], and the outcome is then unknown.
-    if (write) return boundedWrite(call, this.wait, WRITE_WAIT);
+    if (write) return boundedWrite(call, this.wait, writeWait);
     const bounded = guard(call, this.wait, wait);
     return strict ? answered(bounded) : bounded;
   }
@@ -1119,7 +1119,9 @@ export class Client {
     // also wants the user key Settings had it write when the login password was set
     // (`userkey.js`). It is read fresh and sent in a header, never in the body.
     const headers = needsUserKey(payload?.kind) ? await userKeyHeader(this.record?.userKey || userKeyFile()) : null;
-    return this.call("POST", "/api/action", { body: payload, headers });
+    // A spawn verb answers when the agent is up (up to a minute), so its write waits that long.
+    const writeWait = optimistic.SPAWN_KINDS.has(payload?.kind) ? optimistic.SPAWN_WRITE_MS : WRITE_WAIT;
+    return this.call("POST", "/api/action", { body: payload, headers, writeWait });
   }
 
   /** `POST /api/action` `need.dismiss`: take one notice or decision card off the board. */

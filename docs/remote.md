@@ -61,6 +61,23 @@ tunnel's edge adds (`X-Forwarded-For`, `Cf-Access-*`) is believed.
 - The loopback bearer token stays a second door, for the mods and the CLI. A
   browser never sees it.
 
+## What Accept guards against
+
+Accept (and Override) is a guard against accidents, not against a hostile
+agent. The user key (`~/.config/shprd/user.key`, `0600`), the bearer token, the
+login password file, the session file and the event log are all files of your
+own user, and an agent running as you can read or write them. The key makes
+sure an agent that only knows the token, or only follows its prompt, cannot
+land a task by mistake; it does not stop an agent that goes looking for the key,
+sets a password itself, or edits settings such as `tasks.merge`.
+
+If you need Accept to hold against a prompt-injected or malicious agent, run
+agents where they cannot read `~/.config/shprd`, `~/.shprd` and
+`.shprd/events.jsonl`: a separate user, a sandbox profile, or a VM. shprd does
+not set that up. The decision and the options not taken (keychain with user
+presence, separate uid or sandbox) are in
+[decisions.md](decisions.md#2026-12-03).
+
 ## The gate
 
 Every route but health and login goes through one gate, a pure function in

@@ -1788,6 +1788,7 @@ impl FallbackSource for ScriptedFallback {
         shprd_watch::fallback::SignIns {
             signed_in: self.signed_in.clone(),
             unverified: BTreeSet::new(),
+            signed_out: BTreeSet::new(),
         }
     }
 
@@ -1914,6 +1915,69 @@ fn a_cut_is_nudged_once_when_its_wait_is_up() {
         "a recorded nudge is not sent twice: {report:?}"
     );
     assert_eq!(nudges.lock().unwrap().len(), 1);
+}
+
+/// The coordinator's facts: filed under its own id, with no task behind it.
+fn coordinator_facts(kind: ErrorKind, tries: u32, age_ms: u64) -> AgentFacts {
+    let mut fact = cut_facts(kind, tries, age_ms, Role::Coordinator);
+    fact.task = String::from(shprd_watch::fallback::COORDINATOR_TASK);
+    fact.attempt = 0;
+    fact.handover = Handover::default();
+    fact
+}
+
+/// NA16: a coordinator cut on a passing error is nudged once, with no task
+/// event, and a lasting one is one card on the board.
+#[test]
+fn a_cut_coordinator_is_nudged_once_and_a_spent_one_is_a_card() {
+    let source = ScriptedFallback {
+        agents: vec![coordinator_facts(ErrorKind::Overloaded, 1, 120_000)],
+        installed: BTreeSet::from([String::from("claude"), String::from("codex")]),
+        signed_in: BTreeSet::from([String::from("claude"), String::from("codex")]),
+        ..ScriptedFallback::default()
+    };
+    let nudges = Arc::clone(&source.nudges);
+    let (fixture, worker, _) = ladder_pass(source);
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report
+            .steps
+            .iter()
+            .any(|step| step.action == "nudge" && step.ok),
+        "{report:?}"
+    );
+    assert_eq!(nudges.lock().unwrap().len(), 1);
+    assert!(nudges.lock().unwrap()[0].starts_with("coordinator/claude"));
+    worker.tick().expect("the second pass ran");
+    assert_eq!(nudges.lock().unwrap().len(), 1, "the same cut is told once");
+    assert!(
+        fixture
+            .events()
+            .iter()
+            .all(|event| !matches!(event.kind, EventKind::Nudged { .. })),
+        "the coordinator is no task: no task event"
+    );
+
+    let source = ScriptedFallback {
+        agents: vec![coordinator_facts(ErrorKind::Quota, 1, 0)],
+        installed: BTreeSet::from([String::from("claude"), String::from("codex")]),
+        signed_in: BTreeSet::from([String::from("claude"), String::from("codex")]),
+        ..ScriptedFallback::default()
+    };
+    let (fixture, worker, _) = ladder_pass(source);
+    worker.tick().expect("the pass ran");
+    worker.tick().expect("the second pass ran");
+    let cards: Vec<_> = fixture
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Escalated {
+                task: None, body, ..
+            } if body.starts_with("The coordinator") => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cards.len(), 1, "one card, not one per pass: {cards:?}");
 }
 
 #[test]

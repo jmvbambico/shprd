@@ -318,13 +318,55 @@ fn no_canary(_: &str, _: &Path, _: u64) -> Option<shprd_agents::quota::QuotaStat
     None
 }
 
+/// How many due canaries in a row may find a program's quota probe unable to
+/// answer (no credentials, a bad response, no network) before the cooldown alone
+/// is taken as the word: each is one more backoff kept dry instead of a
+/// re-admission nobody checked (A29).
+const MAX_UNANSWERED: u32 = 2;
+
+/// What the cooldown-only re-admission says after the probe could not answer.
+const CANARY_UNANSWERED_REASON: &str = "cooldown elapsed, its quota probe could not answer";
+
+/// Per agent, the due canaries in a row whose probe could not answer.
+fn unanswered_counts() -> &'static std::sync::Mutex<BTreeMap<String, u32>> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
 /// What a canary's answer means for a dry program.
-fn canary_word(answer: Option<shprd_agents::quota::QuotaState>) -> CanaryWord {
+///
+/// A program with no probe (`pi`, `opencode`: neither has a usage endpoint to
+/// ask) is re-admitted by its cooldown, and the record says it was unprobed. A
+/// program whose probe exists but could not answer is held for up to
+/// [`MAX_UNANSWERED`] more backoffs first.
+fn canary_word(agent: &str, answer: Option<shprd_agents::quota::QuotaState>) -> CanaryWord {
+    use shprd_agents::quota::QuotaState;
+    let mut counts = match unanswered_counts().lock() {
+        Ok(counts) => counts,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     match answer {
-        Some(shprd_agents::quota::QuotaState::Ok) => CanaryWord::Recovered(CANARY_PROBED_REASON),
-        Some(shprd_agents::quota::QuotaState::Dry) => CanaryWord::Spent,
-        // No probe, or one that could not answer: the cooldown is the word.
-        _ => CanaryWord::Recovered(CANARY_REASON),
+        Some(QuotaState::Ok) => {
+            counts.remove(agent);
+            CanaryWord::Recovered(CANARY_PROBED_REASON)
+        }
+        Some(QuotaState::Dry) => {
+            counts.remove(agent);
+            CanaryWord::Spent
+        }
+        Some(QuotaState::Unknown) => {
+            let seen = counts.entry(agent.to_string()).or_insert(0);
+            *seen += 1;
+            if *seen <= MAX_UNANSWERED {
+                CanaryWord::Spent
+            } else {
+                counts.remove(agent);
+                CanaryWord::Recovered(CANARY_UNANSWERED_REASON)
+            }
+        }
+        // No probe at all: the cooldown is the word.
+        None => CanaryWord::Recovered(CANARY_REASON),
     }
 }
 
@@ -669,8 +711,10 @@ impl Watcher {
             // The program's quota probe is asked (A29). A program it cannot
             // answer for is re-admitted because the cooldown is over, and the
             // recorded reason says exactly that.
-            let reason = match canary_word((self.canary)(agent, &env.transcript_roots.home, now_ms))
-            {
+            let reason = match canary_word(
+                agent,
+                (self.canary)(agent, &env.transcript_roots.home, now_ms),
+            ) {
                 CanaryWord::Recovered(reason) => reason,
                 CanaryWord::Spent => {
                     watch.canary_result(false, now_ms, &policy);
@@ -1278,8 +1322,10 @@ fn tick_task(
                     Health::Dry { retry_at_ms, .. } if now_ms >= *retry_at_ms
                 );
                 if due {
-                    let word =
-                        canary_word((watcher.canary)(&agent, &env.transcript_roots.home, now_ms));
+                    let word = canary_word(
+                        &agent,
+                        (watcher.canary)(&agent, &env.transcript_roots.home, now_ms),
+                    );
                     canary_reason = match word {
                         CanaryWord::Recovered(reason) => reason,
                         CanaryWord::Spent => CANARY_REASON,
@@ -3691,6 +3737,35 @@ project_dirs = []
 
     /// A29: a due canary that finds the quota still spent keeps the program
     /// dry instead of re-admitting it because the cooldown ended.
+    /// A29: a probe that cannot answer holds the program for two more backoffs
+    /// before the cooldown alone re-admits it, and a program with no probe is
+    /// re-admitted as unprobed.
+    #[test]
+    fn a_probe_that_cannot_answer_is_not_a_quiet_readmission() {
+        use shprd_agents::quota::QuotaState;
+        let agent = "claude/a29-test-only";
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Unknown)),
+            CanaryWord::Spent
+        );
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Unknown)),
+            CanaryWord::Spent
+        );
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Unknown)),
+            CanaryWord::Recovered(CANARY_UNANSWERED_REASON)
+        );
+        assert_eq!(
+            canary_word("pi/a29-test-only", None),
+            CanaryWord::Recovered(CANARY_REASON)
+        );
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Ok)),
+            CanaryWord::Recovered(CANARY_PROBED_REASON)
+        );
+    }
+
     #[test]
     fn a_spent_canary_keeps_the_program_dry() {
         fn spent(_: &str, _: &Path, _: u64) -> Option<shprd_agents::quota::QuotaState> {
