@@ -1411,6 +1411,49 @@ async fn answering_a_choice_presses_down_to_its_row_then_enter() {
     );
 }
 
+/// `option` counts from 1: the first option presses Enter on the row the cursor
+/// starts on, the last presses Down once per option before it, and 0 is refused.
+#[tokio::test]
+async fn the_first_and_last_options_are_accepted_and_option_zero_is_refused() {
+    let fixture = Fixture::new("claude");
+    fixture.write_session(fixture.repo.path(), "s1.jsonl", &[(true, "go")]);
+    fixture.ask_question("toolu_1");
+    for option in [1, 2] {
+        let reply = fixture
+            .send(answer_call(
+                &fixture,
+                json!({"space": "coordinator", "id": "toolu_1", "option": option}),
+            ))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "option {option}: {}",
+            reply.body
+        );
+    }
+    let zero = fixture
+        .send(answer_call(
+            &fixture,
+            json!({"space": "coordinator", "id": "toolu_1", "option": 0}),
+        ))
+        .await;
+    assert_eq!(zero.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        *fixture.recorder.answers.lock().unwrap(),
+        [
+            (None, vec![AnswerStep::Key(TermKey::Enter)]),
+            (
+                None,
+                vec![
+                    AnswerStep::Key(TermKey::Down),
+                    AnswerStep::Key(TermKey::Enter)
+                ]
+            ),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn answering_with_words_goes_to_type_something_types_them_and_presses_enter() {
     let fixture = Fixture::new("claude");

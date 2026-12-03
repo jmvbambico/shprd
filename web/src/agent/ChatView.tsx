@@ -220,7 +220,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
                     type="button"
                     className="plain-button"
                     title={option.description}
-                    onClick={() => void answer(chat.question!.id, index)}
+                    onClick={() => void answer(chat.question!.id, index + 1)}
                   >
                     {option.label}
                   </button>
