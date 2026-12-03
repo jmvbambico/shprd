@@ -1073,6 +1073,16 @@ export class Client {
   }
 
   /**
+   * `GET /api/live-agents`: every repository's live agents in one answer (the
+   * sidebar's Agents list shows them across all spaces). `since` is the `version`
+   * the caller holds: still the service's, the answer is [`UNCHANGED`], no body.
+   */
+  async liveAgents(since = null) {
+    const path = since ? `/api/live-agents?since=${encodeURIComponent(since)}` : "/api/live-agents";
+    return this.call("GET", path, { strict: true });
+  }
+
+  /**
    * A shown repository whose service lists no running coordinator is told it is
    * shown again (`POST /api/repos`, which prepares the space and starts the
    * coordinator and does nothing when one runs). The first look at a space does
