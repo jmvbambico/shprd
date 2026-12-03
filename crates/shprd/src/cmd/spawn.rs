@@ -4444,6 +4444,17 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
     let Some(run) = state.run.as_ref() else {
         return Some((live, idle, odd));
     };
+    // With no task that could have an agent at work there is nothing to ask the
+    // host: the answer is a known empty set, and a host that is not there does
+    // not make it unknown.
+    if !state.tasks.values().any(|task| {
+        matches!(
+            task.status,
+            TaskStatus::Working | TaskStatus::Reported | TaskStatus::Passed
+        )
+    }) {
+        return Some((live, idle, odd));
+    }
     let tabs = all_handles(mux).ok()?;
     // The host's own listing carries each agent's state, and a host that keeps a
     // fold of its events answers it from memory: the states come from it, and
