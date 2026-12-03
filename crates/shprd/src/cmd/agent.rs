@@ -776,6 +776,20 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
                  name the artifact with one of those extensions, and never hand in a credential"
             )));
         }
+        // The review packet copies only these; a proof it would drop is refused
+        // here, where the worker can still rename it (NS20).
+        let relative = resolve(&absolute)
+            .strip_prefix(resolve(&root))
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if !shprd_core::event::is_packet_proof(&relative) {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: the review is given only an image \
+                 (png, jpg, gif, webp) or a note (md, txt) under `.shprd/proof/` in the \
+                 worktree, and would drop this one\n\
+                 save it there with one of those extensions (a log or a diff as a .txt) and pass that path"
+            )));
+        }
         if meta.len() > shprd_core::event::PROOF_MAX_BYTES {
             return Err(CliError::Invalid(anyhow!(
                 "refusing to record the proof {proof:?}: it weighs {} and a proof may weigh at \
@@ -793,17 +807,17 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
 /// Whether git tracks `path` in the worktree at `root`. A directory that is not
 /// a git checkout tracks nothing; a git that cannot be run counts as tracked.
 fn is_tracked(root: &Path, path: &Path) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        // git itself could not run: fail closed rather than accept a tracked proof.
-        .unwrap_or(true)
+    shprd_core::spawn::output_timeout(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--error-unmatch", "--"])
+            .arg(path),
+        std::time::Duration::from_secs(30),
+    )
+    .map(|out| out.status.success())
+    // git itself could not run: fail closed rather than accept a tracked proof.
+    .unwrap_or(true)
 }
 
 /// The worktree the hand-in's proofs are read from.

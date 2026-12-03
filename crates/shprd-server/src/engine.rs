@@ -53,6 +53,41 @@ pub struct Engine {
     run_verb: Option<RunVerb>,
     /// Reads a reviewer's report, when the caller has a host.
     report: Option<ReportReader>,
+    /// The state directory a marker is kept in while one of this engine's
+    /// verbs runs, so a self-update's restart waits for work an API request
+    /// started the way it waits for a pass (S26).
+    marker_dir: Option<std::path::PathBuf>,
+}
+
+/// A marker file in the state directory for as long as an API-started piece of
+/// work runs; it has the pass marker's name prefix and content (this process's
+/// pid), so the self-update helper reads it as a pass in flight.
+struct WorkMarker(Option<std::path::PathBuf>);
+
+impl WorkMarker {
+    fn set(dir: Option<&Path>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = dir.map(|dir| {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!(
+                "{}api-{}-{n}",
+                crate::tick::PASS_MARKER_PREFIX,
+                std::process::id()
+            );
+            let path = dir.join(name);
+            let _ = std::fs::write(&path, std::process::id().to_string());
+            path
+        });
+        Self(path)
+    }
+}
+
+impl Drop for WorkMarker {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Runs one of the run's verbs as the person (`run close`, `sync`), by naming it;
@@ -72,7 +107,18 @@ impl Engine {
             review_again: None,
             run_verb: None,
             report: None,
+            marker_dir: None,
         }
+    }
+
+    /// The same engine, marking `state_dir` while a verb it runs is in flight.
+    pub fn with_work_marker(mut self, state_dir: std::path::PathBuf) -> Self {
+        self.marker_dir = Some(state_dir);
+        self
+    }
+
+    fn marker(&self) -> WorkMarker {
+        WorkMarker::set(self.marker_dir.as_deref())
     }
 
     /// The same engine, also able to run the run's own verbs.
@@ -94,6 +140,7 @@ impl Engine {
         let run = self.run_verb.as_ref().ok_or_else(|| {
             format!("this service was started without a binary, so it cannot run `shprd {verb}`")
         })?;
+        let _marker = self.marker();
         run(repo, verb)
     }
 
@@ -144,6 +191,7 @@ impl Engine {
         let again = self.review_again.as_ref().ok_or_else(|| {
             "this service was started without a host, so it cannot start a review".to_string()
         })?;
+        let _marker = self.marker();
         again(repo, task)
     }
 
@@ -155,6 +203,7 @@ impl Engine {
         let resend = self.resend.as_ref().ok_or_else(|| {
             "this service was started without a host, so it cannot deliver a brief".to_string()
         })?;
+        let _marker = self.marker();
         resend(repo, task)
     }
 
@@ -163,6 +212,7 @@ impl Engine {
     /// The failure is the spawn's own words: it is what a person reads when a
     /// start is refused, so it is passed through rather than wrapped.
     pub fn start(&self, repo: &Path, task: &str) -> Result<String, String> {
+        let _marker = self.marker();
         (self.start)(repo, task)
     }
 
@@ -173,6 +223,7 @@ impl Engine {
         let stop = self.stop.as_ref().ok_or_else(|| {
             "this service was started without a host, so it cannot close a task's space".to_string()
         })?;
+        let _marker = self.marker();
         stop(repo, task)
     }
 }
@@ -195,6 +246,29 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    /// S26: work an API request started is marked like a pass, so a restart waits.
+    #[test]
+    fn a_started_attempt_holds_a_pass_marker_until_it_ends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let seen = dir.path().to_path_buf();
+        let engine = Engine::new(Arc::new(move |_repo: &Path, _task: &str| {
+            let marked = std::fs::read_dir(&seen)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(crate::tick::PASS_MARKER_PREFIX)
+                })
+                .count();
+            Ok(format!("{marked}"))
+        }))
+        .with_work_marker(dir.path().to_path_buf());
+        assert_eq!(engine.start(Path::new("/repo"), "T1").unwrap(), "1");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn an_engine_without_a_host_refuses_a_stop_and_says_why() {
