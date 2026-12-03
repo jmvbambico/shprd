@@ -502,17 +502,6 @@ pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) 
 /// How many conversation entries the handover's chat tail keeps.
 const TAIL_ENTRIES: usize = 12;
 
-/// Renders conversation entries as the handover's chat tail.
-///
-/// The first person's message is the brief the agent started with, so it is
-/// dropped: a backup gets its own brief instead of the outgoing agent's.
-pub(crate) fn tail_lines(mut said: Vec<(bool, String)>) -> String {
-    if let Some(first) = said.iter().position(|(person, _)| *person) {
-        said.remove(first);
-    }
-    render_tail(said)
-}
-
 /// Renders entries whose brief is already gone: the last twelve, each capped,
 /// the whole capped again.
 fn render_tail(said: Vec<(bool, String)>) -> String {
