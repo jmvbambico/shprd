@@ -1988,8 +1988,11 @@ pub fn review(
             &task.id,
             attempt.n,
         )?;
-        clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
     }
+    // Whatever stands at the findings path before the request is not this
+    // review's verdict (an earlier review left it, or the worker planted it):
+    // every review starts from an empty packet.
+    clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
     let withheld = match attempt.report.as_ref() {
         Some(report) if report.proofs.iter().any(|proof| is_image_path(proof)) => {
             let catalog = spawn::catalog_for(&env.spawn, &reviewer.agent);
@@ -2279,6 +2282,19 @@ fn quota_state(program: &str, home: &Path, now_ms: u64) -> Option<shprd_agents::
     Some(shprd_agents::quota::probe(program, &ctx).state)
 }
 
+/// When the review of `attempt` of `task` was requested, from the log: written
+/// before the reviewer is spawned, so it is earlier than any session file the
+/// reviewer's program makes, however slow the host is to name the tab.
+fn request_time_ms(env: &ReviewEnv<'_>, task: &str, attempt: u32) -> Option<u64> {
+    let state = env.spawn.ctx.state().ok()?;
+    let found = state.tasks.get(task)?;
+    let attempt = found
+        .attempts
+        .iter()
+        .find(|candidate| candidate.n == attempt)?;
+    attempt.reviews.last().map(|request| request.at_ms)
+}
+
 /// How long a reviewer's record must sit untouched before its last message is
 /// taken for its final word.
 const RECORD_SETTLE: Duration = Duration::from_secs(10);
@@ -2301,17 +2317,22 @@ fn last_reviewer_text(
 ) -> Option<String> {
     use shprd_agents::transcript::{Role, Transcript};
     // Only a session begun after this review was requested is its own. The
-    // request is when its tab record was written.
-    let since_ms = std::fs::metadata(tab_record_path(
-        &env.spawn.briefs_dir,
-        &env.spawn.run,
-        task,
-        attempt,
-    ))
-    .ok()
-    .and_then(|meta| meta.modified().ok())
-    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-    .and_then(|d| u64::try_from(d.as_millis()).ok());
+    // request time is the one `ReviewRequested` records, taken before the
+    // reviewer is spawned: a CLI that makes its session file at start-up, while the host is
+    // still naming the tab, began after it. The tab record's own time is the
+    // fallback for a packet from before the request time was kept.
+    let since_ms = request_time_ms(env, task, attempt).or_else(|| {
+        std::fs::metadata(tab_record_path(
+            &env.spawn.briefs_dir,
+            &env.spawn.run,
+            task,
+            attempt,
+        ))
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+    });
     let sessions = Transcript::locate_all_since(
         &spec.transcript,
         &env.spawn.transcript_roots,
@@ -2329,7 +2350,7 @@ fn last_reviewer_text(
                 let now_ms = shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock);
                 now_ms.saturating_sub(at_ms) >= settle_ms()
             }
-            None => transcript.path().is_none(),
+            None => transcript.is_folder_store(),
         };
         // The newest session still being written is the reviewer's live one:
         // its final word is not in yet, and an older one is not its answer.
@@ -2496,7 +2517,28 @@ fn switch_exhausted_in(
                 .find(|program| program.spec.id == reviewer)
         {
             let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
-            if let Some(text) = last_reviewer_text(env, &program.spec, &dir, &task, attempt)
+            // The card does not make a working reviewer's interim message its
+            // verdict: the host must say it stopped (Idle or Done), or that
+            // its tab is gone.
+            let stopped = match std::fs::read_to_string(tab_record_path(
+                &env.spawn.briefs_dir,
+                &env.spawn.run,
+                &task,
+                attempt,
+            )) {
+                Ok(tab) => match crate::cmd::watch::pane_for(mux, &env.spawn, tab.trim()) {
+                    Ok(Some(pane)) => matches!(
+                        mux.agent_state(&pane),
+                        Ok(shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done)
+                    ),
+                    Ok(None) => true,
+                    Err(_) => false,
+                },
+                // No tab record: there is no live reviewer to wait for.
+                Err(_) => true,
+            };
+            if stopped
+                && let Some(text) = last_reviewer_text(env, &program.spec, &dir, &task, attempt)
                 && collect_verdict(env, &task, attempt, &text)
             {
                 continue;
@@ -4420,7 +4462,14 @@ project_dirs = []
             .write(true)
             .open(&path)
             .unwrap_or_else(|err| panic!("{err}"));
-        file.set_modified(SystemTime::now() - age)
+        // A settled file was written after the review was requested: a
+        // future mtime reads as settled and is never before the request.
+        let written = if age >= shprd_core::review::FINDINGS_SETTLE {
+            SystemTime::now() + Duration::from_secs(60)
+        } else {
+            SystemTime::now() - age
+        };
+        file.set_modified(written)
             .unwrap_or_else(|err| panic!("{err}"));
         path
     }
@@ -5491,15 +5540,30 @@ project_dirs = []
     /// A task with a pi review requested, optionally with its stuck card raised.
     fn pi_review_waiting(scratch: &Scratch, ctx: &Ctx, stuck: bool) {
         scratch.reported(ctx);
-        ctx.commit(EventKind::ReviewRequested {
-            task: "T1".to_string(),
-            attempt: 1,
-            reviewer: "pi".to_string(),
-            degraded: false,
-            note: None,
-            head: None,
-        })
-        .unwrap_or_else(|err| panic!("{err}"));
+        // The request stands from five minutes ago, as a real one does by the
+        // time its reviewer has said anything: a session file a test backdates
+        // would otherwise predate the request.
+        struct Earlier;
+        impl shprd_core::log::Clock for Earlier {
+            fn now_ms(&self) -> u64 {
+                shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock) - 300_000
+            }
+        }
+        shprd_core::log::EventLog::open(&ctx.log_path)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .append(
+                Actor::Human,
+                EventKind::ReviewRequested {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    reviewer: "pi".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: None,
+                },
+                &Earlier,
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
         if stuck {
             ctx.commit(EventKind::AskRaised {
                 task: "T1".to_string(),

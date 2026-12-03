@@ -1108,6 +1108,7 @@ mod tests {
             note: None,
             head: None,
             seq: 7,
+            at_ms: 0,
         });
         let mut reviewed = task(vec![attempt]);
         reviewed.status = TaskStatus::Reported;

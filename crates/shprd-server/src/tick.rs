@@ -1894,7 +1894,7 @@ impl Worker {
                 };
                 let path =
                     shprd_core::review::findings_path(&reviews, &run.run_id, &task.id, attempt);
-                shprd_core::review::settled_mtime(&path).is_some()
+                shprd_core::review::settled_since(&path, review_requested_at(task)).is_some()
             })
             .map(|task| task.id.clone())
             .collect()
@@ -1920,7 +1920,7 @@ impl Worker {
                 };
                 let path =
                     shprd_core::review::findings_path(&reviews, &run.run_id, &task.id, attempt);
-                shprd_core::review::settled_mtime(&path)
+                shprd_core::review::settled_since(&path, review_requested_at(task))
                     .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
                     .is_some_and(|since| since.as_millis() > u128::from(escalated_ms))
             })
@@ -3088,6 +3088,13 @@ impl Worker {
         let layout = Layout::from_settings(&self.home, &self.repo);
         let reviews = layout.reviews_root();
         let path = shprd_core::review::findings_path(&reviews, &run.run_id, task, attempt);
+        // A file written before the review was requested is not its verdict.
+        if shprd_core::review::settled_since(&path, review_requested_at(found)).is_none() {
+            return Err(format!(
+                "{}: no findings written since the review was requested",
+                path.display()
+            ));
+        }
         let bytes =
             std::fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
         let findings = match shprd_core::review::parse_findings(&bytes, &path) {
@@ -4697,6 +4704,14 @@ type BadSeen = std::sync::Mutex<BTreeMap<PathBuf, (std::time::SystemTime, std::t
 fn bad_seen() -> &'static BadSeen {
     static SEEN: std::sync::OnceLock<BadSeen> = std::sync::OnceLock::new();
     SEEN.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// When the task's latest review was requested (milliseconds since the epoch);
+/// a findings file counts only when written at or after it.
+fn review_requested_at(task: &Task) -> u64 {
+    task.latest_attempt()
+        .and_then(|attempt| attempt.reviews.last())
+        .map_or(0, |request| request.at_ms)
 }
 
 /// How long this service has seen `path` unreadable at its current mtime.

@@ -569,11 +569,17 @@ impl Watcher {
                 continue;
             };
             let path = review::findings_path(&reviews, &env.run, &task.id, attempt);
-            let Some(modified) = settled_mtime(&path) else {
+            let requested_at = task
+                .latest_attempt()
+                .and_then(|found| found.reviews.last())
+                .map_or(0, |request| request.at_ms);
+            let Some(modified) = shprd_core::review::settled_since(&path, requested_at) else {
                 // No findings file at all: the reviewer is still working, or it
-                // ended without writing any. A file that exists but is not
-                // settled is mid-write, and is never a crash.
-                if !path.exists()
+                // ended without writing any. A file older than the request is
+                // another review's or a plant, so it is no verdict either. A
+                // file that exists but is not settled is mid-write, and is
+                // never a crash.
+                if (!path.exists() || settled_mtime(&path).is_some())
                     && let Err(err) =
                         self.watch_reviewer(mux, env, state, (&task.id, attempt), lines)
                 {
@@ -2464,7 +2470,14 @@ project_dirs = []
             .write(true)
             .open(&path)
             .unwrap_or_else(|err| panic!("{err}"));
-        file.set_modified(SystemTime::now() - age)
+        // A settled file was written after the review was requested: a
+        // future mtime reads as settled and is never before the request.
+        let written = if age >= shprd_core::review::FINDINGS_SETTLE {
+            SystemTime::now() + Duration::from_secs(60)
+        } else {
+            SystemTime::now() - age
+        };
+        file.set_modified(written)
             .unwrap_or_else(|err| panic!("{err}"));
         path
     }

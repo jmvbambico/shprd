@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use anyhow::anyhow;
 use shprd_core::config::{self, Config, MergePolicy};
 use shprd_core::event::{Event, EventKind, ResourceAction, ResourceKind};
-use shprd_core::gate::REVIEW_GATE;
 use shprd_core::rules;
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_git::forge::{FakeForge, Forge, GhForge};
@@ -859,67 +858,10 @@ fn review_marker(state: &RunState) -> String {
 /// One line per integrated task whose latest attempt lacks an independent,
 /// passing review.
 fn review_gaps(state: &RunState) -> Vec<String> {
-    let mut gaps = Vec::new();
-    for task in integrated_tasks(state) {
-        let Some(attempt) = task.latest_attempt() else {
-            gaps.push(format!("{}: no attempt to review", task.id));
-            continue;
-        };
-        if attempt.reviews.is_empty() {
-            gaps.push(format!(
-                "{}: no review was requested for attempt {}",
-                task.id, attempt.n
-            ));
-            continue;
-        }
-        if !attempt.reviews.iter().any(|review| !review.degraded) {
-            let reviewers: Vec<&str> = attempt
-                .reviews
-                .iter()
-                .map(|review| review.reviewer.as_str())
-                .collect();
-            gaps.push(format!(
-                "{}: every review requested for attempt {} was degraded ({})",
-                task.id,
-                attempt.n,
-                reviewers.join(", ")
-            ));
-            continue;
-        }
-        // A human who overrode the review gate took the decision themselves:
-        // that is not a cross-vendor review, and the body has to say so.
-        if let Some(override_record) = task
-            .overrides
-            .iter()
-            .rev()
-            .find(|record| record.rule == REVIEW_GATE)
-        {
-            gaps.push(format!(
-                "{}: the review gate was overridden ({})",
-                task.id, override_record.reason
-            ));
-            continue;
-        }
-        let verdict = attempt
-            .gates
-            .iter()
-            .rev()
-            .find(|gate| gate.gate == REVIEW_GATE);
-        match verdict {
-            // A pass with no provenance proves only that something recorded a
-            // pass: no reviewer wrote the findings it names.
-            Some(gate) if gate.passed && gate.source.is_none() => gaps.push(format!(
-                "{}: review verdict has no reviewer provenance",
-                task.id
-            )),
-            Some(gate) if gate.passed => {}
-            _ => gaps.push(format!(
-                "{}: attempt {} has no passed review gate",
-                task.id, attempt.n
-            )),
-        }
-    }
-    gaps
+    integrated_tasks(state)
+        .into_iter()
+        .filter_map(shprd_views::pr::review_gap)
+        .collect()
 }
 
 /// The short form of a sha, for the human line.
@@ -1114,6 +1056,7 @@ pub(crate) fn repo_name(ctx: &Ctx) -> Result<String, CliError> {
 mod tests {
     use super::*;
     use shprd_core::event::{Actor, Finding, ReportStatus, ReviewSource, Severity};
+    use shprd_core::gate::REVIEW_GATE;
     use shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE;
 
     /// A landing in a repository whose remote is at GitHub goes through the
