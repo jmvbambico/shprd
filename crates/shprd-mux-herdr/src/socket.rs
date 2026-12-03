@@ -140,11 +140,7 @@ impl HerdrMux {
             stream.get_mut().write_all(line.as_bytes()).ok()?;
             for _ in 0..=MAX_SKIPPED {
                 let mut reply = String::new();
-                let read = stream
-                    .by_ref()
-                    .take(MAX_REPLY)
-                    .read_line(&mut reply)
-                    .ok()?;
+                let read = stream.by_ref().take(MAX_REPLY).read_line(&mut reply).ok()?;
                 if read == 0 || !reply.ends_with('\n') {
                     return None;
                 }
@@ -339,7 +335,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         // Before the fix the lock was held for the whole wait and this failed.
         let started = std::time::Instant::now();
-        assert!(mux.link.try_lock().is_ok(), "link lock held across the wait");
+        assert!(
+            mux.link.try_lock().is_ok(),
+            "link lock held across the wait"
+        );
         assert!(started.elapsed() < Duration::from_millis(100));
         let held_for = waiting.join().unwrap();
         assert!(held_for < Duration::from_secs(4), "{held_for:?}");

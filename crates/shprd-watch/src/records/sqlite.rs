@@ -719,11 +719,18 @@ mod tests {
         let rows: Vec<_> = (0..200)
             .map(|i| {
                 let at = 1_793_073_000_000 + i;
-                let data = if i % 2 == 0 { user(at) } else { assistant(at, None) };
+                let data = if i % 2 == 0 {
+                    user(at)
+                } else {
+                    assistant(at, None)
+                };
                 ("s1", "/tmp/worktree", at, data)
             })
             .collect();
-        let refs: Vec<_> = rows.iter().map(|(a, b, c, d)| (*a, *b, *c, d.as_str())).collect();
+        let refs: Vec<_> = rows
+            .iter()
+            .map(|(a, b, c, d)| (*a, *b, *c, d.as_str()))
+            .collect();
         let (_dir, path) = fixture("opencode.db", &refs);
         add_words(&path, 199, "first words");
         ROWS_READ.with(|n| n.set(0));
