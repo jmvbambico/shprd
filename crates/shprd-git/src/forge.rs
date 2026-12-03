@@ -70,6 +70,11 @@ pub struct ChecksDetail {
     /// The checks that have not finished: running, queued, or cancelled with
     /// no other run to decide them. Sorted and de-duplicated.
     pub unfinished: Vec<String>,
+    /// The forge says the pull request conflicts with its base (`CONFLICTING`,
+    /// or a `DIRTY` merge state). A forge runs no pull request workflow for such
+    /// a pull request, so it has no checks: the cause is the clash, not the CI.
+    /// `UNKNOWN` (not computed yet) is `false`: the wait goes on.
+    pub conflicting: bool,
 }
 
 /// How long one `gh` call may run before it is killed.
@@ -277,7 +282,13 @@ impl std::fmt::Debug for Token {
 
 /// What `gh pr view` answers: approved, merged, head, and the checks verdict
 /// when the reply carried the rollup.
-type PrView = (bool, bool, String, Option<(Option<bool>, ChecksDetail)>);
+type PrView = (
+    bool,
+    bool,
+    String,
+    bool,
+    Option<(Option<bool>, ChecksDetail)>,
+);
 
 impl GhForge {
     /// A forge that runs `gh` in `dir`.
@@ -406,13 +417,17 @@ impl GhForge {
             "view".to_string(),
             number.to_string(),
             "--json".to_string(),
-            "reviewDecision,state,headRefOid,statusCheckRollup".to_string(),
+            "reviewDecision,state,headRefOid,statusCheckRollup,mergeable,mergeStateStatus"
+                .to_string(),
         ];
         let text = self.run(&args)?;
         let value: Value = self.parse(&text, "pr view")?;
         let approved = matches!(value.get("reviewDecision"), Some(Value::String(decision)) if decision == "APPROVED");
         let merged = matches!(value.get("state"), Some(Value::String(state)) if state == "MERGED");
         let head_sha = self.text(&value, "headRefOid")?;
+        // The same call says whether the pull request conflicts with its base.
+        let conflicting = value.get("mergeable").and_then(Value::as_str) == Some("CONFLICTING")
+            || value.get("mergeStateStatus").and_then(Value::as_str) == Some("DIRTY");
         // One call answers the checks too; a reply without the rollup (an old
         // `gh`) leaves them to `gh pr checks`.
         let verdict = value
@@ -423,10 +438,11 @@ impl GhForge {
                 let detail = ChecksDetail {
                     none_reported: rows.is_empty(),
                     unfinished,
+                    conflicting,
                 };
                 (verdict, detail)
             });
-        Ok((approved, merged, head_sha, verdict))
+        Ok((approved, merged, head_sha, conflicting, verdict))
     }
 
     /// The verdict of a rollup together with the names of its failed checks,
@@ -583,6 +599,7 @@ impl GhForge {
         let detail = ChecksDetail {
             none_reported,
             unfinished,
+            conflicting: false,
         };
         let verdict = match output.status.code() {
             Some(0) => Some(true),
@@ -819,14 +836,15 @@ impl Forge for GhForge {
     }
 
     fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
-        let (approved, merged, head_sha, rollup) = self.view(number)?;
-        let (checks_passed, checks_detail) = match rollup {
+        let (approved, merged, head_sha, conflicting, rollup) = self.view(number)?;
+        let (checks_passed, mut checks_detail) = match rollup {
             Some(read) => read,
             None => {
                 let (verdict, _, detail) = self.checks(number)?;
                 (verdict, detail)
             }
         };
+        checks_detail.conflicting = conflicting;
         Ok(PrStatus {
             approved,
             checks_passed,
@@ -1691,6 +1709,32 @@ mod tests {
         format!(
             "{{\"name\":\"test\",\"workflowName\":\"ci\",\"status\":\"{status}\",\"conclusion\":\"{conclusion}\",\"completedAt\":\"{at}\"}}"
         )
+    }
+
+    #[test]
+    fn status_reads_conflicting_from_the_same_view_call() {
+        let cases = [
+            ("CONFLICTING", "DIRTY", true),
+            ("UNKNOWN", "DIRTY", true),
+            ("UNKNOWN", "UNKNOWN", false),
+            ("MERGEABLE", "CLEAN", false),
+        ];
+        for (mergeable, state, want) in cases {
+            let script = Script::new("0");
+            script.write(
+                "view.json",
+                &format!(
+                    "{{\"reviewDecision\":\"APPROVED\",\"state\":\"OPEN\",\"headRefOid\":\"abc1234\",\"statusCheckRollup\":[],\"mergeable\":\"{mergeable}\",\"mergeStateStatus\":\"{state}\"}}"
+                ),
+            );
+            let status = status_of(&script);
+            assert_eq!(
+                status.checks_detail.conflicting, want,
+                "{mergeable}/{state}"
+            );
+            assert!(status.checks_detail.none_reported);
+            assert!(script.calls().contains("mergeable,mergeStateStatus"));
+        }
     }
 
     #[test]

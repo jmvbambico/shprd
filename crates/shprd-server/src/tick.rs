@@ -268,6 +268,7 @@ impl LiveFacts {
             number: Some(number),
             checks_since_ms: since,
             checks_none_reported: unsettled && status.checks_detail.none_reported,
+            conflicting: open && status.checks_detail.conflicting,
             checks_unfinished: if unsettled {
                 status.checks_detail.unfinished
             } else {

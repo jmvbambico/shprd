@@ -120,6 +120,11 @@ pub struct PrFacts {
     /// The checks that have not finished, by name.
     #[serde(default)]
     pub checks_unfinished: Vec<String>,
+    /// The forge says the pull request conflicts with its base. It never
+    /// merges as it is, and the forge runs no checks for it, so the land step
+    /// treats it as a clash (send back) rather than a wait for checks.
+    #[serde(default)]
+    pub conflicting: bool,
 }
 
 /// The facts a pass needs that the log does not hold.
@@ -623,6 +628,9 @@ fn step_for(
             MergePolicy::Checks => match pr {
                 // The forge could not be asked: nothing is decided from it.
                 None => None,
+                // A conflicting pull request has no checks because of the
+                // conflict: land it, and the landing records the clash.
+                Some(pr) if pr.open && pr.conflicting => Some(land),
                 Some(pr) if pr.open && pr.checks.is_none() => {
                     // A person who said `land anyway` released the wait.
                     if gate::checks_land_anyway(state, task) {
@@ -3573,6 +3581,7 @@ mod tests {
             } else {
                 vec!["ci".to_string(), "lint".to_string()]
             },
+            conflicting: false,
         }
     }
 
@@ -3660,6 +3669,27 @@ mod tests {
         assert!(
             matches!(steps.as_slice(), [Step::ChecksStuck { body, .. }] if body.contains("no checks")),
             "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_conflicting_pull_request_with_no_checks_is_landed_for_its_clash_not_carded() {
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        let mut pr = open_pr(Some(0), true);
+        pr.conflicting = true;
+        facts.prs.insert("A".to_string(), pr);
+        assert_eq!(
+            plan_for(&state, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }],
+            "the landing records the clash; no checks-stuck card"
         );
     }
 
