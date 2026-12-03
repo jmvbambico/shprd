@@ -15,7 +15,7 @@ import { GraphScreen } from "../graph/GraphScreen";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { AcceptDialog } from "../tasks/AcceptDialog";
 import { canReview } from "../tasks/accept";
-import { NEED, isLive, isMine, ref, taskById } from "../tasks/board";
+import { needsYou, ref, taskById } from "../tasks/board";
 import { TaskThread } from "../tasks/TaskThread";
 import { TasksScreen } from "../tasks/TasksScreen";
 import type { Toast } from "../tasks/toasts";
@@ -183,7 +183,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
         <aside className="side" aria-label="Needs you">
           <section className="card side-card">
             <h2 className="side-title">Needs you</h2>
-            <NeedsYou board={board} onOpen={openThread} />
+            <NeedsYou board={board} onOpen={openThread} onChat={() => setScreen("chat")} />
           </section>
           <section className="card side-card">
             <h2 className="side-title">Chat</h2>
@@ -294,41 +294,58 @@ function ScreenList({
   );
 }
 
-/** The tasks that need the person, as the desktop's needs-you list shows them. */
-function NeedsYou({ board, onOpen }: { board: ReturnType<typeof useBoard>; onOpen: (id: string) => void }) {
-  // The person's own: needs-you tasks the coordinator does not settle, then Ready ones, as For you lists them.
-  const live = (board.state?.tasks ?? []).filter(isLive);
-  const waiting = [
-    ...live.filter((task) => task.derived.status === "needs_you" && isMine(task)),
-    ...live.filter((task) => task.derived.status === "ready"),
-  ];
+/** What waits on the person: the service's one list (`needs_you`), the one the badge counts. */
+function NeedsYou({
+  board,
+  onOpen,
+  onChat,
+}: {
+  board: ReturnType<typeof useBoard>;
+  onOpen: (id: string) => void;
+  onChat?: () => void;
+}) {
   const pr = board.state?.integration_pr ?? null;
-  if (waiting.length === 0 && !pr) {
+  const { items } = needsYou(board.state);
+  if (items.length === 0) {
     return <p className="side-note">Nothing needs you right now.</p>;
   }
   return (
     <ul className="needs-list">
-      {pr ? (
-        <li key="integration-pr">
-          {pr.url ? (
-            <a href={pr.url} target="_blank" rel="noreferrer">
-              <span className="needs-says">Review the pull request into {pr.base}</span>
-            </a>
-          ) : (
-            <span className="needs-says">Review the pull request into {pr.base}</span>
-          )}
-        </li>
-      ) : null}
-      {waiting.map((task) => (
-        <li key={task.id}>
-          <button type="button" onClick={() => onOpen(task.id)}>
-            <span className="mono dim">{ref(task.id)}</span>
-            <span className="needs-says">
-              {task.derived.reason ?? (task.derived.need ? NEED[task.derived.need] : task.title)}
-            </span>
-          </button>
-        </li>
-      ))}
+      {items.map((item) => {
+        const key = `${item.kind}:${item.task ?? item.key}`;
+        if (item.kind === "integration_pr") {
+          return (
+            <li key={key}>
+              {pr?.url ? (
+                <a href={pr.url} target="_blank" rel="noreferrer">
+                  <span className="needs-says">{item.text}</span>
+                </a>
+              ) : (
+                <span className="needs-says">{item.text}</span>
+              )}
+            </li>
+          );
+        }
+        if (item.task) {
+          const id = item.task;
+          return (
+            <li key={key}>
+              <button type="button" onClick={() => onOpen(id)}>
+                <span className="mono dim">{ref(id)}</span>
+                <span className="needs-says">{item.text}</span>
+              </button>
+            </li>
+          );
+        }
+        // A run-wide card has no task: its card is in the coordinator's chat.
+        return (
+          <li key={key}>
+            <button type="button" onClick={onChat}>
+              <span className="needs-says">{item.text}</span>
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }

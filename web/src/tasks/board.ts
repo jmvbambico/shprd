@@ -14,7 +14,7 @@
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
 import { STATUS_TABLE, type StatusGlyph, type StatusTone } from "../gen/statusTable";
-import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, ReviewDto, SnapshotDto, TaskDto } from "../gen";
+import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, NeedsYouDto, ReviewDto, SnapshotDto, TaskDto } from "../gen";
 
 /** The tone a status is drawn in. */
 export type Tone = StatusTone | "red";
@@ -165,21 +165,47 @@ export function counts(state: SnapshotDto | null): { needs: number; ready: numbe
       continue;
     }
     tally.total += 1;
-    if (task.derived.status === "needs_you") {
-      // A card the coordinator settles itself shows on the row but is not the person's.
-      if (isMine(task)) {
-        tally.needs += 1;
-      }
-    } else if (task.derived.status === "ready") {
+    if (task.derived.status === "ready") {
       tally.ready += 1;
     }
   }
-  if (state?.integration_pr) {
-    tally.needs += 1;
-  }
-  // A need with no task (a run-wide escalation) is the person's too, unless the coordinator settles it.
-  tally.needs += (state?.needs ?? []).filter((n) => !n.task && n.for_you !== false && n.kind !== "notice").length;
+  tally.needs = needsYou(state).count;
   return tally;
+}
+
+/**
+ * The person's needs list and its count: the service's `needs_you`, so the badge and
+ * the list are one thing. An old service sends none; then it is counted here by the
+ * rule it uses (the person's needs-you tasks, the pull request, run-wide decisions).
+ */
+export function needsYou(state: SnapshotDto | null): NeedsYouDto {
+  if (state?.needs_you) {
+    return state.needs_you;
+  }
+  const items: NeedsYouDto["items"] = [];
+  if (state?.integration_pr) {
+    items.push({ kind: "integration_pr", key: "", text: `Review the pull request into ${state.integration_pr.base}` });
+  }
+  for (const task of state?.tasks ?? []) {
+    if (!isLive(task)) {
+      continue;
+    }
+    if (task.derived.status === "needs_you" && isMine(task)) {
+      items.push({ kind: "task", task: task.id, key: "", text: task.derived.reason ?? task.title });
+    } else if (task.derived.status === "ready") {
+      items.push({ kind: "ready", task: task.id, key: "", text: task.derived.reason ?? task.title });
+    }
+  }
+  const seen = new Set<string>();
+  for (const need of state?.needs ?? []) {
+    const key = need.key ? need.key : `need:${need.seq}`;
+    if (need.task || need.for_you === false || need.kind === "notice" || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    items.push({ kind: "run_wide", key, text: need.body.split("\n")[0] ?? "" });
+  }
+  return { count: items.filter((item) => item.kind !== "ready").length, items };
 }
 
 /** How long an open task may sit untouched before the board calls it old (3 hours). */

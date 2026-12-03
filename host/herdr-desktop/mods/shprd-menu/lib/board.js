@@ -146,9 +146,45 @@ export function integrationUrl(row) {
   return row?.synthetic === "integration_pr" && typeof row.url === "string" && row.url.startsWith("http") ? row.url : null;
 }
 
-/** How many of the state's needs name no task and are the person's (`for_you` absent counts as theirs). */
+/**
+ * The run-wide needs the service lists for the person (`needs_you` items of kind
+ * `run_wide`), or, from an old service that sends no list, the state's needs that
+ * name no task and are the person's (`for_you` absent counts as theirs), one per key.
+ */
+export function runWideItems(state) {
+  if (Array.isArray(state?.needs_you?.items)) {
+    return state.needs_you.items.filter((item) => item?.kind === "run_wide");
+  }
+  const seen = new Set();
+  const out = [];
+  for (const need of state?.needs ?? []) {
+    if (need?.task || need?.for_you === false || need?.kind === "notice") continue;
+    const key = need?.key ? need.key : `need:${need?.seq}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ kind: "run_wide", key, text: String(need?.body ?? "").split("\n")[0] });
+  }
+  return out;
+}
+
+/** How many run-wide needs the person has: what the list below draws a row for. */
 export function runWideNeeds(state) {
-  return (state?.needs ?? []).filter((need) => !need?.task && need?.for_you !== false && need?.kind !== "notice").length;
+  return runWideItems(state).length;
+}
+
+/**
+ * Run-wide needs as rows for "For you". Like the pull request they are no task
+ * (`synthetic`): a click opens the coordinator's chat, where the card is.
+ */
+export function runWideRows(state) {
+  return runWideItems(state).map((item, i) => ({
+    id: `NEED:${item.key}`,
+    title: item.text,
+    status: "run_wide",
+    synthetic: "run_wide",
+    derived: { status: "needs_you", need: "attention", reason: item.text, for_you: true },
+    added_at_ms: Number.MAX_SAFE_INTEGER - 1 - i,
+  }));
 }
 
 /** The counts a badge or the status bar shows, over the live tasks. */
@@ -167,10 +203,12 @@ export function counts(state, now = Date.now()) {
     else if (word === "working" || word === "merging") tally.working += 1;
     else if (word === "done") tally.done += 1;
   }
-  // The integration pull request is the person's too.
-  if (state?.integration_pr) tally.needs += 1;
-  // A need with no task (a run-wide escalation) is the person's too, unless the coordinator settles it.
-  tally.needs += runWideNeeds(state);
+  // The service's own count, when it sends one: the list below is the same rule. An old service sends none, and the tasks, the pull request and the run-wide needs are counted here.
+  if (typeof state?.needs_you?.count === "number") tally.needs = state.needs_you.count;
+  else {
+    if (state?.integration_pr) tally.needs += 1;
+    tally.needs += runWideNeeds(state);
+  }
   tally.open_asks = (state?.asks ?? []).length;
   return tally;
 }
@@ -451,7 +489,8 @@ export function listView(
       ...rest.filter((t) => word(t) === "ready" && forYou(t)),
     ]);
     const pr = searching ? null : integrationRow(state);
-    const you = pr ? [pr, ...mine] : mine;
+    const wide = searching ? [] : runWideRows(state);
+    const you = [...(pr ? [pr] : []), ...wide, ...mine];
     if (you.length > 0) groups.push(make("you", "For you", you));
     // What the coordinator settles itself stays visible, under its own heading.
     const theirs = byRank(rest.filter((t) => word(t) === "needs_you" && !forYou(t)));
