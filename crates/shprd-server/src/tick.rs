@@ -2942,6 +2942,9 @@ impl Worker {
         if let Some(report) = self.clash_before_review(state, task)? {
             return Ok(report);
         }
+        if let Some(report) = self.carry_decision_over(state, task)? {
+            return Ok(report);
+        }
         let review = self
             .review
             .as_ref()
@@ -3012,6 +3015,65 @@ impl Worker {
             &step,
             conflict_message(task, &err),
             seq,
+        )))
+    }
+
+    /// Carries a person's decision to a redo that only resolved a merge clash,
+    /// so the redo is not reviewed from scratch.
+    ///
+    /// The earlier attempt was taken as it is by the person and then clashed
+    /// with later work; this attempt redid it on top of the latest. When what
+    /// the worker changed beyond merging the base and resolving the conflicts is
+    /// nothing ([`shprd_git::changed::beyond_conflict_resolution`]), the person's
+    /// decision stands for the redo and the engine records that, citing the
+    /// answer, the accepted head and the redo's head. Any other change goes to a
+    /// review of that change alone (the packet carries only the delta). `None`
+    /// when there is no decision to carry, or git cannot tell.
+    fn carry_decision_over(
+        &self,
+        state: &RunState,
+        task: &str,
+    ) -> Result<Option<StepReport>, String> {
+        let (Some(run), Some(found)) = (state.run.as_ref(), state.tasks.get(task)) else {
+            return Ok(None);
+        };
+        let (Some(decision), Some(attempt)) = (
+            shprd_core::rules::carried_decision(found),
+            found.latest_attempt(),
+        ) else {
+            return Ok(None);
+        };
+        let Ok(head) = Git::new(&self.repo).rev_parse(&format!("{}^{{commit}}", attempt.branch))
+        else {
+            return Ok(None);
+        };
+        let delta = shprd_git::changed::beyond_conflict_resolution(
+            &self.repo,
+            &run.integration_branch,
+            &decision.head,
+            &head,
+        );
+        if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {
+            return Ok(None);
+        }
+        let seq = self.commit(EventKind::ReviewCarriedOver {
+            task: task.to_string(),
+            attempt: attempt.n,
+            decision_seq: decision.seq,
+            accepted_head: decision.head.clone(),
+            head: head.clone(),
+        })?;
+        self.notify(Some(seq));
+        let step = Step::Review {
+            task: task.to_string(),
+        };
+        Ok(Some(StepReport::done(
+            &step,
+            format!(
+                "{task}: redone only to resolve a clash; the person's answer (event {}) on {} carries over to {head}",
+                decision.seq, decision.head
+            ),
+            Some(seq),
         )))
     }
 
