@@ -538,6 +538,13 @@ pub(crate) fn spawn_locked(
         }
     }
     drop(reservation);
+    // The attempt is recorded: the earlier proofs are in its worktree for good.
+    if let Some(stash) = replaced
+        .as_ref()
+        .and_then(|earlier| earlier.proof_stash.as_deref())
+    {
+        drop_proof_stash(stash);
+    }
     close_review_out_asks(env, &state, &task.id);
     // What said the program was ready goes beside the tab record, so a person
     // reading the run can tell a host that reported the agent from a program
@@ -1914,12 +1921,15 @@ fn replace_previous(
             .rev_parse(&ref_name)
             .ok()
             .and_then(|sha| carried_sha(env, &sha).ok().flatten());
+        // A failed launch also left the proofs it had restored: still in
+        // their stash, which the next try restores again.
+        let left = proof_stash_dir(env, &task.id, previous);
         return Ok(Some(Replaced {
             attempt: previous,
             ref_name,
             carried,
             reused: None,
-            proof_stash: None,
+            proof_stash: left.is_dir().then_some(left),
         }));
     }
     if !replaceable(task.status) {
@@ -2154,30 +2164,49 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// review packet still has them. Best effort: a copy that fails costs the redo
 /// its proofs, not the retry.
 fn stash_proofs(env: &SpawnEnv<'_>, worktree: &Path, task: &str, attempt: u32) -> Option<PathBuf> {
-    let from = worktree.join(".shprd").join("proof");
-    if !from.is_dir() {
+    let sources: Vec<&str> = PROOF_DIRS
+        .iter()
+        .copied()
+        .filter(|rel| worktree.join(rel).is_dir())
+        .collect();
+    if sources.is_empty() {
         return None;
     }
     let to = proof_stash_dir(env, task, attempt);
     let _ = std::fs::remove_dir_all(&to);
-    match copy_tree(&from, &to) {
-        Ok(()) => Some(to),
-        Err(err) => {
+    for rel in sources {
+        if let Err(err) = copy_tree(&worktree.join(rel), &to.join(rel)) {
             eprintln!("warning: the earlier proofs could not be kept: {err}");
-            None
+            let _ = std::fs::remove_dir_all(&to);
+            return None;
+        }
+    }
+    Some(to)
+}
+
+/// Puts the proofs `stash` holds into the new worktree (`.shprd/proof/` and a
+/// top-level `proof/`). Files the new worktree already has are left alone. The
+/// stash stays: a launch that fails after this discards the worktree, and the
+/// next try restores from the same stash. It is removed by
+/// [`drop_proof_stash`] once the new attempt is recorded.
+fn restore_proofs(stash: &Path, worktree: &Path) {
+    for rel in PROOF_DIRS {
+        let from = stash.join(rel);
+        if from.is_dir()
+            && let Err(err) = copy_missing(&from, &worktree.join(rel))
+        {
+            eprintln!("warning: the earlier proofs could not be restored: {err}");
         }
     }
 }
 
-/// Puts the proofs `stash` holds into the new worktree's `.shprd/proof/` and
-/// removes the stash. Files the new worktree already has are left alone.
-fn restore_proofs(stash: &Path, worktree: &Path) {
-    let into = worktree.join(".shprd").join("proof");
-    if let Err(err) = copy_missing(stash, &into) {
-        eprintln!("warning: the earlier proofs could not be restored: {err}");
-    }
+/// Removes a proof stash that has been restored into a recorded attempt.
+fn drop_proof_stash(stash: &Path) {
     let _ = std::fs::remove_dir_all(stash);
 }
+
+/// The untracked folders a worker's proofs live in, relative to its worktree.
+const PROOF_DIRS: [&str; 2] = [".shprd/proof", "proof"];
 
 /// Like [`copy_tree`], but never overwrites a file that is there.
 fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -2214,16 +2243,47 @@ fn snapshot_dirty_tree(
     let dirty = tree
         .run(&["status", "--porcelain", "--untracked-files=all"])
         .map_err(|err| err.to_string())?;
-    if dirty.trim().is_empty() {
+    let dirty = !dirty.trim().is_empty();
+    let on_branch = tree.current_branch().ok().flatten().as_deref() == Some(branch);
+    if !on_branch {
+        // A worktree off its branch cannot be snapshotted onto the branch's
+        // archive ref, and it is about to be force-removed: refuse instead.
+        if dirty {
+            return Err(format!(
+                "{} is not on {branch} and holds uncommitted work; commit or move it first",
+                path.display()
+            ));
+        }
+        // Clean, but its commits may be held by no ref at all (a detached
+        // `HEAD`): removing the worktree would lose them.
+        let unheld = tree
+            .run(&[
+                "rev-list",
+                "-n1",
+                "HEAD",
+                "--not",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--glob=refs/shprd/*",
+            ])
+            .map_err(|err| {
+                format!(
+                    "could not check {} for unsaved commits: {err}",
+                    path.display()
+                )
+            })?;
+        if !unheld.trim().is_empty() {
+            return Err(format!(
+                "{} is not on {branch} and holds commits no branch or archive keeps; \
+                 branch them or move them first",
+                path.display()
+            ));
+        }
         return Ok(());
     }
-    // A worktree off its branch cannot be snapshotted onto the branch's
-    // archive ref, and it is about to be force-removed: refuse instead.
-    if tree.current_branch().ok().flatten().as_deref() != Some(branch) {
-        return Err(format!(
-            "{} is not on {branch} and holds uncommitted work; commit or move it first",
-            path.display()
-        ));
+    if !dirty {
+        return Ok(());
     }
     // `stash create` skips untracked files, so stage them (intent-to-add is not
     // enough: they must be in the index) before snapshotting, then unstage.
@@ -7198,6 +7258,72 @@ project_dirs = []
             tip,
             "the ref holds the tip and, on top of it, the unsaved edit"
         );
+    }
+
+    /// The redo's first launch fails after the proofs were restored into its
+    /// worktree; the next try must still start with them (SHP-175, MC9).
+    #[test]
+    fn carried_proofs_survive_a_failed_first_launch_of_the_redo() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        commit_in(&first.worktree, "retry.txt", "attempt one\n");
+        std::fs::write(first.worktree.join("retry.txt"), "unsaved\n")
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::create_dir_all(first.worktree.join(".shprd/proof"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(first.worktree.join(".shprd/proof/shot.png"), "png")
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::create_dir_all(first.worktree.join("proof")).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(first.worktree.join("proof/top.txt"), "top")
+            .unwrap_or_else(|err| panic!("{err}"));
+        fail_review(&ctx, 1);
+
+        let failing = host(&scratch).failing_spawn("no window");
+        assert!(
+            spawn(&failing, &env, &request()).is_err(),
+            "the launch fails"
+        );
+
+        let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join(".shprd/proof/shot.png"))
+                .unwrap_or_default(),
+            "png",
+            "the proofs survive the failed launch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join("proof/top.txt")).unwrap_or_default(),
+            "top",
+            "a top-level proof/ is carried too"
+        );
+    }
+
+    /// A clean worktree on a detached `HEAD` whose commits no ref holds is
+    /// refused, not force-removed (SHP-175, S6).
+    #[test]
+    fn a_clean_detached_worktree_with_unheld_commits_is_refused() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        git(&first.worktree, &["checkout", "-q", "--detach"]);
+        let lost = commit_in(&first.worktree, "lost.txt", "only here\n");
+        fail_review(&ctx, 1);
+
+        let Err(err) = spawn(&mux, &env, &request()) else {
+            panic!("a worktree with unheld commits must be refused")
+        };
+        assert!(
+            err.to_string()
+                .contains("uncommitted work could not be saved"),
+            "{err}"
+        );
+        assert!(first.worktree.is_dir(), "the worktree is untouched");
+        assert_eq!(git_out(&first.worktree, &["rev-parse", "HEAD"]), lost);
     }
 
     /// A failed review sends the attempt back, and the retry has to take over
