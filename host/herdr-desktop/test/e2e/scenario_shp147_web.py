@@ -5,7 +5,7 @@
 
 A private repository seeded by fixture.py (T1 ready, T5 working), a private `shprd serve` on a free
 loopback port with a private home, and agent-browser on a private session. Shots: the board with no
-banner (ND3), the Accept card of T1 (ND9: opened after a cancelled Drop it starts on its first step),
+banner (ND3), the Accept card of T1 (ND9: it opens on its first step; the cancelled-Drop path is a Shell test),
 the Graph legend (D47), and the board while the service is stopped for 70 s (D46: the banner).
 Everything is torn down by recorded pid and literal path.
 """

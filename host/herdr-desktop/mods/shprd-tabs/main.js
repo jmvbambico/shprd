@@ -48,7 +48,7 @@ import {
   window,
 } from "herdr";
 
-import { adoptCache, attach, isMiss, readBoard, reason, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, heldLine, isMiss, onNoService, onReadError, readBoard, reason, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { followFeed } from "./lib/feed.js";
 import {
   MENU,
@@ -106,6 +106,9 @@ export default class Tabs extends View {
     this.cx = cx;
     this.state = null;
     this.client = null;
+    /** Why the board is held or stale ([`heldLine`]); null when it is fresh. */
+    this.failure = null;
+    this.holding = null;
     /** Harness icons by id (`{icon, tint}`), from the app's known agents: a task tab wears its agent's. */
     this.icons = {};
     this.iconsRead = false;
@@ -193,13 +196,19 @@ export default class Tabs extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
+        // A service being replaced keeps the pills for a minute under a quiet line (ND21).
+        if (!onNoService(this)) {
+          forgetAll(this);
+          this.failure = downNotice();
+        }
         cx.notify();
         return;
       }
       const restarted = next.client !== this.client && this.client !== null;
       this.client = next.client;
       const changed = await readBoard(this);
+      this.failure = null;
+      this.holding = null;
       // Once, then when the change file moved: a role's new program shows without a
       // restart, and an idle bar asks nothing.
       let settingsMoved = false;
@@ -233,7 +242,7 @@ export default class Tabs extends View {
       // new port rather than dialling a dead one; the pills keep working without
       // it, on the host's status alone.
       if (!isMiss(err)) this.client = null;
-      void reason(err);
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -509,6 +518,9 @@ export default class Tabs extends View {
         cx?.stop_propagation?.();
         this.appMenu();
       })
+      .when(heldLine(this) !== null, (el) =>
+        el.child(div().flex_none().text_size(TEXT.id).text_color(t.dim).child(heldLine(this))),
+      )
       .child(
         h_flex()
           .id("tab-scroll")
