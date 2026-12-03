@@ -5070,3 +5070,56 @@ fn a_taken_as_is_redo_that_also_changed_other_code_is_reviewed() {
         "the decision does not cover the extra change"
     );
 }
+
+#[test]
+fn the_engines_close_of_a_no_checks_card_is_legal_once_and_an_agent_cannot_use_it() {
+    let mut log = vec![started(), added(2, "A")];
+    log.extend(handed_in(3));
+    let ask = shprd_core::gate::checks_stuck_ask("A-commit", 1);
+    log.push(ev(
+        5,
+        EventKind::AskRaised {
+            task: String::from("A"),
+            ask: ask.clone(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: String::from("A has no checks"),
+            options: shprd_core::gate::CHECKS_STUCK_OPTIONS
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
+            created_at_ms: 1_000,
+            expires_at_ms: None,
+        },
+    ));
+    let fixture = Fixture::new(log);
+    let close = || EventKind::AskAnswered {
+        task: String::from("A"),
+        ask: ask.clone(),
+        answer: String::from(shprd_core::state::CLOSED_CHECKS_STARTED),
+    };
+    // An agent cannot use the engine's close.
+    let agent = Actor::Agent {
+        id: String::from("claude"),
+    };
+    assert!(fixture.state().check_as(&agent, &close(), 2_000).is_err());
+    assert!(fixture.state().asks.values().all(|a| a.answer.is_none()));
+    // The engine closes it in one write.
+    fixture
+        .state()
+        .check_as(&Actor::Engine, &close(), 2_000)
+        .expect("the engine's close is legal");
+    append(&fixture, Actor::Engine, close());
+    // Closed once: a second close is refused as already answered.
+    assert!(
+        fixture
+            .state()
+            .check_as(&Actor::Engine, &close(), 2_000)
+            .is_err()
+    );
+    let state = fixture.state();
+    let record = state.asks.values().next().expect("the card");
+    assert_eq!(
+        record.answer.as_ref().map(|a| a.text.as_str()),
+        Some(shprd_core::state::CLOSED_CHECKS_STARTED)
+    );
+}
