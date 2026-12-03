@@ -46,7 +46,7 @@ import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, 
 import { heldLine, adoptCache, attach, ensureClient, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
 import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
-import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
+import { activeTaskId, note, openNewSpace, openSettings, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
 import { followFeed } from "./lib/feed.js";
 import { writePick } from "./lib/picks.js";
@@ -127,7 +127,12 @@ export default class Spaces extends View {
         const command = String(await nextCommand());
         const space = spaceTree(this.state ?? {}, spaces()).find((entry) => command === `pick:${entry.id}`);
         if (space) this.pick(space);
-        else if (/^(menu|menu-pick|confirm-yes|confirm-cancel|confirm-ok)(:|$)/.test(command)) this.menuCommand(command);
+        else if (command.startsWith("settings")) {
+          // `settings:<page>[:password]`: the footer chip's click by name, for a live check with no
+          // pointer; asked while Settings is up it moves that window (ND7).
+          const [, page, focus] = command.split(":");
+          openSettings(page ? { page, focus: focus || null } : {});
+        } else if (/^(menu|menu-pick|confirm-yes|confirm-cancel|confirm-ok)(:|$)/.test(command)) this.menuCommand(command);
         else if (command === "fold") {
           const picked = spaceTree(this.state ?? {}, spaces()).find((entry) => entry.id === this.selected);
           if (picked) this.fold(picked);
