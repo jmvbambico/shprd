@@ -565,7 +565,12 @@ async fn removing_a_space_needs_the_person_and_forgets_the_repository() {
     assert_eq!(fx.service.registry().list().len(), 1);
 
     let (status, out) = fx
-        .call_with_header("POST", "/api/repos/remove", body(), ("x-shprd-user-key", &key))
+        .call_with_header(
+            "POST",
+            "/api/repos/remove",
+            body(),
+            ("x-shprd-user-key", &key),
+        )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
     assert!(fx.service.registry().list().is_empty());
@@ -573,7 +578,12 @@ async fn removing_a_space_needs_the_person_and_forgets_the_repository() {
     assert!(Path::new(&shop).is_dir());
     // Removing it twice is a plain not-found.
     let (status, _) = fx
-        .call_with_header("POST", "/api/repos/remove", body(), ("x-shprd-user-key", &key))
+        .call_with_header(
+            "POST",
+            "/api/repos/remove",
+            body(),
+            ("x-shprd-user-key", &key),
+        )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -644,7 +654,10 @@ async fn a_removed_space_stays_removed_after_a_restart_until_it_is_added_again()
     let fx = with_home(state.path(), home.path()).await;
     let registry = fx.service.registry();
     registry.sync(&[shop.clone().into()]);
-    assert!(registry.list().is_empty(), "a layout does not bring it back");
+    assert!(
+        registry.list().is_empty(),
+        "a layout does not bring it back"
+    );
     // Adding it by hand (+ / New space) does.
     let (status, _) = fx
         .call("POST", "/api/repos", Some(json!({"folder": shop})))

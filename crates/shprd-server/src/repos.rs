@@ -543,7 +543,10 @@ impl Registry {
     }
 
     fn write_removed(&self, roots: &[PathBuf]) -> Result<(), String> {
-        let names: Vec<String> = roots.iter().map(|root| root.display().to_string()).collect();
+        let names: Vec<String> = roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
         let text = serde_json::to_string(&names).map_err(|err| err.to_string())?;
         std::fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
         std::fs::write(self.removed_file(), text).map_err(|err| err.to_string())
