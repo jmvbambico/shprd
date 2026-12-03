@@ -73,7 +73,7 @@ pub fn dagr(ctx: &Ctx) -> Dagr {
 /// The document projected from the current log, or `None` when the run has
 /// not started yet.
 fn project_run(ctx: &Ctx) -> Result<Option<serde_json::Value>, CliError> {
-    let (state, events) = ctx.load_owned()?;
+    let (state, events) = ctx.load()?;
     let now_ms = SystemClock.now_ms();
     match project(&state, &events, now_ms) {
         Ok(doc) => Ok(Some(doc)),

@@ -106,11 +106,15 @@ type TimesByAttempt<'a> = BTreeMap<(&'a str, u32), Times>;
 /// [`ViewError::NoRun`] when the run has not started, and
 /// [`ViewError::MissingFact`] when `events` does not record a time the
 /// document needs.
-pub fn project(
+pub fn project<E: std::borrow::Borrow<Event>>(
     state: &RunState,
-    events: &[Event],
+    events: &[E],
     generated_at_ms: u64,
 ) -> Result<Value, ViewError> {
+    // Pointers only: a caller that shares its events (`Arc<Event>`) projects
+    // without copying the log.
+    let events: Vec<&Event> = events.iter().map(std::borrow::Borrow::borrow).collect();
+    let events = events.as_slice();
     let run = state.run.as_ref().ok_or(ViewError::NoRun)?;
     let generated_at = rfc3339_utc(generated_at_ms);
     let started_at = events
@@ -169,12 +173,12 @@ fn id_of(value: &Value) -> &str {
 /// The first map is keyed by the task and attempt it belongs to. The second
 /// holds the time a task was dropped, which settles the attempt
 /// it stopped: the event names the task, not the attempt.
-fn times_by_attempt(events: &[Event]) -> (TimesByAttempt<'_>, BTreeMap<&str, u64>) {
+fn times_by_attempt<'a>(events: &[&'a Event]) -> (TimesByAttempt<'a>, BTreeMap<&'a str, u64>) {
     let mut times: BTreeMap<(&str, u32), Times> = BTreeMap::new();
     // A drop settles the attempt it stopped, and it names no attempt: a task is
     // dropped where it is, so the time belongs to the latest one.
     let mut dropped: BTreeMap<&str, u64> = BTreeMap::new();
-    for event in events {
+    for event in events.iter().copied() {
         match &event.kind {
             EventKind::Spawned { task, attempt, .. } => {
                 times.entry((task.as_str(), *attempt)).or_default().start = Some(event.at_ms);
@@ -598,10 +602,11 @@ fn event_attempt(kind: &EventKind) -> Option<String> {
 }
 
 /// The last [`MAX_EVENTS`] events, projected in log order.
-fn event_values(events: &[Event]) -> Vec<Value> {
+fn event_values(events: &[&Event]) -> Vec<Value> {
     let start = events.len().saturating_sub(MAX_EVENTS);
     events[start..]
         .iter()
+        .copied()
         .map(|event| {
             let mut object = Map::new();
             object.insert("at".to_string(), json!(rfc3339_utc(event.at_ms)));
@@ -1026,10 +1031,27 @@ mod tests {
         project_doc(&state(&events), &events, T0 + 10 * MINUTE)
     }
 
+    /// NS30: a caller holding shared events projects them without copying the
+    /// log, and the document is the same.
+    #[test]
+    fn shared_events_project_the_same_document() {
+        let events = scenario();
+        let state = state(&events);
+        let shared: Vec<std::sync::Arc<Event>> =
+            events.iter().cloned().map(std::sync::Arc::new).collect();
+        assert_eq!(
+            project_doc(&state, &events, T0 + 10 * MINUTE),
+            match project(&state, &shared, T0 + 10 * MINUTE) {
+                Ok(doc) => doc,
+                Err(err) => panic!("projection failed: {err}"),
+            }
+        );
+    }
+
     #[test]
     fn refuses_to_project_a_run_that_never_started() {
         let state = RunState::default();
-        match project(&state, &[], T0 + MINUTE) {
+        match project(&state, &[] as &[Event], T0 + MINUTE) {
             Err(ViewError::NoRun) => {}
             other => panic!("expected NoRun, got {other:?}"),
         }
