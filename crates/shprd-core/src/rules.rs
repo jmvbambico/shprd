@@ -2293,6 +2293,20 @@ fn override_answers(record: &OverrideRecord, attempt: u32, failed: &GateResult) 
             .is_none_or(|gate| gate == failed.gate)
 }
 
+/// Whether a person released the degraded review `request_seq` of attempt
+/// `attempt`: an `integrate_after_failed_gate` override recorded after the
+/// review was requested that is not about another attempt.
+///
+/// Only a human can append an override (`OverrideNotHuman`), so an agent
+/// cannot release its own same-vendor review.
+fn released_degraded_review(task: &Task, attempt: u32, request_seq: u64) -> bool {
+    task.overrides.iter().any(|record| {
+        record.rule == INTEGRATE_AFTER_FAILED_GATE
+            && record.seq > request_seq
+            && record.attempt.is_none_or(|n| n == attempt)
+    })
+}
+
 /// Rules for integrating a passed task: a failed gate needs a later override.
 fn check_integrated(state: &RunState, task: &str, provenance: Provenance) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
@@ -2410,7 +2424,7 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
             task: task.id.clone(),
             attempt: attempt.n,
         })?;
-    if request.degraded {
+    if request.degraded && !released_degraded_review(task, attempt.n, request.seq) {
         return Err(RuleError::ReviewNotIndependent {
             task: task.id.clone(),
             attempt: attempt.n,
@@ -5440,6 +5454,59 @@ mod tests {
             ready_to_land(task),
             Err(RuleError::ReviewNotIndependent { reviewer, .. }) if reviewer == "agent-1"
         ));
+    }
+
+    #[test]
+    fn a_person_override_releases_a_degraded_review() {
+        let mut log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            spawned(3, "a", 1, "agent-1"),
+            reported(4, "a", 1, &["src/a/x.rs"]),
+            review_requested(5, "a", 1, "agent-1", true),
+        ];
+        log.push(ev(6, review_gate(true, Some(provenance_for("agent-1", 5)))));
+        // An override from before the review does not count.
+        let early = [
+            vec![
+                started(1),
+                added(2, "a", &["src/a"], &[]),
+                overrode(3, "a", INTEGRATE_AFTER_FAILED_GATE),
+                spawned(4, "a", 1, "agent-1"),
+                reported(5, "a", 1, &["src/a/x.rs"]),
+                review_requested(6, "a", 1, "agent-1", true),
+            ],
+            vec![ev(7, review_gate(true, Some(provenance_for("agent-1", 6))))],
+        ]
+        .concat();
+        assert!(ready_to_land(&folded(&early).tasks["a"]).is_err());
+        let state = folded(&log);
+        assert!(ready_to_land(&state.tasks["a"]).is_err());
+        log.push(overrode(7, "a", INTEGRATE_AFTER_FAILED_GATE));
+        let state = folded(&log);
+        ready_to_land(&state.tasks["a"]).unwrap_or_else(|e| panic!("released: {e}"));
+    }
+
+    #[test]
+    fn an_agent_cannot_record_the_override_that_releases_a_degraded_review() {
+        let mut log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            spawned(3, "a", 1, "agent-1"),
+            reported(4, "a", 1, &["src/a/x.rs"]),
+            review_requested(5, "a", 1, "agent-1", true),
+        ];
+        log.push(ev(6, review_gate(true, Some(provenance_for("agent-1", 5)))));
+        let state = folded(&log);
+        let kind = override_kind("a", INTEGRATE_AFTER_FAILED_GATE);
+        let agent = Actor::Agent {
+            id: "agent-1".to_string(),
+        };
+        assert!(matches!(
+            check_as(&state, &agent, &kind, 6_000),
+            Err(RuleError::OverrideNotHuman { .. })
+        ));
+        assert!(check_as(&state, &Actor::Human, &kind, 6_000).is_ok());
     }
 
     #[test]
