@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 
-import { rebindSpaces, followPick, livePick, inWindowOrder, subtitle, age, agentKept, agentLine, agentRows, agentsOfTask, graphRows, plainSpaces, pickedName, resolveSpace, scopeToSpace, spaceTree, spacesOf } from "../mods/lib/tree.js";
+import { mergeViews, herdrSpaceOf, rebindSpaces, followPick, livePick, inWindowOrder, subtitle, age, agentKept, agentLine, agentRows, agentsOfTask, graphRows, plainSpaces, pickedName, resolveSpace, scopeToSpace, spaceTree, spacesOf } from "../mods/lib/tree.js";
 
 const NOW = 1_800_000_000_000;
 const state = JSON.parse(readFileSync(new URL("./fixtures/proto.json", import.meta.url), "utf8"));
@@ -255,4 +255,50 @@ test("SHP-105: one isOver rule, and one verb for row and head (D49, D48)", async
 test("SHP-105: a served pick in the herdr form highlights the served row (D6)", () => {
   const state = { spaces: [{ id: "sp-1", herdr_id: "h1", folder: "/r" }] };
   assert.equal(resolveSpace(state, "herdr:h1", [{ id: "h1", active: true, folder: "/r" }]), "sp-1");
+});
+
+// Two repositories' answers, as `GET /api/live-agents` sends them, for the all-spaces Agents list.
+const view = (space, name, agents, tasks) => ({
+  spaces: [{ id: space, name, folder: `/work/${name}`, branch: "main", herdr_id: `h-${name}` }],
+  live_agents: agents.map((agent) => ({ space, program: "claude", since_ms: NOW - 60_000, ...agent })),
+  tasks: tasks.map((task) => ({ space, status: "working", ...task })),
+  role_titles: {},
+});
+const two = mergeViews({
+  version: "v1",
+  repos: [
+    { repo: "a", view: view("sp-alpha", "alpha", [{ id: "a1", task: "A-1", role: "worker", state: "working" }, { id: "a2", role: "coordinator", state: "idle" }], [{ id: "A-1", title: "Add alpha" }]) },
+    { repo: "b", view: view("sp-beta", "beta", [{ id: "b1", task: "B-1", role: "worker", state: "needs_you" }], [{ id: "B-1", title: "Add beta" }]) },
+  ],
+});
+
+test("the Agents list holds every space's agents, each row naming its space, needs you first", () => {
+  const rows = agentRows(two, { now: NOW });
+  assert.deepEqual(rows.map((row) => row.id), ["b1", "a1", "a2"]);
+  assert.deepEqual(rows.map((row) => row.spaceName), ["beta", "alpha", "alpha"]);
+  assert.deepEqual(rows.map((row) => row.space), ["sp-beta", "sp-alpha", "sp-alpha"]);
+  assert.equal(rows[0].name, "B-1 Add beta");
+  // A coordinator is named by its space.
+  assert.equal(rows[2].name, "alpha");
+});
+
+test("grouped, a header per space with live agents holds its agents; the count is the total", () => {
+  const rows = agentRows(two, { grouped: true, now: NOW });
+  assert.deepEqual(rows.map((row) => (row.kind === "head" ? `# ${row.name} ${row.count}` : row.id)), ["# alpha 2", "a1", "a2", "# beta 1", "b1"]);
+  assert.equal(rows.filter((row) => row.kind === "agent").length, 3);
+});
+
+test("a space with no live agent has no header, and a space's own role names stay its own", () => {
+  const empty = mergeViews({ repos: [{ repo: "c", view: view("sp-gamma", "gamma", [], []) }, { repo: "b", view: { ...view("sp-beta", "beta", [{ id: "b1", task: "B-1", role: "reviewer", state: "working" }], [{ id: "B-1", title: "t" }]), role_titles: { reviewer: "QA" } } }] });
+  const rows = agentRows(empty, { grouped: true, now: NOW });
+  assert.deepEqual(rows.map((row) => row.name), ["beta", "B-1 t"]);
+  assert.equal(rows[1].role, "QA");
+});
+
+test("a row's space resolves to the Herdr space a click switches to, whichever space is shown", () => {
+  const rows = agentRows(two, { now: NOW });
+  const herdr = [{ id: "h-alpha", name: "alpha", folder: "/work/alpha", active: true }, { id: "h-beta", name: "beta", folder: "/work/beta" }];
+  assert.equal(herdrSpaceOf(two, rows.find((row) => row.id === "b1").space, herdr), "h-beta");
+  assert.equal(herdrSpaceOf(two, rows.find((row) => row.id === "a2").space, herdr), "h-alpha");
+  assert.deepEqual(two.tasks.map((task) => task.id), ["A-1", "B-1"]);
 });

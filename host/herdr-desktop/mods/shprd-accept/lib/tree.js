@@ -362,40 +362,67 @@ export function plainSpaces(served, herdrSpaces = []) {
 }
 
 /**
- * The Agents pane's rows. Ungrouped: one row per live agent, needs-you first.
- * Grouped: a `head` row per space, then its agents.
+ * One answer of `GET /api/live-agents` as the state the Agents pane keeps:
+ * `views` (one per repository: its `spaces`, `live_agents`, `tasks`,
+ * `role_titles`), and every repository's `spaces` and `tasks` together, which is
+ * what a click resolves a row's space and task against.
+ */
+export function mergeViews(answer) {
+  const views = (answer?.repos ?? []).map((repo) => repo?.view).filter((view) => view && typeof view === "object");
+  return {
+    version: answer?.version ?? null,
+    views,
+    spaces: views.flatMap((view) => view.spaces ?? []),
+    tasks: views.flatMap((view) => view.tasks ?? []),
+  };
+}
+
+/**
+ * The Agents pane's rows. Ungrouped: one row per live agent of every space,
+ * needs-you first. Grouped: a `head` row per space that has live agents, then its
+ * agents.
  *
- * A row is `{kind: "agent", id, name, role, program, icon, tint, line, glyph, tone, pct,
- * task, space}`; `name` is the task's `id title`, or the space's name for a
- * coordinator.
+ * `state` is one board (`GET /api/state`) or a [`mergeViews`] state holding every
+ * repository's. A row is `{kind: "agent", id, name, role, program, icon, tint, line,
+ * glyph, tone, pct, task, space, spaceName}`; `name` is the task's `id title`, or
+ * the space's name for a coordinator; `space` is the served space id and
+ * `spaceName` its name, which an ungrouped row shows.
  */
 export function agentRows(state, { grouped = false, now = Date.now(), icons = {} } = {}) {
-  const spaces = new Map(spacesOf(state).map((space) => [space.id, space]));
+  const views = Array.isArray(state?.views) ? state.views : [state];
   const order = { needs_you: 0, working: 1, done: 2, idle: 3 };
-  const rows = liveAgents(state, now).map((agent) => {
-    const task = taskOf(state, agent);
-    const shape = agentLook(agent);
-    const harness = icons?.[String(agent.program ?? "")];
-    return {
-      kind: "agent",
-      id: agent.id,
-      name: task ? `${task.id} ${task.title}` : (spaces.get(agent.space)?.name ?? agent.space ?? ""),
-      role: roleTitle(state, agent.role),
-      program: String(agent.program ?? ""),
-      // The harness's icon, from `harnessIcons` (Herdr's own, plus shprd's for Kilo).
-      icon: harness?.icon ?? null,
-      tint: Boolean(harness?.tint),
-      line: agentLine(agent, now),
-      glyph: shape.glyph,
-      tone: shape.tone,
-      color: shape.color,
-      pct: shape.pct,
-      state: agent.state,
-      task: task?.id ?? null,
-      title: task?.title ?? "",
-      space: agent.space ?? null,
-    };
-  });
+  const spaces = new Map();
+  const rows = [];
+  for (const view of views) {
+    const here = new Map(spacesOf(view).map((space) => [space.id, space]));
+    for (const [id, space] of here) spaces.set(id, space);
+    for (const agent of liveAgents(view, now)) {
+      const task = taskOf(view, agent);
+      const shape = agentLook(agent);
+      const harness = icons?.[String(agent.program ?? "")];
+      const home = here.get(agent.space);
+      rows.push({
+        kind: "agent",
+        id: agent.id,
+        name: task ? `${task.id} ${task.title}` : (home?.name ?? agent.space ?? ""),
+        role: roleTitle(view, agent.role),
+        program: String(agent.program ?? ""),
+        // The harness's icon, from `harnessIcons` (Herdr's own, plus shprd's for Kilo).
+        icon: harness?.icon ?? null,
+        tint: Boolean(harness?.tint),
+        line: agentLine(agent, now),
+        glyph: shape.glyph,
+        tone: shape.tone,
+        color: shape.color,
+        pct: shape.pct,
+        state: agent.state,
+        task: task?.id ?? null,
+        title: task?.title ?? "",
+        space: agent.space ?? null,
+        spaceName: home?.name ?? agent.space ?? "",
+      });
+    }
+  }
   const sorted = rows.slice().sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9));
   if (!grouped) return sorted;
   const out = [];
