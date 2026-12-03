@@ -181,8 +181,10 @@ function fromNeed(need: SnapshotDto["needs"][number]): Card {
         local: localOf(id),
       }))
     : [];
-  // A need with no actions of its own (an old service) still offers Dismiss.
-  if (!buttons.some((button) => button.id === "dismiss")) {
+  // Only a need with no actions of its own (an old service) is given Dismiss: a
+  // classified card stands until the person decides it, with the buttons the service
+  // chose (ND4).
+  if (!classified) {
     buttons.push({ id: "dismiss", label: ACTION_LABEL.dismiss ?? "Dismiss", payload: payloadOf("dismiss", need), confirm: false, local: null });
   }
   return {

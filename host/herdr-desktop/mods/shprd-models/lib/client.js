@@ -463,6 +463,16 @@ export async function readBoard(owner, client = owner.client) {
   return remember(owner, client, await client.state(heldVersion(owner, client)));
 }
 
+/**
+ * The line a pane draws above the rows it still holds: "Reconnecting…" while the
+ * hold lasts, then the failure itself once it ends (ND21). A pane with no board
+ * says its failure in place of the rows, so no line is asked of it here.
+ */
+export function heldLine(owner) {
+  if (owner.holding) return owner.holding;
+  return owner.state && owner.failure ? owner.failure : null;
+}
+
 /** Throws every cached board away: the service they came from is gone. */
 export function forgetAll(owner) {
   adoptCache(owner);
@@ -1196,6 +1206,24 @@ export class Client {
    */
   repos() {
     return this.call("GET", "/api/repos");
+  }
+
+  /**
+   * `POST /api/repos/remove`: the person removes a space from shprd (SHP-163). The
+   * service forgets the repository for good, or refuses in words when it has an
+   * unfinished task or a live worker or reviewer. It wants the user key, as Accept
+   * does; no file, branch or worktree is deleted.
+   */
+  async removeRepo(folder) {
+    const headers = await this.userKeyHeader();
+    try {
+      return await this.call("POST", "/api/repos/remove", { body: { folder }, headers });
+    } catch (err) {
+      if (headers === null && err?.code === "reauth") {
+        throw new ServiceError(NO_USER_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
   }
 
   /** `GET /api/settings`: every key, its value and the layer it came from. */

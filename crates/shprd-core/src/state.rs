@@ -338,6 +338,9 @@ pub struct Task {
     /// because a repository with no forge lands locally and has no pull request
     /// to hang it on. A forge landing keeps the same value on [`Task::pr`].
     pub approved_head: Option<String>,
+    /// Reviews the engine carried over from a person's earlier decision, one
+    /// per attempt it did so for (see [`CarriedOver`]).
+    pub carried_over: Vec<CarriedOver>,
     /// The head a landing found nothing of its own to merge at, if one did.
     ///
     /// The branch had no work beyond its base, so nothing moved, but the task
@@ -521,6 +524,22 @@ pub struct Report {
     /// reviewer can look at what the worker says it produced while the summary
     /// stays one plain line for the person.
     pub proofs: Vec<String>,
+}
+
+/// A person's decision on an earlier attempt that the engine carried over to a
+/// redo of it, because the redo only resolved a merge clash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedOver {
+    /// The attempt (the redo) the decision was carried to.
+    pub attempt: u32,
+    /// The `seq` of the person's original answer (the override).
+    pub decision_seq: u64,
+    /// The head the person decided on.
+    pub accepted_head: String,
+    /// The redo's head, which the decision now stands for.
+    pub head: String,
+    /// The `seq` of the engine's record of the carry-over.
+    pub seq: u64,
 }
 
 /// The outcome of one gate against one attempt.
@@ -718,6 +737,7 @@ impl RunState {
                         status: TaskStatus::Queued,
                         attempts: Vec::new(),
                         overrides: Vec::new(),
+                        carried_over: Vec::new(),
                         dropped_reason: None,
                         last_status: None,
                         pr: None,
@@ -969,6 +989,13 @@ impl RunState {
                     && let Some(request) = current.reviews.last_mut()
                 {
                     request.head = Some(head.clone());
+                } else if let Some(entry) = self.tasks.get_mut(task)
+                    && let Some(carried) = entry
+                        .carried_over
+                        .iter_mut()
+                        .rfind(|carried| carried.attempt == *attempt)
+                {
+                    carried.head = head.clone();
                 }
             }
             EventKind::Integrated { task, .. } => {
@@ -1006,6 +1033,29 @@ impl RunState {
                     {
                         current.stopped = true;
                     }
+                }
+            }
+            EventKind::ReviewCarriedOver {
+                task,
+                attempt,
+                decision_seq,
+                accepted_head,
+                head,
+            } => {
+                // The person's decision stands for the redo: the task passes on
+                // it, and the record is what a landing pins its head to.
+                if let Some(entry) = self.tasks.get_mut(task)
+                    && entry.status == TaskStatus::Reported
+                    && entry.latest_attempt().is_some_and(|a| a.n == *attempt)
+                {
+                    entry.status = TaskStatus::Passed;
+                    entry.carried_over.push(CarriedOver {
+                        attempt: *attempt,
+                        decision_seq: *decision_seq,
+                        accepted_head: accepted_head.clone(),
+                        head: head.clone(),
+                        seq: event.seq,
+                    });
                 }
             }
             EventKind::ReviewSkipped { task, attempt, .. } => {

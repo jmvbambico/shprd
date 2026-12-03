@@ -24,6 +24,8 @@ import type {
   ChatDto,
   ChatSendDto,
   ChatSendReply,
+  ChatAnswerDto,
+  ChatAnswerReply,
   ClientMessage,
   LoginReply,
   LoginRequest,
@@ -426,6 +428,11 @@ export class ApiClient {
     return this.#write<ActionReply>("/api/tasks", body);
   }
 
+  /** `POST /api/chat/answer`: answer the question a space's terminal waits on (the service presses the keys). */
+  answerChat(body: ChatAnswerDto): Promise<ChatAnswerReply> {
+    return this.#write<ChatAnswerReply>("/api/chat/answer", body);
+  }
+
   /** `POST /api/chat`: type one turn into a space's agent. */
   sendChat(body: ChatSendDto): Promise<ChatSendReply> {
     return this.#write<ChatSendReply>("/api/chat", body);
@@ -607,9 +614,13 @@ export class ApiClient {
       const same = shown ? list.find((repo) => repo.id === shown || repo.folder === shown) : undefined;
       this.#repo = same?.id ?? list[0]?.id ?? null;
     } catch {
-      this.#repo = null;
+      // One failed lookup must not stick: `undefined` is "not asked yet", so the
+      // next refused request asks again instead of every later one being refused
+      // until a reload (ND10).
+      this.#repo = undefined;
+      return null;
     }
-    return this.#repo;
+    return this.#repo ?? null;
   }
 
   async #send(method: string, path: string, body: unknown): Promise<Response> {

@@ -26,7 +26,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
-import { RepoCache, activeFolder, attach, ensureClient, normalizeFolder, downNotice, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
 import {
   counts,
@@ -774,11 +774,11 @@ export default class Tasks extends View {
       .py(6)
       .gap(2)
       .children([
-        ...(this.holding ? [note(t, this.holding)] : []),
+        ...(heldLine(this) ? [note(t, heldLine(this))] : []),
         ...(this.actionError ?? errorLine(this.state) ? [this.wrong(t, this.actionError ?? errorLine(this.state))] : []),
         ...(this.adding ? [this.form(t, colors)] : []),
         ...(this.clearing !== null ? [this.clearForm(t, colors)] : []),
-        ...(this.failure !== null
+        ...(this.failure !== null && !this.state
           ? [note(t, this.failure), note(t, "This fills in when the service answers.")]
           : pane !== "list"
             ? pane === "loading"
@@ -818,7 +818,7 @@ export default class Tasks extends View {
     const pane = this.pane();
     const rows = this.state ? graphRows(this.state, this.picked(), spaces()) : [];
     const body =
-      this.failure !== null
+      this.failure !== null && !this.state
         ? [note(t, this.failure)]
         : pane === "loading"
           ? [note(t, "Loading tasks…")]

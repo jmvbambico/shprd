@@ -185,7 +185,7 @@ describe("TerminalSession", () => {
     expect(h.sockets.length).toBe(count + 1);
   });
 
-  it("waits longer after a 1013 and gives up after three refused handshakes", () => {
+  it("waits longer after a 1013 and gives up after six refused handshakes", () => {
     const h = harness();
     h.session.start();
     h.sockets[0]!.handlers.close?.(1013);
@@ -193,10 +193,13 @@ describe("TerminalSession", () => {
     expect(h.sockets).toHaveLength(1);
     vi.advanceTimersByTime(6000);
     expect(h.sockets).toHaveLength(2);
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       h.sockets.at(-1)!.handlers.close?.(1006);
       vi.advanceTimersByTime(20_000);
+      expect(h.statuses.at(-1)).toBe("reconnecting");
     }
+    h.sockets.at(-1)!.handlers.close?.(1006);
+    vi.advanceTimersByTime(20_000);
     expect(h.statuses.at(-1)).toBe("refused");
     const count = h.sockets.length;
     vi.advanceTimersByTime(60_000);

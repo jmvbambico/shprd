@@ -334,6 +334,20 @@ describe("repository fallback", () => {
     expect(calls.map((c) => c.url)).toEqual(["/api/action", "/api/repos", "/api/action?repo=r1"]);
   });
 
+  it("asks again after one failed repository lookup instead of refusing for good (ND10)", async () => {
+    const { fetch, calls } = scripted([
+      refusal(),
+      new Response("not json", { status: 200 }),
+      refusal(),
+      json(200, { repos: [{ id: "r1" }] }),
+      json(200, { ok: true }),
+    ]);
+    const client = new ApiClient({ fetch });
+    await expect(client.action({ kind: "task.start", task: "T1" })).rejects.toMatchObject({ status: 400 });
+    await client.action({ kind: "task.start", task: "T1" });
+    expect(calls.map((c) => c.url)).toEqual(["/api/action", "/api/repos", "/api/action", "/api/repos", "/api/action?repo=r1"]);
+  });
+
   it("does not re-send a write after some other 400", async () => {
     const { fetch, calls } = scripted([json(400, { code: "bad_request", message: "a title is required" })]);
     const client = new ApiClient({ fetch });

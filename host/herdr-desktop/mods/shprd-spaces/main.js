@@ -43,8 +43,8 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
-import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, toggleOpen } from "./lib/spaces.js";
+import { heldLine, adoptCache, attach, ensureClient, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
@@ -101,6 +101,9 @@ export default class Spaces extends View {
       this.at = 0;
       this.handle = cx.focus_handle();
       this.handle.focus();
+      // The remove question shows the service's refusal, written to the shared state by
+      // whichever copy pressed the button: look again a few times a second.
+      if (this.popup.view === "confirm" && this.popup.remove) cx.timer.every(300, (cx2) => cx2.notify());
       return;
     }
     this.state = null;
@@ -124,12 +127,46 @@ export default class Spaces extends View {
         const command = String(await nextCommand());
         const space = spaceTree(this.state ?? {}, spaces()).find((entry) => command === `pick:${entry.id}`);
         if (space) this.pick(space);
+        else if (/^(menu|menu-pick|confirm-yes|confirm-cancel|confirm-ok)(:|$)/.test(command)) this.menuCommand(command);
         else if (command === "fold") {
           const picked = spaceTree(this.state ?? {}, spaces()).find((entry) => entry.id === this.selected);
           if (picked) this.fold(picked);
         }
       }
     });
+  }
+
+  /**
+   * The row menu and its question by name, for a live check that has no pointer
+   * (`herdr-app do shprd-spaces.<command>`): `menu:<space name, id or herdr id>` opens
+   * the space's menu as a right-click does, `menu-pick:<item id>` runs one of its items,
+   * `confirm-yes` / `confirm-cancel` press the question's buttons and `confirm-ok` the
+   * refusal's. Each runs the function the click calls, never another path.
+   */
+  menuCommand(command) {
+    const [name, ...rest] = command.split(":");
+    const arg = rest.join(":");
+    if (name === "menu") {
+      const entry = spaceTree(this.state ?? {}, spaces()).find((e) => e.id === arg || e.name === arg || e.herdr === arg);
+      if (entry) this.menu(this.rowOf(entry));
+    } else if (name === "menu-pick") {
+      const p = this.opened_menu;
+      if (!p) return;
+      closeOverlay(p.id);
+      if (arg === "remove") this.askRemove(p.props);
+      else if (arg === "close") this.askClose(p.props);
+      else if (arg === "switch") run("space.select", { id: p.props.space });
+    } else if (this.dialog) {
+      const p = { ...this.dialog.props, overlay: this.dialog.id };
+      if (name === "confirm-yes") this.yesRemove(p);
+      else closeOverlay(this.dialog.id);
+    }
+  }
+
+  /** The menu's row for a space entry: what a right-click on it passes. */
+  rowOf(space) {
+    const common = { id: space.id, title: space.name, herdr: space.herdr, folder: space.folder, space: null };
+    return space.plain ? { ...common, plain: true } : { ...common, served: true };
   }
 
   /**
@@ -225,7 +262,7 @@ export default class Spaces extends View {
    */
   menu(row) {
     const items = menuItems(row);
-    openOverlay({
+    const id = openOverlay({
       mod: "shprd-spaces",
       kind: "popup",
       width: MENU.width,
@@ -233,12 +270,15 @@ export default class Spaces extends View {
       at: "pointer",
       props: {
         view: "space",
-        task: row.plain ? null : row.id,
+        task: row.plain || row.served ? null : row.id,
         title: row.title,
-        space: row.plain ? row.herdr : (row.space?.id ?? null),
+        space: row.plain || row.served ? row.herdr : (row.space?.id ?? null),
         plain: Boolean(row.plain),
+        served: Boolean(row.served),
+        folder: row.folder ?? "",
       },
     });
+    this.opened_menu = { id, props: { task: row.plain || row.served ? null : row.id, title: row.title, space: row.plain || row.served ? row.herdr : (row.space?.id ?? null), folder: row.folder ?? "" } };
   }
 
   /** A click on a task's entry in the tree: its chat as a tab in the main pane. */
@@ -272,6 +312,20 @@ export default class Spaces extends View {
     });
   }
 
+  /** Asks before removing the space from shprd: the same dialog as closing, other words. */
+  askRemove(p) {
+    setShared("spaces.removal", null);
+    const id = openOverlay({
+      mod: "shprd-spaces",
+      kind: "dialog",
+      modal: true,
+      width: CONFIRM.width,
+      height: CONFIRM.height + 48,
+      props: { view: "confirm", remove: true, title: p.title, space: p.space, folder: p.folder },
+    });
+    this.dialog = { id, props: { title: p.title, space: p.space, folder: p.folder, remove: true } };
+  }
+
   /** Runs the item the menu or the keyboard picked. */
   choose(items, at) {
     const item = items.filter((entry) => !entry.sep)[at];
@@ -280,6 +334,34 @@ export default class Spaces extends View {
     if (item.id === "switch") run("space.select", { id: this.popup.space });
     else if (item.id === "open") this.openTask(this.popup);
     else if (item.id === "close") this.askClose(this.popup);
+    else if (item.id === "remove") this.askRemove(this.popup);
+  }
+
+  /**
+   * The remove confirm's verb: the service forgets the space first (it refuses a busy
+   * one, and the dialog then says why and stays), then the window closes its Herdr
+   * space. A folder the service never served has nothing to forget: only the close runs.
+   */
+  async yesRemove(p) {
+    setShared("spaces.removal", { busy: true, refusal: null });
+    try {
+      const client = await ensureClient(this);
+      if (client && p.folder) {
+        try {
+          await client.removeRepo(p.folder);
+        } catch (err) {
+          if (err?.status !== 404) throw err;
+        }
+      }
+    } catch (err) {
+      // The dialog is another copy of this mod: it reads the refusal from the shared state.
+      const why = removeRefusal(err) ?? `Could not remove this space: ${err?.message ?? "the service did not answer"}`;
+      setShared("spaces.removal", { busy: false, refusal: why });
+      return;
+    }
+    setShared("spaces.removal", null);
+    closeOverlay(p.overlay);
+    if (p.space) run("space.close", { id: p.space, confirmed: true });
   }
 
   /** The confirm's verb: close the space and every program in it, as asked. */
@@ -294,7 +376,8 @@ export default class Spaces extends View {
     const t = theme();
     const colors = tone(t);
     const tree = this.state ? spaceTree(this.state, spaces()) : null;
-    const sections = this.holding ? [note(t, this.holding)] : [];
+    const line = heldLine(this);
+    const sections = line ? [note(t, line)] : [];
     if (!tree) {
       // The service is down or has no run: Herdr's own spaces still show.
       const plain = plainSpaces([], spaces());
@@ -390,7 +473,11 @@ export default class Spaces extends View {
       .cursor_pointer()
       .on_click(() => this.pick(space))
       .on_mouse_down("right", () => {
-        if (space.plain) this.menu({ id: space.id, title: space.name, plain: true, herdr: space.herdr, space: null });
+        if (space.plain) {
+          this.menu({ id: space.id, title: space.name, plain: true, herdr: space.herdr, folder: space.folder, space: null });
+        } else {
+          this.menu({ id: space.id, title: space.name, served: true, herdr: space.herdr, folder: space.folder, space: null });
+        }
       })
       .child(
         v_flex()
@@ -551,7 +638,9 @@ export default class Spaces extends View {
   confirm() {
     const t = theme();
     const p = this.popup;
-    const words = closeWords(p);
+    const words = p.remove ? removeWords(p) : closeWords(p);
+    const refusal = p.remove ? (shared("spaces.removal")?.refusal ?? null) : null;
+    const refused = Boolean(refusal);
     return v_flex()
       .id("close-space")
       .track_focus(this.handle)
@@ -568,6 +657,7 @@ export default class Spaces extends View {
       .text_size(TEXT.body)
       .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground).child(words.title))
       .child(div().flex_1().min_h(0).text_color(t.muted).child(words.detail))
+      .when(refused, (el) => el.child(div().id("remove-refusal").text_color(t.foreground).child(refusal)))
       .child(div().h(8).flex_none())
       .child(
         h_flex()
@@ -577,8 +667,13 @@ export default class Spaces extends View {
           .gap(8)
           .items_center()
           .child(div().flex_1())
-          .child(this.button(t, "dialog-cancel", "Cancel", { onClick: () => closeOverlay(p.overlay) }))
-          .child(this.button(t, "dialog-primary", words.verb, { primary: true, onClick: () => this.yes(p) })),
+          .when(!refused, (el) => el.child(this.button(t, "dialog-cancel", "Cancel", { onClick: () => closeOverlay(p.overlay) })))
+          .child(
+            this.button(t, "dialog-primary", refused ? "OK" : words.verb, {
+              primary: true,
+              onClick: () => (refused ? closeOverlay(p.overlay) : p.remove ? this.yesRemove(p) : this.yes(p)),
+            }),
+          ),
       );
   }
 

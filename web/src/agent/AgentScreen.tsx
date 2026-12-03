@@ -59,10 +59,12 @@ export interface AgentScreenProps {
   board?: SnapshotDto | null;
   /** Reads the shell's board again (after an answer). */
   onReload?: () => Promise<void>;
+  /** A card's Review: opens the task's Accept card. */
+  onReview?: (task: string) => void;
 }
 
 /** The Chat or Terminal screen. */
-export function AgentScreen({ client, view, onView, space, onSpace, screenFactory, board, onReload }: AgentScreenProps) {
+export function AgentScreen({ client, view, onView, space, onSpace, screenFactory, board, onReload, onReview }: AgentScreenProps) {
   const shared = board !== undefined;
   const [own, setOwn] = useState<SnapshotDto | null>(null);
 
@@ -139,6 +141,7 @@ export function AgentScreen({ client, view, onView, space, onSpace, screenFactor
           coordinatorName={coordinatorName}
           cards={space === COORDINATOR ? forCoordinator(cards(snapshot, null)) : []}
           onAnswered={loadTasks}
+          onReview={onReview}
         />
       ) : (
         <Suspense fallback={<p className="terminal-wait" role="status">Opening the terminal…</p>}>

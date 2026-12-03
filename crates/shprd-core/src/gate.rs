@@ -997,6 +997,7 @@ mod tests {
             status: TaskStatus::Failed,
             attempts,
             overrides: Vec::new(),
+            carried_over: Vec::new(),
             dropped_reason: None,
             pr: None,
             approved_head: None,

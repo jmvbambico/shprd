@@ -15,6 +15,7 @@ Tasks it makes (the recipe of `crates/shprd/tests/land.rs`, with `--record-only`
 Nothing here starts a program or makes a model call.
 """
 import os
+import re
 import subprocess
 
 
@@ -77,10 +78,17 @@ def seed(binary, folder, home, env):
                 % (seq, 1_700_000_000_000 + seq, task))
         open(path, "w").write(text + line + "\n")
         shprd("agent", "gate", "pass", "--task", task, "--attempt", "1", "--gate", "lint")
-        packet = f"{home}/.shprd/reviews/r1/{task}-a1"
-        os.makedirs(packet, exist_ok=True)
-        open(f"{packet}/findings.json", "w").write("[]")
-        shprd("agent", "review-verdict", "--task", task, "--attempt", "1", actor="engine")
+        # The packet folder carries the repository's name and a hash (`reviews/<repo>-<hash>/r1/...`):
+        # the first verdict says where it looked, the findings are put there, and it is asked again.
+        try:
+            shprd("agent", "review-verdict", "--task", task, "--attempt", "1", actor="engine")
+        except RuntimeError as err:
+            m = re.search(r"reading findings from (\S+/findings\.json)", str(err))
+            if not m:
+                raise
+            os.makedirs(os.path.dirname(m.group(1)), exist_ok=True)
+            open(m.group(1), "w").write("[]")
+            shprd("agent", "review-verdict", "--task", task, "--attempt", "1", actor="engine")
 
     branch("feature/t1", "b.txt", "t1\n")
     branch("feature/t3", "a.txt", "t3\n")

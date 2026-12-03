@@ -604,7 +604,9 @@ fn task_sections(input: &BriefInput<'_>, asks: &[AskRecord]) -> String {
             "the attempt before this one was archived at `{ref_name}`. If it committed \
              anything, your branch starts from its last commit, so that work is already in \
              your history (`git log` shows it): carry on from it rather than redoing it. \
-             If your branch does not hold it, `git cherry-pick {ref_name}` brings it over\n\n"
+             If your branch does not hold it, `git cherry-pick {ref_name}` brings it over. \
+             Its untracked proof files, if it left any, are restored under `.shprd/proof/` \
+             in your worktree: reuse them, and add new proof next to them\n\n"
         ));
     }
     if let Some(gate) = previous_failure(input.task, input.attempt) {

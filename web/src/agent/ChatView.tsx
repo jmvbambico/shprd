@@ -25,6 +25,9 @@ import type { Card } from "../tasks/asks";
 import { renderMarkdown } from "./markdown";
 import { useChat } from "./useChat";
 
+/** How long "Sent" stands before a question the record still shows waiting gets its buttons back (the window's grace). */
+export const ANSWER_GRACE_MS = 6000;
+
 /** Props of [`ChatView`]. */
 export interface ChatViewProps {
   client: ApiClient;
@@ -34,10 +37,10 @@ export interface ChatViewProps {
   cards?: Card[];
   /** An answer to a card went through: the board should be read again. */
   onAnswered?: () => Promise<void> | void;
+  /** A card's Review: opens the task's Accept card. */
+  onReview?: (task: string) => void;
   /** What the person calls the coordinator (its role's name). */
   coordinatorName?: string;
-  /** A card's Review button: opens the Accept card of that task. */
-  onReview?: (task: string) => void;
 }
 
 /** The composer's hint, by whose chat this is. */
@@ -49,15 +52,52 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator", onReview }: ChatViewProps) {
   const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
   const [draft, setDraft] = useState("");
+  // The terminal question just answered (its id), until the record moves on; and why a press failed.
+  const [answered, setAnswered] = useState<string | null>(null);
+  const [answerFailure, setAnswerFailure] = useState<string | null>(null);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const graceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (graceTimer.current !== null) {
+        clearTimeout(graceTimer.current);
+      }
+    },
+    [],
+  );
+
+  async function answer(id: string, option: number) {
+    setAnswerFailure(null);
+    setAnswered(id);
+    if (graceTimer.current !== null) {
+      clearTimeout(graceTimer.current);
+    }
+    try {
+      await client.answerChat({ space, id, option });
+      retry();
+      // The keys are pressed blind: a question the record still shows after the grace was not taken.
+      graceTimer.current = setTimeout(() => {
+        setAnswered((now) => (now === id ? null : now));
+      }, ANSWER_GRACE_MS);
+    } catch (failure) {
+      setAnswered(null);
+      setAnswerFailure(failure instanceof Error ? failure.message : "The answer did not go through.");
+    }
+  }
 
   // A different space starts with an empty composer and folds closed.
   useEffect(() => {
     setDraft("");
+    setAnswered(null);
+    setAnswerFailure(null);
     setOpened(new Set());
+    if (graceTimer.current !== null) {
+      clearTimeout(graceTimer.current);
+    }
     pinned.current = true;
   }, [space]);
 
@@ -162,9 +202,37 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
           <strong>The agent is waiting on a question in its terminal: </strong>
           {chat.question.header !== "" ? `${chat.question.header} — ` : ""}
           {chat.question.question}
-          {chat.question.options.length > 0
-            ? ` (${chat.question.options.map((option) => option.label).join(" / ")})`
-            : ""}
+          {chat.question.answerable ? null : (
+            <span className="dim">
+              {chat.question.options.length > 0
+                ? ` (${chat.question.options.map((option) => option.label).join(" / ")})`
+                : ""}
+            </span>
+          )}
+          {chat.question.answerable ? (
+            <span className="chat-question-options">
+              {answered === chat.question.id ? (
+                <span className="dim"> Sent, waiting for the agent.</span>
+              ) : (
+                chat.question.options.map((option, index) => (
+                  <button
+                    key={option.label}
+                    type="button"
+                    className="plain-button"
+                    title={option.description}
+                    onClick={() => void answer(chat.question!.id, index)}
+                  >
+                    {option.label}
+                  </button>
+                ))
+              )}
+            </span>
+          ) : null}
+          {answerFailure !== null ? (
+            <span className="chat-said" role="alert" data-kind="problem">
+              {answerFailure}
+            </span>
+          ) : null}
         </div>
       ) : null}
 

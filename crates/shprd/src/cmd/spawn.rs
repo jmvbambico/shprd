@@ -182,6 +182,11 @@ pub struct Replaced {
     /// the new attempt works in it (and in its `target/`) instead of a fresh
     /// one. `None` when the worktree was replaced.
     pub reused: Option<Worktree>,
+    /// Where the removed worktree's `.shprd/proof/` was kept, for the new
+    /// worktree to start with. `None` when the worktree was kept, or had no
+    /// proof. Git ignores `.shprd/`, so neither the archive nor the branch holds
+    /// those files.
+    pub proof_stash: Option<PathBuf>,
 }
 
 impl Replaced {
@@ -447,6 +452,12 @@ pub(crate) fn spawn_locked(
         Some(kept) => kept,
         None => create_worktree(env, &task.id, carried)?,
     };
+    if let Some(stash) = replaced
+        .as_ref()
+        .and_then(|earlier| earlier.proof_stash.as_deref())
+    {
+        restore_proofs(stash, &created.path);
+    }
     if uses_worktrees(env) && reused.is_none() {
         warnings.extend(seed_worktree(env, &created.path, &seeds));
     }
@@ -1908,6 +1919,7 @@ fn replace_previous(
             ref_name,
             carried,
             reused: None,
+            proof_stash: None,
         }));
     }
     if !replaceable(task.status) {
@@ -2049,11 +2061,15 @@ fn replace_previous(
             ref_name,
             carried,
             reused: Some(reused),
+            proof_stash: None,
         }));
     }
     for event in branch_archived {
         env.ctx.commit(event)?;
     }
+    // The worktree's untracked proof files live nowhere git keeps: copy them
+    // out before it is removed, for the new attempt to start with.
+    let proof_stash = stash_proofs(env, &path, &task.id, previous);
     // Git knows the old worktree by the path it was made at, which can be
     // spelled differently from the layout's now (`/tmp` against `/private/tmp`,
     // a symlinked home), so what holds the branch is asked of git rather than
@@ -2103,7 +2119,80 @@ fn replace_previous(
         ref_name,
         carried,
         reused: None,
+        proof_stash,
     }))
+}
+
+/// The folder a replaced attempt's proof files are kept in while its worktree
+/// is gone: next to the briefs, under the run and task.
+fn proof_stash_dir(env: &SpawnEnv<'_>, task: &str, attempt: u32) -> PathBuf {
+    let root = env.briefs_dir.parent().unwrap_or(&env.briefs_dir);
+    root.join("proof-carry")
+        .join(&env.run)
+        .join(format!("{task}-a{attempt}"))
+}
+
+/// Copies every file under `from` into `to`, keeping the layout. Symlinks are
+/// skipped: a proof is a file the worker wrote, never a link out of the tree.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the worktree's untracked `.shprd/proof/` before the worktree goes, so
+/// the redo starts with the earlier proofs (screenshots, hand-in notes) and its
+/// review packet still has them. Best effort: a copy that fails costs the redo
+/// its proofs, not the retry.
+fn stash_proofs(env: &SpawnEnv<'_>, worktree: &Path, task: &str, attempt: u32) -> Option<PathBuf> {
+    let from = worktree.join(".shprd").join("proof");
+    if !from.is_dir() {
+        return None;
+    }
+    let to = proof_stash_dir(env, task, attempt);
+    let _ = std::fs::remove_dir_all(&to);
+    match copy_tree(&from, &to) {
+        Ok(()) => Some(to),
+        Err(err) => {
+            eprintln!("warning: the earlier proofs could not be kept: {err}");
+            None
+        }
+    }
+}
+
+/// Puts the proofs `stash` holds into the new worktree's `.shprd/proof/` and
+/// removes the stash. Files the new worktree already has are left alone.
+fn restore_proofs(stash: &Path, worktree: &Path) {
+    let into = worktree.join(".shprd").join("proof");
+    if let Err(err) = copy_missing(stash, &into) {
+        eprintln!("warning: the earlier proofs could not be restored: {err}");
+    }
+    let _ = std::fs::remove_dir_all(stash);
+}
+
+/// Like [`copy_tree`], but never overwrites a file that is there.
+fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_missing(&entry.path(), &target)?;
+        } else if kind.is_file() && !target.exists() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves `ref_name` forward to a commit holding the uncommitted tracked edits of
@@ -7131,6 +7220,13 @@ project_dirs = []
         // A brand-new untracked file is uncommitted work too.
         std::fs::write(first.worktree.join("fresh.txt"), "untracked\n")
             .unwrap_or_else(|err| panic!("{err}"));
+        // The attempt's proof is untracked and git-ignored: the redo must still
+        // start with it.
+        let proof = first.worktree.join(".shprd").join("proof").join("shots");
+        std::fs::create_dir_all(&proof).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(proof.join("screen.png"), "png bytes").unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(first.worktree.join(".shprd/proof/handin.md"), "notes")
+            .unwrap_or_else(|err| panic!("{err}"));
         fail_review(&ctx, 1);
 
         let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
@@ -7142,6 +7238,28 @@ project_dirs = []
             .unwrap_or_else(|| panic!("the retry must name the ref it archived"));
         assert_eq!(replaced.attempt, 1);
         assert!(replaced.reused.is_none());
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join(".shprd/proof/shots/screen.png"))
+                .unwrap_or_default(),
+            "png bytes",
+            "the redo starts with the earlier proofs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join(".shprd/proof/handin.md"))
+                .unwrap_or_default(),
+            "notes"
+        );
+        assert!(
+            git_out(&second.worktree, &["ls-files", ".shprd/proof"]).is_empty(),
+            "the restored proofs are untracked and ignored, never committed"
+        );
+        assert!(
+            !replaced
+                .proof_stash
+                .as_ref()
+                .is_some_and(|dir| dir.exists()),
+            "the stash is removed once restored"
+        );
         assert_eq!(
             git_out(
                 scratch.root(),
@@ -7339,6 +7457,10 @@ project_dirs = []
         std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
+        let proof = first.worktree.join(".shprd/proof");
+        std::fs::create_dir_all(&proof).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(proof.join("shot.png"), "png bytes").unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(proof.join("handin.md"), "notes").unwrap_or_else(|err| panic!("{err}"));
         report_completed(&ctx, 1);
         Ctx::new(ctx.root.clone(), Actor::Engine, false, true)
             .commit(EventKind::GateFailed {
@@ -7357,6 +7479,21 @@ project_dirs = []
             .unwrap_or_else(|| panic!("a replaced attempt"));
         assert!(replaced.reused.is_none(), "a clash needs a clean base");
         assert!(!second.worktree.join("target/built").exists());
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join(".shprd/proof/shot.png"))
+                .unwrap_or_default(),
+            "png bytes",
+            "a clash redo starts with the earlier proofs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join(".shprd/proof/handin.md"))
+                .unwrap_or_default(),
+            "notes"
+        );
+        assert!(
+            git_out(&second.worktree, &["ls-files", ".shprd/proof"]).is_empty(),
+            "proofs are never committed"
+        );
     }
 
     /// NS30: a start letting go of the lock for its readiness wait still holds
@@ -9480,6 +9617,7 @@ off = ["--no-fast"]
             status: TaskStatus::Queued,
             attempts: Vec::new(),
             overrides: Vec::new(),
+            carried_over: Vec::new(),
             dropped_reason: None,
             pr: None,
             approved_head: None,

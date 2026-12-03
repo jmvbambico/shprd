@@ -128,6 +128,10 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   const running = useRef(false);
   const tail = useRef<Promise<unknown>>(Promise.resolve());
   const pending = useRef(0);
+  // Counts the writes started: a read sent before one and answered after it is old.
+  const epoch = useRef(0);
+  // Whether the last write failed on the wire: its outcome is unknown, not refused.
+  const unknown = useRef(false);
   const alive = useRef(true);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Whether the shell hands in its board (a coordinator's running is read from it).
@@ -159,6 +163,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   // The three reads are independent on purpose: the roster asks each program
   // for its models and can take seconds, and the settings must not wait for it.
   const refresh = useCallback(async () => {
+    const sent = epoch.current;
     const reads = [
       client.settings().then((next) => {
         if (!alive.current) {
@@ -166,7 +171,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
         }
         // A read that raced a write and finished after it carries the old words;
         // while a write is queued the write's own answer is the newer one.
-        if (pending.current === 0) {
+        if (pending.current === 0 && epoch.current === sent) {
           setSettings(next);
         }
         setFailure(null);
@@ -226,6 +231,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   const write = useCallback(
     (key: string, value: SettingValue, forRepo: boolean, undo = false): Promise<boolean> => {
       pending.current += 1;
+      epoch.current += 1;
       const run = async (): Promise<boolean> => {
         if (alive.current) {
           setWriting(key);
@@ -255,6 +261,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
           }
           return true;
         } catch (error) {
+          unknown.current = error instanceof ApiError && error.code === "network";
           if (alive.current) {
             if (!undo) {
               setRefusal({ key, text: reason(error) });
@@ -270,6 +277,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
           return false;
         } finally {
           pending.current -= 1;
+          epoch.current += 1;
           if (alive.current && pending.current === 0) {
             setWriting(null);
           }
@@ -290,7 +298,12 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
         const prior = priorInScope(current, next.key, forRepo);
         if (!(await write(next.key, next.value as SettingValue, forRepo))) {
           // A later write of the choice was refused: put back what it already wrote,
-          // newest first, so the role is not left half switched.
+          // newest first, so the role is not left half switched. A write that never
+          // got an answer may have landed: re-read instead of guessing it back.
+          if (unknown.current) {
+            void refresh();
+            return false;
+          }
           for (const undo of done.reverse()) {
             await write(undo.key, undo.prior as SettingValue, forRepo, true);
           }
@@ -301,7 +314,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
       }
       return true;
     },
-    [write],
+    [write, refresh],
   );
 
   const reloadRoster = useCallback(async () => {

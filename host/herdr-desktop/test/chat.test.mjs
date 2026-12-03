@@ -825,7 +825,8 @@ test("a pressed button shows its busy word at once, then what was chosen; a refu
   let release;
   view.client.answerAsk = () => new Promise((resolve) => { release = () => resolve({ ok: true }); });
   const pending = view.choose(card, card.buttons[0]);
-  assert.deepEqual(view.pressed.get(card.id), { label: "CLI only", busy: "Sending…", phase: "busy" });
+  const busy = view.pressed.get(card.id);
+  assert.deepEqual({ label: busy.label, busy: busy.busy, phase: busy.phase }, { label: "CLI only", busy: "Sending…", phase: "busy" });
   release();
   await pending;
   assert.equal(view.pressed.get(card.id).phase, "chose");
@@ -1195,4 +1196,37 @@ test("a paint starts no read and works out no conversation: that is the beat's (
   view.beat(view.cx);
   assert.ok(calls.includes("follow_space"), "the beat is where the thread follows the open task");
   assert.ok(calls.includes("refresh"), "and where a stale chat catches up");
+});
+
+test("a card's Review opens the Accept card, and a chose word lapses so the card has its buttons back (ND22, ND23)", async () => {
+  herdr.OVERLAYS.length = 0;
+  const { view } = panel();
+  view.state = { tasks: [{ id: "T9", title: "nine", status: "ready" }] };
+  const card = { id: "need:9", title: "Ready", text: "t", buttons: [
+    { label: "Review", action: "review", task: "T9" },
+    { label: "Dismiss", action: "dismiss", payload: { kind: "need.dismiss", seq: 9 } },
+  ] };
+  await view.choose(card, card.buttons[0]);
+  assert.equal(herdr.OVERLAYS.length, 1, "the Accept card opened");
+  assert.equal(herdr.OVERLAYS[0].mod, "shprd-accept");
+  assert.equal(herdr.OVERLAYS[0].props.task, "T9");
+  assert.equal(view.pressOf(card.id).phase, "chose");
+  const real = Date.now;
+  try {
+    Date.now = () => real() + 6000;
+    assert.equal(view.pressOf(card.id), null, "the card draws its buttons again");
+  } finally {
+    Date.now = real;
+  }
+});
+
+test("the `button:<label>` command presses the shown card's button as a click does (live proof hook)", async () => {
+  herdr.OVERLAYS.length = 0;
+  const { view } = panel();
+  view.state = { tasks: [{ id: "T8", title: "eight", status: "ready" }] };
+  const card = { id: "need:8", title: "Ready", text: "t", buttons: [{ label: "Review", action: "review", task: "T8" }] };
+  view.shown = [card];
+  view.command("button:Review", null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(herdr.OVERLAYS.length, 1, "the Accept card opened");
 });

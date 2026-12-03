@@ -246,6 +246,10 @@ pub struct ContractInput<'a> {
     /// not declare ([`shprd_git::changed::protected_touches`]). Flagged for the
     /// reviewer, never refused.
     pub protected: &'a [String],
+    /// Set when this attempt redoes one a person already decided on and only
+    /// the change beyond conflict resolution is under review: the head the
+    /// person decided on. The contract says the diff is that delta alone.
+    pub delta_since: Option<&'a str>,
 }
 
 /// Renders the contract a reviewer checks the diff against.
@@ -271,6 +275,15 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
                 None => String::new(),
             },
             attempt.branch
+        ));
+    }
+    if let Some(accepted) = input.delta_since {
+        out.push_str(&format!(
+            "## Only the change since the person's decision is under review\n\n\
+             An earlier attempt of this task was decided on by the person at `{accepted}`; \
+             it was redone only because it clashed with work that landed since. `diff.patch` \
+             is what the redo changed beyond merging the base and resolving the conflicts. \
+             Only a problem in that change is a finding: do not review the earlier work again.\n\n"
         ));
     }
     out.push_str("## Acceptance criteria\n\n");
@@ -722,8 +735,24 @@ fn write_packet(
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
     // read it leaves nothing behind.
-    let (diff, head) =
+    let (mut diff, head) =
         diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
+    // A redo of an attempt a person decided on, made only because it clashed,
+    // is judged on what it changed beyond resolving the clash: the person's
+    // decision stands for the rest. A delta git cannot compute is a full review.
+    let decided = shprd_core::rules::carried_decision(task);
+    let mut delta_since = None;
+    if let Some(decision) = &decided
+        && let Ok(Some(delta)) = shprd_git::changed::beyond_conflict_resolution(
+            &env.spawn.ctx.root,
+            &env.spawn.base_branch,
+            &decision.head,
+            &head,
+        )
+    {
+        diff = delta;
+        delta_since = Some(decision.head.clone());
+    }
     std::fs::create_dir_all(&dir).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("creating {}", dir.display())))
     })?;
@@ -766,6 +795,7 @@ fn write_packet(
             proof_copies: &proof_copies,
             withheld_images: withheld,
             protected: &protected,
+            delta_since: delta_since.as_deref(),
         }),
     )?;
     write_file(&dir.join("findings.schema.json"), &schema_text()?)?;
@@ -3305,7 +3335,38 @@ project_dirs = []
             proof_copies: &[],
             withheld_images: &[],
             protected: &[],
+            delta_since: None,
         })
+    }
+
+    #[test]
+    fn a_redo_of_a_decided_attempt_is_reviewed_on_its_delta_alone() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = &state.tasks["T1"];
+        let render = |delta_since| {
+            render_contract(&ContractInput {
+                task,
+                asks: &[],
+                proof_copies: &[],
+                withheld_images: &[],
+                protected: &[],
+                delta_since,
+            })
+        };
+        let delta = render(Some("abc1234"));
+        assert!(
+            delta.contains("Only the change since the person's decision is under review")
+                && delta.contains("abc1234")
+                && delta.contains("do not review the earlier work again"),
+            "{delta}"
+        );
+        assert!(
+            !render(None).contains("under review"),
+            "an ordinary review has no such section"
+        );
     }
 
     #[test]
@@ -3323,6 +3384,7 @@ project_dirs = []
             proof_copies: &[],
             withheld_images: &[],
             protected: &[],
+            delta_since: None,
         });
         assert!(
             contract.contains("## Where the task was expected to work (a hint, not a limit)"),
@@ -3344,6 +3406,7 @@ project_dirs = []
             proof_copies: &[],
             withheld_images: &[],
             protected: &["AGENTS.md".to_string()],
+            delta_since: None,
         });
         assert!(
             flagged.contains("Touches protected paths: AGENTS.md. The task did not name them"),

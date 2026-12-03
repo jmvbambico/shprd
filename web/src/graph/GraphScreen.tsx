@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import { parseRunDocument, type RunDocument } from "../api/rundoc";
+import { parseRunDocument, taskTone, type RunDocument } from "../api/rundoc";
 import { useLiveRefresh } from "../api/useLive";
 import { useLayout } from "../layout/useLayout";
 import { GraphCanvas } from "./GraphCanvas";
@@ -38,6 +38,13 @@ type GraphState =
   | { phase: "empty"; lead: string; message: string }
   | { phase: "error"; message: string }
   | { phase: "ready"; document: RunDocument; problem?: string };
+
+/**
+ * The legend's words and colours, from the same table the nodes draw with
+ * (`taskTone`, which reads the generated status table), so a node and its key
+ * never disagree (D47).
+ */
+const LEGEND = ["working", "review", "blocked", "done"].map((state) => taskTone(state));
 
 /** The graph screen. */
 export function GraphScreen({ client }: { client: ApiClient }) {
@@ -153,30 +160,14 @@ export function GraphScreen({ client }: { client: ApiClient }) {
           </p>
         </div>
         <ul className="graph-legend" aria-label="Legend">
-          <li className="tone-amber">
-            <span className="graph-dot" aria-hidden="true">
-              ●
-            </span>{" "}
-            Working
-          </li>
-          <li className="tone-green">
-            <span className="graph-dot" aria-hidden="true">
-              ●
-            </span>{" "}
-            Review
-          </li>
-          <li className="tone-amber">
-            <span className="graph-dot" aria-hidden="true">
-              ●
-            </span>{" "}
-            Needs you
-          </li>
-          <li className="tone-neutral">
-            <span className="graph-dot" aria-hidden="true">
-              ●
-            </span>{" "}
-            Done
-          </li>
+          {LEGEND.map((entry) => (
+            <li key={entry.word} className={`tone-${entry.tone}`}>
+              <span className="graph-dot" aria-hidden="true">
+                ●
+              </span>{" "}
+              {entry.word}
+            </li>
+          ))}
           <li className="tone-neutral graph-legend-dropped">
             <span className="graph-dot" aria-hidden="true">
               ●

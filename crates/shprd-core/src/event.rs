@@ -814,6 +814,26 @@ pub enum EventKind {
         /// The commit the review now stands for.
         head: String,
     },
+    /// The engine carried a person's decision to a redo that only resolved a
+    /// merge clash, so the redo was not reviewed again.
+    ///
+    /// The person took the earlier attempt as it is; it then clashed with
+    /// later work and was redone on top of the latest. When the redo's own
+    /// change is the same as the accepted one (it only merged the base and
+    /// resolved conflicts), the decision stands for it. Recorded by the engine,
+    /// citing the person's answer, so the carry-over is auditable.
+    ReviewCarriedOver {
+        /// The task.
+        task: TaskId,
+        /// The redo's attempt number.
+        attempt: u32,
+        /// The `seq` of the person's original answer.
+        decision_seq: u64,
+        /// The head the person decided on.
+        accepted_head: String,
+        /// The redo's head the decision now stands for.
+        head: String,
+    },
     /// Review is off for this repository, so a hand-in that passed its own
     /// checks passes on them alone.
     ///
@@ -1252,6 +1272,7 @@ impl EventKind {
             | Self::ReviewRequested { task, .. }
             | Self::ReviewRepinned { task, .. }
             | Self::ReviewSkipped { task, .. }
+            | Self::ReviewCarriedOver { task, .. }
             | Self::HandedOff { task, .. }
             | Self::Override { task, .. }
             | Self::TaskPrOpened { task, .. }
@@ -1461,6 +1482,13 @@ mod tests {
                 from: "abc1234".to_string(),
                 head: "def5678".to_string(),
             },
+            EventKind::ReviewCarriedOver {
+                task: "M1.1".to_string(),
+                attempt: 2,
+                decision_seq: 7,
+                accepted_head: "abc1234".to_string(),
+                head: "def5678".to_string(),
+            },
             EventKind::ReviewSkipped {
                 task: "M1.1".to_string(),
                 attempt: 1,
@@ -1598,7 +1626,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 33, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 34, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {

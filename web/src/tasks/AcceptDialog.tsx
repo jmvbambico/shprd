@@ -106,12 +106,14 @@ export function AcceptDialog({
   // The branch is a git read at the service: asked for when the task or its
   // attempt moves, not on every wake-up.
   const key = task
-    ? `${task.id}:${task.attempts.length}:${task.status}:${task.last_status?.seq ?? 0}`
+    ? `${task.id}:${task.attempts.length}:${task.status}`
     : taskId;
   useEffect(() => {
     let live = true;
     readAt.current = Date.now();
-    setChanges(null);
+    // A re-read of the same task keeps what is drawn until the new answer lands: a
+    // task that is still reporting would otherwise flicker to "Reading…".
+    setChanges((held) => (held && held.task === taskId ? held : null));
     client
       .taskChanges(taskId)
       .then((next) => {
@@ -158,12 +160,19 @@ export function AcceptDialog({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // In the password step, Escape leaves that step and keeps the card (and
+        // what is on it); a second one closes the card (ND10).
+        if (askPassword) {
+          setAskPassword(false);
+          setPassword("");
+          return;
+        }
         onClose();
       }
     };
     globalThis.addEventListener("keydown", onKey);
     return () => globalThis.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, askPassword]);
 
   const send = useCallback(
     async (verb: Verb, extra: { reason?: string } = {}) => {

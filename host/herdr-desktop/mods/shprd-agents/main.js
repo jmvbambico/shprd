@@ -18,7 +18,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { knownAgents, nextCommand, run, setShared, spaces, theme } from "herdr";
 
-import { UNCHANGED, attach, downNotice, forgetAll, onNoService, onReadError, singleFlight } from "./lib/client.js";
+import { UNCHANGED, attach, downNotice, forgetAll, heldLine, onNoService, onReadError, singleFlight } from "./lib/client.js";
 import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { agentRows, herdrSpaceOf, mergeViews } from "./lib/tree.js";
@@ -160,7 +160,8 @@ export default class Agents extends View {
     const t = theme();
     const colors = tone(t);
     const rows = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;
-    const held = this.holding ? [note(t, this.holding)] : [];
+    const line = heldLine(this);
+    const held = line ? [note(t, line)] : [];
     const body = [
       ...held,
       ...(rows === null

@@ -53,6 +53,8 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   const [accepting, setAccepting] = useState<string | null>(null);
   // Whether the card opens on its Drop step: a row's Drop goes straight there.
   const [dropFirst, setDropFirst] = useState(false);
+  // Counts the passwords entered again, for a row verb that waits to be re-sent.
+  const [reauthed, setReauthed] = useState(0);
   const review = (id: string) => {
     setDropFirst(false);
     setAccepting(id);
@@ -107,6 +109,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
     if (task && canReview(task)) {
       setSelected("tasks");
       setThread(task.id);
+      setDropFirst(false);
       setAccepting(task.id);
     } else if (task && toast.level === "warning") {
       openThread(task.id);
@@ -163,6 +166,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             onSpace={setAgentSpace}
             board={board.state}
             onReload={board.reload}
+            onReview={review}
           />
         ) : screen === "tasks" ? (
           thread !== null && layout !== "phone" ? (
@@ -174,7 +178,14 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
               onReview={review}
             />
           ) : (
-            <TasksScreen client={client} board={board} onOpen={openThread} onReview={review} onDrop={dropTask} />
+            <TasksScreen
+              client={client}
+              board={board}
+              onOpen={openThread}
+              onReview={review}
+              onDrop={dropTask}
+              reauthed={reauthed}
+            />
           )
         ) : null}
       </main>
@@ -227,7 +238,10 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
           taskId={accepting}
           startDropping={dropFirst}
           device={layout}
-          onClose={() => setAccepting(null)}
+          onClose={() => {
+            setAccepting(null);
+            setDropFirst(false);
+          }}
         />
       ) : null}
 
@@ -257,6 +271,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             reauth
             onSignedIn={() => {
               onReauthClose();
+              setReauthed((count) => count + 1);
             }}
           />
         </div>
