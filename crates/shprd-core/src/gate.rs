@@ -183,6 +183,24 @@ pub fn spent_options(task: &Task) -> Vec<String> {
 /// What every ask id of a dropped-dependency card begins with.
 pub const DEP_DROPPED_ASK_PREFIX: &str = "dep-dropped-";
 
+/// Every ask-id prefix the engine reads as its own card; an agent may not raise
+/// a card that begins with one.
+pub const ENGINE_ASK_PREFIXES: [&str; 4] = [
+    DEP_DROPPED_ASK_PREFIX,
+    CHECKS_STUCK_ASK_PREFIX,
+    ROUNDS_SPENT_ASK_PREFIX,
+    crate::review::STUCK_ASK_PREFIX,
+];
+
+/// Whether answering `ask` with `answer` releases a gate (`land anyway` on a
+/// stuck-checks card, `start anyway` on a dropped-dependency card): only a
+/// person may say it.
+pub fn answer_releases_gate(ask: &str, answer: &str) -> bool {
+    let word = answer.trim().to_ascii_lowercase();
+    (ask.starts_with(CHECKS_STUCK_ASK_PREFIX) && word.starts_with("land"))
+        || (ask.starts_with(DEP_DROPPED_ASK_PREFIX) && word.starts_with("start"))
+}
+
 /// The choices a dropped-dependency card offers.
 pub const DEP_DROPPED_OPTIONS: [&str; 2] = ["start anyway", "drop it"];
 

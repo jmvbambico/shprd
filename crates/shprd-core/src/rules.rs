@@ -984,7 +984,7 @@ fn check_with(
             text,
             created_at_ms,
             ..
-        } => check_ask_raised(state, task, ask, text, *created_at_ms, provenance),
+        } => check_ask_raised(state, actor, task, ask, text, *created_at_ms, provenance),
         EventKind::AskAnswered {
             task, ask, answer, ..
         } => check_ask_answered(state, task, ask, answer, now_ms, provenance),
@@ -1846,6 +1846,7 @@ fn check_task_status(
 /// something.
 fn check_ask_raised(
     state: &RunState,
+    actor: &Actor,
     task: &str,
     ask: &str,
     text: &str,
@@ -1854,6 +1855,21 @@ fn check_ask_raised(
 ) -> Result<(), RuleError> {
     task_in(state, task)?;
     check_not_dropped(state, task, provenance)?;
+    // An id the engine reads as its own card (a stuck-checks card's
+    // `land anyway`, a dropped dependency's `start anyway`, a spent review's
+    // choices) is the engine's to raise: an agent that raised one could answer
+    // it and release a gate (MS1).
+    if provenance == Provenance::Required
+        && matches!(actor, Actor::Agent { .. })
+        && crate::gate::ENGINE_ASK_PREFIXES
+            .iter()
+            .any(|prefix| ask.starts_with(prefix))
+    {
+        return Err(RuleError::ActorNotAllowed {
+            actor: actor.clone(),
+            kind: "a card with an engine id",
+        });
+    }
     if text.trim().is_empty() {
         return Err(RuleError::EmptyAsk {
             task: task.to_string(),
@@ -6070,6 +6086,33 @@ mod tests {
             working.check_as(&Actor::Human, &kind, 9_000),
             Err(RuleError::WrongStatus { .. })
         ));
+    }
+
+    /// MS1: an agent cannot raise a card whose id the engine reads as its own.
+    #[test]
+    fn an_agent_cannot_raise_a_card_with_an_engine_id() {
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[])]);
+        let agent = Actor::Agent {
+            id: "w".to_string(),
+        };
+        for id in [
+            "checks-stuck-abc123-9",
+            "dep-dropped-b",
+            "review-out-1-1",
+            "review-stuck-1",
+        ] {
+            let kind = ask_raised(3, "a", id).kind;
+            assert!(
+                matches!(
+                    state.check_as(&agent, &kind, 9_000),
+                    Err(RuleError::ActorNotAllowed { .. })
+                ),
+                "{id}"
+            );
+            assert!(state.check_as(&Actor::Engine, &kind, 9_000).is_ok(), "{id}");
+        }
+        let plain = ask_raised(3, "a", "q-1").kind;
+        assert!(state.check_as(&agent, &plain, 9_000).is_ok());
     }
 
     fn ask_raised(seq: u64, id: &str, ask: &str) -> Event {
