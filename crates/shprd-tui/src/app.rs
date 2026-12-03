@@ -325,6 +325,27 @@ mod tests {
     }
 
     #[test]
+    fn needs_you_draws_the_services_list_not_the_local_predicates() {
+        use shprd_api::dto::{NeedsYouDto, NeedsYouItemDto, NeedsYouKindDto};
+        let mut snapshot = board();
+        // The service lists one run-wide card; the local predicates would also
+        // draw the board's own needs, asks and accepts.
+        snapshot.needs_you = Some(NeedsYouDto {
+            count: 1,
+            items: vec![NeedsYouItemDto {
+                kind: NeedsYouKindDto::RunWide,
+                task: None,
+                key: "k1".to_owned(),
+                text: "the service's only row".to_owned(),
+            }],
+        });
+        let text = needs_you_text(snapshot, None);
+        assert!(text.contains("the service's only row"), "{text}");
+        assert!(!text.contains("Accept: Tab strip"), "{text}");
+        assert!(!text.contains("May I run cargo test?"), "{text}");
+    }
+
+    #[test]
     fn a_board_with_nothing_on_it_says_what_to_do() {
         let mut app = App::new();
         let mut model = crate::view::ViewModel::new();

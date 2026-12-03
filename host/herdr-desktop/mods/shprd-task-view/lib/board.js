@@ -178,7 +178,7 @@ export function runWideNeeds(state) {
  */
 export function runWideRows(state) {
   return runWideItems(state).map((item, i) => ({
-    id: "NEED",
+    id: `NEED:${item.key}`,
     title: item.text,
     status: "run_wide",
     synthetic: "run_wide",

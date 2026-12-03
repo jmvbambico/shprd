@@ -394,3 +394,11 @@ test("the service's needs list is the badge and the For you rows, run-wide cards
   assert.equal(you.tasks[0].synthetic, "run_wide");
   assert.equal(counts({ tasks: [], needs: [], needs_you: { count: 0, items: [] } }).needs, 0);
 });
+
+test("each run-wide For you row has its own id, so selecting one is not selecting all", async () => {
+  const { runWideRows } = await import("../mods/lib/board.js");
+  const rows = runWideRows({
+    needs_you: { count: 2, items: [{ kind: "run_wide", key: "a", text: "one" }, { kind: "run_wide", key: "b", text: "two" }] },
+  });
+  assert.deepEqual(rows.map((row) => row.id), ["NEED:a", "NEED:b"]);
+});

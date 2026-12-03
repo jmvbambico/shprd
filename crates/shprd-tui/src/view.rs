@@ -218,6 +218,9 @@ pub struct View {
     pub needs: Vec<NeedDto>,
     /// Every ask still waiting, oldest first.
     pub asks: Vec<AskDto>,
+    /// The service's one needs list, when it sends one: the panel draws its rows,
+    /// so they and the badge's count are one thing.
+    pub needs_you: Option<shprd_api::dto::NeedsYouDto>,
     /// The protected paths each task waiting on Accept changed without
     /// declaring them, by task id (`GET /api/tasks/{id}/changes`).
     pub protected: std::collections::BTreeMap<String, Vec<String>>,
@@ -260,6 +263,7 @@ impl ViewModel {
         self.view.integration_pr = snapshot.integration_pr.clone();
         self.view.needs = snapshot.needs.clone();
         self.view.asks = snapshot.asks.clone();
+        self.view.needs_you = snapshot.needs_you.clone();
         self.fold_rows(&snapshot);
         // A flag belongs to a task still waiting on Accept; the feed re-reads it
         // after every snapshot.
