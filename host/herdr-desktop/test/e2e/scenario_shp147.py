@@ -5,10 +5,11 @@
 
 ONE private Herdr window with two repository spaces (live.py's isolation: private HC/XDG/SHPRD dirs, a
 copy of the app home, torn down by recorded pid). The agents are `fake_claude.py` (no model, no network).
-Steps: a task tab opens in space A and stays open while space B is shown (D1); the private service is
-hung for 12 s and Start is pressed on a cached row, which waits for the service and then runs (D2, D3);
-the service is restarted and the panes keep their rows and the status bar says reconnecting (D23).
-Eight shots are taken. `--hold` waits for DIR/quit before it tears down, for a manual look.
+Steps: space A and B are switched and the tab bar's board follows (ND19, 3 shots); a task tab opens and
+its card's Review button opens the Accept card (ND22, 2 shots); the card says "You chose" and then has its
+buttons back after 5 s (ND23, 2 shots); the private service is stopped (SIGSTOP) for about 150 s, past the
+60 s hold, and the panes say the board is stale, then the service resumes (ND21, 4 shots). Eleven shots in all.
+`--hold` waits for DIR/quit before it tears down, for a manual look.
 """
 import argparse
 import json
