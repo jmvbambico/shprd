@@ -4828,7 +4828,18 @@ fn a_pass_publishes_when_an_ask_expires_and_runs_the_sweep() {
 /// `extra`, the redo also reworks a file of its own.
 ///
 /// Returns the fixture, the accepted head and the redo head.
-fn taken_as_is_then_redone(extra: bool) -> (Fixture, String, String) {
+#[derive(Clone, Copy, PartialEq)]
+enum Redo {
+    /// The base merges with no conflict.
+    Clean,
+    /// The base clashes and the worker writes the resolution.
+    Resolved,
+    /// A resolution and other code besides.
+    Extra,
+}
+
+fn taken_as_is_then_redone(redo_kind: Redo) -> (Fixture, String, String) {
+    let extra = redo_kind == Redo::Extra;
     let fixture = Fixture::plain(vec![started()]);
     let repo = &fixture.repo;
     git_in(repo, &["init", "-b", "main"]);
@@ -4849,7 +4860,9 @@ fn taken_as_is_then_redone(extra: bool) -> (Fixture, String, String) {
             "main",
         ],
     );
-    std::fs::write(tree.join("shared.txt"), "mine\n").expect("work");
+    if redo_kind != Redo::Clean {
+        std::fs::write(tree.join("shared.txt"), "mine\n").expect("work");
+    }
     std::fs::write(tree.join("own.txt"), "own work\n").expect("work");
     git_in(&tree, &["add", "."]);
     git_in(&tree, &["commit", "-m", "work of A"]);
@@ -4921,9 +4934,11 @@ fn taken_as_is_then_redone(extra: bool) -> (Fixture, String, String) {
         .env("GIT_COMMITTER_NAME", "shprd tests")
         .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
         .output();
-    std::fs::write(tree.join("shared.txt"), "mine and theirs\n").expect("resolve");
-    git_in(&tree, &["add", "."]);
-    git_in(&tree, &["commit", "-m", "Merge main, resolve the clash"]);
+    if redo_kind != Redo::Clean {
+        std::fs::write(tree.join("shared.txt"), "mine and theirs\n").expect("resolve");
+        git_in(&tree, &["add", "."]);
+        git_in(&tree, &["commit", "-m", "Merge main, resolve the clash"]);
+    }
     if extra {
         std::fs::write(tree.join("own.txt"), "own work, reworked\n").expect("extra");
         git_in(&tree, &["commit", "-am", "also reworked"]);
@@ -4962,8 +4977,8 @@ fn reviewer_calls() -> (shprd_server::Reviewer, Arc<Mutex<Vec<String>>>) {
 }
 
 #[test]
-fn a_taken_as_is_redo_that_only_resolved_a_clash_keeps_the_persons_decision() {
-    let (fixture, accepted, redo) = taken_as_is_then_redone(false);
+fn a_taken_as_is_redo_that_only_merged_cleanly_keeps_the_persons_decision() {
+    let (fixture, accepted, redo) = taken_as_is_then_redone(Redo::Clean);
     let (review, calls) = reviewer_calls();
     let mut worker = fixture.worker(
         Arc::new(Scripted::default()),
@@ -5011,8 +5026,31 @@ fn a_taken_as_is_redo_that_only_resolved_a_clash_keeps_the_persons_decision() {
 }
 
 #[test]
+fn a_taken_as_is_redo_that_wrote_a_conflict_resolution_is_reviewed() {
+    let (fixture, _, _) = taken_as_is_then_redone(Redo::Resolved);
+    let (review, calls) = reviewer_calls();
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.review = Some(review);
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    assert_eq!(*calls.lock().expect("calls"), vec![String::from("A")]);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewCarriedOver { .. })),
+        "the worker's resolution of a conflicted file is never carried over unreviewed"
+    );
+}
+
+#[test]
 fn a_taken_as_is_redo_that_also_changed_other_code_is_reviewed() {
-    let (fixture, _, _) = taken_as_is_then_redone(true);
+    let (fixture, _, _) = taken_as_is_then_redone(Redo::Extra);
     let (review, calls) = reviewer_calls();
     let mut worker = fixture.worker(
         Arc::new(Scripted::default()),

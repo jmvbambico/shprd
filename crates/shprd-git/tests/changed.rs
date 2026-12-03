@@ -358,14 +358,32 @@ fn merge_resolving(repo: &Repo) {
 }
 
 #[test]
-fn a_redo_that_only_merged_and_resolved_has_nothing_beyond_the_resolution() {
+fn a_redo_that_only_merged_cleanly_has_nothing_beyond_the_merge() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "own work\n", "t1 own file");
+    let accepted = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("other.txt", "unrelated\n", "main moves");
+    repo.git(&["checkout", "t1"]);
+    repo.git(&["merge", "--no-edit", "main"]);
+    let head = repo.head_sha();
+    let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(delta, Some(String::new()), "{delta:?}");
+}
+
+#[test]
+fn a_resolution_the_worker_wrote_in_a_conflicted_file_is_part_of_the_delta() {
     let repo = Repo::new();
     let accepted = clashing_task(&repo);
     merge_resolving(&repo);
     let head = repo.head_sha();
     let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
-        .unwrap_or_else(|err| panic!("{err}"));
-    assert_eq!(delta, Some(String::new()), "{delta:?}");
+        .unwrap_or_else(|err| panic!("{err}"))
+        .unwrap_or_else(|| panic!("a delta was expected"));
+    assert!(delta.contains("shared.txt"), "{delta}");
+    assert!(delta.contains("+mine and theirs"), "{delta}");
 }
 
 #[test]
@@ -379,10 +397,6 @@ fn a_redo_that_also_changed_other_code_shows_that_change() {
         .unwrap_or_else(|err| panic!("{err}"))
         .unwrap_or_else(|| panic!("a delta was expected"));
     assert!(delta.contains("+own work, reworked"), "{delta}");
-    assert!(
-        !delta.contains("shared.txt"),
-        "the resolution is not the delta: {delta}"
-    );
     assert!(
         !delta.contains("other.txt"),
         "main's own work is not the delta: {delta}"
