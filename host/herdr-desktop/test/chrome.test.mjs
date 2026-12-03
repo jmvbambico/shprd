@@ -388,6 +388,13 @@ test("while a self-update is replacing the service the footer starts nothing", a
   assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "a stale mark is ignored");
 });
 
+test("ND24: a restart mark older than a minute no longer holds the footer's start back", async () => {
+  const view = await missedLook({ alive: false });
+  herdr.putFile(`${STATE}/restarting`, String(Math.floor(Date.now() / 1000) - 90));
+  herdr.setExec(async (command, args) => (command === "kill" ? { code: 1, stdout: "", stderr: "" } : shell()(command, args)));
+  await view.inspect(view.cx);
+  assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "a new service that never came up does not hold it for 150 s");
+});
 
 // -- the bottom bar's service chip -------------------------------------------
 
@@ -489,4 +496,15 @@ test("the tab bar follows a switch of space: it draws the shown repository's boa
   feedBeat(bar, ctx.cx, { get: () => ({ sid: "s", boards: { "/repo/b": { v: "b2" } } }), now: 1_000, sweep: false });
   assert.equal(bar.feedSeen.split("|")[1], "/repo/b", "the feed token is read for B");
   void seen;
+});
+
+test("ND24: a look hung past its deadline does not hold the footer for good", async () => {
+  const view = await missedLook({ alive: false });
+  view.looking = true;
+  view.lookAt = Date.now() - 60_000;
+  herdr.putFile(`${STATE}/restarting`, String(Math.floor(Date.now() / 1000) - 3600));
+  herdr.setExec(async (command, args) => (command === "kill" ? { code: 1, stdout: "", stderr: "" } : shell()(command, args)));
+  await view.inspect(view.cx);
+  assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "a new look ran");
+  assert.equal(view.looking, false);
 });
