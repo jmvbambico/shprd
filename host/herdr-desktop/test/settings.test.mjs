@@ -20,6 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import * as herdr from "herdr";
+import { record, walk } from "gpui-kit";
 
 import { Client, ServiceError, pendingDeadlines, reason } from "../mods/lib/client.js";
 import {
@@ -1452,4 +1453,60 @@ test("the window keeps a narrow pane usable: the page list shrinks, rows wrap by
   assert.ok(num("TEXT_MIN_W") >= 120, "a row's words keep a floor, so the control wraps under them instead");
   assert.ok(src.includes(".min_w(PAGE_MIN_W)") && src.includes(".min_w(NAV_MIN_W)"));
   assert.equal((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 2, true, "role rows and the generic row wrap");
+});
+
+// -- SHP-148: ND14 ND15 ND18 ----------------------------------------------------------
+
+test("ND14: a read dropped for a write waits for the write instead of looping", async () => {
+  const { view } = await settled();
+  let reads = 0;
+  view.refresh = async () => {
+    reads += 1;
+  };
+  view.writing = "tasks.max_running";
+  const cx = { sleep: (ms) => new Promise((resolve) => setTimeout(resolve, 1)) };
+  view.readAfterWrite(cx);
+  view.readAfterWrite(cx);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reads, 0, "no read while the write is out");
+  view.writing = null;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reads, 1, "one read once it ended");
+});
+
+test("ND15: a verb with no service says so, and a page already read stays under a Reconnecting line", async () => {
+  const { view } = await settled();
+  view.client = null;
+  view.failure = null;
+  await view.tunnelCall("start");
+  assert.notEqual(view.failure, null, "the press is answered with a word");
+  view.settings = SETTINGS;
+  view.failure = "No answer";
+  record(true);
+  const nodes = walk(view.render());
+  record(false);
+  assert.ok(nodes.some((node) => node.kids.some((kid) => typeof kid === "string" && /Reconnecting/.test(kid))), "the line is drawn");
+  assert.ok(nodes.length > 60, "the page is still drawn");
+});
+
+test("ND18: a renamed role with trailing spaces is not unsaved once its cleaned name is stored", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  const key = "roles.worker.title";
+  view.boxes.set(key, { state: { value: () => "Builder  " }, saved: "Builder", gen: 0 });
+  assert.equal(view.unsaved(), false);
+  view.boxes.get(key).state.value = () => "Other";
+  assert.equal(view.unsaved(), true);
+});
+
+test("ND18: words refused in This repo are sent again after a switch to Everywhere", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  const key = "tasks.branch_prefix";
+  const box = { state: { value: () => "x" }, saved: "y", gen: 0, refused: "repo:x" };
+  view.boxes.set(key, box);
+  view.client = client();
+  view.scope = "you";
+  await view.writeBox(key);
+  assert.ok(view.client.calls.length > 0 || view.queue.length > 0, "the words were sent");
 });

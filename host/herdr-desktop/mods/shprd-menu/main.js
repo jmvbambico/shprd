@@ -49,7 +49,7 @@ import {
 } from "./lib/menu.js";
 import { menuRow, openAddTask, openNewSpace, openSettings } from "./lib/panel.js";
 import { parseTabName } from "./lib/tabstrip.js";
-import { roleWrites, sendWrites, switchFailure } from "./lib/settings.js";
+import { coordinatorSwitch, sendWrites, switchFailure } from "./lib/settings.js";
 import { RADIUS, TEXT } from "./lib/tokens.js";
 
 /**
@@ -278,33 +278,13 @@ export default class Menu extends View {
       // One builder for every role write: a new program is never left with the
       // old one's model, effort or access mode (`selectionWrites`).
       const settings = await this.client.settings().catch(() => null);
-      // Without the settings the layer that answers is unknown and `before` would
-      // be all null: write nothing rather than the program alone (ND11).
-      if (!settings) {
-        this.failure = "Could not read the settings, so the agent was not changed. Try again.";
+      const plan = coordinatorSwitch(settings, program);
+      if (plan.unread || plan.blocked) {
+        this.failure = plan.unread ? "Could not read the settings, so the agent was not changed. Try again." : plan.blocked;
         this.cx?.notify?.();
         return;
       }
-      const value = (key) => (settings?.values ?? []).find((item) => item?.key === key)?.value ?? null;
-      const before = {
-        agent: value("roles.coordinator.agent"),
-        model: value("roles.coordinator.model"),
-        effort: value("roles.coordinator.effort"),
-        fast: value("roles.coordinator.fast") === true,
-        perm: value("roles.coordinator.perm"),
-      };
-      const after = { agent: program, model: null, effort: null, fast: false, perm: null };
-      // The layer that answers the program now: this menu has no "Applies to"
-      // control, so it writes where the value lives (a repo's own entry, else
-      // the person's) instead of demanding a switch it cannot offer (ND11).
-      const agentRow = (settings.values ?? []).find((item) => item?.key === "roles.coordinator.agent");
-      const forRepo = agentRow?.source === "repo_entry";
-      const plan = roleWrites(settings, "coordinator", before, after, forRepo);
-      if (plan.blocked) {
-        this.failure = plan.blocked;
-        this.cx?.notify?.();
-        return;
-      }
+      const forRepo = plan.forRepo;
       // A refused write puts back what the switch had already written; no answer
       // undoes nothing against a service that is not there.
       const sent = await sendWrites(

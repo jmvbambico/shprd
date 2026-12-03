@@ -285,3 +285,74 @@ test("D33/D34: Restart keeps the menu up until the service answers; a pick is th
   assert.deepEqual(retried, ["T1"]);
   assert.deepEqual(herdr.CLOSED, [], "the popup stays up, so a refusal under the rows can be read");
 });
+
+// -- SHP-148: ND11 ND12 ND13 -------------------------------------------------------
+
+import { coordinatorSwitch } from "../mods/lib/settings.js";
+import { tabMenuHeight } from "../mods/lib/menu.js";
+
+const coordRows = (source, extra = []) => ({
+  values: [
+    { key: "roles.coordinator.agent", value: "claude", source },
+    { key: "roles.coordinator.model", value: "opus", source },
+    ...extra,
+  ],
+});
+
+test("ND11: Switch agent writes to the layer that answers, never an instruction for a missing control", () => {
+  // Model set under "Everywhere": the menu writes there instead of answering `blocked`.
+  const everywhere = coordinatorSwitch(coordRows("you"), "pi");
+  assert.equal(everywhere.blocked, null);
+  assert.equal(everywhere.forRepo, false);
+  assert.ok(everywhere.writes.some((w) => w.key === "roles.coordinator.agent" && w.value === "pi"));
+  // Set in the repo's own entry: written there.
+  const repo = coordinatorSwitch(coordRows("repo_entry"), "pi");
+  assert.equal(repo.forRepo, true);
+  assert.equal(repo.blocked, null);
+});
+
+test("ND11: settings that could not be read write nothing", () => {
+  const plan = coordinatorSwitch(null, "pi");
+  assert.equal(plan.unread, true);
+  assert.deepEqual(plan.writes, []);
+});
+
+test("ND12: a menu that can draw a line, and the Switch-agent view, are opened tall enough for them", () => {
+  const plain = tabMenu({ id: "t", restartable: false, coordinator: false, renamable: true });
+  assert.equal(tabMenuHeight(plain, {}), menuHeight(plain), "a plain tab menu has no line");
+  const agent = tabMenu({ id: "t", restartable: true, coordinator: false, renamable: true });
+  assert.ok(tabMenuHeight(agent, { restartable: true }) >= menuHeight(agent) + MENU.status, "room for a refused Restart");
+  const coordinator = tabMenu({ id: "t", restartable: false, coordinator: true, renamable: false });
+  const switching = switchAgentMenu({ roster: rosterWithout(), current: "claude" });
+  assert.ok(tabMenuHeight(coordinator, { coordinator: true }) >= menuHeight(coordinator) + MENU.status);
+  assert.ok(
+    tabMenuHeight(coordinator, { coordinator: true }) >= menuHeight(switching.slice(0, 2 + MENU.programs), { status: true }),
+    "the Switch-agent list fits",
+  );
+});
+
+test("ND13: a start or a switch already on its way is not sent again", async () => {
+  const herdr = await import("herdr");
+  herdr.reset();
+  const cx = {
+    sleep: () => new Promise(() => {}),
+    notify: () => {},
+    focus_handle: () => ({ focus: () => {} }),
+    timer: { after: () => ({ cancel: () => {} }), every: () => ({ cancel: () => {} }) },
+  };
+  const { default: NewMenu } = await import("../mods/shprd-new-menu/main.js");
+  const added = new NewMenu();
+  added.init({}, cx);
+  added.starting = "claude";
+  await added.start("pi");
+  assert.equal(added.failure ?? null, null, "the second press went nowhere");
+  assert.equal(added.starting, "claude");
+  herdr.setProps({ overlay: "ov-menu", tab: "tab", target: { id: "tb1" } });
+  const { default: Menu } = await import("../mods/shprd-menu/main.js");
+  const menu = new Menu();
+  menu.init({}, cx);
+  menu.busy = true;
+  await menu.switchTo("pi");
+  await menu.restart("T1");
+  assert.equal(menu.failure ?? null, null);
+});
