@@ -305,7 +305,8 @@ pub fn checks_land_anyway(state: &RunState, task: &Task) -> bool {
         .any(|(rest, answer)| {
             answer.text.trim().to_ascii_lowercase().starts_with("land")
                 && reviewed.is_none_or(|head| {
-                    let named = rest.split('-').next().unwrap_or(rest);
+                    // The id ends in `-<seq>`; what is before it is the head.
+                    let named = rest.rsplit_once('-').map_or(rest, |(head, _)| head);
                     !named.is_empty() && head.starts_with(named)
                 })
         })
@@ -318,7 +319,8 @@ pub fn checks_card_names_head(task: &Task, ask: &str) -> bool {
         return false;
     };
     crate::rules::reviewed_head(task).is_none_or(|head| {
-        let named = rest.split('-').next().unwrap_or(rest);
+        // The id ends in `-<seq>`; what is before it is the head.
+        let named = rest.rsplit_once('-').map_or(rest, |(head, _)| head);
         !named.is_empty() && head.starts_with(named)
     })
 }

@@ -2469,6 +2469,56 @@ mod tests {
 
     #[test]
     #[allow(clippy::expect_used)]
+    fn a_send_back_closes_a_stuck_checks_card() {
+        // MC4: a send-back starts the next attempt with a `Spawned` event
+        // (`Worker::send_back` -> `start`), and that event closes the card.
+        let spawn = |seq, attempt| {
+            ev(
+                seq,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            )
+        };
+        let state = fold_extra(vec![
+            spawn(3, 1),
+            ev(
+                4,
+                EventKind::GateFailed {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    gate: "lint".to_string(),
+                    findings: Vec::new(),
+                    source: None,
+                },
+            ),
+            raise(5, "checks-stuck-2eae12c3-1"),
+            ev(
+                6,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt: 2,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "checks-stuck-2eae12c3-1").as_deref(),
+            Some(CLOSED_CHECKS_GONE)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
     fn a_closed_pull_request_and_a_new_review_close_a_stuck_checks_card() {
         let state = fold_extra(vec![
             raise(3, "checks-stuck-2eae12c3-1"),

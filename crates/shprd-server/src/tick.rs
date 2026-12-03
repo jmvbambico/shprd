@@ -5159,4 +5159,49 @@ mod forge_calls_tests {
         assert_eq!(parse_clock(&render_clock(&seen)), Some(seen));
         assert_eq!(parse_clock("garbage"), None);
     }
+
+    /// A restart keeps the wait: a second `LiveFacts` on the same file reads the
+    /// time the first one stamped, where one with no file starts the wait again.
+    #[test]
+    fn the_checks_wait_clock_survives_a_restart() {
+        let state = state(1, 0).unwrap_or_else(|err| panic!("{err}"));
+        let task = state.tasks.get("T0").unwrap_or_else(|| panic!("no T0"));
+        let dir = std::env::temp_dir().join(format!("shprd-169-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
+        let file = dir.join("checks-clock");
+        let status = || shprd_git::forge::PrStatus {
+            approved: false,
+            checks_passed: None,
+            merged: false,
+            head_sha: "abc123".to_string(),
+            checks_detail: Default::default(),
+        };
+        let facts = |file: Option<&std::path::Path>| {
+            let live = LiveFacts::new(
+                Arc::new(Recording::default()),
+                Arc::new(|_| BTreeSet::new()),
+            );
+            match file {
+                Some(path) => live.with_clock_file(path.to_path_buf()),
+                None => live,
+            }
+        };
+        let first = facts(Some(&file));
+        let stamped = first
+            .pr_facts(task, &state, status(), 7, None)
+            .checks_since_ms;
+        assert!(stamped.is_some());
+        drop(first);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let restarted = facts(Some(&file));
+        let carried = restarted
+            .pr_facts(task, &state, status(), 7, None)
+            .checks_since_ms;
+        let forgetful = facts(None)
+            .pr_facts(task, &state, status(), 7, None)
+            .checks_since_ms;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(carried, stamped, "the wait carried over the restart");
+        assert!(forgetful > stamped, "with no file the wait starts again");
+    }
 }

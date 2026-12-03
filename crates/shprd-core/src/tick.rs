@@ -4151,6 +4151,27 @@ mod tests {
     }
 
     #[test]
+    fn a_named_head_with_dashes_is_not_cut_at_the_first_dash() {
+        // The log's head is `A-commit`: a card naming `A-other` is a gone head.
+        let mut log = stuck_card_log_at("A-commit", 1, None);
+        for event in &mut log {
+            if let EventKind::ReviewRequested { head, .. } = &mut event.kind {
+                *head = Some("A-commit".to_string());
+            }
+        }
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("A");
+        assert!(gate::checks_card_names_head(
+            task,
+            &gate::checks_stuck_ask("A-commit", 1)
+        ));
+        assert!(!gate::checks_card_names_head(
+            task,
+            &gate::checks_stuck_ask("A-other", 1)
+        ));
+    }
+
+    #[test]
     fn keep_waiting_on_no_checks_waits_the_long_bound() {
         let cfg = config(MergePolicy::Checks, 4);
         let state = folded(&stuck_card_log(1, Some("keep waiting")));
