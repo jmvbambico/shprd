@@ -958,6 +958,20 @@ fn check_with(
             }
             check_review_repinned(state, task, *attempt, provenance)
         }
+        EventKind::ReviewCarriedOver {
+            task,
+            attempt,
+            decision_seq,
+            ..
+        } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required && !matches!(actor, Actor::Engine) {
+                return Err(RuleError::NotEngine {
+                    actor: actor.clone(),
+                });
+            }
+            check_review_carried_over(state, task, *attempt, *decision_seq)
+        }
         EventKind::Integrated { task, .. } => check_integrated(state, task, provenance),
         EventKind::TaskStatus {
             task,
@@ -2116,6 +2130,107 @@ fn check_review_repinned(
     Ok(())
 }
 
+/// Rules for carrying a person's decision to a redo: the redo is the newest
+/// attempt, handed in green with no review requested, and the decision named is
+/// the one [`carried_decision`] finds.
+fn check_review_carried_over(
+    state: &RunState,
+    task: &str,
+    attempt: u32,
+    decision_seq: u64,
+) -> Result<(), RuleError> {
+    let found = task_in(state, task)?;
+    expect_current_attempt(task, found, attempt)?;
+    if found.status != TaskStatus::Reported {
+        return Err(RuleError::WrongStatus {
+            task: task.to_string(),
+            expected: "Reported",
+            found: found.status,
+        });
+    }
+    let current = found.latest_attempt().ok_or_else(|| RuleError::NoAttempt {
+        task: task.to_string(),
+    })?;
+    let green = current.report.as_ref().is_some_and(|report| {
+        report.status == ReportStatus::Completed
+            && !report.checks.is_empty()
+            && report.checks.iter().all(|check| check.exit_code == Some(0))
+    });
+    if !green || !current.reviews.is_empty() {
+        return Err(RuleError::NotPassed {
+            task: task.to_string(),
+            found: found.status,
+        });
+    }
+    match carried_decision(found) {
+        Some(decision) if decision.seq == decision_seq => Ok(()),
+        _ => Err(RuleError::NotPassed {
+            task: task.to_string(),
+            found: found.status,
+        }),
+    }
+}
+
+/// A person's decision on an earlier attempt that a redo of it may inherit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedDecision {
+    /// The `seq` of the person's original answer.
+    pub seq: u64,
+    /// The head the person decided on.
+    pub head: String,
+}
+
+/// The decision of a person the newest attempt of `task` may inherit, if it
+/// is a redo made only because the attempt before it clashed.
+///
+/// The attempt before ended on a landing clash, and before that a person took
+/// its failure as it is (an `integrate_after_failed_gate` override on a gate
+/// that is not the clash). A redo of a redo keeps the same decision, so a second
+/// clash does not lose it. The head is the one the person decided on.
+pub fn carried_decision(task: &Task) -> Option<CarriedDecision> {
+    let [.., prev, current] = task.attempts.as_slice() else {
+        return None;
+    };
+    if current.n <= prev.n || !task.carried_over.iter().all(|c| c.attempt != current.n) {
+        return None;
+    }
+    let clashed = prev
+        .gates
+        .iter()
+        .rfind(|gate| !gate.passed)
+        .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE);
+    if !clashed {
+        return None;
+    }
+    if let Some(carried) = task.carried_over.iter().rfind(|c| c.attempt == prev.n) {
+        return Some(CarriedDecision {
+            seq: carried.decision_seq,
+            head: carried.head.clone(),
+        });
+    }
+    let record = prev
+        .gates
+        .iter()
+        .filter(|gate| !gate.passed && gate.gate != LANDING_CONFLICT_GATE)
+        .find_map(|gate| {
+            task.overrides
+                .iter()
+                .find(|record| override_answers(record, prev.n, gate))
+        })?;
+    let hand_in = prev
+        .report
+        .as_ref()
+        .and_then(|report| report.commit.clone());
+    let head = match prev.reviews.last() {
+        Some(request) => request.head.clone().or(hand_in),
+        None => hand_in,
+    }?;
+    Some(CarriedDecision {
+        seq: record.seq,
+        head,
+    })
+}
+
 /// Whether a person accepted the newest failure of `task`.
 ///
 /// It is an `integrate_after_failed_gate` override recorded after the gate that
@@ -2272,6 +2387,11 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
     if accepted {
         return Ok(());
     }
+    // A person's decision on the attempt this one redid stands for it: the redo
+    // changed nothing of its own beyond resolving the clash.
+    if task.carried_over.iter().any(|c| c.attempt == attempt.n) {
+        return Ok(());
+    }
     let request = attempt
         .reviews
         .last()
@@ -2316,6 +2436,9 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
 /// the commit the hand-in named, since its checks are what passed it.
 pub fn reviewed_head(task: &Task) -> Option<&str> {
     let attempt = task.latest_attempt()?;
+    if let Some(carried) = task.carried_over.iter().rfind(|c| c.attempt == attempt.n) {
+        return Some(carried.head.as_str());
+    }
     match attempt.reviews.last() {
         Some(request) => request.head.as_deref(),
         None => attempt

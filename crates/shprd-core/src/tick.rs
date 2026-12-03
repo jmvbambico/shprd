@@ -3351,6 +3351,137 @@ mod tests {
         assert!(!body.contains("take it as it is"), "{body}");
     }
 
+    /// The task taken as it is on attempt 1, whose landing then clashed, and
+    /// redone as attempt 2 that has handed in.
+    fn taken_as_is_then_clashed_and_redone(id: &str) -> Vec<Event> {
+        let mut log = review_failed_log(id);
+        log.push(Event {
+            seq: 7,
+            at_ms: 7_000,
+            actor: Actor::Human,
+            kind: EventKind::Override {
+                task: id.to_string(),
+                rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: String::from("take it as it is"),
+                attempt: None,
+                gate: None,
+            },
+        });
+        log.push(landing_failed(
+            8,
+            id,
+            1,
+            crate::rules::LANDING_CONFLICT_GATE,
+        ));
+        log.push(spawned(9, id, 2));
+        log.push(reported(10, id, 2));
+        log
+    }
+
+    #[test]
+    fn a_redo_of_a_taken_as_is_clash_inherits_the_decision_and_lands_without_a_card() {
+        let mut log = taken_as_is_then_clashed_and_redone("A");
+        let state = folded(&log);
+        let decision = crate::rules::carried_decision(&state.tasks["A"])
+            .unwrap_or_else(|| panic!("the redo may inherit the person's answer"));
+        assert_eq!(decision.seq, 7);
+        assert_eq!(decision.head, "A-commit");
+        // Without the carry-over the redo is reviewed from scratch.
+        let steps = plan_with(
+            &state,
+            &Facts::default(),
+            &config(MergePolicy::Checks, 4),
+            true,
+        );
+        assert_eq!(
+            steps,
+            vec![Step::Review {
+                task: String::from("A")
+            }]
+        );
+        // The engine records the carry-over, citing the answer.
+        log.push(ev(
+            11,
+            EventKind::ReviewCarriedOver {
+                task: String::from("A"),
+                attempt: 2,
+                decision_seq: 7,
+                accepted_head: String::from("A-commit"),
+                head: String::from("A-redo"),
+            },
+        ));
+        let state = folded(&log);
+        let task = &state.tasks["A"];
+        assert_eq!(task.status, TaskStatus::Passed);
+        assert_eq!(task.carried_over.len(), 1);
+        assert_eq!(task.carried_over[0].decision_seq, 7);
+        crate::rules::may_land(task, "A-redo")
+            .unwrap_or_else(|err| panic!("the decision carried over: {err}"));
+        assert!(crate::rules::may_land(task, "elsewhere").is_err());
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts::default();
+        facts.prs.insert("A".to_string(), PrFacts::default());
+        let steps = plan_with(&state, &facts, &cfg, true);
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: String::from("A"),
+                policy: MergePolicy::Checks,
+            }],
+            "no review, no card: it lands once checks pass"
+        );
+    }
+
+    #[test]
+    fn a_redo_after_an_ordinary_review_failure_inherits_nothing() {
+        // Attempt 1 was not taken as it is: the review failed and the task went back.
+        let mut log = review_failed_log("A");
+        log.push(spawned(7, "A", 2));
+        log.push(reported(8, "A", 2));
+        let state = folded(&log);
+        assert_eq!(crate::rules::carried_decision(&state.tasks["A"]), None);
+        // A clash with no decision before it inherits nothing either.
+        let mut log = ready_log("A");
+        log.push(landing_failed(
+            7,
+            "A",
+            1,
+            crate::rules::LANDING_CONFLICT_GATE,
+        ));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        let state = folded(&log);
+        assert_eq!(crate::rules::carried_decision(&state.tasks["A"]), None);
+    }
+
+    #[test]
+    fn a_carried_decision_survives_a_second_clash() {
+        let mut log = taken_as_is_then_clashed_and_redone("A");
+        log.push(ev(
+            11,
+            EventKind::ReviewCarriedOver {
+                task: String::from("A"),
+                attempt: 2,
+                decision_seq: 7,
+                accepted_head: String::from("A-commit"),
+                head: String::from("A-redo"),
+            },
+        ));
+        log.push(landing_failed(
+            12,
+            "A",
+            2,
+            crate::rules::LANDING_CONFLICT_GATE,
+        ));
+        log.push(spawned(13, "A", 3));
+        log.push(reported(14, "A", 3));
+        let state = folded(&log);
+        let decision = crate::rules::carried_decision(&state.tasks["A"])
+            .unwrap_or_else(|| panic!("the person's answer outlives a second clash"));
+        assert_eq!(decision.seq, 7);
+        assert_eq!(decision.head, "A-redo");
+    }
+
     #[test]
     fn a_clash_is_redone_even_while_the_finished_worker_is_still_listed_live() {
         // The live bug: a hand-in clashed before its review, and the worker that

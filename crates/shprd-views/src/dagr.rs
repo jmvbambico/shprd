@@ -527,6 +527,7 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::ReviewRequested { .. } => "review_requested",
         EventKind::ReviewRepinned { .. } => "review_repinned",
         EventKind::ReviewSkipped { .. } => "review_skipped",
+        EventKind::ReviewCarriedOver { .. } => "review_carried_over",
         EventKind::Dry { .. } => "dry",
         EventKind::Available { .. } => "available",
         EventKind::HandedOff { .. } => "handed_off",
