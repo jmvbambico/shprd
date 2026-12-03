@@ -658,9 +658,13 @@ async fn a_removed_space_stays_removed_after_a_restart_until_it_is_added_again()
         registry.list().is_empty(),
         "a layout does not bring it back"
     );
-    // Adding it by hand (+ / New space) does.
+    // Adding it by hand (+ / New space, which says `restore`) does.
     let (status, _) = fx
-        .call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .call(
+            "POST",
+            "/api/repos",
+            Some(json!({"folder": shop, "restore": true})),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(registry.list().len(), 1);
@@ -699,4 +703,84 @@ async fn one_read_lists_every_repositorys_space_and_a_held_version_answers_304()
         .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert_eq!(none, Value::Null);
+}
+
+#[tokio::test]
+async fn delete_repos_refuses_a_space_with_an_unfinished_task() {
+    let fx = fixture().await;
+    let (_dir, shop) = folder("shop");
+    add_task(&shop, "T1", false);
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let (status, out) = fx
+        .call("DELETE", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert!(out.to_string().contains("T1"), "names the task: {out}");
+    assert_eq!(fx.service.registry().list().len(), 1, "still served");
+
+    let (_dir2, idle) = folder("idle");
+    fx.call("POST", "/api/repos", Some(json!({"folder": idle})))
+        .await;
+    let (status, out) = fx
+        .call("DELETE", "/api/repos", Some(json!({"folder": idle})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+}
+
+#[tokio::test]
+async fn a_sync_does_not_retire_a_busy_space() {
+    let fx = fixture().await;
+    let (_a, busy) = folder("busy");
+    let (_b, idle) = folder("idle");
+    add_task(&busy, "T1", false);
+    for path in [&busy, &idle] {
+        fx.call("POST", "/api/repos", Some(json!({"folder": path})))
+            .await;
+    }
+    let (status, _) = fx
+        .call("PUT", "/api/repos", Some(json!({"folders": []})))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let left = fx.service.registry().list();
+    assert_eq!(left.len(), 1, "only the idle space was retired");
+    assert!(left[0].root.contains("busy"));
+}
+
+#[tokio::test]
+async fn showing_a_removed_root_needs_the_restore_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let key = person_key(&fx, home.path()).await;
+    let (_dir, shop) = folder("shop");
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let (status, _) = fx
+        .call_with_header(
+            "POST",
+            "/api/repos/remove",
+            Some(json!({"folder": shop})),
+            ("x-shprd-user-key", &key),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // A pane looking at the folder again does not undo the removal.
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let registry = fx.service.registry();
+    registry.sync(&[shop.clone().into()]);
+    assert!(
+        registry.list().is_empty(),
+        "still removed after a plain show"
+    );
+    // The explicit flag restores it.
+    fx.call(
+        "POST",
+        "/api/repos",
+        Some(json!({"folder": shop, "restore": true})),
+    )
+    .await;
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(registry.list().len(), 1);
 }
