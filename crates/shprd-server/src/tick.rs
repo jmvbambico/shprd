@@ -211,11 +211,35 @@ pub struct LiveFacts {
     /// `keep waiting` answers had been given then (a new one restarts the wait).
     /// A restart of the service starts the wait again, which only delays a card.
     seen_unsettled: std::sync::Mutex<BTreeMap<String, (String, u64, usize)>>,
+    /// Where `seen_unsettled` is kept on disk, so a restart of the service does
+    /// not start the wait again; `None` keeps it in memory only.
+    clock_file: Option<std::path::PathBuf>,
     /// When each task was first seen idle, kept across passes.
     seen_idle: std::sync::Mutex<BTreeMap<String, u64>>,
     /// When the host was last read for idleness, so a long gap between two
     /// readings restarts the idle clocks (see [`IDLE_GAP_MS`]).
     last_idle_reading: std::sync::Mutex<Option<u64>>,
+}
+
+/// The wait clock as a file: one `task<TAB>commit<TAB>since_ms<TAB>kept` line each.
+fn render_clock(seen: &BTreeMap<String, (String, u64, usize)>) -> String {
+    seen.iter()
+        .map(|(task, (commit, at, kept))| format!("{task}\t{commit}\t{at}\t{kept}\n"))
+        .collect()
+}
+
+/// Reads [`render_clock`]'s file; `None` when a line is not one.
+fn parse_clock(text: &str) -> Option<BTreeMap<String, (String, u64, usize)>> {
+    text.lines()
+        .map(|line| {
+            let mut parts = line.split('\t');
+            let task = parts.next()?.to_string();
+            let commit = parts.next()?.to_string();
+            let at = parts.next()?.parse().ok()?;
+            let kept = parts.next()?.parse().ok()?;
+            Some((task, (commit, at, kept)))
+        })
+        .collect()
 }
 
 /// The longest gap between two host readings that still counts as watching an
@@ -235,6 +259,7 @@ impl LiveFacts {
             checked: None,
             reading: None,
             seen_unsettled: std::sync::Mutex::new(BTreeMap::new()),
+            clock_file: None,
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
             last_idle_reading: std::sync::Mutex::new(None),
         }
@@ -279,6 +304,13 @@ impl LiveFacts {
             seen.remove(&task.id);
             None
         };
+        if let Some(path) = &self.clock_file {
+            let text = render_clock(&seen);
+            if std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()) {
+                // A clock that cannot be written only delays a card after a restart.
+                let _ = std::fs::write(path, text);
+            }
+        }
         PrFacts {
             open,
             merged: status.merged,
@@ -299,6 +331,18 @@ impl LiveFacts {
     /// The same facts with a live reading that can say "could not ask".
     pub fn with_checked(mut self, checked: CheckedLiveFn) -> Self {
         self.checked = Some(checked);
+        self
+    }
+
+    /// The same facts with the checks wait clock kept in `path`: it is read now
+    /// and written whenever it changes, so a restart keeps the wait.
+    pub fn with_clock_file(mut self, path: std::path::PathBuf) -> Self {
+        let loaded = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| parse_clock(&text))
+            .unwrap_or_default();
+        self.seen_unsettled = std::sync::Mutex::new(loaded);
+        self.clock_file = Some(path);
         self
     }
 
@@ -2592,6 +2636,7 @@ impl Worker {
             Step::NeedsYou { task, body } => self.needs_you(task, body),
             Step::DepDropped { task, dep, body } => self.dep_dropped_card(step, task, dep, body),
             Step::ChecksStuck { task, ask, body } => self.checks_stuck_card(step, task, ask, body),
+            Step::ChecksStuckClose { task, ask } => self.checks_stuck_close(step, task, ask),
             Step::SendBack { task, attempt } => self.send_back(state, task, *attempt),
             Step::Escalate {
                 task,
@@ -2846,6 +2891,21 @@ impl Worker {
             self.notify(Some(seq));
         }
         Ok(StepReport::done(step, body.to_string(), seq))
+    }
+
+    /// Closes a stuck-checks card that says "no checks" now that checks exist.
+    fn checks_stuck_close(&self, step: &Step, task: &str, ask: &str) -> Result<StepReport, String> {
+        let seq = self.commit(EventKind::AskAnswered {
+            task: task.to_string(),
+            ask: ask.to_string(),
+            answer: shprd_core::state::CLOSED_CHECKS_STARTED.to_string(),
+        })?;
+        self.notify(Some(seq));
+        Ok(StepReport::done(
+            step,
+            format!("{task}: closed the card {ask}, its checks started"),
+            Some(seq),
+        ))
     }
 
     /// Writes the answerable card for a review that spent its rounds.
@@ -5089,5 +5149,14 @@ mod forge_calls_tests {
         );
         assert_eq!(before, 45);
         assert_eq!(after, 5);
+    }
+
+    #[test]
+    fn the_checks_wait_clock_round_trips_through_its_file() {
+        let mut seen = BTreeMap::new();
+        seen.insert("A".to_string(), ("abc123".to_string(), 1_234_u64, 2_usize));
+        seen.insert("B".to_string(), ("def456".to_string(), 99, 0));
+        assert_eq!(parse_clock(&render_clock(&seen)), Some(seen));
+        assert_eq!(parse_clock("garbage"), None);
     }
 }

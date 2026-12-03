@@ -311,6 +311,33 @@ pub fn checks_land_anyway(state: &RunState, task: &Task) -> bool {
         })
 }
 
+/// Whether the stuck-checks card `ask` names the commit `task` is reviewed at
+/// (a task with no reviewed commit reads every card as current).
+pub fn checks_card_names_head(task: &Task, ask: &str) -> bool {
+    let Some(rest) = ask.strip_prefix(CHECKS_STUCK_ASK_PREFIX) else {
+        return false;
+    };
+    crate::rules::reviewed_head(task).is_none_or(|head| {
+        let named = rest.split('-').next().unwrap_or(rest);
+        !named.is_empty() && head.starts_with(named)
+    })
+}
+
+/// The words of a stuck-checks card raised because no checks were reported;
+/// a card that says them is stale once checks exist.
+pub const NO_CHECKS_PHRASE: &str = "has no checks";
+
+/// The open stuck-checks card of `task` about "no checks", if any.
+pub fn open_no_checks_card<'a>(state: &'a RunState, task: &str) -> Option<&'a str> {
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task && ask.answer.is_none())
+        .filter(|ask| ask.id.starts_with(CHECKS_STUCK_ASK_PREFIX))
+        .find(|ask| ask.text.contains(NO_CHECKS_PHRASE))
+        .map(|ask| ask.id.as_str())
+}
+
 /// The choice that spends one more review round.
 pub const RETRY_CHOICE: &str = ROUNDS_SPENT_OPTIONS[0];
 
@@ -618,7 +645,12 @@ pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<Eve
     }
     // A stuck-checks card: `drop it` drops the task; `land anyway` and
     // `keep waiting` are read by the planner and the land step from the answer.
+    // A card that names a head the task is no longer reviewed at is about work
+    // that is being redone: its `drop it` drops nothing.
     if ask.starts_with(CHECKS_STUCK_ASK_PREFIX) {
+        if !checks_card_names_head(task, ask) {
+            return None;
+        }
         return answer
             .trim()
             .to_ascii_lowercase()

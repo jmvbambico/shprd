@@ -287,6 +287,13 @@ pub enum Step {
         /// What the card says.
         body: String,
     },
+    /// Close a stuck-checks card that says "no checks" once checks exist.
+    ChecksStuckClose {
+        /// The task whose card is stale.
+        task: String,
+        /// The id of the card to close.
+        ask: String,
+    },
     /// Ask a person about a pull request whose checks never settle.
     ///
     /// Raised once checks have been unfinished for [`gate::CHECKS_WAIT_MS`], or
@@ -343,6 +350,7 @@ impl Step {
             | Self::NeedsYou { task, .. }
             | Self::DepDropped { task, .. }
             | Self::ChecksStuck { task, .. }
+            | Self::ChecksStuckClose { task, .. }
             | Self::SendBack { task, .. }
             | Self::Escalate { task, .. } => task,
         }
@@ -360,6 +368,7 @@ impl Step {
             Self::NeedsYou { .. } => "needs_you",
             Self::DepDropped { .. } => "dep_dropped",
             Self::ChecksStuck { .. } => "checks_stuck",
+            Self::ChecksStuckClose { .. } => "checks_stuck_close",
             Self::SendBack { .. } => "send_back",
             Self::Escalate { .. } => "escalate",
         }
@@ -638,6 +647,15 @@ fn step_for(
                 // it, and the landing waits on the new commit's own checks.
                 Some(pr) if pr.open && pull_request_behind_tip(facts, task, pr) => Some(land),
                 Some(pr) if pr.open && pr.checks.is_none() => {
+                    // Checks exist now: a card that says there are none is stale.
+                    if !pr.checks_none_reported
+                        && let Some(ask) = gate::open_no_checks_card(state, &task.id)
+                    {
+                        return Some(Step::ChecksStuckClose {
+                            task: task.id.clone(),
+                            ask: ask.to_string(),
+                        });
+                    }
                     // A person who said `land anyway` released the wait.
                     if gate::checks_land_anyway(state, task) {
                         Some(land)
@@ -1063,11 +1081,17 @@ fn pull_request_behind_tip(facts: &Facts, task: &Task, pr: &PrFacts) -> bool {
 }
 
 /// Whether the wait for `pr`'s checks has outlasted its bound at this pass.
-fn checks_overdue(facts: &Facts, pr: &PrFacts) -> bool {
+///
+/// "No checks" gets the short grace only before a person has said `keep
+/// waiting` at this commit: after that, the long bound applies, so the card does
+/// not return every five minutes.
+fn checks_overdue(state: &RunState, facts: &Facts, task: &Task, pr: &PrFacts) -> bool {
     let Some(since) = pr.checks_since_ms else {
         return false;
     };
-    let bound = if pr.checks_none_reported {
+    let head = landing_head(facts, task).or(pr.head.as_deref());
+    let kept = head.is_some_and(|head| gate::checks_kept_waiting(state, &task.id, head) > 0);
+    let bound = if pr.checks_none_reported && !kept {
         gate::NO_CHECKS_GRACE_MS
     } else {
         gate::CHECKS_WAIT_MS
@@ -1079,7 +1103,7 @@ fn checks_overdue(facts: &Facts, pr: &PrFacts) -> bool {
 /// long, once: none while one is open, and a later one only after a `keep
 /// waiting` answer and another bound (the service re-arms `checks_since_ms`).
 fn checks_stuck_step(state: &RunState, facts: &Facts, task: &Task, pr: &PrFacts) -> Option<Step> {
-    if !checks_overdue(facts, pr) {
+    if !checks_overdue(state, facts, task, pr) {
         return None;
     }
     // Named after the commit the task would land, which is the one `land
@@ -1125,7 +1149,7 @@ pub fn land_wait_reason(
     let mut line = format!("Waiting: {}", checks_why(pr));
     if gate::checks_card_open(state, &task.id, head) {
         line.push_str("; a card asks what to do");
-    } else if !checks_overdue(facts, pr) {
+    } else if !checks_overdue(state, facts, task, pr) {
         line.push_str("; a card follows if they do not settle");
     }
     Some(line)
@@ -4114,5 +4138,67 @@ mod tests {
             matches!(steps.as_slice(), [Step::NeedsYou { body, .. }] if *body != needs_you_body_unreadable("A")),
             "{steps:?}"
         );
+    }
+
+    // -- MC4 / MS18 / NC5: the stuck-checks card's edges --
+
+    #[test]
+    fn a_drop_on_a_card_naming_a_gone_head_drops_nothing() {
+        let state = folded(&stuck_card_log_at("0ldhead00000", 1, None));
+        let task = state.tasks.get("A").expect("A");
+        let ask = gate::checks_stuck_ask("0ldhead00000", 1);
+        assert!(gate::rounds_spent_followup(task, &ask, "drop it").is_none());
+    }
+
+    #[test]
+    fn keep_waiting_on_no_checks_waits_the_long_bound() {
+        let cfg = config(MergePolicy::Checks, 4);
+        let state = folded(&stuck_card_log(1, Some("keep waiting")));
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        // Past the short grace, inside the long bound: no second card.
+        let since = 100_000_000 - gate::NO_CHECKS_GRACE_MS - 1;
+        facts
+            .prs
+            .insert("A".to_string(), open_pr(Some(since), true));
+        assert!(plan_for(&state, &facts, &cfg).is_empty());
+        let since = 100_000_000 - gate::CHECKS_WAIT_MS;
+        facts
+            .prs
+            .insert("A".to_string(), open_pr(Some(since), true));
+        assert!(matches!(
+            plan_for(&state, &facts, &cfg).as_slice(),
+            [Step::ChecksStuck { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_no_checks_card_closes_when_checks_start() {
+        let mut log = stuck_card_log(1, None);
+        // Say what the card says: no checks.
+        for event in &mut log {
+            if let EventKind::AskRaised { text, .. } = &mut event.kind {
+                *text = gate::checks_stuck_body("A", &checks_why(&open_pr(Some(0), true)));
+            }
+        }
+        let state = folded(&log);
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        // Checks are running now: the card about "no checks" is stale.
+        facts
+            .prs
+            .insert("A".to_string(), open_pr(Some(99_000_000), false));
+        assert!(matches!(
+            plan_for(&state, &facts, &cfg).as_slice(),
+            [Step::ChecksStuckClose { ask, .. }] if *ask == gate::checks_stuck_ask("A-commit", 1)
+        ));
+        // Still none: the card stands.
+        facts.prs.insert("A".to_string(), open_pr(Some(0), true));
+        assert!(plan_for(&state, &facts, &cfg).is_empty());
     }
 }
