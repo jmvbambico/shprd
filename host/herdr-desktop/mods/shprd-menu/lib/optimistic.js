@@ -259,7 +259,41 @@ export function begin({ kind, tasks, board, folder, extra = {}, now = Date.now()
     made = admit(ops, { kind, ids, key, board, extra, now });
     return made === null ? null : [...ops.filter((op) => alive(op, now) && !supersedesOp(op, kind, key, ids)), made];
   }, put, get);
+  // Remembered so the next beat can put it back if another runtime's write overwrote it: the
+  // shared list is last-writer-wins across runtimes, not a compare-and-set (ND6).
+  if (made !== null) OWN.set(made.id, made);
   return made;
+}
+
+/** The ops this runtime pressed that are still pending, by id (see [`reassert`]). */
+const OWN = new Map();
+/** How long after a press its op is put back when it is missing from the list, ms. */
+const REASSERT_MS = 3_000;
+
+/**
+ * Puts back this runtime's own pending ops that the list lost to a concurrent writer inside
+ * [`REASSERT_MS`] of the press. Run by [`sweep`] on every pane's beat. Answers how many it put back.
+ */
+export function reassert(now = Date.now(), io = {}) {
+  const get = io.get ?? shared;
+  let count = 0;
+  for (const [id, op] of OWN) {
+    if (op.phase !== "pending" || now - (op.at ?? 0) >= REASSERT_MS) OWN.delete(id);
+  }
+  if (OWN.size === 0) return 0;
+  const have = new Set(read(get).ops.map((op) => op.id));
+  const missing = [...OWN.values()].filter((op) => !have.has(op.id));
+  if (missing.length === 0) return 0;
+  update(
+    (ops) => {
+      const lost = missing.filter((op) => !ops.some((entry) => entry.id === op.id));
+      count = lost.length;
+      return count === 0 ? null : [...ops, ...lost];
+    },
+    io.put ?? setShared,
+    get,
+  );
+  return count;
 }
 
 /** Whether a new `kind` op on `ids` ends `op` (a Review's card is where the verb was pressed). */
@@ -302,6 +336,7 @@ function admit(ops, { kind, ids, key, board, extra, now }) {
 }
 
 function change(id, edit, { get = shared, put = setShared } = {}) {
+  OWN.delete(id);
   update((ops) => (ops.some((op) => op.id === id) ? ops.map((op) => (op.id === id ? edit(op) : op)) : null), put, get);
 }
 
@@ -317,6 +352,7 @@ export function fail(id, text, now = Date.now(), io = {}) {
 
 /** Ends an op with no outcome to show (a Review whose card closed). */
 export function finish(id, io = {}) {
+  OWN.delete(id);
   update((ops) => (ops.some((op) => op.id === id) ? ops.filter((op) => op.id !== id) : null), io.put ?? setShared, io.get ?? shared);
 }
 
@@ -334,6 +370,7 @@ function staleAfter(op) {
  */
 export function sweep(now = Date.now(), io = {}) {
   const get = io.get ?? shared;
+  reassert(now, io);
   const stale = (op) => op.phase === "pending" && op.kind !== "review" && now - (op.at ?? 0) >= staleAfter(op) && alive(op, now);
   if (!read(get).ops.some(stale)) return 0;
   let count = 0;

@@ -351,3 +351,24 @@ test("a read-back naming another writer whose list holds this op does not drop t
   assert.ok(op, "begin answers the op, so the press is sent");
   assert.equal(store.ops.filter((entry) => entry.id === op.id).length, 1);
 });
+
+test("ND6 scenario 2: an op another runtime's write overwrote is put back on the next beat", () => {
+  const raw = board();
+  let store = null;
+  const get = () => store;
+  const put = (_key, value) => {
+    store = value;
+  };
+  const now = Date.now();
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER, now, get, put });
+  assert.ok(op);
+  // A second runtime that read the same version wrote last: our op is gone.
+  store = { v: store.v + 1, by: "the other runtime", ops: [] };
+  assert.equal(store.ops.some((entry) => entry.id === op.id), false);
+  opt.sweep(now + 1000, { get, put });
+  assert.equal(store.ops.filter((entry) => entry.id === op.id).length, 1, "the beat put it back");
+  // An op that finished is not put back, and an old loss is left alone.
+  opt.finish(op.id, { get, put });
+  opt.sweep(now + 1500, { get, put });
+  assert.equal(store.ops.some((entry) => entry.id === op.id), false);
+});
