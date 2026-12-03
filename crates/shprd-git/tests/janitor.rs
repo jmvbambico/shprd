@@ -981,7 +981,8 @@ fn an_archived_branch_is_deleted_once_its_worktree_is_gone() {
             .any(|a| matches!(a, Action::DeleteBranch { .. } | Action::ArchiveRef { .. })),
         "a live worktree still holds the branch: {held:?}"
     );
-    // The worktree is gone: only the deletion is planned, no second archive.
+    // The worktree is gone: the branch is archived again, then deleted, so a
+    // commit made after the first archive is not lost with it.
     let gone = push_resource(
         &archived,
         ResourceAction::Removed,
@@ -995,10 +996,65 @@ fn an_archived_branch_is_deleted_once_its_worktree_is_gone() {
             .any(|a| matches!(a, Action::DeleteBranch { branch, .. } if branch == "shprd/r1/T1")),
         "{actions:?}"
     );
+    let archive_at = actions
+        .iter()
+        .position(|a| matches!(a, Action::ArchiveRef { branch, .. } if branch == "shprd/r1/T1"));
+    let delete_at = actions
+        .iter()
+        .position(|a| matches!(a, Action::DeleteBranch { .. }));
     assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a, Action::ArchiveRef { .. })),
-        "{actions:?}"
+        archive_at.is_some() && archive_at < delete_at,
+        "archive first: {actions:?}"
     );
+}
+
+#[test]
+fn a_commit_made_after_the_first_archive_survives_the_branch_deletion() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let wt = repo.path.join("wt-gone");
+    let branch = "shprd/r1/T1";
+    repo.git(&["branch", branch, "main"]);
+    let events = integrated_run("r1", "T1", branch, &wt, 1_000);
+    // The first archive happened, then the worktree was removed.
+    let Ok(first) = archive::archive_attempt(
+        &repo.path,
+        branch,
+        &archive::archive_ref_for_attempt("r1", "T1", 1),
+    ) else {
+        panic!("the first archive must succeed");
+    };
+    let mut state_events = push_resource(
+        &events,
+        ResourceAction::Archived,
+        ResourceKind::Branch,
+        branch,
+    );
+    state_events = push_resource(
+        &state_events,
+        ResourceAction::Removed,
+        ResourceKind::Worktree,
+        &wt.display().to_string(),
+    );
+    // The rescue: a commit on the branch after the archive.
+    repo.git(&["checkout", "-q", branch]);
+    repo.git(&["commit", "-q", "--allow-empty", "-m", "rescued work"]);
+    repo.git(&["checkout", "-q", "main"]);
+    let tip = repo.git(&["rev-parse", branch]).trim().to_string();
+    assert_ne!(tip, first.sha);
+    let actions = janitor::plan(&fold(&state_events), &state_events, &layout, 2_000, DAYS);
+    let outcomes = janitor::execute(&repo.path, &layout, &actions);
+    assert!(outcomes.iter().all(|o| o.result.is_ok()), "{outcomes:?}");
+    assert!(repo.git(&["branch", "--list", branch]).trim().is_empty());
+    let kept = repo.git(&["rev-parse", &first.ref_name]).trim().to_string();
+    assert_eq!(kept, tip, "the archive ref holds the rescued commit");
+    // The events the outcomes record are all accepted by the rules.
+    let mut all = state_events.clone();
+    for outcome in &outcomes {
+        for kind in outcome.result.iter().flatten() {
+            let seq = all.len() as u64 + 1;
+            all.push(event(seq, 2_000, kind.clone()));
+        }
+    }
+    let _ = fold(&all);
 }
