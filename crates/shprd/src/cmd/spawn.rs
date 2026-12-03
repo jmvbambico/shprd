@@ -9389,6 +9389,7 @@ off = ["--no-fast"]
             status: TaskStatus::Queued,
             attempts: Vec::new(),
             overrides: Vec::new(),
+            carried_over: Vec::new(),
             dropped_reason: None,
             pr: None,
             approved_head: None,

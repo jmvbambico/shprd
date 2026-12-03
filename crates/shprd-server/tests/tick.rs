@@ -4519,3 +4519,210 @@ fn a_pass_publishes_when_an_ask_expires_and_runs_the_sweep() {
     assert_ne!(stamp(), before, "an expired ask must publish a change");
     assert_eq!(*swept.lock().expect("lock"), 3, "the sweep runs every pass");
 }
+
+/// A task A the person took as it is (attempt 1, head returned first), whose
+/// landing then clashed with later work on `shared.txt` and was redone as
+/// attempt 2 by merging the latest base and resolving the clash. With
+/// `extra`, the redo also reworks a file of its own.
+///
+/// Returns the fixture, the accepted head and the redo head.
+fn taken_as_is_then_redone(extra: bool) -> (Fixture, String, String) {
+    let fixture = Fixture::plain(vec![started()]);
+    let repo = &fixture.repo;
+    git_in(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("shared.txt"), "base\n").expect("seed");
+    std::fs::write(repo.join("own.txt"), "base\n").expect("seed");
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "seed"]);
+    git_in(repo, &["branch", "integration/m8", "main"]);
+    let tree = fixture.home.join("wt-A");
+    git_in(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "shprd/r1/A",
+            &tree.display().to_string(),
+            "main",
+        ],
+    );
+    std::fs::write(tree.join("shared.txt"), "mine\n").expect("work");
+    std::fs::write(tree.join("own.txt"), "own work\n").expect("work");
+    git_in(&tree, &["add", "."]);
+    git_in(&tree, &["commit", "-m", "work of A"]);
+    let accepted = git_in(&tree, &["rev-parse", "HEAD"]);
+    // Work that landed after A was cut, on the same line.
+    std::fs::write(repo.join("shared.txt"), "theirs\n").expect("landed");
+    git_in(repo, &["commit", "-am", "main moves"]);
+    git_in(repo, &["branch", "-f", "integration/m8", "main"]);
+    for (actor, kind) in [
+        (Actor::Engine, added(2, "A").kind),
+        (
+            Actor::Engine,
+            EventKind::Spawned {
+                task: String::from("A"),
+                attempt: 1,
+                agent: String::from("claude"),
+                model: None,
+                worktree: tree.display().to_string(),
+                branch: String::from("shprd/r1/A"),
+            },
+        ),
+        (Actor::Engine, handed_in_attempt(4, 1).remove(1).kind),
+        (
+            Actor::Engine,
+            EventKind::ReviewRequested {
+                task: String::from("A"),
+                attempt: 1,
+                reviewer: String::from("codex"),
+                degraded: false,
+                note: None,
+                head: Some(accepted.clone()),
+            },
+        ),
+        (Actor::Engine, review_failed(6, "A", 1, 5).kind),
+        (
+            Actor::Human,
+            EventKind::Override {
+                task: String::from("A"),
+                rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: String::from("take it as it is"),
+                attempt: None,
+                gate: None,
+            },
+        ),
+        (
+            Actor::Engine,
+            EventKind::GateFailed {
+                task: String::from("A"),
+                attempt: 1,
+                gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
+                findings: vec![shprd_core::event::Finding {
+                    severity: shprd_core::event::Severity::Major,
+                    title: String::from("clashed with work that landed after it"),
+                    location: None,
+                    detail: String::new(),
+                }],
+                source: None,
+            },
+        ),
+    ] {
+        append(&fixture, actor, kind);
+    }
+    // The redo: merge the latest base and resolve the clash.
+    let _ = std::process::Command::new("git")
+        .args(["merge", "--no-edit", "main"])
+        .current_dir(&tree)
+        .output();
+    std::fs::write(tree.join("shared.txt"), "mine and theirs\n").expect("resolve");
+    git_in(&tree, &["add", "."]);
+    git_in(&tree, &["commit", "--no-edit"]);
+    if extra {
+        std::fs::write(tree.join("own.txt"), "own work, reworked\n").expect("extra");
+        git_in(&tree, &["commit", "-am", "also reworked"]);
+    }
+    let redo = git_in(&tree, &["rev-parse", "HEAD"]);
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::Spawned {
+            task: String::from("A"),
+            attempt: 2,
+            agent: String::from("claude"),
+            model: None,
+            worktree: tree.display().to_string(),
+            branch: String::from("shprd/r1/A"),
+        },
+    );
+    let reported = handed_in_attempt(10, 2).remove(1);
+    append(&fixture, reported.actor, reported.kind);
+    fixture
+        .settings("version = 1\n\n[roles.reviewer]\nagent = \"codex\"\nmodel = \"gpt-5-codex\"\n");
+    (fixture, accepted, redo)
+}
+
+fn reviewer_calls() -> (shprd_server::Reviewer, Arc<Mutex<Vec<String>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let review: shprd_server::Reviewer = Arc::new(move |_repo: &Path, task: &str| {
+        recorded
+            .lock()
+            .map_err(|_| String::from("the call log is poisoned"))?
+            .push(task.to_string());
+        Ok(format!("started a reviewer on {task}"))
+    });
+    (review, calls)
+}
+
+#[test]
+fn a_taken_as_is_redo_that_only_resolved_a_clash_keeps_the_persons_decision() {
+    let (fixture, accepted, redo) = taken_as_is_then_redone(false);
+    let (review, calls) = reviewer_calls();
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.review = Some(review);
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    assert!(
+        calls.lock().expect("calls").is_empty(),
+        "no reviewer runs on a redo that changed nothing of its own"
+    );
+    let events = fixture.events();
+    let carried = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ReviewCarriedOver {
+                attempt,
+                decision_seq,
+                accepted_head,
+                head,
+                ..
+            } => Some((
+                event.actor.clone(),
+                *attempt,
+                *decision_seq,
+                accepted_head.clone(),
+                head.clone(),
+            )),
+            _ => None,
+        })
+        .expect("the carry-over is on the log");
+    assert_eq!(carried, (Actor::Engine, 2, 7, accepted, redo.clone()));
+    let state = fixture.state();
+    assert!(
+        state.escalations.is_empty(),
+        "no new card: {:?}",
+        state.escalations
+    );
+    let task = &state.tasks["A"];
+    assert_eq!(task.status, shprd_core::state::TaskStatus::Passed);
+    shprd_core::rules::may_land(task, &redo).expect("it may land at the redo head");
+}
+
+#[test]
+fn a_taken_as_is_redo_that_also_changed_other_code_is_reviewed() {
+    let (fixture, _, _) = taken_as_is_then_redone(true);
+    let (review, calls) = reviewer_calls();
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.review = Some(review);
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    assert_eq!(*calls.lock().expect("calls"), vec![String::from("A")]);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewCarriedOver { .. })),
+        "the decision does not cover the extra change"
+    );
+}
