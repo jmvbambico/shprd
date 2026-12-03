@@ -631,6 +631,12 @@ fn step_for(
                 // A conflicting pull request has no checks because of the
                 // conflict: land it, and the landing records the clash.
                 Some(pr) if pr.open && pr.conflicting => Some(land),
+                // The pull request is not at the commit the landing would push
+                // (a reopened and re-reviewed task, a push that never
+                // happened): whatever verdict its checks have is about work
+                // that will not land, and only a landing pushes the tip. Land
+                // it, and the landing waits on the new commit's own checks.
+                Some(pr) if pr.open && pull_request_behind_tip(facts, task, pr) => Some(land),
                 Some(pr) if pr.open && pr.checks.is_none() => {
                     // A person who said `land anyway` released the wait.
                     if gate::checks_land_anyway(state, task) {
@@ -1029,6 +1035,33 @@ fn checks_why(pr: &PrFacts) -> String {
     }
 }
 
+/// The commit a landing of `task` would push: the branch tip this pass read,
+/// or the commit its review saw when no tip was read.
+///
+/// It is the commit an approval and a review are judged at
+/// ([`rules::may_land`]), so it is also the one a stuck-checks card names.
+fn landing_head<'a>(facts: &'a Facts, task: &'a Task) -> Option<&'a str> {
+    facts.tip(&task.id).or_else(|| rules::reviewed_head(task))
+}
+
+/// Whether `pr` is at a commit that a landing of `task` would replace.
+///
+/// The forge's checks then say nothing about the work that would land: a
+/// landing is the only thing that pushes a task branch, so waiting on the old
+/// head is a wait with no end (a task re-reviewed at a new commit, whose pull
+/// request still shows the old one). `false` when either commit is unknown:
+/// nothing is concluded from a fact nobody has.
+fn pull_request_behind_tip(facts: &Facts, task: &Task, pr: &PrFacts) -> bool {
+    let (Some(head), Some(tip)) = (pr.head.as_deref(), landing_head(facts, task)) else {
+        return false;
+    };
+    let head = head.trim();
+    let tip = tip.trim();
+    // A head the forge did not name is not "another commit": it is nothing to
+    // conclude from.
+    !head.is_empty() && !tip.is_empty() && !same_commit(head, tip)
+}
+
 /// Whether the wait for `pr`'s checks has outlasted its bound at this pass.
 fn checks_overdue(facts: &Facts, pr: &PrFacts) -> bool {
     let Some(since) = pr.checks_since_ms else {
@@ -1049,7 +1082,10 @@ fn checks_stuck_step(state: &RunState, facts: &Facts, task: &Task, pr: &PrFacts)
     if !checks_overdue(facts, pr) {
         return None;
     }
-    let head = pr.head.as_deref().or_else(|| rules::reviewed_head(task))?;
+    // Named after the commit the task would land, which is the one `land
+    // anyway` is compared with ([`gate::checks_land_anyway`]): a card named
+    // after an older head of the pull request could not be answered.
+    let head = landing_head(facts, task).or(pr.head.as_deref())?;
     if gate::checks_card_open(state, &task.id, head) {
         return None;
     }
@@ -1076,10 +1112,16 @@ pub fn land_wait_reason(
         return None;
     }
     let pr = facts.pr(&task.id)?;
-    if !pr.open || pr.checks.is_some() || gate::checks_land_anyway(state, task) {
+    // A pull request behind the tip is landed, not waited on: the row says
+    // Landing, because this pass pushes the tip and judges its checks.
+    if !pr.open
+        || pr.checks.is_some()
+        || pull_request_behind_tip(facts, task, pr)
+        || gate::checks_land_anyway(state, task)
+    {
         return None;
     }
-    let head = pr.head.as_deref().or_else(|| rules::reviewed_head(task))?;
+    let head = landing_head(facts, task).or(pr.head.as_deref())?;
     let mut line = format!("Waiting: {}", checks_why(pr));
     if gate::checks_card_open(state, &task.id, head) {
         line.push_str("; a card asks what to do");
@@ -3723,7 +3765,13 @@ mod tests {
     }
 
     fn stuck_card_log(n: usize, answer: Option<&str>) -> Vec<Event> {
-        let ask = gate::checks_stuck_ask("A-commit", n);
+        stuck_card_log_at("A-commit", n, answer)
+    }
+
+    /// [`stuck_card_log`] with the card named after `head`: a card raised for
+    /// the commit the task would land.
+    fn stuck_card_log_at(head: &str, n: usize, answer: Option<&str>) -> Vec<Event> {
+        let ask = gate::checks_stuck_ask(head, n);
         let mut log = ready_log("A");
         log.push(ev(
             7,
@@ -3862,6 +3910,154 @@ mod tests {
         assert!(
             matches!(steps.as_slice(), [Step::ChecksStuck { ask, .. }] if *ask == gate::checks_stuck_ask("A-commit", 2)),
             "{steps:?}"
+        );
+    }
+
+    // -- MS6 / MC1: a pull request at an older head than the tip is landed --
+
+    #[test]
+    fn a_pull_request_behind_the_tip_is_landed_so_the_new_commit_is_pushed() {
+        // MS6 / MC1: a task re-reviewed at a new commit keeps the pull request
+        // its earlier attempt opened. The forge's checks are about a commit the
+        // landing would replace, and a landing is the only thing that pushes a
+        // task branch, so waiting on that head is a wait with no end.
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        // The tip the pass read is `A-commit`; the pull request is still at the
+        // head the attempt before it pushed, with no verdict.
+        let mut facts = Facts {
+            now_ms: 10_000_000,
+            ..tipped("A", "A-commit")
+        };
+        let mut pr = open_pr(Some(0), false);
+        pr.head = Some("0ldhead00000".to_string());
+        facts.prs.insert("A".to_string(), pr);
+        assert_eq!(
+            plan_for(&state, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }],
+            "the landing pushes the tip; nothing waits on the old head"
+        );
+        // Nor does the row say it waits on those checks.
+        assert!(land_wait_reason(&cfg, &state, &facts, state.tasks.get("A").expect("A")).is_none());
+        // A pull request at the tip itself still waits: its checks are about
+        // the commit that would land.
+        let mut same = Facts {
+            now_ms: 10_000_000,
+            ..tipped("A", "A-commit")
+        };
+        same.prs.insert("A".to_string(), open_pr(None, false));
+        assert!(plan_for(&state, &same, &cfg).is_empty(), "waits at the tip");
+    }
+
+    #[test]
+    fn the_stuck_checks_card_is_named_after_the_commit_the_landing_pushes() {
+        // MC1: a card is only raised for a pull request at the commit that
+        // would land, so its id names the tip: `land anyway`, which is compared
+        // with that commit, can release it. The wait is overdue here, and the
+        // card names the tip.
+        let cfg = config(MergePolicy::Checks, 4);
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..tipped("A", "A-commit")
+        };
+        facts.prs.insert(
+            "A".to_string(),
+            open_pr(Some(100_000_000 - gate::CHECKS_WAIT_MS), false),
+        );
+        let steps = plan_for(&state, &facts, &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::ChecksStuck { ask, .. }] if *ask == gate::checks_stuck_ask("A-commit", 1)),
+            "{steps:?}"
+        );
+        // With the pull request at another commit, that commit is not what
+        // lands, so the pass lands the tip and raises no card at all.
+        let mut behind = Facts {
+            now_ms: 100_000_000,
+            ..tipped("A", "A-commit")
+        };
+        let mut pr = open_pr(Some(100_000_000 - gate::CHECKS_WAIT_MS), false);
+        pr.head = Some("0ldhead00000".to_string());
+        behind.prs.insert("A".to_string(), pr);
+        assert!(
+            matches!(
+                plan_for(&state, &behind, &cfg).as_slice(),
+                [Step::Land { .. }]
+            ),
+            "no card for a commit that will not land"
+        );
+    }
+
+    #[test]
+    fn a_card_answering_land_anyway_releases_the_wait_only_when_it_names_the_tip() {
+        // MS6: the card is named after the commit the landing pushes, so an
+        // answer is compared with that commit. A card named after an older pull
+        // request head releases nothing, which is why naming it after the tip
+        // is what makes the button work. (The landing itself is planned for a
+        // pull request behind the tip, so the wait ends either way; the second
+        // half proves the release that the button is for.)
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 10_000_000,
+            ..tipped("A", "A-commit")
+        };
+        facts.prs.insert("A".to_string(), open_pr(Some(0), false));
+        let stale = folded(&stuck_card_log_at("0ldhead00000", 1, Some("land anyway")));
+        assert!(!gate::checks_land_anyway(
+            &stale,
+            stale.tasks.get("A").expect("A")
+        ));
+        let fresh = folded(&stuck_card_log_at("A-commit", 1, Some("land anyway")));
+        assert!(gate::checks_land_anyway(
+            &fresh,
+            fresh.tasks.get("A").expect("A")
+        ));
+        assert_eq!(
+            plan_for(&fresh, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_pull_request_behind_the_reviewed_commit_is_landed_with_no_tip_read() {
+        // A tip nobody could read is no reason to wait on a head the landing
+        // would replace: the commit the review saw is the one a landing may
+        // push, so a pull request at another head is landed too. (A tip that
+        // reads past the review is held before this arm, by `held_at_tip`.)
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 10_000_000,
+            ..Facts::default()
+        };
+        let mut pr = open_pr(Some(0), false);
+        pr.head = Some("0ldhead00000".to_string());
+        facts.prs.insert("A".to_string(), pr);
+        assert_eq!(
+            plan_for(&state, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+        // With no commit to compare against at all, nothing is concluded.
+        assert!(
+            land_wait_reason(
+                &cfg,
+                &state,
+                &Facts {
+                    now_ms: 10_000_000,
+                    ..Facts::default()
+                },
+                state.tasks.get("A").expect("A")
+            )
+            .is_none()
         );
     }
 
