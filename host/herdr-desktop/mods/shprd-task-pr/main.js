@@ -89,7 +89,9 @@ export default class TaskPr extends View {
       const changed = await readBoard(this);
       this.failure = null;
       // A 304 is the board this pane already draws: no repaint (D19).
-      if (!changed && quiet) return;
+      // An idle board's 304 still lets the branch's size be read again when it is
+      // older than CHANGES_MS: commits land with nothing in the log moving (ND24).
+      if (!changed && quiet && Date.now() - (this.changesAt ?? 0) < CHANGES_MS) return;
       await this.readChanges();
     } catch (err) {
       // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
