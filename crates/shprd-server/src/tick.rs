@@ -937,21 +937,23 @@ impl Worker {
         // so a page that refetches only on a notice drops the dead card.
         self.publish_ask_shrink(&state);
         // One reading of the host serves the whole pass. A host that could not be
-        // asked is unknown, not empty: with no word on which workers are alive
-        // the pass takes no step that depends on it, and tries again next time.
-        let Some(reading) = self.facts.reading(&state, SystemClock.now_ms()) else {
-            tracing::warn!("the pass was skipped: the host could not be asked");
-            return Ok(TickReport {
-                run: state.run.as_ref().map(|run| run.run_id.clone()),
-                interval_secs: interval,
-                ..TickReport::default()
-            });
-        };
+        // asked is unknown, not empty: the steps that read which workers are
+        // alive (a start, a send-back, a clean, the stall news) are held, and
+        // everything else (forge reads, verdicts, landings that need no
+        // liveness, the ask sweep, the release pass) goes on. The pass says so
+        // in its last-pass record, and three in a row are one card.
+        let reading = self.facts.reading(&state, SystemClock.now_ms());
+        let host_known = reading.is_some();
+        if !host_known {
+            tracing::warn!("the host could not be asked: steps that need it are skipped");
+        }
+        let reading = reading.unwrap_or_default();
         let live = reading.live.clone();
         let (tips, moved) = self.tips_and_moved(&state);
         let facts = Facts {
             prs: self.state_prs(&state, &tips),
             live: live.clone(),
+            live_unknown: !host_known,
             local: self.local,
             settled_findings: self.settled_findings(&state),
             rewritten_findings: self.rewritten_findings(&state),
@@ -986,6 +988,9 @@ impl Worker {
         let quiet = self.quiet_failures(&state);
         let landing = steps.iter().any(|step| matches!(step, Step::Land { .. }));
         self.clear_scope_waits(&state);
+        if host_known {
+            self.clear_host_cards(&state);
+        }
         self.clear_disk_cards(&state);
         let planned: BTreeSet<String> = steps.iter().map(|step| step.task().to_string()).collect();
         // A step that keeps failing the same way waits out a growing back-off
@@ -1028,11 +1033,15 @@ impl Worker {
         // Finished tasks give their worktrees back after the steps, so a task
         // this pass just landed has its windows closed now and is cleaned on the
         // next pass, once those windows are gone.
-        self.auto_clean(&facts.live, &mut report);
-        // The ladder runs after the advance steps so a task this pass just
-        // started is looked at on the next one, with its record already open.
-        for action in &ladder.actions {
-            report.steps.push(self.run_ladder(&state, action));
+        // Both read or change which workers are alive, so neither runs on a
+        // pass that could not ask the host.
+        if host_known {
+            self.auto_clean(&facts.live, &mut report);
+            // The ladder runs after the advance steps so a task this pass just
+            // started is looked at on the next one, with its record already open.
+            for action in &ladder.actions {
+                report.steps.push(self.run_ladder(&state, action));
+            }
         }
         // A review that has been out too long is a card, whatever its reviewer
         // is doing: the pass cannot see into the reviewer, only how long ago it
@@ -1052,6 +1061,11 @@ impl Worker {
         if let Some(line) = self.forge().take_notice() {
             tracing::warn!(%line, "the forge is rate limited");
             self.tell_coordinator(&state, &line);
+        }
+        if !host_known {
+            report
+                .steps
+                .push(StepReport::err("host", "", HOST_UNKNOWN.to_string()));
         }
         self.record_failures(&report, &held);
         self.record(&pass::LastPass::of(
@@ -1808,12 +1822,48 @@ impl Worker {
             if run.passes != pass::REPEATS_BEFORE_A_CARD {
                 continue;
             }
+            if run.task.is_empty() && run.step == "host" {
+                if let Err(err) = self.escalate_host_unknown() {
+                    tracing::warn!(%err, "the card for an unreadable host could not be recorded");
+                }
+                continue;
+            }
             if let Err(err) = self.escalate_repeated_failure(run) {
                 tracing::warn!(task = %run.task, step = %run.step, %err, "the card for a repeated failure could not be recorded");
             }
         }
         if let Err(err) = failures.write(&self.state_dir) {
             tracing::warn!(%err, "could not write the repeated-failure record");
+        }
+    }
+
+    /// Puts a host that cannot be asked in front of a person, once: a run-wide
+    /// card, closed by [`Self::clear_host_cards`] when the host answers.
+    fn escalate_host_unknown(&self) -> Result<(), String> {
+        let seq = self.commit(EventKind::Escalated {
+            task: None,
+            body: format!("{HOST_CARD_PREFIX}{HOST_UNKNOWN}"),
+            default_action: String::from(
+                "shprd keeps asking the host every pass and closes this card when it answers",
+            ),
+        })?;
+        self.notify(Some(seq));
+        Ok(())
+    }
+
+    /// Closes the host card once the host has answered.
+    fn clear_host_cards(&self, state: &RunState) {
+        for escalation in state.escalations.iter().filter(|escalation| {
+            escalation.task.is_none()
+                && !escalation.by_agent
+                && escalation.body.starts_with(HOST_CARD_PREFIX)
+                && !state.dismissed_needs.contains(&escalation.seq)
+        }) {
+            if let Err(err) = self.commit(EventKind::NeedDismissed {
+                need: escalation.seq,
+            }) {
+                tracing::warn!(%err, "could not close the host card");
+            }
         }
     }
 
@@ -4291,6 +4341,12 @@ pub fn repeated_failure_prefix(task: &str, step: &str, attempt: u32) -> String {
         shprd_core::event::attempt_label(task, attempt)
     )
 }
+
+/// What a pass that could not ask the host records and the card says.
+pub const HOST_UNKNOWN: &str = "the host could not be asked: starts, send-backs, clean-up and stall news were skipped; the rest of the pass ran";
+
+/// How a run-wide card about an unreadable host begins.
+pub const HOST_CARD_PREFIX: &str = "the host has not answered for 3 passes in a row: ";
 
 /// How many attempts the task has had, as the fold counts them.
 ///

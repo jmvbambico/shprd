@@ -585,7 +585,9 @@ impl FactsSource for UnreadableHost {
 
 #[test]
 fn a_host_that_cannot_be_asked_is_unknown_so_the_pass_takes_no_step_on_it() {
-    let log = vec![started()];
+    // A queued task is not started on a host nobody could ask; the pass says
+    // so rather than going quiet.
+    let log = vec![started(), added(2, "C2")];
     let fixture = Fixture::new(log);
     let started_calls = Arc::new(Mutex::new(Vec::new()));
     let worker = fixture.worker(
@@ -595,8 +597,135 @@ fn a_host_that_cannot_be_asked_is_unknown_so_the_pass_takes_no_step_on_it() {
         recording_start(Arc::clone(&started_calls)),
     );
     let report = worker.tick().expect("the pass ran");
-    assert!(report.steps.is_empty(), "{:?}", report.steps);
+    assert!(
+        report.steps.iter().all(|step| step.action == "host"),
+        "{:?}",
+        report.steps
+    );
     assert!(started_calls.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn a_host_that_cannot_be_asked_skips_only_the_steps_that_need_it() {
+    // MS7 / MA4: one unanswerable host call used to skip the whole pass. A
+    // reviewer's finished verdict is still collected, a timed-out ask is still
+    // swept, and the pass is recorded naming the host. No start is planned.
+    let mut log = vec![started(), added(2, "A")];
+    log.extend(handed_in(3));
+    log.push(ev(
+        5,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("codex"),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    ));
+    log.push(added(6, "B"));
+    let fixture = Fixture::new(log);
+    write_findings(&fixture, "A", "[]");
+    let started_calls = Arc::new(Mutex::new(Vec::new()));
+    let swept = Arc::new(Mutex::new(0_u32));
+    let counter = Arc::clone(&swept);
+    let mut worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    worker.facts = Arc::new(UnreadableHost);
+    worker.start = recording_start(Arc::clone(&started_calls));
+    worker.sweep_asks = Some(Arc::new(move |_repo: &Path| {
+        *counter.lock().expect("lock") += 1;
+        Vec::new()
+    }));
+
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report
+            .steps
+            .iter()
+            .any(|step| step.action == "verdict" && step.ok),
+        "the verdict is collected: {:?}",
+        report.steps
+    );
+    assert!(
+        report
+            .steps
+            .iter()
+            .all(|step| !matches!(step.action.as_str(), "start" | "send_back" | "clean")),
+        "{:?}",
+        report.steps
+    );
+    assert!(started_calls.lock().expect("lock").is_empty());
+    assert_eq!(*swept.lock().expect("lock"), 1, "the ask sweep still runs");
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Passed)
+    );
+
+    let dir = shprd_server::state_dir(&shprd_server::state_home(&fixture.home, None));
+    let last = shprd_server::LastPass::read(&dir, &fixture.repo).expect("the pass is recorded");
+    let host = last
+        .failed
+        .iter()
+        .find(|step| step.step == "host")
+        .expect("the host is named");
+    assert!(host.error.contains("host"), "{}", host.error);
+}
+
+/// A host that answers only when told to.
+struct SwitchedHost(Arc<std::sync::atomic::AtomicBool>);
+
+impl FactsSource for SwitchedHost {
+    fn pr(&self, _task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        Some(PrFacts::default())
+    }
+
+    fn live(&self, _state: &RunState) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn live_checked(&self, _state: &RunState) -> Option<BTreeSet<String>> {
+        self.0.load(Ordering::SeqCst).then(BTreeSet::new)
+    }
+}
+
+#[test]
+fn a_host_that_stays_unreadable_three_passes_raises_one_card_and_closes_it_when_it_answers() {
+    let fixture = Fixture::new(vec![started()]);
+    let answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = fixture.worker(
+        Arc::new(SwitchedHost(Arc::clone(&answers))),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let open_cards = |fixture: &Fixture| {
+        let board = shprd_server::snapshot::snapshot(&fixture.state(), SystemClock.now_ms());
+        board.needs.len()
+    };
+    for pass in 1..=2 {
+        worker.tick().expect("the pass ran");
+        assert_eq!(open_cards(&fixture), 0, "pass {pass} is not yet a card");
+    }
+    worker.tick().expect("the third pass");
+    assert_eq!(open_cards(&fixture), 1, "{:?}", fixture.state().escalations);
+    let card = &fixture.state().escalations[0];
+    assert_eq!(card.task, None);
+    assert!(card.body.contains("host"), "{}", card.body);
+
+    worker.tick().expect("the fourth pass");
+    assert_eq!(
+        fixture.state().escalations.len(),
+        1,
+        "one card, not one per pass"
+    );
+
+    answers.store(true, Ordering::SeqCst);
+    worker.tick().expect("the pass after the host answers");
+    assert_eq!(open_cards(&fixture), 0, "the card closes");
 }
 
 #[test]
