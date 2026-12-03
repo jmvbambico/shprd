@@ -201,6 +201,11 @@ pub const CLOSED_DROPPED: &str = "task dropped";
 pub const CLOSED_OVERRIDDEN: &str = "overridden";
 /// The reason recorded when a new attempt answers a spent review's card.
 pub const CLOSED_RETRIED: &str = "retried";
+/// The reason recorded when a stuck-checks card's pull request, head or attempt
+/// is gone.
+pub const CLOSED_CHECKS_GONE: &str = "its pull request, commit or attempt is gone";
+/// The reason recorded when a stuck-checks card's checks started.
+pub const CLOSED_CHECKS_STARTED: &str = "its checks started";
 
 impl RunState {
     /// The unanswered asks of `task`.
@@ -241,6 +246,19 @@ impl RunState {
             {
                 self.dismissed_needs.insert(escalation.seq);
                 self.closed_needs.insert(escalation.seq, reason.to_string());
+            }
+        }
+    }
+
+    /// Closes the open stuck-checks cards of `task`: what they describe (a pull
+    /// request at a head, an attempt) no longer exists.
+    fn close_checks_stuck_asks(&mut self, task: &str, reason: &str, seq: u64) {
+        for record in self.open_asks_mut(task) {
+            if record.id.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX) {
+                record.answer = Some(AskAnswerRecord {
+                    text: reason.to_string(),
+                    seq,
+                });
             }
         }
     }
@@ -770,6 +788,7 @@ impl RunState {
             } => {
                 self.agents.entry(agent.clone()).or_default();
                 self.close_review_asks(task, CLOSED_RETRIED, event.seq);
+                self.close_checks_stuck_asks(task, crate::state::CLOSED_CHECKS_GONE, event.seq);
                 if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Working;
                     // A fresh attempt is fresh work, so a "nothing to merge"
@@ -957,6 +976,9 @@ impl RunState {
                 // until the review gate records its verdict. One that follows a
                 // passing verdict (the branch moved after it) takes the task
                 // back to Reported with that verdict set aside; the log keeps it.
+                // A new review is a new commit's story: a card about the old
+                // pull request head is closed.
+                self.close_checks_stuck_asks(task, CLOSED_CHECKS_GONE, event.seq);
                 if let Some(entry) = self.task_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
@@ -1363,6 +1385,7 @@ impl RunState {
                 }
             }
             EventKind::TaskPrClosed { task, number } => {
+                self.close_checks_stuck_asks(task, CLOSED_CHECKS_GONE, event.seq);
                 // A closed pull request is no pull request for the task; an
                 // approval stays on the task (it names a commit, not a pull
                 // request) and is honoured only at that commit.
@@ -2414,6 +2437,108 @@ mod tests {
         assert_eq!(
             answer_of(&state, "review-out-1").as_deref(),
             Some("retried")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_retry_closes_a_stuck_checks_card_but_not_a_question() {
+        // MC4: a card about a pull request head outlives the attempt that made it.
+        let state = fold_extra(vec![
+            raise(3, "checks-stuck-2eae12c3-1"),
+            raise(4, "q-1"),
+            ev(
+                5,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "checks-stuck-2eae12c3-1").as_deref(),
+            Some(CLOSED_CHECKS_GONE)
+        );
+        assert_eq!(answer_of(&state, "q-1"), None);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_send_back_closes_a_stuck_checks_card() {
+        // MC4: a send-back starts the next attempt with a `Spawned` event
+        // (`Worker::send_back` -> `start`), and that event closes the card.
+        let spawn = |seq, attempt| {
+            ev(
+                seq,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            )
+        };
+        let state = fold_extra(vec![
+            spawn(3, 1),
+            ev(
+                4,
+                EventKind::Reported {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    status: ReportStatus::Failed,
+                    summary: "could not".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: None,
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+            raise(5, "checks-stuck-2eae12c3-1"),
+            ev(
+                6,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt: 2,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "checks-stuck-2eae12c3-1").as_deref(),
+            Some(CLOSED_CHECKS_GONE)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_closed_pull_request_and_a_new_review_close_a_stuck_checks_card() {
+        let state = fold_extra(vec![
+            raise(3, "checks-stuck-2eae12c3-1"),
+            ev(
+                4,
+                EventKind::TaskPrClosed {
+                    task: "a".to_string(),
+                    number: 9,
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "checks-stuck-2eae12c3-1").as_deref(),
+            Some(CLOSED_CHECKS_GONE)
         );
     }
 

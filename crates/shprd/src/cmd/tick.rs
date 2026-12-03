@@ -169,7 +169,11 @@ pub(crate) fn worker_with_hub(
             .with_idle(idle)
             .with_blocked(blocked)
             .with_checked(checked)
-            .with_reading(reading),
+            .with_reading(reading)
+            .with_clock_file(
+                shprd_server::repo_state_dir(&crate::ctx::resolve_state_home(home), &repo)
+                    .join("checks-clock"),
+            ),
     );
     let spawn_home = home.to_path_buf();
     let spawn_actor = actor.clone();
