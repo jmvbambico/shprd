@@ -115,8 +115,13 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
         .map_err(|e| ReadError::storage(db, e))?;
     let mut cut = progress.cut.take();
     let mut tries = progress.tries;
+    // The state just before the newest row: both CLIs write the error (and a
+    // person's words) onto a row after inserting it, so the next pass starts
+    // from here and reads that row again (MA2, MA27).
+    let mut rewind = (progress.created, progress.id.clone(), cut.clone(), tries);
     for row in rows {
         let (id, data, created) = row.map_err(|e| ReadError::storage(db, e))?;
+        rewind = (progress.created, progress.id.clone(), cut.clone(), tries);
         progress.created = created;
         progress.id = id.clone();
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
@@ -171,8 +176,7 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
             _ => {}
         }
     }
-    progress.cut = cut.clone();
-    progress.tries = tries;
+    (progress.created, progress.id, progress.cut, progress.tries) = rewind;
     if let Ok(mut cache) = cut_progress().lock() {
         if cache.len() >= 256 {
             cache.clear();
@@ -703,6 +707,58 @@ mod tests {
         add_words(&path, 1, &nudge_words);
         add_words(&path, 3, "try again");
         assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 1);
+    }
+
+    /// MA2: both CLIs write the error onto the assistant row after inserting it.
+    #[test]
+    fn audit_error_written_in_place_after_a_pass_is_seen() {
+        let worktree = Path::new("/tmp/worktree");
+        let plain = assistant(1_793_073_600_000, None);
+        let (_dir, path) = fixture(
+            "kilo.db",
+            &[("s1", "/tmp/worktree", 1_793_073_600_000, &plain)],
+        );
+        assert!(cut_sqlite(&path, worktree).unwrap().is_none());
+        let failed = assistant(1_793_073_600_000, Some(("APIError", "server overloaded")));
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE message SET data = ?1 WHERE id = 'm0'", (&failed,))
+            .unwrap();
+        let cut = cut_sqlite(&path, worktree).unwrap().expect("cut missed");
+        assert_eq!(cut.tries, 1);
+        // Reading again must not count the same row twice.
+        assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 1);
+    }
+
+    /// MA27: a person's row read before its parts are written keeps the tries.
+    #[test]
+    fn a_person_row_read_before_its_words_does_not_reset_the_tries() {
+        let worktree = Path::new("/tmp/worktree");
+        let error = assistant(1_793_073_600_000, Some(("APIError", "server overloaded")));
+        let (_dir, path) = fixture(
+            "kilo.db",
+            &[
+                ("s1", "/tmp/worktree", 1_793_073_600_000, &error),
+                (
+                    "s1",
+                    "/tmp/worktree",
+                    1_793_073_600_100,
+                    &user(1_793_073_600_100),
+                ),
+            ],
+        );
+        // The row is there, its words are not yet.
+        assert!(cut_sqlite(&path, worktree).unwrap().is_none());
+        add_words(&path, 1, &format!("Carry on: {NUDGE_MARK}"));
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) \
+                 VALUES ('m9', 's1', 1793074000000, 1793074000000, ?1)",
+                (&error,),
+            )
+            .unwrap();
+        assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 2);
     }
 
     /// A18: a second pass reads only the messages written since the first.
