@@ -12,9 +12,9 @@
 //! (`mods/tasks/bin/herdr_task/provider.py`, commit `a3f327a`, MIT); see
 //! `THIRD_PARTY_NOTICES.md`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::{
     Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, classify_coded, status_of, truncate,
@@ -65,18 +65,47 @@ pub fn scan_sqlite(db: &Path, session_dir: &Path, since_ms: u64) -> Result<Scan,
 pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadError> {
     let connection = open_read_only(db)?;
     let directory = session_dir.to_string_lossy().to_string();
+    // The session is found first, so a pass reads only the messages written
+    // since the last one (A18): progress is kept per database and directory
+    // and restarts when the newest session is a different one.
+    let session: Option<String> = connection
+        .query_row(
+            &format!(
+                "SELECT id FROM session WHERE directory = ?1{} \
+                 ORDER BY time_updated DESC LIMIT 1",
+                root_only(&connection)
+            ),
+            (&directory,),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| ReadError::storage(db, e))?;
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let key = (db.to_path_buf(), directory);
+    let kept = cut_progress()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.remove(&key))
+        .filter(|kept| kept.session == session);
+    let mut progress = kept.unwrap_or_else(|| SqliteProgress {
+        session: session.clone(),
+        created: i64::MIN,
+        id: String::new(),
+        cut: None,
+        tries: 0,
+    });
     let mut messages = connection
-        .prepare(&format!(
+        .prepare(
             "SELECT m.id, m.data, m.time_created FROM message m \
-             JOIN session s ON m.session_id = s.id \
-             WHERE s.id = (SELECT id FROM session WHERE directory = ?1{} \
-                           ORDER BY time_updated DESC LIMIT 1) \
+             WHERE m.session_id = ?1 \
+               AND (m.time_created > ?2 OR (m.time_created = ?2 AND m.id > ?3)) \
              ORDER BY m.time_created, m.id",
-            root_only(&connection)
-        ))
+        )
         .map_err(|e| ReadError::storage(db, e))?;
     let rows = messages
-        .query_map((&directory,), |row| {
+        .query_map((&session, progress.created, &progress.id), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -84,10 +113,12 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
             ))
         })
         .map_err(|e| ReadError::storage(db, e))?;
-    let mut cut: Option<Cut> = None;
-    let mut tries = 0u32;
+    let mut cut = progress.cut.take();
+    let mut tries = progress.tries;
     for row in rows {
         let (id, data, created) = row.map_err(|e| ReadError::storage(db, e))?;
+        progress.created = created;
+        progress.id = id.clone();
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
             continue;
         };
@@ -140,10 +171,37 @@ pub fn cut_sqlite(db: &Path, session_dir: &Path) -> Result<Option<Cut>, ReadErro
             _ => {}
         }
     }
+    progress.cut = cut.clone();
+    progress.tries = tries;
+    if let Ok(mut cache) = cut_progress().lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, progress);
+    }
     if let Some(cut) = &mut cut {
         cut.tries = cut.tries.max(1);
     }
     Ok(cut)
+}
+
+/// Where the cut reader stopped in one session of one database.
+struct SqliteProgress {
+    session: String,
+    created: i64,
+    id: String,
+    cut: Option<Cut>,
+    tries: u32,
+}
+
+/// Progress per `(database, directory)`, bounded so a long-lived process cannot
+/// grow it.
+fn cut_progress()
+-> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), SqliteProgress>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, String), SqliteProgress>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 /// The conversation of one session, latest last, as a handover carries it.
@@ -548,6 +606,36 @@ mod tests {
         add_words(&path, 1, &nudge_words);
         add_words(&path, 3, "try again");
         assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 1);
+    }
+
+    /// A18: a second pass reads only the messages written since the first.
+    #[test]
+    fn a_second_cut_read_looks_only_at_new_messages() {
+        let worktree = Path::new("/tmp/worktree");
+        let error = assistant(1_793_073_600_000, Some(("APIError", "server overloaded")));
+        let (_dir, path) = fixture(
+            "kilo.db",
+            &[("s1", "/tmp/worktree", 1_793_073_600_000, &error)],
+        );
+        assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 1);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) \
+                 VALUES ('m9', 's1', 1793074000000, 1793074000000, ?1)",
+                (&assistant(
+                    1_793_074_000_000,
+                    Some(("APIError", "server overloaded")),
+                ),),
+            )
+            .unwrap();
+        assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 2);
+        // The first message is gone from the file: a read from the top would
+        // count one try, so two shows that only the new rows were read.
+        connection
+            .execute("DELETE FROM message WHERE id = 'm0'", ())
+            .unwrap();
+        assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 2);
     }
 
     #[test]

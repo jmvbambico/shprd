@@ -403,7 +403,7 @@ pub fn handoff(
     req: &HandoffRequest,
 ) -> Result<HandoffReport, CliError> {
     let started = Instant::now();
-    let (state, events) = env.ctx.load()?;
+    let (state, events) = env.ctx.load_owned()?;
     let task = spawn::task_of(&state, &req.task)?;
     let attempt = working_attempt(task)?;
     let from = attempt.agent.clone();
@@ -627,6 +627,7 @@ pub fn handoff(
             brief_path: &brief_path,
             worktree: &continuing,
             tab_record: None,
+            start_lock: None,
         },
     );
     let (tab_id, title, ready) = match opened {

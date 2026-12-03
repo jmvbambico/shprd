@@ -929,7 +929,7 @@ mod tests {
 
     /// The log's escalations, as their task and body.
     fn escalations(ctx: &Ctx) -> Result<Vec<(Option<String>, String)>> {
-        let (_, events) = ctx.load().map_err(|err| anyhow!("{err}"))?;
+        let (_, events) = ctx.load_owned().map_err(|err| anyhow!("{err}"))?;
         Ok(events
             .iter()
             .cloned()

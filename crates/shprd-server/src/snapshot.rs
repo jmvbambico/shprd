@@ -1131,7 +1131,7 @@ mod tests {
                 .asks
                 .insert(("T1".to_string(), record.id.clone()), record);
             assert_eq!(snapshot(&state, NOW).asks.len(), 1, "open while queued");
-            state.tasks.get_mut("T1").expect("task").status = status;
+            state.task_mut("T1").expect("task").status = status;
             let open = snapshot(&state, NOW);
             assert!(open.asks.is_empty(), "{status:?} has no open ask");
             assert!(open.needs.is_empty(), "{status:?} has no needs-you card");
@@ -1151,7 +1151,7 @@ mod tests {
             approved_head: None,
             merged: false,
         };
-        state.tasks.get_mut("T1").expect("the fixture's task").pr = Some(pr);
+        state.task_mut("T1").expect("the fixture's task").pr = Some(pr);
         let open = snapshot(&state, NOW);
         let task = &open.tasks[0];
         let carried = task.pr.as_ref().expect("the pull request is carried");
@@ -1161,8 +1161,7 @@ mod tests {
         assert!(!carried.approved, "nothing approved it yet");
 
         let merged = state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .pr
             .as_mut()
@@ -1175,7 +1174,7 @@ mod tests {
         assert!(carried.approved);
 
         // A local landing opens no pull request at all.
-        state.tasks.get_mut("T1").expect("the fixture's task").pr = None;
+        state.task_mut("T1").expect("the fixture's task").pr = None;
         let local = snapshot(&state, NOW);
         assert!(local.tasks[0].pr.is_none());
     }
@@ -1220,8 +1219,7 @@ mod tests {
             });
         }
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .and_then(|task| task.attempts.last_mut())
             .and_then(|attempt| attempt.report.as_mut())
             .expect("a report")
@@ -1234,8 +1232,8 @@ mod tests {
             state.apply(event).expect("the review folds");
         }
         state.run.as_mut().expect("run").run_id = run_id.to_string();
-        state.tasks.get_mut("T1").expect("task").approved_head = Some("abc1234".to_string());
-        state.tasks.get_mut("T1").expect("task").pr = Some(shprd_core::state::PrInfo {
+        state.task_mut("T1").expect("task").approved_head = Some("abc1234".to_string());
+        state.task_mut("T1").expect("task").pr = Some(shprd_core::state::PrInfo {
             number: 12,
             url: "https://example.invalid/pr/12".to_string(),
             head: "shprd/r1/T1".to_string(),
@@ -1331,11 +1329,8 @@ mod tests {
         assert_eq!(open.needs.len(), 1, "the task still waits on a person");
 
         // Landing the task resolves it: nothing is left to decide.
-        state
-            .tasks
-            .get_mut("T1")
-            .expect("the fixture's task")
-            .status = shprd_core::state::TaskStatus::Integrated;
+        state.task_mut("T1").expect("the fixture's task").status =
+            shprd_core::state::TaskStatus::Integrated;
         let landed = snapshot(&state, NOW);
         assert!(
             landed.needs.is_empty(),
@@ -1360,7 +1355,7 @@ mod tests {
     #[test]
     fn a_failed_task_with_a_queued_retry_reads_queued() {
         let mut state = run_with_a_task();
-        state.tasks.get_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
+        state.task_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
         let mut snap = snapshot(&state, NOW);
         assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
         super::apply_start_queue(&mut snap, &[String::from("T1")]);
@@ -1379,8 +1374,7 @@ mod tests {
         // failure it named has been answered, so both its lists drop it.
         let mut state = run_with_a_task();
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1432,8 +1426,7 @@ mod tests {
         // A newer attempt answers both: the card is about attempt 1, and the
         // task is on attempt 2.
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1463,8 +1456,7 @@ mod tests {
         // has answered it.
         let mut state = run_with_a_task();
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1494,8 +1486,7 @@ mod tests {
         assert_eq!(waiting.needs.len(), 1, "{:?}", waiting.needs);
 
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1523,8 +1514,7 @@ mod tests {
         // is in the log.
         let mut state = run_with_a_task();
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1602,11 +1592,8 @@ mod tests {
 
         // Dropping it is the verb the card named: once it is in the log there
         // is nothing left to ask.
-        state
-            .tasks
-            .get_mut("T1")
-            .expect("the fixture's task")
-            .status = shprd_core::state::TaskStatus::Dropped;
+        state.task_mut("T1").expect("the fixture's task").status =
+            shprd_core::state::TaskStatus::Dropped;
         let dropped = snapshot(&state, NOW);
         assert!(dropped.needs.is_empty(), "{:?}", dropped.needs);
     }
@@ -2421,7 +2408,7 @@ mod tests {
         assert_eq!(snapshot(&run_with_a_task(), NOW).integration_pr, None);
         // Landed: the card names where it merges and how many landed.
         let mut landed = run_with_a_task();
-        landed.tasks.get_mut("T1").expect("T1").status = shprd_core::state::TaskStatus::Integrated;
+        landed.task_mut("T1").expect("T1").status = shprd_core::state::TaskStatus::Integrated;
         let pr = snapshot(&landed, NOW).integration_pr.expect("shown");
         assert_eq!(
             (pr.base.as_str(), pr.branch.as_str(), pr.landed),
@@ -2547,7 +2534,7 @@ mod tests {
             ("T6", S::Passed),
             ("T7", S::Working),
         ] {
-            state.tasks.get_mut(id).expect(id).status = status;
+            state.task_mut(id).expect(id).status = status;
         }
         let mut ask = record("ask-1", None, None);
         ask.task = "T7".to_string();
@@ -2581,7 +2568,7 @@ mod tests {
         // The release / integration PR card is the person's too: it shows once
         // every task has landed or been dropped.
         for id in ["T1", "T2", "T5", "T6", "T7"] {
-            state.tasks.get_mut(id).expect(id).status = S::Integrated;
+            state.task_mut(id).expect(id).status = S::Integrated;
         }
         assert!(snapshot(&state, NOW).integration_pr.is_some());
     }

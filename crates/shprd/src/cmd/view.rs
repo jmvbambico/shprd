@@ -13,7 +13,7 @@ use crate::ctx::{CliError, Ctx, resolve_home};
 
 /// `shprd brief`: the rehydration block for an agent that lost its context.
 pub fn brief(ctx: &Ctx) -> Result<(), CliError> {
-    let (state, events) = ctx.load()?;
+    let (state, events) = ctx.load_owned()?;
     println!("{}", shprd_views::brief::brief(&state, &events));
     Ok(())
 }
@@ -91,7 +91,7 @@ fn last_pass(ctx: &Ctx, home: Option<&Path>) -> Option<shprd_server::LastPass> {
 
 /// `shprd pr-body`: the pull-request body: the log, rendered as Markdown.
 pub fn pr_body(ctx: &Ctx) -> Result<(), CliError> {
-    let (state, events) = ctx.load()?;
+    let (state, events) = ctx.load_owned()?;
     let protected = shprd_git::changed::protected_for_run(&ctx.root, &state);
     println!(
         "{}",

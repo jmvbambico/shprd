@@ -229,7 +229,7 @@ fn reviewed_task(ctx: &Ctx, id: &str) -> Result<shprd_core::state::Task, CliErro
     state
         .tasks
         .get(id)
-        .cloned()
+        .map(|task| (**task).clone())
         .ok_or_else(|| CliError::Invalid(anyhow!("no such task: {id}")))
 }
 

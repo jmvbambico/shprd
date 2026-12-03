@@ -198,6 +198,73 @@ impl HerdrMux {
         Snapshot::from_result(value.get("result")?).ok()
     }
 
+    /// A stream on the TUI socket subscribed to pane exits only, acknowledged
+    /// and ready to read; `None` when the server does not stream, the socket is
+    /// missing or the subscription is refused. It is what lets an exit wait
+    /// block on the host instead of starting a `herdr` process every 250 ms
+    /// (A21).
+    pub(crate) fn exit_stream(&self) -> Option<BufReader<UnixStream>> {
+        if !self.detected().is_some_and(|probe| probe.events_subscribe) {
+            return None;
+        }
+        let path = self.socket_path().ok()?;
+        let mut stream = UnixStream::connect(path).ok()?;
+        stream.set_write_timeout(Some(STREAM_IO_TIMEOUT)).ok()?;
+        stream.set_read_timeout(Some(STREAM_IO_TIMEOUT)).ok()?;
+        stream.write_all(subscribe_request(&[]).as_bytes()).ok()?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        use std::io::Read as _;
+        (&mut reader).take(MAX_LINE).read_line(&mut line).ok()?;
+        match parse_stream_line(&line) {
+            Ok(StreamLine::Acknowledged) => Some(reader),
+            _ => None,
+        }
+    }
+}
+
+/// Waits up to `wait` on an [`HerdrMux::exit_stream`] for `pane` to exit or
+/// close: `Some(true)` when it did, `Some(false)` when the time ran out, and
+/// `None` when the stream failed and the caller should poll instead.
+pub(crate) fn exit_event_within(
+    reader: &mut BufReader<UnixStream>,
+    pane: &PaneId,
+    wait: Duration,
+) -> Option<bool> {
+    use std::io::Read as _;
+    let deadline = Instant::now() + wait;
+    let mut line = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Some(false);
+        }
+        reader.get_ref().set_read_timeout(Some(remaining)).ok()?;
+        match reader.take(MAX_LINE).read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) if !line.ends_with('\n') => {
+                if line.len() as u64 >= MAX_LINE {
+                    return None;
+                }
+            }
+            Ok(_) => {
+                let parsed = parse_stream_line(&line);
+                line.clear();
+                if let Ok(StreamLine::Event(MuxEvent::PaneExited { pane: gone })) = parsed
+                    && gone == *pane
+                {
+                    return Some(true);
+                }
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Some(false);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+impl HerdrMux {
     /// Pretend the probe saw this server (tests only).
     #[cfg(test)]
     pub(crate) fn set_detected_for_test(&self, probe: crate::Probe) {
@@ -583,6 +650,59 @@ mod tests {
                 state: AgentState::Working,
             }]
         );
+    }
+
+    /// A21: an exit wait with a stream blocks on the socket; it starts a
+    /// `herdr` process for the first look and the confirming look, not one
+    /// every 250 ms.
+    #[test]
+    fn an_exit_wait_blocks_on_the_socket_instead_of_forking() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let bin = dir.path().join("herdr");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\ncase \"$*\" in\n*process-info*) echo '{{\"result\":{{\"process_info\":{{\"foreground_process_group_id\":7}}}}}}';;\n*) echo '{{\"result\":{{\"agent\":{{\"agent_status\":\"working\"}}}}}}';;\nesac\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let mut stream = stream;
+                let _ = writeln!(stream, "{ACK}");
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = writeln!(
+                    stream,
+                    r#"{{"event":"pane_exited","data":{{"pane_id":"w1:p1"}}}}"#
+                );
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let mux = HerdrMux::with_bin(&bin).with_environment(&socket, dir.path());
+        mux.set_detected_for_test(detected(true));
+        let started = Instant::now();
+        let outcome = mux
+            .wait_in(
+                &PaneId::new("w1:p1"),
+                &shprd_mux::Waited::Exit,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        assert!(outcome.exited);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Polling every 250 ms for 1.5 s would be about 12 processes (two per
+        // look); the stream makes it the first look and the confirming one.
+        let forks = std::fs::read_to_string(&calls).unwrap().lines().count();
+        assert!(forks <= 6, "{forks} herdr processes for one exit wait");
     }
 
     #[test]

@@ -3154,7 +3154,7 @@ project_dirs = []
 
     /// Every `Escalated` event in the run log, as (task, body, default action).
     fn escalations(ctx: &Ctx) -> Vec<(Option<String>, String, String)> {
-        let (_, events) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let (_, events) = ctx.load_owned().unwrap_or_else(|err| panic!("{err}"));
         events
             .iter()
             .cloned()
@@ -3375,7 +3375,7 @@ project_dirs = []
         let ctx = scratch.ctx();
         scratch.reported(&ctx);
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
-        let mut task = state.tasks["T1"].clone();
+        let mut task = (*state.tasks["T1"]).clone();
         // The attempt changed README.md; the task declared only docs.
         task.scope = vec!["docs".to_string()];
         let contract = render_contract(&ContractInput {

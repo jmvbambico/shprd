@@ -73,7 +73,7 @@ pub fn newest_record(program: &str, at: &(impl Where + ?Sized), cwd: &Path) -> O
             let root = roots.codex_dir().join("sessions");
             let mut found: Option<(SystemTime, PathBuf)> = None;
             let wanted = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            each_file(&root, &mut |path| {
+            each_codex_file(&root, today(), &mut |path| {
                 if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
                     || !path
                         .file_name()
@@ -190,6 +190,78 @@ fn each_file(dir: &Path, f: &mut impl FnMut(&Path)) {
     }
 }
 
+/// How many days back a codex session folder is still looked at.
+///
+/// A worker's rollout is written the day it runs, so the walk of
+/// `~/.codex/sessions` skips the folders of older days instead of listing every
+/// one on every pass (A19).
+const CODEX_DAYS: i64 = 14;
+
+/// Days since 1970-01-01 of the civil date `year-month-day`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Today, in days since the epoch (UTC).
+fn today() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    i64::try_from(secs / 86_400).unwrap_or(0)
+}
+
+/// [`each_file`] over a codex `sessions/YYYY/MM/DD` tree, without the day
+/// folders older than [`CODEX_DAYS`] before `today`. A folder whose names are
+/// not a date is walked whole.
+fn each_codex_file(root: &Path, today: i64, f: &mut impl FnMut(&Path)) {
+    let number = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<i64>().ok())
+    };
+    let subdirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    };
+    for year in subdirs(root) {
+        let (Some(y), true) = (number(&year), year.is_dir()) else {
+            if year.is_dir() {
+                each_file(&year, f);
+            } else {
+                f(&year);
+            }
+            continue;
+        };
+        for month in subdirs(&year) {
+            let (Some(m), true) = (number(&month), month.is_dir()) else {
+                if month.is_dir() {
+                    each_file(&month, f);
+                } else {
+                    f(&month);
+                }
+                continue;
+            };
+            for day in subdirs(&month) {
+                match number(&day) {
+                    Some(d) if day.is_dir() => {
+                        if today - days_from_civil(y, m, d) <= CODEX_DAYS {
+                            each_file(&day, f);
+                        }
+                    }
+                    _ if day.is_dir() => each_file(&day, f),
+                    _ => f(&day),
+                }
+            }
+        }
+    }
+}
+
 /// The working directory a codex rollout's first `session_meta` line names.
 ///
 /// The first line of a rollout never changes, so a read one is remembered by
@@ -246,6 +318,38 @@ mod tests {
         assert!(newest_record("elsewhere", home.path(), cwd).is_none());
     }
 
+    /// `YYYY/MM/DD` for the day `ago` days before today (UTC).
+    fn today_dirs(ago: i64) -> PathBuf {
+        let z = today() - ago + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        PathBuf::from(format!("{year:04}"))
+            .join(format!("{month:02}"))
+            .join(format!("{day:02}"))
+    }
+
+    /// A19: the walk of codex's sessions skips day folders older than the window.
+    #[test]
+    fn a_codex_walk_skips_old_day_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("sessions");
+        let recent = root.join(today_dirs(1));
+        let old = root.join(today_dirs(CODEX_DAYS + 5));
+        fs::create_dir_all(&recent).unwrap();
+        fs::create_dir_all(&old).unwrap();
+        fs::write(recent.join("rollout-new.jsonl"), "x").unwrap();
+        fs::write(old.join("rollout-old.jsonl"), "x").unwrap();
+        let mut seen = Vec::new();
+        each_codex_file(&root, today(), &mut |path| seen.push(path.to_path_buf()));
+        assert_eq!(seen, vec![recent.join("rollout-new.jsonl")]);
+    }
+
     /// Codex rollouts for other directories are not this agent's record.
     #[test]
     fn a_codex_record_is_matched_by_its_own_cwd() {
@@ -256,9 +360,7 @@ mod tests {
             .path()
             .join(".codex")
             .join("sessions")
-            .join("2026")
-            .join("10")
-            .join("27");
+            .join(today_dirs(0));
         fs::create_dir_all(&dir).unwrap();
         let rollout = |recorded: &Path, text: &str| {
             format!(

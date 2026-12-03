@@ -262,7 +262,7 @@ pub fn spawn(
     // worker only once its attempt is recorded and the cap counts it.
     let name = repo_name(&env.ctx.root)?;
     let _lock = super::run_lock::lock_start_in(&env.home, &env.ctx.root, &name, &env.run)?;
-    spawn_locked(mux, env, req)
+    spawn_locked(mux, env, req, &_lock)
 }
 
 /// [`spawn`] for a caller that already holds the run's start lock.
@@ -270,6 +270,7 @@ pub(crate) fn spawn_locked(
     mux: &dyn Host,
     env: &SpawnEnv<'_>,
     req: &SpawnRequest,
+    lock: &super::run_lock::StartLock,
 ) -> Result<SpawnReport, CliError> {
     let state = env.ctx.state()?;
     let task = task_of(&state, &req.task)?;
@@ -280,6 +281,15 @@ pub(crate) fn spawn_locked(
     if let Some(queued) = queued_for_slot(env, &state, &task.id) {
         return Err(CliError::Invalid(anyhow!("{queued}")));
     }
+    // The slot and the task are held until the attempt is recorded, though the
+    // start lock is let go across the readiness wait (NS30): another start
+    // sees this one counted, and a second start of the same task is refused.
+    let Some(reservation) = lock.reserve(&req.task)? else {
+        return Err(CliError::Invalid(anyhow!(
+            "{} is already being started by another start",
+            req.task
+        )));
+    };
     let role = env.settings.resolve(None).role(BRIEF_ROLE);
     // The worker role's choice comes first, then the configured workers: a
     // person who set `roles.worker.agent` gets that program, and `--agent`
@@ -484,6 +494,7 @@ pub(crate) fn spawn_locked(
             brief_path: &brief_path,
             worktree: &created,
             tab_record: Some(&tab_path(&env.briefs_dir, &env.run, &task.id, attempt)),
+            start_lock: Some(lock),
         },
     );
     let (tab_id, tab, ready) = match opened {
@@ -526,6 +537,7 @@ pub(crate) fn spawn_locked(
             }
         }
     }
+    drop(reservation);
     close_review_out_asks(env, &state, &task.id);
     // What said the program was ready goes beside the tab record, so a person
     // reading the run can tell a host that reported the agent from a program
@@ -751,11 +763,14 @@ fn adopt_live_worker(
 /// asked in front of the spawn and the cap holds whichever path got there.
 pub(crate) fn queued_for_slot(env: &SpawnEnv<'_>, state: &RunState, task: &str) -> Option<String> {
     let max = env.settings.resolve(None).tasks().max_running.max(1);
+    // Starts in flight (their lock let go across the readiness wait) hold a
+    // slot too, though no attempt of theirs is recorded yet.
     let running = state
         .tasks
         .values()
         .filter(|other| other.id != task && other.status == TaskStatus::Working)
-        .count();
+        .count()
+        + super::run_lock::pending_starts(&env.home, &env.ctx.root, &env.repo_name, &env.run, task);
     (running >= usize::try_from(max).unwrap_or(usize::MAX)).then(|| {
         format!(
             "{} {running} of {max} workers are running (`tasks.max_running`); {task} starts \
@@ -1054,6 +1069,9 @@ pub(crate) struct Launching<'a> {
     /// readiness wait, so a start that dies in the wait leaves a record the next
     /// start adopts. `None` leaves the record to the caller.
     pub(crate) tab_record: Option<&'a Path>,
+    /// The start lock to let go across the readiness wait, when the caller
+    /// holds one and has reserved the start's slot.
+    pub(crate) start_lock: Option<&'a super::run_lock::StartLock>,
 }
 
 /// Starts the agent's CLI (headless where the host can, a tab of the
@@ -1076,6 +1094,7 @@ pub(crate) fn open_agent(
         brief_path,
         worktree,
         tab_record,
+        start_lock,
     } = *launching;
     let title = worker_title(&pick.agent, task);
     // One call makes the tab and starts the program in it, so a launch that
@@ -1151,27 +1170,32 @@ pub(crate) fn open_agent(
     }
     // A program that exits as it starts (a binary missing for a moment, a flag
     // it refuses) is a failed launch, not a worker to wait on for a minute.
-    if let Some(reason) = exited_at_start(mux, &tab.root_pane, env.ready_wait) {
-        close_tab(mux, &tab.id);
-        if let Some(record) = tab_record {
-            let _ = std::fs::remove_file(record);
+    let waited = |lock: Option<&super::run_lock::StartLock>| {
+        let wait = || -> Result<_, CliError> {
+            if let Some(reason) = exited_at_start(mux, &tab.root_pane, env.ready_wait) {
+                return Err(CliError::other(anyhow!(
+                    "the worker's program `{}` exited as it started ({reason})",
+                    pick.agent
+                )));
+            }
+            hand_over(
+                mux,
+                env,
+                pick,
+                brief,
+                brief_path,
+                task,
+                &title,
+                &tab,
+                brief_in_args,
+            )
+        };
+        match lock {
+            Some(lock) => lock.released(wait).and_then(|out| out),
+            None => wait(),
         }
-        return Err(CliError::other(anyhow!(
-            "the worker's program `{}` exited as it started ({reason})",
-            pick.agent
-        )));
-    }
-    match hand_over(
-        mux,
-        env,
-        pick,
-        brief,
-        brief_path,
-        task,
-        &title,
-        &tab,
-        brief_in_args,
-    ) {
+    };
+    match waited(start_lock) {
         Ok(ready) => Ok((tab.id, title, ready)),
         Err(err) => {
             close_tab(mux, &tab.id);
@@ -2499,7 +2523,7 @@ fn record_attempt(
 
 /// The task `id` names, or an error saying the run plan has no such task.
 pub(crate) fn task_of<'a>(state: &'a RunState, id: &str) -> Result<&'a Task, CliError> {
-    state.tasks.get(id).ok_or_else(|| {
+    state.tasks.get(id).map(|task| &**task).ok_or_else(|| {
         CliError::other(anyhow!(
             "no task {id:?} in this run: add it with `shprd agent task add`"
         ))
@@ -7470,6 +7494,73 @@ project_dirs = []
             git_out(&second.worktree, &["ls-files", ".shprd/proof"]).is_empty(),
             "proofs are never committed"
         );
+    }
+
+    /// NS30: a start letting go of the lock for its readiness wait still holds
+    /// its slot and its task: a second start can take neither.
+    #[test]
+    fn a_start_in_its_wait_holds_the_last_slot_and_its_task() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        ctx.commit(EventKind::TaskAdded {
+            task: "T2".to_string(),
+            title: "Second".to_string(),
+            scope: Vec::new(),
+            acceptance: vec!["it runs".to_string()],
+            tags: Vec::new(),
+            skills: Vec::new(),
+            deps: Vec::new(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        let env = scratch.spawn_env_with(&ctx, "[tasks]\nmax_running = 1\n");
+        let lock = super::super::run_lock::lock_start_in(
+            &env.home,
+            &env.ctx.root,
+            &env.repo_name,
+            &env.run,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        let reservation = lock
+            .reserve("T1")
+            .unwrap_or_else(|err| panic!("{err}"))
+            .unwrap_or_else(|| panic!("T1 reserves"));
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        // Another task sees the slot taken, with no attempt recorded yet.
+        assert!(queued_for_slot(&env, &state, "T2").is_some());
+        // The same task cannot be started twice at once.
+        assert!(
+            lock.reserve("T1")
+                .unwrap_or_else(|err| panic!("{err}"))
+                .is_none()
+        );
+        // The start's own count does not include itself.
+        assert!(queued_for_slot(&env, &state, "T1").is_none());
+        // While it waits, the lock is free for another start...
+        lock.released(|| {
+            let other = super::super::run_lock::lock_start_in(
+                &env.home,
+                &env.ctx.root,
+                &env.repo_name,
+                &env.run,
+            );
+            assert!(other.is_ok(), "the start lock was held across the wait");
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        // ...and spawn itself refuses the second task at the cap.
+        let mux = host(&scratch);
+        let refused = spawn_locked(
+            &mux,
+            &env,
+            &SpawnRequest {
+                task: "T2".to_string(),
+                agent: None,
+                effort: None,
+            },
+            &lock,
+        );
+        assert!(refused.is_err(), "the last slot was taken twice");
+        drop(reservation);
+        assert!(queued_for_slot(&env, &state, "T2").is_none());
     }
 
     /// Starting past `tasks.max_running` waits as queued, on whichever path.

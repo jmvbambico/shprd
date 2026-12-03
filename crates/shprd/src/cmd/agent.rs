@@ -165,7 +165,7 @@ fn spawn_cmd(ctx: &Ctx, args: &SpawnArgs, home: Option<&Path>) -> Result<(), Cli
         agent: args.agent.clone(),
         effort: args.effort.clone(),
     };
-    let report = spawn::spawn_locked(&mux, &env, &request)?;
+    let report = spawn::spawn_locked(&mux, &env, &request, &_lock)?;
     print_report(ctx, &report);
     sync_dagr(ctx);
     Ok(())
@@ -386,7 +386,7 @@ pub(crate) fn start_for_tick(
     ctx: &Ctx,
     home: &Path,
     task: &str,
-    _held: &crate::cmd::run_lock::RunLock,
+    held: &crate::cmd::run_lock::StartLock,
 ) -> Result<String, String> {
     if record_only_for_tick() {
         return record_attempt_only(ctx, home, task);
@@ -402,7 +402,7 @@ pub(crate) fn start_for_tick(
         agent: None,
         effort: None,
     };
-    let report = spawn::spawn_locked(&mux, &env, &request).map_err(|err| err.to_string())?;
+    let report = spawn::spawn_locked(&mux, &env, &request, held).map_err(|err| err.to_string())?;
     let warnings = match report.warnings.is_empty() {
         true => String::new(),
         false => format!(" ({})", report.warnings.join("; ")),

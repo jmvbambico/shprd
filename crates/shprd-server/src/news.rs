@@ -210,7 +210,7 @@ pub fn readings(
     state: &RunState,
     repo: &Path,
     rows: &BTreeMap<String, (Derived, TaskSignal)>,
-    events: &[Event],
+    events: &[impl std::borrow::Borrow<Event>],
     live: &BTreeSet<String>,
     now_ms: u64,
 ) -> Snapshot {
@@ -239,9 +239,10 @@ use shprd_watch::machine::EXIT_REASON;
 /// exit: a stop the watch saw, not one the news only inferred from a terminal
 /// the host did not list. Anything the task did after (a status line, a
 /// hand-in, a new spawn) means it was not the end.
-fn exit_recorded(events: &[Event], task: &str) -> bool {
+fn exit_recorded(events: &[impl std::borrow::Borrow<Event>], task: &str) -> bool {
     events
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .rev()
         .find(|event| event.kind.task() == Some(task))
         .is_some_and(|event| {
@@ -299,9 +300,9 @@ fn space_of(state: &RunState, repo: &Path) -> String {
 /// was started a moment ago is at work even before the host has noticed its
 /// terminal, which is what keeps a task that just started from being told as
 /// one whose agent stopped.
-pub fn started_at(events: &[Event]) -> BTreeMap<String, u64> {
+pub fn started_at(events: &[impl std::borrow::Borrow<Event>]) -> BTreeMap<String, u64> {
     let mut at: BTreeMap<String, u64> = BTreeMap::new();
-    for event in events {
+    for event in events.iter().map(std::borrow::Borrow::borrow) {
         if let shprd_core::event::EventKind::Spawned { task, .. } = &event.kind {
             let seen = at.entry(task.clone()).or_insert(event.at_ms);
             *seen = (*seen).max(event.at_ms);
@@ -317,9 +318,9 @@ pub fn started_at(events: &[Event]) -> BTreeMap<String, u64> {
 /// transcripts), so the newest event that names the task is the log's half of
 /// "something happened". [`readings`] adds the other half the pass already
 /// knows: an agent the host reports running is at work now.
-pub fn activity(events: &[Event]) -> BTreeMap<String, u64> {
+pub fn activity(events: &[impl std::borrow::Borrow<Event>]) -> BTreeMap<String, u64> {
     let mut at: BTreeMap<String, u64> = BTreeMap::new();
-    for event in events {
+    for event in events.iter().map(std::borrow::Borrow::borrow) {
         let Some(task) = event.kind.task().filter(|task| !task.is_empty()) else {
             continue;
         };

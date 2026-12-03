@@ -54,7 +54,7 @@ pub fn clean_id_prefix(prefix: &str) -> String {
 /// names, and is bumped past any id in use, so a long id a person gave, or an
 /// old `T<n>` id, never blocks it. Ids that do not match are ignored when
 /// counting. An empty `prefix` falls back to the old `T<n>` form.
-pub fn next_task_id(events: &[Event], prefix: &str) -> TaskId {
+pub fn next_task_id(events: &[impl std::borrow::Borrow<Event>], prefix: &str) -> TaskId {
     let lead = if prefix.is_empty() {
         "T".to_owned()
     } else {
@@ -62,7 +62,7 @@ pub fn next_task_id(events: &[Event], prefix: &str) -> TaskId {
     };
     let used: std::collections::HashSet<&str> = events
         .iter()
-        .filter_map(|event| match &event.kind {
+        .filter_map(|event| match &event.borrow().kind {
             EventKind::TaskAdded { task, .. } => Some(task.as_str()),
             _ => None,
         })
@@ -1222,11 +1222,14 @@ pub enum EventKind {
 /// A log's `seq` is its 1-based position (the reader refuses a log where it is
 /// not), so this is an index, not a search; a slice that is not a whole log
 /// falls back to one.
-pub fn by_seq(events: &[Event], seq: u64) -> Option<&Event> {
+pub fn by_seq<E: std::borrow::Borrow<Event>>(events: &[E], seq: u64) -> Option<&Event> {
     let index = usize::try_from(seq).ok()?.checked_sub(1)?;
-    match events.get(index) {
+    match events.get(index).map(std::borrow::Borrow::borrow) {
         Some(event) if event.seq == seq => Some(event),
-        _ => events.iter().find(|event| event.seq == seq),
+        _ => events
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .find(|event| event.seq == seq),
     }
 }
 
@@ -1334,7 +1337,7 @@ mod tests {
 
     #[test]
     fn the_next_task_id_is_one_past_the_highest_id_with_that_prefix() {
-        assert_eq!(next_task_id(&[], "SHP"), "SHP-1");
+        assert_eq!(next_task_id(&[] as &[Event], "SHP"), "SHP-1");
         let log = [
             added(1, "SHP-1"),
             added(2, "long-slug"),

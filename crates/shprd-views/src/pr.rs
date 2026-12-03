@@ -39,7 +39,7 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
     let mut out: Vec<String> = Vec::new();
     out.push("## Tasks".to_string());
     out.push(String::new());
-    let tasks: Vec<&Task> = state.tasks.values().collect();
+    let tasks: Vec<&Task> = state.tasks.values().map(|t| &**t).collect();
     if tasks.is_empty() {
         out.push("none".to_string());
     } else {
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn a_pre_existing_failure_is_labelled_in_the_body() {
         let mut state = fixture::state();
-        let Some(task) = state.tasks.get_mut("M1.1") else {
+        let Some(task) = state.task_mut("M1.1") else {
             panic!("fixture task");
         };
         let Some(report) = task
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn a_dropped_task_is_listed_with_the_reason_a_human_gave() {
         let mut state = fixture::many_tasks(1);
-        match state.tasks.get_mut("T00") {
+        match state.task_mut("T00") {
             Some(task) => {
                 task.status = TaskStatus::Dropped;
                 task.dropped_reason = Some("the human changed their mind".to_string());

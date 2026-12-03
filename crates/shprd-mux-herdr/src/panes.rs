@@ -283,9 +283,15 @@ impl HerdrMux {
     /// Poll [`HerdrMux::exit_of`] until the pane's program is gone or the time
     /// is up.
     fn poll_exit(&self, pane: &PaneId, timeout: Duration) -> Result<Outcome> {
-        /// How long between two process-info calls while waiting for an exit.
+        /// How long between two process-info calls while waiting for an exit
+        /// with no event stream to wait on.
         const POLL: Duration = Duration::from_millis(250);
+        /// How long a wait on the event stream runs before the exit is looked
+        /// at again, in case the host exited the program without an event.
+        const RECHECK: Duration = Duration::from_secs(5);
         let started = std::time::Instant::now();
+        // Subscribed before the first look, so an exit between the two is seen.
+        let mut stream = self.exit_stream();
         loop {
             match self.exit_of(pane) {
                 Ok(Some(outcome)) => return Ok(outcome),
@@ -298,7 +304,24 @@ impl HerdrMux {
             if waited >= timeout {
                 return Ok(Outcome::running());
             }
-            std::thread::sleep(POLL.min(timeout - waited));
+            let remaining = timeout - waited;
+            match stream.as_mut() {
+                // Blocks on the host's socket: no process is started while the
+                // program runs.
+                Some(reader) => {
+                    match crate::events::exit_event_within(reader, pane, remaining.min(RECHECK)) {
+                        Some(true) => {
+                            return match self.exit_of(pane) {
+                                Ok(Some(outcome)) => Ok(outcome),
+                                _ => Ok(Outcome::exited(None)),
+                            };
+                        }
+                        Some(false) => {}
+                        None => stream = None,
+                    }
+                }
+                None => std::thread::sleep(POLL.min(remaining)),
+            }
         }
     }
 

@@ -60,7 +60,7 @@ pub fn stamp(repo: &Path) -> std::io::Result<Option<Stamp>> {
 }
 
 /// The events a log was folded from, shared with the process's cache of it.
-pub type Events = std::sync::Arc<Vec<Event>>;
+pub type Events = std::sync::Arc<Vec<std::sync::Arc<Event>>>;
 
 /// A folded state, shared with the process's cache of the log.
 ///
@@ -149,7 +149,7 @@ pub fn read_since(repo: &Path, since: u64) -> Result<Vec<Event>, ReadError> {
         .iter()
         .filter(|event| event.seq > since)
         .take(MAX_CHANGE_EVENTS)
-        .cloned()
+        .map(|event| (**event).clone())
         .collect())
 }
 

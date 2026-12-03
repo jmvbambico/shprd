@@ -32,7 +32,7 @@ pub fn build(state: &RunState) -> Value {
         None => Value::Null,
     };
 
-    let tasks: Vec<Value> = state.tasks.values().map(task_json).collect();
+    let tasks: Vec<Value> = state.tasks.values().map(|task| task_json(task)).collect();
 
     let dry: Vec<Value> = state
         .agents

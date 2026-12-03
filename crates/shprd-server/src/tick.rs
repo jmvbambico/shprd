@@ -2189,19 +2189,10 @@ impl Worker {
     /// A local landing has no forge to ask, so there is no pull request fact to
     /// have; the planner reads the hand-in's checks instead.
     fn state_prs(&self, state: &RunState) -> BTreeMap<String, PrFacts> {
-        let mut prs = BTreeMap::new();
         if self.local {
-            return prs;
+            return BTreeMap::new();
         }
-        for (id, task) in &state.tasks {
-            if task.latest_attempt().is_none() {
-                continue;
-            }
-            if let Some(facts) = self.facts.pr(task, state) {
-                prs.insert(id.clone(), facts);
-            }
-        }
-        prs
+        collect_pr_facts(self.facts.as_ref(), state, wants_forge_facts)
     }
 
     /// Every task's phase, from the fold, the live overlay and the provider cut
@@ -4649,6 +4640,54 @@ pub(crate) fn read_tips(repo: &Path, state: &RunState) -> Tips {
     read
 }
 
+/// The forge's word on each task `wants` asks about and that has a branch.
+fn collect_pr_facts(
+    facts: &dyn FactsSource,
+    state: &RunState,
+    wants: impl Fn(TaskStatus) -> bool,
+) -> BTreeMap<String, PrFacts> {
+    let mut prs = BTreeMap::new();
+    for (id, task) in &state.tasks {
+        if task.latest_attempt().is_none() || !wants(task.status) {
+            continue;
+        }
+        if let Some(found) = facts.pr(task, state) {
+            prs.insert(id.clone(), found);
+        }
+    }
+    prs
+}
+
+/// Whether the forge is asked about a task in `status` this pass.
+///
+/// A landed or dropped task has no pull request question left: the planner
+/// reads facts only for the rest (NC6), and asking the forge about each
+/// finished task cost a `gh pr list` every pass for ever.
+fn wants_forge_facts(status: TaskStatus) -> bool {
+    !matches!(status, TaskStatus::Integrated | TaskStatus::Dropped)
+}
+
+#[cfg(test)]
+mod forge_skip_tests {
+    use super::wants_forge_facts;
+    use shprd_core::state::TaskStatus;
+
+    #[test]
+    fn finished_tasks_are_not_asked_about_on_the_forge() {
+        for (status, asked) in [
+            (TaskStatus::Queued, true),
+            (TaskStatus::Working, true),
+            (TaskStatus::Reported, true),
+            (TaskStatus::Passed, true),
+            (TaskStatus::Failed, true),
+            (TaskStatus::Integrated, false),
+            (TaskStatus::Dropped, false),
+        ] {
+            assert_eq!(wants_forge_facts(status), asked, "{status:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod waiting_tests {
     use super::{OPEN_FAIL, open_fail, repeated_failure_action, waiting_message};
@@ -4902,5 +4941,115 @@ mod ask_shrink_tests {
         assert!(ask_set_shrank(&set(&["a", "b"]), &set(&["a"])));
         assert!(!ask_set_shrank(&set(&["a"]), &set(&["a", "b"])));
         assert!(!ask_set_shrank(&set(&["a"]), &set(&["a"])));
+    }
+}
+
+#[cfg(test)]
+mod forge_calls_tests {
+    use super::*;
+    use shprd_core::event::{Actor, Event};
+    use shprd_git::forge::{Forge, ForgeError, Pr, PrStatus};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A forge that answers "nothing open, nothing merged" and counts every call,
+    /// as a fake `gh` that records its argv would.
+    #[derive(Default)]
+    struct Recording(AtomicU64);
+
+    impl Forge for Recording {
+        fn find_open(&self, _head: &str) -> Result<Option<Pr>, ForgeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn create(&self, _: &str, _: &str, _: &str, _: &Path) -> Result<Pr, ForgeError> {
+            unreachable!("not used")
+        }
+        fn edit_body(&self, _: u64, _: &Path) -> Result<(), ForgeError> {
+            unreachable!("not used")
+        }
+        fn status(&self, _: u64) -> Result<PrStatus, ForgeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            unreachable!("no task here has a known pull request")
+        }
+        fn merge(&self, _: u64, _: &str) -> Result<(), ForgeError> {
+            unreachable!("not used")
+        }
+    }
+
+    /// A state with `open` working tasks and `finished` landed ones, each with
+    /// one attempt and so a branch.
+    fn state(open: u32, finished: u32) -> Result<RunState, shprd_core::rules::RuleError> {
+        let mut events = vec![Event {
+            seq: 1,
+            at_ms: 1,
+            actor: Actor::Engine,
+            kind: EventKind::RunStarted {
+                run_id: "run-1".to_string(),
+                repo: "/tmp/repo".to_string(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+        }];
+        for n in 0..open + finished {
+            let task = format!("T{n}");
+            for kind in [
+                EventKind::TaskAdded {
+                    task: task.clone(),
+                    title: task.clone(),
+                    scope: Vec::new(),
+                    acceptance: vec!["it runs".to_string()],
+                    tags: Vec::new(),
+                    skills: Vec::new(),
+                    deps: Vec::new(),
+                },
+                EventKind::Spawned {
+                    task: task.clone(),
+                    attempt: 1,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: format!("/w/{task}"),
+                    branch: format!("b/{task}"),
+                },
+            ] {
+                let seq = events.len() as u64 + 1;
+                events.push(Event {
+                    seq,
+                    at_ms: seq,
+                    actor: Actor::Engine,
+                    kind,
+                });
+            }
+        }
+        let mut state = RunState::fold(&events)?;
+        for n in open..open + finished {
+            if let Some(task) = state.tasks.get_mut(&format!("T{n}")) {
+                std::sync::Arc::make_mut(task).status = TaskStatus::Integrated;
+            }
+        }
+        Ok(state)
+    }
+
+    /// NC6, measured with a recording forge: 5 open and 40 landed tasks, one
+    /// idle pass, before (every task asked) and after (finished ones skipped).
+    /// At the tick's 15 s default that is 240 passes an hour.
+    #[test]
+    fn an_idle_pass_costs_forge_calls_only_for_open_tasks() {
+        let state = state(5, 40).unwrap_or_else(|err| panic!("{err}"));
+        let count = |wants: fn(TaskStatus) -> bool| {
+            let forge = Arc::new(Recording::default());
+            let facts = LiveFacts::new(forge.clone(), Arc::new(|_| BTreeSet::new()));
+            let _ = collect_pr_facts(&facts, &state, wants);
+            forge.0.load(Ordering::SeqCst)
+        };
+        let before = count(|_| true);
+        let after = count(wants_forge_facts);
+        eprintln!(
+            "forge calls per idle pass: before {before}, after {after}; per idle hour at 15 s: \
+             before {}, after {}",
+            before * 240,
+            after * 240
+        );
+        assert_eq!(before, 45);
+        assert_eq!(after, 5);
     }
 }

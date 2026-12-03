@@ -923,6 +923,23 @@ thread_local! {
     static BOARD_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The lock that serializes builds of one repository's board.
+///
+/// One lock per repository: a slow host or forge call for one repository must
+/// not hold up the board of another (NS30).
+fn build_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::Mutex<Vec<(PathBuf, Arc<tokio::sync::Mutex<()>>)>> =
+        std::sync::Mutex::new(Vec::new());
+    // A poisoned map still holds the shared locks: keep serializing.
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, lock)) = locks.iter().find(|(path, _)| path == repo) {
+        return lock.clone();
+    }
+    let lock: Arc<tokio::sync::Mutex<()>> = Arc::default();
+    locks.push((repo.to_path_buf(), lock.clone()));
+    lock
+}
+
 /// The board from the cache, built when a stamp it depends on has moved.
 async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     // One build serves every panel: the board is rebuilt when the log's or the
@@ -932,7 +949,6 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     // costs a few `stat`s and a reference count: no fold, no settings read, no
     // clone and no serialization.
     static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>> = std::sync::Mutex::new(Vec::new());
-    static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let fresh = |key: &BoardKey| {
         CACHE.lock().ok().and_then(|cache| {
             cache
@@ -951,7 +967,8 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     if let Some(board) = key.as_ref().and_then(fresh) {
         return Ok(board);
     }
-    let _building = BUILD.lock().await;
+    let build = build_lock(&state.repo);
+    let _building = build.lock().await;
     // Whoever built while this request waited has already answered it. The key
     // is read before the build, so a write during it files the board under the
     // older key and the next request rebuilds.
@@ -1939,6 +1956,22 @@ mod board_cache_tests {
             .expect("prepare")
             .with_home(home.path().to_path_buf());
         (app, repo, state, home)
+    }
+
+    /// NS30: one repository's build lock is not another's.
+    #[tokio::test]
+    async fn two_repositories_do_not_share_a_build_lock() {
+        let (one, two) = (
+            super::build_lock(std::path::Path::new("/shprd-test/one")),
+            super::build_lock(std::path::Path::new("/shprd-test/two")),
+        );
+        assert!(!Arc::ptr_eq(&one, &two));
+        assert!(Arc::ptr_eq(
+            &one,
+            &super::build_lock(std::path::Path::new("/shprd-test/one"))
+        ));
+        let _held = one.lock().await;
+        assert!(two.try_lock().is_ok(), "another repository's build waited");
     }
 
     #[tokio::test]
