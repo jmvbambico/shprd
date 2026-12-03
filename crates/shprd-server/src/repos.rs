@@ -469,12 +469,18 @@ impl Registry {
     /// coordinator are made if they are not yet. Quick like registering: the
     /// preparation runs on its own thread.
     ///
+    /// A removed root is brought back only when `restore` is set.
+    ///
     /// # Errors
     ///
     /// As [`Registry::register_folder`].
-    pub fn show(&self, folder: &Path) -> Result<RepoInfo, String> {
+    pub fn show(&self, folder: &Path, restore: bool) -> Result<RepoInfo, String> {
         let found = self.register_folder(folder, false)?;
-        self.forget_removal(Path::new(&found.root));
+        // A pane looking at a removed folder again does not undo the removal:
+        // only an explicit add (New space, `restore`) brings it back.
+        if restore {
+            self.forget_removal(Path::new(&found.root));
+        }
         if let Some(slot) = self
             .slots
             .read()
@@ -520,6 +526,14 @@ impl Registry {
             })
             .unwrap_or_default();
         for slot in stale {
+            // A space with unfinished work or a live agent is not retired by a
+            // layout that no longer lists it: it stays served until it is idle.
+            if self
+                .removal_blockers(&slot.id)
+                .is_some_and(|why| !why.is_empty())
+            {
+                continue;
+            }
             self.remove(&slot.id);
         }
         (self.list(), failed)
@@ -1008,6 +1022,9 @@ async fn list_repos(State(registry): State<Arc<Registry>>) -> Json<ReposDto> {
 #[derive(Deserialize)]
 struct FolderBody {
     folder: String,
+    /// Bring a removed space back (only New space sends it).
+    #[serde(default)]
+    restore: bool,
 }
 
 async fn add_repo(
@@ -1016,10 +1033,11 @@ async fn add_repo(
     Json(body): Json<FolderBody>,
 ) -> Result<Json<RepoInfo>, ApiReject> {
     token_only(&door)?;
-    let found = tokio::task::spawn_blocking(move || registry.show(Path::new(&body.folder)))
-        .await
-        .map_err(|err| ApiReject::internal(err.to_string()))?
-        .map_err(ApiReject::bad_request)?;
+    let found =
+        tokio::task::spawn_blocking(move || registry.show(Path::new(&body.folder), body.restore))
+            .await
+            .map_err(|err| ApiReject::internal(err.to_string()))?
+            .map_err(ApiReject::bad_request)?;
     Ok(Json(found))
 }
 
@@ -1106,6 +1124,23 @@ async fn drop_repo(
     Json(body): Json<FolderBody>,
 ) -> Result<StatusCode, ApiReject> {
     token_only(&door)?;
+    let folder = body.folder.clone();
+    let reg = Arc::clone(&registry);
+    let blockers = tokio::task::spawn_blocking(move || reg.removal_blockers(&folder))
+        .await
+        .map_err(|err| ApiReject::internal(err.to_string()))?;
+    let Some(blockers) = blockers else {
+        return Err(ApiReject::not_found(format!(
+            "no repository {:?} is registered",
+            body.folder
+        )));
+    };
+    if !blockers.is_empty() {
+        return Err(ApiReject::refused(format!(
+            "this space cannot be stopped yet: {}",
+            blockers.join("; ")
+        )));
+    }
     if registry.unregister(&body.folder) {
         Ok(StatusCode::NO_CONTENT)
     } else {
