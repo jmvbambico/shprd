@@ -1459,8 +1459,8 @@ mod tests {
         append(&mut log, status("T1", 1));
         let newer = load(log.path());
         let (old_state, new_state) = (
-            older.state().expect("older state"),
-            newer.state().expect("newer state"),
+            older.state().unwrap_or_else(|err| panic!("{err}")),
+            newer.state().unwrap_or_else(|err| panic!("{err}")),
         );
         assert!(
             std::sync::Arc::ptr_eq(&old_state.tasks["T2"], &new_state.tasks["T2"]),
