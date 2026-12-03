@@ -25,6 +25,8 @@ Modes:
               exit without answering (the reconnect case)
     quiet     answer `hello` and `events.subscribe`, then answer nothing at all
               (the timeout case)
+    chatty    answer `hello` and `events.subscribe`, answer no call after that,
+              but send a heartbeat for each one (a busy core that still talks)
     missed    answer normally, then send a `missed` notice with a fresh set, as
               a subscriber that fell behind receives (M7ef §2.4)
     doc       answer normally, then send a `doc` event naming `herdr-app`, which
@@ -332,6 +334,9 @@ class Fake:
         if method == "events.subscribe":
             return self.subscribe(message)
         if self.mode == "quiet":
+            return
+        if self.mode == "chatty":
+            self.write_event("heartbeat", {"seq": 302})
             return
         if method == "terminal.list":
             self.list_calls += 1

@@ -134,6 +134,14 @@ struct Inner {
     /// Panes a test scripted `read` to fail on, with the reason: a pane the
     /// host still knows, whose screen it will not hand over.
     read_failures: HashMap<PaneId, String>,
+    /// Calls a test scripted to fail, by call name: how many more answers fail
+    /// (`None` is every one) and with what reason.
+    call_failures: HashMap<&'static str, (Option<u32>, String)>,
+    /// Panes whose `agent_state` a test scripted to fail, with the reason.
+    state_failures: HashMap<PaneId, String>,
+    /// Tabs whose agent a test scripted as `live` (or not) regardless of its
+    /// state: a host that still lists a finished agent as working.
+    live_overrides: HashMap<TabId, bool>,
     /// Programs a test scripted to end, and with what code.
     exits: HashMap<PaneId, Option<i32>>,
     /// When set, a coordinator spawned from now on has already ended with this
@@ -185,6 +193,9 @@ impl Inner {
             process_groups: HashMap::new(),
             close_failures: HashMap::new(),
             read_failures: HashMap::new(),
+            call_failures: HashMap::new(),
+            state_failures: HashMap::new(),
+            live_overrides: HashMap::new(),
             exits: HashMap::new(),
             exit_at_start: None,
             worker_exit_at_start: None,
@@ -233,6 +244,24 @@ impl Inner {
     }
 
     /// Fail the way a real host does when the id is gone.
+    /// Fails the named call when a test scripted it to, spending one of its
+    /// scripted failures.
+    fn scripted_failure(&mut self, call: &'static str) -> Result<()> {
+        let Some((left, reason)) = self.call_failures.get_mut(call) else {
+            return Ok(());
+        };
+        let reason = reason.clone();
+        match left {
+            Some(0) => {
+                self.call_failures.remove(call);
+                return Ok(());
+            }
+            Some(n) => *n -= 1,
+            None => {}
+        }
+        Err(MuxError::command(call, reason))
+    }
+
     fn require_pane(&self, pane: &PaneId) -> Result<()> {
         if self.panes.contains(pane) {
             Ok(())
@@ -443,6 +472,31 @@ impl FakeMux {
         if let Ok(mut inner) = self.lock() {
             inner.panes.insert(pane.clone());
             inner.read_failures.insert(pane.clone(), reason.into());
+        }
+    }
+
+    /// Make the next `times` answers of a call fail with a host error (`None`:
+    /// every answer). `call` is one of `list_agents`, `list_coordinators`,
+    /// `list_spaces`, `list_tabs` or `agent_state`.
+    pub fn failing_call(&self, call: &'static str, times: Option<u32>, reason: impl Into<String>) {
+        if let Ok(mut inner) = self.lock() {
+            inner.call_failures.insert(call, (times, reason.into()));
+        }
+    }
+
+    /// Make `agent_state` fail for `pane` alone with a host error: one slow or
+    /// broken answer among healthy ones.
+    pub fn failing_state_of(&self, pane: &PaneId, reason: impl Into<String>) {
+        if let Ok(mut inner) = self.lock() {
+            inner.state_failures.insert(pane.clone(), reason.into());
+        }
+    }
+
+    /// Script whether the host lists `tab`'s agent as live, whatever its state:
+    /// `false` with a `Working` state is a finished agent with a stale state.
+    pub fn set_live(&self, tab: &TabId, live: bool) {
+        if let Ok(mut inner) = self.lock() {
+            inner.live_overrides.insert(tab.clone(), live);
         }
     }
 
@@ -742,7 +796,8 @@ impl Host for FakeMux {
     }
 
     fn list_coordinators(&self) -> Result<Vec<LiveAgent>> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
+        inner.scripted_failure("list_coordinators")?;
         Ok(inner
             .coordinators
             .iter()
@@ -774,6 +829,7 @@ impl Host for FakeMux {
     fn list_spaces(&self) -> Result<Vec<Workspace>> {
         let mut inner = self.lock()?;
         inner.calls.push(Call::ListSpaces);
+        inner.scripted_failure("list_spaces")?;
         if !self.caps.list_spaces {
             return Err(MuxError::Unsupported("listing spaces"));
         }
@@ -862,6 +918,7 @@ impl Host for FakeMux {
     fn list_tabs(&self, space: &WorkspaceId) -> Result<Vec<Tab>> {
         let mut inner = self.lock()?;
         inner.calls.push(Call::ListTabs(space.clone()));
+        inner.scripted_failure("list_tabs")?;
         if inner.space(space).is_none() {
             return Err(MuxError::not_found("space", space));
         }
@@ -1083,6 +1140,7 @@ impl Host for FakeMux {
     fn list_agents(&self) -> Result<Vec<LiveAgent>> {
         let mut inner = self.lock()?;
         inner.calls.push(Call::ListAgents);
+        inner.scripted_failure("list_agents")?;
         let agents = inner.agents.clone();
         Ok(agents
             .into_iter()
@@ -1097,7 +1155,11 @@ impl Host for FakeMux {
                         AgentState::Unknown
                     });
                 LiveAgent {
-                    live: state != AgentState::Done,
+                    live: inner
+                        .live_overrides
+                        .get(&tab.id)
+                        .copied()
+                        .unwrap_or(state != AgentState::Done),
                     state,
                     tab,
                     task: meta.task,
@@ -1260,6 +1322,10 @@ impl Host for FakeMux {
     fn agent_state(&self, pane: &PaneId) -> Result<AgentState> {
         let mut inner = self.lock()?;
         inner.calls.push(Call::AgentState(pane.clone()));
+        inner.scripted_failure("agent_state")?;
+        if let Some(reason) = inner.state_failures.get(pane) {
+            return Err(MuxError::command("agent_state", reason.clone()));
+        }
         inner.require_pane(pane)?;
         if let Some((polls, state)) = inner.pending.get_mut(pane) {
             if *polls == 0 {
@@ -1919,5 +1985,30 @@ mod tests {
             Duration::from_millis(50),
         ));
         assert!(outcome.output.is_some());
+    }
+
+    #[test]
+    fn scripted_call_failures_spend_their_count_and_then_clear() {
+        let mux = FakeMux::default();
+        mux.failing_call("list_agents", Some(2), "slow");
+        assert!(mux.list_agents().is_err());
+        assert!(mux.list_agents().is_err());
+        assert!(mux.list_agents().is_ok());
+        mux.failing_call("list_spaces", None, "down");
+        assert!(mux.list_spaces().is_err());
+        assert!(mux.list_spaces().is_err());
+        mux.failing_call("list_coordinators", None, "down");
+        assert!(mux.list_coordinators().is_err());
+    }
+
+    #[test]
+    fn a_state_call_can_fail_for_one_pane_alone() {
+        let mux = FakeMux::default().with_starter_tab();
+        let pane = PaneId::new("p-broken");
+        mux.failing_state_of(&pane, "terminal.get timed out");
+        assert!(matches!(
+            mux.agent_state(&pane),
+            Err(MuxError::Command { .. })
+        ));
     }
 }

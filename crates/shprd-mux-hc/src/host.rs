@@ -577,6 +577,11 @@ struct Inner {
     /// The `herdr-app` document's value as last read, for the pane ids the
     /// parsed layout does not keep.
     layout: Mutex<Value>,
+    /// Whether `layout` can be trusted without a read: set by a read, cleared by
+    /// anything this host does that can change the layout (a window command, a
+    /// document write, a terminal run or removal). The core's own `doc` events
+    /// mark the fold stale, which also forces a read.
+    layout_valid: std::sync::atomic::AtomicBool,
 }
 
 /// The last state `subscribe` reported, so a diff is never reported twice.
@@ -674,6 +679,7 @@ impl HcHost {
                 changes: Mutex::new(changes),
                 seen: Mutex::new(Seen::default()),
                 layout: Mutex::new(Value::Null),
+                layout_valid: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // The baseline the first `subscribe` diffs against, read now so a
@@ -769,6 +775,7 @@ impl HcHost {
 
     /// One call, as the client's own error.
     fn core(&self, method: &str, params: Value) -> CoreResult<Value> {
+        self.touch_layout(method);
         self.inner
             .driver
             .block_on(self.inner.client.call(method, params))
@@ -777,6 +784,7 @@ impl HcHost {
 
     /// One call with a timeout, as the client's own error.
     fn core_with(&self, method: &str, params: Value, timeout: Duration) -> CoreResult<Value> {
+        self.touch_layout(method);
         self.inner
             .driver
             .block_on(self.inner.client.call_with(method, params, timeout))
@@ -858,8 +866,34 @@ impl HcHost {
         })
     }
 
-    /// Read the `herdr-app` document, take it into the fold, and answer it.
+    /// Notes that `method` may change the layout, so the next lookup reads it.
+    fn touch_layout(&self, method: &str) {
+        if !matches!(
+            method,
+            "doc.get" | "terminal.get" | "terminal.list" | "terminal.read" | "terminal.wait"
+        ) {
+            self.inner
+                .layout_valid
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The layout and the fold's state, reading the `herdr-app` document only
+    /// when it may have changed.
+    ///
+    /// A lookup used to re-read the document every time: one `doc.get` per
+    /// space listing, six readings a pass. The read is kept while nothing this
+    /// host did can have changed it and the fold holds no `doc` event or reset
+    /// that says otherwise.
     fn refresh_layout(&self) -> Result<State> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let state = self.inner.client.state();
+        if self.inner.layout_valid.load(SeqCst) && state.synced && !state.is_stale() {
+            return Ok(state);
+        }
+        // Cleared before the read: a change racing it leaves the next lookup to
+        // read again instead of trusting this one.
+        self.inner.layout_valid.store(false, SeqCst);
         let value = self
             .inner
             .driver
@@ -869,6 +903,7 @@ impl HcHost {
         if let Ok(mut layout) = self.inner.layout.lock() {
             *layout = value;
         }
+        self.inner.layout_valid.store(true, SeqCst);
         Ok(self.inner.client.state())
     }
 
@@ -940,6 +975,9 @@ impl HcHost {
         if !self.window_attached() {
             return Err(MuxError::unsupported(what));
         }
+        self.inner
+            .layout_valid
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.inner
             .window
             .call(command, args)
@@ -1119,6 +1157,14 @@ impl Host for HcHost {
     /// or space it was placed in.
     fn list_coordinators(&self) -> Result<Vec<LiveAgent>> {
         let state = self.inner.client.state();
+        // Before the first snapshot (or after a reset) the fold is empty: that is
+        // "could not tell", never "there is no coordinator".
+        if !state.synced {
+            return Err(MuxError::command(
+                "list coordinators",
+                "herdr-core has not sent its terminals yet",
+            ));
+        }
         Ok(state
             .terminals()
             .filter_map(|terminal| {
@@ -1429,7 +1475,7 @@ impl Host for HcHost {
         let state = self.inner.client.state();
         // No snapshot yet (or the link died and the fold was forgotten): that
         // is "could not tell", never "there are no agents".
-        if state.seq == 0 {
+        if !state.synced {
             return Err(MuxError::command(
                 "list agents",
                 "herdr-core has not sent its terminals yet",
@@ -1781,7 +1827,7 @@ fn diff_seen(seen: &mut Seen, now: &State) -> Vec<MuxEvent> {
         // A lost connection empties the fold until a fresh subscription answers
         // (`Fold::reset`): that is no news about any terminal, so nothing is
         // reported exited until the core says what is there again.
-        let reset = now.seq == 0 && now.terminals.is_empty();
+        let reset = !now.synced;
         for terminal in now.terminals() {
             let address = terminal.bare_address().to_string();
             let state = reported_state(terminal);
@@ -2195,6 +2241,7 @@ mod tests {
         .unwrap();
         let mut live = State {
             seq: 4,
+            synced: true,
             ..State::default()
         };
         live.terminals.insert("t1".into(), terminal);
@@ -2212,6 +2259,7 @@ mod tests {
         // Once the core answers again without the terminal, it is gone.
         let after = State {
             seq: 5,
+            synced: true,
             ..State::default()
         };
         let events = diff_seen(&mut seen, &after);

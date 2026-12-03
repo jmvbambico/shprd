@@ -484,6 +484,39 @@ fn a_reviewed_task_whose_worktree_cannot_be_read_is_not_landed_even_with_no_live
     );
 }
 
+/// A facts source whose host cannot be asked.
+struct UnreadableHost;
+
+impl FactsSource for UnreadableHost {
+    fn pr(&self, _task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        Some(PrFacts::default())
+    }
+
+    fn live(&self, _state: &RunState) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn live_checked(&self, _state: &RunState) -> Option<BTreeSet<String>> {
+        None
+    }
+}
+
+#[test]
+fn a_host_that_cannot_be_asked_is_unknown_so_the_pass_takes_no_step_on_it() {
+    let log = vec![started()];
+    let fixture = Fixture::new(log);
+    let started_calls = Arc::new(Mutex::new(Vec::new()));
+    let worker = fixture.worker(
+        Arc::new(UnreadableHost),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&started_calls)),
+    );
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.steps.is_empty(), "{:?}", report.steps);
+    assert!(started_calls.lock().expect("lock").is_empty());
+}
+
 #[test]
 fn a_forge_that_cannot_be_asked_yields_no_action_that_depends_on_it() {
     // The forge fails every call, as one that is down would. A readiness
@@ -4039,6 +4072,39 @@ fn live_pr_facts(open: bool, merged: bool, look: Option<bool>) -> PrFacts {
     let state = fixture.state();
     let task = state.tasks.get("A").expect("task A");
     facts.pr(task, &state).expect("the forge answered")
+}
+
+#[test]
+fn a_stalled_gap_restarts_the_idle_clock_and_a_host_error_is_unknown_not_empty() {
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let shared: SharedForge = Arc::new(SharedFake::new(Vec::new()));
+    let answer: Arc<std::sync::Mutex<Option<BTreeSet<String>>>> =
+        Arc::new(std::sync::Mutex::new(Some(BTreeSet::from([
+            "A".to_string()
+        ]))));
+    let reading_answer = Arc::clone(&answer);
+    let facts = shprd_server::LiveFacts::new(shared, Arc::new(|_state| BTreeSet::new()))
+        .with_reading(Arc::new(move |_state| {
+            let idle = reading_answer.lock().expect("lock").clone()?;
+            Some((idle.clone(), idle, BTreeMap::new()))
+        }));
+    let state = fixture.state();
+    let first = facts.reading(&state, 1_000).expect("read");
+    assert_eq!(first.idle.get("A"), Some(&1_000));
+    // A pass later, in step: the clock keeps its first sighting.
+    let second = facts.reading(&state, 16_000).expect("read");
+    assert_eq!(second.idle.get("A"), Some(&1_000));
+    // The host cannot be asked: unknown, never "nothing is live"; the clocks
+    // are left as they were.
+    *answer.lock().expect("lock") = None;
+    assert!(facts.reading(&state, 31_000).is_none());
+    // Passes stalled for minutes: two sightings that far apart prove nothing
+    // about the time between them, so the clock starts over.
+    *answer.lock().expect("lock") = Some(BTreeSet::from(["A".to_string()]));
+    let third = facts.reading(&state, 400_000).expect("read");
+    assert_eq!(third.idle.get("A"), Some(&400_000));
 }
 
 #[test]

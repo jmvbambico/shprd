@@ -155,11 +155,21 @@ pub(crate) fn worker_with_hub(
         }
         crate::cmd::spawn::live_tasks_checked(&*checked_host, &checked_home, state)
     });
+    let reading_repo = repo.display().to_string();
+    let reading_home = home.to_path_buf();
+    let reading_host = std::sync::Arc::clone(&host);
+    let reading: shprd_server::ReadingFn = std::sync::Arc::new(move |state| {
+        if record_only() || Path::new(&reading_repo).file_name().is_none() {
+            return Some(Default::default());
+        }
+        crate::cmd::spawn::host_reading(&*reading_host, &reading_home, state)
+    });
     let facts: std::sync::Arc<dyn shprd_server::FactsSource> = std::sync::Arc::new(
         shprd_server::LiveFacts::new(forge.clone(), live)
             .with_idle(idle)
             .with_blocked(blocked)
-            .with_checked(checked),
+            .with_checked(checked)
+            .with_reading(reading),
     );
     let spawn_home = home.to_path_buf();
     let spawn_actor = actor.clone();
