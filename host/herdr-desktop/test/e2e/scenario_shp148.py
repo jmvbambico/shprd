@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
-"""SHP-163: remove a space from the sidebar, in one private Herdr window, with no pointer.
+"""SHP-148: menus, Settings and desktop leftovers (D9, ND7, ND17), in one private Herdr window.
 
-    python3 test/e2e/scenario_remove.py --shprd target/debug/shprd --mods host/herdr-desktop --out DIR
+    python3 test/e2e/scenario_shp148.py --shprd target/debug/shprd --mods host/herdr-desktop --out DIR
 
-Two folders become spaces: `scratchpad` (a repository with no task: removable) and `busy`
-(a run with unfinished tasks, no program running: refused). The window has no pointer driver
-that leaves the person's foreground alone, so the row menu and its question are driven by the
-spaces mod's own commands (`herdr-app do shprd-spaces.menu:<space>`, `menu-pick:remove`,
-`confirm-yes`, `confirm-ok`), each of which runs the function the click calls. Screenshots:
+One folder becomes a space (`shop`) with a coordinator tab. The window has no pointer driver that
+leaves the person's foreground alone, so Settings is opened by the spaces mod's own
+`settings:<page>[:<verb>]` command, which runs the function the click calls. Screenshots:
 
-    01-sidebar            both spaces listed
-    02-menu               the scratchpad's menu with Remove space…
-    03-question           "Remove “scratchpad”?" and what stays
-    04-sidebar-after      scratchpad gone from the sidebar (and `GET /api/repos`)
-    05-refusal            the busy space refused, naming its unfinished tasks
+    00-window                                   the shprd layout before anything else
+    01-d9-tab-named-T37-lost-task               a props-less chat tab named T37
+    02-d9-tab-named-Terminal2-is-coordinator-chat  a tab named Terminal2 (only a name) stays the coordinator chat
+    03-nd17-settings-agents                     Settings, Agents page, drawn at the window's size
+    04-nd7-open-settings-moved-to-remote        Settings already open; asking for Remote moves it there
 
-Isolation: the same private app home, HC session and XDG dirs as `scenario.py`, plus a private
-HOME and stand-ins for every agent program first on PATH, so no real claude/codex ever starts
-(a coordinator is prepared as soon as a space with a run is shown). Torn down by recorded pid.
+Isolation: a private app home, HC session, XDG dirs and HOME, plus stand-ins for every agent
+program first on PATH, so no real claude/codex ever starts. Torn down by recorded pid.
 """
 import argparse
 import json
