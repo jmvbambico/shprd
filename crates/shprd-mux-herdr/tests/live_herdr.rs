@@ -118,6 +118,28 @@ fn the_whole_adapter_works_against_an_isolated_server() {
         shprd_mux::AgentState::Unknown
     );
 
+    // HERDR-DONE: a plugin reports working then idle on a pane nobody is
+    // focused on; herdr shows `done` ("idle, not looked at yet"), which must
+    // read as Idle and never as an exit.
+    for state in ["working", "idle"] {
+        let reported = server
+            .herdr(&[
+                "pane",
+                "report-agent",
+                "--source",
+                "shprd:test",
+                "--agent",
+                "shprd-test",
+                "--state",
+                state,
+                pane.as_str(),
+            ])
+            .unwrap();
+        assert!(reported.status.success(), "{reported:?}");
+    }
+    assert_eq!(mux.agent_state(&pane).unwrap(), shprd_mux::AgentState::Idle);
+    assert!(mux.exit_of(&pane).unwrap().is_none());
+
     // Events: at least a baseline, and an empty or non-empty answer, never an
     // error, from a server that just answered everything else.
     let events = mux.subscribe(Duration::from_millis(1)).unwrap();
