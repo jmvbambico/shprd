@@ -957,8 +957,9 @@ export class Client {
    * at once with `{id, root, dir}`; the service prepares the repository's space and
    * coordinator in the background. It is idempotent, so a repeat is only an answer.
    */
-  async register(folder = this.folder) {
-    return this.call("POST", "/api/repos", { body: { folder } });
+  async register(folder = this.folder, { restore = false } = {}) {
+    // `restore` brings back a space the person removed; only New space sends it.
+    return this.call("POST", "/api/repos", { body: restore ? { folder, restore: true } : { folder } });
   }
 
   /**
