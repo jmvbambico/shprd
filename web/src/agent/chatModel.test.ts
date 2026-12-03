@@ -16,6 +16,7 @@ function page(over: Partial<ChatDto> = {}): ChatDto {
     older: null,
     note: null,
     question: null,
+    failure: null,
     ...over,
   };
 }

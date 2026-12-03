@@ -683,6 +683,25 @@ test("the transcript's copy replaces the echo: no duplicate, no flicker", async 
   assert.equal(view.myEchoes().length, 0);
 });
 
+test("a late delivery failure is drawn over a chat with messages, the words come back and the echo is marked failed", async () => {
+  const { view } = panel([page({ cursor: "s1@1" })]);
+  await view.pull(COORDINATOR, view.slot);
+  view.input.set_value("what landed?");
+  await view.send();
+  assert.equal(view.input.value(), "", "emptied while the send is in flight");
+  const failure = "Your last message was not delivered: the pane is gone. Nothing was sent";
+  view.client.call = async () => page({ messages: [], cursor: "s1@1", failure });
+  await view.pull(COORDINATOR, view.slot);
+  assert.equal(view.chat.messages.length > 0, true, "the chat has messages, so the note would not be drawn");
+  assert.equal(view.refusal, failure, "the line is shown");
+  assert.equal(view.input.value(), "what landed?", "the words are back in the composer");
+  const echo = view.myEchoes()[0];
+  assert.equal(echo.failed, true, "the echo is marked failed");
+  const shown = withEchoes(view.chat, view.myEchoes()).messages.at(-1).text;
+  assert.match(shown, /what landed\?\n.*not delivered/);
+  assert.equal(settleEchoes([echo], [], echo.at_ms + 10 * 60_000).length, 1, "a failed echo outlives the two minutes");
+});
+
 test("two identical turns keep two echoes, and one transcript line settles only one", () => {
   const a = echoOf({ text: "ok" }, 1000);
   const b = echoOf({ text: "ok" }, 1001);

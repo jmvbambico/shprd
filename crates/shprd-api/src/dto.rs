@@ -2071,6 +2071,10 @@ pub struct ChatDto {
     /// The question the agent's terminal is waiting on, when it is: the chat
     /// shows it as a card and answers it with `POST /api/chat/answer`.
     pub question: Option<ChatQuestionDto>,
+    /// A message that failed delivery after the send had already been accepted,
+    /// in words, said once on the next page. It is its own field, not the
+    /// `note`, because a chat that has messages never shows the note.
+    pub failure: Option<String>,
 }
 
 /// One choice of a waiting question.

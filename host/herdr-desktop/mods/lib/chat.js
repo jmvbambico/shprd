@@ -334,14 +334,38 @@ export function settleEchoes(echoes, messages, now = Date.now()) {
     const at = left.findIndex((echo) => confirms(echo, message));
     if (at !== -1) left.splice(at, 1);
   }
-  return left.filter((echo) => now - echo.at_ms < ECHO_TTL_MS);
+  // A failed echo is the record of a lost message: it stays until the person sends again.
+  return left.filter((echo) => echo.failed === true || now - echo.at_ms < ECHO_TTL_MS);
 }
+
+/**
+ * A page said the newest message of `slot` failed delivery late (`failure`):
+ * that echo is marked failed (it stays, with a line saying so, and does not
+ * expire) and its words are handed back for the composer.
+ *
+ * Returns `{ echoes, words }`; `words` is `null` when the slot has no live echo.
+ */
+export function failLatest(echoes, slot) {
+  const list = (echoes ?? []).slice();
+  for (let at = list.length - 1; at >= 0; at -= 1) {
+    if (list[at].slot !== slot || list[at].failed === true) continue;
+    const words = list[at].typed ?? list[at].text;
+    list[at] = { ...list[at], failed: true };
+    return { echoes: list, words };
+  }
+  return { echoes: list, words: null };
+}
+
+/** The line under a failed echo's words. */
+export const NOT_DELIVERED = "⚠ not delivered";
 
 /** The chat as drawn: what the transcript holds, then the turns it has not shown yet. */
 export function withEchoes(chat, echoes) {
   if (!echoes || echoes.length === 0) return chat;
   const messages = (chat?.messages ?? []).concat(
-    echoes.map((echo) => normalize({ role: "user", text: echo.shown, tools: [], at_ms: echo.at_ms })),
+    echoes.map((echo) =>
+      normalize({ role: "user", text: echo.failed === true ? `${echo.shown}\n${NOT_DELIVERED}` : echo.shown, tools: [], at_ms: echo.at_ms }),
+    ),
   );
   return { ...chat, messages };
 }
