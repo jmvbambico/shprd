@@ -1715,9 +1715,17 @@ fn check_reported(
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
     if found.status != TaskStatus::Working {
+        let expected = match found.status {
+            TaskStatus::Failed | TaskStatus::Passed => {
+                "Working. This attempt already has a verdict, so the engine starts the next \
+                 attempt itself: stop and wait for it, and do not hand in or redo the work \
+                 here. Report on the new attempt when it starts"
+            }
+            _ => "Working",
+        };
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
-            expected: "Working",
+            expected,
             found: found.status,
         });
     }
@@ -4400,6 +4408,26 @@ mod tests {
         match state.escalations.first() {
             Some(item) => assert_eq!(item.task.as_deref(), Some("a")),
             None => panic!("escalation missing"),
+        }
+    }
+
+    #[test]
+    fn a_hand_in_on_a_failed_task_says_what_the_worker_can_do() {
+        let log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            spawned(3, "a", 1, "agent-1"),
+            reported_with(4, "a", 1, ReportStatus::Failed),
+            reported(5, "a", 1, &["src/a"]),
+        ];
+        match refused_append(&log) {
+            RuleError::WrongStatus {
+                expected, found, ..
+            } => {
+                assert_eq!(found, TaskStatus::Failed);
+                assert!(expected.contains("wait for it"), "{expected}");
+            }
+            other => panic!("{other:?}"),
         }
     }
 
