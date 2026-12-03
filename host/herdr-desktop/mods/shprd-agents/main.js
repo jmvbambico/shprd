@@ -6,8 +6,11 @@
 // coordinator), its role and program, and under it its state and age — and a click
 // opens that task's thread in the Tasks panel.
 //
-// The rows are `lib/tree.js`'s `agentRows` over `GET /api/state`'s `live_agents`
-// (the contract is written there). "Grouped" folds the rows under their space.
+// The rows are `lib/tree.js`'s `agentRows` over `GET /api/live-agents`: the live
+// agents of every space the service knows, in one read (the contract is written in
+// `tree.js`). The pane asks conditionally on a short beat (a `304` with no body
+// while nothing moved). "Grouped" folds the rows under their space; ungrouped, a
+// row names its space.
 //
 // Layout: the Spaces mod's own column in `layouts/shprd.json`, below it.
 
@@ -15,19 +18,20 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { knownAgents, nextCommand, run, setShared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { UNCHANGED, attach, downNotice, forgetAll, onNoService, onReadError, singleFlight } from "./lib/client.js";
 import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { agentRows, herdrSpaceOf } from "./lib/tree.js";
-import { followFeed } from "./lib/feed.js";
+import { agentRows, herdrSpaceOf, mergeViews } from "./lib/tree.js";
 import { writePick } from "./lib/picks.js";
 
+
+/** How often the pane asks the service for every space's agents, ms (a `304` while nothing moved). */
+export const BEAT_MS = 5000;
 
 export default class Agents extends View {
   init(_props, cx) {
     this.cx = cx;
     this.state = null;
-    adoptCache(this);
     this.failure = null;
     this.client = null;
     this.grouped = this.load("grouped", false) === true;
@@ -43,10 +47,9 @@ export default class Agents extends View {
       }
     });
     this.refresh();
-    // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
-    // only when the reader's token names a board it does not hold, and on its own slow floor.
-    followFeed(this, cx);
-    watchSwitch(this, cx);
+    // Every space's agents come in one conditional read, so a space that is not shown
+    // is as live as the shown one; nothing here follows the shown repository.
+    cx.timer.every(BEAT_MS, (cx) => this.refresh(cx));
     // Commands, for a key, the palette or a script: `grouped` flips the toggle and
     // `open:<agent id>` does what a click on that row does.
     cx.spawn(async () => {
@@ -82,10 +85,16 @@ export default class Agents extends View {
       }
       this.client = next.client;
       const quiet = this.failure === null && !this.holding;
-      const changed = await readBoard(this);
+      const answer = await this.client.liveAgents(this.state?.version ?? null);
       this.failure = null;
-      // A 304 is the board this pane already draws: no repaint (D19).
-      if (!changed && quiet) return;
+      this.readAt = Date.now();
+      this.holding = null;
+      // A 304 is the answer this pane already draws: no repaint (D19).
+      if (answer === UNCHANGED) {
+        if (quiet) return;
+      } else {
+        this.state = mergeViews(answer);
+      }
     } catch (err) {
       // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
       onReadError(this, err);
@@ -127,7 +136,8 @@ export default class Agents extends View {
   open(row) {
     this.picked = row.id;
     if (row.task) {
-      const task = (this.state?.tasks ?? []).find((entry) => entry.id === row.task);
+      // The task of the row's own space: two repositories can each have a `T-1`.
+      const task = (this.state?.tasks ?? []).find((entry) => entry.id === row.task && (!row.space || entry.space === row.space));
       openTaskChat({ task: row.task, herdr: herdrSpaceOf(this.state, row.space ?? task?.space, spaces()) }, { card: row.state === "needs_you" });
     } else if (row.space) {
       // A coordinator's row: show the space and select the coordinator's tab, or
@@ -135,7 +145,10 @@ export default class Agents extends View {
       // picked space with no tab selected shows whatever was selected before
       // (D13).
       writePick(row.space);
-      const found = (spaces() ?? []).find((entry) => entry?.id === row.space);
+      const herdr = herdrSpaceOf(this.state, row.space, spaces());
+      const found = (spaces() ?? []).find((entry) => entry?.id === herdr);
+      // A coordinator of another space: show that space first, as a task's row does.
+      if (found && !found.active) run("space.select", { id: found.id });
       // The tab shprd made for a space's coordinator names it (`shprd-coordinator-<space>`).
       const tab = (found?.tabs ?? []).find((entry) => /(^|\/)shprd-coordinator(-|$)/.test(String(entry?.id ?? "")));
       if (tab) run("tab.select", { id: tab.id });
@@ -144,7 +157,6 @@ export default class Agents extends View {
   }
 
   render() {
-    syncRepo(this);
     const t = theme();
     const colors = tone(t);
     const rows = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;
@@ -281,7 +293,8 @@ export default class Agents extends View {
               .items_center()
               .text_size(TEXT.label)
               .text_color(row.state === "needs_you" ? colors.waiting : t.dim)
-              .child(row.line),
+              .truncate()
+              .child(this.grouped || !row.spaceName ? row.line : `${row.spaceName} · ${row.line}`),
           ),
       );
   }
