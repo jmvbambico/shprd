@@ -286,6 +286,24 @@ test("a confirmed Accept that a later pass did not merge steps aside with that p
   assert.equal(opt.errorLine(opt.overlay(landed, FOLDER, opt.read().ops)), null);
 });
 
+test("a quiet board that moved past the press and still reads Ready steps an Accept aside (ND5)", () => {
+  const raw = { ...board(), seq: 40 };
+  const cache = cacheWith(raw);
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER });
+  assert.equal(op.fromSeq, 40);
+  opt.confirm(op.id, Date.now() - 10_000);
+  // The same board: nothing moved, so it holds and nothing is claimed.
+  assert.equal(opt.resolved(opt.read().ops[0], raw), "waiting");
+  // The approval is in the log (seq moved) but the task still reads as at the press, and no
+  // pass time is on the board (a 304 keeps the old one): it is held by something else.
+  const after = { ...raw, seq: 41 };
+  assert.equal(opt.resolved(opt.read().ops[0], after), "stalled");
+  // Read as Merging by the service: the word changed, which is the outcome, not a stall.
+  const merging = { ...after, tasks: [{ ...raw.tasks[0], derived: { status: "merging", reason: "Landing" } }, ...raw.tasks.slice(1)] };
+  assert.equal(opt.resolved(opt.read().ops[0], merging), "waiting");
+  assert.ok(cache);
+});
+
 test("a spawn verb is not called unanswered while its spawn can still be running (ND1)", () => {
   const raw = board();
   const now = Date.now();

@@ -144,6 +144,11 @@ pub struct LiveFacts {
     /// The live reading that says when the host could not be asked; `None`
     /// trusts [`LiveFacts::live`] always.
     pub checked: Option<CheckedLiveFn>,
+    /// When each task's pull request was first seen without a checks verdict at
+    /// its current head, kept across passes: the head, when, and how many
+    /// `keep waiting` answers had been given then (a new one restarts the wait).
+    /// A restart of the service starts the wait again, which only delays a card.
+    seen_unsettled: std::sync::Mutex<BTreeMap<String, (String, u64, usize)>>,
     /// When each task was first seen idle, kept across passes.
     seen_idle: std::sync::Mutex<BTreeMap<String, u64>>,
 }
@@ -157,7 +162,57 @@ impl LiveFacts {
             idle: None,
             blocked: None,
             checked: None,
+            seen_unsettled: std::sync::Mutex::new(BTreeMap::new()),
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The pull request facts for a status read from the forge: the verdict, and
+    /// when the pull request was first seen without one at this head.
+    fn pr_facts(
+        &self,
+        task: &Task,
+        state: &RunState,
+        status: shprd_git::forge::PrStatus,
+        number: u64,
+    ) -> PrFacts {
+        let open = !status.merged;
+        let unsettled = open && status.checks_passed.is_none();
+        let mut seen = self
+            .seen_unsettled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let since = if unsettled {
+            let kept = shprd_core::gate::checks_kept_waiting(state, &task.id, &status.head_sha);
+            let now = SystemClock.now_ms();
+            let entry = seen
+                .entry(task.id.clone())
+                .and_modify(|(head, at, kept_then)| {
+                    if *head != status.head_sha || *kept_then != kept {
+                        *head = status.head_sha.clone();
+                        *at = now;
+                        *kept_then = kept;
+                    }
+                })
+                .or_insert((status.head_sha.clone(), now, kept));
+            Some(entry.1)
+        } else {
+            seen.remove(&task.id);
+            None
+        };
+        PrFacts {
+            open,
+            merged: status.merged,
+            checks: status.checks_passed,
+            head: Some(status.head_sha),
+            number: Some(number),
+            checks_since_ms: since,
+            checks_none_reported: unsettled && status.checks_detail.none_reported,
+            checks_unfinished: if unsettled {
+                status.checks_detail.unfinished
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -186,7 +241,7 @@ impl FactsSource for LiveFacts {
     /// The pull request is found by the task's branch, which is how
     /// `shprd_git::land` finds it too, so a pull request a human opened by hand
     /// for that branch counts as the task's.
-    fn pr(&self, task: &Task, _state: &RunState) -> Option<PrFacts> {
+    fn pr(&self, task: &Task, state: &RunState) -> Option<PrFacts> {
         let branch = task
             .latest_attempt()
             .map(|attempt| attempt.branch.as_str())?;
@@ -195,13 +250,7 @@ impl FactsSource for LiveFacts {
         match forge.find_open(branch) {
             Ok(Some(found)) => {
                 let status = forge.status(found.number).ok()?;
-                Some(PrFacts {
-                    open: !status.merged,
-                    merged: status.merged,
-                    checks: status.checks_passed,
-                    head: Some(status.head_sha),
-                    number: Some(found.number),
-                })
+                Some(self.pr_facts(task, state, status, found.number))
             }
             Ok(None) => {
                 // Nothing is open. A pull request the log knows about may still
@@ -228,13 +277,7 @@ impl FactsSource for LiveFacts {
                 if closed {
                     return Some(PrFacts::default());
                 }
-                Some(PrFacts {
-                    open: !status.merged,
-                    merged: status.merged,
-                    checks: status.checks_passed,
-                    head: Some(status.head_sha),
-                    number: Some(number),
-                })
+                Some(self.pr_facts(task, state, status, number))
             }
             // The forge could not be asked: the pass takes no action that
             // depends on its answer.
@@ -686,6 +729,7 @@ impl Worker {
             protected: self.protected_tasks(&state),
             moved,
             tips,
+            now_ms: SystemClock.now_ms(),
         };
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
@@ -1710,8 +1754,10 @@ impl Worker {
             ) else {
                 continue;
             };
-            let git = Git::new(PathBuf::from(&attempt.worktree));
-            let Ok(tip) = git.head_sha() else { continue };
+            let Ok(tip) = land::task_tip(&self.repo, Path::new(&attempt.worktree), &attempt.branch)
+            else {
+                continue;
+            };
             if !shprd_core::rules::moved_after_review(task, &tip) {
                 continue;
             }
@@ -1742,7 +1788,7 @@ impl Worker {
     /// must not land at their tip ([`read_tips`]); an unreadable tip is told to
     /// the coordinator once.
     fn tips_and_moved(&self, state: &RunState) -> (BTreeMap<String, String>, BTreeSet<String>) {
-        let read = read_tips(state);
+        let read = read_tips(&self.repo, state);
         for (task, reason) in &read.unreadable {
             self.tell_unreadable_tip(state, task, reason);
         }
@@ -2344,6 +2390,7 @@ impl Worker {
             } => self.mark_landed(state, task, *outcome, head.as_deref(), *number),
             Step::NeedsYou { task, body } => self.needs_you(task, body),
             Step::DepDropped { task, dep, body } => self.dep_dropped_card(step, task, dep, body),
+            Step::ChecksStuck { task, ask, body } => self.checks_stuck_card(step, task, ask, body),
             Step::SendBack { task, attempt } => self.send_back(state, task, *attempt),
             Step::Escalate {
                 task,
@@ -2571,6 +2618,29 @@ impl Worker {
             .collect();
         let id = shprd_core::gate::dep_dropped_ask(dep);
         let seq = self.raise_card(task, &id, body, options)?;
+        if let Some(seq) = seq {
+            self.notify(Some(seq));
+        }
+        Ok(StepReport::done(step, body.to_string(), seq))
+    }
+
+    /// Raises the card of a pull request whose checks never settle, once.
+    ///
+    /// Its id names the head and a number, so a second pass finds the ask in the
+    /// log and plans nothing; the answer is read by the land step
+    /// (`land anyway`) and the follow-up (`drop it`).
+    fn checks_stuck_card(
+        &self,
+        step: &Step,
+        task: &str,
+        ask: &str,
+        body: &str,
+    ) -> Result<StepReport, String> {
+        let options: Vec<String> = shprd_core::gate::CHECKS_STUCK_OPTIONS
+            .iter()
+            .map(|choice| (*choice).to_string())
+            .collect();
+        let seq = self.raise_card(task, ask, body, options)?;
         if let Some(seq) = seq {
             self.notify(Some(seq));
         }
@@ -3168,7 +3238,7 @@ impl Worker {
         let worktree = PathBuf::from(&attempt.worktree);
         let git = Git::new(&worktree);
         // The branch's tip, not the worktree's `HEAD` (see `land::tip_of_branch`).
-        let head = land::tip_of_branch(&worktree, &attempt.branch)
+        let head = land::task_tip(&self.repo, &worktree, &attempt.branch)
             .map_err(|err| LandFail::at(task, "reading the branch tip", err))?;
         // The tip read here is what this landing pushes and merges: it lands
         // only if it is the commit the review saw, under every policy (a task
@@ -3206,10 +3276,12 @@ impl Worker {
             task,
             branch: &attempt.branch,
             base: &base,
+            tip: &head,
             title: &title,
             body: &body,
             has_work,
-            checks_accepted: shprd_core::rules::accepted_failed_ci(found),
+            checks_accepted: shprd_core::rules::accepted_failed_ci(found)
+                || shprd_core::gate::checks_land_anyway(state, found),
         };
         let landed = match land::land(forge, &git, &landing, policy, approved) {
             Ok(landed) => landed,
@@ -4298,7 +4370,7 @@ pub(crate) struct Tips {
 /// board judge an approval and a review by. A tip git cannot read counts as
 /// moved: it may be a commit made after the review, so the land waits until it
 /// reads and matches.
-pub(crate) fn read_tips(state: &RunState) -> Tips {
+pub(crate) fn read_tips(repo: &Path, state: &RunState) -> Tips {
     let mut read = Tips {
         tips: BTreeMap::new(),
         moved: BTreeSet::new(),
@@ -4311,7 +4383,7 @@ pub(crate) fn read_tips(state: &RunState) -> Tips {
         let Some(attempt) = task.latest_attempt() else {
             continue;
         };
-        match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
+        match land::task_tip(repo, Path::new(&attempt.worktree), &attempt.branch) {
             Ok(tip) => {
                 if shprd_core::rules::moved_after_review(task, &tip) {
                     read.moved.insert(task.id.clone());

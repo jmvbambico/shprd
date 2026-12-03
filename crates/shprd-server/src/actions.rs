@@ -494,19 +494,16 @@ fn head_of(repo: &Path, task: &Task) -> Result<String, ApiReject> {
             task.id
         ))
     })?;
+    // The branch's tip, as the planner, the board and the land step read it
+    // (`shprd_git::land::task_tip`): never the worktree's `HEAD`.
     let mut tried = Vec::new();
-    for place in [Some(Path::new(&attempt.worktree)), Some(repo)] {
-        let Some(dir) = place else { continue };
+    let worktree = Path::new(&attempt.worktree);
+    for dir in [worktree, repo] {
         if !dir.is_dir() {
             tried.push(format!("{} (missing)", dir.display()));
             continue;
         }
-        let head = if dir == repo {
-            Git::new(dir).rev_parse(&attempt.branch)
-        } else {
-            Git::new(dir).head_sha()
-        };
-        match head {
+        match shprd_git::land::tip_of_branch(dir, &attempt.branch) {
             Ok(head) if !head.trim().is_empty() => return Ok(head.trim().to_string()),
             Ok(_) => tried.push(format!("{} (no commit)", dir.display())),
             Err(err) => tried.push(format!("{} ({err})", dir.display())),
