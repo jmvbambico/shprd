@@ -763,19 +763,16 @@ fn after_failed_review(
         gate::after_failure(task, allowed)
     };
     match next {
-        // A send-back is a spawn, so it takes a slot and an agent that is still
-        // live on the task keeps it: the attempt it replaces must be finished.
+        // A send-back is a spawn, so it takes a slot. An agent still listed as
+        // live on the task does not hold it back: the attempt ended on a
+        // hand-in that was judged, and a worker idle in its pane stays listed
+        // as live until something closes it. Waiting for it would leave the
+        // redo undone for ever, and a worker that redoes the work on its own
+        // cannot hand it in, because the next attempt does not exist. The
+        // spawn closes the old worker as it archives the attempt it replaces.
+        // Only a task that is mid-step (Working or Merging) waits.
         Next::SendBack => {
-            //
-            // A clash is the exception to the live-agent rule: the attempt
-            // ended on a hand-in (or a landing) that was judged, and a worker
-            // idle in its pane after handing in stays listed as live until
-            // something closes it. Waiting for it would leave the redo
-            // undone for ever and the task on Needs you. The spawn closes
-            // the old worker as it archives the attempt it replaces.
-            if (input.facts.is_live(&task.id) && !conflict)
-                || matches!(phase, Phase::Working | Phase::Merging)
-            {
+            if matches!(phase, Phase::Working | Phase::Merging) {
                 return None;
             }
             // A send-back that did not start is a person's to start: one card
@@ -3181,12 +3178,21 @@ mod tests {
     }
 
     #[test]
-    fn a_send_back_waits_while_an_agent_is_live_on_the_task() {
+    fn a_failed_review_is_sent_back_while_the_old_agent_is_still_listed_live() {
+        // Audit MC3: the worker idle after its hand-in stays live, and the
+        // send-back must not wait for it. Phase NeedsYou, rounds left.
         let state = folded(&review_failed_log("A"));
         let mut facts = Facts::default();
         facts.live.insert(String::from("A"));
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
-        assert!(steps.is_empty(), "its agent is still there: {steps:?}");
+        assert_eq!(
+            steps,
+            vec![Step::SendBack {
+                task: String::from("A"),
+                attempt: 1,
+            }],
+            "{steps:?}"
+        );
     }
 
     #[test]
