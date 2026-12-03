@@ -372,7 +372,11 @@ export default class Tabs extends View {
       mod: "shprd-menu",
       kind: "popup",
       width: MENU.tab,
-      height: tabMenuHeight(rows, { restartable: restartable(row, panes()), coordinator: isCoordinator(tab) }),
+      height: tabMenuHeight(rows, {
+        restartable: restartable(row, panes()),
+        coordinator: isCoordinator(tab),
+        installed: (this.roster?.programs ?? []).filter((program) => program?.installed).length,
+      }),
       props: { tab: "tab", target: { id: row.id, space: this.space()?.id ?? null } },
     });
   }

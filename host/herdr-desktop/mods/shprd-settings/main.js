@@ -152,6 +152,8 @@ const PROMPT_MS = 700;
  * stopped answering.
  */
 const CLOSE_WAIT_MS = 1500;
+/** The wait for a write the service has had to answer: one write's own deadline, plus the slack. */
+const CLOSE_WRITE_WAIT_MS = 6500;
 
 /** The words a box stores for a key: a role's name is written cleaned (trimmed, cut). */
 function boxStored(key, typed) {
@@ -199,6 +201,7 @@ export default class Settings extends View {
      * ends with, and nothing a person typed is ever thrown away on the way.
      */
     this.queue = [];
+    this.lastStep = null;
     /** The one write in flight, so a flush can wait for it. */
     this.inFlight = null;
     /** The service's refusal, verbatim, and the key it was about. */
@@ -495,6 +498,8 @@ export default class Settings extends View {
    * half switched and shown as saved.
    */
   applyBatch(writes, scope = this.scope) {
+    // A new choice ends an "unsaved words" question: the next close asks again if need be.
+    this.confirmClose = false;
     this.batchId += 1;
     const batch = this.batchId;
     for (const write of writes) {
@@ -669,7 +674,14 @@ export default class Settings extends View {
 
   /** Steps one number's row by `by`, inside the row's own bounds. */
   step(row, by) {
-    return this.apply(row.key, stepped(row.value, by, row.key));
+    // Three quick clicks step three times: from the last value sent while a write is out, not
+    // from the last render's (ND18).
+    const repo = forRepo(this.scope);
+    const sent = this.inFlight !== null ? this.lastStep : null;
+    const from = sent && sent.key === row.key && sent.repo === repo ? sent.value : row.value;
+    const value = stepped(from, by, row.key);
+    this.lastStep = { key: row.key, repo, value };
+    return this.apply(row.key, value);
   }
 
   // -- the boxes under rows --------------------------------------------------
@@ -692,6 +704,7 @@ export default class Settings extends View {
     const box = { state, saved: text, gen: 0, savedAt: 0, rows };
     state.on?.("change", (_event, cx) => {
       box.gen += 1;
+      this.confirmClose = false;
       // The words belong to the scope that was shown when they were typed.
       box.scope ??= this.scope;
       const gen = box.gen;
@@ -1421,7 +1434,9 @@ export default class Settings extends View {
     })();
     let wait = Promise.resolve();
     try {
-      if (typeof cx?.sleep === "function") wait = cx.sleep(CLOSE_WAIT_MS);
+      // Words waiting for the service get one write deadline; nothing waiting gets the short wait (ND18).
+      const budget = this.unsaved() || this.inFlight !== null ? CLOSE_WRITE_WAIT_MS : CLOSE_WAIT_MS;
+      if (typeof cx?.sleep === "function") wait = cx.sleep(budget);
     } catch {
       // A context that cannot give a clock closes at once; the writes go on
       // best-effort either way.

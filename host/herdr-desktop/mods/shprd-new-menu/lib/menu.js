@@ -398,13 +398,17 @@ export function menuHeight(rows, { status = false } = {}) {
  * The height a tab menu is opened at. A restartable agent's menu and the
  * coordinator's can draw a status line under their rows, and the coordinator's
  * Switch agent view (Back, a heading and the programs) replaces the rows in the
- * same popup, so the popup is sized for whichever is taller.
+ * same popup, so the popup is sized for whichever is taller. `installed` is the count of
+ * installed programs when the roster is known.
  */
-export function tabMenuHeight(rows, { restartable = false, coordinator = false } = {}) {
+export function tabMenuHeight(rows, { restartable = false, coordinator = false, installed = 0 } = {}) {
   const status = restartable || coordinator;
   const base = menuHeight(rows, { status });
   if (!coordinator) return base;
-  const programs = Array.from({ length: MENU.programs }, (_, i) => ({ id: `p${i}`, label: `p${i}`, installed: true }));
+  // The roster's real count when it is known; the popup is never resized, so a larger roster than
+  // the guess must not clip.
+  const count = Math.max(MENU.programs, Number(installed) || 0);
+  const programs = Array.from({ length: count }, (_, i) => ({ id: `p${i}`, label: `p${i}`, installed: true }));
   const switching = switchAgentMenu({ roster: { programs }, current: null });
   return Math.max(base, menuHeight(switching, { status: true }));
 }

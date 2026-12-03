@@ -127,8 +127,25 @@ export default class NewSpace extends View {
           this.repo.set(folder, true);
         }
         // A folder that already has a space is selected, not given a second one.
-        const same = (path) => String(path ?? "").replace(/\/+$/, "") === folder;
-        const have = (spaces?.() ?? []).find((space) => same(space?.folder));
+        // Compared as the folders they are (symlinks resolved), not as strings (ND18).
+        const real = async (path) => {
+          const text = String(path ?? "").replace(/\/+$/, "");
+          if (!text) return "";
+          try {
+            const out = await exec("sh", ["-c", 'cd -P -- "$1" 2>/dev/null && pwd', "sh", text]);
+            return out.code === 0 && out.stdout.trim() ? out.stdout.trim() : text;
+          } catch {
+            return text;
+          }
+        };
+        const target = await real(folder);
+        let have = null;
+        for (const space of spaces?.() ?? []) {
+          if ((await real(space?.folder)) === target) {
+            have = space;
+            break;
+          }
+        }
         if (have?.id) {
           run("space.select", { id: have.id });
           this.close();

@@ -356,3 +356,10 @@ test("ND13: a start or a switch already on its way is not sent again", async () 
   await menu.restart("T1");
   assert.equal(menu.failure ?? null, null);
 });
+
+test("a Switch-agent list longer than the guess still fits the popup", () => {
+  const rows = tabMenu({ id: "t1", restartable: false, coordinator: true, renamable: false });
+  const guess = tabMenuHeight(rows, { coordinator: true });
+  const big = tabMenuHeight(rows, { coordinator: true, installed: 11 });
+  assert.ok(big >= guess + 5 * MENU.row, "five more programs add five rows");
+});
