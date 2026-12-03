@@ -2489,12 +2489,17 @@ mod tests {
             spawn(3, 1),
             ev(
                 4,
-                EventKind::GateFailed {
+                EventKind::Reported {
                     task: "a".to_string(),
                     attempt: 1,
-                    gate: "lint".to_string(),
-                    findings: Vec::new(),
-                    source: None,
+                    status: ReportStatus::Failed,
+                    summary: "could not".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: None,
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
                 },
             ),
             raise(5, "checks-stuck-2eae12c3-1"),
