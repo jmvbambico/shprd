@@ -209,6 +209,7 @@ export class ApiClient {
   readonly #unauthorized = new Set<() => void>();
   readonly #reauth = new Set<() => void>();
   readonly #loggedIn = new Set<() => void>();
+  readonly #reauthDismissed = new Set<() => void>();
 
   /** Builds a client; the defaults are the browser's own `fetch`/`WebSocket`. */
   constructor(options: ClientOptions = {}) {
@@ -251,6 +252,19 @@ export class ApiClient {
     return () => {
       this.#loggedIn.delete(listener);
     };
+  }
+
+  /** Calls `listener` when the password prompt was dismissed without a password, so a refused action waiting on it is dropped. */
+  onReauthDismissed(listener: () => void): () => void {
+    this.#reauthDismissed.add(listener);
+    return () => {
+      this.#reauthDismissed.delete(listener);
+    };
+  }
+
+  /** Tells every listener of {@link onReauthDismissed} that the password prompt was dismissed. */
+  dismissReauth(): void {
+    this.#emit(this.#reauthDismissed);
   }
 
   // --- the login door -----------------------------------------------------
