@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
@@ -474,6 +474,7 @@ impl Registry {
     /// As [`Registry::register_folder`].
     pub fn show(&self, folder: &Path) -> Result<RepoInfo, String> {
         let found = self.register_folder(folder, false)?;
+        self.forget_removal(Path::new(&found.root));
         if let Some(slot) = self
             .slots
             .read()
@@ -495,7 +496,13 @@ impl Registry {
     pub fn sync(&self, folders: &[PathBuf]) -> (Vec<RepoInfo>, Vec<(PathBuf, String)>) {
         let mut wanted = Vec::new();
         let mut failed = Vec::new();
+        let removed = self.removed_roots();
         for folder in folders {
+            // A folder the person removed is not served again by a layout that
+            // still lists it: only adding it by hand (`show`) brings it back.
+            if removed.iter().any(|root| folder.starts_with(root)) {
+                continue;
+            }
             match self.register_folder(folder, false) {
                 Ok(found) => wanted.push(found.id),
                 Err(why) => failed.push((folder.clone(), why)),
@@ -516,6 +523,87 @@ impl Registry {
             self.remove(&slot.id);
         }
         (self.list(), failed)
+    }
+
+    /// Where the removed repositories are remembered, so a restart does not
+    /// serve them again.
+    fn removed_file(&self) -> PathBuf {
+        self.dir.join("removed-repos.json")
+    }
+
+    /// The repository roots the person removed, in the order removed.
+    fn removed_roots(&self) -> Vec<PathBuf> {
+        std::fs::read_to_string(self.removed_file())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn write_removed(&self, roots: &[PathBuf]) -> Result<(), String> {
+        let names: Vec<String> = roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        let text = serde_json::to_string(&names).map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
+        std::fs::write(self.removed_file(), text).map_err(|err| err.to_string())
+    }
+
+    /// Takes `root` off the removed list (the person added it again).
+    fn forget_removal(&self, root: &Path) {
+        let mut roots = self.removed_roots();
+        let before = roots.len();
+        roots.retain(|kept| kept != root);
+        if roots.len() != before {
+            let _ = self.write_removed(&roots);
+        }
+    }
+
+    /// What keeps the repository `key` names from being removed now: each
+    /// unfinished task and each live worker or reviewer, in words. `None` when
+    /// no repository is registered under `key`.
+    pub fn removal_blockers(&self, key: &str) -> Option<Vec<String>> {
+        let slot = self.find(key)?;
+        let mut why = Vec::new();
+        if let Ok((folded, _)) = crate::ledger::load(&slot.root) {
+            for task in folded.tasks.values() {
+                if !matches!(
+                    task.status,
+                    shprd_core::state::TaskStatus::Integrated
+                        | shprd_core::state::TaskStatus::Dropped
+                ) {
+                    why.push(format!("{} “{}” is not finished", task.id, task.title));
+                }
+            }
+        }
+        for agent in slot.state.live.rows() {
+            if matches!(agent.role.as_str(), "worker" | "reviewer") && agent.state != "done" {
+                let on = agent.task.as_deref().unwrap_or("a task");
+                why.push(format!("a live {} is running on {on}", agent.role));
+            }
+        }
+        Some(why)
+    }
+
+    /// Removes the repository `key` names: stops serving it, stops its agents
+    /// and remembers the removal across a restart. Its files are not touched.
+    ///
+    /// # Errors
+    ///
+    /// The removal could not be remembered.
+    pub fn forget(&self, key: &str) -> Result<bool, String> {
+        let Some(slot) = self.find(key) else {
+            return Ok(false);
+        };
+        let mut roots = self.removed_roots();
+        if !roots.contains(&slot.root) {
+            roots.push(slot.root.clone());
+        }
+        self.write_removed(&roots)?;
+        Ok(self.remove(&slot.id))
     }
 
     /// Stops serving the repository `key` names; whether there was one.
@@ -639,6 +727,7 @@ impl Registry {
                     .put(sync_repos)
                     .delete(drop_repo),
             )
+            .route("/api/repos/remove", post(remove_repo))
             .route("/api/live-agents", get(live_agents))
             .layer(middleware::from_fn_with_state(base.clone(), auth::require))
             .layer(middleware::from_fn_with_state(base.clone(), auth::host))
@@ -971,6 +1060,44 @@ async fn sync_repos(
             })
             .collect(),
     }))
+}
+
+/// `POST /api/repos/remove {folder}`: the person removes a space from shprd.
+/// Token door plus the user key or password (an agent holding only the token
+/// cannot), refused with the unfinished tasks and live agents named when the
+/// repository is busy. It forgets the repository (and remembers that across a
+/// restart); no file, branch or worktree is deleted.
+async fn remove_repo(
+    State(registry): State<Arc<Registry>>,
+    Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<FolderBody>,
+) -> Result<StatusCode, ApiReject> {
+    token_only(&door)?;
+    crate::remote::require_person(registry.base(), &headers).await?;
+    let folder = body.folder.clone();
+    let reg = Arc::clone(&registry);
+    let blockers = tokio::task::spawn_blocking(move || reg.removal_blockers(&folder))
+        .await
+        .map_err(|err| ApiReject::internal(err.to_string()))?;
+    let Some(blockers) = blockers else {
+        return Err(ApiReject::not_found(format!(
+            "no repository {:?} is registered",
+            body.folder
+        )));
+    };
+    if !blockers.is_empty() {
+        return Err(ApiReject::refused(format!(
+            "this space cannot be removed yet: {}",
+            blockers.join("; ")
+        )));
+    }
+    let folder = body.folder;
+    tokio::task::spawn_blocking(move || registry.forget(&folder))
+        .await
+        .map_err(|err| ApiReject::internal(err.to_string()))?
+        .map_err(ApiReject::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn drop_repo(

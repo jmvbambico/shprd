@@ -65,6 +65,7 @@ fn task() -> Task {
         status: TaskStatus::Queued,
         attempts: Vec::new(),
         overrides: Vec::new(),
+        carried_over: Vec::new(),
         dropped_reason: None,
         last_status: None,
         pr: None,

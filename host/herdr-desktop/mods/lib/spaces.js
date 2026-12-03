@@ -294,7 +294,16 @@ function findNode(node, id) {
 export function menuItems(row) {
   const space = row?.space?.id ?? row?.space ?? null;
   // A space Herdr made: take the window there, or close it by its own id.
-  if (row?.plain) return [{ id: "switch", label: "Open space" }, { sep: true }, { id: "close", label: "Close…" }];
+  // A served space's own row: only what makes sense for it, Remove space….
+  if (row?.served) return [{ id: "remove", label: "Remove space…" }];
+  if (row?.plain) {
+    return [
+      { id: "switch", label: "Open space" },
+      { sep: true },
+      { id: "close", label: "Close…" },
+      { id: "remove", label: "Remove space…" },
+    ];
+  }
   const items = [{ id: "open", label: "Open task" }];
   if (space) items.push({ sep: true }, { id: "close", label: "Close…" });
   return items;
@@ -320,6 +329,29 @@ export function closeWords(p) {
     detail: "Its tabs close and every program in them ends.",
     verb: "Close space",
   };
+}
+
+/**
+ * What removing a space asks, in the words closing does: the question, a line saying
+ * it leaves shprd and the sidebar and that no file, branch or worktree is deleted,
+ * and the verb on the button.
+ */
+export function removeWords(p) {
+  const named = String(p?.title ?? p?.task ?? "").trim();
+  return {
+    title: `Remove “${named || "this space"}”?`,
+    detail:
+      "It is removed from shprd and the sidebar, and its tabs and programs close. No files, branches or worktrees are deleted.",
+    verb: "Remove space",
+  };
+}
+
+/**
+ * Whether a refusal from the service is one the person can read as it is (the space is
+ * busy), as against a failure to reach it.
+ */
+export function removeRefusal(err) {
+  return err?.code === "refused" ? String(err.message ?? "") : null;
 }
 
 /**

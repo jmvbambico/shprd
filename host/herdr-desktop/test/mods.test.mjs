@@ -22,6 +22,8 @@ import {
   NARROW_PX,
   attention,
   closeWords,
+  removeRefusal,
+  removeWords,
   coordinatorRow,
   menuHeight,
   menuItems,
@@ -302,6 +304,18 @@ test("closing a space asks in Shepherdr's words", () => {
     verb: "Close space",
   });
   assert.equal(closeWords({}).title, "Close “this space”?");
+});
+
+test("removing a space asks first, says no files are deleted, and a busy refusal reads as is", () => {
+  assert.deepEqual(menuItems({ plain: true, herdr: "w1" }).map((item) => item.id).filter(Boolean), ["switch", "close", "remove"]);
+  assert.deepEqual(menuItems({ served: true }), [{ id: "remove", label: "Remove space…" }]);
+  const words = removeWords({ title: "shprd - scratchpad" });
+  assert.equal(words.title, "Remove “shprd - scratchpad”?");
+  assert.match(words.detail, /removed from shprd and the sidebar/);
+  assert.match(words.detail, /No files, branches or worktrees are deleted/);
+  assert.equal(words.verb, "Remove space");
+  assert.equal(removeRefusal({ code: "refused", message: "this space cannot be removed yet: T1 is not finished" }), "this space cannot be removed yet: T1 is not finished");
+  assert.equal(removeRefusal({ code: "no-answer", message: "x" }), null);
 });
 
 test("task looks are the tokens' words", () => {

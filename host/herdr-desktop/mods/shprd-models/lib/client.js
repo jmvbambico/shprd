@@ -1208,6 +1208,24 @@ export class Client {
     return this.call("GET", "/api/repos");
   }
 
+  /**
+   * `POST /api/repos/remove`: the person removes a space from shprd (SHP-163). The
+   * service forgets the repository for good, or refuses in words when it has an
+   * unfinished task or a live worker or reviewer. It wants the user key, as Accept
+   * does; no file, branch or worktree is deleted.
+   */
+  async removeRepo(folder) {
+    const headers = await this.userKeyHeader();
+    try {
+      return await this.call("POST", "/api/repos/remove", { body: { folder }, headers });
+    } catch (err) {
+      if (headers === null && err?.code === "reauth") {
+        throw new ServiceError(NO_USER_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
+  }
+
   /** `GET /api/settings`: every key, its value and the layer it came from. */
   settings() {
     return this.call("GET", "/api/settings");
