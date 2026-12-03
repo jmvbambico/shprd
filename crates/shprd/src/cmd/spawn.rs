@@ -7433,6 +7433,10 @@ project_dirs = []
         std::fs::write(&exclude, "target/\n").unwrap_or_default();
         std::fs::create_dir_all(first.worktree.join("target")).unwrap_or_default();
         std::fs::write(first.worktree.join("target/built"), "x").unwrap_or_default();
+        let proof = first.worktree.join(".shprd/proof");
+        std::fs::create_dir_all(&proof).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(proof.join("shot.png"), "png bytes").unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(proof.join("handin.md"), "notes").unwrap_or_else(|err| panic!("{err}"));
         report_completed(&ctx, 1);
         Ctx::new(ctx.root.clone(), Actor::Engine, false, true)
             .commit(EventKind::GateFailed {
@@ -7451,6 +7455,21 @@ project_dirs = []
             .unwrap_or_else(|| panic!("a replaced attempt"));
         assert!(replaced.reused.is_none(), "a clash needs a clean base");
         assert!(!second.worktree.join("target/built").exists());
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join(".shprd/proof/shot.png"))
+                .unwrap_or_default(),
+            "png bytes",
+            "a clash redo starts with the earlier proofs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.worktree.join(".shprd/proof/handin.md"))
+                .unwrap_or_default(),
+            "notes"
+        );
+        assert!(
+            git_out(&second.worktree, &["ls-files", ".shprd/proof"]).is_empty(),
+            "proofs are never committed"
+        );
     }
 
     /// Starting past `tasks.max_running` waits as queued, on whichever path.
