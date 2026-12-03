@@ -5,6 +5,7 @@ import type { IntegrationPrDto } from "./IntegrationPrDto";
 import type { LastTickDto } from "./LastTickDto";
 import type { LiveAgentDto } from "./LiveAgentDto";
 import type { NeedDto } from "./NeedDto";
+import type { NeedsYouDto } from "./NeedsYouDto";
 import type { RunDto } from "./RunDto";
 import type { SpaceDto } from "./SpaceDto";
 import type { TaskDto } from "./TaskDto";
@@ -60,6 +61,11 @@ needs: Array<NeedDto>,
  * Every ask still waiting for the person, oldest first.
  */
 asks: Array<AskDto>, 
+/**
+ * What is waiting on the person, as one list with its count. Absent from an
+ * old service: a client then counts for itself.
+ */
+needs_you?: NeedsYouDto, 
 /**
  * Whether the run has finished.
  */

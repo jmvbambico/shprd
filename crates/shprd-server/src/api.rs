@@ -1093,6 +1093,7 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
     // Last: the review button's word reads the status the passes above settled.
     crate::snapshot::apply_row_action(&mut snapshot);
+    crate::snapshot::apply_needs_you(&mut snapshot);
     Ok(snapshot)
 }
 

@@ -36,6 +36,8 @@ export interface ChatViewProps {
   onAnswered?: () => Promise<void> | void;
   /** What the person calls the coordinator (its role's name). */
   coordinatorName?: string;
+  /** A card's Review button: opens the Accept card of that task. */
+  onReview?: (task: string) => void;
 }
 
 /** The composer's hint, by whose chat this is. */
@@ -44,12 +46,13 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 }
 
 /** One space's chat. */
-export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator" }: ChatViewProps) {
+export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator", onReview }: ChatViewProps) {
   const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
   const [draft, setDraft] = useState("");
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const composer = useRef<HTMLTextAreaElement>(null);
 
   // A different space starts with an empty composer and folds closed.
   useEffect(() => {
@@ -133,7 +136,14 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
                 {WORDS.top}
               </p>
             ) : row.kind === "card" ? (
-              <AskCard key={row.key} client={client} card={row.card} onAnswered={async () => void (await onAnswered?.())} />
+              <AskCard
+                key={row.key}
+                client={client}
+                card={row.card}
+                onAnswered={async () => void (await onAnswered?.())}
+                onReview={onReview}
+                onReply={() => composer.current?.focus()}
+              />
             ) : (
               <Bubble
                 key={row.key}
@@ -171,6 +181,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
 
       <form className="chat-composer" onSubmit={(event) => void submit(event)}>
         <textarea
+          ref={composer}
           className="chat-input"
           rows={1}
           value={draft}
