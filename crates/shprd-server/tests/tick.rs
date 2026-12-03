@@ -5123,3 +5123,88 @@ fn the_engines_close_of_a_no_checks_card_is_legal_once_and_an_agent_cannot_use_i
         Some(shprd_core::state::CLOSED_CHECKS_STARTED)
     );
 }
+
+/// SHP-178 (QC1/QS1/QD2): a "no checks" card is closed by the pass itself, in
+/// one pass, once the pull request's checks have started. The close is the
+/// engine's own write (not a person's answer), so it is legal, no step fails and
+/// no "keeps failing" card follows; the next pass has nothing left to close.
+#[test]
+fn a_pass_closes_the_no_checks_card_once_checks_start() {
+    let (guard, work, tip) = real_tip_on_branch();
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", &tip, &work, "shprd/r1/A", 7));
+    let ask = shprd_core::gate::checks_stuck_ask(&tip, 1);
+    log.push(ev(
+        9,
+        EventKind::AskRaised {
+            task: String::from("A"),
+            ask: ask.clone(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: String::from("A has no checks"),
+            options: shprd_core::gate::CHECKS_STUCK_OPTIONS
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
+            created_at_ms: 1_000,
+            expires_at_ms: None,
+        },
+    ));
+    let fixture = Fixture::new(log);
+    let forge = SharedFake::new(Vec::new());
+    forge.with(|f| {
+        f.add_open(Pr {
+            number: 7,
+            url: String::from("https://example.invalid/pull/7"),
+            head: String::from("shprd/r1/A"),
+        });
+        // Checks now exist and are running: no verdict, and "none reported" is off.
+        f.set_status(
+            7,
+            PrStatus {
+                approved: false,
+                checks_passed: None,
+                merged: false,
+                head_sha: tip.clone(),
+                checks_detail: Default::default(),
+            },
+        );
+    });
+    let shared: SharedForge = Arc::new(forge);
+    let facts: Arc<dyn FactsSource> = Arc::new(shprd_server::LiveFacts::new(
+        shared.clone(),
+        Arc::new(|_state| BTreeSet::new()),
+    ));
+    let worker = fixture.worker(
+        facts,
+        shared,
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let report = worker.tick().expect("the pass ran");
+    let close = report
+        .steps
+        .iter()
+        .find(|s| s.action == "checks_stuck_close")
+        .unwrap_or_else(|| panic!("the close step ran: {:?}", report.steps));
+    assert!(close.ok, "the close was accepted: {close:?}");
+    assert!(
+        report.steps.iter().all(|s| s.ok),
+        "no step failed: {:?}",
+        report.steps
+    );
+    let state = fixture.state();
+    let record = state.asks.values().find(|a| a.id == ask).expect("the card");
+    assert_eq!(
+        record.answer.as_ref().map(|a| a.text.as_str()),
+        Some(shprd_core::state::CLOSED_CHECKS_STARTED),
+        "closed in one pass"
+    );
+    // The next pass has nothing to close and nothing fails.
+    let again = worker.tick().expect("the second pass ran");
+    assert!(
+        again.steps.iter().all(|s| s.action != "checks_stuck_close"),
+        "{:?}",
+        again.steps
+    );
+    drop(guard);
+}
