@@ -1027,14 +1027,17 @@ fn run_verb() -> shprd_server::RunVerb {
     Arc::new(|repo: &Path, verb: &str| {
         let exe = std::env::current_exe()
             .map_err(|err| format!("cannot find the shprd binary: {err}"))?;
-        let output = std::process::Command::new(exe)
-            .arg("--repo")
-            .arg(repo)
-            .args(["--as", "human", "--no-dagr"])
-            .args(verb.split(' '))
-            .env_remove("SHPRD_ACTOR")
-            .output()
-            .map_err(|err| format!("could not run `shprd {verb}`: {err}"))?;
+        // A verb that hangs must not hold the card's request for ever (NS31).
+        let output = shprd_core::spawn::output_timeout(
+            std::process::Command::new(exe)
+                .arg("--repo")
+                .arg(repo)
+                .args(["--as", "human", "--no-dagr"])
+                .args(verb.split(' '))
+                .env_remove("SHPRD_ACTOR"),
+            std::time::Duration::from_secs(600),
+        )
+        .map_err(|err| format!("could not run `shprd {verb}`: {err}"))?;
         if output.status.success() {
             return Ok(());
         }

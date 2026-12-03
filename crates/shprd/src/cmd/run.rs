@@ -237,6 +237,25 @@ fn refuse_a_held_branch(repo: &Path, run: &str, branch: &str) -> Result<(), CliE
     )))
 }
 
+/// One `git -C root <args> [path] [rev]` that is stopped after two minutes, so a
+/// hung git cannot stop `run start` for ever (NS31).
+fn git_quick(
+    root: &Path,
+    args: &[&str],
+    path: Option<&Path>,
+    rev: Option<&str>,
+) -> std::io::Result<std::process::Output> {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(root).args(args);
+    if let Some(path) = path {
+        command.arg(path);
+    }
+    if let Some(rev) = rev {
+        command.arg(rev);
+    }
+    shprd_core::spawn::output_timeout(&mut command, std::time::Duration::from_secs(120))
+}
+
 /// Seconds a baseline step may take: the same bound `shprd gate` gives a step.
 const BASELINE_STEP_SECS: u64 = 1800;
 
@@ -269,21 +288,20 @@ pub fn record_baselines(ctx: &Ctx, base: &str) -> Result<usize, anyhow::Error> {
         .join(".shprd")
         .join(format!("baseline-checkout-{}", std::process::id()));
     if checkout.exists() {
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["worktree", "remove", "--force"])
-            .arg(&checkout)
-            .output();
+        let _ = git_quick(
+            root,
+            &["worktree", "remove", "--force"],
+            Some(&checkout),
+            None,
+        );
         let _ = std::fs::remove_dir_all(&checkout);
     }
-    let added = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["worktree", "add", "--detach"])
-        .arg(&checkout)
-        .arg(&sha)
-        .output()?;
+    let added = git_quick(
+        root,
+        &["worktree", "add", "--detach"],
+        Some(&checkout),
+        Some(&sha),
+    )?;
     if !added.status.success() {
         let _ = std::fs::remove_dir_all(&checkout);
         return Err(anyhow!(
@@ -298,12 +316,12 @@ pub fn record_baselines(ctx: &Ctx, base: &str) -> Result<usize, anyhow::Error> {
         std::time::Duration::from_secs(BASELINE_STEP_SECS),
         &[],
     );
-    let _ = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["worktree", "remove", "--force"])
-        .arg(&checkout)
-        .output();
+    let _ = git_quick(
+        root,
+        &["worktree", "remove", "--force"],
+        Some(&checkout),
+        None,
+    );
     let count = ran.len();
     ctx.commit(EventKind::GateBaselined {
         base_sha: sha,

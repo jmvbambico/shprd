@@ -807,17 +807,17 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
 /// Whether git tracks `path` in the worktree at `root`. A directory that is not
 /// a git checkout tracks nothing; a git that cannot be run counts as tracked.
 fn is_tracked(root: &Path, path: &Path) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        // git itself could not run: fail closed rather than accept a tracked proof.
-        .unwrap_or(true)
+    shprd_core::spawn::output_timeout(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--error-unmatch", "--"])
+            .arg(path),
+        std::time::Duration::from_secs(30),
+    )
+    .map(|out| out.status.success())
+    // git itself could not run: fail closed rather than accept a tracked proof.
+    .unwrap_or(true)
 }
 
 /// The worktree the hand-in's proofs are read from.

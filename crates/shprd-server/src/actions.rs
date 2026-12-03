@@ -541,6 +541,34 @@ pub(crate) fn answer_confirms(repo: &Path, task: &str, ask: &str, answer: &str) 
     followup.is_some() || !matches!(proposal_of(&state, task, ask, answer), Ok(None))
 }
 
+/// What a failed commit of a claimed answer leaves, and what the caller is told.
+///
+/// The log could not be read or written (a lock timeout, say): the claimed file
+/// may already have been read by a waiting hook, so it is kept and the service's
+/// reconcile records it (NS25). Deleting it would leave a hook acting on an
+/// answer the log never holds. A rule's refusal wrote nothing, so the file is
+/// removed and the card can be tried again.
+fn commit_failed(
+    queue: &shprd_core::ask::AskQueue,
+    task: &str,
+    ask: &str,
+    err: CommitError,
+) -> ApiReject {
+    if matches!(err, CommitError::Read(_) | CommitError::Log(_)) {
+        return with_prefix(
+            commit_error(err),
+            "your answer was saved but not yet recorded; it will be recorded shortly: ",
+        );
+    }
+    if let Ok(path) = queue.answer_path(task, ask) {
+        let _ = std::fs::remove_file(path);
+    }
+    with_prefix(
+        commit_error(err),
+        "your answer was not recorded and the card is still open: ",
+    )
+}
+
 /// Answers one ask, exactly once, and records it in the log.
 ///
 /// The queue file is claimed first: its atomic create-new answer is what makes
@@ -650,27 +678,7 @@ pub(crate) fn answer_ask(
                 })?
             }
         }
-        // The log could not be read or written (a lock timeout, say): the claimed
-        // file may already have been read by a waiting hook, so it is kept and the
-        // service's reconcile records it (NS25). Deleting it would leave a hook
-        // acting on an answer the log never holds.
-        Err(err @ (CommitError::Read(_) | CommitError::Log(_))) => {
-            return Err(with_prefix(
-                commit_error(err),
-                "your answer was saved but not yet recorded; it will be recorded shortly: ",
-            ));
-        }
-        Err(err) => {
-            // A rule refused it, so nothing was written: free the ask for
-            // another attempt.
-            if let Ok(path) = queue.answer_path(task, ask) {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(with_prefix(
-                commit_error(err),
-                "your answer was not recorded and the card is still open: ",
-            ));
-        }
+        Err(err) => return Err(commit_failed(&queue, task, ask, err)),
     };
     for written in &events {
         ctx.hub.publish(written.seq);
@@ -1152,6 +1160,47 @@ mod tests {
     use shprd_core::state::RunState;
 
     use super::*;
+
+    /// NS25: a commit that fails on the log keeps the claimed answer file; a rule's
+    /// refusal removes it.
+    #[test]
+    fn a_log_failure_keeps_the_claimed_answer_file_and_a_refusal_removes_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let queue = shprd_core::ask::AskQueue::for_repo(tmp.path());
+        queue
+            .raise(&shprd_core::ask::Ask::new(
+                "A1",
+                "T1",
+                AskKind::Question,
+                "which",
+                1,
+            ))
+            .unwrap();
+        queue.answer("T1", "A1", "yes", 2).unwrap();
+        let path = queue.answer_path("T1", "A1").unwrap();
+        let down = CommitError::Log(shprd_core::log::LogError::Io {
+            path: tmp.path().to_path_buf(),
+            source: std::io::Error::other("lock timeout"),
+        });
+        let told = commit_failed(&queue, "T1", "A1", down);
+        assert!(path.is_file(), "the file a hook may have read stays");
+        assert!(
+            told.body.message.contains("saved but not yet recorded"),
+            "{}",
+            told.body.message
+        );
+        let refused = CommitError::Refused(shprd_core::rules::RuleError::AskAlreadyAnswered {
+            task: "T1".to_string(),
+            ask: "A1".to_string(),
+        });
+        let told = commit_failed(&queue, "T1", "A1", refused);
+        assert!(!path.exists(), "nothing was written, so the ask is freed");
+        assert!(
+            told.body.message.contains("card is still open"),
+            "{}",
+            told.body.message
+        );
+    }
 
     #[test]
     fn an_answer_file_with_no_event_is_recorded_once() {
