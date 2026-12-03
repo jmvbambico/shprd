@@ -7314,9 +7314,12 @@ project_dirs = []
         let lost = commit_in(&first.worktree, "lost.txt", "only here\n");
         fail_review(&ctx, 1);
 
-        let err = spawn(&mux, &env, &request()).expect_err("must refuse");
+        let Err(err) = spawn(&mux, &env, &request()) else {
+            panic!("a worktree with unheld commits must be refused")
+        };
         assert!(
-            err.to_string().contains("no branch or archive keeps"),
+            err.to_string()
+                .contains("uncommitted work could not be saved"),
             "{err}"
         );
         assert!(first.worktree.is_dir(), "the worktree is untouched");
