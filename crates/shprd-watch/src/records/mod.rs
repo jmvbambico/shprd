@@ -1135,11 +1135,17 @@ mod tests {
         let mut text = line("user", "the brief") + &line("assistant", "first");
         std::fs::write(&path, &text).unwrap();
         let tail = chat_tail("claude", home.path(), cwd).unwrap();
-        assert!(tail.contains("agent: first") && !tail.contains("the brief"), "{tail}");
+        assert!(
+            tail.contains("agent: first") && !tail.contains("the brief"),
+            "{tail}"
+        );
         text.push_str(&line("assistant", "second"));
         std::fs::write(&path, &text).unwrap();
         let tail = chat_tail("claude", home.path(), cwd).unwrap();
-        assert!(tail.contains("agent: first") && tail.contains("agent: second"), "{tail}");
+        assert!(
+            tail.contains("agent: first") && tail.contains("agent: second"),
+            "{tail}"
+        );
         assert!(!tail.contains("the brief"), "{tail}");
     }
 

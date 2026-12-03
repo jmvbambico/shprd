@@ -2220,7 +2220,8 @@ mod tests {
             synced: true,
             ..State::default()
         };
-        live.terminals.insert("t1".into(), std::sync::Arc::new(terminal));
+        live.terminals
+            .insert("t1".into(), std::sync::Arc::new(terminal));
         let mut seen = Seen::default();
         let _ = diff_seen(&mut seen, &live);
         // The fold after `Fold::reset`: empty, sequence 0, documents pending.

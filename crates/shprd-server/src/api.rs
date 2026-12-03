@@ -928,10 +928,17 @@ thread_local! {
 /// One lock per repository: a slow host or forge call for one repository must
 /// not hold up the board of another (NS30).
 fn build_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::Mutex<Vec<(PathBuf, Arc<tokio::sync::Mutex<()>>)>> =
-        std::sync::Mutex::new(Vec::new());
+    static LOCKS: BuildLocks = std::sync::Mutex::new(Vec::new());
+    build_lock_in(&LOCKS, repo)
+}
+
+/// The build locks of every repository seen, in the order first asked for.
+type BuildLocks = std::sync::Mutex<Vec<(PathBuf, Arc<tokio::sync::Mutex<()>>)>>;
+
+/// [`build_lock`] over `locks`.
+fn build_lock_in(locks: &BuildLocks, repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
     // A poisoned map still holds the shared locks: keep serializing.
-    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut locks = locks.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, lock)) = locks.iter().find(|(path, _)| path == repo) {
         return lock.clone();
     }
@@ -1972,6 +1979,24 @@ mod board_cache_tests {
         ));
         let _held = one.lock().await;
         assert!(two.try_lock().is_ok(), "another repository's build waited");
+    }
+
+    /// A panic while the map was held must not hand the next caller a fresh
+    /// lock: the repository keeps its one build lock.
+    #[test]
+    fn a_poisoned_lock_map_still_gives_the_shared_lock() {
+        let locks: super::BuildLocks = std::sync::Mutex::new(Vec::new());
+        let before = super::build_lock_in(&locks, std::path::Path::new("/shprd-test/p"));
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = locks.lock().unwrap();
+                panic!("poison the map");
+            })
+            .join()
+        });
+        assert!(locks.is_poisoned());
+        let after = super::build_lock_in(&locks, std::path::Path::new("/shprd-test/p"));
+        assert!(Arc::ptr_eq(&before, &after), "a poisoned map lost the lock");
     }
 
     #[tokio::test]

@@ -245,7 +245,8 @@ impl Fold {
                 update.changed.push(address.clone());
             }
             ChangeKind::Labels => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 if let Some(record) = change.data.get("record")
@@ -270,7 +271,8 @@ impl Fold {
                 }
             }
             ChangeKind::Status => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 let status = Status::from_event_data(&change.data);
@@ -298,7 +300,8 @@ impl Fold {
                 }
             }
             ChangeKind::Turn => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 if let Some(turn) = change.data.get("turn").and_then(Value::as_u64) {
@@ -314,7 +317,8 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Finished => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.state = Some("finished".to_string());
@@ -329,14 +333,16 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Lost => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.pid = None;
                 update.changed.push(address);
             }
             ChangeKind::Size => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.cols = change
@@ -352,7 +358,8 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Title => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.title = change
@@ -363,14 +370,16 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Keep => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.keep = change.data.get("keep").and_then(Value::as_bool);
                 update.changed.push(address);
             }
             ChangeKind::Foreground => {
-                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.foreground = if change.data.is_null() {
