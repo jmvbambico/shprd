@@ -797,6 +797,56 @@ pub struct NeedDto {
     pub for_you: bool,
 }
 
+/// What a row of the person's needs list is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "NeedsYouKindDto.ts")]
+pub enum NeedsYouKindDto {
+    /// A task that needs the person.
+    #[default]
+    Task,
+    /// A task that is ready for the person's review.
+    Ready,
+    /// The run's integration pull request.
+    IntegrationPr,
+    /// A run-wide card: it names no task.
+    RunWide,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One row of the person's needs list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "NeedsYouItemDto.ts")]
+pub struct NeedsYouItemDto {
+    /// What the row is about.
+    pub kind: NeedsYouKindDto,
+    /// The task, for a task row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task: Option<String>,
+    /// The card's key, for a run-wide row (cards with one key are one row).
+    #[serde(default)]
+    pub key: String,
+    /// The words the row says.
+    pub text: String,
+}
+
+/// The one list of what is waiting on the person, with its count.
+///
+/// Every client draws `items` and shows `count`: the badge cannot say 2 beside
+/// a list that is empty. `count` is the items that are not `ready` (a Ready
+/// task is listed, and counted apart in the board's Ready count).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "NeedsYouDto.ts")]
+pub struct NeedsYouDto {
+    /// How many items need the person (every item but `ready`).
+    pub count: u32,
+    /// The rows: needs-you tasks, ready tasks, the pull request, run-wide cards.
+    pub items: Vec<NeedsYouItemDto>,
+}
+
 /// Whether a card asks the person to choose or only tells them something.
 ///
 /// It is [`shprd_views::cards::CardKind`] with a TypeScript type on it.
@@ -863,6 +913,11 @@ pub struct SnapshotDto {
     pub needs: Vec<NeedDto>,
     /// Every ask still waiting for the person, oldest first.
     pub asks: Vec<AskDto>,
+    /// What is waiting on the person, as one list with its count. Absent from an
+    /// old service: a client then counts for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub needs_you: Option<NeedsYouDto>,
     /// Whether the run has finished.
     pub finished: bool,
     /// The integration pull request, once every task has landed or been
@@ -2282,6 +2337,9 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<ReviewDto>(cfg)?,
         one::<AgentDto>(cfg)?,
         one::<NeedDto>(cfg)?,
+        one::<NeedsYouDto>(cfg)?,
+        one::<NeedsYouItemDto>(cfg)?,
+        one::<NeedsYouKindDto>(cfg)?,
         one::<AskKindDto>(cfg)?,
         one::<AskDto>(cfg)?,
         one::<AskListDto>(cfg)?,

@@ -48,7 +48,7 @@ import {
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { needsUserKey } from "./lib/userkey.js";
-import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
+import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openCoordinatorChat, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
 import { followFeed } from "./lib/feed.js";
@@ -333,6 +333,10 @@ export default class Tasks extends View {
   open(task, view = "chat") {
     // The integration pull request is no task: it opens the pull request on the
     // forge, and with no URL known opens nothing (never an empty thread).
+    if (task?.synthetic === "run_wide") {
+      openCoordinatorChat();
+      return;
+    }
     if (task?.synthetic) {
       const url = integrationUrl(task);
       if (url !== null) this.cx.open_url(url);

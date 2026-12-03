@@ -19,10 +19,16 @@ export function AskCard({
   client,
   card,
   onAnswered,
+  onReview,
+  onReply,
 }: {
   client: ApiClient;
   card: Card;
   onAnswered: () => Promise<void>;
+  /** Opens the Accept card of a task (the `review` button); the button is not drawn without it. */
+  onReview?: (task: string) => void;
+  /** Puts the cursor in the chat's composer (the `reply` and `ask_assistant` buttons). */
+  onReply?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [typing, setTyping] = useState(false);
@@ -66,8 +72,27 @@ export function AskCard({
     setBusy(false);
   }
 
+  /** Whether the button can do something here: a service action, or a move this page can make. */
+  function usable(button: CardButton): boolean {
+    if (button.payload !== null) {
+      return true;
+    }
+    if (button.local === "review") {
+      return Boolean(onReview && card.task);
+    }
+    return button.local === "reply" && Boolean(onReply);
+  }
+
   async function act(button: CardButton) {
-    if (button.payload === null || busy) {
+    if (button.payload === null) {
+      if (button.local === "review" && card.task) {
+        onReview?.(card.task);
+      } else if (button.local === "reply") {
+        onReply?.();
+      }
+      return;
+    }
+    if (busy) {
       return;
     }
     if (button.confirm && !window.confirm(`${button.label.replace(/\u2026$/, "")}? This cannot be undone.`)) {
@@ -150,10 +175,10 @@ export function AskCard({
           </button>
         )
       ) : null}
-      {card.buttons.some((button) => button.payload !== null) ? (
+      {card.buttons.some(usable) ? (
         <div className="ask-card-options">
           {card.buttons.map((button) =>
-            button.payload === null ? null : (
+            !usable(button) ? null : (
               <button
                 key={button.id}
                 type="button"

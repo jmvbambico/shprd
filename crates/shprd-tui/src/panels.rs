@@ -152,65 +152,131 @@ impl Panel for NeedsYou {
         let dot = format!("{} ", glyph(shprd_api::dto::DerivedStatusDto::NeedsYou));
         let mut lines = Vec::new();
         let now_ms = crate::view::wall_clock_ms();
-        for ask in view
-            .asks
-            .iter()
-            .filter(|ask| crate::view::ask_is_open(ask, now_ms))
-        {
-            lines.push(Line::from(vec![
-                Span::styled(dot.clone(), red),
-                Span::styled(format!("{:<9} ", cut(&ask.task, ID_MAX)), dim),
-                Span::raw(format!("{}: {}", kind(ask.kind), ask.text)),
-            ]));
-            if !ask.options.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    format!("            {}", ask.options.join(" / ")),
-                    dim,
-                )));
+        if let Some(list) = &view.needs_you {
+            // The service's own list: the rows are the ones its count counts.
+            for item in &list.items {
+                use shprd_api::dto::NeedsYouKindDto as K;
+                let task = item.task.as_deref();
+                match item.kind {
+                    K::Ready => {
+                        let title = task
+                            .and_then(|id| {
+                                view.groups
+                                    .iter()
+                                    .flat_map(|group| &group.tasks)
+                                    .find(|row| row.id == id)
+                            })
+                            .map_or(item.text.as_str(), |row| row.title.as_str());
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("{} ", glyph(shprd_api::dto::DerivedStatusDto::Ready)),
+                                Style::default().fg(color(Tone::Waiting)),
+                            ),
+                            Span::styled(
+                                format!("{:<9} ", cut(task.unwrap_or("run"), ID_MAX)),
+                                dim,
+                            ),
+                            Span::raw(format!("Accept: {title}")),
+                        ]));
+                        if let Some(paths) = task.and_then(|id| view.protected.get(id)) {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "            Touches protected paths: {}",
+                                    paths.join(", ")
+                                ),
+                                Style::default().fg(Color::Yellow),
+                            )));
+                        }
+                    }
+                    K::IntegrationPr => lines.push(Line::from(vec![
+                        Span::styled(dot.clone(), red),
+                        Span::styled(format!("{:<9} ", "run"), dim),
+                        Span::raw(item.text.clone()),
+                    ])),
+                    _ => {
+                        lines.push(Line::from(vec![
+                            Span::styled(dot.clone(), red),
+                            Span::styled(
+                                format!("{:<9} ", cut(task.unwrap_or("run"), ID_MAX)),
+                                dim,
+                            ),
+                            Span::raw(item.text.clone()),
+                        ]));
+                        // An open ask of the task: its choices sit under the row.
+                        for ask in view.asks.iter().filter(|ask| {
+                            Some(ask.task.as_str()) == task
+                                && crate::view::ask_is_open(ask, now_ms)
+                                && !ask.options.is_empty()
+                        }) {
+                            lines.push(Line::from(Span::styled(
+                                format!("            {}", ask.options.join(" / ")),
+                                dim,
+                            )));
+                        }
+                    }
+                }
             }
-        }
-        for need in view.needs.iter().filter(|need| need.for_you) {
-            let who = need.task.clone().unwrap_or_else(|| "run".to_owned());
-            lines.push(Line::from(vec![
-                Span::styled(dot.clone(), red),
-                Span::styled(format!("{:<9} ", cut(&who, ID_MAX)), dim),
-                Span::raw(need.body.clone()),
-            ]));
-            if !need.actions.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    format!("            {}", need.actions.join(" / ")),
-                    dim,
-                )));
+        } else {
+            for ask in view
+                .asks
+                .iter()
+                .filter(|ask| crate::view::ask_is_open(ask, now_ms))
+            {
+                lines.push(Line::from(vec![
+                    Span::styled(dot.clone(), red),
+                    Span::styled(format!("{:<9} ", cut(&ask.task, ID_MAX)), dim),
+                    Span::raw(format!("{}: {}", kind(ask.kind), ask.text)),
+                ]));
+                if !ask.options.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("            {}", ask.options.join(" / ")),
+                        dim,
+                    )));
+                }
             }
-        }
-        let accepts = view
-            .groups
-            .iter()
-            .filter(|group| group.status == shprd_api::dto::DerivedStatusDto::Ready)
-            .flat_map(|group| &group.tasks)
-            .filter(|task| task.for_you);
-        for task in accepts {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{} ", glyph(task.status)),
-                    Style::default().fg(color(task.tone)),
-                ),
-                Span::styled(format!("{:<9} ", cut(&task.id, ID_MAX)), dim),
-                Span::raw(format!("Accept: {}", task.title)),
-            ]));
-            if let Some(paths) = view.protected.get(&task.id) {
-                lines.push(Line::from(Span::styled(
-                    format!("            Touches protected paths: {}", paths.join(", ")),
-                    Style::default().fg(Color::Yellow),
-                )));
+            for need in view.needs.iter().filter(|need| need.for_you) {
+                let who = need.task.clone().unwrap_or_else(|| "run".to_owned());
+                lines.push(Line::from(vec![
+                    Span::styled(dot.clone(), red),
+                    Span::styled(format!("{:<9} ", cut(&who, ID_MAX)), dim),
+                    Span::raw(need.body.clone()),
+                ]));
+                if !need.actions.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("            {}", need.actions.join(" / ")),
+                        dim,
+                    )));
+                }
             }
-        }
-        if view.integration_pr.is_some() {
-            lines.push(Line::from(vec![
-                Span::styled(dot.clone(), red),
-                Span::styled(format!("{:<9} ", "run"), dim),
-                Span::raw("Accept: the integration pull request"),
-            ]));
+            let accepts = view
+                .groups
+                .iter()
+                .filter(|group| group.status == shprd_api::dto::DerivedStatusDto::Ready)
+                .flat_map(|group| &group.tasks)
+                .filter(|task| task.for_you);
+            for task in accepts {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{} ", glyph(task.status)),
+                        Style::default().fg(color(task.tone)),
+                    ),
+                    Span::styled(format!("{:<9} ", cut(&task.id, ID_MAX)), dim),
+                    Span::raw(format!("Accept: {}", task.title)),
+                ]));
+                if let Some(paths) = view.protected.get(&task.id) {
+                    lines.push(Line::from(Span::styled(
+                        format!("            Touches protected paths: {}", paths.join(", ")),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
+            if view.integration_pr.is_some() {
+                lines.push(Line::from(vec![
+                    Span::styled(dot.clone(), red),
+                    Span::styled(format!("{:<9} ", "run"), dim),
+                    Span::raw("Accept: the integration pull request"),
+                ]));
+            }
         }
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(

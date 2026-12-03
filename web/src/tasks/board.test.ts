@@ -9,6 +9,7 @@ import type { TaskDto } from "../gen";
 
 import {
   counts,
+  needsYou,
   filterChips,
   found,
   listView,
@@ -199,6 +200,21 @@ describe("what is the person's (For you)", () => {
     const need = { seq: 1, body: "x", key: "k", kind: "escalation" };
     const state = snapshot([task("T1", "done")], { needs: [need, { ...need, seq: 2, for_you: false }] } as never);
     expect(counts(state).needs).toBe(1);
+  });
+
+  it("takes the badge from the service's list: the count and the rows cannot disagree (ND2)", () => {
+    const needs_you = {
+      count: 1,
+      items: [{ kind: "run_wide", key: "k", text: "the self-update failed" }],
+    };
+    const state = snapshot([task("T1", "done")], { needs_you } as never);
+    expect(counts(state).needs).toBe(1);
+    expect(needsYou(state).items).toHaveLength(counts(state).needs);
+    // An old service sends no list: the same rule is applied here, one row per key.
+    const need = { seq: 1, body: "x", key: "k", kind: "escalation" };
+    const old = snapshot([task("T1", "done")], { needs: [need, { ...need, seq: 2 }] } as never);
+    expect(needsYou(old).items.map((i) => i.kind)).toEqual(["run_wide"]);
+    expect(counts(old).needs).toBe(1);
   });
 
   it("counts the integration pull request as the person's", () => {

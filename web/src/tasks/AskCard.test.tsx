@@ -68,3 +68,33 @@ describe("AskCard refusal", () => {
     await waitFor(() => expect(onAnswered).toHaveBeenCalledTimes(1));
   });
 });
+
+describe("AskCard page-side buttons", () => {
+  const withButtons: Card = {
+    ...card,
+    from: "escalation",
+    ask: null,
+    options: [],
+    buttons: [
+      { id: "review", label: "Review", payload: null, confirm: false, local: "review" },
+      { id: "reply", label: "Reply", payload: null, confirm: false, local: "reply" },
+    ],
+  };
+
+  it("draws Review and Reply, and runs the page's own move", () => {
+    const { api } = scripted({});
+    const onReview = vi.fn();
+    const onReply = vi.fn();
+    render(<AskCard client={api} card={withButtons} onAnswered={async () => undefined} onReview={onReview} onReply={onReply} />);
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
+    expect(onReview).toHaveBeenCalledWith("T1");
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+    expect(onReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("draws no Review where the page cannot open Accept", () => {
+    const { api } = scripted({});
+    render(<AskCard client={api} card={withButtons} onAnswered={async () => undefined} />);
+    expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
+  });
+});

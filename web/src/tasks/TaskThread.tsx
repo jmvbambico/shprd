@@ -110,6 +110,7 @@ export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThre
             space={task.id}
             cards={forTask(cards(board.state, board.asks), task.id)}
             onAnswered={board.reload}
+            onReview={onReview}
           />
         ) : view === "term" ? (
           <div className="note" data-view="terminal">
