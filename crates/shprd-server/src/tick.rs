@@ -109,7 +109,52 @@ pub trait FactsSource: Send + Sync {
     fn odd_states(&self, _state: &RunState) -> BTreeMap<String, Option<Activity>> {
         BTreeMap::new()
     }
+
+    /// One checked reading of the host for a pass: the live tasks, the idle ones
+    /// with when each was first seen idle, and the blocked or unreported ones.
+    ///
+    /// `None` is a host that could not be asked, which is "unknown", never "no
+    /// agent is live": the caller takes no action that depends on the answer.
+    /// The default composes the separate readings; the production source takes
+    /// one reading from the host and shares it, so a pass asks the host once.
+    fn reading(&self, state: &RunState, now_ms: u64) -> Option<HostReading> {
+        let live = self.live_checked(state)?;
+        let idle = self.idle_since(state, now_ms);
+        let odd = if live.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.odd_states(state)
+        };
+        Some(HostReading { live, idle, odd })
+    }
 }
+
+/// What one checked reading of the host says about the run's workers.
+#[derive(Debug, Clone, Default)]
+pub struct HostReading {
+    /// The tasks with an agent at work or waiting in its tab.
+    pub live: BTreeSet<String>,
+    /// The live tasks whose agent is idle, with when each was first seen so
+    /// (ms since the epoch).
+    pub idle: BTreeMap<String, u64>,
+    /// The live tasks whose host state is blocked (`Some`) or unreported
+    /// (`None`).
+    pub odd: BTreeMap<String, Option<Activity>>,
+}
+
+/// One checked reading of the host for the run: the live tasks, the idle ones
+/// and the blocked or unreported ones, or `None` when the host could not be
+/// asked.
+pub type ReadingFn = Arc<
+    dyn Fn(
+            &RunState,
+        ) -> Option<(
+            BTreeSet<String>,
+            BTreeSet<String>,
+            BTreeMap<String, Option<Activity>>,
+        )> + Send
+        + Sync,
+>;
 
 /// A forge a pass may read and write from its own thread.
 ///
@@ -144,6 +189,10 @@ pub struct LiveFacts {
     /// The live reading that says when the host could not be asked; `None`
     /// trusts [`LiveFacts::live`] always.
     pub checked: Option<CheckedLiveFn>,
+    /// One reading that gives the live, idle and blocked sets together; when
+    /// set, a pass asks the host once through it and the separate readings above
+    /// are not used.
+    pub reading: Option<ReadingFn>,
     /// When each task's pull request was first seen without a checks verdict at
     /// its current head, kept across passes: the head, when, and how many
     /// `keep waiting` answers had been given then (a new one restarts the wait).
@@ -151,7 +200,16 @@ pub struct LiveFacts {
     seen_unsettled: std::sync::Mutex<BTreeMap<String, (String, u64, usize)>>,
     /// When each task was first seen idle, kept across passes.
     seen_idle: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// When the host was last read for idleness, so a long gap between two
+    /// readings restarts the idle clocks (see [`IDLE_GAP_MS`]).
+    last_idle_reading: std::sync::Mutex<Option<u64>>,
 }
+
+/// The longest gap between two host readings that still counts as watching an
+/// agent be idle. Past it the passes stalled (a loaded machine, a host that did
+/// not answer), and two sightings that far apart prove nothing about the time
+/// between them: the agent may have worked through it. The idle clock restarts.
+pub const IDLE_GAP_MS: u64 = 45_000;
 
 impl LiveFacts {
     /// Facts from a forge and the host's live set, with no idle reading.
@@ -162,8 +220,10 @@ impl LiveFacts {
             idle: None,
             blocked: None,
             checked: None,
+            reading: None,
             seen_unsettled: std::sync::Mutex::new(BTreeMap::new()),
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
+            last_idle_reading: std::sync::Mutex::new(None),
         }
     }
 
@@ -219,6 +279,12 @@ impl LiveFacts {
     /// The same facts with a live reading that can say "could not ask".
     pub fn with_checked(mut self, checked: CheckedLiveFn) -> Self {
         self.checked = Some(checked);
+        self
+    }
+
+    /// The same facts with one shared reading of the host.
+    pub fn with_reading(mut self, reading: ReadingFn) -> Self {
+        self.reading = Some(reading);
         self
     }
 
@@ -306,10 +372,43 @@ impl FactsSource for LiveFacts {
         let Some(idle) = &self.idle else {
             return BTreeMap::new();
         };
-        let now_idle = idle(state);
+        self.track_idle(idle(state), now_ms)
+    }
+
+    fn reading(&self, state: &RunState, now_ms: u64) -> Option<HostReading> {
+        let Some(reading) = &self.reading else {
+            let live = self.live_checked(state)?;
+            let idle = self.idle_since(state, now_ms);
+            let odd = if live.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.odd_states(state)
+            };
+            return Some(HostReading { live, idle, odd });
+        };
+        // A host that could not be asked leaves the idle clocks as they were: an
+        // error is no sighting, so it neither starts nor restarts a grace.
+        let (live, idle, odd) = reading(state)?;
+        Some(HostReading {
+            live,
+            idle: self.track_idle(idle, now_ms),
+            odd,
+        })
+    }
+}
+
+impl LiveFacts {
+    /// Keeps when each task was first seen idle, across passes.
+    fn track_idle(&self, now_idle: BTreeSet<String>, now_ms: u64) -> BTreeMap<String, u64> {
         let Ok(mut seen) = self.seen_idle.lock() else {
             return BTreeMap::new();
         };
+        if let Ok(mut last) = self.last_idle_reading.lock() {
+            if last.is_some_and(|at| now_ms.saturating_sub(at) > IDLE_GAP_MS) {
+                seen.clear();
+            }
+            *last = Some(now_ms);
+        }
         // A task that is no longer idle starts its grace over next time.
         seen.retain(|task, _| now_idle.contains(task));
         for task in now_idle {
@@ -680,6 +779,23 @@ fn realign_due(repo: &Path, reset: bool) -> bool {
     }
 }
 
+/// The activity the status rules read for a live task, from what the host said.
+///
+/// A blocked agent reads blocked, so it shows "Needs you · asks" even with no
+/// hook ask. A program the host cannot report at all (`Some(None)`: its tab is
+/// listed, its launch record says the host never hears it) is not silent
+/// evidence of anything: it stays at work, as it did before the host's word was
+/// read, rather than reading "Waits for your reply" once its start grace ends.
+/// An agent seen idle reads idle, and every other live agent is at work.
+fn overlay_activity(host: Option<&Option<Activity>>, quiet: Option<u64>) -> Option<Activity> {
+    match host {
+        Some(Some(state)) => Some(*state),
+        Some(None) => Some(Activity::Working),
+        None if quiet.is_some() => Some(Activity::Idle),
+        None => Some(Activity::Working),
+    }
+}
+
 impl Worker {
     /// Runs one pass and records what it did.
     ///
@@ -718,7 +834,18 @@ impl Worker {
         // runs gets it on the next pass, exactly as the roles and the fallbacks
         // already do.
         let (config, interval) = self.pass_config();
-        let live = self.facts.live(&state);
+        // One reading of the host serves the whole pass. A host that could not be
+        // asked is unknown, not empty: with no word on which workers are alive
+        // the pass takes no step that depends on it, and tries again next time.
+        let Some(reading) = self.facts.reading(&state, SystemClock.now_ms()) else {
+            tracing::warn!("the pass was skipped: the host could not be asked");
+            return Ok(TickReport {
+                run: state.run.as_ref().map(|run| run.run_id.clone()),
+                interval_secs: interval,
+                ..TickReport::default()
+            });
+        };
+        let live = reading.live.clone();
         let (tips, moved) = self.tips_and_moved(&state);
         let facts = Facts {
             prs: self.state_prs(&state),
@@ -734,7 +861,7 @@ impl Worker {
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
         let ladder = self.ladder_plan(&state);
-        let phases = self.phases(&state, &facts, &ladder.retries);
+        let phases = self.phases(&state, &facts, &reading, &ladder.retries);
         crate::snapshot::remember_facts(&state, &facts);
         let steps = tick::plan(&Input {
             state: &state,
@@ -1893,15 +2020,14 @@ impl Worker {
         let now_ms = desk.clock.now_ms();
         // A host that could not be asked is no word at all: the pass is skipped
         // rather than reading every worker as gone.
-        let Some(live) = self.facts.live_checked(&state) else {
+        let Some(reading) = self.facts.reading(&state, now_ms) else {
             tracing::warn!("the news pass skipped: the host could not be asked");
             return Vec::new();
         };
-        let idle = self.facts.idle_since(&state, now_ms);
+        let live = reading.live.clone();
         let rows = self.rows(
             &state,
-            &live,
-            &idle,
+            &reading,
             retries,
             Some(&news::started_at(&events)),
             now_ms,
@@ -2011,12 +2137,12 @@ impl Worker {
     fn phases(
         &self,
         state: &RunState,
-        facts: &Facts,
+        _facts: &Facts,
+        reading: &HostReading,
         retries: &BTreeMap<String, derived::ProviderCut>,
     ) -> BTreeMap<String, Phase> {
         let now_ms = SystemClock.now_ms();
-        let idle = self.facts.idle_since(state, now_ms);
-        self.rows(state, &facts.live, &idle, retries, None, now_ms)
+        self.rows(state, reading, retries, None, now_ms)
             .into_iter()
             .map(|(id, (row, _))| (id, phase_of(row.status)))
             .collect()
@@ -2043,26 +2169,12 @@ impl Worker {
     fn rows(
         &self,
         state: &RunState,
-        live: &BTreeSet<String>,
-        idle: &BTreeMap<String, u64>,
+        reading: &HostReading,
         retries: &BTreeMap<String, derived::ProviderCut>,
         started: Option<&BTreeMap<String, u64>>,
         now_ms: u64,
     ) -> BTreeMap<String, (Derived, TaskSignal)> {
-        let odd = if live.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.facts.odd_states(state)
-        };
-        // An agent the host cannot report is held as starting for `STARTING_MS`
-        // after its spawn: the caller without the log still gets that grace for
-        // it, and for no other task.
-        let unreported_started =
-            (started.is_none() && odd.values().any(Option::is_none)).then(|| {
-                ledger::load(&self.repo)
-                    .map(|(_, events)| news::started_at(&events))
-                    .unwrap_or_default()
-            });
+        let (live, idle, odd) = (&reading.live, &reading.idle, &reading.odd);
         let index = shprd_views::cards::EscalationIndex::new(state);
         state
             .tasks
@@ -2077,12 +2189,6 @@ impl Worker {
                 .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
-                if signal.started_ms.is_none()
-                    && matches!(odd.get(id), Some(None))
-                    && let Some(at) = &unreported_started
-                {
-                    signal.started_ms = at.get(id).copied();
-                }
                 let agents = if live.contains(id) {
                     // An agent seen idle is quiet since it was first seen so: the
                     // status rules give it their grace and then read the task as
@@ -2092,11 +2198,7 @@ impl Worker {
                         address: id.clone(),
                         // The host's state goes through unchanged: a blocked
                         // agent reads "Needs you · asks" even with no hook ask.
-                        activity: match odd.get(id) {
-                            Some(host) => *host,
-                            None if quiet.is_some() => Some(Activity::Idle),
-                            None => Some(Activity::Working),
-                        },
+                        activity: overlay_activity(odd.get(id), quiet),
                         since_ms: quiet,
                         ..LiveAgent::default()
                     }])
@@ -4608,5 +4710,20 @@ mod pass_marker_tests {
         });
         assert!(panicked.is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_program_the_host_cannot_report_stays_working() {
+        assert_eq!(
+            overlay_activity(Some(&None), None),
+            Some(Activity::Working),
+            "an unreported program is at work, not waiting for a reply"
+        );
+        assert_eq!(
+            overlay_activity(Some(&Some(Activity::Blocked)), None),
+            Some(Activity::Blocked)
+        );
+        assert_eq!(overlay_activity(None, Some(5)), Some(Activity::Idle));
+        assert_eq!(overlay_activity(None, None), Some(Activity::Working));
     }
 }

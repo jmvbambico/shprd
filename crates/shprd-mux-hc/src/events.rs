@@ -33,6 +33,10 @@ pub const LAYOUT_DOCUMENT: &str = "herdr-app";
 pub struct State {
     /// The combined sequence number of the last thing applied.
     pub seq: u64,
+    /// Whether a snapshot from the core has been applied since the link came
+    /// up. A fresh core's first snapshot can carry `seq: 0`, so the watermark
+    /// alone cannot say "no snapshot yet".
+    pub synced: bool,
     /// Every terminal the core has, by address (`t7`, or `machine/t7`).
     pub terminals: BTreeMap<String, Terminal>,
     /// The window's spaces, from the `herdr-app` document.
@@ -149,6 +153,7 @@ impl Fold {
             .map(|terminal| (terminal.address.clone(), terminal))
             .collect();
         self.state.seq = self.state.seq.max(seq);
+        self.state.synced = true;
         if reset {
             self.state.spaces.clear();
             self.state.pending = self.documents().into_iter().collect();
@@ -394,6 +399,7 @@ impl Fold {
         self.state.terminals.clear();
         self.state.spaces.clear();
         self.state.seq = 0;
+        self.state.synced = false;
         self.state.pending = self.documents().into_iter().collect();
         Update {
             reset: true,
@@ -406,6 +412,25 @@ impl Fold {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    #[test]
+    fn a_first_snapshot_with_sequence_zero_still_counts_as_synced() {
+        let mut fold = Fold::new();
+        assert!(!fold.state().synced);
+        // A heartbeat proves the link, not that the core's terminals were read.
+        fold.apply(Notice::Heartbeat { seq: 9 });
+        assert!(!fold.state().synced);
+        fold.apply(Notice::Synced {
+            seq: 0,
+            terminals: Vec::new(),
+        });
+        assert!(
+            fold.state().synced,
+            "seq 0 is no reason to call it unsynced"
+        );
+        fold.reset();
+        assert!(!fold.state().synced);
+    }
 
     use serde_json::json;
 

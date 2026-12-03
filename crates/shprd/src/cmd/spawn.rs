@@ -4398,6 +4398,13 @@ pub fn live_tasks_checked(
     agent_states(mux, home, state).map(|(live, _, _)| live)
 }
 
+/// One checked reading of the host for a whole pass: the live tasks, the idle
+/// ones among them, and the blocked or unreported ones. `None` is a host that
+/// could not be asked (unknown, never "nothing is live").
+pub fn host_reading(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentStates> {
+    agent_states(mux, home, state)
+}
+
 /// The tasks whose agent is there but idle: its process is up and it is not at
 /// work. A task whose agent ended its turn without handing in is one of these.
 pub fn idle_tasks(mux: &dyn Host, home: &Path, state: &RunState) -> BTreeSet<String> {
@@ -4437,7 +4444,38 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
     let Some(run) = state.run.as_ref() else {
         return Some((live, idle, odd));
     };
+    // With no task that could have an agent at work there is nothing to ask the
+    // host: the answer is a known empty set, and a host that is not there does
+    // not make it unknown.
+    if !state.tasks.values().any(|task| {
+        matches!(
+            task.status,
+            TaskStatus::Working | TaskStatus::Reported | TaskStatus::Passed
+        )
+    }) {
+        return Some((live, idle, odd));
+    }
     let tabs = all_handles(mux).ok()?;
+    // The host's own listing carries each agent's state, and a host that keeps a
+    // fold of its events answers it from memory: the states come from it, and
+    // only a tab it does not list costs a call of its own. A listing that fails
+    // is no word at all, so each tab is asked as before.
+    let listed: BTreeMap<String, AgentState> = mux
+        .list_agents()
+        .map(|agents| {
+            agents
+                .into_iter()
+                .map(|agent| {
+                    let seen = if agent.live {
+                        agent.state
+                    } else {
+                        AgentState::Done
+                    };
+                    (agent.tab.id.as_str().to_string(), seen)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     // The run names the repository it works on, so the records are keyed on the
     // same repository the spawn wrote them for.
     let repo = Path::new(&run.repo);
@@ -4464,7 +4502,11 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
         // Done and a host error both mean no agent is at work. `Unknown` means
         // either that, or a program this host cannot report — and the attempt's
         // spawn record is what tells the two apart.
-        match mux.agent_state(&tab.root_pane) {
+        let seen = match listed.get(wanted) {
+            Some(state) => Ok(*state),
+            None => mux.agent_state(&tab.root_pane),
+        };
+        match seen {
             Ok(AgentState::Working) => {
                 live.insert(id.clone());
             }
@@ -4480,7 +4522,14 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
                 live.insert(id.clone());
                 odd.insert(id.clone(), None);
             }
-            _ => {}
+            Ok(AgentState::Done | AgentState::Unknown) => {}
+            // The pane is gone: no agent is at work in it.
+            Err(shprd_mux::MuxError::NotFound { .. }) => {}
+            // Any other error is a host that did not answer, not a worker that
+            // is gone. Reading it as "not live" would show the row stopped and
+            // hand the planner a set missing a live worker; the whole reading is
+            // unknown instead, and the loop ends so a slow host is asked once.
+            Err(_) => return None,
         }
     }
     Some((live, idle, odd))
@@ -5126,6 +5175,58 @@ project_dirs = []
         mux.set_state(&pane, AgentState::Done);
         let live = live_tasks(&mux, scratch.home.path(), &state);
         assert!(live.is_empty(), "a finished agent is not live: {live:?}");
+    }
+
+    #[test]
+    fn a_failed_state_call_is_an_unknown_reading_not_a_task_that_is_not_live() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let report = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let pane = all_handles(&mux)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|tab| tab.title == report.tab)
+            .map(|tab| tab.root_pane)
+            .unwrap_or_else(|| panic!("no tab for {:?}", report.tab));
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        // The listing cannot answer, so each tab is asked: one slow answer.
+        mux.failing_call("list_agents", None, "slow");
+        mux.failing_state_of(&pane, "terminal.get timed out");
+        assert!(
+            host_reading(&mux, scratch.home.path(), &state).is_none(),
+            "a host error is unknown, not an empty live set"
+        );
+        assert!(live_tasks_checked(&mux, scratch.home.path(), &state).is_none());
+    }
+
+    #[test]
+    fn states_come_from_the_listing_and_a_finished_agent_with_a_stale_state_is_not_live() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let report = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let tab = all_handles(&mux)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|tab| tab.title == report.tab)
+            .unwrap_or_else(|| panic!("no tab for {:?}", report.tab));
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        // A per-pane failure is never reached while the listing answers.
+        mux.failing_state_of(&tab.root_pane, "terminal.get timed out");
+        let Some((live, _, _)) = host_reading(&mux, scratch.home.path(), &state) else {
+            panic!("the listing answered, so the reading is known");
+        };
+        assert!(live.contains("T1"), "{live:?}");
+        // Finished, with a state that still says Working: liveness wins.
+        mux.set_state(&tab.root_pane, AgentState::Working);
+        mux.set_live(&tab.id, false);
+        let Some((live, _, _)) = host_reading(&mux, scratch.home.path(), &state) else {
+            panic!("known");
+        };
+        assert!(live.is_empty(), "{live:?}");
     }
 
     #[test]

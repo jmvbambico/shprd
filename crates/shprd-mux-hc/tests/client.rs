@@ -185,6 +185,43 @@ async fn a_call_that_is_never_answered_times_out_instead_of_hanging() {
 }
 
 #[tokio::test]
+async fn slow_calls_on_a_core_that_still_sends_bytes_do_not_bury_the_link() {
+    let fake = Fake::new("chatty");
+    let client = open(&fake).await;
+    let generation = client.generation();
+    for _ in 0..6 {
+        let error = client
+            .call_with("terminal.list", json!({}), QUICK)
+            .await
+            .expect_err("the core answers nothing");
+        assert!(matches!(error, Error::Timeout { .. }), "{error}");
+    }
+    // Bytes kept arriving, so the link was never buried: no reconnect, and the
+    // fold the events keep current is still there.
+    assert_eq!(client.generation(), generation);
+    assert!(client.state().synced);
+    assert!(client.state().terminals.contains_key("t20"));
+}
+
+#[tokio::test]
+async fn a_core_that_sends_nothing_and_answers_nothing_is_buried() {
+    let fake = Fake::new("quiet");
+    let client = open(&fake).await;
+    let generation = client.generation();
+    for _ in 0..3 {
+        let _ = client.call_with("terminal.list", json!({}), QUICK).await;
+    }
+    // Buried, so the keeper reconnected: a new link has a new generation.
+    for _ in 0..200 {
+        if client.generation() > generation {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("a silent core's link was never buried");
+}
+
+#[tokio::test]
 async fn an_old_core_is_refused_naming_both_versions() {
     let fake = Fake::new("old");
     let error = HcClient::connect(endpoint(&fake))
