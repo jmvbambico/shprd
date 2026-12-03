@@ -1052,7 +1052,7 @@ impl Worker {
         self.sweep_asks();
         // And the news last, from the log as the steps left it, so a task this
         // pass started is news on this pass rather than the next one.
-        report.news = self.news_pass(&ladder.retries);
+        report.news = self.news_pass(&ladder.retries, host_known.then_some(&reading));
         // The release pull request reaches the board only clean and green: a
         // conflict is synced or told, a red check is told, both once.
         self.release_pass(&state);
@@ -2198,7 +2198,11 @@ impl Worker {
     /// The state is folded again so the pass's own writes are news on this pass.
     /// A fold that fails here is logged and not raised: the advance steps have
     /// already been recorded, and the next pass reads the log it can.
-    fn news_pass(&self, retries: &BTreeMap<String, derived::ProviderCut>) -> Vec<NewsSent> {
+    fn news_pass(
+        &self,
+        retries: &BTreeMap<String, derived::ProviderCut>,
+        reading: Option<&HostReading>,
+    ) -> Vec<NewsSent> {
         let Some(desk) = &self.news else {
             return Vec::new();
         };
@@ -2210,16 +2214,17 @@ impl Worker {
             }
         };
         let now_ms = desk.clock.now_ms();
-        // A host that could not be asked is no word at all: the pass is skipped
-        // rather than reading every worker as gone.
-        let Some(reading) = self.facts.reading(&state, now_ms) else {
+        // The pass's own reading of the host serves the news too, so a pass asks
+        // the host once. A host that could not be asked is no word at all: the
+        // news is skipped rather than reading every worker as gone.
+        let Some(reading) = reading else {
             tracing::warn!("the news pass skipped: the host could not be asked");
             return Vec::new();
         };
         let live = reading.live.clone();
         let rows = self.rows(
             &state,
-            &reading,
+            reading,
             retries,
             Some(&news::started_at(&events)),
             now_ms,

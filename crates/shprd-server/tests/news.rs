@@ -747,3 +747,37 @@ fn a_pass_without_a_news_desk_tells_nobody() {
         "nothing kept when there is no news"
     );
 }
+
+/// A facts source that counts how often the pass asks the host.
+struct CountingHost(Arc<std::sync::atomic::AtomicU32>);
+
+impl FactsSource for CountingHost {
+    fn pr(&self, _task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        None
+    }
+
+    fn live(&self, _state: &RunState) -> std::collections::BTreeSet<String> {
+        std::collections::BTreeSet::new()
+    }
+
+    fn live_checked(&self, _state: &RunState) -> Option<std::collections::BTreeSet<String>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(std::collections::BTreeSet::new())
+    }
+}
+
+/// MA24: the news pass shares the pass's reading of the host, so one pass
+/// asks the host once, not once for the steps and once for the news.
+#[test]
+fn a_pass_with_a_news_desk_asks_the_host_once() {
+    let fixture = Fixture::new();
+    fixture.plan(&["A"]);
+    fixture.coordinator("pane-1");
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let host = FakeHost::new();
+    let clock = HandClock::at(NOW);
+    let mut worker = fixture.worker(&[], Some(desk(host, clock, 0)));
+    worker.facts = Arc::new(CountingHost(Arc::clone(&calls)));
+    fixture.pass(&worker);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
