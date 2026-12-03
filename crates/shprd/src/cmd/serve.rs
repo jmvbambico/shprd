@@ -981,7 +981,7 @@ fn tick_config(
 /// worker built without a host's close (a record-only pass) gets an engine that
 /// says so when a stop is asked for.
 fn engine_of(worker: &std::sync::Arc<shprd_server::Worker>) -> Engine {
-    let engine = Engine::new(worker.start.clone());
+    let engine = Engine::new(worker.start.clone()).with_work_marker(worker.state_dir.clone());
     match worker.close_worker.clone() {
         Some(close) => engine.with_stop(close),
         None => engine,

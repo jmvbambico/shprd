@@ -776,6 +776,20 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
                  name the artifact with one of those extensions, and never hand in a credential"
             )));
         }
+        // The review packet copies only these; a proof it would drop is refused
+        // here, where the worker can still rename it (NS20).
+        let relative = resolve(&absolute)
+            .strip_prefix(resolve(&root))
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if !shprd_core::event::is_packet_proof(&relative) {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: the review is given only an image \
+                 (png, jpg, gif, webp) or a note (md, txt) under `.shprd/proof/` in the \
+                 worktree, and would drop this one\n\
+                 save it there with one of those extensions (a log or a diff as a .txt) and pass that path"
+            )));
+        }
         if meta.len() > shprd_core::event::PROOF_MAX_BYTES {
             return Err(CliError::Invalid(anyhow!(
                 "refusing to record the proof {proof:?}: it weighs {} and a proof may weigh at \

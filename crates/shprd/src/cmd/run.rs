@@ -134,7 +134,36 @@ pub fn archive_log(ctx: &Ctx, run_id: &str) -> Result<std::path::PathBuf, CliErr
     })?;
     std::fs::remove_file(&ctx.log_path)
         .map_err(|err| CliError::other(anyhow!(err).context("removing the archived log")))?;
+    archive_asks(ctx, run_id);
     Ok(dest)
+}
+
+/// Moves the finished run's ask files (`.shprd/asks`) to `.shprd/runs/<run-id>.asks`.
+///
+/// A later run that reuses a task or ask id must not meet the old run's answer
+/// files (NS11), and the per-pass reconcile must not keep reading them (NS29).
+/// Best effort: the log is already archived, and a leftover folder is harmless
+/// now that the reconcile also ignores an answer older than its ask.
+fn archive_asks(ctx: &Ctx, run_id: &str) {
+    let repo = ctx.root.as_path();
+    let asks = shprd_core::ask::AskQueue::for_repo(repo);
+    let from = asks.root();
+    if !from.is_dir() {
+        return;
+    }
+    let to = repo
+        .join(".shprd")
+        .join("runs")
+        .join(format!("{run_id}.asks"));
+    if to.exists() {
+        return;
+    }
+    if let Err(err) = std::fs::rename(from, &to) {
+        eprintln!(
+            "could not archive the run's asks to {}: {err}",
+            to.display()
+        );
+    }
 }
 
 /// A start on a finished log offers to archive it, so the person types no `mv`.
@@ -1614,8 +1643,26 @@ mod tests {
         let (fixture, ctx, mux) = end_fixture()?;
         landed_on_the_base(&ctx)?;
         let id = run_id(&ctx.state().map_err(failed)?).to_string();
+        // NS11: an answer file of this run must not be met by a later run that
+        // reuses the ask id.
+        let asks = shprd_core::ask::AskQueue::for_repo(fixture.repo.path());
+        let stale = asks
+            .answer_path("T1", "review-out-2")
+            .map_err(|e| anyhow!("{e:?}"))?;
+        std::fs::create_dir_all(stale.parent().ok_or_else(|| anyhow!("no parent"))?)?;
+        std::fs::write(&stale, r#"{"text":"old","at_ms":1}"#)?;
         let end = EndRun::finish(false, false).archiving();
         finish(&mux, &ctx, Some(fixture.home.path()), end).map_err(failed)?;
+        assert!(!stale.exists(), "the run's answer files are gone");
+        assert!(
+            fixture
+                .repo
+                .path()
+                .join(".shprd/runs")
+                .join(format!("{id}.asks/T1/review-out-2.answer.json"))
+                .is_file(),
+            "they are kept with the archive"
+        );
         let archived = fixture
             .repo
             .path()

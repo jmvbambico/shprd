@@ -650,8 +650,19 @@ pub(crate) fn answer_ask(
                 })?
             }
         }
+        // The log could not be read or written (a lock timeout, say): the claimed
+        // file may already have been read by a waiting hook, so it is kept and the
+        // service's reconcile records it (NS25). Deleting it would leave a hook
+        // acting on an answer the log never holds.
+        Err(err @ (CommitError::Read(_) | CommitError::Log(_))) => {
+            return Err(with_prefix(
+                commit_error(err),
+                "your answer was saved but not yet recorded; it will be recorded shortly: ",
+            ));
+        }
         Err(err) => {
-            // Nothing was written: free the ask for another attempt.
+            // A rule refused it, so nothing was written: free the ask for
+            // another attempt.
             if let Ok(path) = queue.answer_path(task, ask) {
                 let _ = std::fs::remove_file(path);
             }
@@ -1085,22 +1096,26 @@ fn read_error(err: ReadError) -> ApiReject {
 /// log still shows open gets its event. Returns how many were recorded.
 pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
     let queue = shprd_core::ask::AskQueue::for_repo(repo);
-    let Ok(asks) = queue.all() else {
+    // One fold, and only the asks it shows open are looked at: an answered ask
+    // costs no file read (NS29).
+    let Ok((state, _)) = ledger::load(repo) else {
         return 0;
     };
+    let open: Vec<(String, String, u64)> = state
+        .asks
+        .values()
+        .filter(|record| record.answer.is_none())
+        .map(|record| (record.task.clone(), record.id.clone(), record.created_at_ms))
+        .collect();
     let mut recorded = 0;
-    for ask in asks {
-        let Ok(Some(answer)) = queue.answer_of(&ask.task, &ask.id) else {
+    for (task, id, created_at_ms) in open {
+        let Ok(Some(answer)) = queue.answer_of(&task, &id) else {
             continue;
         };
-        let Ok((state, _)) = ledger::load(repo) else {
-            return recorded;
-        };
-        let logged = state
-            .asks
-            .get(&(ask.task.clone(), ask.id.clone()))
-            .is_none_or(|record| record.answer.is_some());
-        if logged {
+        // An answer older than its ask is a file of an earlier run that reused
+        // the id, not the person's answer to this card (NS11).
+        if answer.at_ms < created_at_ms {
+            tracing::debug!(%task, ask = %id, "ignoring an answer file older than its ask");
             continue;
         }
         // An answer that also records what only a person may decide (an
@@ -1109,19 +1124,19 @@ pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
         // forge their decision. The card's own route takes the same answer
         // again, behind the person check, and records it with what it confirms
         // (NS12).
-        if answer_confirms(repo, &ask.task, &ask.id, &answer.text) {
-            tracing::warn!(task = %ask.task, ask = %ask.id, "an answer file whose card confirms a decision is left open until the person answers it");
+        if answer_confirms(repo, &task, &id, &answer.text) {
+            tracing::warn!(task = %task, ask = %id, "an answer file whose card confirms a decision is left open until the person answers it");
             continue;
         }
         let kind = EventKind::AskAnswered {
-            task: ask.task.clone(),
-            ask: ask.id.clone(),
+            task: task.clone(),
+            ask: id.clone(),
             answer: answer.text,
         };
         // Recorded by the engine, never as the person: the file's writer is
         // not known.
         if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Engine, kind) {
-            tracing::info!(task = %ask.task, ask = %ask.id, seq = event.seq, "recorded an answer the log was missing");
+            tracing::info!(task = %task, ask = %id, seq = event.seq, "recorded an answer the log was missing");
             recorded += 1;
         }
     }
@@ -1182,7 +1197,13 @@ mod tests {
             ))
             .unwrap();
         // The answer file is there; the event is not (a kill between the two).
-        queue.answer("T1", "A1", "yes", 2).unwrap();
+        // NS11: a file from an earlier run that reused the id is not the answer.
+        queue.answer("T1", "A1", "old", 2).unwrap();
+        assert_eq!(reconcile_answers(repo), 0);
+        std::fs::remove_file(queue.answer_path("T1", "A1").unwrap()).unwrap();
+        queue
+            .answer("T1", "A1", "yes", SystemClock.now_ms() + 1)
+            .unwrap();
         assert_eq!(reconcile_answers(repo), 1);
         let (state, _) = ledger::load(repo).unwrap();
         let record = &state.asks[&("T1".to_string(), "A1".to_string())];
@@ -1248,7 +1269,12 @@ mod tests {
             .unwrap();
         // A hand-written answer that confirms the drop.
         queue
-            .answer("T1", "propose-drop-1", "confirm drop", 2)
+            .answer(
+                "T1",
+                "propose-drop-1",
+                "confirm drop",
+                SystemClock.now_ms() + 1,
+            )
             .unwrap();
         assert_eq!(reconcile_answers(repo), 0);
         let (state, _) = ledger::load(repo).unwrap();

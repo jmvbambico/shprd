@@ -4479,6 +4479,9 @@ pub async fn run(
             // An answer file with no logged event (a failed commit whose undo
             // failed too) is recorded on every pass, not only at start.
             crate::actions::reconcile_answers(&running.repo);
+            // A self-update a quiet period deferred is started again once the
+            // period is over (NS15).
+            crate::self_update::recheck(&running.repo);
             running.tick()
         });
         tokio::select! {
