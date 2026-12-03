@@ -1329,10 +1329,8 @@ mod tests {
         assert_eq!(open.needs.len(), 1, "the task still waits on a person");
 
         // Landing the task resolves it: nothing is left to decide.
-        state
-            .task_mut("T1")
-            .expect("the fixture's task")
-            .status = shprd_core::state::TaskStatus::Integrated;
+        state.task_mut("T1").expect("the fixture's task").status =
+            shprd_core::state::TaskStatus::Integrated;
         let landed = snapshot(&state, NOW);
         assert!(
             landed.needs.is_empty(),
@@ -1594,10 +1592,8 @@ mod tests {
 
         // Dropping it is the verb the card named: once it is in the log there
         // is nothing left to ask.
-        state
-            .task_mut("T1")
-            .expect("the fixture's task")
-            .status = shprd_core::state::TaskStatus::Dropped;
+        state.task_mut("T1").expect("the fixture's task").status =
+            shprd_core::state::TaskStatus::Dropped;
         let dropped = snapshot(&state, NOW);
         assert!(dropped.needs.is_empty(), "{:?}", dropped.needs);
     }

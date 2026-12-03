@@ -771,9 +771,10 @@ mod tests {
             seq: 9,
         });
         let mut state = RunState::default();
-        state
-            .tasks
-            .insert(String::from("T1"), task(TaskStatus::Passed, vec![at]).into());
+        state.tasks.insert(
+            String::from("T1"),
+            task(TaskStatus::Passed, vec![at]).into(),
+        );
         let claim = |by_agent, seq| Escalation {
             task: Some(String::from("T1")),
             body: String::from("T1's worker never asked you about divide-by-zero"),
@@ -810,9 +811,10 @@ mod tests {
             at_ms: 0,
         });
         let mut state = RunState::default();
-        state
-            .tasks
-            .insert(String::from("T1"), task(TaskStatus::Reported, vec![at]).into());
+        state.tasks.insert(
+            String::from("T1"),
+            task(TaskStatus::Reported, vec![at]).into(),
+        );
         let card_at = |seq| Escalation {
             task: Some(String::from("T1")),
             body: String::from("review kickoff not delivered"),
@@ -978,15 +980,17 @@ mod tests {
         let (mut state, escalation) = spent_run(Some("take it as it is"));
         let waiting = card(&state, &escalation).expect("the person still has to accept it");
         assert!(!waiting.body.contains("shprd "), "{}", waiting.body);
-        state.task_mut("T1").expect("the task").overrides.push(
-            shprd_core::state::OverrideRecord {
+        state
+            .task_mut("T1")
+            .expect("the task")
+            .overrides
+            .push(shprd_core::state::OverrideRecord {
                 rule: String::from(shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE),
                 reason: String::from("the failure is cosmetic"),
                 seq: 6,
                 attempt: None,
                 gate: None,
-            },
-        );
+            });
         assert!(card(&state, &escalation).is_none());
     }
 
@@ -1159,9 +1163,10 @@ mod tests {
         let mut state = RunState::default();
         for n in 0..200 {
             let id = format!("T{n}");
-            state
-                .tasks
-                .insert(id.clone(), task(TaskStatus::Failed, vec![attempt(1)]).into());
+            state.tasks.insert(
+                id.clone(),
+                task(TaskStatus::Failed, vec![attempt(1)]).into(),
+            );
             for k in 0..5u64 {
                 state.escalations.push(Escalation {
                     task: Some(id.clone()),

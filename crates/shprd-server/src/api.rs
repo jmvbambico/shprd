@@ -1932,7 +1932,10 @@ mod board_cache_tests {
             super::build_lock(std::path::Path::new("/shprd-test/two")),
         );
         assert!(!Arc::ptr_eq(&one, &two));
-        assert!(Arc::ptr_eq(&one, &super::build_lock(std::path::Path::new("/shprd-test/one"))));
+        assert!(Arc::ptr_eq(
+            &one,
+            &super::build_lock(std::path::Path::new("/shprd-test/one"))
+        ));
         let _held = one.lock().await;
         assert!(two.try_lock().is_ok(), "another repository's build waited");
     }

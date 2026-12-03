@@ -13,7 +13,7 @@ use std::path::Path;
 
 use super::{
     Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, classify, cut_incremental,
-    each_json_line, parse_rfc3339_ms, truncate,
+    parse_rfc3339_ms, scan_incremental, truncate,
 };
 
 /// Scan one pi session record for errors.
@@ -21,8 +21,7 @@ use super::{
 /// Only entries at or after `since_ms` are considered; the newest such error
 /// wins. Malformed lines are skipped rather than failing the scan.
 pub fn scan_pi(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
-    let mut scan = Scan::default();
-    each_json_line(path, |line| {
+    scan_incremental(path, since_ms, |line, scan| {
         let message = line.get("message");
         let at = message
             .and_then(|m| m.get("timestamp"))
@@ -56,8 +55,7 @@ pub fn scan_pi(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
             at_ms: Some(at),
             resets_at_ms: None,
         });
-    })?;
-    Ok(scan)
+    })
 }
 
 /// The provider cut a pi session ends on, or `None` when it carried on.

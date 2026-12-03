@@ -14,7 +14,7 @@ use std::path::Path;
 
 use super::{
     Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, classify_coded, cut_incremental,
-    each_json_line, parse_rfc3339_ms, status_of, truncate, utc_year, zoned_ms,
+    parse_rfc3339_ms, scan_incremental, status_of, truncate, utc_year, zoned_ms,
 };
 
 /// Scan one Claude session record for errors and usage.
@@ -22,8 +22,7 @@ use super::{
 /// Only entries at or after `since_ms` are considered; the newest such error
 /// wins. Malformed lines are skipped rather than failing the scan.
 pub fn scan_claude(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
-    let mut scan = Scan::default();
-    each_json_line(path, |line| {
+    scan_incremental(path, since_ms, |line, scan| {
         let Some(at) = line
             .get("timestamp")
             .and_then(|v| v.as_str())
@@ -54,8 +53,7 @@ pub fn scan_claude(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
         if newer {
             scan.last_error = Some(found);
         }
-    })?;
-    Ok(scan)
+    })
 }
 
 /// The provider cut a Claude session ends on, or `None` when it carried on.
@@ -417,6 +415,39 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Quota);
         assert_eq!(error.message, "rate_limit usage_limit_reached");
         assert!(error.resets_at_ms.is_none());
+    }
+
+    /// A18: a second scan reads only what was appended, and still answers for
+    /// the whole record.
+    #[test]
+    fn a_second_scan_reads_only_what_was_appended() {
+        use std::io::Write;
+        let (_dir, path) = fixture("s.jsonl", &[NORMAL, NORMAL, NORMAL, "\n"]);
+        let first = scan_claude(&path, 0).unwrap();
+        assert!(first.last_error.is_none());
+        // Rewrite the third line (past the head the cache compares) to an error
+        // of the same length: a whole-file read would see it, a read of only
+        // what follows the stored offset does not.
+        let mut bytes = fs::read(&path).unwrap();
+        let swapped = NORMAL
+            .replace("\"type\":\"assistant\"", "\"isApiErrorMessage\":true")
+            .into_bytes();
+        let third = NORMAL.len() * 2 + 2;
+        bytes.splice(third..third + NORMAL.len(), swapped);
+        fs::write(&path, bytes).unwrap();
+        assert!(scan_claude(&path, 0).unwrap().last_error.is_none());
+        // What is appended is read.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{WEEKLY_LIMIT}").unwrap();
+        let after = scan_claude(&path, 0).unwrap();
+        assert_eq!(after.last_error.unwrap().kind, ErrorKind::Quota);
+        // A different cutoff is a different scan, read from the top.
+        assert!(
+            scan_claude(&path, 1_900_000_000_000)
+                .unwrap()
+                .last_activity_ms
+                .is_none()
+        );
     }
 
     #[test]

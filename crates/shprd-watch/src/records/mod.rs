@@ -733,6 +733,102 @@ pub(crate) fn cut_incremental(
     Ok(out)
 }
 
+/// Where a scan reader stopped in one record, with what it had found.
+#[derive(Clone, Default)]
+struct ScanProgress {
+    inode: u64,
+    offset: u64,
+    since_ms: u64,
+    /// The record's first bytes, so a file rewritten in place is read afresh.
+    head: Vec<u8>,
+    scan: Scan,
+}
+
+/// Scan progress per record path, bounded like [`cut_cache`].
+fn scan_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, ScanProgress>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, ScanProgress>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// How many leading bytes tell one record from another written over it.
+const SCAN_HEAD: usize = 256;
+
+/// Fold the lines of `path` appended since the last pass through `step` into a
+/// [`Scan`], and return the scan of the whole record.
+///
+/// What `scan_claude` and `scan_pi` did by reading the whole file on every
+/// pass (A18): progress is kept per path as `(inode, offset, since_ms, head)`
+/// and restarts from the top when the file shrinks, its inode or opening bytes
+/// change, or the `since_ms` cutoff differs. A half-written last line is left
+/// for the next pass.
+pub(crate) fn scan_incremental(
+    path: &Path,
+    since_ms: u64,
+    mut step: impl FnMut(&serde_json::Value, &mut Scan),
+) -> Result<Scan, ReadError> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let io = |source| ReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = std::fs::File::open(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    let mut head = vec![0u8; SCAN_HEAD.min(usize::try_from(meta.len()).unwrap_or(SCAN_HEAD))];
+    file.read_exact(&mut head).map_err(io)?;
+    let kept = scan_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.remove(path));
+    let mut progress = match kept {
+        Some(p)
+            if p.inode == meta.ino()
+                && p.offset <= meta.len()
+                && p.since_ms == since_ms
+                && head.starts_with(&p.head) =>
+        {
+            p
+        }
+        _ => ScanProgress {
+            inode: meta.ino(),
+            since_ms,
+            ..ScanProgress::default()
+        },
+    };
+    progress.head = head;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader.seek(SeekFrom::Start(progress.offset)).map_err(io)?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+            break;
+        }
+        let complete = line.last() == Some(&b'\n');
+        let parsed = std::str::from_utf8(&line)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+        if !complete && parsed.is_none() {
+            break;
+        }
+        progress.offset += line.len() as u64;
+        if let Some(value) = parsed {
+            step(&value, &mut progress.scan);
+        }
+    }
+    let out = progress.scan.clone();
+    if let Ok(mut cache) = scan_cache().lock() {
+        if cache.len() >= CUT_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), progress);
+    }
+    Ok(out)
+}
+
 /// Resolve a wall-clock time in the IANA zone `tz` to epoch milliseconds.
 ///
 /// An ambiguous local time (the hour a DST change repeats) resolves to its
