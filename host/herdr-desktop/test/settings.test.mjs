@@ -1489,6 +1489,15 @@ test("ND15: a verb with no service says so, and a page already read stays under 
   assert.ok(nodes.length > 60, "the page is still drawn");
 });
 
+test("ND15: a read that finds no service keeps the page already read", async () => {
+  const { view, cx } = await settled();
+  view.client = null;
+  view.settings = SETTINGS;
+  await view.readOnce(cx);
+  assert.equal(view.settings, SETTINGS, "the page already read is not thrown away");
+  assert.notEqual(view.failure, null, "the line says why");
+});
+
 test("ND18: a renamed role with trailing spaces is not unsaved once its cleaned name is stored", async () => {
   const { view } = await settled();
   view.settings = SETTINGS;

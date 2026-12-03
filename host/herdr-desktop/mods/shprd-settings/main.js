@@ -349,8 +349,9 @@ export default class Settings extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
+        // The page already read stays under a Reconnecting line (ND15); only a window that
+        // never read one has nothing to keep.
         this.client = null;
-        this.settings = null;
         this.failure = downNotice();
         cx.notify();
         return;

@@ -141,6 +141,12 @@ def main():
         sc.app_do(e, "shprd-spaces.settings:agents")
         time.sleep(5)
         sc.shot(e, out, "03-nd17-settings-agents")
+        # ND15: the service is stopped while the Agents page is up; the page stays under a Reconnecting line.
+        rec = json.load(open(f"{env.dirs['state']}/shprd/service.json"))
+        pid = int(rec["pid"])
+        os.kill(pid, 15)
+        time.sleep(14)
+        sc.shot(e, out, "03b-nd15-service-stopped-page-stays")
         # ND7: Settings is already up; asking for the Remote page moves it there.
         sc.app_do(e, "shprd-spaces.settings:remote:password")
         time.sleep(5)
