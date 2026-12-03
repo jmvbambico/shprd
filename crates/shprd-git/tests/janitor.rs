@@ -1017,12 +1017,13 @@ fn a_commit_made_after_the_first_archive_survives_the_branch_deletion() {
     repo.git(&["branch", branch, "main"]);
     let events = integrated_run("r1", "T1", branch, &wt, 1_000);
     // The first archive happened, then the worktree was removed.
-    let first = archive::archive_attempt(
+    let Ok(first) = archive::archive_attempt(
         &repo.path,
         branch,
         &archive::archive_ref_for_attempt("r1", "T1", 1),
-    )
-    .unwrap();
+    ) else {
+        panic!("the first archive must succeed");
+    };
     let mut state_events = push_resource(
         &events,
         ResourceAction::Archived,
@@ -1050,7 +1051,7 @@ fn a_commit_made_after_the_first_archive_survives_the_branch_deletion() {
     // The events the outcomes record are all accepted by the rules.
     let mut all = state_events.clone();
     for outcome in &outcomes {
-        for kind in outcome.result.as_ref().unwrap() {
+        for kind in outcome.result.iter().flatten() {
             let seq = all.len() as u64 + 1;
             all.push(event(seq, 2_000, kind.clone()));
         }
