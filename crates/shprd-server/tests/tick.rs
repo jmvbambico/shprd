@@ -283,6 +283,87 @@ impl Forge for SharedFake {
     }
 }
 
+/// A scripted forge that follows the branch it is told was pushed, as a real
+/// forge does: after the push its pull request shows the new head, with no
+/// verdict yet. The scripted forge cannot see a git push, so it is told the
+/// commit here.
+struct FollowsPush {
+    /// The forge whose answers every call goes to.
+    inner: Arc<SharedFake>,
+    /// The pull request the branch's push replaced the head of.
+    number: u64,
+    /// The commit the push left on the branch.
+    pushed: String,
+}
+
+impl FollowsPush {
+    /// The same scripted pull request, back to no verdict at the pushed head.
+    fn at_the_pushed_head(&self) {
+        self.inner.with(|f| {
+            f.set_status(
+                self.number,
+                PrStatus {
+                    approved: false,
+                    checks_passed: None,
+                    merged: false,
+                    head_sha: self.pushed.clone(),
+                    checks_detail: Default::default(),
+                },
+            );
+        });
+    }
+}
+
+impl Forge for FollowsPush {
+    fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
+        self.inner.find_open(head)
+    }
+
+    fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
+        self.inner.newest(head)
+    }
+
+    /// The landing tells the forge its branch was pushed: from here the pull
+    /// request is at the pushed commit.
+    fn invalidate(&self, _head: &str) {
+        self.at_the_pushed_head();
+    }
+
+    fn create(
+        &self,
+        base: &str,
+        head: &str,
+        title: &str,
+        body_file: &Path,
+    ) -> Result<Pr, ForgeError> {
+        self.inner.create(base, head, title, body_file)
+    }
+
+    fn edit_body(&self, number: u64, body_file: &Path) -> Result<(), ForgeError> {
+        self.inner.edit_body(number, body_file)
+    }
+
+    fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
+        self.inner.status(number)
+    }
+
+    fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        self.inner.merge(number, head_sha)
+    }
+
+    fn mergeable(&self, number: u64) -> Result<Option<bool>, ForgeError> {
+        self.inner.mergeable(number)
+    }
+
+    fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.inner.failing_checks(number)
+    }
+
+    fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
+        self.inner.close(number, comment)
+    }
+}
+
 /// An event with `kind` at position `seq`.
 fn ev(seq: u64, kind: EventKind) -> Event {
     Event {
@@ -4451,6 +4532,135 @@ fn a_recorded_open_pull_request_the_forge_closed_gets_a_fresh_one_with_the_appro
     assert_eq!(pr.number, 1, "the record names the fresh pull request");
     assert_eq!(task.approved_head.as_deref(), Some(local_tip.as_str()));
     drop(guard);
+}
+
+/// MS6 / MC1: a task re-reviewed at a new commit keeps the pull request its
+/// earlier attempt opened. The pull request is still at the commit before it,
+/// with no checks verdict (cancelled-only, or a workflow that never
+/// registered). The pass lands, so the branch is pushed, and the pull request
+/// then carries the new commit instead of waiting for ever on the old one.
+#[test]
+fn a_pull_request_at_an_old_head_with_no_verdict_is_pushed_on_the_landing() {
+    let (guard, work, remote_tip, local_tip) = repo_ahead_of_remote();
+    assert_ne!(remote_tip, local_tip);
+    let mut log = vec![started()];
+    log.extend(ready_task(
+        2,
+        "A",
+        &local_tip,
+        &work.display().to_string(),
+        "shprd/r1/A",
+        7,
+    ));
+    let fixture = Fixture::new(log);
+    let forge = Arc::new(SharedFake::new(vec![(
+        Pr {
+            number: 7,
+            url: String::from("https://example.invalid/pull/7"),
+            head: String::from("shprd/r1/A"),
+        },
+        PrStatus {
+            approved: false,
+            // No verdict: running, cancelled-only or nothing at all.
+            checks_passed: None,
+            merged: false,
+            // The forge still shows the commit the earlier push left there.
+            head_sha: remote_tip.clone(),
+            checks_detail: Default::default(),
+        },
+    )]));
+    // The forge follows the push the landing makes: after it, the pull request
+    // is at the new commit with no verdict yet, so the landing waits there.
+    let shared: SharedForge = Arc::new(FollowsPush {
+        inner: Arc::clone(&forge),
+        number: 7,
+        pushed: local_tip.clone(),
+    });
+    let facts: Arc<dyn FactsSource> = Arc::new(shprd_server::LiveFacts::new(
+        shared.clone(),
+        Arc::new(|_state| BTreeSet::new()),
+    ));
+    let worker = fixture.worker(
+        facts,
+        shared,
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let report = worker.tick().expect("the pass ran");
+    let actions: Vec<String> = report.steps.iter().map(|s| s.action.clone()).collect();
+    assert!(
+        actions.iter().any(|a| a == "land"),
+        "the land step ran, so the new commit is pushed: {actions:?}"
+    );
+    assert!(
+        report
+            .steps
+            .iter()
+            .find(|s| s.action == "land")
+            .is_some_and(|s| s.ok),
+        "{:?}",
+        report.steps
+    );
+    let there = git_in(&work, &["ls-remote", "origin", "refs/heads/shprd/r1/A"]);
+    assert!(
+        there.starts_with(&local_tip),
+        "the remote branch is at the reviewed head {local_tip}: {there}"
+    );
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Passed),
+        "it waits for the new commit's checks, which are not green yet"
+    );
+    // And a card, if the new commit's checks never settle, would name it.
+    drop(guard);
+}
+
+/// MS6: the wait for a checks verdict is timed at the commit a landing would
+/// push, not at the forge's head, so a card names the commit that would land.
+#[test]
+fn the_checks_clock_is_kept_at_the_commit_the_landing_pushes() {
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let pr = Pr {
+        number: 7,
+        url: String::from("https://example.invalid/pull/7"),
+        head: String::from("shprd/r1/A"),
+    };
+    let forge = SharedFake::new(Vec::new());
+    forge.with(|f| {
+        f.add_open(pr);
+        f.set_status(
+            7,
+            PrStatus {
+                approved: false,
+                checks_passed: None,
+                merged: false,
+                head_sha: String::from("0ldhead"),
+                checks_detail: Default::default(),
+            },
+        );
+    });
+    let shared: SharedForge = Arc::new(forge);
+    let facts = shprd_server::LiveFacts::new(shared, Arc::new(|_state| BTreeSet::new()));
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    let timed = facts
+        .pr_at(task, &state, Some("abc123"))
+        .expect("the forge answered");
+    let since = timed.checks_since_ms.expect("the clock started");
+    let again = facts
+        .pr_at(task, &state, Some("abc123"))
+        .expect("the forge answered");
+    assert_eq!(again.checks_since_ms, Some(since), "kept across passes");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // A new tip is a new wait: a card raised for the old head was about work
+    // that will not land.
+    let moved = facts
+        .pr_at(task, &state, Some("def456"))
+        .expect("the forge answered");
+    assert!(moved.checks_since_ms.is_some_and(|at| at > since));
 }
 
 /// SHP-63: a forge that cannot say which pull request is newest has not said

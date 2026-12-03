@@ -82,6 +82,19 @@ pub trait FactsSource: Send + Sync {
     /// takes no action that depends on the answer.
     fn pr(&self, task: &Task, state: &RunState) -> Option<PrFacts>;
 
+    /// [`FactsSource::pr`], told which commit a landing of `task` would push
+    /// this pass (`tips`, from the pass's one branch-tip read), or `None` when
+    /// it was not read.
+    ///
+    /// The commit is what the wait for a checks verdict is timed at: a pull
+    /// request left at an older head is replaced by that push, so its clock
+    /// says nothing about the work that would land. The default keeps the
+    /// forge's own head, which is the only commit a source without a tip read
+    /// has.
+    fn pr_at(&self, task: &Task, state: &RunState, _tip: Option<&str>) -> Option<PrFacts> {
+        self.pr(task, state)
+    }
+
     /// The tasks that have an agent running right now.
     fn live(&self, state: &RunState) -> BTreeSet<String>;
 
@@ -235,26 +248,32 @@ impl LiveFacts {
         state: &RunState,
         status: shprd_git::forge::PrStatus,
         number: u64,
+        tip: Option<&str>,
     ) -> PrFacts {
         let open = !status.merged;
         let unsettled = open && status.checks_passed.is_none();
+        // The wait is timed at the commit a landing would push, not at the
+        // forge's head: a pull request behind the tip is replaced by the push
+        // and the planner lands it rather than waiting. With no tip read, the
+        // forge's head is the only commit there is.
+        let at_commit = tip.unwrap_or(&status.head_sha).to_string();
         let mut seen = self
             .seen_unsettled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let since = if unsettled {
-            let kept = shprd_core::gate::checks_kept_waiting(state, &task.id, &status.head_sha);
+            let kept = shprd_core::gate::checks_kept_waiting(state, &task.id, &at_commit);
             let now = SystemClock.now_ms();
             let entry = seen
                 .entry(task.id.clone())
-                .and_modify(|(head, at, kept_then)| {
-                    if *head != status.head_sha || *kept_then != kept {
-                        *head = status.head_sha.clone();
+                .and_modify(|(seen_at, at, seen_kept)| {
+                    if *seen_at != at_commit || *seen_kept != kept {
+                        *seen_at = at_commit.clone();
                         *at = now;
-                        *kept_then = kept;
+                        *seen_kept = kept;
                     }
                 })
-                .or_insert((status.head_sha.clone(), now, kept));
+                .or_insert((at_commit, now, kept));
             Some(entry.1)
         } else {
             seen.remove(&task.id);
@@ -303,12 +322,13 @@ impl LiveFacts {
 }
 
 impl FactsSource for LiveFacts {
-    /// The forge's word on the task's pull request.
+    /// The forge's word on the task's pull request, timed at the commit a
+    /// landing would push.
     ///
     /// The pull request is found by the task's branch, which is how
     /// `shprd_git::land` finds it too, so a pull request a human opened by hand
     /// for that branch counts as the task's.
-    fn pr(&self, task: &Task, state: &RunState) -> Option<PrFacts> {
+    fn pr_at(&self, task: &Task, state: &RunState, tip: Option<&str>) -> Option<PrFacts> {
         let branch = task
             .latest_attempt()
             .map(|attempt| attempt.branch.as_str())?;
@@ -317,7 +337,7 @@ impl FactsSource for LiveFacts {
         match forge.find_open(branch) {
             Ok(Some(found)) => {
                 let status = forge.status(found.number).ok()?;
-                Some(self.pr_facts(task, state, status, found.number))
+                Some(self.pr_facts(task, state, status, found.number, tip))
             }
             Ok(None) => {
                 // Nothing is open. A pull request the log knows about may still
@@ -344,12 +364,18 @@ impl FactsSource for LiveFacts {
                 if closed {
                     return Some(PrFacts::default());
                 }
-                Some(self.pr_facts(task, state, status, number))
+                Some(self.pr_facts(task, state, status, number, tip))
             }
             // The forge could not be asked: the pass takes no action that
             // depends on its answer.
             Err(_) => None,
         }
+    }
+
+    /// [`FactsSource::pr`] with no tip read: the forge's own head times the
+    /// wait.
+    fn pr(&self, task: &Task, state: &RunState) -> Option<PrFacts> {
+        self.pr_at(task, state, None)
     }
 
     fn live(&self, state: &RunState) -> BTreeSet<String> {
@@ -880,7 +906,7 @@ impl Worker {
         let live = reading.live.clone();
         let (tips, moved) = self.tips_and_moved(&state);
         let facts = Facts {
-            prs: self.state_prs(&state),
+            prs: self.state_prs(&state, &tips),
             live: live.clone(),
             local: self.local,
             settled_findings: self.settled_findings(&state),
@@ -2188,11 +2214,21 @@ impl Worker {
     ///
     /// A local landing has no forge to ask, so there is no pull request fact to
     /// have; the planner reads the hand-in's checks instead.
-    fn state_prs(&self, state: &RunState) -> BTreeMap<String, PrFacts> {
+    ///
+    /// `tips` is this pass's branch-tip reading: the commit a landing would
+    /// push, which is what the wait for a checks verdict is timed at. The
+    /// forge's head is not: a pull request left at an older commit is replaced
+    /// by the push, so its clock says nothing about the work that would land
+    /// (the planner lands that case rather than waiting).
+    fn state_prs(
+        &self,
+        state: &RunState,
+        tips: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, PrFacts> {
         if self.local {
             return BTreeMap::new();
         }
-        collect_pr_facts(self.facts.as_ref(), state, wants_forge_facts)
+        collect_pr_facts(self.facts.as_ref(), state, wants_forge_facts, tips)
     }
 
     /// Every task's phase, from the fold, the live overlay and the provider cut
@@ -4640,18 +4676,20 @@ pub(crate) fn read_tips(repo: &Path, state: &RunState) -> Tips {
     read
 }
 
-/// The forge's word on each task `wants` asks about and that has a branch.
+/// The forge's word on each task `wants` asks about and that has a branch,
+/// each timed at the commit a landing would push (`tips`).
 fn collect_pr_facts(
     facts: &dyn FactsSource,
     state: &RunState,
     wants: impl Fn(TaskStatus) -> bool,
+    tips: &BTreeMap<String, String>,
 ) -> BTreeMap<String, PrFacts> {
     let mut prs = BTreeMap::new();
     for (id, task) in &state.tasks {
         if task.latest_attempt().is_none() || !wants(task.status) {
             continue;
         }
-        if let Some(found) = facts.pr(task, state) {
+        if let Some(found) = facts.pr_at(task, state, tips.get(id).map(String::as_str)) {
             prs.insert(id.clone(), found);
         }
     }
@@ -5038,7 +5076,7 @@ mod forge_calls_tests {
         let count = |wants: fn(TaskStatus) -> bool| {
             let forge = Arc::new(Recording::default());
             let facts = LiveFacts::new(forge.clone(), Arc::new(|_| BTreeSet::new()));
-            let _ = collect_pr_facts(&facts, &state, wants);
+            let _ = collect_pr_facts(&facts, &state, wants, &BTreeMap::new());
             forge.0.load(Ordering::SeqCst)
         };
         let before = count(|_| true);
