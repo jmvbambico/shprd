@@ -1510,3 +1510,49 @@ test("ND18: words refused in This repo are sent again after a switch to Everywhe
   await view.writeBox(key);
   assert.ok(view.client.calls.length > 0 || view.queue.length > 0, "the words were sent");
 });
+
+// -- SHP-148: ND7 ND17 ---------------------------------------------------------------
+
+test("ND7: opening Settings while it is up moves the open window to the asked page, once", async () => {
+  const { openSettings, settingsWindowOpened, settingsWindowClosed, SETTINGS_GOTO } = await import("../mods/lib/panel.js");
+  const { view } = await settled();
+  settingsWindowOpened("win-1", "agents");
+  const id = openSettings({ page: "remote", focus: "password" });
+  assert.equal(id, "win-1", "the open window is returned, no second one opened");
+  assert.equal(herdr.shared(SETTINGS_GOTO)?.page, "remote");
+  view.openedAt = 0;
+  view.takeGoto();
+  assert.equal(view.page, "remote");
+  assert.equal(view.focusPassword, true);
+  view.page = "agents";
+  view.takeGoto();
+  assert.equal(view.page, "agents", "the same stamp is not honoured twice");
+  settingsWindowClosed("win-1");
+});
+
+test("ND7: the locked line says what is missing, from GET /api/password", async () => {
+  const { lockedWords, WORDS } = await import("../mods/lib/accept.js");
+  assert.equal(lockedWords({ data: { set: true, key: false } }), WORDS.lockedKey);
+  assert.equal(lockedWords({ set: false, key: false }), WORDS.locked);
+  assert.equal(lockedWords(null), WORDS.locked);
+});
+
+test("ND7: a press asked on open is taken after the first read, pressing nothing when the task is absent", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-accept/main.js", import.meta.url)), "utf8");
+  const at = src.indexOf("if (this.pressOnOpen && !this.headCopy)");
+  assert.ok(at > 0);
+  const block = src.slice(at, at + 260);
+  assert.ok(block.indexOf("this.pressOnOpen = null") < block.indexOf("if (this.selected())"), "consumed before it presses");
+  assert.ok(block.includes("if (this.selected()) void this.verb(action)"), "presses only when the task is on the board");
+});
+
+test("ND17: a narrow pane keeps role rows, the restart line, the prompt row and the failure page usable", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-settings/main.js", import.meta.url)), "utf8");
+  const failure = src.indexOf("Reconnecting");
+  assert.ok(failure > 0);
+  const restart = src.slice(src.indexOf("restartLine("), src.indexOf("restartLine(") + 1800);
+  assert.ok(restart.includes(".flex_wrap()"), "the restart line wraps");
+  assert.ok(/prompt\.path/.test(src) && /truncate\(\)[^\n]*prompt\.path/.test(src), "the prompt path truncates");
+  assert.ok((src.match(/\.min_w\(PAGE_MIN_W\)/g) ?? []).length >= 2, "the failure branch keeps a floor too");
+  assert.ok((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 5, "role rows' right cluster, restart line and prompt row wrap");
+});
