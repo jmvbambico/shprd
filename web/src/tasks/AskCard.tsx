@@ -52,11 +52,17 @@ export function AskCard({
       if (error instanceof ApiError && error.code === "reauth") {
         // The app's password dialog is up; the answer goes again once it is accepted.
         again.current?.();
-        const off = client.onLoggedIn(() => {
+        const offLogin = client.onLoggedIn(() => {
           off();
-          again.current = null;
           void answer(text);
         });
+        // Dismissing the prompt drops the answer: a later login must not send it.
+        const offDismiss = client.onReauthDismissed(() => off());
+        const off = () => {
+          offLogin();
+          offDismiss();
+          again.current = null;
+        };
         again.current = off;
         setBusy(false);
         return;

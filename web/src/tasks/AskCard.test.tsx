@@ -67,6 +67,23 @@ describe("AskCard refusal", () => {
     await waitFor(() => expect(tries).toBe(2));
     await waitFor(() => expect(onAnswered).toHaveBeenCalledTimes(1));
   });
+
+  it("drops the answer when the password prompt is dismissed, so a later login sends nothing", async () => {
+    let tries = 0;
+    const { api } = scripted({
+      "POST /api/asks/answer": () => (++tries === 1 ? refusal(401, "reauth", "enter your password again") : json(200, { ok: true })),
+      "POST /api/login": json(200, { ok: true }),
+    });
+    const onAnswered = vi.fn(async () => undefined);
+    render(<AskCard client={api} card={card} onAnswered={onAnswered} />);
+    fireEvent.click(screen.getByRole("button", { name: "main" }));
+    await waitFor(() => expect(tries).toBe(1));
+    api.dismissReauth();
+    await api.login("pw", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tries).toBe(1);
+    expect(onAnswered).not.toHaveBeenCalled();
+  });
 });
 
 describe("AskCard buttons", () => {

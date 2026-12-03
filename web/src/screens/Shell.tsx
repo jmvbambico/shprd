@@ -59,8 +59,9 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   const [reauthCancelled, setReauthCancelled] = useState(0);
   const cancelReauth = useCallback(() => {
     setReauthCancelled((count) => count + 1);
+    client.dismissReauth();
     onReauthClose();
-  }, [onReauthClose]);
+  }, [client, onReauthClose]);
   const review = (id: string) => {
     setDropFirst(false);
     setAccepting(id);
