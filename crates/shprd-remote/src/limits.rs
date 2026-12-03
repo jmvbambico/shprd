@@ -291,6 +291,8 @@ impl RateLimiter {
                 .first()
                 .map(|at| at + hour - now)
                 .unwrap_or(hour);
+            // A storm is when the tables grow fastest: sweep before refusing (S23).
+            self.sweep(&mut buckets, now);
             return Err(Retry { after_ms: after });
         }
         if !local {

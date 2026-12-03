@@ -138,11 +138,14 @@ pub fn run(args: &SetupArgs, home: Option<&Path>, json: bool) -> Result<(), CliE
                     .and_then(|()| fs::write(plugin_dir.join("herdr-plugin.toml"), PLUGIN_TOML))
                     .map_err(|e| CliError::other(anyhow!("{}: {e}", plugin_dir.display())))?;
             }
-            let status = Command::new(&herdr)
-                .args(["plugin", "link"])
-                .arg(&plugin_dir)
-                .status()
-                .map_err(|e| CliError::other(anyhow!("running {}: {e}", herdr.display())))?;
+            let status = shprd_core::spawn::output_timeout(
+                Command::new(&herdr)
+                    .args(["plugin", "link"])
+                    .arg(&plugin_dir),
+                std::time::Duration::from_secs(60),
+            )
+            .map(|out| out.status)
+            .map_err(|e| CliError::other(anyhow!("running {}: {e}", herdr.display())))?;
             if !status.success() {
                 return Err(CliError::other(anyhow!(
                     "`herdr plugin link` failed: {status}"
@@ -190,13 +193,12 @@ pub fn run(args: &SetupArgs, home: Option<&Path>, json: bool) -> Result<(), CliE
 /// True when `herdr plugin list` names a `shprd` plugin. A herdr that cannot
 /// be run counts as "not linked", and the link step then reports the error.
 fn herdr_lists_shprd(herdr: &Path) -> bool {
-    Command::new(herdr)
-        .args(["plugin", "list"])
-        .output()
-        .map(|out| {
-            out.status.success() && output_names_shprd(&String::from_utf8_lossy(&out.stdout))
-        })
-        .unwrap_or(false)
+    shprd_core::spawn::output_timeout(
+        Command::new(herdr).args(["plugin", "list"]),
+        std::time::Duration::from_secs(60),
+    )
+    .map(|out| out.status.success() && output_names_shprd(&String::from_utf8_lossy(&out.stdout)))
+    .unwrap_or(false)
 }
 
 /// True when any token of the list output (plain text, a table or JSON) is

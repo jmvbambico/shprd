@@ -128,6 +128,17 @@ impl Dirs {
         self.repo_dir(repo).join("request")
     }
 
+    /// The file that says a pass was deferred, and when the quiet period ends.
+    fn deferred(&self, repo: &str) -> PathBuf {
+        self.repo_dir(repo).join("deferred")
+    }
+
+    /// The last landing's branch and locality, kept so a deferred update can be
+    /// started again from the tick.
+    fn last_job(&self, repo: &str) -> PathBuf {
+        self.repo_dir(repo).join("job.json")
+    }
+
     fn installed(&self) -> PathBuf {
         self.root.join("installed.json")
     }
@@ -395,6 +406,8 @@ impl<S: Steps> Pipeline<'_, S> {
         let mut outcomes = Vec::new();
         for _ in 0..MAX_PASSES {
             let seen = read_request(self.dirs, self.repo);
+            // This pass decides afresh; a pass that defers writes the word again.
+            let _ = fs::remove_file(self.dirs.deferred(self.repo));
             // Then the machine's: another repository's update is one binary being
             // swapped, so this one waits its turn rather than being dropped.
             let Some(machine) = open_lock(&self.dirs.lock()) else {
@@ -433,6 +446,19 @@ impl<S: Steps> Pipeline<'_, S> {
         due.checked_sub(now_ms()).filter(|left| *left > 0)
     }
 
+    /// Leaves word that the quiet period ended the pass, and when it is over, so
+    /// the service's tick starts the update again then (NS15).
+    fn defer(&self) -> Outcome {
+        let due = Attempts::read(self.dirs)
+            .0
+            .get(self.repo)
+            .map_or_else(now_ms, |last| last.at_ms.saturating_add(MIN_GAP_MS));
+        if let Err(why) = write_file(&self.dirs.deferred(self.repo), due.to_string().as_bytes()) {
+            tracing::warn!(%why, "a deferred self-update could not be recorded");
+        }
+        Outcome::Deferred
+    }
+
     /// One look at the head, and one update when it is due.
     pub fn once(&self) -> Outcome {
         let head = match self.steps.head() {
@@ -465,9 +491,14 @@ impl<S: Steps> Pipeline<'_, S> {
             if !moved {
                 return Outcome::BackedOff;
             }
-            // The head moved past the failure: no backoff, build at once.
+            // The head moved past the failure: the quiet period still holds, so
+            // a run of new heads after a failure is built together, not one
+            // build per head (S27).
+            if self.quiet_left().is_some() {
+                return self.defer();
+            }
         } else if self.quiet_left().is_some() {
-            return Outcome::Deferred;
+            return self.defer();
         }
         if let Some(from) = &from {
             match self.steps.changed(from, &head) {
@@ -621,9 +652,48 @@ impl Trigger {
             base: base.to_string(),
             local,
         };
+        let key = repo.to_string_lossy();
+        let remembered = serde_json::json!({ "base": base, "local": local }).to_string();
+        if let Err(why) = write_file(&self.dirs.last_job(&key), remembered.as_bytes()) {
+            tracing::warn!(%why, "the self-update job could not be remembered");
+        }
         if let Err(why) = (self.spawn)(&job) {
             tracing::warn!(%why, "the self-update helper did not start");
         }
+    }
+
+    /// Starts the helper again for a pass that was deferred, once its quiet
+    /// period is over (NS15): without this the last landings of a run stay
+    /// uninstalled until some later landing. Cheap: one file read when nothing
+    /// was deferred.
+    pub fn recheck(&self, repo: &Path) {
+        let key = repo.to_string_lossy();
+        let Ok(text) = fs::read_to_string(self.dirs.deferred(&key)) else {
+            return;
+        };
+        let due: u64 = text.trim().parse().unwrap_or(0);
+        if now_ms() < due || !self.enabled(repo) {
+            return;
+        }
+        // Taken first, so one deferral starts one helper.
+        if fs::remove_file(self.dirs.deferred(&key)).is_err() {
+            return;
+        }
+        let remembered: Option<serde_json::Value> = fs::read_to_string(self.dirs.last_job(&key))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        let Some(base) = remembered
+            .as_ref()
+            .and_then(|job| job["base"].as_str())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let local = remembered
+            .as_ref()
+            .and_then(|job| job["local"].as_bool())
+            .unwrap_or(false);
+        self.landed(repo, &base, local);
     }
 }
 
@@ -639,6 +709,14 @@ pub fn install(trigger: Trigger) -> bool {
 pub fn landed(repo: &Path, base: &str, local: bool) {
     if let Some(trigger) = TRIGGER.get() {
         trigger.landed(repo, base, local);
+    }
+}
+
+/// Looks again at an update a quiet period deferred, from the tick; a no-op
+/// where no trigger is installed.
+pub fn recheck(repo: &Path) {
+    if let Some(trigger) = TRIGGER.get() {
+        trigger.recheck(repo);
     }
 }
 
@@ -799,10 +877,27 @@ mod tests {
         assert_eq!(run(&fake, &dirs), vec![Outcome::BackedOff]);
         assert_eq!(fake.count("build"), 1);
         assert_eq!(fake.escalated.borrow().len(), 1);
-        // A new head whose diff touches shprd's code is tried.
+        // A new head whose diff touches shprd's code waits out the quiet period
+        // after the failure (S27), then is tried.
         fake.heads.borrow_mut().push(String::from("h2"));
+        assert_eq!(run(&fake, &dirs), vec![Outcome::Deferred]);
+        assert_eq!(fake.count("build"), 1);
+        age_attempts(&dirs);
         assert!(matches!(run(&fake, &dirs)[0], Outcome::BuildFailed(_)));
         assert_eq!(fake.count("build"), 2);
+    }
+
+    /// Makes the recorded attempt old enough that the quiet period is over.
+    fn age_attempts(dirs: &Dirs) {
+        let mut all = Attempts::read(dirs);
+        for attempt in all.0.values_mut() {
+            attempt.at_ms = 1;
+        }
+        write_file(
+            &dirs.attempts(),
+            serde_json::to_string(&all).unwrap().as_bytes(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -810,6 +905,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dirs = Dirs::at(tmp.path());
         Attempts::record(&dirs, "/repo", Some(String::from("h0")));
+        age_attempts(&dirs);
         let fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
         assert!(matches!(run(&fake, &dirs)[0], Outcome::Updated { .. }));
         assert_eq!(Attempts::read(&dirs).0["/repo"].failed, None);
@@ -829,10 +925,15 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_head_after_a_failure_builds_at_once() {
+    fn a_moved_head_after_a_failure_builds_once_the_quiet_period_is_over() {
         let tmp = TempDir::new().unwrap();
         let dirs = Dirs::at(tmp.path());
         Attempts::record(&dirs, "/repo", Some(String::from("h0")));
+        let fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
+        // S27: inside the quiet period a failure does not let every head build.
+        assert_eq!(run(&fake, &dirs), vec![Outcome::Deferred]);
+        assert_eq!(fake.count("build"), 0);
+        age_attempts(&dirs);
         let fake = Fake::new(&dirs, "h1", &["crates/shprd/src/main.rs"]);
         let started = std::time::Instant::now();
         assert!(matches!(run(&fake, &dirs)[0], Outcome::Updated { .. }));
@@ -1048,5 +1149,56 @@ mod tests {
                 &repo.path().to_string_lossy()
             ) > 0
         );
+    }
+
+    /// NS15: a pass the quiet period deferred is started again by the tick once
+    /// the period is over, once.
+    #[test]
+    fn a_deferred_update_is_started_again_when_the_quiet_period_ends() {
+        let home = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let dir = home.path().join(".config").join("shprd");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.toml"),
+            "version = 1\n[tasks]\nself_update = true\n",
+        )
+        .unwrap();
+        let jobs: Arc<Mutex<Vec<Job>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawn: Spawn = {
+            let jobs = jobs.clone();
+            Arc::new(move |job: &Job| {
+                jobs.lock().unwrap().push(job.clone());
+                Ok(())
+            })
+        };
+        let trigger = Trigger::new(home.path(), spawn);
+        let key = repo.path().to_string_lossy().into_owned();
+        let dirs = Dirs::under_home(home.path());
+        trigger.landed(repo.path(), "integration/m1", false);
+        assert_eq!(jobs.lock().unwrap().len(), 1);
+        // Nothing deferred: a recheck starts nothing.
+        trigger.recheck(repo.path());
+        assert_eq!(jobs.lock().unwrap().len(), 1);
+        // A pass that deferred, with the period still running: nothing yet.
+        let fake = Fake::new(&dirs, "h2", &["crates/a.rs"]);
+        Attempts::record(&dirs, &key, None);
+        let pipeline = Pipeline {
+            dirs: &dirs,
+            steps: &fake,
+            repo: &key,
+        };
+        assert_eq!(pipeline.run(), vec![Outcome::Deferred]);
+        trigger.recheck(repo.path());
+        assert_eq!(jobs.lock().unwrap().len(), 1, "the period is not over");
+        // The period is over: the helper starts again, once, as the landing said.
+        age_attempts(&dirs);
+        fs::write(dirs.deferred(&key), "1").unwrap();
+        trigger.recheck(repo.path());
+        trigger.recheck(repo.path());
+        let started = jobs.lock().unwrap().clone();
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[1].base, "integration/m1");
+        assert!(!started[1].local);
     }
 }

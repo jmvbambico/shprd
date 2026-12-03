@@ -274,9 +274,40 @@ pub fn is_proof_file(path: &str) -> bool {
     }
 }
 
+/// The extensions a review packet copies as proof: the pictures and notes a
+/// reviewer can read.
+pub const PACKET_PROOF_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"];
+
+/// Whether `relative` (a path inside the worktree) is a proof a review packet
+/// carries: one of [`PACKET_PROOF_EXTENSIONS`], under the worktree's `proof/` or
+/// `.shprd/proof/` folder.
+///
+/// The hand-in and the packet both ask this one predicate, so a proof the
+/// hand-in accepts is one the review gets (NS20).
+pub fn is_packet_proof(relative: &std::path::Path) -> bool {
+    let in_proof_folder = relative.starts_with("proof") || relative.starts_with(".shprd/proof");
+    let allowed_type = relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| PACKET_PROOF_EXTENSIONS.contains(&ext.as_str()));
+    in_proof_folder && allowed_type
+}
+
 #[cfg(test)]
 mod proof_tests {
     use super::*;
+
+    #[test]
+    fn the_packet_predicate_is_one_for_hand_in_and_review() {
+        use std::path::Path;
+        assert!(is_packet_proof(Path::new(".shprd/proof/shot.PNG")));
+        assert!(is_packet_proof(Path::new("proof/notes.md")));
+        // Accepted by `is_proof_file` once, dropped by the packet: now refused.
+        assert!(!is_packet_proof(Path::new(".shprd/proof/out.log")));
+        assert!(!is_packet_proof(Path::new(".shprd/proof/icon.svg")));
+        assert!(!is_packet_proof(Path::new("docs/shot.png")));
+    }
 
     #[test]
     fn a_proof_is_a_picture_or_a_text_file_and_never_a_credential() {
