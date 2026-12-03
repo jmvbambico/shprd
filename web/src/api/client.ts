@@ -438,8 +438,8 @@ export class ApiClient {
   }
 
   /** `POST /api/tasks`: add a task, as `shprd agent task add` does. */
-  addTask(body: NewTaskDto): Promise<ActionReply> {
-    return this.#write<ActionReply>("/api/tasks", body);
+  addTask(body: NewTaskDto, options: { inlineReauth?: boolean } = {}): Promise<ActionReply> {
+    return this.#write<ActionReply>("/api/tasks", body, options.inlineReauth);
   }
 
   /** `POST /api/chat/answer`: answer the question a space's terminal waits on (the service presses the keys). */
@@ -448,8 +448,8 @@ export class ApiClient {
   }
 
   /** `POST /api/chat`: type one turn into a space's agent. */
-  sendChat(body: ChatSendDto): Promise<ChatSendReply> {
-    return this.#write<ChatSendReply>("/api/chat", body);
+  sendChat(body: ChatSendDto, options: { inlineReauth?: boolean } = {}): Promise<ChatSendReply> {
+    return this.#write<ChatSendReply>("/api/chat", body, options.inlineReauth);
   }
 
   /**
@@ -584,14 +584,14 @@ export class ApiClient {
     return this.#request<T>("GET", path);
   }
 
-  #write<T>(path: string, body: unknown): Promise<T> {
-    return this.#request<T>("POST", path, { body });
+  #write<T>(path: string, body: unknown, inlineReauth = false): Promise<T> {
+    return this.#request<T>("POST", path, { body, inlineReauth });
   }
 
   async #request<T>(
     method: string,
     path: string,
-    options: { body?: unknown; signOut?: boolean } = {},
+    options: { body?: unknown; signOut?: boolean; inlineReauth?: boolean } = {},
   ): Promise<T> {
     const response = await this.#send(method, path, options.body);
     // A conditional read whose answer is the one held: no body.
@@ -599,7 +599,7 @@ export class ApiClient {
       return undefined as T;
     }
     if (!response.ok) {
-      throw await this.#failure(response, options.signOut ?? true);
+      throw await this.#failure(response, options.signOut ?? true, options.inlineReauth ?? false);
     }
     if (response.status === NO_CHANGE) {
       return undefined as T;
@@ -680,10 +680,13 @@ export class ApiClient {
     }
   }
 
-  async #failure(response: Response, signOut = true): Promise<ApiError> {
+  async #failure(response: Response, signOut = true, inlineReauth = false): Promise<ApiError> {
     const error = await readError(response);
     if (error.code === "reauth") {
-      this.#emit(this.#reauth);
+      // A caller that asks for the password in its own small field opens no full-page prompt.
+      if (!inlineReauth) {
+        this.#emit(this.#reauth);
+      }
     } else if (signOut && error.signsOut) {
       this.#emit(this.#unauthorized);
     }

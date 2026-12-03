@@ -227,6 +227,50 @@ describe("ChatView", () => {
     expect(box.value).toBe("hello");
   });
 
+  it("holds a line refused for a stale password, asks inline, and sends it once after the login (MD10)", async () => {
+    let tries = 0;
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage()),
+      "POST /api/chat": () => (++tries === 1 ? refusal(401, "reauth", "enter your password again") : json(200, { space: "coordinator", sent: true })),
+      "POST /api/login": json(200, { ok: true }),
+      "GET /api/changes": QUIET,
+    });
+    const fullPage = vi.fn();
+    api.onReauth(fullPage);
+    render(<ChatView client={api} space="coordinator" />);
+    const box = (await screen.findByPlaceholderText("Message the coordinator")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "status?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const field = await screen.findByLabelText("Your password");
+    expect(fullPage).not.toHaveBeenCalled();
+    expect(box.value).toBe("status?");
+    fireEvent.change(field, { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(box.value).toBe(""));
+    expect(calls.filter((c) => c.method === "POST" && c.url === "/api/chat").length).toBe(2);
+    expect(screen.queryByLabelText("Your password")).toBeNull();
+  });
+
+  it("drops the held line when the inline prompt is cancelled: nothing is sent, the words stay (MD10)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage()),
+      "POST /api/chat": refusal(401, "reauth", "enter your password again"),
+      "POST /api/login": json(200, { ok: true }),
+      "GET /api/changes": QUIET,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    const box = (await screen.findByPlaceholderText("Message the coordinator")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "status?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByLabelText("Your password");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Your password")).toBeNull();
+    await api.login("pw", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls.filter((c) => c.method === "POST" && c.url === "/api/chat").length).toBe(1);
+    expect(box.value).toBe("status?");
+  });
+
   it("does not send an empty message", async () => {
     const { api, calls } = scripted({ "GET /api/chat": json(200, chatPage()), "GET /api/changes": QUIET });
     render(<ChatView client={api} space="coordinator" />);

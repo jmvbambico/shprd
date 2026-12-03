@@ -16,8 +16,9 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import type { TaskDto } from "../gen";
+import type { NewTaskDto, TaskDto } from "../gen";
 import { counts, filterChips, isLive, listView, look, newTask, progressOf, ref, rowActions, secondLine } from "./board";
+import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
 import { reason, type Board } from "./useBoard";
 
@@ -492,6 +493,8 @@ function AddTask({
   const [after, setAfter] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The one request a stale password refused: sent once after the login the field takes.
+  const [held, setHeld] = useState<NewTaskDto | null>(null);
   const id = useId();
   const check = newTask({ title, scope, acceptance, deps: after }, known);
 
@@ -504,20 +507,29 @@ function AddTask({
       setError(check.why);
       return;
     }
+    await post({
+      title: check.title,
+      scope: check.scope,
+      acceptance: check.acceptance,
+      tags: [],
+      skills: [],
+      deps: check.deps,
+    });
+  }
+
+  async function post(body: NewTaskDto) {
     setSending(true);
     setError(null);
+    setHeld(null);
     try {
-      await client.addTask({
-        title: check.title,
-        scope: check.scope,
-        acceptance: check.acceptance,
-        tags: [],
-        skills: [],
-        deps: check.deps,
-      });
+      await client.addTask(body, { inlineReauth: true });
       await onDone();
     } catch (failure) {
-      setError(reason(failure));
+      if (failure instanceof ApiError && failure.code === "reauth") {
+        setHeld(body);
+      } else {
+        setError(reason(failure));
+      }
       setSending(false);
     }
   }
@@ -555,6 +567,13 @@ function AddTask({
         value={after}
         onChange={(event) => setAfter(event.target.value)}
       />
+      {held !== null ? (
+        <InlinePassword
+          client={client}
+          onAccepted={() => void post(held)}
+          onCancel={() => setHeld(null)}
+        />
+      ) : null}
       <div className="add-task-foot">
         <span className="add-task-why" data-bad={error !== null} role={error === null ? undefined : "alert"}>
           {error ?? (check.why || "A title, the paths, and what must be true")}
