@@ -1810,6 +1810,47 @@ fn two_passes_never_overlap() {
 }
 
 #[test]
+fn the_loop_waits_for_the_pass_in_flight_before_it_returns() {
+    // NS31: the service removes its record and releases its lock once the loop
+    // returns, so the loop must not return under a pass still running.
+    let fixture = Fixture::new(vec![started(), added(2, "A")]);
+    let forge: SharedForge = Arc::new(NoForge);
+    let inside = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&inside);
+    let start: shprd_server::Starter = Arc::new(move |_repo: &Path, task: &str| {
+        seen.store(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        seen.store(2, Ordering::SeqCst);
+        Ok(format!("started {task}"))
+    });
+    let worker = Arc::new(fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Auto),
+        start,
+    ));
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let watched = Arc::clone(&inside);
+    runtime.block_on(async {
+        // Stop as soon as the start is inside its sleep.
+        let stop = async move {
+            for _ in 0..600 {
+                if watched.load(Ordering::SeqCst) == 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tick::run(worker, Duration::from_secs(60), None, stop).await;
+    });
+    assert_eq!(
+        inside.load(Ordering::SeqCst),
+        2,
+        "the loop returned while a pass was still running"
+    );
+}
+
+#[test]
 fn the_running_loop_takes_a_new_tick_interval_without_a_restart() {
     // Bug 4 of the M10 gate at the loop, not just the pass: the loop sleeps what
     // the last pass answered, so a `tasks.tick_secs` written while the service

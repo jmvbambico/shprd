@@ -433,23 +433,6 @@ const PROOF_COPY_LIMIT: u64 = shprd_core::event::PROOF_MAX_BYTES;
 /// retina resolution reads at this size, and the copy stays a few hundred KB.
 const PROOF_IMAGE_SIDE: u32 = 1600;
 
-/// Whether `relative` (a path inside the worktree) may be copied into a review
-/// packet: an image (png, jpg, jpeg, gif, webp) or a `.md`/`.txt` note, under
-/// the worktree's `proof/` or `.shprd/proof/` folder. A log may hold an older,
-/// wider proof list, so the packet applies this itself: it goes to another
-/// vendor and must never carry a stray file from the tree.
-fn is_packet_proof(relative: &Path) -> bool {
-    let in_proof_folder = relative.starts_with("proof") || relative.starts_with(".shprd/proof");
-    let allowed_type = relative
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|ext| {
-            ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"].contains(&ext.as_str())
-        });
-    in_proof_folder && allowed_type
-}
-
 /// Copies the proof files an attempt named from its worktree into
 /// `<packet>/proof/`, and returns where each one went.
 ///
@@ -483,7 +466,9 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
                     .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
                     .unwrap_or(false)
             })
-            .filter(|real| is_packet_proof(real.strip_prefix(&root).unwrap_or(real)))
+            .filter(|real| {
+                shprd_core::event::is_packet_proof(real.strip_prefix(&root).unwrap_or(real))
+            })
             .filter(|real| {
                 // The hand-in refuses these, but a log may hold an older one: a
                 // proof the reader cannot open is not copied at all.

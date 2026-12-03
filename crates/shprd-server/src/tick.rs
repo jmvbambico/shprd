@@ -4476,16 +4476,19 @@ pub async fn run(
         let held = Arc::clone(&permit);
         let marker = marker.clone();
         // The pass blocks (a fold, an fsync, a push), so it runs off the reactor.
-        let pass = tokio::task::spawn_blocking(move || {
+        let mut pass = tokio::task::spawn_blocking(move || {
             let _held = held.blocking_lock();
             let _marker = PassMarker::set(marker);
             // An answer file with no logged event (a failed commit whose undo
             // failed too) is recorded on every pass, not only at start.
             crate::actions::reconcile_answers(&running.repo);
+            // A self-update a quiet period deferred is started again once the
+            // period is over (NS15).
+            crate::self_update::recheck(&running.repo);
             running.tick()
         });
         tokio::select! {
-            joined = pass => match joined {
+            joined = &mut pass => match joined {
                 Ok(Ok(report)) => {
                     tracing::info!(
                         steps = report.steps.len(),
@@ -4504,7 +4507,11 @@ pub async fn run(
                 // A pass already running is allowed to finish: it may be in the
                 // middle of a landing, and stopping it would leave a pull
                 // request nobody recorded.
+                // The loop waits for it, so the service does not remove its
+                // record and release the state lock under a pass still writing
+                // (NS31).
                 tracing::info!("tick stopping after the pass in flight");
+                let _ = (&mut pass).await;
                 return;
             }
         }

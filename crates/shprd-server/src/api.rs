@@ -901,6 +901,10 @@ struct Board {
     /// A hash of [`Board::body`]: anything the board shows moves it, and
     /// nothing else does.
     version: Box<str>,
+    /// What the sidebar's Agents list reads of this repository: its space, its
+    /// live agents, the tasks they work on and the role titles. Built with the
+    /// board, so a read of every repository costs a lookup each.
+    agents: Arc<serde_json::Value>,
 }
 
 /// What a built board depends on that a `stat` can see: the log's stamp, and
@@ -976,6 +980,7 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     let mut snapshot = build_snapshot(state).await?;
     let titles_state = state.clone();
     snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
+    let agents = Arc::new(agents_view(&snapshot));
     let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
     #[cfg(test)]
     BOARD_BUILDS.with(|builds| builds.set(builds.get() + 1));
@@ -986,6 +991,7 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
         body: Bytes::from(body),
         built: Instant::now(),
         key: key.clone().unwrap_or_default(),
+        agents,
     });
     if key.is_some()
         && let Ok(mut cache) = CACHE.lock()
@@ -996,9 +1002,38 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     Ok(board)
 }
 
+/// One repository's part of `GET /api/live-agents`: its space, its live agents,
+/// and the id, title and status of each task (an agent's row names its task).
+fn agents_view(snapshot: &SnapshotDto) -> serde_json::Value {
+    let tasks: Vec<serde_json::Value> = snapshot
+        .tasks
+        .iter()
+        .map(|task| {
+            serde_json::json!({
+                "id": task.id,
+                "title": task.title,
+                "space": task.space,
+                "status": task.status,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "spaces": snapshot.spaces,
+        "live_agents": snapshot.live_agents,
+        "tasks": tasks,
+        "role_titles": snapshot.role_titles,
+    })
+}
+
+/// The Agents-list view of one repository, from the cached board (rebuilt only
+/// when a stamp it depends on moved).
+pub(crate) async fn board_agents(state: &AppState) -> Result<Arc<serde_json::Value>, ApiReject> {
+    Ok(cached_board(state).await?.agents.clone())
+}
+
 /// A version for `body`: a fixed-key hash, so a rebuild that changed nothing
 /// (and a restart of the same build) still answers `304`.
-fn content_version(body: &[u8]) -> String {
+pub(crate) fn content_version(body: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut hasher);
@@ -1030,7 +1065,7 @@ fn snapshot_version(snapshot: &mut SnapshotDto, body: &[u8]) -> Result<String, A
 /// serializing the board twice. A client that cannot read the `ETag` header (a
 /// Herdr mod's `fetch` has no headers) reads it here and sends it back as
 /// `?since=`.
-fn with_version(body: Vec<u8>, version: &str) -> Vec<u8> {
+pub(crate) fn with_version(body: Vec<u8>, version: &str) -> Vec<u8> {
     let Some((&b'{', rest)) = body.split_first() else {
         return body;
     };
