@@ -617,6 +617,9 @@ impl BackgroundSend {
 
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on,
 /// pressing the keys a person would.
+///
+/// `option` counts from 1 (the first choice is 1); the web app sends the
+/// pressed button's position plus one. 0 and anything past the last is refused.
 pub(crate) fn answer(state: &AppState, body: &[u8]) -> Result<ChatAnswerReply, ApiReject> {
     let request: ChatAnswerDto = serde_json::from_slice(body).map_err(|err| {
         ApiReject::bad_request(format!(
