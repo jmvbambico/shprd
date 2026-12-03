@@ -433,13 +433,15 @@ impl HerdrMux {
 ///
 /// herdr reports `idle`, `working`, `blocked`, `done` and `unknown`; anything
 /// else (a newer herdr, a typo) is [`AgentState::Unknown`] so an unknown word
-/// can never look like a finished agent.
+/// can never look like a finished agent. herdr's `done` means "idle, not looked
+/// at yet" (the agent finished a turn and nobody focused the pane), never
+/// "the process ended", so it maps to [`AgentState::Idle`].
 pub(crate) fn map_status(word: &str) -> AgentState {
     match word {
         "working" => AgentState::Working,
         "idle" => AgentState::Idle,
         "blocked" => AgentState::Blocked,
-        "done" => AgentState::Done,
+        "done" => AgentState::Idle,
         _ => AgentState::Unknown,
     }
 }
@@ -481,7 +483,7 @@ mod tests {
         assert_eq!(map_status("working"), AgentState::Working);
         assert_eq!(map_status("idle"), AgentState::Idle);
         assert_eq!(map_status("blocked"), AgentState::Blocked);
-        assert_eq!(map_status("done"), AgentState::Done);
+        assert_eq!(map_status("done"), AgentState::Idle);
         assert_eq!(map_status("unknown"), AgentState::Unknown);
         assert_eq!(map_status("thinking"), AgentState::Unknown);
         assert_eq!(map_status(""), AgentState::Unknown);
@@ -657,15 +659,16 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_pane_whose_agent_is_done_has_exited_and_a_working_one_has_not() {
+    fn a_pane_whose_agent_is_done_has_not_exited_and_neither_has_a_working_one() {
         use shprd_mux::Host;
         let pane = PaneId::new("w1:p1");
         let dir = tempfile::tempdir().unwrap();
         let done = herdr_with_agent_status(dir.path(), "done");
         assert!(
-            done.exit_of(&pane).unwrap().is_some(),
-            "S4: done reads as exited"
+            done.exit_of(&pane).unwrap().is_none(),
+            "HERDR-DONE: done is idle-not-looked-at, not a process end"
         );
+        assert_eq!(done.state_of(&pane).unwrap(), shprd_mux::AgentState::Idle);
         let dir = tempfile::tempdir().unwrap();
         let working = herdr_with_agent_status(dir.path(), "working");
         assert!(working.exit_of(&pane).unwrap().is_none());
