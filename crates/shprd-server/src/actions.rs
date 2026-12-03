@@ -538,7 +538,9 @@ pub(crate) fn answer_confirms(repo: &Path, task: &str, ask: &str, answer: &str) 
         .tasks
         .get(task)
         .and_then(|found| shprd_core::gate::rounds_spent_followup(found, ask, answer));
-    followup.is_some() || !matches!(proposal_of(&state, task, ask, answer), Ok(None))
+    followup.is_some()
+        || shprd_core::gate::answer_releases_gate(ask, answer)
+        || !matches!(proposal_of(&state, task, ask, answer), Ok(None))
 }
 
 /// What a failed commit of a claimed answer leaves, and what the caller is told.
@@ -1329,6 +1331,47 @@ mod tests {
         let (state, _) = ledger::load(repo).unwrap();
         let record = &state.asks[&("T1".to_string(), "propose-drop-1".to_string())];
         assert!(record.answer.is_none(), "the card stays open");
+    }
+
+    /// MS1: `land anyway` on a stuck-checks card and `start anyway` on a
+    /// dropped-dependency card release a gate, so the bare token is not enough.
+    #[test]
+    fn answer_confirms_a_gate_releasing_answer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let kinds = vec![
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+        ];
+        for kind in kinds {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        assert!(answer_confirms(
+            repo,
+            "T1",
+            "checks-stuck-abc123-1",
+            "land anyway"
+        ));
+        assert!(answer_confirms(repo, "T1", "dep-dropped-A", "start anyway"));
+        assert!(!answer_confirms(
+            repo,
+            "T1",
+            "checks-stuck-abc123-1",
+            "keep waiting"
+        ));
     }
 
     /// A run with task `T1` and one proposal card on it.
