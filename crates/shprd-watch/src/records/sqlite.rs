@@ -283,7 +283,7 @@ pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadErr
         progress.said.push((person, part_text(&connection, &id)));
         progress.last_id = Some(id);
     }
-    let any = !progress.said.is_empty() || progress.created != i64::MIN;
+    let any = !progress.said.is_empty();
     let text = super::tail_lines(progress.said.clone());
     if let Ok(mut cache) = chat_progress().lock() {
         if cache.len() >= 256 {

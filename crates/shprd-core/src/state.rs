@@ -883,9 +883,10 @@ impl RunState {
                 );
             }
             EventKind::AskAnswered { task, ask, answer } => {
-                if let Some(record) =
-                    Arc::make_mut(&mut self.asks).get_mut(&(task.clone(), ask.clone()))
-                    && record.answer.is_none()
+                let key = (task.clone(), ask.clone());
+                // Only an open ask is written, so only then is the shared map copied.
+                if self.asks.get(&key).is_some_and(|r| r.answer.is_none())
+                    && let Some(record) = Arc::make_mut(&mut self.asks).get_mut(&key)
                 {
                     record.answer = Some(AskAnswerRecord {
                         text: answer.clone(),

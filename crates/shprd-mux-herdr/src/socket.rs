@@ -94,7 +94,7 @@ impl HerdrMux {
     pub(crate) fn socket_answer(&self, args: &[&str]) -> Option<Answer> {
         let request = request_for(args)?;
         let reply = self.socket_call(&request)?;
-        Some(answer_from(&request, &reply))
+        answer_from(&request, &reply)
     }
 
     /// One request and its reply on the kept connection, connecting first when
@@ -175,31 +175,29 @@ impl HerdrMux {
 }
 
 /// What the CLI would have printed for `reply`.
-fn answer_from(request: &Request, reply: &Value) -> Answer {
+fn answer_from(request: &Request, reply: &Value) -> Option<Answer> {
+    // Herdr's schema (protocol 22): a reply is `{id, result: {type, ..}}` or
+    // `{id, error: {code, message}}`. An error (an unknown method, refused
+    // params, a missing pane) and any shape that is not a result go to the CLI,
+    // which words the failure the way every caller already reads it.
     if reply.get("error").is_some() {
-        // The CLI prints an error object and exits non-zero.
-        return Answer {
-            stdout: String::new(),
-            stderr: format!("{reply}\n"),
-            ok: false,
-        };
+        return None;
     }
+    reply.get("result").filter(|result| result.is_object())?;
     if request.prints_text {
-        let text = reply
-            .pointer("/result/read/text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        return Answer {
+        // `pane_read` carries `read.text` (PaneReadResult).
+        let text = reply.pointer("/result/read/text").and_then(Value::as_str)?;
+        return Some(Answer {
             stdout: text.to_string(),
             stderr: String::new(),
             ok: true,
-        };
+        });
     }
-    Answer {
+    Some(Answer {
         stdout: format!("{reply}\n"),
         stderr: String::new(),
         ok: true,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -250,7 +248,10 @@ mod tests {
 
     fn answers(method: &str, params: &Value) -> Value {
         match method {
-            "pane.read" => json!({"result": {"type": "pane_read", "read": {"text": "hello\n"}}}),
+            "pane.read" => json!({"result": {"type": "pane_read", "read": {
+                "pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1",
+                "source": "recent", "format": "text", "text": "hello\n",
+                "revision": 1, "truncated": false}}}),
             "agent.get" if params["target"] == "nope" => {
                 json!({"error": {"code": "agent_not_found", "message": "no agent"}})
             }
@@ -281,14 +282,73 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 50, "no process forked");
     }
 
+    /// A mux whose `herdr` binary is a script that prints `stdout` and exits 1,
+    /// the CLI's own refusal.
+    fn cli_refusing(dir: &std::path::Path, socket: &std::path::Path, stdout: &str) -> HerdrMux {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("herdr-cli");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\ncat <<'EOF'\n{stdout}\nEOF\nexit 1\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        HerdrMux::with_bin(&bin).with_environment(socket, "/nonexistent/home")
+    }
+
+    /// An error reply is not trusted to mean the same as the CLI's: the call
+    /// falls back to the CLI, which keeps `agent_not_found` meaning Unknown.
     #[test]
-    fn a_hosts_refusal_keeps_its_meaning_over_the_socket() {
+    fn a_hosts_refusal_falls_back_to_the_cli_and_keeps_its_meaning() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, _, _) = host(dir.path(), usize::MAX, answers);
-        let state = mux(&path)
+        let (path, _, requests) = host(dir.path(), usize::MAX, answers);
+        let refusal = r#"{"error":{"code":"agent_not_found","message":"no agent"}}"#;
+        let state = cli_refusing(dir.path(), &path, refusal)
             .state_of(&shprd_mux::PaneId::new("nope"))
             .unwrap();
         assert_eq!(state, shprd_mux::AgentState::Unknown);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "the socket was asked first"
+        );
+    }
+
+    /// A host that does not know a method (an older or newer herdr) answers an
+    /// error; the call goes to the CLI instead of failing.
+    #[test]
+    fn an_unknown_method_error_falls_back_to_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = host(
+            dir.path(),
+            usize::MAX,
+            |_, _| json!({"error": {"code": "unknown_method", "message": "no such method"}}),
+        );
+        let cli =
+            r#"{"id":"cli","result":{"type":"agent_info","agent":{"agent_status":"working"}}}"#;
+        // The script exits 0 here so its answer is a success.
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.path().join("herdr-ok");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat <<'EOF'\n{cli}\nEOF\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mux = HerdrMux::with_bin(&bin).with_environment(&path, "/nonexistent/home");
+        let state = mux.state_of(&shprd_mux::PaneId::new("w1:p1")).unwrap();
+        assert_eq!(state, shprd_mux::AgentState::Working);
+    }
+
+    /// A reply that is not the schema's shape is not answered from the socket.
+    #[test]
+    fn a_reply_of_an_unexpected_shape_is_left_to_the_cli() {
+        let read =
+            request_for(&["pane", "read", "p", "--lines", "5", "--source", "recent"]).unwrap();
+        // `pane_read` without `read.text`, and a reply with no result at all.
+        assert!(answer_from(&read, &json!({"id": "1", "result": {"type": "pane_read"}})).is_none());
+        assert!(answer_from(&read, &json!({"id": "1"})).is_none());
+        // The schema's shape: PaneReadResult.
+        let ok = json!({"id": "1", "result": {"type": "pane_read", "read": {
+            "pane_id": "p", "workspace_id": "w", "tab_id": "t", "source": "recent",
+            "format": "text", "text": "hi", "revision": 1, "truncated": false}}});
+        assert_eq!(answer_from(&read, &ok).unwrap().stdout, "hi");
     }
 
     /// A host that hangs up costs one failed call; the CLI then carries the

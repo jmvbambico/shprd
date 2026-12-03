@@ -155,20 +155,30 @@ impl AfterWrite {
             }
         }
         // A step that panics must not leave the repository marked busy.
-        struct Release<'a>(&'a AfterWrite, &'a Path);
+        // The normal exit removes the entry in the same lock hold that saw
+        // `dirty == false`, so no write can slip in between the check and the
+        // removal; the guard only covers a panic.
+        struct Release<'a>(&'a AfterWrite, &'a Path, bool);
         impl Drop for Release<'_> {
             fn drop(&mut self) {
+                if self.2 {
+                    return;
+                }
                 let mut busy = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
                 busy.remove(self.1);
             }
         }
-        let _release = Release(self, repo);
+        let mut release = Release(self, repo, false);
         loop {
             (self.step)(repo);
             let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
             match busy.get_mut(repo) {
                 Some(dirty) if *dirty => *dirty = false,
-                _ => return,
+                _ => {
+                    busy.remove(repo);
+                    release.2 = true;
+                    return;
+                }
             }
         }
     }
@@ -1098,6 +1108,55 @@ mod tests {
         go_tx.send(()).unwrap();
         again.join().unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// A write that arrives during the last pass is still projected: the final
+    /// dirty check and the entry removal are one lock hold, so no write can
+    /// land between them and be dropped.
+    #[test]
+    fn a_write_during_the_last_pass_is_still_projected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let counted = runs.clone();
+        let after = AfterWrite::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = go_rx.lock().unwrap().recv();
+        });
+        let repo = PathBuf::from("/repo");
+        let first = {
+            let (after, repo) = (after.clone(), repo.clone());
+            std::thread::spawn(move || after.call(&repo))
+        };
+        entered_rx.recv().unwrap();
+        // One write during the pass makes a second pass; a write during that
+        // second (last) pass must make a third.
+        after.call(&repo);
+        go_tx.send(()).unwrap();
+        entered_rx.recv().unwrap();
+        after.call(&repo);
+        go_tx.send(()).unwrap();
+        entered_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            3,
+            "the last write is projected"
+        );
+        // Nothing is left marked busy: the next write starts its own pass.
+        let again = std::thread::spawn({
+            let (after, repo) = (after.clone(), repo.clone());
+            move || after.call(&repo)
+        });
+        entered_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        again.join().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
     }
 
     #[test]
