@@ -879,11 +879,12 @@ test("a prefixed task id (SHP-12) reads as it is, and an attempt label keeps its
 test("the login password rows ask for what each change needs, and the user key is read from the person's shprd config", async () => {
   const { passwordRequest, passwordWord } = await import("../mods/lib/settings.js");
   const { userKeyFile, readUserKey, userKeyHeader, needsUserKey, settingNeedsUserKey } = await import("../mods/lib/userkey.js");
-  assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a", again: "a" }).body, { password: "a" });
+  assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a long enough password", again: "a long enough password" }).body, { password: "a long enough password" });
   assert.match(passwordRequest({ set: false, mode: "set", next: "  ", again: "  " }).error, /new password/);
   assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "b" }).error, /not the same/);
-  assert.match(passwordRequest({ set: true, mode: "set", next: "a", again: "a" }).error, /current/);
-  assert.deepEqual(passwordRequest({ set: true, mode: "set", current: "c", next: "a", again: "a" }).body, { password: "a", current: "c" });
+  assert.match(passwordRequest({ set: false, mode: "set", next: "short", again: "short" }).error, /12 characters/);
+  assert.match(passwordRequest({ set: true, mode: "set", next: "a long enough password", again: "a long enough password" }).error, /current/);
+  assert.deepEqual(passwordRequest({ set: true, mode: "set", current: "c", next: "a long enough password", again: "a long enough password" }).body, { password: "a long enough password", current: "c" });
   assert.match(passwordRequest({ set: true, mode: "clear" }).error, /current/);
   assert.deepEqual(passwordRequest({ set: true, mode: "clear", current: "c" }).body, { clear: true, current: "c" });
   assert.deepEqual(passwordRequest({ set: true, mode: "unlock", current: "c" }), { path: "/api/password/unlock", body: { password: "c" } });
@@ -914,6 +915,25 @@ test("the login password rows ask for what each change needs, and the user key i
   // The merge mode and a role's permission are the person's own decision too (NS2).
   assert.ok(settingNeedsUserKey("tasks.merge") && settingNeedsUserKey("roles.worker.perm"));
   assert.ok(!settingNeedsUserKey("web.tunnel") && !settingNeedsUserKey("roles.worker.title") && !settingNeedsUserKey(undefined));
+});
+
+test("putSetting with no user key says where to set the password, not 'enter it again'", async () => {
+  const doFetch = oneService({
+    "/api/settings": (_url, init) =>
+      init.headers?.["x-shprd-user-key"]
+        ? { body: { settings: [] } }
+        : { status: 401, body: { code: "reauth", message: "enter your password again to do this" } },
+  });
+  forgetRegistered();
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const { userKeyFile } = await import("../mods/lib/userkey.js");
+  const { NO_USER_KEY } = await import("../mods/lib/client.js");
+  herdr.FILES.delete(userKeyFile());
+  await assert.rejects(client.putSetting("tasks.merge", "checks"), (err) => {
+    assert.equal(err.code, "no-user-key");
+    assert.equal(err.message, NO_USER_KEY);
+    return true;
+  });
 });
 
 test("answerAsk carries the user key, and says where to set the password without one", async () => {

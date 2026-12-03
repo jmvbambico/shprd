@@ -897,6 +897,7 @@ export default class Chat extends View {
     const label = pickLabel(this.menus, after) || after.model || after.agent;
     this.switching = label;
     this.refusal = null;
+    this.refusalNeedsPassword = false;
     this.cx.notify();
     const done = [];
     try {
@@ -913,6 +914,7 @@ export default class Chat extends View {
       }
     } catch (err) {
       this.refusal = reason(err);
+      this.refusalNeedsPassword = err?.code === "no-user-key";
       for (const write of done.reverse()) {
         try {
           await this.client.putSetting(write.key, write.prior, true);
@@ -1486,7 +1488,10 @@ export default class Chat extends View {
               .text_size(TEXT.label)
               .text_color(t.muted)
               .child(div().flex_1().min_w(0).child(said))
-              .when(said === SEND_REFUSED, (row) => row.child(this.button(t, "Show terminal", () => this.showTerminal(), false))),
+              .when(said === SEND_REFUSED, (row) => row.child(this.button(t, "Show terminal", () => this.showTerminal(), false)))
+              .when(said !== null && said === this.refusal && this.refusalNeedsPassword === true, (row) =>
+                row.child(panelButton(t, "model-settings", "Open Settings", { kind: "secondary", onClick: () => openSettings({ page: "remote", focus: "password" }) })),
+              ),
           ),
         ),
       )

@@ -1220,6 +1220,7 @@ export function passwordRequest({ set, mode, current = "", next = "", again = ""
   }
   if (next.trim() === "") return { error: "Type the new password." };
   if (next !== again) return { error: "The two new passwords are not the same." };
+  if ([...next].length < 12) return { error: "The new password needs at least 12 characters." };
   if (set && current === "") return { error: "Type the current password to change it." };
   return { path: "/api/password", body: set ? { password: next, current } : { password: next } };
 }
