@@ -146,7 +146,7 @@ mod tests {
     fn fixture(name: &str, lines: &[&str]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
-        fs::write(&path, lines.join("\n")).unwrap();
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
         (dir, path)
     }
 
