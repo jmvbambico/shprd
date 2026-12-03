@@ -702,22 +702,35 @@ fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliErr
         return Ok(());
     };
     let tree = Path::new(&attempt.worktree);
-    if tree.is_dir() && has_unrecorded_work(tree) {
-        return Err(CliError::Invalid(anyhow!(
-            "task {} is not handed in: its worktree has uncommitted changes or new \
-             files that were never committed. Commit them, then report again",
-            args.task
-        )));
+    if tree.is_dir() {
+        match has_unrecorded_work(tree) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(CliError::Invalid(anyhow!(
+                    "task {} is not handed in: its worktree has uncommitted changes or new \
+                     files that were never committed. Commit them, then report again",
+                    args.task
+                )));
+            }
+            // Git failing is not "nothing uncommitted": refuse, never fail open.
+            Err(err) => {
+                return Err(CliError::Invalid(anyhow!(
+                    "task {} is not handed in: git could not say whether its worktree has \
+                     uncommitted work ({err}). Fix that, then report again",
+                    args.task
+                )));
+            }
+        }
     }
     Ok(())
 }
 
 /// True when the worktree holds a tracked change or a new file that git does
 /// not ignore (`.shprd/` and build output are ignored, so they never count).
-fn has_unrecorded_work(tree: &Path) -> bool {
+fn has_unrecorded_work(tree: &Path) -> Result<bool, shprd_git::git::GitError> {
     shprd_git::git::Git::new(tree)
         .run(&["status", "--porcelain", "--untracked-files=normal"])
-        .is_ok_and(|dirty| !dirty.trim().is_empty())
+        .map(|dirty| !dirty.trim().is_empty())
 }
 
 /// The proofs a hand-in records, refused when one is outside the worktree.
@@ -1033,12 +1046,18 @@ mod tests {
             "-m",
             "init",
         ]);
-        assert!(!has_unrecorded_work(dir.path()));
+        assert!(!has_unrecorded_work(dir.path()).unwrap());
         std::fs::create_dir_all(dir.path().join(".shprd/proof")).unwrap();
         std::fs::write(dir.path().join(".shprd/proof/a.png"), "x").unwrap();
-        assert!(!has_unrecorded_work(dir.path()), "ignored proof");
+        assert!(!has_unrecorded_work(dir.path()).unwrap(), "ignored proof");
         std::fs::write(dir.path().join("new.rs"), "fn main() {}").unwrap();
-        assert!(has_unrecorded_work(dir.path()), "never-added file");
+        assert!(has_unrecorded_work(dir.path()).unwrap(), "never-added file");
+        // git failing is an error, never "clean"
+        let bare = tempfile::tempdir().expect("temp dir");
+        assert!(
+            has_unrecorded_work(bare.path()).is_err(),
+            "a git failure is not clean"
+        );
     }
 
     #[test]
