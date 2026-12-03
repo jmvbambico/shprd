@@ -7226,6 +7226,10 @@ project_dirs = []
             "notes"
         );
         assert!(
+            git_out(&second.worktree, &["ls-files", ".shprd/proof"]).is_empty(),
+            "the restored proofs are untracked and ignored, never committed"
+        );
+        assert!(
             !replaced
                 .proof_stash
                 .as_ref()
