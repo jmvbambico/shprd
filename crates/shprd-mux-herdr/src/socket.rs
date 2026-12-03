@@ -18,7 +18,7 @@ use crate::HerdrMux;
 use crate::cli::Answer;
 
 /// How long a request line may take to write or a reply to arrive.
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The longest reply line accepted.
 const MAX_REPLY: u64 = 16 << 20;
