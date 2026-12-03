@@ -412,9 +412,10 @@ impl ChatState {
 
     /// The open asks that belong to this space.
     pub fn asks<'a>(&self, view: &'a View) -> Vec<&'a AskDto> {
+        let now_ms = crate::view::wall_clock_ms();
         view.asks
             .iter()
-            .filter(|ask| ask.task == self.space)
+            .filter(|ask| ask.task == self.space && crate::view::ask_is_open(ask, now_ms))
             .collect()
     }
 
@@ -1119,6 +1120,18 @@ mod tests {
             state.command_for(&view, "!1").is_err(),
             "another space's ask"
         );
+    }
+
+    #[test]
+    fn an_expired_ask_is_not_offered() {
+        let state = loaded(vec![]);
+        let mut view = View::default();
+        let mut expired = ask();
+        expired.expires_at_ms = Some(1);
+        view.asks.push(expired);
+        let mut state = state;
+        state.switch("T1");
+        assert!(state.asks(&view).is_empty(), "an expired ask is hidden");
     }
 
     #[test]

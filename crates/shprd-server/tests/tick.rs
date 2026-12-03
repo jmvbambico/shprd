@@ -120,6 +120,7 @@ impl Fixture {
             close_reviewer: None,
             switch_reviewers: None,
             close_worker: None,
+            sweep_asks: None,
             actor: Actor::Engine,
             after_write: None,
             hub: Hub::new(),
@@ -585,6 +586,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: hub.clone(),
@@ -877,6 +879,7 @@ fn a_hand_in_starts_the_engine_reviewer() {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: Hub::new(),
@@ -917,6 +920,7 @@ fn a_pass_without_a_reviewer_passes_the_hand_in_on_its_checks() {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: Hub::new(),
@@ -949,6 +953,7 @@ fn reviewing(fixture: &Fixture, review: shprd_server::Reviewer) -> Worker {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: Hub::new(),
@@ -4420,4 +4425,51 @@ fn a_commit_of_the_tasks_own_after_the_review_is_not_re_pinned() {
             .any(|event| matches!(event.kind, EventKind::ReviewRepinned { .. })),
         "a new commit of the task's own needs a new review"
     );
+}
+
+/// NS17 and NS3: an ask whose clock runs out leaves the board with no event, so
+/// the pass publishes a change for it, and the pass runs the watchdog's sweep.
+#[test]
+fn a_pass_publishes_when_an_ask_expires_and_runs_the_sweep() {
+    let expires = SystemClock.now_ms() + 1_500;
+    let mut log = vec![started(), added(2, "A")];
+    log.push(ev(
+        3,
+        EventKind::AskRaised {
+            task: String::from("A"),
+            ask: String::from("a1"),
+            ask_kind: shprd_core::ask::AskKind::Permission,
+            text: String::from("Run: cargo test"),
+            options: vec![String::from("Allow"), String::from("Deny")],
+            created_at_ms: 1,
+            expires_at_ms: Some(expires),
+        },
+    ));
+    let fixture = Fixture::new(log);
+    let forge: SharedForge = Arc::new(SharedFake::new(Vec::new()));
+    let state_dir = shprd_server::state_dir(&shprd_server::state_home(&fixture.home, None));
+    let hub = Hub::touching(&state_dir);
+    let swept = Arc::new(Mutex::new(0_u32));
+    let counter = Arc::clone(&swept);
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.hub = hub;
+    worker.sweep_asks = Some(Arc::new(move |_repo: &std::path::Path| {
+        *counter.lock().expect("lock") += 1;
+        Vec::new()
+    }));
+    let stamp = || {
+        shprd_server::changes::Touch::read(&state_dir).map(|held| held.stamp.unwrap_or(held.at_ms))
+    };
+    worker.tick().expect("the first pass");
+    worker.tick().expect("the second pass");
+    let before = stamp();
+    std::thread::sleep(std::time::Duration::from_millis(1_700));
+    worker.tick().expect("the pass after the expiry");
+    assert_ne!(stamp(), before, "an expired ask must publish a change");
+    assert_eq!(*swept.lock().expect("lock"), 3, "the sweep runs every pass");
 }

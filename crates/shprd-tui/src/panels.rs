@@ -151,7 +151,12 @@ impl Panel for NeedsYou {
         let dim = Style::default().fg(Color::DarkGray);
         let dot = format!("{} ", glyph(shprd_api::dto::DerivedStatusDto::NeedsYou));
         let mut lines = Vec::new();
-        for ask in &view.asks {
+        let now_ms = crate::view::wall_clock_ms();
+        for ask in view
+            .asks
+            .iter()
+            .filter(|ask| crate::view::ask_is_open(ask, now_ms))
+        {
             lines.push(Line::from(vec![
                 Span::styled(dot.clone(), red),
                 Span::styled(format!("{:<9} ", cut(&ask.task, ID_MAX)), dim),

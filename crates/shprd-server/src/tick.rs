@@ -418,6 +418,21 @@ impl LiveFacts {
     }
 }
 
+/// The asks open at one look, as (task, ask) pairs.
+type OpenAsks = BTreeSet<(String, String)>;
+
+/// The asks each repository had open on the pass before, by repository.
+fn open_ask_memory() -> &'static std::sync::Mutex<BTreeMap<PathBuf, OpenAsks>> {
+    static OPEN: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, OpenAsks>>> =
+        std::sync::OnceLock::new();
+    OPEN.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Whether an ask open in `before` is no longer open in `now`.
+fn ask_set_shrank(before: &BTreeSet<(String, String)>, now: &BTreeSet<(String, String)>) -> bool {
+    before.iter().any(|key| !now.contains(key))
+}
+
 /// The coordinator cuts a nudge was already sent for, by repository and cut.
 fn coordinator_nudges() -> &'static std::sync::Mutex<BTreeSet<String>> {
     static NUDGED: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
@@ -674,6 +689,15 @@ pub type ReviewCloser = Arc<dyn Fn(&Path, &str, u32) -> Result<(), String> + Sen
 /// logged and never fails the step: the landing is already in the log.
 pub type WorkerCloser = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
+/// What the tick needs to close the cards whose prompt is gone and to watch
+/// the reviewers that ended without a verdict.
+///
+/// The binary passes the watchdog's own sweep (`Watcher::sweep`), which reads
+/// the host's panes: the service has no `shprd watch` beside it, so this is the
+/// only way those checks run in a service-driven run. The closure takes the
+/// repository and returns one line per thing it did.
+pub type AskSweeper = Arc<dyn Fn(&Path) -> Vec<String> + Send + Sync>;
+
 /// Everything one pass runs against.
 pub struct Worker {
     /// The repository whose run log is advanced.
@@ -728,6 +752,10 @@ pub struct Worker {
     /// back, and only before it is integrated — so this is the last moment the
     /// worker's tab is still useful.
     pub close_worker: Option<WorkerCloser>,
+    /// Closes the cards whose prompt is gone and watches the reviewers.
+    ///
+    /// `None` when the caller has no host (a test, a record-only pass).
+    pub sweep_asks: Option<AskSweeper>,
     /// Who the pass's writes act as. The engine, always: the tick is shprd's
     /// own automation rather than a human's or an agent's action.
     pub actor: Actor,
@@ -834,6 +862,9 @@ impl Worker {
         // runs gets it on the next pass, exactly as the roles and the fallbacks
         // already do.
         let (config, interval) = self.pass_config();
+        // An ask that timed out leaves the open set with no event: say so now,
+        // so a page that refetches only on a notice drops the dead card.
+        self.publish_ask_shrink(&state);
         // One reading of the host serves the whole pass. A host that could not be
         // asked is unknown, not empty: with no word on which workers are alive
         // the pass takes no step that depends on it, and tries again next time.
@@ -936,6 +967,9 @@ impl Worker {
         // is doing: the pass cannot see into the reviewer, only how long ago it
         // was asked.
         self.watch_reviews(SystemClock.now_ms());
+        // A card whose prompt is gone, and a reviewer that ended without a
+        // verdict, are the watchdog's to find; the service has none beside it.
+        self.sweep_asks();
         // And the news last, from the log as the steps left it, so a task this
         // pass started is news on this pass rather than the next one.
         report.news = self.news_pass(&ladder.retries);
@@ -955,6 +989,43 @@ impl Worker {
             SystemClock.now_ms(),
         ));
         Ok(report)
+    }
+
+    /// Runs the watchdog's sweep and publishes what it changed.
+    fn sweep_asks(&self) {
+        if let Some(sweep) = &self.sweep_asks {
+            for line in sweep(&self.repo) {
+                tracing::info!(%line, "the sweep");
+            }
+        }
+        if let Ok((state, _)) = ledger::load(&self.repo) {
+            self.publish_ask_shrink(&state);
+        }
+    }
+
+    /// Publishes a change when an ask that was open on the last look is not now.
+    ///
+    /// An ask leaves the open set by being answered, by a task that ended, or by
+    /// its clock running out; the last has no event, so a client that refetches
+    /// only on a notice would keep the card until something unrelated happened.
+    fn publish_ask_shrink(&self, state: &RunState) {
+        let now_ms = SystemClock.now_ms();
+        let open: BTreeSet<(String, String)> = state
+            .asks
+            .iter()
+            .filter(|(_, ask)| ask.is_open_at(now_ms))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let shrank = match open_ask_memory().lock() {
+            Ok(mut memory) => {
+                let before = memory.insert(self.repo.clone(), open.clone());
+                before.is_some_and(|before| ask_set_shrank(&before, &open))
+            }
+            Err(_) => false,
+        };
+        if shrank {
+            self.hub.poke();
+        }
     }
 
     /// Starts the tasks whose start waited for a slot, while slots are free.
@@ -4725,5 +4796,26 @@ mod pass_marker_tests {
         );
         assert_eq!(overlay_activity(None, Some(5)), Some(Activity::Idle));
         assert_eq!(overlay_activity(None, None), Some(Activity::Working));
+    }
+}
+
+#[cfg(test)]
+mod ask_shrink_tests {
+    use std::collections::BTreeSet;
+
+    use super::ask_set_shrank;
+
+    fn set(ids: &[&str]) -> BTreeSet<(String, String)> {
+        ids.iter()
+            .map(|id| ("T1".to_string(), (*id).to_string()))
+            .collect()
+    }
+
+    /// NS17: an ask that left the open set is a change; a new one is not.
+    #[test]
+    fn a_shrinking_open_set_is_a_change() {
+        assert!(ask_set_shrank(&set(&["a", "b"]), &set(&["a"])));
+        assert!(!ask_set_shrank(&set(&["a"]), &set(&["a", "b"])));
+        assert!(!ask_set_shrank(&set(&["a"]), &set(&["a"])));
     }
 }
