@@ -509,6 +509,15 @@ pub(crate) fn apply_needs_you(snapshot: &mut SnapshotDto) {
                 .unwrap_or_else(|| task.title.clone()),
         });
     }
+    // A task's card follows its task's row: it is for the person exactly when
+    // the list has a row for that task, so an agent's operational card is not.
+    let rows: std::collections::HashSet<String> =
+        items.iter().filter_map(|item| item.task.clone()).collect();
+    for need in &mut snapshot.needs {
+        if let Some(task) = &need.task {
+            need.for_you = rows.contains(task);
+        }
+    }
     let open: std::collections::HashSet<&str> =
         snapshot.asks.iter().map(|ask| ask.id.as_str()).collect();
     let mut keys = std::collections::HashSet::new();
@@ -1308,6 +1317,45 @@ mod tests {
         snap.needs.clear();
         crate::snapshot::apply_needs_you(&mut snap);
         assert_eq!(snap.needs_you.expect("a list").count, 0);
+    }
+
+    #[test]
+    fn a_task_card_is_for_you_exactly_when_the_list_has_its_row() {
+        use crate::dto::{CardKindDto, NeedDto};
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let id = snap.tasks[0].id.clone();
+        snap.tasks[0].derived.status = DerivedStatusDto::Working;
+        snap.tasks[0].derived.for_you = false;
+        let need = |seq: u64, task: Option<&str>| NeedDto {
+            task: task.map(str::to_string),
+            body: format!("card {seq}"),
+            default_action: String::new(),
+            seq,
+            kind: CardKindDto::Decision,
+            actions: vec![],
+            key: format!("k{seq}"),
+            // The builder marks every task card for you.
+            for_you: true,
+        };
+        snap.needs = vec![need(1, Some(&id)), need(2, None)];
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.clone().expect("a list");
+        // An operational task card has no row, so it is not for you.
+        assert!(!snap.needs[0].for_you);
+        let for_you = snap.needs.iter().filter(|n| n.for_you).count();
+        assert_eq!(for_you, list.items.len());
+        assert_eq!(for_you as u32, list.count);
+
+        // A task that reads Needs you for the person has a row, and its card follows.
+        snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
+        snap.tasks[0].derived.for_you = true;
+        snap.needs[0].for_you = true;
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.clone().expect("a list");
+        assert!(snap.needs[0].for_you);
+        let for_you = snap.needs.iter().filter(|n| n.for_you).count();
+        assert_eq!(for_you, list.items.len());
+        assert_eq!(for_you as u32, list.count);
     }
 
     #[test]
