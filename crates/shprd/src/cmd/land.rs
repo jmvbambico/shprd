@@ -676,6 +676,7 @@ fn integrated_tasks(state: &RunState) -> Vec<&Task> {
     state
         .tasks
         .values()
+        .map(|task| &**task)
         .filter(|task| task.status == TaskStatus::Integrated)
         .collect()
 }

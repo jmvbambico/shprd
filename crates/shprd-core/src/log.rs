@@ -1446,6 +1446,30 @@ mod tests {
         }
     }
 
+    /// NS30: an append while an older snapshot is alive copies only the task
+    /// it changes; the other tasks are shared with that snapshot.
+    #[test]
+    fn an_append_shares_the_tasks_an_older_snapshot_holds() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, task_added("T1"));
+        append(&mut log, task_added("T2"));
+        let older = load(log.path());
+        append(&mut log, status("T1", 1));
+        let newer = load(log.path());
+        let (old_state, new_state) = (
+            older.state().expect("older state"),
+            newer.state().expect("newer state"),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&old_state.tasks["T2"], &new_state.tasks["T2"]),
+            "an untouched task was deep-copied by the append"
+        );
+        assert!(old_state.tasks["T1"].last_status.is_none());
+        assert!(new_state.tasks["T1"].last_status.is_some());
+    }
+
     #[test]
     fn a_log_rewritten_in_place_is_read_again_from_the_start() {
         let dir = tempdir();

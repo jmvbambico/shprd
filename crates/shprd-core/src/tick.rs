@@ -467,7 +467,7 @@ fn start_order(state: &RunState) -> Vec<&Task> {
         })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.into_iter().map(|(_, task)| task).collect()
+    keyed.into_iter().map(|(_, task)| &**task).collect()
 }
 
 /// A task id as a sort key: the prefix, then the number as a number, then the

@@ -372,7 +372,7 @@ pub fn plan(
     }
     let mut actions = Vec::new();
     for (task, due) in per_task {
-        let record = state.tasks.get(&task);
+        let record = state.tasks.get(&task).map(|t| &**t);
         for branch in &due.branches {
             // A branch whose ref cannot be named is not archived at all, and its
             // deletion is then skipped with it: no ref is ever invented.

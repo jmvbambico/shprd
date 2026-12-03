@@ -3329,7 +3329,7 @@ project_dirs = []
         let ctx = scratch.ctx();
         scratch.reported(&ctx);
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
-        let mut task = state.tasks["T1"].clone();
+        let mut task = (*state.tasks["T1"]).clone();
         // The attempt changed README.md; the task declared only docs.
         task.scope = vec!["docs".to_string()];
         let contract = render_contract(&ContractInput {

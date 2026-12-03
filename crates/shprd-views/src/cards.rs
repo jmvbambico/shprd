@@ -725,7 +725,7 @@ mod tests {
         let mut state = RunState::default();
         state.tasks.insert(
             String::from("T1"),
-            task(TaskStatus::Failed, vec![attempt(1)]),
+            task(TaskStatus::Failed, vec![attempt(1)]).into(),
         );
         state.asks.insert(
             (String::from("T1"), gate::rounds_spent_ask(1)),
@@ -773,7 +773,7 @@ mod tests {
         let mut state = RunState::default();
         state
             .tasks
-            .insert(String::from("T1"), task(TaskStatus::Passed, vec![at]));
+            .insert(String::from("T1"), task(TaskStatus::Passed, vec![at]).into());
         let claim = |by_agent, seq| Escalation {
             task: Some(String::from("T1")),
             body: String::from("T1's worker never asked you about divide-by-zero"),
@@ -812,7 +812,7 @@ mod tests {
         let mut state = RunState::default();
         state
             .tasks
-            .insert(String::from("T1"), task(TaskStatus::Reported, vec![at]));
+            .insert(String::from("T1"), task(TaskStatus::Reported, vec![at]).into());
         let card_at = |seq| Escalation {
             task: Some(String::from("T1")),
             body: String::from("review kickoff not delivered"),
@@ -848,7 +848,7 @@ mod tests {
         let mut state = RunState::default();
         state.tasks.insert(
             String::from("T1"),
-            task(TaskStatus::Passed, vec![attempt(1)]),
+            task(TaskStatus::Passed, vec![attempt(1)]).into(),
         );
         for body in [
             shprd_core::tick::needs_you_body_moved("T1"),
@@ -875,7 +875,7 @@ mod tests {
         let mut state = RunState::default();
         state.tasks.insert(
             String::from("T1"),
-            task(TaskStatus::Passed, vec![attempt(1)]),
+            task(TaskStatus::Passed, vec![attempt(1)]).into(),
         );
         let escalation = Escalation {
             task: Some(String::from("T1")),
@@ -896,7 +896,7 @@ mod tests {
         let mut state = RunState::default();
         state.tasks.insert(
             String::from("T1"),
-            task(TaskStatus::Passed, vec![attempt(1)]),
+            task(TaskStatus::Passed, vec![attempt(1)]).into(),
         );
         let escalation = Escalation {
             task: Some(String::from("T1")),
@@ -966,7 +966,7 @@ mod tests {
     fn a_card_answered_with_drop_it_goes_once_the_drop_is_recorded() {
         let (mut state, escalation) = spent_run(Some("drop it"));
         // The `shprd drop` verb records a `TaskDropped`, which folds into this.
-        state.tasks.get_mut("T1").expect("the task").status = TaskStatus::Dropped;
+        state.task_mut("T1").expect("the task").status = TaskStatus::Dropped;
         assert!(
             card(&state, &escalation).is_none(),
             "the verb the card named has run"
@@ -978,7 +978,7 @@ mod tests {
         let (mut state, escalation) = spent_run(Some("take it as it is"));
         let waiting = card(&state, &escalation).expect("the person still has to accept it");
         assert!(!waiting.body.contains("shprd "), "{}", waiting.body);
-        state.tasks.get_mut("T1").expect("the task").overrides.push(
+        state.task_mut("T1").expect("the task").overrides.push(
             shprd_core::state::OverrideRecord {
                 rule: String::from(shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE),
                 reason: String::from("the failure is cosmetic"),
@@ -1002,8 +1002,7 @@ mod tests {
     fn a_card_a_newer_attempt_answered_is_history() {
         let (mut state, escalation) = spent_run(None);
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the task")
             .attempts
             .push(Attempt { n: 2, ..attempt(2) });
@@ -1014,7 +1013,7 @@ mod tests {
     fn a_card_about_work_already_in_is_history() {
         for status in [TaskStatus::Integrated, TaskStatus::Dropped] {
             let (mut state, escalation) = spent_run(None);
-            state.tasks.get_mut("T1").expect("the task").status = status;
+            state.task_mut("T1").expect("the task").status = status;
             assert!(card(&state, &escalation).is_none(), "{status:?}");
         }
     }
@@ -1045,7 +1044,7 @@ mod tests {
         let mut state = RunState::default();
         state.tasks.insert(
             String::from("C2"),
-            task(TaskStatus::Queued, vec![attempt(1)]),
+            task(TaskStatus::Queued, vec![attempt(1)]).into(),
         );
         let escalation = Escalation {
             task: Some(String::from("C2")),
@@ -1061,8 +1060,7 @@ mod tests {
         assert!(card(&state, &escalation).is_some(), "the card still holds");
 
         state
-            .tasks
-            .get_mut("C2")
+            .task_mut("C2")
             .expect("the task")
             .attempts
             .push(Attempt { n: 2, ..attempt(2) });
@@ -1080,7 +1078,7 @@ mod tests {
         let mut state = RunState::default();
         state.tasks.insert(
             String::from("T1"),
-            task(TaskStatus::Failed, vec![attempt(1)]),
+            task(TaskStatus::Failed, vec![attempt(1)]).into(),
         );
         let escalation = Escalation {
             task: Some(String::from("T1")),
@@ -1151,7 +1149,7 @@ mod tests {
         let mut state = RunState::default();
         state
             .tasks
-            .insert(String::from("T1"), task(status, vec![attempt(1)]));
+            .insert(String::from("T1"), task(status, vec![attempt(1)]).into());
         state
     }
 
@@ -1163,7 +1161,7 @@ mod tests {
             let id = format!("T{n}");
             state
                 .tasks
-                .insert(id.clone(), task(TaskStatus::Failed, vec![attempt(1)]));
+                .insert(id.clone(), task(TaskStatus::Failed, vec![attempt(1)]).into());
             for k in 0..5u64 {
                 state.escalations.push(Escalation {
                     task: Some(id.clone()),
@@ -1195,7 +1193,7 @@ mod tests {
         use shprd_core::event::{CheckReport, ReportStatus};
         use shprd_core::state::Report;
         let mut state = run_with(TaskStatus::Reported);
-        let t = state.tasks.get_mut("T1").unwrap();
+        let t = state.task_mut("T1").unwrap();
         let mut check = CheckReport::passed("lint", "npm run lint");
         check.exit_code = Some(1);
         check.pre_existing = Some("pre-existing on base (abc, 62 errors on base; exit 1)".into());
@@ -1417,7 +1415,7 @@ mod tests {
     #[test]
     fn a_clash_is_a_notice_for_ten_minutes_then_a_decision_and_a_new_attempt_retires_it() {
         let mut state = run_with(TaskStatus::Failed);
-        state.tasks.get_mut("T1").unwrap().touched_at_ms = 1_000_000;
+        state.task_mut("T1").unwrap().touched_at_ms = 1_000_000;
         let soon = card_at(&state, &clash(6), 1_000_000 + CLASH_NOTICE_MS - 1).unwrap();
         assert_eq!(soon.kind, CardKind::Notice);
         assert_eq!(ids(&soon), ["dismiss"]);
@@ -1437,7 +1435,7 @@ mod tests {
             late.body
         );
         // The redo starting after the card retires it, at either age.
-        state.tasks.get_mut("T1").unwrap().attempts.push(Attempt {
+        state.task_mut("T1").unwrap().attempts.push(Attempt {
             n: 2,
             spawn_seq: Some(9),
             ..attempt(2)
@@ -1501,7 +1499,7 @@ mod tests {
         );
         let mut state = run_with(TaskStatus::Failed);
         assert!(card_at(&state, &escalation, 0).is_some());
-        state.tasks.get_mut("T1").unwrap().attempts.push(Attempt {
+        state.task_mut("T1").unwrap().attempts.push(Attempt {
             n: 2,
             spawn_seq: Some(8),
             ..attempt(2)

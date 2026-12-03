@@ -780,7 +780,7 @@ fn task_place(state: &AppState, task: &str) -> Result<Place, ApiReject> {
 
 /// One task by id, whether it was ever started or not.
 fn task_of<'a>(state: &'a RunState, task: &str) -> Option<&'a Task> {
-    state.tasks.get(task)
+    state.tasks.get(task).map(|t| &**t)
 }
 
 /// The harness entry of `program`, from the data this build ships.

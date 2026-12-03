@@ -2410,7 +2410,7 @@ fn record_attempt(
 
 /// The task `id` names, or an error saying the run plan has no such task.
 pub(crate) fn task_of<'a>(state: &'a RunState, id: &str) -> Result<&'a Task, CliError> {
-    state.tasks.get(id).ok_or_else(|| {
+    state.tasks.get(id).map(|task| &**task).ok_or_else(|| {
         CliError::other(anyhow!(
             "no task {id:?} in this run: add it with `shprd agent task add`"
         ))

@@ -6,6 +6,7 @@
 //! state.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::ask::{AskId, AskKind};
 use crate::event::{
@@ -21,7 +22,7 @@ pub struct RunState {
     /// The run, once it has started.
     pub run: Option<RunInfo>,
     /// Tasks, keyed by id.
-    pub tasks: BTreeMap<TaskId, Task>,
+    pub tasks: BTreeMap<TaskId, Arc<Task>>,
     /// Agents seen in this run, keyed by id.
     pub agents: BTreeMap<AgentId, AgentInfo>,
     /// Escalations raised during the run, in order.
@@ -617,6 +618,11 @@ impl Task {
 }
 
 impl RunState {
+    /// The task `id` for change, copied first only when a reader still shares it.
+    pub fn task_mut(&mut self, id: &str) -> Option<&mut Task> {
+        self.tasks.get_mut(id).map(Arc::make_mut)
+    }
+
     /// Replays a whole log from the initial state.
     ///
     /// Every event goes through [`RunState::apply`], so a log that breaks a
@@ -663,7 +669,7 @@ impl RunState {
         );
         if !engine_note
             && let Some(id) = event.kind.task()
-            && let Some(task) = self.tasks.get_mut(id)
+            && let Some(task) = self.task_mut(id)
         {
             task.touched_at_ms = event.at_ms;
         }
@@ -698,7 +704,7 @@ impl RunState {
             } => {
                 self.tasks.insert(
                     task.clone(),
-                    Task {
+                    Arc::new(Task {
                         id: task.clone(),
                         title: title.clone(),
                         scope: paths
@@ -720,7 +726,7 @@ impl RunState {
                         fallbacks: Vec::new(),
                         added_at_ms: event.at_ms,
                         touched_at_ms: event.at_ms,
-                    },
+                    }),
                 );
             }
             EventKind::Spawned {
@@ -733,7 +739,7 @@ impl RunState {
             } => {
                 self.agents.entry(agent.clone()).or_default();
                 self.close_review_asks(task, CLOSED_RETRIED, event.seq);
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Working;
                     // A fresh attempt is fresh work, so a "nothing to merge"
                     // a landing found on the attempt before it says nothing
@@ -787,7 +793,7 @@ impl RunState {
                 } else {
                     TaskStatus::Failed
                 };
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = next;
                     if let Some(current) = entry.attempts.last_mut() {
                         current.report = Some(Report {
@@ -813,7 +819,7 @@ impl RunState {
             } => {
                 // A progress line never moves the task's status: the report
                 // and the gates decide that.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.last_status = Some(TaskProgress {
                         message: message.clone(),
                         progress: *progress,
@@ -882,7 +888,7 @@ impl RunState {
                         }
                     }
                 }
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     // Passed is the review's verdict and nothing else: a passing
                     // lint or test gate (a worker records its own) leaves the
                     // status alone. The rules (`check_verdict`) are what make a
@@ -918,7 +924,7 @@ impl RunState {
                 // until the review gate records its verdict. One that follows a
                 // passing verdict (the branch moved after it) takes the task
                 // back to Reported with that verdict set aside; the log keeps it.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
                     if entry.status == TaskStatus::Passed {
@@ -955,7 +961,7 @@ impl RunState {
             } => {
                 // The review stands for the new head: the newest request now
                 // says it, so what may land is judged at that commit.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && let Some(current) = entry
                         .attempts
                         .iter_mut()
@@ -966,13 +972,13 @@ impl RunState {
                 }
             }
             EventKind::Integrated { task, .. } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Integrated;
                 }
                 self.close_task_cards(task, CLOSED_LANDED, event.seq);
             }
             EventKind::ScopeWidened { task, paths } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     for path in paths {
                         let path = scope::normalize(path).unwrap_or_else(|_| path.clone());
                         if !entry.scope.contains(&path) {
@@ -989,7 +995,7 @@ impl RunState {
                 // (M10 gate bug 1). An attempt that already reported keeps its
                 // task's status: the hand-in is still the engine's to review and
                 // land, and closing its tab takes nothing away from it.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     if entry.status == TaskStatus::Working {
                         entry.status = TaskStatus::Failed;
                     }
@@ -1006,7 +1012,7 @@ impl RunState {
                 // Review is off: the hand-in's own passing checks are all the
                 // verdict there is. The rules admit it only for a Reported task
                 // with no review request.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && entry.status == TaskStatus::Reported
                     && entry.latest_attempt().is_some_and(|a| a.n == *attempt)
                 {
@@ -1018,7 +1024,7 @@ impl RunState {
                 // and its gate results belong to the work as it was handed in,
                 // so they are cleared and the worker's next hand-in is judged
                 // afresh. The log keeps the earlier ones.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Working;
                     if let Some(current) = entry
                         .attempts
@@ -1034,7 +1040,7 @@ impl RunState {
             EventKind::TaskDropped { task, reason } => {
                 // Terminal, and the reason is kept with it: a view that draws
                 // the task out of the folded state has to say why it is gone.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Dropped;
                     entry.dropped_reason = Some(reason.clone());
                 }
@@ -1062,7 +1068,7 @@ impl RunState {
                 to_model,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
                     current.agent = to_agent.clone();
@@ -1083,7 +1089,7 @@ impl RunState {
                 tries,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::Nudged,
                         agent: agent.clone(),
@@ -1112,7 +1118,7 @@ impl RunState {
                 started,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::Backup,
                         agent: from_agent.clone(),
@@ -1138,7 +1144,7 @@ impl RunState {
                 tries,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::GaveUp,
                         agent: agent.clone(),
@@ -1193,7 +1199,7 @@ impl RunState {
                 };
                 if task.is_empty() {
                     self.run_overrides.push(record);
-                } else if let Some(entry) = self.tasks.get_mut(task) {
+                } else if let Some(entry) = self.task_mut(task) {
                     entry.overrides.push(record);
                     self.close_review_asks(task, CLOSED_OVERRIDDEN, event.seq);
                 }
@@ -1277,7 +1283,7 @@ impl RunState {
                 // Refreshing the body is not a new approval, exactly as for the
                 // run's pull request: the approval names one head, and landing
                 // honours it only while that head is still the tip.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     let approved_head = entry
                         .pr
                         .as_ref()
@@ -1297,7 +1303,7 @@ impl RunState {
                 // A closed pull request is no pull request for the task; an
                 // approval stays on the task (it names a commit, not a pull
                 // request) and is honoured only at that commit.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && entry
                         .pr
                         .as_ref()
@@ -1311,7 +1317,7 @@ impl RunState {
                 number,
                 head_sha,
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     // A local landing has no pull request: the task itself
                     // carries the approval, and a forge landing reads the same
                     // value from its pull request.
@@ -1337,7 +1343,7 @@ impl RunState {
                 if self.tasks.contains_key(task) {
                     self.close_task_cards(task, CLOSED_LANDED, event.seq);
                 }
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     match outcome {
                         crate::event::LandOutcome::Merged
                         | crate::event::LandOutcome::AlreadyMerged

@@ -2203,7 +2203,7 @@ mod tests {
             touched_at_ms: 1_000_000,
         };
         stuck.status = TaskStatus::Reported;
-        state.tasks.insert(String::from("T1"), stuck);
+        state.tasks.insert(String::from("T1"), stuck.into());
         state.escalations.push(Escalation {
             task: Some(String::from("T1")),
             body: String::from(

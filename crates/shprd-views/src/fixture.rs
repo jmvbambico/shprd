@@ -253,7 +253,7 @@ pub fn queued(id: &str, title: &str, scopes: &[&str]) -> Task {
         Err(err) => panic!("the fixture log must fold: {err}"),
     };
     match state.tasks.get(id) {
-        Some(task) => task.clone(),
+        Some(task) => (**task).clone(),
         None => panic!("the fixture log holds {id}"),
     }
 }
