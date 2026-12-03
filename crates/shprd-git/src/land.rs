@@ -593,6 +593,17 @@ pub fn land(
             found: status.head_sha,
         });
     }
+    // The forge says the pull request conflicts with its base: it has no checks
+    // (no workflow runs for it) and can never merge, so it is a clash to send
+    // back, not a wait. The same read as the status, so no extra call.
+    if status.checks_detail.conflicting {
+        let files = trial_conflicts(git, &base, &head).unwrap_or_default();
+        return Err(LandError::Conflict {
+            commit: head,
+            files,
+            pr: Some(pr.number),
+        });
+    }
     let reason = match policy {
         MergePolicy::Auto => None,
         MergePolicy::Ask if approved => None,
@@ -1610,6 +1621,39 @@ mod tests {
             Landed::Waiting { reason, .. } => assert_eq!(reason, WaitReason::Checks),
             other => panic!("checks must wait: {other:?}"),
         }
+        assert!(
+            !forge.calls().iter().any(|call| call.starts_with("merge")),
+            "{:?}",
+            forge.calls()
+        );
+    }
+
+    #[test]
+    fn a_conflicting_pull_request_with_no_checks_is_a_clash_not_a_wait() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = FakeForge::new();
+        forge.set_status(
+            1,
+            PrStatus {
+                approved: false,
+                checks_passed: None,
+                merged: false,
+                head_sha: fixture.head.clone(),
+                checks_detail: crate::forge::ChecksDetail {
+                    none_reported: true,
+                    conflicting: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let err = match land_with(&fixture, &forge, MergePolicy::Checks, false) {
+            Err(err) => err,
+            Ok(landed) => panic!("a conflicting pull request must not wait: {landed:?}"),
+        };
+        assert!(
+            matches!(err, LandError::Conflict { pr: Some(1), .. }),
+            "{err:?}"
+        );
         assert!(
             !forge.calls().iter().any(|call| call.starts_with("merge")),
             "{:?}",

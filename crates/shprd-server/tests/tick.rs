@@ -4183,6 +4183,7 @@ fn a_pull_request_without_a_checks_verdict_carries_since_when_and_why() {
         checks_detail: shprd_git::forge::ChecksDetail {
             none_reported,
             unfinished: unfinished.iter().map(|name| (*name).to_string()).collect(),
+            ..Default::default()
         },
     };
     forge.with(|f| {
