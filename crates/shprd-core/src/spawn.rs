@@ -182,14 +182,17 @@ impl Capture {
     }
 
     /// Waits until `deadline` for the pipe to close. True when it did.
+    ///
+    /// A reader thread that died without finishing (it panicked) is not a
+    /// closed pipe: what it read is a prefix, and a caller that needs the whole
+    /// output must not take it for the whole.
     pub fn wait_closed(&self, deadline: Instant) -> bool {
         let left = deadline.saturating_duration_since(Instant::now());
         match self.done.recv_timeout(left) {
             Ok(()) => true,
             // The thread ended without sending only if it panicked; what it
-            // read is still in the buffer.
-            Err(mpsc::RecvTimeoutError::Disconnected) => true,
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            // read is still in the buffer, but the pipe was not read to its end.
+            Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => false,
         }
     }
 
@@ -472,6 +475,19 @@ mod tests {
         let capture = Capture::start(Some(Interrupted(0)));
         assert!(capture.wait_closed(Instant::now() + Duration::from_secs(5)));
         assert_eq!(capture.take(), b"ok");
+    }
+
+    /// A reader that panics mid-read is not a pipe that closed.
+    #[test]
+    fn a_panicked_reader_is_not_a_closed_pipe() {
+        struct Panics;
+        impl std::io::Read for Panics {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("a reader that dies mid-read");
+            }
+        }
+        let capture = Capture::start(Some(Panics));
+        assert!(!capture.wait_closed(Instant::now() + Duration::from_secs(5)));
     }
 
     #[test]
