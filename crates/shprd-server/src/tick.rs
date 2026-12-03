@@ -3142,12 +3142,8 @@ impl Worker {
         } else {
             &run.base_branch
         };
-        let delta = shprd_git::changed::beyond_conflict_resolution(
-            &self.repo,
-            base,
-            &decision.head,
-            &head,
-        );
+        let delta =
+            shprd_git::changed::beyond_conflict_resolution(&self.repo, base, &decision.head, &head);
         if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {
             return Ok(None);
         }
