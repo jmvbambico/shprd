@@ -37,6 +37,7 @@ export function task(
     added_at_ms: 0,
     touched_at_ms: 0,
     accepted_failure: false,
+    override_releases: false,
     awaits_accept: false,
     row_action: "review",
     last_status: { message: `says ${id}`, seq: 1 },
