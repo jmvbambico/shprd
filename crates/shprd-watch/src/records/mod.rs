@@ -469,8 +469,7 @@ pub(crate) fn truncate(text: &str) -> String {
 /// (the SQLite readers keep no message text in the row this module reads).
 pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) -> Option<String> {
     let record = locate::newest_record(program, at, cwd)?;
-    let mut said: std::collections::VecDeque<(bool, String)> = std::collections::VecDeque::new();
-    match program {
+    let said = match program {
         "claude" | "codex" | "pi" => {
             // Only what the tail keeps is held: the first person's message is the
             // brief and is never kept, and only the last twelve entries after it
@@ -491,11 +490,11 @@ pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) 
                 }
             })
             .ok()?;
-            said = kept.said;
+            kept.said
         }
         "opencode" | "kilo" => return sqlite::chat_tail_sqlite(&record, cwd).ok(),
         _ => return None,
-    }
+    };
     // The brief is already left out above.
     Some(render_tail(said.into_iter().collect()))
 }
