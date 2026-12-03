@@ -11,7 +11,7 @@ import type { ApiClient } from "../api/client";
 import { ApiError } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
 import type { AskListDto, ChangeDto, SnapshotDto } from "../gen";
-import { dismiss, fromSnapshot, mergeNews, type Toast } from "./toasts";
+import { dismiss, fromSnapshot, mergeNews, passItem, type Toast } from "./toasts";
 
 /** What a screen can show about the board. */
 export interface Board {
@@ -62,11 +62,33 @@ export function useBoard(client: ApiClient): Board {
   const [failures, setFailures] = useState(0);
   const alive = useRef(true);
 
+  const passTold = useRef<string | null>(null);
+
   const absorb = useCallback((events: ChangeDto["events"], snapshot: SnapshotDto) => {
-    const items = fromSnapshot(
+    let items = fromSnapshot(
       events.filter((event) => floor.current === null || event.seq > floor.current),
       snapshot,
     );
+    // A pass that keeps failing the same way is told once, not again each time its
+    // toast ages out; when it recovers, a later failure is news again, even after
+    // the first was dismissed (ND10).
+    const pass = passItem(snapshot);
+    if (pass === null) {
+      const gone = passTold.current;
+      if (gone !== null) {
+        passTold.current = null;
+        setDismissed((set) => {
+          if (!set.has(gone)) return set;
+          const next = new Set(set);
+          next.delete(gone);
+          return next;
+        });
+      }
+    } else if (passTold.current === pass.id) {
+      items = items.filter((item) => item.id !== pass.id);
+    } else {
+      passTold.current = pass.id;
+    }
     if (items.length > 0) {
       setToasts((list) => mergeNews(list, items));
     }
@@ -94,10 +116,13 @@ export function useBoard(client: ApiClient): Board {
         if (board === null) {
           return;
         }
-        absorb(events, board);
+        // The floor is set before the events are absorbed: a page opened during a
+        // restart reads its first board with the whole log a poll from 0 brought,
+        // which is history, not news (ND8).
         if (floor.current === null) {
           floor.current = board.seq;
         }
+        absorb(events, board);
         live.seed(board.seq);
         if (next !== null) {
           held.current = next;

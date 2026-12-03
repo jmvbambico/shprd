@@ -78,6 +78,28 @@ describe("Shell: tasks", () => {
     expect(screen.queryByRole("dialog", { name: /T1/ })).toBeNull();
   });
 
+  it("a Drop that was cancelled does not make the next Accept card open on its Drop step", async () => {
+    Object.defineProperty(globalThis, "innerWidth", { value: 1280, configurable: true, writable: true });
+    const t1 = state.tasks[0]!;
+    const withFailed = {
+      ...state,
+      tasks: [t1, { ...t1, id: "T2", title: "Broken thing", status: "failed", derived: { status: "failed" } }],
+    };
+    const { api } = scripted({ ...routes(), "GET /api/state": json(200, withFailed) });
+    render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
+    await screen.findAllByText("Broken thing");
+    fireEvent.click(screen.getByRole("button", { name: "Drop T2" }));
+    await screen.findByRole("dialog", { name: /T2/ });
+    // The Drop step asks why.
+    expect(screen.getByLabelText("Why drop it")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: /T2/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /(Accept|Review) T1/ }));
+    await screen.findByRole("dialog", { name: /T1/ });
+    expect(screen.queryByLabelText("Why drop it")).toBeNull();
+  });
+
   it("opens a task as a full-screen sheet on a phone, with the Accept card as a sheet", async () => {
     Object.defineProperty(globalThis, "innerWidth", { value: 390, configurable: true, writable: true });
     const { api } = scripted(routes());

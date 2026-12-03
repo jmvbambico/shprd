@@ -463,6 +463,16 @@ export async function readBoard(owner, client = owner.client) {
   return remember(owner, client, await client.state(heldVersion(owner, client)));
 }
 
+/**
+ * The line a pane draws above the rows it still holds: "Reconnecting…" while the
+ * hold lasts, then the failure itself once it ends (ND21). A pane with no board
+ * says its failure in place of the rows, so no line is asked of it here.
+ */
+export function heldLine(owner) {
+  if (owner.holding) return owner.holding;
+  return owner.state && owner.failure ? owner.failure : null;
+}
+
 /** Throws every cached board away: the service they came from is gone. */
 export function forgetAll(owner) {
   adoptCache(owner);

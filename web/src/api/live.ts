@@ -198,11 +198,12 @@ export class LiveFeed {
     if (!this.#running) {
       return;
     }
-    this.#link(false);
     // A socket that opened and later closed is the service's session cap, which
-    // is normal: reconnect. A socket that never opens is this browser or this
+    // is normal: reconnect without saying the link is lost; the banner is for a
+    // reconnect that fails (ND3). A socket that never opens is this browser or this
     // network, and after a couple of tries the long poll is the honest answer.
     if (!opened) {
+      this.#link(false);
       this.#tries += 1;
       if (this.#tries >= this.#socketTries) {
         void this.#poll();

@@ -3,10 +3,10 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { json, refusal, scripted, type Answer } from "../settings/testkit";
-import { ChatView } from "./ChatView";
+import { ANSWER_GRACE_MS, ChatView } from "./ChatView";
 
 afterEach(cleanup);
 
@@ -25,6 +25,82 @@ function chatPage(over: Record<string, unknown> = {}) {
     ...over,
   };
 }
+
+describe("ChatView: the terminal's question", () => {
+  const question = {
+    id: "q1",
+    header: "Pick",
+    question: "Which one?",
+    options: [
+      { label: "First", description: "" },
+      { label: "Second", description: "" },
+    ],
+    multi_select: false,
+    more: 0,
+    answerable: true,
+  };
+
+  it("draws the buttons again when the record still shows the question after the grace (a3 minor)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": () => json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": () => json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    const second = await screen.findByRole("button", { name: "Second" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(second);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(screen.getByText(/Sent, waiting for the agent/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Second" })).toBeNull();
+      await vi.advanceTimersByTimeAsync(ANSWER_GRACE_MS + 10);
+      expect(screen.getByRole("button", { name: "Second" })).toBeTruthy();
+      expect(screen.queryByText(/Sent, waiting for the agent/)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "First" }));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls.filter((c) => c.method === "POST" && c.url.startsWith("/api/chat/answer")).length).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answers with the option pressed, through the service, and says it was sent (D50)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Second" }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 1 });
+  });
+
+  it("draws no buttons for a multi-select question: the service marks it not answerable, so the terminal is where it is answered", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question: { ...question, multi_select: true, answerable: false } })),
+      "GET /api/changes": QUIET,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByTestId("chat-question");
+    expect(screen.queryByRole("button", { name: "First" })).toBeNull();
+    expect(screen.getByTestId("chat-question").textContent).toContain("First / Second");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("puts the buttons back and says why when the answer did not go through", async () => {
+    const { api } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": refusal(409, "conflict", "the question has moved on"),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "First" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("the question has moved on"));
+    expect(screen.getByRole("button", { name: "First" })).toBeDefined();
+  });
+});
 
 describe("ChatView", () => {
   it("says it is reading, before the first page", () => {

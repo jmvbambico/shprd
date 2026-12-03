@@ -69,6 +69,46 @@ describe("AskCard refusal", () => {
   });
 });
 
+describe("AskCard buttons", () => {
+  const need: Card = {
+    ...card,
+    id: "need:7",
+    from: "escalation",
+    ask: null,
+    options: [],
+    seq: 7,
+    buttons: [{ id: "review", label: "Review", payload: null, confirm: false, local: "review" }],
+  };
+
+  it("draws Review as the way into the Accept card and posts nothing (ND4)", () => {
+    const { api, calls } = scripted({});
+    const onReview = vi.fn();
+    render(<AskCard client={api} card={need} onAnswered={async () => undefined} onReview={onReview} />);
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
+    expect(onReview).toHaveBeenCalledWith("T1");
+    expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("reads again after a refused card action (ND10)", async () => {
+    const { api } = scripted({ "POST /api/action": refusal(409, "conflict", "already decided") });
+    const onAnswered = vi.fn(async () => undefined);
+    const withDrop: Card = { ...need, buttons: [{ id: "dismiss", label: "Dismiss", payload: { kind: "need.dismiss", seq: 7 }, confirm: false }] };
+    render(<AskCard client={api} card={withDrop} onAnswered={onAnswered} />);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("already decided"));
+    expect(onAnswered).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads again once when an ask runs out (ND10)", async () => {
+    const { api } = scripted({});
+    const onAnswered = vi.fn(async () => undefined);
+    render(<AskCard client={api} card={{ ...card, expires: Date.now() - 1 }} onAnswered={onAnswered} />);
+    await waitFor(() => expect(onAnswered).toHaveBeenCalledTimes(1));
+  });
+
+});
+
 describe("AskCard page-side buttons", () => {
   const withButtons: Card = {
     ...card,

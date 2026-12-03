@@ -61,6 +61,13 @@ describe("need cards", () => {
     expect(list[0]!.text).toBe("body 1\n\nbody 2");
   });
 
+  it("adds no Dismiss to a card the service classified, only to one with no actions (ND4)", () => {
+    const [ready] = cards(snapshot([], { needs: [need(1, "k1", { actions: ["review"] })] }), { asks: [] });
+    expect(ready!.buttons.map((b) => b.id)).toEqual(["review"]);
+    const [old] = cards(snapshot([], { needs: [need(2, "k2", { actions: [] })] }), { asks: [] });
+    expect(old!.buttons.map((b) => b.id)).toEqual(["dismiss"]);
+  });
+
   it("makes a button of each action, with the payload it posts", () => {
     const [card] = cards(snapshot([], { needs: [need(5, "k", { actions: ["retry", "dismiss", "ask_assistant"] })] }), { asks: [] });
     expect(card!.buttons.map((b) => b.payload)).toEqual([
@@ -79,7 +86,6 @@ describe("need cards", () => {
       ["review", null, "review"],
       ["reply", null, "reply"],
       ["ask_assistant", null, "reply"],
-      ["dismiss", { kind: "need.dismiss", seq: 6 }, null],
     ]);
   });
 

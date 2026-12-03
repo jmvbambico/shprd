@@ -105,6 +105,13 @@ export function AskCard({
       await onAnswered();
     } catch (error) {
       setRefusal(reason(error));
+      // A refused action (already decided, the task moved) leaves a card the service
+      // may have retired: read again, as a refused answer does (ND10).
+      try {
+        await onAnswered();
+      } catch {
+        // The refusal stays on the card.
+      }
     }
     setBusy(false);
   }
@@ -120,6 +127,15 @@ export function AskCard({
     return () => clearInterval(timer);
   }, [card.expires]);
   const expired = card.expires !== null && card.expires <= now;
+  // Nothing else re-reads when an ask runs out: the service stops listing it, and
+  // the card goes at the next read instead of staying disabled (ND10).
+  const reread = useRef(onAnswered);
+  reread.current = onAnswered;
+  useEffect(() => {
+    if (expired) {
+      void Promise.resolve(reread.current()).catch(() => undefined);
+    }
+  }, [expired]);
   const note = footer(card, now);
   return (
     <article className="ask-card" data-from={card.from} data-refused={refusal !== null} data-expired={expired} aria-label={card.title}>
