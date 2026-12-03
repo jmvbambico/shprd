@@ -667,3 +667,36 @@ async fn a_removed_space_stays_removed_after_a_restart_until_it_is_added_again()
     registry.sync(&[shop.clone().into()]);
     assert_eq!(registry.list().len(), 1, "and it stays once added again");
 }
+
+#[tokio::test]
+async fn one_read_lists_every_repositorys_space_and_a_held_version_answers_304() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    let (_b, blog) = folder("blog");
+    for path in [&shop, &blog] {
+        let (status, body) = fx
+            .call("POST", "/api/repos", Some(json!({"folder": path})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, all) = fx.call("GET", "/api/live-agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let mut spaces: Vec<String> = all["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|repo| repo["view"]["spaces"].as_array().unwrap().clone())
+        .map(|space| space["id"].as_str().unwrap().to_string())
+        .collect();
+    spaces.sort();
+    assert_eq!(spaces, ["sp-blog", "sp-shop"]);
+
+    // The version the answer carries, sent back, gets no body.
+    let version = all["version"].as_str().unwrap().to_string();
+    let (status, none) = fx
+        .call("GET", &format!("/api/live-agents?since={version}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(none, Value::Null);
+}

@@ -728,6 +728,7 @@ impl Registry {
                     .delete(drop_repo),
             )
             .route("/api/repos/remove", post(remove_repo))
+            .route("/api/live-agents", get(live_agents))
             .layer(middleware::from_fn_with_state(base.clone(), auth::require))
             .layer(middleware::from_fn_with_state(base.clone(), auth::host))
             .layer(middleware::from_fn_with_state(base.clone(), auth::peer))
@@ -926,6 +927,58 @@ async fn health_repos(
         "checked": checked,
         "failed": failed,
     })))
+}
+
+/// `GET /api/live-agents`: every repository's live agents in one answer, for the
+/// sidebar's Agents list, which shows them across all spaces. One read of the
+/// cached boards instead of a request per repository. `?since=<version>` (or
+/// `If-None-Match`) answers `304` with no body while nothing moved.
+///
+/// The body is `{repos: [{repo, spaces, live_agents, tasks, role_titles}], version}`.
+async fn live_agents(
+    State(registry): State<Arc<Registry>>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let mut repos = Vec::new();
+    for (repo, state) in registry.counted() {
+        // A repository whose board cannot be built is left out, not the whole answer.
+        if let Ok(view) = crate::api::board_agents(&state).await {
+            repos.push(serde_json::json!({"repo": repo.id, "view": *view}));
+        }
+    }
+    let body = serde_json::to_vec(&serde_json::json!({ "repos": repos })).unwrap_or_default();
+    let version = crate::api::content_version(&body);
+    let known = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .to_string()
+        })
+        .or_else(|| params.get("since").cloned());
+    let mut response = if known.as_deref() == Some(version.as_str()) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )],
+            // The version rides inside the body too, so a client keeps it with the data.
+            crate::api::with_version(body, &version),
+        )
+            .into_response()
+    };
+    if let Ok(value) = format!("\"{version}\"").parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, value);
+    }
+    response
 }
 
 #[derive(Serialize)]

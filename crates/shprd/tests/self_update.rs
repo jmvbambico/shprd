@@ -782,7 +782,8 @@ fn a_failed_update_card_clears_once_a_later_update_succeeds() {
     assert!(same.status.success(), "{same:?}");
     assert!(!world.binary_text().contains("VERSION=v2"));
     // A later landing that touches shprd's code is tried, and succeeds: the
-    // card leaves.
+    // card leaves (once the quiet period after the failure is over, S27).
+    world.end_quiet_period();
     land_more(&world, "crates/z.rs");
     let ok = world.helper("ok", "v2");
     assert!(ok.status.success(), "{ok:?}");
@@ -803,6 +804,7 @@ fn a_failure_after_a_success_stays_open() {
     let world = World::new("crates/x.rs", "v2");
     world.start_run();
     world.helper("fail", "v2");
+    world.end_quiet_period();
     land_more(&world, "crates/z.rs");
     world.helper("ok", "v2");
     assert!(open_cards(&world.repo).is_empty());

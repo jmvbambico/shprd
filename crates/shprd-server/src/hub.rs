@@ -89,6 +89,15 @@ impl Hub {
         self.notify.notify_waiters();
     }
 
+    /// Moves the hub's sequence back to `seq` and publishes it, for a log that
+    /// shrank: a run was closed and a new one began with small sequence numbers.
+    /// [`Hub::publish`] keeps the highest, so without this the new run's changes
+    /// would never be announced until it passed the old run's sequence (NS16).
+    pub fn reset(&self, seq: u64) {
+        self.last.store(seq, Ordering::SeqCst);
+        self.publish(seq);
+    }
+
     /// Wakes every waiter and rewrites the change file at the current sequence,
     /// for a change the log does not record (a chat line delivered, a transcript
     /// that grew). A client's chat reads on it; the log is untouched.
@@ -152,6 +161,17 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// NS16: a new run's log starts at a small sequence; the hub follows it down.
+    #[test]
+    fn reset_moves_the_sequence_back_where_publish_keeps_the_highest() {
+        let hub = Hub::new();
+        hub.publish(500);
+        hub.publish(3);
+        assert_eq!(hub.last(), 500, "publish keeps the highest");
+        hub.reset(3);
+        assert_eq!(hub.last(), 3);
+    }
 
     #[tokio::test]
     async fn publishing_wakes_a_waiter() {

@@ -981,7 +981,7 @@ fn tick_config(
 /// worker built without a host's close (a record-only pass) gets an engine that
 /// says so when a stop is asked for.
 fn engine_of(worker: &std::sync::Arc<shprd_server::Worker>) -> Engine {
-    let engine = Engine::new(worker.start.clone());
+    let engine = Engine::new(worker.start.clone()).with_work_marker(worker.state_dir.clone());
     match worker.close_worker.clone() {
         Some(close) => engine.with_stop(close),
         None => engine,
@@ -1027,14 +1027,17 @@ fn run_verb() -> shprd_server::RunVerb {
     Arc::new(|repo: &Path, verb: &str| {
         let exe = std::env::current_exe()
             .map_err(|err| format!("cannot find the shprd binary: {err}"))?;
-        let output = std::process::Command::new(exe)
-            .arg("--repo")
-            .arg(repo)
-            .args(["--as", "human", "--no-dagr"])
-            .args(verb.split(' '))
-            .env_remove("SHPRD_ACTOR")
-            .output()
-            .map_err(|err| format!("could not run `shprd {verb}`: {err}"))?;
+        // A verb that hangs must not hold the card's request for ever (NS31).
+        let output = shprd_core::spawn::output_timeout(
+            std::process::Command::new(exe)
+                .arg("--repo")
+                .arg(repo)
+                .args(["--as", "human", "--no-dagr"])
+                .args(verb.split(' '))
+                .env_remove("SHPRD_ACTOR"),
+            std::time::Duration::from_secs(600),
+        )
+        .map_err(|err| format!("could not run `shprd {verb}`: {err}"))?;
         if output.status.success() {
             return Ok(());
         }
