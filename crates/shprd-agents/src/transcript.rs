@@ -332,6 +332,13 @@ impl Transcript {
         }
     }
 
+    /// Whether the session is a folder of JSON files, which keeps no write time
+    /// at all. A file or database whose write time cannot be read is not this:
+    /// it is unreadable, and a reader must not take it for settled.
+    pub fn is_folder_store(&self) -> bool {
+        matches!(self.source, Source::Store { .. })
+    }
+
     /// When the session was last written, in ms since the epoch: the file's
     /// modification time, or for a database session the newest `time_updated`
     /// of its message and part rows. `None` when it cannot be told (a folder
@@ -465,10 +472,15 @@ impl Transcript {
         let (Some(format), Some(location)) = (spec.format, spec.location.as_deref()) else {
             return Vec::new();
         };
-        if matches!(
-            format,
-            TranscriptFormat::OpencodeStorage | TranscriptFormat::OpencodeSqlite
-        ) {
+        if format == TranscriptFormat::OpencodeSqlite {
+            // Every session created since the request, newest first: a review
+            // may have run in more than one, as a JSONL program's can.
+            let Some(db) = expand_path(location, roots) else {
+                return Vec::new();
+            };
+            return locate_databases(&db, cwd, since_ms);
+        }
+        if format == TranscriptFormat::OpencodeStorage {
             return Self::locate_since(spec, roots, cwd, since_ms)
                 .into_iter()
                 .collect();
@@ -1984,38 +1996,59 @@ fn store_message(root: &Path, id: &str, path: &Path) -> Option<Message> {
 /// through a `mode=ro` URI, exactly as the watchdog reads it: a chat must never
 /// be the reason a live CLI's store is locked or migrated.
 fn locate_database(db: &Path, cwd: &Path, since_ms: Option<u64>) -> Option<Transcript> {
-    let connection = open_ro(db)?;
-    let mut rows = session_rows(&connection, true).or_else(|| session_rows(&connection, false))?;
-    let floor = since_ms.and_then(|since| i64::try_from(since).ok());
-    // An agent's own session is the first one *created* since it started, not
-    // whichever was touched last; with no start to go by it is the newest.
-    if floor.is_some() {
-        rows.sort_by_key(|(id, _, _, created)| (*created, id.clone()));
+    let mut found = database_sessions(db, cwd, since_ms)?;
+    // With a floor the first created is the agent's own; without, the newest.
+    if since_ms.is_some() {
+        found.sort_by_key(|(id, _, _, created)| (*created, id.clone()));
     }
-    // The first row is the newest session that belongs here: the query is
-    // newest-first, so the search stops at its answer.
-    let session = rows
+    let (session, ..) = found.into_iter().next()?;
+    Some(database_transcript(db, session))
+}
+
+/// Every session of `db` that belongs to `cwd` and was created at `since_ms` or
+/// later, newest-created first.
+fn locate_databases(db: &Path, cwd: &Path, since_ms: Option<u64>) -> Vec<Transcript> {
+    let mut found = database_sessions(db, cwd, since_ms).unwrap_or_default();
+    found.sort_by_key(|(id, _, _, created)| std::cmp::Reverse((*created, id.clone())));
+    found
         .into_iter()
-        .filter(|(_, _, _, created)| {
-            floor.is_none_or(|floor| created.is_some_and(|created| created >= floor))
-        })
-        .find(|(_, directory, _, _)| {
-            // A session that records no directory at all is not refused: an older
-            // OpenCode wrote the folder only into the message parts, and a row
-            // with an empty `directory` records nothing either.
-            directory
-                .as_deref()
-                .is_none_or(|directory| directory.is_empty() || same_dir(Path::new(directory), cwd))
-        })
-        .map(|(id, _, _, _)| id)?;
-    Some(Transcript {
+        .map(|(session, ..)| database_transcript(db, session))
+        .collect()
+}
+
+/// A database session as a transcript.
+fn database_transcript(db: &Path, session: String) -> Transcript {
+    Transcript {
         format: TranscriptFormat::OpencodeSqlite,
         source: Source::Database {
             path: db.to_path_buf(),
             session: session.clone(),
         },
         session,
-    })
+    }
+}
+
+/// The `session` rows of `db` that belong to `cwd` and began since the floor,
+/// in the query's newest-updated-first order.
+fn database_sessions(db: &Path, cwd: &Path, since_ms: Option<u64>) -> Option<Vec<SessionRow>> {
+    let connection = open_ro(db)?;
+    let rows = session_rows(&connection, true).or_else(|| session_rows(&connection, false))?;
+    let floor = since_ms.and_then(|since| i64::try_from(since).ok());
+    Some(
+        rows.into_iter()
+            .filter(|(_, _, _, created)| {
+                floor.is_none_or(|floor| created.is_some_and(|created| created >= floor))
+            })
+            .filter(|(_, directory, _, _)| {
+                // A session that records no directory at all is not refused: an
+                // older OpenCode wrote the folder only into the message parts,
+                // and a row with an empty `directory` records nothing either.
+                directory.as_deref().is_none_or(|directory| {
+                    directory.is_empty() || same_dir(Path::new(directory), cwd)
+                })
+            })
+            .collect(),
+    )
 }
 
 /// One `session` row: its id, directory, last update and (where the schema has

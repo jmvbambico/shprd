@@ -207,7 +207,7 @@ impl Fixture {
             .write(true)
             .open(&path)
             .expect("open the findings");
-        file.set_modified(SystemTime::now() - Duration::from_secs(5))
+        file.set_modified(SystemTime::now() + Duration::from_secs(60))
             .expect("backdate the findings");
     }
 
@@ -258,7 +258,7 @@ impl Fixture {
                 .write(true)
                 .open(&findings)
                 .map_err(|err| err.to_string())?;
-            file.set_modified(SystemTime::now() - Duration::from_secs(5))
+            file.set_modified(SystemTime::now() + Duration::from_secs(60))
                 .map_err(|err| err.to_string())?;
             Ok(format!("started a reviewer on {task}"))
         });
