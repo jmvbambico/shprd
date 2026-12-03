@@ -66,22 +66,25 @@ pub fn only_base_merged_since(
     Ok(own(reviewed)? == own(head)?)
 }
 
-/// What a redo of an accepted attempt changed beyond resolving the merge clash.
+/// What a redo of an accepted attempt changed beyond merging the base.
 ///
 /// `accepted` is the head a person decided on and `head` is the redo's head,
 /// which has the latest `base` merged in. The base it merged is the newest base
 /// commit `head` contains; merging that into `accepted` is what the redo had to
-/// do, so the redo's own change is `head` against that merge. A file the merge
-/// could not do alone is a conflict the worker resolved, so it is left out: what
-/// the worker wrote there is the resolution. The result is the patch of
-/// everything else, empty when the worker did nothing but merge and resolve.
+/// do mechanically, so the redo's own change is `head` against that merge. A
+/// file the merge could not do alone is a conflict the worker had to write a
+/// resolution for, and that resolution is the worker's own change: it is kept
+/// in the patch (against the merge's conflict-marked file), never left out, so
+/// a person's decision is never carried over what nobody has seen. The patch is
+/// empty only when the worker did nothing but a clean merge.
 ///
 /// `None` when it cannot be told (`accepted` is not an ancestor of `head`), and
 /// the redo is then reviewed whole.
 ///
 /// # Errors
 ///
-/// Fails when git cannot read a commit or run the trial merge.
+/// Fails when git cannot read a commit or run the trial merge, or the merge
+/// outlasts the local-call bound.
 pub fn beyond_conflict_resolution(
     repo: &Path,
     base: &str,
@@ -97,7 +100,8 @@ pub fn beyond_conflict_resolution(
     }
     let tip = crate::sync::freshest_base(&git, base);
     let merged_base = git.run(&["merge-base", head, &tip])?;
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .args([
             "merge-tree",
             "--write-tree",
@@ -109,8 +113,8 @@ pub fn beyond_conflict_resolution(
         .current_dir(repo)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(std::process::Stdio::null());
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
         .map_err(|source| GitError::Spawn { source })?;
     // Exit 1 is a merge with conflicts: its stdout still names the tree.
     if !matches!(output.status.code(), Some(0 | 1)) {
@@ -121,31 +125,33 @@ pub fn beyond_conflict_resolution(
         });
     }
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let mut lines = stdout.lines();
-    let tree = lines.next().unwrap_or_default().trim().to_string();
+    let tree = stdout.lines().next().unwrap_or_default().trim().to_string();
     if tree.is_empty() {
         return Ok(None);
     }
-    let conflicted: Vec<String> = lines
-        .take_while(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut args = vec![
-        String::from("diff"),
-        String::from("--no-ext-diff"),
-        String::from("--no-color"),
-        tree,
-        head.to_string(),
-        String::from("--"),
-        String::from("."),
-    ];
-    args.extend(
-        conflicted
-            .iter()
-            .map(|path| format!(":(exclude,literal){path}")),
-    );
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    Ok(Some(git.run(&refs)?))
+    let mut patch = git.run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        &tree,
+        head,
+        "--",
+        ".",
+    ])?;
+    // A conflicted file whose resolution equals the marker text would diff to
+    // nothing; the files themselves still make the change non-empty.
+    if output.status.code() == Some(1) && patch.trim().is_empty() {
+        patch = format!(
+            "conflicted in the merge, resolved by the worker:\n{}\n",
+            stdout
+                .lines()
+                .skip(1)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    Ok(Some(patch))
 }
 
 /// A patch with its blob ids and hunk line numbers removed, so two patches of

@@ -3111,7 +3111,7 @@ impl Worker {
     /// The earlier attempt was taken as it is by the person and then clashed
     /// with later work; this attempt redid it on top of the latest. When what
     /// the worker changed beyond merging the base and resolving the conflicts is
-    /// nothing ([`shprd_git::changed::beyond_conflict_resolution`]), the person's
+    /// nothing ([`shprd_git::changed::beyond_conflict_resolution`]; a file the worker had to resolve is a change, so it is reviewed), the person's
     /// decision stands for the redo and the engine records that, citing the
     /// answer, the accepted head and the redo's head. Any other change goes to a
     /// review of that change alone (the packet carries only the delta). `None`
@@ -3134,9 +3134,17 @@ impl Worker {
         else {
             return Ok(None);
         };
+        // The base the redo had to clash with is the one its landing targets:
+        // the integration branch for a local landing, the run's base for a
+        // pull request.
+        let base = if self.local {
+            &run.integration_branch
+        } else {
+            &run.base_branch
+        };
         let delta = shprd_git::changed::beyond_conflict_resolution(
             &self.repo,
-            &run.integration_branch,
+            base,
             &decision.head,
             &head,
         );
