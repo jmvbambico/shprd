@@ -987,7 +987,7 @@ fn check_with(
         } => check_ask_raised(state, actor, task, ask, text, *created_at_ms, provenance),
         EventKind::AskAnswered {
             task, ask, answer, ..
-        } => check_ask_answered(state, task, ask, answer, now_ms, provenance),
+        } => check_ask_answered(state, actor, task, ask, answer, now_ms, provenance),
         EventKind::TaskDropped { task, reason } => {
             check_task_dropped(state, actor, task, reason, provenance)
         }
@@ -1891,6 +1891,7 @@ fn check_ask_raised(
 /// not timed out, and the answer says something.
 fn check_ask_answered(
     state: &RunState,
+    actor: &Actor,
     task: &str,
     ask: &str,
     answer: &str,
@@ -1936,7 +1937,14 @@ fn check_ask_answered(
     // for asks without choices. This holds for every writer of the ledger, but
     // only for a new answer: one already recorded folds as it was written, so a
     // log made before the check still replays.
+    // The engine's own close of a stuck-checks card (its checks started) is not
+    // a pick of one of the card's choices: only the engine may write it, and
+    // only on that card. A person's or agent's answer still has to be a choice.
+    let engine_close = matches!(actor, Actor::Engine)
+        && ask.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX)
+        && answer == crate::state::CLOSED_CHECKS_STARTED;
     if provenance == Provenance::Required
+        && !engine_close
         && !record.options.is_empty()
         && !record
             .options
@@ -6292,6 +6300,45 @@ mod tests {
             ),
             Err(RuleError::UnknownAsk { .. })
         ));
+    }
+
+    #[test]
+    fn only_the_engine_closes_a_stuck_checks_card_when_checks_start() {
+        let ask = format!("{}x", crate::gate::CHECKS_STUCK_ASK_PREFIX);
+        let mut raised = ask_raised(3, "a", &ask);
+        if let EventKind::AskRaised { options, .. } = &mut raised.kind {
+            *options = crate::gate::CHECKS_STUCK_OPTIONS
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect();
+        }
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[]), raised]);
+        let close = |text: &str| EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: ask.clone(),
+            answer: text.to_string(),
+        };
+        let closing = close(crate::state::CLOSED_CHECKS_STARTED);
+        assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
+        for actor in [
+            Actor::Human,
+            Actor::Agent {
+                id: "claude".to_string(),
+            },
+        ] {
+            assert!(matches!(
+                state.check_as(&actor, &closing, 2_000),
+                Err(RuleError::AskNotAChoice { .. })
+            ));
+        }
+        // The engine's close is not a license for other free text.
+        assert!(matches!(
+            state.check_as(&Actor::Engine, &close("whatever"), 2_000),
+            Err(RuleError::AskNotAChoice { .. })
+        ));
+        // A person's real choice is still accepted.
+        let choice = close(crate::gate::CHECKS_STUCK_OPTIONS[0]);
+        assert!(state.check_as(&Actor::Human, &choice, 2_000).is_ok());
     }
 
     #[test]
