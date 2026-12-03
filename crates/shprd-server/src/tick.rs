@@ -4917,7 +4917,17 @@ mod forge_calls_tests {
     /// A state with `open` working tasks and `finished` landed ones, each with
     /// one attempt and so a branch.
     fn state(open: u32, finished: u32) -> Result<RunState, shprd_core::rules::RuleError> {
-        let mut events = Vec::new();
+        let mut events = vec![Event {
+            seq: 1,
+            at_ms: 1,
+            actor: Actor::Engine,
+            kind: EventKind::RunStarted {
+                run_id: "run-1".to_string(),
+                repo: "/tmp/repo".to_string(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+        }];
         for n in 0..open + finished {
             let task = format!("T{n}");
             for kind in [
@@ -4925,7 +4935,7 @@ mod forge_calls_tests {
                     task: task.clone(),
                     title: task.clone(),
                     scope: Vec::new(),
-                    acceptance: Vec::new(),
+                    acceptance: vec!["it runs".to_string()],
                     tags: Vec::new(),
                     skills: Vec::new(),
                     deps: Vec::new(),
@@ -4951,7 +4961,7 @@ mod forge_calls_tests {
         let mut state = RunState::fold(&events)?;
         for n in open..open + finished {
             if let Some(task) = state.tasks.get_mut(&format!("T{n}")) {
-                task.status = TaskStatus::Integrated;
+                std::sync::Arc::make_mut(task).status = TaskStatus::Integrated;
             }
         }
         Ok(state)
