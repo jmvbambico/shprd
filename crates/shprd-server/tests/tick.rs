@@ -2222,7 +2222,7 @@ fn write_findings_for_attempt(fixture: &Fixture, task: &str, attempt: u32, body:
         .write(true)
         .open(&path)
         .expect("open the findings");
-    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(5))
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
         .expect("backdate the findings");
 }
 
@@ -2242,6 +2242,48 @@ fn handed_in_and_reviewed() -> Fixture {
         },
     ));
     Fixture::new(log)
+}
+
+/// NS4: a findings file that predates the review request (left by an earlier
+/// review, or planted by the worker) is not this review's verdict.
+#[test]
+fn a_findings_file_older_than_the_review_request_is_not_its_verdict() {
+    let mut log = vec![started(), added(2, "A")];
+    log.extend(handed_in(3));
+    log.push(ev(
+        5,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("codex"),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    ));
+    let fixture = Fixture::new(log);
+    // The file stands from before the request (the log stamps it with now).
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
+    std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
+    std::fs::write(&path, "[]").expect("plant the findings");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open the findings")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(30))
+        .expect("backdate the findings");
+    let worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report.steps.iter().all(|step| step.action != "verdict"),
+        "a planted pass is not decided: {report:?}"
+    );
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("the task");
+    assert_ne!(task.status, shprd_core::state::TaskStatus::Passed);
 }
 
 #[test]
@@ -2669,11 +2711,14 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
 #[test]
 fn an_unreadable_findings_file_is_escalated_once_and_left_to_a_person() {
     let fixture = handed_in_and_reviewed();
-    write_findings(
-        &fixture,
-        "A",
-        "this is not the JSON array the packet asks for",
-    );
+    // Written after the request and left to settle for real: a future or
+    // backdated mtime would read as rewritten after the card, or as older than
+    // the request.
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
+    std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
+    std::fs::write(&path, "this is not the JSON array the packet asks for")
+        .expect("write the findings");
+    std::thread::sleep(shprd_core::review::FINDINGS_SETTLE + Duration::from_millis(300));
     let worker = reviewing(
         &fixture,
         Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),

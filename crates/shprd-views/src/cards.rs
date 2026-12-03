@@ -807,6 +807,7 @@ mod tests {
             note: None,
             head: None,
             seq: 3,
+            at_ms: 0,
         });
         let mut state = RunState::default();
         state

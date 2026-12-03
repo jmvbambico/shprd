@@ -486,6 +486,10 @@ pub struct ReviewRequest {
     /// told apart by position: a verdict answers the request whose seq it
     /// carries, and only the latest one is still answerable.
     pub seq: u64,
+    /// When the request was recorded (milliseconds since the epoch). A findings
+    /// file counts as this review's verdict only when it was written at or
+    /// after this time: an earlier file was planted or left by another review.
+    pub at_ms: u64,
 }
 
 /// What an agent reported about an attempt.
@@ -939,6 +943,7 @@ impl RunState {
                         note: note.clone(),
                         head,
                         seq: event.seq,
+                        at_ms: event.at_ms,
                     });
                 }
             }
