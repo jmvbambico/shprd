@@ -43,8 +43,8 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
-import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, toggleOpen } from "./lib/spaces.js";
+import { adoptCache, attach, ensureClient, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
@@ -97,6 +97,7 @@ export default class Spaces extends View {
     // never start then, so a menu does not poll the service to draw two rows.
     const given = { ...(props() ?? {}), ...(p ?? {}) };
     this.popup = given.view ? given : null;
+    this.refusal = null;
     if (this.popup) {
       this.at = 0;
       this.handle = cx.focus_handle();
@@ -233,10 +234,12 @@ export default class Spaces extends View {
       at: "pointer",
       props: {
         view: "space",
-        task: row.plain ? null : row.id,
+        task: row.plain || row.served ? null : row.id,
         title: row.title,
-        space: row.plain ? row.herdr : (row.space?.id ?? null),
+        space: row.plain || row.served ? row.herdr : (row.space?.id ?? null),
         plain: Boolean(row.plain),
+        served: Boolean(row.served),
+        folder: row.folder ?? "",
       },
     });
   }
@@ -272,6 +275,18 @@ export default class Spaces extends View {
     });
   }
 
+  /** Asks before removing the space from shprd: the same dialog as closing, other words. */
+  askRemove(p) {
+    openOverlay({
+      mod: "shprd-spaces",
+      kind: "dialog",
+      modal: true,
+      width: CONFIRM.width,
+      height: CONFIRM.height + 24,
+      props: { view: "confirm", remove: true, title: p.title, space: p.space, folder: p.folder },
+    });
+  }
+
   /** Runs the item the menu or the keyboard picked. */
   choose(items, at) {
     const item = items.filter((entry) => !entry.sep)[at];
@@ -280,6 +295,35 @@ export default class Spaces extends View {
     if (item.id === "switch") run("space.select", { id: this.popup.space });
     else if (item.id === "open") this.openTask(this.popup);
     else if (item.id === "close") this.askClose(this.popup);
+    else if (item.id === "remove") this.askRemove(this.popup);
+  }
+
+  /**
+   * The remove confirm's verb: the service forgets the space first (it refuses a busy
+   * one, and the dialog then says why and stays), then the window closes its Herdr
+   * space. A folder the service never served has nothing to forget: only the close runs.
+   */
+  async yesRemove(p) {
+    this.removing = true;
+    this.refusal = null;
+    this.cx.notify();
+    try {
+      const client = await ensureClient(this);
+      if (client && p.folder) {
+        try {
+          await client.removeRepo(p.folder);
+        } catch (err) {
+          if (err?.status !== 404) throw err;
+        }
+      }
+    } catch (err) {
+      this.removing = false;
+      this.refusal = removeRefusal(err) ?? `Could not remove this space: ${err?.message ?? "the service did not answer"}`;
+      this.cx.notify();
+      return;
+    }
+    closeOverlay(p.overlay);
+    if (p.space) run("space.close", { id: p.space, confirmed: true });
   }
 
   /** The confirm's verb: close the space and every program in it, as asked. */
@@ -390,7 +434,11 @@ export default class Spaces extends View {
       .cursor_pointer()
       .on_click(() => this.pick(space))
       .on_mouse_down("right", () => {
-        if (space.plain) this.menu({ id: space.id, title: space.name, plain: true, herdr: space.herdr, space: null });
+        if (space.plain) {
+          this.menu({ id: space.id, title: space.name, plain: true, herdr: space.herdr, folder: space.folder, space: null });
+        } else {
+          this.menu({ id: space.id, title: space.name, served: true, herdr: space.herdr, folder: space.folder, space: null });
+        }
       })
       .child(
         v_flex()
@@ -551,7 +599,8 @@ export default class Spaces extends View {
   confirm() {
     const t = theme();
     const p = this.popup;
-    const words = closeWords(p);
+    const words = p.remove ? removeWords(p) : closeWords(p);
+    const refused = Boolean(this.refusal);
     return v_flex()
       .id("close-space")
       .track_focus(this.handle)
@@ -568,6 +617,7 @@ export default class Spaces extends View {
       .text_size(TEXT.body)
       .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground).child(words.title))
       .child(div().flex_1().min_h(0).text_color(t.muted).child(words.detail))
+      .when(refused, (el) => el.child(div().id("remove-refusal").text_color(t.foreground).child(this.refusal)))
       .child(div().h(8).flex_none())
       .child(
         h_flex()
@@ -577,8 +627,13 @@ export default class Spaces extends View {
           .gap(8)
           .items_center()
           .child(div().flex_1())
-          .child(this.button(t, "dialog-cancel", "Cancel", { onClick: () => closeOverlay(p.overlay) }))
-          .child(this.button(t, "dialog-primary", words.verb, { primary: true, onClick: () => this.yes(p) })),
+          .when(!refused, (el) => el.child(this.button(t, "dialog-cancel", "Cancel", { onClick: () => closeOverlay(p.overlay) })))
+          .child(
+            this.button(t, "dialog-primary", refused ? "OK" : words.verb, {
+              primary: true,
+              onClick: () => (refused ? closeOverlay(p.overlay) : p.remove ? this.yesRemove(p) : this.yes(p)),
+            }),
+          ),
       );
   }
 
