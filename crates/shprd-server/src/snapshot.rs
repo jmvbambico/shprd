@@ -74,6 +74,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
             })
             .collect(),
         asks: open_asks(state, now_ms),
+        needs_you: None,
         finished: state.finished,
         integration_pr: integration_pr(state),
         spaces: Vec::new(),
@@ -470,6 +471,86 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
             task.awaits_accept = true;
         }
     }
+}
+
+/// Builds the one needs list and its count, from the board as the passes above
+/// left it. Run after them, with [`apply_row_action`].
+///
+/// A task counts when it reads Needs you and is the person's; a Ready task is
+/// listed. The pull request is the person's. A run-wide card is the person's
+/// unless it is a notice or the coordinator settles it; cards with one key are
+/// one row, and a card an open ask quotes is that ask's, so it has no row.
+pub(crate) fn apply_needs_you(snapshot: &mut SnapshotDto) {
+    use crate::dto::{CardKindDto, NeedsYouDto, NeedsYouItemDto, NeedsYouKindDto};
+    let live = |task: &&TaskDto| task.status != crate::dto::TaskStatusDto::Dropped;
+    let mut items = Vec::new();
+    if let Some(pr) = &snapshot.integration_pr {
+        items.push(NeedsYouItemDto {
+            kind: NeedsYouKindDto::IntegrationPr,
+            task: None,
+            key: String::new(),
+            text: format!("Review the pull request into {}", pr.base),
+        });
+    }
+    for task in snapshot.tasks.iter().filter(live) {
+        let kind = match task.derived.status {
+            DerivedStatusDto::NeedsYou if task.derived.for_you => NeedsYouKindDto::Task,
+            DerivedStatusDto::Ready => NeedsYouKindDto::Ready,
+            _ => continue,
+        };
+        items.push(NeedsYouItemDto {
+            kind,
+            task: Some(task.id.clone()),
+            key: String::new(),
+            text: task
+                .derived
+                .reason
+                .clone()
+                .unwrap_or_else(|| task.title.clone()),
+        });
+    }
+    let open: std::collections::HashSet<&str> =
+        snapshot.asks.iter().map(|ask| ask.id.as_str()).collect();
+    let mut keys = std::collections::HashSet::new();
+    for need in &snapshot.needs {
+        if need.task.is_some() || !need.for_you || need.kind == CardKindDto::Notice {
+            continue;
+        }
+        if quoted(&need.body)
+            .iter()
+            .any(|part| open.contains(part.as_str()))
+        {
+            continue;
+        }
+        let key = if need.key.is_empty() {
+            format!("need:{}", need.seq)
+        } else {
+            need.key.clone()
+        };
+        if !keys.insert(key.clone()) {
+            continue;
+        }
+        items.push(NeedsYouItemDto {
+            kind: NeedsYouKindDto::RunWide,
+            task: None,
+            key,
+            text: need.body.lines().next().unwrap_or_default().to_string(),
+        });
+    }
+    let count = items
+        .iter()
+        .filter(|item| item.kind != NeedsYouKindDto::Ready)
+        .count() as u32;
+    snapshot.needs_you = Some(NeedsYouDto { count, items });
+}
+
+/// Every backticked word in a piece of text, trimmed.
+fn quoted(text: &str) -> Vec<String> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|part| part.trim().to_string())
+        .collect()
 }
 
 /// Sets each task's `row_action` from its derived status, `for_you` and
@@ -1193,6 +1274,43 @@ mod tests {
         super::remember_facts(&state, &facts);
         let card = snapshot(&state, NOW);
         assert!(card.tasks[0].pr.as_ref().expect("pr").approved);
+    }
+
+    #[test]
+    fn needs_you_is_one_list_with_its_count() {
+        use crate::dto::{CardKindDto, NeedDto, NeedsYouKindDto};
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let need =
+            |seq: u64, key: &str, for_you: bool, kind: CardKindDto, task: Option<&str>| NeedDto {
+                task: task.map(str::to_string),
+                body: format!("run-wide {seq}"),
+                default_action: String::new(),
+                seq,
+                kind,
+                actions: vec![],
+                key: key.to_string(),
+                for_you,
+            };
+        snap.needs = vec![
+            need(1, "k", true, CardKindDto::Decision, None),
+            // The same key: one row.
+            need(2, "k", true, CardKindDto::Decision, None),
+            // Not the person's, a notice, a task's: no run-wide row.
+            need(3, "o", false, CardKindDto::Decision, None),
+            need(4, "n", true, CardKindDto::Notice, None),
+            need(5, "t", true, CardKindDto::Decision, Some("T1")),
+        ];
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.clone().expect("a list");
+        // The count is the rows the person has to act on: the badge cannot say 1
+        // beside an empty list, and an empty list says 0.
+        assert_eq!(list.count as usize, list.items.len());
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].kind, NeedsYouKindDto::RunWide);
+
+        snap.needs.clear();
+        crate::snapshot::apply_needs_you(&mut snap);
+        assert_eq!(snap.needs_you.expect("a list").count, 0);
     }
 
     #[test]

@@ -49,7 +49,7 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 }
 
 /** One space's chat. */
-export function ChatView({ client, space, cards = [], onAnswered, onReview, coordinatorName = "the coordinator" }: ChatViewProps) {
+export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator", onReview }: ChatViewProps) {
   const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
   const [draft, setDraft] = useState("");
   // The terminal question just answered (its id), until the record moves on; and why a press failed.
@@ -58,6 +58,7 @@ export function ChatView({ client, space, cards = [], onAnswered, onReview, coor
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const composer = useRef<HTMLTextAreaElement>(null);
   const graceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -175,7 +176,14 @@ export function ChatView({ client, space, cards = [], onAnswered, onReview, coor
                 {WORDS.top}
               </p>
             ) : row.kind === "card" ? (
-              <AskCard key={row.key} client={client} card={row.card} onAnswered={async () => void (await onAnswered?.())} onReview={onReview} />
+              <AskCard
+                key={row.key}
+                client={client}
+                card={row.card}
+                onAnswered={async () => void (await onAnswered?.())}
+                onReview={onReview}
+                onReply={() => composer.current?.focus()}
+              />
             ) : (
               <Bubble
                 key={row.key}
@@ -241,6 +249,7 @@ export function ChatView({ client, space, cards = [], onAnswered, onReview, coor
 
       <form className="chat-composer" onSubmit={(event) => void submit(event)}>
         <textarea
+          ref={composer}
           className="chat-input"
           rows={1}
           value={draft}

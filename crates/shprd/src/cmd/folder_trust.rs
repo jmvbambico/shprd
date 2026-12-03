@@ -314,6 +314,14 @@ fn read_document(config: &Path) -> io::Result<serde_json::Value> {
     }
 }
 
+/// Whether `path` is under a worktree root or a review-packet root of shprd's:
+/// the two kinds of folder shprd makes and later removes (S23).
+fn is_shprd_folder(path: &str) -> bool {
+    ["wt", "reviews"].iter().any(|root| {
+        path.contains(&format!("/.shprd/{root}/")) || path.contains(&format!("/.shprd\\{root}\\"))
+    })
+}
+
 /// Drops the `projects` entries whose folder is not on disk any more.
 ///
 /// Only an entry under a shprd worktree root is ever dropped: another
@@ -329,7 +337,7 @@ fn prune_vanished(document: &mut serde_json::Value) {
     };
     let gone: Vec<String> = projects
         .keys()
-        .filter(|path| path.contains("/.shprd/wt/") || path.contains("/.shprd\\wt\\"))
+        .filter(|path| is_shprd_folder(path))
         .filter(|path| {
             std::fs::metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         })
@@ -492,6 +500,43 @@ mod tests {
             doc["projects"][theirs.display().to_string()]["hasTrustDialogAccepted"],
             true,
             "another project is the person's, not the janitor's: {doc}"
+        );
+    }
+
+    /// S23: a reviewer's packet folder is shprd's too, and goes when it does.
+    #[test]
+    fn a_vanished_review_packet_folder_is_pruned() {
+        let home = TempDir::new().expect("temp home");
+        let config = home.path().join(".claude.json");
+        let gone = home
+            .path()
+            .join(".shprd")
+            .join("reviews")
+            .join("r1")
+            .join("T1-a1");
+        let theirs = home.path().join("reviews").join("mine");
+        std::fs::write(
+            &config,
+            serde_json::json!({"projects": {
+                gone.display().to_string(): {"hasTrustDialogAccepted": true},
+                theirs.display().to_string(): {"hasTrustDialogAccepted": true},
+            }})
+            .to_string(),
+        )
+        .expect("seed");
+        let folder = home.path().join("fresh");
+        std::fs::create_dir(&folder).expect("folder");
+        let mut argv = vec!["claude".to_string()];
+        let env = env_with(&[("HOME", home.path())]);
+        trust_folder("claude", &folder, &env, &mut argv).expect("trust");
+        let doc = read(&config);
+        assert!(
+            doc["projects"].get(gone.display().to_string()).is_none(),
+            "{doc}"
+        );
+        assert!(
+            doc["projects"].get(theirs.display().to_string()).is_some(),
+            "{doc}"
         );
     }
 

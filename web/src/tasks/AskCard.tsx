@@ -20,12 +20,15 @@ export function AskCard({
   card,
   onAnswered,
   onReview,
+  onReply,
 }: {
   client: ApiClient;
   card: Card;
   onAnswered: () => Promise<void>;
-  /** Opens a task's Accept card: what a card's Review does (it posts nothing). */
+  /** Opens the Accept card of a task (the `review` button); the button is not drawn without it. */
   onReview?: (task: string) => void;
+  /** Puts the cursor in the chat's composer (the `reply` and `ask_assistant` buttons). */
+  onReply?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [typing, setTyping] = useState(false);
@@ -69,14 +72,27 @@ export function AskCard({
     setBusy(false);
   }
 
+  /** Whether the button can do something here: a service action, or a move this page can make. */
+  function usable(button: CardButton): boolean {
+    if (button.payload !== null) {
+      return true;
+    }
+    if (button.local === "review") {
+      return Boolean(onReview && card.task);
+    }
+    return button.local === "reply" && Boolean(onReply);
+  }
+
   async function act(button: CardButton) {
-    if (button.id === "review" && button.payload === null) {
-      if (card.task !== null) {
+    if (button.payload === null) {
+      if (button.local === "review" && card.task) {
         onReview?.(card.task);
+      } else if (button.local === "reply") {
+        onReply?.();
       }
       return;
     }
-    if (button.payload === null || busy) {
+    if (busy) {
       return;
     }
     if (button.confirm && !window.confirm(`${button.label.replace(/\u2026$/, "")}? This cannot be undone.`)) {
@@ -110,9 +126,6 @@ export function AskCard({
     const timer = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(timer);
   }, [card.expires]);
-  // A button that posts nothing is drawn only for Review, which opens the Accept card.
-  const drawn = (button: CardButton) =>
-    button.payload !== null || (button.id === "review" && card.task !== null && onReview !== undefined);
   const expired = card.expires !== null && card.expires <= now;
   // Nothing else re-reads when an ask runs out: the service stops listing it, and
   // the card goes at the next read instead of staying disabled (ND10).
@@ -178,10 +191,10 @@ export function AskCard({
           </button>
         )
       ) : null}
-      {card.buttons.some((button) => drawn(button)) ? (
+      {card.buttons.some(usable) ? (
         <div className="ask-card-options">
           {card.buttons.map((button) =>
-            !drawn(button) ? null : (
+            !usable(button) ? null : (
               <button
                 key={button.id}
                 type="button"

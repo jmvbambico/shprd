@@ -76,6 +76,28 @@ describe("need cards", () => {
       null,
     ]);
     expect(card!.verb).toBeNull();
+    // ask_assistant has no service action: the page moves the cursor to the composer.
+    expect(card!.buttons.map((b) => b.local)).toEqual([null, null, "reply"]);
+  });
+
+  it("names the page's own moves: review opens Accept, reply and ask_assistant focus the composer", () => {
+    const [card] = cards(snapshot([], { needs: [need(6, "k", { actions: ["review", "reply", "ask_assistant"] })] }), { asks: [] });
+    expect(card!.buttons.map((b) => [b.id, b.payload, b.local])).toEqual([
+      ["review", null, "review"],
+      ["reply", null, "reply"],
+      ["ask_assistant", null, "reply"],
+    ]);
+  });
+
+  it("offers Readmit for each dry agent of the card's task", () => {
+    const state = snapshot([], { needs: [need(7, "k", { actions: ["retry"] })] });
+    state.tasks = [{ id: "T1", attempts: [{ agent: "a1" }, { agent: "a1" }, { agent: "a2" }] } as never];
+    state.agents = [{ id: "a1", dry: true }, { id: "a2", dry: false }] as never;
+    const [card] = cards(state, { asks: [] });
+    const readmit = card!.buttons.filter((b) => b.label.startsWith("Readmit"));
+    expect(readmit.map((b) => b.payload)).toEqual([
+      { kind: "agent.readmit", agent: "a1", reason: "readmitted from its card" },
+    ]);
   });
 
   it("titles a notice, draws no card for a need the coordinator settles, and carries the seq", () => {

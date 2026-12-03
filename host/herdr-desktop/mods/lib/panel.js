@@ -516,6 +516,17 @@ export function taskTabOf(taskId) {
 }
 
 /**
+ * Shows the coordinator's chat tab, where a run-wide card is drawn. Returns the
+ * tab id, or null when no coordinator tab is open (nothing is made here).
+ */
+export function openCoordinatorChat() {
+  const tab = allTabs().find(isCoordinatorTab);
+  if (!tab) return null;
+  run("tab.select", { id: tab.id });
+  return tab.id;
+}
+
+/**
  * The task whose tab is the shown one, or null: the row or node to draw selected. A tab counts
  * only when its name is a task on the board (`tasks`, the board's list): an ordinary tab such as
  * "Assistant" is never a task tab. With no board loaded nothing is selected.

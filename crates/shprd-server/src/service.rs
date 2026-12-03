@@ -943,10 +943,17 @@ pub(crate) async fn watch_log(repo: std::path::PathBuf, hub: crate::hub::Hub) {
         if let Ok((current, seq)) = read {
             seen = current;
             if let Some(seq) = seq
-                && seq > last
+                && seq != last
             {
+                // A smaller sequence is a new run's log after `run close`
+                // archived the old one: announce it, or its changes stay silent
+                // until it passes the old sequence (NS16).
+                if seq < last {
+                    hub.reset(seq);
+                } else {
+                    hub.publish(seq);
+                }
                 last = seq;
-                hub.publish(seq);
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

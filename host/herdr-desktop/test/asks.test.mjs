@@ -380,3 +380,25 @@ test("an operational run-wide card the coordinator settles is drawn nowhere a pe
   const drawn = cards(state, { asks: [] });
   assert.deepEqual(drawn.map((card) => card.text), ["Which database?", "an old service's card"]);
 });
+
+test("the service's needs list is the badge and the For you rows, run-wide cards included (ND2)", async () => {
+  const { counts, listView } = await import("../mods/lib/board.js");
+  const state = {
+    tasks: [],
+    needs: [{ seq: 1, body: "update failed", key: "k", kind: "decision" }],
+    needs_you: { count: 1, items: [{ kind: "run_wide", key: "k", text: "update failed" }] },
+  };
+  assert.equal(counts(state).needs, 1);
+  const you = listView(state, {}).groups.find((g) => g.key === "you");
+  assert.equal(you?.tasks.length, 1, "the badge's one need has a row");
+  assert.equal(you.tasks[0].synthetic, "run_wide");
+  assert.equal(counts({ tasks: [], needs: [], needs_you: { count: 0, items: [] } }).needs, 0);
+});
+
+test("each run-wide For you row has its own id, so selecting one is not selecting all", async () => {
+  const { runWideRows } = await import("../mods/lib/board.js");
+  const rows = runWideRows({
+    needs_you: { count: 2, items: [{ kind: "run_wide", key: "a", text: "one" }, { kind: "run_wide", key: "b", text: "two" }] },
+  });
+  assert.deepEqual(rows.map((row) => row.id), ["NEED:a", "NEED:b"]);
+});
