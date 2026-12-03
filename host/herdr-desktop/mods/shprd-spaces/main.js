@@ -97,11 +97,13 @@ export default class Spaces extends View {
     // never start then, so a menu does not poll the service to draw two rows.
     const given = { ...(props() ?? {}), ...(p ?? {}) };
     this.popup = given.view ? given : null;
-    this.refusal = null;
     if (this.popup) {
       this.at = 0;
       this.handle = cx.focus_handle();
       this.handle.focus();
+      // The remove question shows the service's refusal, written to the shared state by
+      // whichever copy pressed the button: look again a few times a second.
+      if (this.popup.view === "confirm" && this.popup.remove) cx.timer.every(300, (cx2) => cx2.notify());
       return;
     }
     this.state = null;
@@ -125,12 +127,46 @@ export default class Spaces extends View {
         const command = String(await nextCommand());
         const space = spaceTree(this.state ?? {}, spaces()).find((entry) => command === `pick:${entry.id}`);
         if (space) this.pick(space);
+        else if (/^(menu|menu-pick|confirm-yes|confirm-cancel|confirm-ok)(:|$)/.test(command)) this.menuCommand(command);
         else if (command === "fold") {
           const picked = spaceTree(this.state ?? {}, spaces()).find((entry) => entry.id === this.selected);
           if (picked) this.fold(picked);
         }
       }
     });
+  }
+
+  /**
+   * The row menu and its question by name, for a live check that has no pointer
+   * (`herdr-app do shprd-spaces.<command>`): `menu:<space name, id or herdr id>` opens
+   * the space's menu as a right-click does, `menu-pick:<item id>` runs one of its items,
+   * `confirm-yes` / `confirm-cancel` press the question's buttons and `confirm-ok` the
+   * refusal's. Each runs the function the click calls, never another path.
+   */
+  menuCommand(command) {
+    const [name, ...rest] = command.split(":");
+    const arg = rest.join(":");
+    if (name === "menu") {
+      const entry = spaceTree(this.state ?? {}, spaces()).find((e) => e.id === arg || e.name === arg || e.herdr === arg);
+      if (entry) this.menu(this.rowOf(entry));
+    } else if (name === "menu-pick") {
+      const p = this.opened_menu;
+      if (!p) return;
+      closeOverlay(p.id);
+      if (arg === "remove") this.askRemove(p.props);
+      else if (arg === "close") this.askClose(p.props);
+      else if (arg === "switch") run("space.select", { id: p.props.space });
+    } else if (this.dialog) {
+      const p = { ...this.dialog.props, overlay: this.dialog.id };
+      if (name === "confirm-yes") this.yesRemove(p);
+      else closeOverlay(this.dialog.id);
+    }
+  }
+
+  /** The menu's row for a space entry: what a right-click on it passes. */
+  rowOf(space) {
+    const common = { id: space.id, title: space.name, herdr: space.herdr, folder: space.folder, space: null };
+    return space.plain ? { ...common, plain: true } : { ...common, served: true };
   }
 
   /**
@@ -226,7 +262,7 @@ export default class Spaces extends View {
    */
   menu(row) {
     const items = menuItems(row);
-    openOverlay({
+    const id = openOverlay({
       mod: "shprd-spaces",
       kind: "popup",
       width: MENU.width,
@@ -242,6 +278,7 @@ export default class Spaces extends View {
         folder: row.folder ?? "",
       },
     });
+    this.opened_menu = { id, props: { task: row.plain || row.served ? null : row.id, title: row.title, space: row.plain || row.served ? row.herdr : (row.space?.id ?? null), folder: row.folder ?? "" } };
   }
 
   /** A click on a task's entry in the tree: its chat as a tab in the main pane. */
@@ -277,14 +314,16 @@ export default class Spaces extends View {
 
   /** Asks before removing the space from shprd: the same dialog as closing, other words. */
   askRemove(p) {
-    openOverlay({
+    setShared("spaces.removal", null);
+    const id = openOverlay({
       mod: "shprd-spaces",
       kind: "dialog",
       modal: true,
       width: CONFIRM.width,
-      height: CONFIRM.height + 24,
+      height: CONFIRM.height + 48,
       props: { view: "confirm", remove: true, title: p.title, space: p.space, folder: p.folder },
     });
+    this.dialog = { id, props: { title: p.title, space: p.space, folder: p.folder, remove: true } };
   }
 
   /** Runs the item the menu or the keyboard picked. */
@@ -304,9 +343,7 @@ export default class Spaces extends View {
    * space. A folder the service never served has nothing to forget: only the close runs.
    */
   async yesRemove(p) {
-    this.removing = true;
-    this.refusal = null;
-    this.cx.notify();
+    setShared("spaces.removal", { busy: true, refusal: null });
     try {
       const client = await ensureClient(this);
       if (client && p.folder) {
@@ -317,11 +354,12 @@ export default class Spaces extends View {
         }
       }
     } catch (err) {
-      this.removing = false;
-      this.refusal = removeRefusal(err) ?? `Could not remove this space: ${err?.message ?? "the service did not answer"}`;
-      this.cx.notify();
+      // The dialog is another copy of this mod: it reads the refusal from the shared state.
+      const why = removeRefusal(err) ?? `Could not remove this space: ${err?.message ?? "the service did not answer"}`;
+      setShared("spaces.removal", { busy: false, refusal: why });
       return;
     }
+    setShared("spaces.removal", null);
     closeOverlay(p.overlay);
     if (p.space) run("space.close", { id: p.space, confirmed: true });
   }
@@ -600,7 +638,8 @@ export default class Spaces extends View {
     const t = theme();
     const p = this.popup;
     const words = p.remove ? removeWords(p) : closeWords(p);
-    const refused = Boolean(this.refusal);
+    const refusal = p.remove ? (shared("spaces.removal")?.refusal ?? null) : null;
+    const refused = Boolean(refusal);
     return v_flex()
       .id("close-space")
       .track_focus(this.handle)
@@ -617,7 +656,7 @@ export default class Spaces extends View {
       .text_size(TEXT.body)
       .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground).child(words.title))
       .child(div().flex_1().min_h(0).text_color(t.muted).child(words.detail))
-      .when(refused, (el) => el.child(div().id("remove-refusal").text_color(t.foreground).child(this.refusal)))
+      .when(refused, (el) => el.child(div().id("remove-refusal").text_color(t.foreground).child(refusal)))
       .child(div().h(8).flex_none())
       .child(
         h_flex()
