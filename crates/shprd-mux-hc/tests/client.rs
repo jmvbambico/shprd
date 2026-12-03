@@ -354,3 +354,14 @@ async fn dropping_the_client_kills_its_child_and_stops_the_keeper() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(fake.spawns(), 1, "no reconnect after the last client went");
 }
+
+/// A23: every reader of `state()` shares the one published snapshot; none
+/// copies it.
+#[tokio::test]
+async fn state_hands_every_reader_the_same_snapshot() {
+    let fake = Fake::new("normal");
+    let client = open(&fake).await;
+    let (a, b) = (client.state(), client.state());
+    assert!(std::sync::Arc::ptr_eq(&a, &b), "state() cloned the fold");
+    assert!(std::sync::Arc::ptr_eq(&a, &client.changes().borrow()));
+}

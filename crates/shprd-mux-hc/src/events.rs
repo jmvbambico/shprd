@@ -68,6 +68,7 @@ impl State {
         let wanted = crate::model::bare(address);
         self.terminals
             .values()
+            .map(|terminal| &**terminal)
             .find(|terminal| terminal.bare_address() == wanted)
     }
 
@@ -92,6 +93,7 @@ impl State {
                 terminal.space_label().map(crate::model::bare) == Some(space)
                     && terminal.tab_label().map(crate::model::bare) == Some(tab)
             })
+            .map(|terminal| &**terminal)
             .collect()
     }
 }
@@ -752,5 +754,30 @@ mod tests {
             data: json!({"brightness": 11}),
         };
         assert!(fold.apply(Notice::Event(change)).is_empty());
+    }
+
+    /// A23: a cloned state (what every publish makes) shares its terminals, and
+    /// an event copies only the terminal it changes. Before, each event
+    /// deep-cloned every terminal: with N terminals that was N record copies a
+    /// publish, now it is 1 (the changed one) plus N pointer bumps.
+    #[test]
+    fn a_published_clone_shares_every_terminal_an_event_did_not_touch() {
+        let mut fold = Fold::new();
+        fold.apply(snapshot(10, &["t1", "t2", "t3"]));
+        let published = fold.state().clone();
+        fold.apply(Notice::Event(Change {
+            seq: 11,
+            terminal: Some("t2".into()),
+            machine: None,
+            kind: ChangeKind::Turn,
+            data: json!({"turn": 2}),
+        }));
+        let now = fold.state();
+        for same in ["t1", "t3"] {
+            assert!(
+                Arc::ptr_eq(&published.terminals[same], &now.terminals[same]),
+                "{same} was copied"
+            );
+        }
     }
 }
