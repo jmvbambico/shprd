@@ -383,6 +383,9 @@ export function toggleSwitch(t, id, on, onToggle) {
  */
 export const SETTINGS_WINDOW = "shprd.settings.window";
 
+/** A request to the open Settings window to show a page (`{ page, focus, at }`). */
+export const SETTINGS_GOTO = "shprd.settings.goto";
+
 /**
  * How long a window's word that it is open is believed, in ms.
  *
@@ -448,7 +451,12 @@ export function settingsWindowClosed(id) {
  */
 export function openSettings(p = {}) {
   const open = settingsWindow();
-  if (open !== null) return open.id;
+  if (open !== null) {
+    // The open window is not opened again: it is asked to move to the page and
+    // the box the caller wants (it reads this on its next beat) (ND7).
+    if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
+    return open.id;
+  }
   const id = openOverlay({
     mod: "shprd-settings",
     kind: "dialog",

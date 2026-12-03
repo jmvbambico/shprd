@@ -331,3 +331,23 @@ test("any pane ends a press nobody answered once it is past the write deadline",
   assert.equal(by(fresh.id).phase, "pending", "a press still inside its write deadline is left to its pane");
   assert.equal(opt.sweep(now), 0, "nothing more to end: no write");
 });
+
+// -- SHP-148 ND6: a press is not dropped when another writer's list already holds it --
+
+test("a read-back naming another writer whose list holds this op does not drop the press", () => {
+  const raw = board();
+  let store = null;
+  let clobber = true;
+  const get = () => store;
+  const put = (_key, value) => {
+    store = value;
+    if (clobber) {
+      // The other pane read after our put: its list already holds our op.
+      clobber = false;
+      store = { v: value.v, by: "the other pane", ops: [...value.ops] };
+    }
+  };
+  const op = opt.begin({ kind: "task.accept", tasks: ["A"], board: raw, folder: FOLDER, get, put });
+  assert.ok(op, "begin answers the op, so the press is sent");
+  assert.equal(store.ops.filter((entry) => entry.id === op.id).length, 1);
+});

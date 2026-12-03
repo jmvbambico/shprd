@@ -129,6 +129,10 @@ export default class NewMenu extends View {
    * machine does not have).
    */
   async start(program) {
+    // One start at a time: a double click or a second number key would open two tabs (ND13).
+    if (this.starting) return;
+    this.starting = program;
+    this.cx?.notify?.();
     try {
       const next = await attach(this.client, { wait: (ms) => this.cx?.sleep?.(ms) });
       if (!next.client) {
@@ -146,8 +150,10 @@ export default class NewMenu extends View {
       return;
     } catch (err) {
       this.failure = reason(err);
-      this.cx?.notify?.();
+    } finally {
+      this.starting = null;
     }
+    this.cx?.notify?.();
   }
 
   render() {

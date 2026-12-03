@@ -263,6 +263,10 @@ export default class Menu extends View {
    * implying it already has.
    */
   async switchTo(program) {
+    // A second press while the first is on its way would send the writes twice
+    // and its refusal would overwrite the first one's words (ND13).
+    if (this.busy) return;
+    this.busy = true;
     try {
       const next = await attach(this.client, { wait: (ms) => this.cx?.sleep?.(ms) });
       if (!next.client) {
@@ -274,6 +278,13 @@ export default class Menu extends View {
       // One builder for every role write: a new program is never left with the
       // old one's model, effort or access mode (`selectionWrites`).
       const settings = await this.client.settings().catch(() => null);
+      // Without the settings the layer that answers is unknown and `before` would
+      // be all null: write nothing rather than the program alone (ND11).
+      if (!settings) {
+        this.failure = "Could not read the settings, so the agent was not changed. Try again.";
+        this.cx?.notify?.();
+        return;
+      }
       const value = (key) => (settings?.values ?? []).find((item) => item?.key === key)?.value ?? null;
       const before = {
         agent: value("roles.coordinator.agent"),
@@ -283,7 +294,12 @@ export default class Menu extends View {
         perm: value("roles.coordinator.perm"),
       };
       const after = { agent: program, model: null, effort: null, fast: false, perm: null };
-      const plan = roleWrites(settings, "coordinator", before, after, true);
+      // The layer that answers the program now: this menu has no "Applies to"
+      // control, so it writes where the value lives (a repo's own entry, else
+      // the person's) instead of demanding a switch it cannot offer (ND11).
+      const agentRow = (settings.values ?? []).find((item) => item?.key === "roles.coordinator.agent");
+      const forRepo = agentRow?.source === "repo_entry";
+      const plan = roleWrites(settings, "coordinator", before, after, forRepo);
       if (plan.blocked) {
         this.failure = plan.blocked;
         this.cx?.notify?.();
@@ -295,7 +311,7 @@ export default class Menu extends View {
         (key, value, forRepo) => this.client.putSetting(key, value, forRepo),
         settings,
         plan.writes,
-        true,
+        forRepo,
       );
       if (sent.error) {
         this.failure = switchFailure(sent, reason(sent.error));
@@ -307,6 +323,8 @@ export default class Menu extends View {
       this.notice = "Saved. The coordinator runs it the next time it starts.";
     } catch (err) {
       this.failure = reason(err);
+    } finally {
+      this.busy = false;
     }
     this.cx?.notify?.();
   }
@@ -319,6 +337,8 @@ export default class Menu extends View {
    * click that did nothing has to say why.
    */
   async restart(task) {
+    if (this.busy) return;
+    this.busy = true;
     try {
       const next = await attach(this.client, { wait: (ms) => this.cx?.sleep?.(ms) });
       if (!next.client) {
@@ -335,6 +355,8 @@ export default class Menu extends View {
       return;
     } catch (err) {
       this.failure = reason(err);
+    } finally {
+      this.busy = false;
     }
     this.cx?.notify?.();
   }

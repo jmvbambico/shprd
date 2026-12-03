@@ -252,6 +252,10 @@ export function begin({ kind, tasks, board, folder, extra = {}, now = Date.now()
   const ids = [...new Set(tasks)];
   let made = null;
   update((ops) => {
+    // A retry after a foreign read-back: if the other writer's list already holds
+    // this press's op, it is in; running `admit` again would find it, answer null
+    // and drop the click (ND6).
+    if (made !== null && ops.some((op) => op.id === made.id)) return null;
     made = admit(ops, { kind, ids, key, board, extra, now });
     return made === null ? null : [...ops.filter((op) => alive(op, now) && !supersedesOp(op, kind, key, ids)), made];
   }, put, get);

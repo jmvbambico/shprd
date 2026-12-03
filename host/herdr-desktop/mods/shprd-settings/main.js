@@ -34,7 +34,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, knownAgents, openOverlay, props, shared, theme } from "herdr";
 
-import { ServiceError, UNCHANGED, attach, downNotice, reason, singleFlight } from "./lib/client.js";
+import { ServiceError, UNCHANGED, attach, downNotice, ensureClient, reason, singleFlight } from "./lib/client.js";
 import {
   CHANGED_HERE,
   MENU_W,
@@ -103,6 +103,7 @@ import {
   segmented,
   selectButton,
   addNew,
+  SETTINGS_GOTO,
   settingsWindowClosed,
   settingsWindowOpened,
   toggleSwitch,
@@ -150,6 +151,11 @@ const PROMPT_MS = 700;
  * stopped answering.
  */
 const CLOSE_WAIT_MS = 1500;
+
+/** The words a box stores for a key: a role's name is written cleaned (trimmed, cut). */
+function boxStored(key, typed) {
+  return key.startsWith("roles.") && key.endsWith(".title") ? cleanTitle(typed) : typed;
+}
 
 export default class Settings extends View {
   init(_props, cx) {
@@ -262,6 +268,7 @@ export default class Settings extends View {
     // Opened from a refused Accept: once the password's state is read, the cursor waits
     // in the Login password row's first box (`readRemote`).
     this.focusPassword = p.focus === "password";
+    this.openedAt = Date.now();
     this.refresh();
     this.schedule();
     // No `nextCommand()` loop: a window has no key of its own. Shepherdr's settings
@@ -286,6 +293,47 @@ export default class Settings extends View {
     return singleFlight(this, () => this.readOnce(cx));
   }
 
+  /** Moves to the page another caller asked this open window for (`openSettings` while it is up). */
+  takeGoto() {
+    let ask = null;
+    try {
+      ask = shared(SETTINGS_GOTO);
+      if (typeof ask === "string") ask = JSON.parse(ask);
+    } catch {
+      return;
+    }
+    if (!ask || typeof ask.page !== "string" || !Number.isFinite(ask.at) || ask.at <= (this.gotoAt ?? this.openedAt ?? 0)) return;
+    this.gotoAt = ask.at;
+    this.page = pageOf(ask.page).id;
+    if (ask.focus === "password") this.focusPassword = true;
+    this.cx?.notify?.();
+  }
+
+  /**
+   * The client a verb sends with: the window's own, or one found now. A press
+   * with no service says so instead of returning without a word (ND15).
+   */
+  async needClient() {
+    if (this.client || (await ensureClient(this))) return true;
+    this.failure = downNotice();
+    this.cx?.notify?.();
+    return false;
+  }
+
+  /** Reads again when the write in flight (a setting's or a prompt's) has ended. */
+  readAfterWrite(cx) {
+    if (this.rereading) return;
+    this.rereading = true;
+    (async () => {
+      try {
+        for (let waited = 0; this.writing !== null && waited < 40; waited += 1) await cx.sleep(250);
+      } finally {
+        this.rereading = false;
+      }
+      this.refresh();
+    })().catch(() => {});
+  }
+
   /** One read of the service and one repaint; [`refresh`] is what callers use. */
   async readOnce(cx) {
     // The window says it is up before it asks anything: the copy's place is kept
@@ -293,6 +341,7 @@ export default class Settings extends View {
     // record go stale — a window that says downNotice() is still a
     // window, and the footer's next click must keep it rather than stack another.
     settingsWindowOpened(this.window_, this.page);
+    this.takeGoto();
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
@@ -309,7 +358,9 @@ export default class Settings extends View {
       // A read that was sent before a write and answered after it is older than
       // the document the write returned: it is dropped, and read again.
       if (this.settings !== null && (this.writes !== wrote || this.writing !== null)) {
-        queueMicrotask(() => this.refresh());
+        // Read again once the write is over, not at once: a write that lasts its
+        // whole deadline would otherwise be answered by a tight loop of reads (ND14).
+        this.readAfterWrite(cx);
         cx.notify();
         return;
       }
@@ -526,6 +577,7 @@ export default class Settings extends View {
           // an answer sends them again.
           this.queue.unshift(next);
           this.client = null;
+          this.failure = downNotice();
           this.refusal = refused(next.key, err);
           this.writing = null;
           this.cx.notify();
@@ -539,7 +591,7 @@ export default class Settings extends View {
           // Those words are not sent again until they change: a refusal, a read
           // and a rewrite would otherwise go round for ever.
           const box = this.boxes.get(next.key);
-          if (box && typeof next.value === "string") box.refused = next.value;
+          if (box && typeof next.value === "string") box.refused = `${next.for_repo ? "repo" : "you"}:${next.value}`;
         } else {
           // Putting a write back was refused too: say so, so the person knows the role
           // is still half switched and which key to look at.
@@ -730,10 +782,11 @@ export default class Settings extends View {
     const typed = box.state.value?.() ?? "";
     // A role's name is written trimmed and cut, as the service stores it; the box
     // takes the stored form back when the write lands.
-    const text = key.startsWith("roles.") && key.endsWith(".title") ? cleanTitle(typed) : typed;
+    const text = boxStored(key, typed);
     if (text === box.saved) return;
-    // The service refused these very words: they wait for a change.
-    if (text === box.refused) return;
+    // The service refused these very words in this scope: they wait for a change
+    // (or for another scope, where they may be accepted).
+    if (box.refused !== undefined && box.refused === `${box.scope ?? this.scope}:${text}`) return;
     // A branch name git would refuse is refused here, in a sentence, before it is stored.
     const problem = boxProblem(key, text);
     if (problem !== null) {
@@ -979,7 +1032,7 @@ export default class Settings extends View {
 
   /** Starts or stops the tunnel; the service's own sentence is shown if it refuses. */
   async tunnelCall(kind) {
-    if (!this.client || this.remoteBusy !== null) return;
+    if (this.remoteBusy !== null || !(await this.needClient())) return;
     this.remoteBusy = kind;
     this.refusal = null;
     this.cx.notify();
@@ -1010,7 +1063,7 @@ export default class Settings extends View {
    * and Override from then on, restarts included; a clear removes it.
    */
   async passwordCall(mode) {
-    if (!this.client || this.remoteBusy !== null) return;
+    if (this.remoteBusy !== null || !(await this.needClient())) return;
     const set = this.passwordRead?.data?.set === true;
     const value = (name) => this.pwBox(name).value?.() ?? "";
     const current = mode === "unlock" ? value("unlock") : value("current");
@@ -1043,7 +1096,7 @@ export default class Settings extends View {
 
   /** Ends one signed-in device's session. */
   async revokeSession(id) {
-    if (!this.client || this.remoteBusy !== null) return;
+    if (this.remoteBusy !== null || !(await this.needClient())) return;
     this.remoteBusy = id;
     this.refusal = null;
     this.cx.notify();
@@ -1058,7 +1111,7 @@ export default class Settings extends View {
 
   /** Log out all: ends every session, one after the other, and reads the list again. */
   async logoutAll() {
-    if (!this.client || this.remoteBusy !== null) return;
+    if (this.remoteBusy !== null || !(await this.needClient())) return;
     this.remoteBusy = "logout";
     this.refusal = null;
     this.cx.notify();
@@ -1079,7 +1132,7 @@ export default class Settings extends View {
 
   /** Opens one template in the editor, making the editor on first use. */
   async openPrompt(row) {
-    if (!this.client) return;
+    if (!(await this.needClient())) return;
     this.saved = null;
     this.refusal = null;
     this.cx.notify();
@@ -1331,6 +1384,7 @@ export default class Settings extends View {
       this.cx.notify();
       return;
     }
+    this.closed = true;
     settingsWindowClosed(this.window_);
     closeOverlay(props()?.overlay);
   }
@@ -1339,8 +1393,8 @@ export default class Settings extends View {
   unsaved() {
     if (this.queue.length > 0) return true;
     if (this.prompt !== null && (this.editor?.value?.() ?? this.editorSaved) !== this.editorSaved) return true;
-    for (const box of this.boxes.values()) {
-      if (box.saved !== null && (box.state.value?.() ?? "") !== box.saved) return true;
+    for (const [key, box] of this.boxes) {
+      if (box.saved !== null && boxStored(key, box.state.value?.() ?? "") !== box.saved) return true;
     }
     return false;
   }
@@ -1377,6 +1431,7 @@ export default class Settings extends View {
    * window stops claiming its place, so the footer's next click opens it again.
    */
   async close(cx = this.cx) {
+    this.closed = true;
     await this.flush(cx);
     settingsWindowClosed(this.window_);
   }
@@ -1403,12 +1458,14 @@ export default class Settings extends View {
 
   /** Polls the service while the window is drawn: one read, then the next. */
   schedule(cx = this.cx) {
+    if (this.closed) return;
     const now = Date.now();
     if (this.scheduled && now - this.armedAt < FLOOR_MS * 2) return;
     this.scheduled = true;
     this.armedAt = now;
     cx.timer.after(FLOOR_MS, (next) => {
       this.scheduled = false;
+      if (this.closed) return;
       this.loadedAt = Date.now();
       this.refresh(next).finally(() => this.schedule(next));
     });
@@ -1533,12 +1590,18 @@ export default class Settings extends View {
   /** The page on the right: the level switch, what went wrong, the page itself. */
   body(t, colors) {
     const blocks = [];
-    if (this.failure !== null) {
+    // A page already read stays: a slow read or a restart is one line over it
+    // ("Reconnecting…"), never the whole window swapped for an error (ND15).
+    if (this.failure !== null && this.settings !== null) {
+      blocks.push(note(t, `Reconnecting… ${this.failure}`));
+    }
+    if (this.failure !== null && this.settings === null) {
       blocks.push(note(t, this.failure));
       blocks.push(note(t, "This window fills in when the service answers."));
       return v_flex()
         .flex_1()
         .min_h(0)
+        .min_w(PAGE_MIN_W)
         .overflow_y_scrollbar()
         .px(28)
         .py(22)
@@ -1933,7 +1996,8 @@ export default class Settings extends View {
           )
           .child(
             h_flex()
-              .flex_none()
+              .flex_wrap()
+              .min_w(0)
               .gap(8)
               .items_center()
               .when(mine && this.scope === "repo", (el) =>
@@ -1970,9 +2034,10 @@ export default class Settings extends View {
     return h_flex()
       .id("restart-notice")
       .w_full()
+      .flex_wrap()
       .gap(8)
       .items_center()
-      .child(div().text_size(TEXT.label).text_color(failed ? colors.red : t.dim).child(word))
+      .child(div().min_w(0).text_size(TEXT.label).text_color(failed ? colors.red : t.dim).child(word))
       .when(state !== "working" && state !== "done", (el) =>
         el.child(link(t, "restart-coordinator", "Restart the coordinator now", () => this.restartCoordinator())),
       );
@@ -1980,7 +2045,7 @@ export default class Settings extends View {
 
   /** Restarts the coordinator through the service, and says how it went. */
   async restartCoordinator() {
-    if (!this.client || this.restarting === "working") return;
+    if (this.restarting === "working" || !(await this.needClient())) return;
     this.restarting = "working";
     this.cx.notify();
     try {
@@ -2463,6 +2528,7 @@ export default class Settings extends View {
       .id(`prompt-${row.id}`)
       .w_full()
       .flex_none()
+      .flex_wrap()
       .py(12)
       .gap(16)
       .items_center()
@@ -2471,7 +2537,7 @@ export default class Settings extends View {
       .child(
         v_flex()
           .flex_1()
-          .min_w(0)
+          .min_w(TEXT_MIN_W)
           .gap(3)
           .child(
             h_flex()
@@ -2546,7 +2612,7 @@ export default class Settings extends View {
           ),
       )
       .child(div().text_size(TEXT.id).text_color(t.dim).child(promptLine(prompt)))
-      .child(div().font_family("JetBrains Mono").text_size(TEXT.id).text_color(t.dim).child(prompt.path))
+      .child(div().min_w(0).truncate().font_family("JetBrains Mono").text_size(TEXT.id).text_color(t.dim).child(prompt.path))
       .child(
         v_flex()
           .h(420)
