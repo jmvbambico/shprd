@@ -380,6 +380,13 @@ struct Link {
     /// alive but silent never closes its pipe, so this is how the link learns
     /// to give up and let the keeper reconnect.
     timeouts: AtomicU32,
+    /// How many reads the core's output has served, bumped by the reader on
+    /// every chunk. A slow call on a core whose bytes still arrive is a busy
+    /// core, not a dead link.
+    heard: Arc<AtomicU64>,
+    /// What `heard` read when the first call of the current run of timeouts
+    /// gave up.
+    heard_at_first_timeout: AtomicU64,
 }
 
 /// How many calls in a row may time out before the link is buried.
@@ -592,8 +599,24 @@ impl HcClient {
                 if let Ok(mut pending) = link.pending.lock() {
                     pending.remove(&id);
                 }
-                if link.timeouts.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_CONSECUTIVE_TIMEOUTS {
-                    link.bury("herdr-core stopped answering");
+                let heard = link.heard.load(Ordering::Relaxed);
+                let count = link.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+                if count == 1 {
+                    link.heard_at_first_timeout.store(heard, Ordering::Relaxed);
+                } else if count >= MAX_CONSECUTIVE_TIMEOUTS {
+                    if heard == link.heard_at_first_timeout.load(Ordering::Relaxed) {
+                        tracing::warn!(
+                            count,
+                            "herdr-core answered nothing and sent nothing: burying the link"
+                        );
+                        link.bury("herdr-core stopped answering");
+                    } else {
+                        // The core is still talking (events, heartbeats): it is
+                        // slow, not gone. Burying the link would throw the fold
+                        // away and make every call fail until a reconnect lands.
+                        tracing::debug!(count, "slow calls on a core that still sends bytes");
+                        link.timeouts.store(0, Ordering::Relaxed);
+                    }
                 }
                 Err(Error::Timeout {
                     method: method.to_string(),
@@ -980,6 +1003,9 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
     let reader_buffer = Arc::clone(&event_buffer);
     let reader_outgoing = outgoing.clone();
     let reader_dead = dead.clone();
+    let heard = Arc::new(AtomicU64::new(0));
+    let reader_heard = Arc::clone(&heard);
+    let reader_heard_for_link = heard;
     let subscribe_id = inner.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     tokio::spawn(async move {
         read_loop(
@@ -992,6 +1018,7 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
             reader_buffer,
             reader_outgoing,
             reader_dead,
+            reader_heard,
         )
         .await;
     });
@@ -1080,6 +1107,8 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
         dead,
         _child: child,
         timeouts: AtomicU32::new(0),
+        heard: reader_heard_for_link,
+        heard_at_first_timeout: AtomicU64::new(0),
     }))
 }
 
@@ -1095,6 +1124,7 @@ async fn read_loop(
     event_buffer: Arc<Mutex<Vec<u8>>>,
     outgoing: mpsc::Sender<Vec<u8>>,
     dead: watch::Sender<bool>,
+    heard: Arc<AtomicU64>,
 ) {
     let mut parser = Parser::new(hello_id);
     let mut chunk = vec![0u8; 64 * 1024];
@@ -1104,16 +1134,19 @@ async fn read_loop(
         // keeper reconnect rather than serve a frozen fold.
         let read = match tokio::time::timeout(HEARTBEAT_TIMEOUT, stdout.read(&mut chunk)).await {
             Ok(Ok(0) | Err(_)) => break,
-            Ok(Ok(read)) => read,
+            Ok(Ok(read)) => {
+                heard.fetch_add(1, Ordering::Relaxed);
+                read
+            }
             Err(_) => {
-                tracing::debug!("no heartbeat from herdr-core for three intervals");
+                tracing::warn!("no heartbeat from herdr-core for three intervals");
                 break;
             }
         };
         let incoming = match parser.push(&chunk[..read]) {
             Ok(incoming) => incoming,
             Err(error) => {
-                tracing::debug!(%error, "herdr-core broke the protocol");
+                tracing::warn!(%error, "herdr-core broke the protocol");
                 break;
             }
         };

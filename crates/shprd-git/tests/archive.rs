@@ -44,6 +44,22 @@ fn archive_then_restore_round_trips_the_same_commit() {
 }
 
 #[test]
+fn archive_to_reads_the_branch_not_a_tag_of_the_same_name() {
+    // C22: an unqualified name resolves a tag before a branch, so a tag named
+    // like the task's branch archived the wrong commit.
+    let repo = Repo::new();
+    repo.git(&["branch", "shprd/r1/T1", "main"]);
+    let tip = repo.commit("work.txt", "work\n", "work");
+    repo.git(&["branch", "-f", "shprd/r1/T1", &tip]);
+    repo.git(&["tag", "shprd/r1/T1", "main"]);
+    let archived = match archive::archive_to(&repo.path, "shprd/r1/T1", &attempt_ref(1)) {
+        Ok(archived) => archived,
+        Err(err) => panic!("archive must succeed: {err}"),
+    };
+    assert_eq!(archived.sha, tip, "the branch tip, not the tag's commit");
+}
+
+#[test]
 fn archiving_the_same_commit_twice_is_a_no_op() {
     let repo = Repo::new();
     repo.git(&["branch", "shprd/r1/T1", "main"]);

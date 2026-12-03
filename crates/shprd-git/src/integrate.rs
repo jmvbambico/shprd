@@ -310,6 +310,20 @@ pub struct RunLock {
     _file: File,
 }
 
+impl Drop for RunLock {
+    /// Unlocks explicitly rather than only closing the file.
+    ///
+    /// `flock` belongs to the open file description, not the descriptor. A
+    /// thread in this process that forks to spawn a child (git, gh) between
+    /// this file's open and the child's `exec` hands the child a copy of the
+    /// descriptor, and closing ours would then leave the lock held until that
+    /// child execs, so a `try_` lock right after a drop could see it still
+    /// held. `unlock` releases the description itself, for every holder.
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl RunLock {
     /// A lock on a file this caller has already locked itself.
     ///
@@ -808,5 +822,19 @@ mod land_lock_tests {
         // execs, so the release can lag a few milliseconds: poll, as a real
         // lander does, rather than assert on one instant.
         lock_within(&held, std::time::Duration::from_secs(10)).expect("the lock is free again");
+    }
+
+    /// A descriptor copy (what a forked child holds before it execs) must not
+    /// keep the lock after the guard drops: the release is immediate.
+    #[test]
+    fn dropping_the_lock_frees_it_even_while_a_descriptor_copy_lives() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let layout = crate::worktree::Layout::default_for_home(temp.path());
+        let held = lock_run_in(&layout, "repo", "r1").expect("the lock");
+        let copy = held._file.try_clone().expect("a descriptor copy");
+        drop(held);
+        let again = try_lock_run_in(&layout, "repo", "r1").expect("try lock");
+        assert!(again.is_some(), "a live descriptor copy kept the lock held");
+        drop(copy);
     }
 }

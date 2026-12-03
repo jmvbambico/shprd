@@ -120,6 +120,7 @@ impl Fixture {
             close_reviewer: None,
             switch_reviewers: None,
             close_worker: None,
+            sweep_asks: None,
             actor: Actor::Engine,
             after_write: None,
             hub: Hub::new(),
@@ -424,6 +425,14 @@ fn real_tip() -> (TempDir, String, String) {
     (dir, path, sha.trim().to_string())
 }
 
+/// [`real_tip`] with the task's branch at its commit: every step reads the
+/// branch ref, never the worktree's `HEAD`.
+fn real_tip_on_branch() -> (TempDir, String, String) {
+    let tip = real_tip();
+    git_in(Path::new(&tip.1), &["branch", "shprd/r1/A"]);
+    tip
+}
+
 /// Like `ready`, with the attempt's worktree and commit read from `tip`.
 fn ready_at(seq: u64, tip: &(TempDir, String, String)) -> Vec<Event> {
     ready_task(seq, "A", &tip.2, &tip.1, "shprd/r1/A", 1)
@@ -476,6 +485,39 @@ fn a_reviewed_task_whose_worktree_cannot_be_read_is_not_landed_even_with_no_live
     );
 }
 
+/// A facts source whose host cannot be asked.
+struct UnreadableHost;
+
+impl FactsSource for UnreadableHost {
+    fn pr(&self, _task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        Some(PrFacts::default())
+    }
+
+    fn live(&self, _state: &RunState) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn live_checked(&self, _state: &RunState) -> Option<BTreeSet<String>> {
+        None
+    }
+}
+
+#[test]
+fn a_host_that_cannot_be_asked_is_unknown_so_the_pass_takes_no_step_on_it() {
+    let log = vec![started()];
+    let fixture = Fixture::new(log);
+    let started_calls = Arc::new(Mutex::new(Vec::new()));
+    let worker = fixture.worker(
+        Arc::new(UnreadableHost),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&started_calls)),
+    );
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.steps.is_empty(), "{:?}", report.steps);
+    assert!(started_calls.lock().expect("lock").is_empty());
+}
+
 #[test]
 fn a_forge_that_cannot_be_asked_yields_no_action_that_depends_on_it() {
     // The forge fails every call, as one that is down would. A readiness
@@ -526,6 +568,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
             checks: Some(true),
             head: Some(String::from("abc123")),
             number: Some(1),
+            ..Default::default()
         },
     );
     let hub = Hub::new();
@@ -543,6 +586,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: hub.clone(),
@@ -835,6 +879,7 @@ fn a_hand_in_starts_the_engine_reviewer() {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: Hub::new(),
@@ -875,6 +920,7 @@ fn a_pass_without_a_reviewer_passes_the_hand_in_on_its_checks() {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: Hub::new(),
@@ -907,6 +953,7 @@ fn reviewing(fixture: &Fixture, review: shprd_server::Reviewer) -> Worker {
         close_reviewer: None,
         switch_reviewers: None,
         close_worker: None,
+        sweep_asks: None,
         actor: Actor::Engine,
         after_write: None,
         hub: Hub::new(),
@@ -1366,7 +1413,7 @@ fn a_land_another_process_holds_is_not_waited_for_and_records_no_failure() {
     // Another process (a hand-run `shprd tick`) holds the task's land lock. The
     // pass thread must not wait for it: the step reports "retry next pass".
     let mut log = vec![started()];
-    let tip = real_tip();
+    let tip = real_tip_on_branch();
     log.extend(ready_at(2, &tip));
     let fixture = Fixture::new(log);
     let forge = Arc::new(SharedFake::new(vec![]));
@@ -1488,6 +1535,7 @@ fn a_merge_the_forge_made_is_recorded_and_never_repeated() {
             checks: Some(true),
             head: Some(String::from("abc123")),
             number: Some(1),
+            ..Default::default()
         },
     );
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1587,6 +1635,7 @@ fn a_landing_closes_the_landed_tasks_worker_tab_and_no_others() {
             checks: Some(true),
             head: Some(String::from("abc123")),
             number: Some(1),
+            ..Default::default()
         },
     );
     let closed = Arc::new(Mutex::new(Vec::new()));
@@ -2178,7 +2227,7 @@ fn write_findings_for_attempt(fixture: &Fixture, task: &str, attempt: u32, body:
         .write(true)
         .open(&path)
         .expect("open the findings");
-    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(5))
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
         .expect("backdate the findings");
 }
 
@@ -2198,6 +2247,48 @@ fn handed_in_and_reviewed() -> Fixture {
         },
     ));
     Fixture::new(log)
+}
+
+/// NS4: a findings file that predates the review request (left by an earlier
+/// review, or planted by the worker) is not this review's verdict.
+#[test]
+fn a_findings_file_older_than_the_review_request_is_not_its_verdict() {
+    let mut log = vec![started(), added(2, "A")];
+    log.extend(handed_in(3));
+    log.push(ev(
+        5,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("codex"),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    ));
+    let fixture = Fixture::new(log);
+    // The file stands from before the request (the log stamps it with now).
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
+    std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
+    std::fs::write(&path, "[]").expect("plant the findings");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open the findings")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(30))
+        .expect("backdate the findings");
+    let worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report.steps.iter().all(|step| step.action != "verdict"),
+        "a planted pass is not decided: {report:?}"
+    );
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("the task");
+    assert_ne!(task.status, shprd_core::state::TaskStatus::Passed);
 }
 
 #[test]
@@ -2625,11 +2716,14 @@ fn a_review_verdict_that_spends_the_rounds_leaves_one_card() {
 #[test]
 fn an_unreadable_findings_file_is_escalated_once_and_left_to_a_person() {
     let fixture = handed_in_and_reviewed();
-    write_findings(
-        &fixture,
-        "A",
-        "this is not the JSON array the packet asks for",
-    );
+    // Written after the request and left to settle for real: a future or
+    // backdated mtime would read as rewritten after the card, or as older than
+    // the request.
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
+    std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
+    std::fs::write(&path, "this is not the JSON array the packet asks for")
+        .expect("write the findings");
+    std::thread::sleep(shprd_core::review::FINDINGS_SETTLE + Duration::from_millis(300));
     let worker = reviewing(
         &fixture,
         Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
@@ -2677,7 +2771,7 @@ fn the_merge_policy_is_read_from_the_settings_on_every_pass() {
     // the brief prints, and a change to it must apply on the next pass of the
     // running service, not on its next restart.
     let mut log = vec![started()];
-    let tip = real_tip();
+    let tip = real_tip_on_branch();
     log.extend(ready_at(2, &tip));
     let fixture = Fixture::new(log);
     let forge = Arc::new(SharedFake::new(vec![(
@@ -2691,6 +2785,7 @@ fn the_merge_policy_is_read_from_the_settings_on_every_pass() {
             checks_passed: Some(true),
             merged: false,
             head_sha: tip.2.clone(),
+            checks_detail: Default::default(),
         },
     )]));
     // The file layers say `auto`; the settings are the person's newer answer.
@@ -3496,6 +3591,7 @@ fn forge_with(tasks: &[(&str, u64, &str)]) -> Arc<SharedFake> {
                         checks_passed: Some(true),
                         merged: false,
                         head_sha: (*head).to_string(),
+                        checks_detail: Default::default(),
                     },
                 )
             })
@@ -3722,6 +3818,7 @@ fn checks_fixture_on(
             checks_passed: checks,
             merged: false,
             head_sha: tip.2.clone(),
+            checks_detail: Default::default(),
         },
     )]));
     forge.with(|f| {
@@ -4005,6 +4102,7 @@ fn live_pr_facts(open: bool, merged: bool, look: Option<bool>) -> PrFacts {
         checks_passed: Some(true),
         merged,
         head_sha: String::from("abc123"),
+        checks_detail: Default::default(),
     };
     let forge = SharedFake::new(Vec::new());
     forge.with(|f| {
@@ -4027,12 +4125,94 @@ fn live_pr_facts(open: bool, merged: bool, look: Option<bool>) -> PrFacts {
 }
 
 #[test]
+fn a_stalled_gap_restarts_the_idle_clock_and_a_host_error_is_unknown_not_empty() {
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let shared: SharedForge = Arc::new(SharedFake::new(Vec::new()));
+    let answer: Arc<std::sync::Mutex<Option<BTreeSet<String>>>> =
+        Arc::new(std::sync::Mutex::new(Some(BTreeSet::from([
+            "A".to_string()
+        ]))));
+    let reading_answer = Arc::clone(&answer);
+    let facts = shprd_server::LiveFacts::new(shared, Arc::new(|_state| BTreeSet::new()))
+        .with_reading(Arc::new(move |_state| {
+            let idle = reading_answer.lock().expect("lock").clone()?;
+            Some((idle.clone(), idle, BTreeMap::new()))
+        }));
+    let state = fixture.state();
+    let first = facts.reading(&state, 1_000).expect("read");
+    assert_eq!(first.idle.get("A"), Some(&1_000));
+    // A pass later, in step: the clock keeps its first sighting.
+    let second = facts.reading(&state, 16_000).expect("read");
+    assert_eq!(second.idle.get("A"), Some(&1_000));
+    // The host cannot be asked: unknown, never "nothing is live"; the clocks
+    // are left as they were.
+    *answer.lock().expect("lock") = None;
+    assert!(facts.reading(&state, 31_000).is_none());
+    // Passes stalled for minutes: two sightings that far apart prove nothing
+    // about the time between them, so the clock starts over.
+    *answer.lock().expect("lock") = Some(BTreeSet::from(["A".to_string()]));
+    let third = facts.reading(&state, 400_000).expect("read");
+    assert_eq!(third.idle.get("A"), Some(&400_000));
+}
+
+#[test]
 fn an_open_pull_request_keeps_its_number_head_and_checks() {
     let facts = live_pr_facts(true, false, Some(true));
     assert!(facts.open && !facts.merged);
     assert_eq!(facts.number, Some(7));
     assert_eq!(facts.head.as_deref(), Some("abc123"));
     assert_eq!(facts.checks, Some(true));
+}
+
+#[test]
+fn a_pull_request_without_a_checks_verdict_carries_since_when_and_why() {
+    // NS5 / NC5: the facts say how long the checks have had no verdict, which
+    // checks are unfinished, or that none exist; the clock is kept across
+    // passes and cleared once a verdict arrives.
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let pr = Pr {
+        number: 7,
+        url: String::from("https://example.invalid/pull/7"),
+        head: String::from("shprd/r1/A"),
+    };
+    let forge = SharedFake::new(Vec::new());
+    let status = |checks_passed, none_reported, unfinished: &[&str]| PrStatus {
+        approved: false,
+        checks_passed,
+        merged: false,
+        head_sha: String::from("abc123"),
+        checks_detail: shprd_git::forge::ChecksDetail {
+            none_reported,
+            unfinished: unfinished.iter().map(|name| (*name).to_string()).collect(),
+            ..Default::default()
+        },
+    };
+    forge.with(|f| {
+        f.add_open(pr);
+        f.set_status(7, status(None, false, &["ci"]));
+    });
+    let probe = Arc::new(forge);
+    let shared: SharedForge = probe.clone();
+    let facts = shprd_server::LiveFacts::new(shared, Arc::new(|_state| BTreeSet::new()));
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    let first = facts.pr(task, &state).expect("the forge answered");
+    let since = first.checks_since_ms.expect("the clock started");
+    assert_eq!(first.checks_unfinished, ["ci"]);
+    assert!(!first.checks_none_reported);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let second = facts.pr(task, &state).expect("the forge answered");
+    assert_eq!(second.checks_since_ms, Some(since), "kept across passes");
+    probe.with(|f| f.set_status(7, status(None, true, &[])));
+    let none = facts.pr(task, &state).expect("the forge answered");
+    assert!(none.checks_none_reported && none.checks_unfinished.is_empty());
+    probe.with(|f| f.set_status(7, status(Some(true), false, &[])));
+    let done = facts.pr(task, &state).expect("the forge answered");
+    assert_eq!(done.checks_since_ms, None, "a verdict ends the wait");
 }
 
 #[test]
@@ -4125,6 +4305,7 @@ fn a_recorded_open_pull_request_the_forge_closed_gets_a_fresh_one_with_the_appro
                 checks_passed: Some(false),
                 merged: false,
                 head_sha: remote_tip.clone(),
+                checks_detail: Default::default(),
             },
         );
         f.set_newest(PrLook {
@@ -4139,6 +4320,7 @@ fn a_recorded_open_pull_request_the_forge_closed_gets_a_fresh_one_with_the_appro
                 checks_passed: Some(true),
                 merged: false,
                 head_sha: local_tip.clone(),
+                checks_detail: Default::default(),
             },
         );
     });
@@ -4289,4 +4471,51 @@ fn a_commit_of_the_tasks_own_after_the_review_is_not_re_pinned() {
             .any(|event| matches!(event.kind, EventKind::ReviewRepinned { .. })),
         "a new commit of the task's own needs a new review"
     );
+}
+
+/// NS17 and NS3: an ask whose clock runs out leaves the board with no event, so
+/// the pass publishes a change for it, and the pass runs the watchdog's sweep.
+#[test]
+fn a_pass_publishes_when_an_ask_expires_and_runs_the_sweep() {
+    let expires = SystemClock.now_ms() + 1_500;
+    let mut log = vec![started(), added(2, "A")];
+    log.push(ev(
+        3,
+        EventKind::AskRaised {
+            task: String::from("A"),
+            ask: String::from("a1"),
+            ask_kind: shprd_core::ask::AskKind::Permission,
+            text: String::from("Run: cargo test"),
+            options: vec![String::from("Allow"), String::from("Deny")],
+            created_at_ms: 1,
+            expires_at_ms: Some(expires),
+        },
+    ));
+    let fixture = Fixture::new(log);
+    let forge: SharedForge = Arc::new(SharedFake::new(Vec::new()));
+    let state_dir = shprd_server::state_dir(&shprd_server::state_home(&fixture.home, None));
+    let hub = Hub::touching(&state_dir);
+    let swept = Arc::new(Mutex::new(0_u32));
+    let counter = Arc::clone(&swept);
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.hub = hub;
+    worker.sweep_asks = Some(Arc::new(move |_repo: &std::path::Path| {
+        *counter.lock().expect("lock") += 1;
+        Vec::new()
+    }));
+    let stamp = || {
+        shprd_server::changes::Touch::read(&state_dir).map(|held| held.stamp.unwrap_or(held.at_ms))
+    };
+    worker.tick().expect("the first pass");
+    worker.tick().expect("the second pass");
+    let before = stamp();
+    std::thread::sleep(std::time::Duration::from_millis(1_700));
+    worker.tick().expect("the pass after the expiry");
+    assert_ne!(stamp(), before, "an expired ask must publish a change");
+    assert_eq!(*swept.lock().expect("lock"), 3, "the sweep runs every pass");
 }

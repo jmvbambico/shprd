@@ -214,6 +214,103 @@ pub fn dep_start_anyway(state: &RunState, task: &str, dep: &str) -> bool {
         .is_some_and(|answer| answer.text.trim().to_ascii_lowercase().starts_with("start"))
 }
 
+/// What every ask id of a stuck-checks card begins with.
+pub const CHECKS_STUCK_ASK_PREFIX: &str = "checks-stuck-";
+
+/// The choices a stuck-checks card offers.
+pub const CHECKS_STUCK_OPTIONS: [&str; 3] = ["land anyway", "keep waiting", "drop it"];
+
+/// How long a pull request's checks may stay unfinished before a person is
+/// asked (45 minutes, in milliseconds).
+pub const CHECKS_WAIT_MS: u64 = 45 * 60 * 1000;
+
+/// How long a pull request may show no checks at all before a person is asked.
+///
+/// A workflow takes a moment to register after a push, so "no checks yet" is
+/// not a finding at once; five minutes is long enough that a repository with
+/// no CI, or a workflow no path filter matches, is not waited on for ever.
+pub const NO_CHECKS_GRACE_MS: u64 = 5 * 60 * 1000;
+
+/// The id of a stuck-checks card for `task` at `head`, numbered `n` (a person's
+/// `keep waiting` asks for a later card after another wait).
+pub fn checks_stuck_ask(head: &str, n: usize) -> String {
+    let head: String = head.chars().take(12).collect();
+    format!("{CHECKS_STUCK_ASK_PREFIX}{head}-{n}")
+}
+
+/// The words of the card raised when a pull request's checks never settle.
+pub fn checks_stuck_body(task: &str, why: &str) -> String {
+    format!(
+        "{task}: {why}; answer the card: land anyway, keep waiting, or drop it. Neither the forge nor shprd can say when they will settle"
+    )
+}
+
+/// The stuck-checks asks of `task` for `head`, oldest first.
+fn checks_stuck_asks<'a>(
+    state: &'a RunState,
+    task: &str,
+    head: &str,
+) -> Vec<&'a crate::state::AskRecord> {
+    let head: String = head.chars().take(12).collect();
+    let prefix = format!("{CHECKS_STUCK_ASK_PREFIX}{head}-");
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task && ask.id.starts_with(&prefix))
+        .collect()
+}
+
+/// The number the next stuck-checks card for `task` at `head` carries.
+pub fn next_checks_stuck_number(state: &RunState, task: &str, head: &str) -> usize {
+    checks_stuck_asks(state, task, head).len() + 1
+}
+
+/// Whether a stuck-checks card for `task` at `head` is open, unanswered.
+pub fn checks_card_open(state: &RunState, task: &str, head: &str) -> bool {
+    checks_stuck_asks(state, task, head)
+        .iter()
+        .any(|ask| ask.answer.is_none())
+}
+
+/// How many `keep waiting` answers `task` has at `head`: each one restarts the
+/// wait, so the service re-arms its clock when this number grows.
+pub fn checks_kept_waiting(state: &RunState, task: &str, head: &str) -> usize {
+    checks_stuck_asks(state, task, head)
+        .iter()
+        .filter(|ask| {
+            ask.answer
+                .as_ref()
+                .is_some_and(|answer| answer.text.trim().to_ascii_lowercase().starts_with("keep"))
+        })
+        .count()
+}
+
+/// Whether the person answered `land anyway` on a stuck-checks card for
+/// `task`'s reviewed commit: the checks then no longer hold the merge, exactly
+/// as an accepted red check does not.
+///
+/// The card names the commit it was raised for, so an answer about an older
+/// commit releases nothing; a task with no reviewed commit reads any answer.
+pub fn checks_land_anyway(state: &RunState, task: &Task) -> bool {
+    let reviewed = crate::rules::reviewed_head(task);
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task.id)
+        .filter_map(|ask| {
+            let rest = ask.id.strip_prefix(CHECKS_STUCK_ASK_PREFIX)?;
+            let answer = ask.answer.as_ref()?;
+            Some((rest, answer))
+        })
+        .any(|(rest, answer)| {
+            answer.text.trim().to_ascii_lowercase().starts_with("land")
+                && reviewed.is_none_or(|head| {
+                    let named = rest.split('-').next().unwrap_or(rest);
+                    !named.is_empty() && head.starts_with(named)
+                })
+        })
+}
+
 /// The choice that spends one more review round.
 pub const RETRY_CHOICE: &str = ROUNDS_SPENT_OPTIONS[0];
 
@@ -507,6 +604,21 @@ pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<Eve
     // A dropped dependency's card: `drop it` drops the dependent, and
     // `start anyway` is read by the spawn rule from the answer itself.
     if ask.starts_with(DEP_DROPPED_ASK_PREFIX) {
+        return answer
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("drop")
+            .then(|| EventKind::TaskDropped {
+                task: task.id.clone(),
+                reason: format!(
+                    "the person answered `{}` on the card `{ask}`",
+                    answer.trim()
+                ),
+            });
+    }
+    // A stuck-checks card: `drop it` drops the task; `land anyway` and
+    // `keep waiting` are read by the planner and the land step from the answer.
+    if ask.starts_with(CHECKS_STUCK_ASK_PREFIX) {
         return answer
             .trim()
             .to_ascii_lowercase()
@@ -996,6 +1108,7 @@ mod tests {
             note: None,
             head: None,
             seq: 7,
+            at_ms: 0,
         });
         let mut reviewed = task(vec![attempt]);
         reviewed.status = TaskStatus::Reported;

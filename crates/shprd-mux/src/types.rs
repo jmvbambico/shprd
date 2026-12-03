@@ -450,9 +450,33 @@ pub enum MuxError {
         /// The host's own diagnosis, verbatim.
         detail: String,
     },
+    /// The host did not answer in time (or stopped answering mid-call). The
+    /// request may still be running in the host, so a caller must check what
+    /// exists before it retries a verb that creates something.
+    #[error("{context}: {detail}")]
+    Timeout {
+        /// What shprd was trying to do, e.g. `"herdr-core `terminal.run`"`.
+        context: String,
+        /// How the host failed to answer, verbatim.
+        detail: String,
+    },
 }
 
 impl MuxError {
+    /// Build a [`MuxError::Timeout`] from a context and what the host said.
+    pub fn timeout(context: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::Timeout {
+            context: context.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// True when the host did not answer in time, so the call may have taken
+    /// effect all the same (an agent launch may have started the agent).
+    pub fn may_have_taken_effect(&self) -> bool {
+        matches!(self, Self::Timeout { .. })
+    }
+
     /// Build a [`MuxError::NotFound`] for a kind of object and its id.
     pub fn not_found(what: &'static str, id: impl fmt::Display) -> Self {
         Self::NotFound {

@@ -626,6 +626,7 @@ mod tests {
                 checks_passed: *self.checks.lock().unwrap(),
                 merged: false,
                 head_sha: self.head.lock().unwrap().clone(),
+                checks_detail: Default::default(),
             })
         }
         fn merge(&self, number: u64, _: &str) -> Result<(), ForgeError> {
