@@ -396,6 +396,21 @@ pub fn plan(
                 spent,
             });
         }
+        // An archived branch is archived again before it goes: a commit made on
+        // it after the first archive (the way to rescue a kept worktree's work)
+        // would otherwise be deleted with it. Re-archiving the same tip is a
+        // no-op; a newer tip moves the ref forward or takes a free one.
+        for branch in &due.archived_branches {
+            let Some(ref_name) = task_archive_ref(layout, &run.run_id, record, &task, branch)
+            else {
+                continue;
+            };
+            actions.push(Action::ArchiveRef {
+                task: task.clone(),
+                branch: branch.clone(),
+                ref_name,
+            });
+        }
         for branch in due.branches.into_iter().chain(due.archived_branches) {
             actions.push(Action::DeleteBranch {
                 task: task.clone(),
@@ -545,6 +560,21 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
             // The ref the plan named is the one written, so the archive and the
             // event it records can never disagree. A failed archive skips the
             // deletion that follows it.
+            Action::ArchiveRef {
+                branch, ref_name, ..
+            } if {
+                let git = Git::new(repo);
+                !git.branch_exists(branch).unwrap_or(true)
+                    && git
+                        .run(&["rev-parse", "--verify", "-q", ref_name.as_str()])
+                        .is_ok()
+            } =>
+            {
+                // The branch is gone but its archive ref is there (an archived
+                // branch deleted by hand): nothing left to archive, and the
+                // deletion that follows records it as gone.
+                Ok(Vec::new())
+            }
             Action::ArchiveRef {
                 task,
                 branch,

@@ -1512,8 +1512,11 @@ fn check_resource(
             }
             Some(ResourceStatus::Removed) | None => Ok(()),
         },
+        // Archiving a branch again is a no-op: the janitor re-archives a kept
+        // branch before deleting it, so a commit made after the first archive
+        // is not lost with the branch.
         ResourceAction::Archived => match found {
-            Some(ResourceStatus::Live) => Ok(()),
+            Some(ResourceStatus::Live | ResourceStatus::Archived) => Ok(()),
             Some(found) => Err(RuleError::WrongResourceStatus {
                 kind,
                 name: name.to_string(),
@@ -4675,7 +4678,30 @@ mod tests {
             ResourceKind::Branch,
             "shprd/r1/a",
         );
-        let log = [head, vec![archived, again]].concat();
+        // Archiving again is a no-op (the janitor re-archives before deleting);
+        // a removed branch still cannot be archived.
+        let log = [head.clone(), vec![archived.clone(), again]].concat();
+        let state = folded(&log);
+        assert_eq!(
+            state
+                .resources
+                .get(&(ResourceKind::Branch, "shprd/r1/a".to_string()))
+                .map(|record| record.status),
+            Some(ResourceStatus::Archived)
+        );
+        let removed = res(
+            5,
+            ResourceAction::Removed,
+            ResourceKind::Branch,
+            "shprd/r1/a",
+        );
+        let late = res(
+            6,
+            ResourceAction::Archived,
+            ResourceKind::Branch,
+            "shprd/r1/a",
+        );
+        let log = [head, vec![archived, removed, late]].concat();
         assert!(matches!(
             refused(&log),
             RuleError::WrongResourceStatus { .. }
