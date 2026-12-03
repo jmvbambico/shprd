@@ -265,7 +265,20 @@ pub fn output_timeout(command: &mut Command, timeout: Duration) -> io::Result<Ou
         command.process_group(0);
     }
     let mut child = child(command)?;
-    collect(&mut child, Instant::now() + timeout, false)
+    collect(&mut child, Instant::now() + timeout, false).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            // The length the child was given is what a log reader needs.
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out after {}s waiting for the child's output",
+                    timeout.as_secs_f64()
+                ),
+            )
+        } else {
+            error
+        }
+    })
 }
 
 /// Waits for a spawned `child` (piped stdout and stderr, leading its own
@@ -434,6 +447,7 @@ mod tests {
         let error = output_timeout(&mut command, Duration::from_millis(200))
             .expect_err("a sleep that outlives the deadline must time out");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(error.to_string().contains("0.2s"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 

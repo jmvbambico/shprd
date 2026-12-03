@@ -3139,7 +3139,7 @@ project_dirs = []
 
     /// Every `Escalated` event in the run log, as (task, body, default action).
     fn escalations(ctx: &Ctx) -> Vec<(Option<String>, String, String)> {
-        let (_, events) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let (_, events) = ctx.load_owned().unwrap_or_else(|err| panic!("{err}"));
         events
             .iter()
             .cloned()

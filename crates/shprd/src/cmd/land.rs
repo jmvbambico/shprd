@@ -65,7 +65,7 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
         return land_task(ctx, args, home, task);
     }
     let config = load_config(ctx, home)?;
-    let (state, events) = ctx.load()?;
+    let (state, events) = ctx.load_owned()?;
     let run = state.run.as_ref().ok_or_else(|| {
         CliError::Invalid(anyhow!(
             "no run yet: start one with `shprd run start` before landing"
@@ -140,7 +140,7 @@ fn land_task(
         shprd_git::integrate::lock_land_in(&layout, &repo_name, task_id)
             .map_err(|err| CliError::other(anyhow!(err).context("taking the land lock")))?
     };
-    let (state, events) = ctx.load()?;
+    let (state, events) = ctx.load_owned()?;
     let run = state.run.as_ref().ok_or_else(|| {
         CliError::Invalid(anyhow!(
             "no run yet: start one with `shprd run start` before landing"

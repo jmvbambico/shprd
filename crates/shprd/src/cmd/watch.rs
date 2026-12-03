@@ -488,7 +488,7 @@ impl Watcher {
         env: &SpawnEnv<'_>,
         now_ms: u64,
     ) -> Result<Vec<String>, CliError> {
-        let (state, events) = env.ctx.load()?;
+        let (state, events) = env.ctx.load_owned()?;
         let mut lines = Vec::new();
         // One part going wrong is a line, never the end of the pass: every task
         // after it is still watched.
@@ -845,7 +845,7 @@ impl Watcher {
         now_ms: u64,
         lines: &mut Vec<String>,
     ) -> Result<(), CliError> {
-        let (state, events) = env.ctx.load()?;
+        let (state, events) = env.ctx.load_owned()?;
         let merge = env.settings.resolve(None).tasks().merge;
         let wanted = notices(&events, state.notified_up_to_seq, merge);
         if wanted.is_empty() {
@@ -2407,7 +2407,10 @@ project_dirs = []
 
     /// The events the run log holds now.
     fn events(ctx: &Ctx) -> Vec<Event> {
-        ctx.load().unwrap_or_else(|err| panic!("{err}")).1.to_vec()
+        ctx.load_owned()
+            .unwrap_or_else(|err| panic!("{err}"))
+            .1
+            .to_vec()
     }
 
     /// True when `fresh` holds an event matching `wanted`.

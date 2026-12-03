@@ -1614,6 +1614,57 @@ fn a_task_that_already_landed_is_never_landed_again() {
     );
 }
 
+/// A facts source that records every task the forge is asked about.
+#[derive(Default)]
+struct CountingFacts {
+    asked: Mutex<Vec<String>>,
+}
+
+impl FactsSource for CountingFacts {
+    fn pr(&self, task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        self.asked.lock().expect("lock").push(task.id.clone());
+        None
+    }
+
+    fn live(&self, _state: &RunState) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+}
+
+#[test]
+fn a_pass_never_asks_the_forge_about_an_integrated_task() {
+    // NC6: a landed task has no pull request question left, so the pass's
+    // forge reading skips it (it cost a `gh pr list` every pass for ever).
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let next = log.len() as u64 + 10;
+    log.push(ev(
+        next,
+        EventKind::TaskLanded {
+            task: String::from("A"),
+            base: String::from("main"),
+            head: String::from("abc123"),
+            number: Some(1),
+            outcome: shprd_core::event::LandOutcome::Merged,
+        },
+    ));
+    let fixture = Fixture::new(log);
+    assert_eq!(
+        fixture.state().tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Integrated)
+    );
+    let facts = Arc::new(CountingFacts::default());
+    let worker = fixture.worker(
+        facts.clone(),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.tick().expect("the pass ran");
+    let asked = facts.asked.lock().expect("lock").clone();
+    assert!(!asked.contains(&String::from("A")), "{asked:?}");
+}
+
 #[test]
 fn a_landing_closes_the_landed_tasks_worker_tab_and_no_others() {
     // A landed task's worker tab stayed open with its agent done (the M9 gate's
