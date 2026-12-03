@@ -99,38 +99,52 @@ impl HerdrMux {
 
     /// One request and its reply on the kept connection, connecting first when
     /// there is none. Any failure drops the connection.
+    ///
+    /// The link's lock is held only to take the connection out and to put it
+    /// back, never across the I/O: a silent host makes the one call that is
+    /// waiting on it wait one timeout, and every other call still finds the
+    /// lock free (a caller that finds the connection in use makes its own).
     fn socket_call(&self, request: &Request) -> Option<Value> {
         let path = self.socket_path().ok()?;
-        let mut held = self.link.lock().unwrap_or_else(|e| e.into_inner());
-        if held
-            .retry_at
-            .is_some_and(|at| std::time::Instant::now() < at)
-        {
-            return None;
-        }
-        if held.stream.is_none() {
-            let connected = UnixStream::connect(path).ok().and_then(|stream| {
-                stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
-                stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
-                Some(BufReader::new(stream))
-            });
-            let Some(stream) = connected else {
-                held.retry_at = Some(std::time::Instant::now() + BACKOFF);
+        let (taken, id) = {
+            let mut held = self.link.lock().unwrap_or_else(|e| e.into_inner());
+            if held
+                .retry_at
+                .is_some_and(|at| std::time::Instant::now() < at)
+            {
                 return None;
-            };
-            held.stream = Some(stream);
-        }
-        let id = format!("shprd:{}", held.next.fetch_add(1, Ordering::Relaxed));
+            }
+            let id = format!("shprd:{}", held.next.fetch_add(1, Ordering::Relaxed));
+            (held.stream.take(), id)
+        };
+        let mut stream = match taken {
+            Some(stream) => stream,
+            None => {
+                let connected = UnixStream::connect(path).ok().and_then(|stream| {
+                    stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+                    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+                    Some(BufReader::new(stream))
+                });
+                let Some(stream) = connected else {
+                    self.link_failed();
+                    return None;
+                };
+                stream
+            }
+        };
         let line = format!(
             "{}\n",
             json!({"id": id, "method": request.method, "params": request.params})
         );
         let outcome = (|| {
-            let reader = held.stream.as_mut()?;
-            reader.get_mut().write_all(line.as_bytes()).ok()?;
+            stream.get_mut().write_all(line.as_bytes()).ok()?;
             for _ in 0..=MAX_SKIPPED {
                 let mut reply = String::new();
-                let read = reader.by_ref().take(MAX_REPLY).read_line(&mut reply).ok()?;
+                let read = stream
+                    .by_ref()
+                    .take(MAX_REPLY)
+                    .read_line(&mut reply)
+                    .ok()?;
                 if read == 0 || !reply.ends_with('\n') {
                     return None;
                 }
@@ -141,11 +155,26 @@ impl HerdrMux {
             }
             None
         })();
-        if outcome.is_none() {
-            held.stream = None;
-            held.retry_at = Some(std::time::Instant::now() + BACKOFF);
+        match outcome {
+            Some(value) => {
+                let mut held = self.link.lock().unwrap_or_else(|e| e.into_inner());
+                if held.stream.is_none() {
+                    held.stream = Some(stream);
+                }
+                Some(value)
+            }
+            None => {
+                self.link_failed();
+                None
+            }
         }
-        outcome
+    }
+
+    /// Drop the kept connection and leave the socket alone for a while.
+    fn link_failed(&self) {
+        let mut held = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        held.stream = None;
+        held.retry_at = Some(std::time::Instant::now() + BACKOFF);
     }
 }
 
@@ -282,6 +311,38 @@ mod tests {
         assert!(mux.state_of(&pane).is_err());
         assert_eq!(connections.load(Ordering::SeqCst), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// A silent host holds one call for one timeout, not the link: while that
+    /// call waits, the lock is free and another call is not queued behind it.
+    #[test]
+    fn a_silent_host_does_not_hold_the_link_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Accepts and never answers; keeps the streams open.
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for stream in listener.incoming().flatten() {
+                kept.push(stream);
+            }
+        });
+        let mux = Arc::new(mux(&path));
+        let waiting = {
+            let mux = mux.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let _ = mux.state_of(&shprd_mux::PaneId::new("w1:p1"));
+                started.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        // Before the fix the lock was held for the whole wait and this failed.
+        let started = std::time::Instant::now();
+        assert!(mux.link.try_lock().is_ok(), "link lock held across the wait");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let held_for = waiting.join().unwrap();
+        assert!(held_for < Duration::from_secs(4), "{held_for:?}");
     }
 
     #[test]
