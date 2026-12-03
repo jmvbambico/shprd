@@ -98,6 +98,24 @@ impl Link {
     }
 }
 
+/// Whether `ask` still waits for an answer at `now_ms`.
+///
+/// The service drops an expired ask at read time but writes no event when one
+/// expires, so a screen that only refetches on a notice would keep the card;
+/// every place that draws or answers an ask asks this first.
+pub fn ask_is_open(ask: &AskDto, now_ms: u64) -> bool {
+    ask.expires_at_ms.is_none_or(|until| until > now_ms)
+}
+
+/// Milliseconds since the epoch, by the wall clock.
+pub fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// What the fake is asked to do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {

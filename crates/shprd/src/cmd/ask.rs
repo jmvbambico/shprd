@@ -320,6 +320,9 @@ pub fn raise(args: &AskRaiseArgs, ctx: &Ctx) -> Result<(), CliError> {
         timeout_secs,
     )?;
     let queue = AskQueue::for_repo(&ctx.root);
+    // The sweep closes the card when this process is gone: a CLI's shell-tool
+    // limit kills a long `ask raise`, and nobody would read the answer after.
+    let _ = queue.set_owner(&task, &id, std::process::id());
     let Some(answer) = wait_for_answer(&queue, &task, &id, timeout_secs) else {
         return Err(CliError::other(anyhow!(
             "no answer within {timeout_secs}s: card {id:?} is still open, so raise it again if the \

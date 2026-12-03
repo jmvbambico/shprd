@@ -226,6 +226,32 @@ pub(crate) fn worker_with_hub(
                 .map_err(|err| err.to_string())
         }) as shprd_server::WorkerCloser
     });
+    // The watchdog's sweep, run by the pass: the service has no `shprd watch`
+    // beside it, so a card whose prompt is gone and a reviewer that ended with no
+    // verdict are looked for here. The watcher keeps its memory (which bad file
+    // it already escalated, which reviewer it already asked) across passes.
+    let sweep_home = home.to_path_buf();
+    let sweep_host = std::sync::Arc::clone(&host);
+    let sweeper = std::sync::Mutex::new(crate::cmd::watch::Watcher::new(
+        shprd_watch::machine::Policy::default(),
+    ));
+    let sweep_asks: Option<shprd_server::AskSweeper> = (!record_only()).then(|| {
+        std::sync::Arc::new(move |repo: &Path| {
+            let ctx = Ctx::new(repo.to_path_buf(), Actor::Engine, false, true);
+            let env = match crate::cmd::spawn::build_env(&ctx, Some(&sweep_home)) {
+                Ok(env) => env,
+                Err(err) => return vec![format!("the sweep has no run to look at: {err}")],
+            };
+            let Ok(mut watcher) = sweeper.lock() else {
+                return Vec::new();
+            };
+            watcher.sweep(
+                &*sweep_host,
+                &env,
+                shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+            )
+        }) as shprd_server::AskSweeper
+    });
     // The fallback ladder's host: transcript facts, sign-in probes, and the two
     // effects it may have. A record-only pass has no tabs and no CLIs to probe,
     // so it is not wired there.
@@ -273,6 +299,7 @@ pub(crate) fn worker_with_hub(
         close_reviewer,
         switch_reviewers,
         close_worker,
+        sweep_asks,
         actor,
         after_write: None,
         hub,
