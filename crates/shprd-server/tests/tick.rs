@@ -4655,10 +4655,14 @@ fn taken_as_is_then_redone(extra: bool) -> (Fixture, String, String) {
     let _ = std::process::Command::new("git")
         .args(["merge", "--no-edit", "main"])
         .current_dir(&tree)
+        .env("GIT_AUTHOR_NAME", "shprd tests")
+        .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
+        .env("GIT_COMMITTER_NAME", "shprd tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
         .output();
     std::fs::write(tree.join("shared.txt"), "mine and theirs\n").expect("resolve");
     git_in(&tree, &["add", "."]);
-    git_in(&tree, &["commit", "--no-edit"]);
+    git_in(&tree, &["commit", "-m", "Merge main, resolve the clash"]);
     if extra {
         std::fs::write(tree.join("own.txt"), "own work, reworked\n").expect("extra");
         git_in(&tree, &["commit", "-am", "also reworked"]);
