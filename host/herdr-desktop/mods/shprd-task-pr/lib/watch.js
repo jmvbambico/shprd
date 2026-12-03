@@ -161,6 +161,11 @@ export function followDir(owner, dir, onChange, io = {}) {
     onWatch: (pending) => {
       token.pending = pending;
     },
+  }).finally(() => {
+    // A watch that rejected ended the loop: the owner is no longer following, so
+    // the next call starts one again instead of answering "already followed" for
+    // good (ND24).
+    if (owner.__follow === token) owner.__follow = null;
   });
   return io.spawn ? io.spawn(() => loop) : loop;
 }
