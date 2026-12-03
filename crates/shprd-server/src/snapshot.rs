@@ -516,7 +516,10 @@ pub(crate) fn apply_needs_you(snapshot: &mut SnapshotDto) {
         if need.task.is_some() || !need.for_you || need.kind == CardKindDto::Notice {
             continue;
         }
-        if quoted(&need.body).iter().any(|part| open.contains(part.as_str())) {
+        if quoted(&need.body)
+            .iter()
+            .any(|part| open.contains(part.as_str()))
+        {
             continue;
         }
         let key = if need.key.is_empty() {
@@ -1277,8 +1280,8 @@ mod tests {
     fn needs_you_is_one_list_with_its_count() {
         use crate::dto::{CardKindDto, NeedDto, NeedsYouKindDto};
         let mut snap = snapshot(&run_with_a_task(), NOW);
-        let need = |seq: u64, key: &str, for_you: bool, kind: CardKindDto, task: Option<&str>| {
-            NeedDto {
+        let need =
+            |seq: u64, key: &str, for_you: bool, kind: CardKindDto, task: Option<&str>| NeedDto {
                 task: task.map(str::to_string),
                 body: format!("run-wide {seq}"),
                 default_action: String::new(),
@@ -1287,8 +1290,7 @@ mod tests {
                 actions: vec![],
                 key: key.to_string(),
                 for_you,
-            }
-        };
+            };
         snap.needs = vec![
             need(1, "k", true, CardKindDto::Decision, None),
             // The same key: one row.
