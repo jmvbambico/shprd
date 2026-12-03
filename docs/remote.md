@@ -68,8 +68,16 @@ agent. The user key (`~/.config/shprd/user.key`, `0600`), the bearer token, the
 login password file, the session file and the event log are all files of your
 own user, and an agent running as you can read or write them. The key makes
 sure an agent that only knows the token, or only follows its prompt, cannot
-land a task by mistake; it does not stop an agent that goes looking for the key,
-sets a password itself, or edits settings such as `tasks.merge`.
+land a task by mistake; it does not stop an agent that goes looking for the key
+or sets a password itself.
+
+The merge mode (`tasks.merge`, also written `land.merge`) and a role's
+permission mode (`roles.<id>.perm`) are inside the same guard, by every route:
+`PUT /api/settings` over the token needs the user key (the key is normalised
+first, so an alias, padding or case does not go round it), and `shprd settings
+set` or `unset` of those keys refuses an agent (`SHPRD_ACTOR`) and needs the
+key too (`--user-key` or `SHPRD_USER_KEY`). Editing the settings file by hand
+is a file of your own user, like the key, and is not stopped.
 
 If you need Accept to hold against a prompt-injected or malicious agent, run
 agents where they cannot read `~/.config/shprd`, `~/.shprd` and

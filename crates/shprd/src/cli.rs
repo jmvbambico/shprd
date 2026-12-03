@@ -696,6 +696,11 @@ pub struct SettingsSetArgs {
     /// Refused: a task's own settings come from its attempts in the run log.
     #[arg(long, value_name = "TASK")]
     pub task: Option<String>,
+    /// The accept key, for the keys only the person may write (`tasks.merge`,
+    /// a role's `perm`): the contents of `~/.config/shprd/user.key`
+    /// (or set `SHPRD_USER_KEY`).
+    #[arg(long = "user-key", value_name = "KEY")]
+    pub user_key: Option<String>,
 }
 
 /// Arguments for `settings unset`.
@@ -710,6 +715,11 @@ pub struct SettingsUnsetArgs {
     /// Refused: a task's own settings come from its attempts in the run log.
     #[arg(long, value_name = "TASK")]
     pub task: Option<String>,
+    /// The accept key, for the keys only the person may write (`tasks.merge`,
+    /// a role's `perm`): the contents of `~/.config/shprd/user.key`
+    /// (or set `SHPRD_USER_KEY`).
+    #[arg(long = "user-key", value_name = "KEY")]
+    pub user_key: Option<String>,
 }
 
 /// Prompts verbs.

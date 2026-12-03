@@ -155,8 +155,9 @@ pub(crate) fn needs_person(body: &Bytes) -> bool {
     let Ok(request) = serde_json::from_slice::<SettingsPutDto>(body) else {
         return false;
     };
-    let key = request.key.as_str();
-    key == "tasks.merge" || (key.starts_with("roles.") && key.ends_with(".perm"))
+    // Read from the parsed key, so an alias (`land.merge`), padding or a
+    // role id's case cannot go round the check on the raw text.
+    Key::parse(&request.key).is_ok_and(|key| key.needs_person())
 }
 
 pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, ApiReject> {

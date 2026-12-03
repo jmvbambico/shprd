@@ -188,3 +188,15 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   behind user presence (Touch ID or password), or agents under a separate uid
   or a sandbox profile that denies `~/.config/shprd`. See
   [remote.md](remote.md#what-accept-guards-against).
+
+## 2026-12-04
+
+- **The merge mode is inside the Accept guard, by every route (audit MS2).**
+  The person decided, after audit round 2, that `tasks.merge` (ask, checks,
+  auto) and its alias `land.merge` need the person like Accept does. The check
+  on `PUT /api/settings` now reads the parsed key, so an alias, padding or case
+  no longer goes round it, and `shprd settings set` / `unset` of the merge mode
+  or a role's permission mode refuses an agent actor and needs the user key.
+  Same threat model as 2026-12-03: it stops the token or a prompt, not an agent
+  that reads the key file or writes the settings file itself. See
+  [remote.md](remote.md#what-accept-guards-against).

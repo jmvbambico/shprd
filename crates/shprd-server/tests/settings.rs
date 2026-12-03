@@ -122,8 +122,7 @@ impl Fixture {
         // Only the writes the person alone may make carry the key, so only they
         // pay for the password's hash.
         let name = body["key"].as_str().unwrap_or_default();
-        let needs =
-            name == "tasks.merge" || (name.starts_with("roles.") && name.ends_with(".perm"));
+        let needs = shprd_core::settings::Key::parse(name).is_ok_and(|key| key.needs_person());
         if with_key && needs && !key_file.exists() {
             let (status, reply) = self
                 .send(
@@ -739,6 +738,34 @@ async fn the_merge_mode_and_a_role_permission_need_the_user_key() {
         .put(json!({"key": "tasks.merge", "value": "auto"}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+/// MS2: the check reads the parsed key, so the old name `land.merge`, padding
+/// around the key and a role id in another case go round nothing.
+#[tokio::test]
+async fn an_alias_or_padded_merge_key_needs_the_user_key_too() {
+    let fixture = Fixture::new();
+    for key in [
+        "land.merge",
+        " tasks.merge",
+        "tasks.merge  ",
+        "\tland.merge\n",
+        "roles.Worker.perm ",
+    ] {
+        let (status, reply) = fixture
+            .put_as(json!({"key": key, "value": "auto"}), false)
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "`{key}` with no key: {reply}"
+        );
+    }
+    assert!(!fixture.settings_file().exists(), "nothing was written");
+    let (status, reply) = fixture
+        .put(json!({"key": "land.merge", "value": "auto"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "the alias with the key: {reply}");
 }
 
 /// ND16: a password file that cannot be read is refused in words that name it,

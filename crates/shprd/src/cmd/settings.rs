@@ -37,6 +37,7 @@ use shprd_core::settings::{self, Key, Layer, Loaded, Resolved, RoleField, Scope,
 use crate::cli::{
     SettingsCommand, SettingsGetArgs, SettingsSetArgs, SettingsShowArgs, SettingsUnsetArgs,
 };
+use crate::cmd::confirm;
 use crate::ctx::{CliError, Ctx, resolve_home};
 
 /// How long one model listing may take while a read is answered.
@@ -63,10 +64,17 @@ pub fn run(
     match command {
         SettingsCommand::Show(args) => show(&loaded, root, args, json, &checker),
         SettingsCommand::Get(args) => get(&loaded, root, args, json, &checker),
-        SettingsCommand::Set(args) => set(&loaded, &home, args, json, &checker),
+        SettingsCommand::Set(args) => set(
+            &loaded,
+            &home,
+            args,
+            json,
+            &checker,
+            &confirm::named_actor(),
+        ),
         // Unsetting is the way out of a file that will not check, so it is
         // never held back by a check.
-        SettingsCommand::Unset(args) => unset(&loaded, &home, args, json),
+        SettingsCommand::Unset(args) => unset(&loaded, &home, args, json, &confirm::named_actor()),
     }
 }
 
@@ -218,9 +226,11 @@ fn set(
     args: &SettingsSetArgs,
     json: bool,
     checker: &Checker,
+    actor: &str,
 ) -> Result<(), CliError> {
     refuse_a_task_write(args.task.as_deref())?;
     let key = Key::parse(&args.key).map_err(invalid)?;
+    require_person_for(&key, actor, home, args.user_key.as_deref())?;
     let value = key.value_from_text(&args.value).map_err(invalid)?;
     let scope = scope(loaded, args.for_repo)?;
     // A role is only stored once the harness table has been asked: storing an
@@ -272,9 +282,11 @@ fn unset(
     home: &Path,
     args: &SettingsUnsetArgs,
     json: bool,
+    actor: &str,
 ) -> Result<(), CliError> {
     refuse_a_task_write(args.task.as_deref())?;
     let key = Key::parse(&args.key).map_err(invalid)?;
+    require_person_for(&key, actor, home, args.user_key.as_deref())?;
     let scope = scope(loaded, args.for_repo)?;
     let written = loaded
         .write(home, &scope, &key, None, None)
@@ -292,6 +304,37 @@ fn unset(
     println!("{}", written.outcome.message(&key));
     println!("{}", line(&row));
     Ok(())
+}
+
+/// Refuse a write to a key only the person may make (the merge mode, a role's
+/// permission mode) unless the person is acting: not an agent (`SHPRD_ACTOR`),
+/// and with the accept key, as Accept needs. The key is read from the person's
+/// home, so a bare token or a prompt alone cannot change what lands unwatched.
+fn require_person_for(
+    key: &Key,
+    actor: &str,
+    home: &Path,
+    given: Option<&str>,
+) -> Result<(), CliError> {
+    if !key.needs_person() {
+        return Ok(());
+    }
+    let name = key.name();
+    confirm::require_human(
+        actor,
+        &format!("writes `{name}`"),
+        "ask the person to run it in their own terminal with their accept key",
+    )?;
+    let user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home));
+    let env = std::env::var("SHPRD_USER_KEY").ok();
+    match given.or(env.as_deref()) {
+        Some(given) if user_key.matches(given) => Ok(()),
+        _ => Err(invalid(anyhow!(
+            "`{name}` decides what runs or lands with no one watching, so only the person may \
+             write it: pass their accept key (`--user-key` or SHPRD_USER_KEY; it is in \
+             `~/.config/shprd/user.key`). Nothing was written"
+        ))),
+    }
 }
 
 /// Refuse a write aimed at a task, and say where a task's settings come from.
@@ -437,6 +480,7 @@ mod tests {
             value: value.to_owned(),
             for_repo: false,
             task: None,
+            user_key: None,
         };
         set(
             &loaded,
@@ -444,21 +488,73 @@ mod tests {
             &args("roles.reviewer.agent", "pi"),
             false,
             &checker,
+            "",
         )
         .expect("the program alone is fine");
         let loaded = load(home.path(), None).expect("reloads");
-        let err = set(
-            &loaded,
-            home.path(),
-            &args("roles.reviewer.perm", "read-only"),
-            false,
-            &checker,
-        )
-        .expect_err("refused");
+        let person = shprd_remote::UserKey::new(shprd_remote::user_key_file(home.path()));
+        person.ensure().expect("key");
+        let mut perm = args("roles.reviewer.perm", "read-only");
+        perm.user_key = person.read();
+        let err = set(&loaded, home.path(), &perm, false, &checker, "").expect_err("refused");
         let text = err.to_string();
         assert!(
             text.contains("would be refused") && text.contains("cannot run in `read-only`"),
             "{text}"
         );
+    }
+
+    fn merge_args(key: &str, user_key: Option<&str>) -> SettingsSetArgs {
+        SettingsSetArgs {
+            key: key.to_owned(),
+            value: "auto".to_owned(),
+            for_repo: false,
+            task: None,
+            user_key: user_key.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_merge_mode_needs_the_person_and_their_key() {
+        let home = tempfile::tempdir().expect("home");
+        let remote_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home.path()));
+        remote_key.ensure().expect("key");
+        let secret = remote_key.read().expect("read");
+        let checker = Checker::with(
+            shprd_agents::roles::Table::load(&crate::ctx::resolve_data_dir()).expect("table"),
+        );
+        let go = |key: &str, given: Option<&str>, actor: &str| {
+            let loaded = load(home.path(), None).expect("loads");
+            set(
+                &loaded,
+                home.path(),
+                &merge_args(key, given),
+                true,
+                &checker,
+                actor,
+            )
+        };
+        for key in [
+            "tasks.merge",
+            "land.merge",
+            " tasks.merge ",
+            "roles.worker.perm",
+        ] {
+            let err = go(key, None, "").expect_err("no key is refused");
+            assert!(err.to_string().contains("accept key"), "{key}: {err}");
+            assert!(go(key, Some("wrong"), "").is_err(), "{key}: wrong key");
+            let err = go(key, Some(&secret), "worker").expect_err("an agent is refused");
+            assert!(err.to_string().contains("only a human"), "{key}: {err}");
+        }
+        assert!(!home.path().join("settings.toml").exists());
+        go("land.merge", Some(&secret), "").expect("the person with the key");
+        let loaded = load(home.path(), None).expect("reloads");
+        let unset_args = SettingsUnsetArgs {
+            key: "tasks.merge".into(),
+            for_repo: false,
+            task: None,
+            user_key: None,
+        };
+        assert!(unset(&loaded, home.path(), &unset_args, true, "").is_err());
     }
 }
