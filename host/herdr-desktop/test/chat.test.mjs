@@ -1239,4 +1239,17 @@ test("D9: a tab named T37 is a task's, not the coordinator's", async () => {
   assert.equal(looksLikeTask("SHP-12"), true);
   assert.equal(looksLikeTask("Terminal"), false);
   assert.equal(looksLikeTask("api"), false);
+  // Ordinary tab names that end in digits are not ids.
+  for (const name of ["Terminal2", "main3", "claude2", "zsh1"]) assert.equal(looksLikeTask(name), false, name);
+});
+
+test("D9: a lone props-less chat pane's own tab is used, not the shown one", () => {
+  herdr.setSpaces([{ id: "sp", active: true, tabs: [{ id: "tabA", name: "Terminal", active: true }, { id: "tabB", name: "T37" }] }]);
+  herdr.setPanes([{ pane: "c1", mod: "shprd-chat", tab: "tabB" }]);
+  const view = new Chat();
+  assert.equal(view.ownTab()?.id, "tabB");
+  herdr.setPanes([{ pane: "c1", mod: "shprd-chat", tab: "tabB" }, { pane: "c2", mod: "shprd-chat", tab: "tabA" }]);
+  assert.equal(view.ownTab()?.id, "tabA", "two such panes: the shown tab stands in");
+  herdr.setPanes([]);
+  herdr.setSpaces([]);
 });

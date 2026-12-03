@@ -30,7 +30,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, spaces, terminals, theme } from "herdr";
+import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, panes, props, setShared, shared, spaces, terminals, theme } from "herdr";
 
 import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
@@ -344,8 +344,7 @@ export default class Chat extends View {
    */
   lostTab() {
     if (this.thread || this.fixed) return false;
-    const active = (spaces() ?? []).find((space) => space?.active);
-    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    const tab = this.ownTab();
     if (!tab || /(^|\/)shprd-coordinator(-|$)/.test(String(tab.id))) return false;
     return looksLikeTask(tab.name) && !this.namedTask();
   }
@@ -354,10 +353,25 @@ export default class Chat extends View {
   namedTask() {
     if (this.thread) return null;
     if (this.fixed && this.fixed !== COORDINATOR) return this.fixed;
-    const active = (spaces() ?? []).find((space) => space?.active);
-    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    const tab = this.ownTab();
     const named = tab ? taskOfTab(tab.id, spaces(), terminals()) : null;
     return named ?? null;
+  }
+
+  /**
+   * The tab this chat pane sits in. `panes()` lists each pane with its `tab`, but the app gives a
+   * mod no way to ask which pane it is, so a props-less chat pane is found only when it is the one
+   * such pane open; otherwise the shown tab stands in for it (D9).
+   */
+  ownTab() {
+    const mine = (panes() ?? []).filter((pane) => pane?.mod === "shprd-chat" && !pane?.props?.space && !pane?.props?.thread);
+    const all = (spaces() ?? []).flatMap((space) => space?.tabs ?? []);
+    if (mine.length === 1) {
+      const found = all.find((entry) => entry?.id === mine[0].tab);
+      if (found) return found;
+    }
+    const active = (spaces() ?? []).find((space) => space?.active);
+    return (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
   }
 
   /** The composer's hint, by whose chat this is. */
