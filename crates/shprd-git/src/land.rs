@@ -58,6 +58,12 @@ pub struct Landing<'a> {
     pub branch: &'a str,
     /// The base branch the pull request proposes to merge into.
     pub base: &'a str,
+    /// The commit the branch is at, read by the caller from the branch ref
+    /// ([`task_tip`]) and judged there ([`shprd_core::rules::may_land`]).
+    ///
+    /// The landing pushes and merges exactly this commit, so what was judged and
+    /// what lands cannot be two reads of two refs.
+    pub tip: &'a str,
     /// The pull request's title.
     pub title: &'a str,
     /// The file holding the pull request's body.
@@ -530,7 +536,7 @@ pub fn land(
     policy: MergePolicy,
     approved: bool,
 ) -> Result<Landed, LandError> {
-    let head = git.head_sha()?;
+    let head = landing.tip.to_string();
     let base = base_revision(git, landing.base);
     if let Some(reached) = already_landed(git, &head, &base, landing.has_work)? {
         return Ok(landed_already(landing, reached, head));
@@ -540,13 +546,35 @@ pub fn land(
         // the forge) already merged this very commit: adopt it, open nothing.
         return Ok(Landed::AlreadyMerged { pr: Some(pr), head });
     }
-    if push(git, landing.branch)? {
+    if push(git, landing.branch, &head)? {
         // The branch moved: what the forge remembered about its pull request
         // (a status at the old tip) is stale and would read as `HeadMoved`.
         forge.invalidate(landing.branch);
     }
-    let pr = open_or_refresh(forge, landing)?;
-    let status = forge.status(pr.number)?;
+    let pr = match open_or_refresh(forge, landing) {
+        Ok(pr) => pr,
+        Err(refused) => {
+            // A remote branch deleted or moved by someone else leaves our
+            // tracking ref saying "already pushed", so nothing was pushed and
+            // the create fails every pass: look at the remote once, push again.
+            if resync_and_push(git, landing.branch, &head).unwrap_or(false) {
+                forge.invalidate(landing.branch);
+                open_or_refresh(forge, landing)?
+            } else {
+                return Err(refused.into());
+            }
+        }
+    };
+    let mut status = forge.status(pr.number)?;
+    if !status.merged
+        && status.head_sha != head
+        && resync_and_push(git, landing.branch, &head).unwrap_or(false)
+    {
+        // The pull request still shows an older head: the remote branch is not
+        // where our tracking ref said. It was pushed again; read it again.
+        forge.invalidate(landing.branch);
+        status = forge.status(pr.number)?;
+    }
     if status.merged {
         // The forge merged it between the push and this read: a fact about this
         // work only while it merged the very commit the branch is at.
@@ -563,6 +591,17 @@ pub fn land(
         return Err(LandError::HeadMoved {
             expected: head,
             found: status.head_sha,
+        });
+    }
+    // The forge says the pull request conflicts with its base: it has no checks
+    // (no workflow runs for it) and can never merge, so it is a clash to send
+    // back, not a wait. The same read as the status, so no extra call.
+    if status.checks_detail.conflicting {
+        let files = trial_conflicts(git, &base, &head).unwrap_or_default();
+        return Err(LandError::Conflict {
+            commit: head,
+            files,
+            pr: Some(pr.number),
         });
     }
     let reason = match policy {
@@ -718,7 +757,7 @@ pub fn land_local(
             path: int.path.clone(),
         });
     }
-    let head = git.rev_parse(landing.branch)?;
+    let head = git.rev_parse_branch(landing.branch)?;
     let base = git.head_sha()?;
     if let Some(reached) = already_landed(&git, &head, &base, landing.has_work)? {
         return Ok(match reached {
@@ -781,6 +820,23 @@ fn push_integration(git: &Git, branch: &str) {
 /// `HeadMoved`, blaming the person for it.
 pub fn tip_of_branch(dir: &Path, branch: &str) -> Result<String, GitError> {
     Git::new(dir).rev_parse_branch(branch)
+}
+
+/// The commit a task's branch is at: the one read every place that judges or
+/// lands the task (the planner, the board, Accept, the re-pin, the land step).
+///
+/// Branch refs are shared by every worktree of a repository, so the answer does
+/// not depend on where it is asked; the attempt's worktree is asked first (it is
+/// the place the work is), and the repository when that worktree is gone. The
+/// worktree's `HEAD` is never read: a worktree left detached or on another
+/// branch would give the planner one commit and the land step another.
+pub fn task_tip(repo: &Path, worktree: &Path, branch: &str) -> Result<String, GitError> {
+    if worktree.is_dir()
+        && let Ok(tip) = tip_of_branch(worktree, branch)
+    {
+        return Ok(tip);
+    }
+    tip_of_branch(repo, branch)
 }
 
 /// Whether the repository has a remote at a GitHub host, or at a host `gh` is
@@ -1054,8 +1110,7 @@ fn base_revision(git: &Git, base: &str) -> String {
 /// the remote's own hooks. The push itself may rewrite a branch whose attempt
 /// was replaced, so it is a lease: another writer's commits are never
 /// overwritten silently.
-fn push(git: &Git, branch: &str) -> Result<bool, GitError> {
-    let head = git.head_sha()?;
+fn push(git: &Git, branch: &str, head: &str) -> Result<bool, GitError> {
     let remote = remote_of(git).unwrap_or_else(|| DEFAULT_REMOTE.to_string());
     // The tracking ref our own last push (or fetch) left: no network round
     // trip. A branch moved by another writer is caught by the lease below
@@ -1075,6 +1130,29 @@ fn push(git: &Git, branch: &str) -> Result<bool, GitError> {
         branch,
     ])
     .map(|_| true)
+}
+
+/// Looks at the remote's copy of `branch` once and pushes again if it is not at
+/// `head`: the repair for a tracking ref that no longer says what the remote
+/// holds (the remote branch was deleted, or moved by someone else).
+///
+/// A branch the remote does not have has its tracking ref removed, so
+/// [`push`] cannot take the ghost for "already there". Returns whether a push
+/// happened.
+fn resync_and_push(git: &Git, branch: &str, head: &str) -> Result<bool, GitError> {
+    let remote = remote_of(git).unwrap_or_else(|| DEFAULT_REMOTE.to_string());
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    let fetched = git.run(&[
+        "fetch",
+        &remote,
+        &format!("+refs/heads/{branch}:{tracking}"),
+    ]);
+    if fetched.is_err() {
+        // No such branch there (or no remote to ask): the tracking ref is a
+        // ghost. Deleting an absent ref is not an error that matters.
+        let _ = git.run(&["update-ref", "-d", &tracking]);
+    }
+    push(git, branch, head)
 }
 
 /// The task's open pull request, with its body refreshed, or a new one.
@@ -1249,6 +1327,7 @@ mod tests {
                 task: "T1",
                 branch,
                 base: "main",
+                tip: &self.head,
                 title: "T1: a task",
                 body: &self.body,
                 has_work: true,
@@ -1266,6 +1345,7 @@ mod tests {
                     checks_passed: checks,
                     merged: false,
                     head_sha: self.head.clone(),
+                    checks_detail: Default::default(),
                 },
             );
             forge
@@ -1303,6 +1383,7 @@ mod tests {
                 checks_passed: Some(true),
                 merged: true,
                 head_sha: fixture.head.clone(),
+                checks_detail: Default::default(),
             },
         );
         let landed = match land_with(&fixture, &forge, MergePolicy::Auto, false) {
@@ -1342,12 +1423,69 @@ mod tests {
                 checks_passed: Some(true),
                 merged: true,
                 head_sha: "0000000".to_string(),
+                checks_detail: Default::default(),
             },
         );
         assert!(matches!(
             land_with(&fixture, &forge, MergePolicy::Auto, false),
             Ok(Landed::Merged { .. })
         ));
+    }
+
+    #[test]
+    fn a_detached_worktree_lands_the_branch_tip_it_was_judged_at() {
+        // NC9: `land()` read the worktree's `HEAD`. A worktree left detached at
+        // the base made the tip an ancestor of the base, so work that is not
+        // merged read as already merged.
+        let fixture = Fixture::new("shprd/r1/T1");
+        fixture.git_in(&fixture.worktree.clone(), &["checkout", "--detach", "main"]);
+        let tip = task_tip(&fixture.root, &fixture.worktree, "shprd/r1/T1")
+            .unwrap_or_else(|err| panic!("the tip reads: {err}"));
+        assert_eq!(tip, fixture.head, "the branch tip, not the detached HEAD");
+        let forge = fixture.forge(Some(true));
+        let landed = match land_with(&fixture, &forge, MergePolicy::Auto, false) {
+            Ok(landed) => landed,
+            Err(err) => panic!("the judged tip lands: {err}"),
+        };
+        assert!(matches!(landed, Landed::Merged { ref head, .. } if *head == fixture.head));
+        // A worktree that is gone is read from the repository: the same commit.
+        let gone = fixture.root.join("no-such-worktree");
+        assert_eq!(
+            task_tip(&fixture.root, &gone, "shprd/r1/T1").unwrap_or_default(),
+            fixture.head
+        );
+    }
+
+    #[test]
+    fn a_remote_branch_that_vanished_is_pushed_again_when_the_pull_request_shows_an_old_head() {
+        // NC17: the tracking ref said "already pushed" after the remote lost the
+        // branch, so nothing was pushed and the landing failed on every pass.
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = fixture.forge(None);
+        assert!(matches!(
+            land_with(&fixture, &forge, MergePolicy::Checks, false),
+            Ok(Landed::Waiting { .. })
+        ));
+        let origin = fixture.worktree.with_file_name("origin.git");
+        fixture.git_in(&origin, &["branch", "-D", "shprd/r1/T1"]);
+        let forge = fixture.forge(Some(true));
+        forge.set_status(
+            1,
+            PrStatus {
+                approved: false,
+                checks_passed: Some(true),
+                merged: false,
+                head_sha: "deadbeef".to_string(),
+                checks_detail: Default::default(),
+            },
+        );
+        let err = land_with(&fixture, &forge, MergePolicy::Auto, false).err();
+        assert!(matches!(err, Some(LandError::HeadMoved { .. })), "{err:?}");
+        assert_eq!(
+            fixture.git_in(&origin, &["rev-parse", "refs/heads/shprd/r1/T1"]),
+            fixture.head,
+            "the branch is back on the remote"
+        );
     }
 
     #[test]
@@ -1417,7 +1555,10 @@ mod tests {
             &fixture.worktree.clone(),
             &["commit", "--allow-empty", "-m", "more"],
         );
-        let _ = land_with(&fixture, &forge, MergePolicy::Ask, false);
+        let newer = fixture.git_in(&fixture.worktree.clone(), &["rev-parse", "HEAD"]);
+        let mut landing = fixture.landing("shprd/r1/T1");
+        landing.tip = &newer;
+        let _ = land(&forge, &fixture.runner(), &landing, MergePolicy::Ask, false);
         assert!(forge.invalidated().len() > first);
     }
 
@@ -1480,6 +1621,39 @@ mod tests {
             Landed::Waiting { reason, .. } => assert_eq!(reason, WaitReason::Checks),
             other => panic!("checks must wait: {other:?}"),
         }
+        assert!(
+            !forge.calls().iter().any(|call| call.starts_with("merge")),
+            "{:?}",
+            forge.calls()
+        );
+    }
+
+    #[test]
+    fn a_conflicting_pull_request_with_no_checks_is_a_clash_not_a_wait() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        let forge = FakeForge::new();
+        forge.set_status(
+            1,
+            PrStatus {
+                approved: false,
+                checks_passed: None,
+                merged: false,
+                head_sha: fixture.head.clone(),
+                checks_detail: crate::forge::ChecksDetail {
+                    none_reported: true,
+                    conflicting: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let err = match land_with(&fixture, &forge, MergePolicy::Checks, false) {
+            Err(err) => err,
+            Ok(landed) => panic!("a conflicting pull request must not wait: {landed:?}"),
+        };
+        assert!(
+            matches!(err, LandError::Conflict { pr: Some(1), .. }),
+            "{err:?}"
+        );
         assert!(
             !forge.calls().iter().any(|call| call.starts_with("merge")),
             "{:?}",
@@ -1594,6 +1768,7 @@ mod tests {
         fixture.commit(&["b.txt"], "base moved\n", "someone else's work");
         fixture.git(&["push", "origin", "main"]);
         let forge = fixture.forge(Some(true));
+        let x_tip = fixture.git_in(&empty, &["rev-parse", "refs/heads/x"]);
         let landed = match land(
             &forge,
             &Git::new(&empty),
@@ -1601,6 +1776,7 @@ mod tests {
                 task: "T1",
                 branch: "x",
                 base: "main",
+                tip: &x_tip,
                 title: "T1: a task",
                 body: &fixture.body,
                 has_work: false,
@@ -1636,6 +1812,7 @@ mod tests {
                 checks_passed: Some(true),
                 merged: false,
                 head_sha: fixture.head.clone(),
+                checks_detail: Default::default(),
             },
         );
         let landed = match land_with(&fixture, &forge, MergePolicy::Auto, false) {
@@ -1666,6 +1843,7 @@ mod tests {
                 checks_passed: Some(true),
                 merged: false,
                 head_sha: "deadbeef".to_string(),
+                checks_detail: Default::default(),
             },
         );
         let err = match land_with(&fixture, &forge, MergePolicy::Auto, false) {

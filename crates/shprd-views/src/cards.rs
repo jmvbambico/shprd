@@ -521,6 +521,11 @@ fn task_card(task: &shprd_core::state::Task, escalation: &Escalation, now_ms: u6
     {
         return decision(plain_body(body), &[action::RETRY_REVIEW, action::DROP]);
     }
+    // The branch tip could not be read: there is no new commit to review, so no
+    // review is offered (it would be refused), only a look and a drop.
+    if *body == shprd_core::tick::needs_you_body_unreadable(id) {
+        return decision(plain_body(body), &[action::ASK_ASSISTANT, action::DROP]);
+    }
     if spent_review_attempt(id, body).is_some() {
         return decision(plain_body(body), &[action::REVIEW, action::DROP]);
     }
@@ -802,6 +807,7 @@ mod tests {
             note: None,
             head: None,
             seq: 3,
+            at_ms: 0,
         });
         let mut state = RunState::default();
         state
@@ -860,6 +866,29 @@ mod tests {
             let ids: Vec<&str> = drawn.actions.iter().map(|a| a.id.as_str()).collect();
             assert_eq!(ids, [super::action::RETRY_REVIEW, super::action::DROP]);
         }
+    }
+
+    #[test]
+    fn an_unreadable_tip_offers_no_review_it_would_refuse() {
+        // NS14: the card said "new commits" with a review button the server then
+        // refused. An unreadable tip has its own card, with no review on it.
+        let mut state = RunState::default();
+        state.tasks.insert(
+            String::from("T1"),
+            task(TaskStatus::Passed, vec![attempt(1)]),
+        );
+        let escalation = Escalation {
+            task: Some(String::from("T1")),
+            body: shprd_core::tick::needs_you_body_unreadable("T1"),
+            default_action: String::from("wait for a human"),
+            seq: 9,
+            by_agent: false,
+            at_ms: 0,
+        };
+        let drawn = card(&state, &escalation).expect("the card stands");
+        let ids: Vec<&str> = drawn.actions.iter().map(|a| a.id.as_str()).collect();
+        assert!(!ids.contains(&super::action::RETRY_REVIEW), "{ids:?}");
+        assert!(ids.contains(&super::action::DROP), "{ids:?}");
     }
 
     #[test]

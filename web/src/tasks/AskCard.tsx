@@ -10,7 +10,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import { answerBody, footer, type Card, type CardButton } from "./asks";
 import { reason } from "./useBoard";
 
@@ -31,6 +31,9 @@ export function AskCard({
   const [typing, setTyping] = useState(false);
   const [draft, setDraft] = useState("");
   const [refusal, setRefusal] = useState<string | null>(null);
+  // The listener that sends a refused answer again once the password dialog is done.
+  const again = useRef<(() => void) | null>(null);
+  useEffect(() => () => again.current?.(), []);
 
   async function answer(text: string) {
     const body = answerBody(card, text);
@@ -43,6 +46,18 @@ export function AskCard({
       await client.answerAsk(body);
       await onAnswered();
     } catch (error) {
+      if (error instanceof ApiError && error.code === "reauth") {
+        // The app's password dialog is up; the answer goes again once it is accepted.
+        again.current?.();
+        const off = client.onLoggedIn(() => {
+          off();
+          again.current = null;
+          void answer(text);
+        });
+        again.current = off;
+        setBusy(false);
+        return;
+      }
       setRefusal(reason(error));
       // A refused answer (already answered, expired) leaves a dead card: read the asks again.
       try {

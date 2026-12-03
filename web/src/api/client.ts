@@ -208,6 +208,7 @@ export class ApiClient {
   #shown: string | null = null;
   readonly #unauthorized = new Set<() => void>();
   readonly #reauth = new Set<() => void>();
+  readonly #loggedIn = new Set<() => void>();
 
   /** Builds a client; the defaults are the browser's own `fetch`/`WebSocket`. */
   constructor(options: ClientOptions = {}) {
@@ -244,6 +245,14 @@ export class ApiClient {
     };
   }
 
+  /** Calls `listener` after a password was accepted (a fresh session), so a refused answer can go again. */
+  onLoggedIn(listener: () => void): () => void {
+    this.#loggedIn.add(listener);
+    return () => {
+      this.#loggedIn.delete(listener);
+    };
+  }
+
   // --- the login door -----------------------------------------------------
 
   /**
@@ -272,10 +281,12 @@ export class ApiClient {
    */
   async login(password: string, remember: boolean): Promise<LoginReply> {
     const body: LoginRequest = { password, remember };
-    return this.#request<LoginReply>("POST", "/api/login", {
+    const reply = await this.#request<LoginReply>("POST", "/api/login", {
       body,
       signOut: false,
     });
+    this.#emit(this.#loggedIn);
+    return reply;
   }
 
   /** `POST /api/logout`: deletes the session and shows the login screen. */

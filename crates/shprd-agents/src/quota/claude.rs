@@ -174,6 +174,16 @@ pub fn parse(body: &str, now_ms: u64) -> Result<QuotaReport, QuotaError> {
         Some(nested) => nested,
         None => &doc,
     };
+    // `utilization` has one scale per payload: when any window reads above 1 the
+    // payload is in percent, and a sibling at 0.5 is half a percent, not half
+    // the window (A42). Only when every window is at or under 1 is it a fraction.
+    let percent_scale = ["five_hour", "seven_day"].iter().any(|name| {
+        limits
+            .get(*name)
+            .and_then(|window| window.get("utilization"))
+            .and_then(pct_exact)
+            .is_some_and(|value| value > 1.0)
+    });
     let mut windows = Vec::new();
     for name in ["five_hour", "seven_day"] {
         let Some(window) = limits.get(name).filter(|v| !v.is_null()) else {
@@ -181,6 +191,7 @@ pub fn parse(body: &str, now_ms: u64) -> Result<QuotaReport, QuotaError> {
         };
         let used = match window.get("used_percentage").filter(|v| !v.is_null()) {
             Some(v) => pct_exact(v),
+            None if percent_scale => window.get("utilization").and_then(pct_exact),
             None => window.get("utilization").and_then(pct),
         };
         let Some(used) = used else {
@@ -211,6 +222,20 @@ pub fn parse(body: &str, now_ms: u64) -> Result<QuotaReport, QuotaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_payload_in_percent_reads_its_small_window_as_percent() {
+        // A42: 0.5 beside 35 is half a percent, not fifty.
+        let report = match parse(
+            r#"{"five_hour": {"utilization": 0.5}, "seven_day": {"utilization": 35.0}}"#,
+            0,
+        ) {
+            Ok(report) => report,
+            Err(error) => panic!("the payload should parse: {error:?}"),
+        };
+        let used: Vec<f64> = report.windows.iter().map(|w| w.used_percent).collect();
+        assert_eq!(used, vec![0.5, 35.0]);
+    }
     use crate::quota::QuotaState;
     use crate::quota::fake::{FakeHttp, ctx, temp_dir};
 

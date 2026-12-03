@@ -140,6 +140,7 @@ impl Fixture {
             close_reviewer: None,
             switch_reviewers: None,
             close_worker: None,
+            sweep_asks: None,
             actor: Actor::Engine,
             after_write: None,
             hub: Hub::new(),

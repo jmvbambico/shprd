@@ -608,6 +608,46 @@ mod tests {
         assert!(mux.capabilities().split, "the other verbs are untouched");
     }
 
+    /// A `herdr` whose pane is there and whose agent state is `status`: what a
+    /// TUI host shows for a program that ended at start (S4).
+    #[cfg(unix)]
+    fn herdr_with_agent_status(dir: &Path, status: &str) -> HerdrMux {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(dir.join("info.json"), PROCESS_INFO).unwrap();
+        std::fs::write(
+            dir.join("agent.json"),
+            AGENT.replace("\"working\"", &format!("\"{status}\"")),
+        )
+        .unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*process-info*) cat '{0}/info.json';;\n*) cat '{0}/agent.json';;\nesac\n",
+            dir.display()
+        );
+        let temp = dir.join("herdr.tmp");
+        std::fs::write(&temp, script).unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.join("herdr");
+        std::fs::rename(&temp, &bin).unwrap();
+        HerdrMux::with_bin(&bin)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pane_whose_agent_is_done_has_exited_and_a_working_one_has_not() {
+        use shprd_mux::Host;
+        let pane = PaneId::new("w1:p1");
+        let dir = tempfile::tempdir().unwrap();
+        let done = herdr_with_agent_status(dir.path(), "done");
+        assert!(
+            done.exit_of(&pane).unwrap().is_some(),
+            "S4: done reads as exited"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let working = herdr_with_agent_status(dir.path(), "working");
+        assert!(working.exit_of(&pane).unwrap().is_none());
+    }
+
     /// A herdr that cannot be run is an error, not an output wait that timed
     /// out: the caller must not wait out the whole budget for it.
     #[test]

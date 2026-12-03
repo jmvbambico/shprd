@@ -13,8 +13,8 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, classify_coded, cut_incremental, each_json_line,
-    parse_rfc3339_ms, status_of, truncate, utc_year, zoned_ms,
+    Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, classify_coded, cut_incremental,
+    each_json_line, parse_rfc3339_ms, status_of, truncate, utc_year, zoned_ms,
 };
 
 /// Scan one Claude session record for errors and usage.
@@ -42,11 +42,7 @@ pub fn scan_claude(path: &Path, since_ms: u64) -> Result<Scan, ReadError> {
         let api_error = text_of(line.get("apiError"));
         let text = message_text(line);
         let found = RecordError {
-            kind: classify_coded(
-                &error,
-                status_of(line.get("apiError")),
-                &format!("{api_error} {text}"),
-            ),
+            kind: classify_coded(&error, api_status(line), &format!("{api_error} {text}")),
             message: truncated_message(&text, &error, &api_error),
             at_ms: Some(at),
             resets_at_ms: parse_reset(&text, at),
@@ -99,7 +95,7 @@ pub fn cut_claude(path: &Path) -> Result<Option<Cut>, ReadError> {
                         id,
                         kind: classify_coded(
                             &error,
-                            status_of(line.get("apiError")),
+                            api_status(line),
                             &format!("{api_error} {text}"),
                         ),
                         message: truncated_message(&text, &error, &api_error),
@@ -115,6 +111,12 @@ pub fn cut_claude(path: &Path) -> Result<Option<Cut>, ReadError> {
                 let Some(words) = user_text(line) else {
                     return;
                 };
+                // shprd's own lines (its news) are not a person writing: the
+                // cut stands and the count goes on, so a limited worker that
+                // keeps receiving news still reaches its backup (NA25).
+                if words.contains(SHPRD_MARK) {
+                    return;
+                }
                 *cut = None;
                 if !words.contains(NUDGE_MARK) {
                     *tries = 0;
@@ -145,6 +147,14 @@ fn user_text(line: &serde_json::Value) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+/// The HTTP status of an error line: Claude's own `apiErrorStatus` first, then
+/// a status inside `apiError`.
+fn api_status(line: &serde_json::Value) -> Option<u64> {
+    line.get("apiErrorStatus")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| status_of(line.get("apiError")))
 }
 
 /// The string form of a JSON value, or empty when it is absent.
@@ -196,7 +206,16 @@ fn parse_reset(text: &str, at_ms: u64) -> Option<u64> {
             .strip_suffix(')')
             .or_else(|| Some(t.trim_start_matches('(')))
     })?;
-    let year = utc_year(Some(at_ms))?;
+    // The record's year in the zone the text names: 00:30 UTC on Jan 1 is still
+    // Dec 31 in Los Angeles, and "resets Dec 31" is that year's.
+    let year = zone
+        .parse::<chrono_tz::Tz>()
+        .ok()
+        .and_then(|tz| {
+            let at = chrono::DateTime::from_timestamp_millis(i64::try_from(at_ms).ok()?)?;
+            Some(chrono::Datelike::year(&at.with_timezone(&tz)))
+        })
+        .or_else(|| utc_year(Some(at_ms)))?;
     let Some(month) = tokens.first().and_then(|t| month_number(t)) else {
         tokens.first().and_then(|t| parse_clock(t))?;
         // `resets 1:30am (tz)`: the next occurrence of that clock after the record.
@@ -221,6 +240,10 @@ fn parse_reset(text: &str, at_ms: u64) -> Option<u64> {
     // The text has no year: a January reset read from a December record is next year's.
     if ms + 86_400_000 < at_ms {
         return zoned_ms(zone, year + 1, month, day, hour, minute);
+    }
+    // And a December reset read from a record just across New Year is last year's.
+    if ms > at_ms + 8 * 86_400_000 {
+        return zoned_ms(zone, year - 1, month, day, hour, minute);
     }
     Some(ms)
 }
@@ -442,5 +465,41 @@ mod tests {
             Some(1_798_880_400_000)
         );
         assert_eq!(parse_reset("resets İ 2 at 9am (UTC)", dec), None);
+    }
+
+    #[test]
+    fn api_error_status_is_read_as_the_status() {
+        let line = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"assistant","uuid":"u1","isApiErrorMessage":true,"error":"unknown","apiErrorStatus":404,"message":{"content":[{"type":"text","text":"There's an issue with the selected model"}]}}"#;
+        let (_dir, path) = fixture("s.jsonl", &[line]);
+        let cut = cut_claude(&path).unwrap().expect("a cut");
+        assert_eq!(cut.kind, ErrorKind::ModelNotFound);
+    }
+
+    /// A line shprd typed (its news) does not end the cut or zero its tries.
+    #[test]
+    fn shprd_news_does_not_clear_a_standing_cut() {
+        let cut_line = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"assistant","uuid":"u1","isApiErrorMessage":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your 5-hour limit \u00b7 resets 1:30am (Asia/Saigon)"}]}}"#;
+        let news = format!(
+            r#"{{"timestamp":"2026-12-02T06:31:00Z","type":"user","message":{{"role":"user","content":"{SHPRD_MARK} SHP-1 landed"}}}}"#
+        );
+        let person = r#"{"timestamp":"2026-12-02T06:32:00Z","type":"user","message":{"role":"user","content":"are you there?"}}"#;
+        let (_dir, path) = fixture("s.jsonl", &[cut_line, &news]);
+        let cut = cut_claude(&path).unwrap().expect("news leaves the cut");
+        assert_eq!(cut.kind, ErrorKind::Quota);
+        let (_dir, path) = fixture("s.jsonl", &[cut_line, &news, person]);
+        assert!(
+            cut_claude(&path).unwrap().is_none(),
+            "a person's line clears it"
+        );
+    }
+
+    /// A record 00:30 UTC on Jan 1 that says "resets Dec 31 at 11pm (LA)" is
+    /// the Dec 31 just gone, not a year ahead.
+    #[test]
+    fn a_reset_west_of_utc_across_new_year_takes_the_zone_year() {
+        let at = parse_rfc3339_ms("2027-01-01T00:30:00Z").unwrap();
+        let ms = parse_reset("resets Dec 31 at 11pm (America/Los_Angeles)", at).unwrap();
+        // Dec 31 2026 23:00 PST = 2027-01-01T07:00Z.
+        assert_eq!(ms, parse_rfc3339_ms("2027-01-01T07:00:00Z").unwrap());
     }
 }

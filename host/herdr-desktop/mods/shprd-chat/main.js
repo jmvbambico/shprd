@@ -36,7 +36,7 @@ import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNo
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
 import { needsUserKey } from "./lib/userkey.js";
-import { harnessIcons, iconFile, openAccept, openThread, popupAt, press as clickPress } from "./lib/panel.js";
+import { button as panelButton, harnessIcons, iconFile, openAccept, openSettings, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
   MENU_W,
   PICK_KEY,
@@ -1147,7 +1147,8 @@ export default class Chat extends View {
   /** A refusal puts the card back as it was, with the reason under it. */
   restore(card, text) {
     this.held().delete(card.id);
-    this.answerRefusal = { card: card.id, text };
+    this.answerRefusal = this.keyMissing === true ? { card: card.id, text, settings: true } : { card: card.id, text };
+    this.keyMissing = false;
     this.answering = null;
     this.cx.notify();
   }
@@ -1200,7 +1201,14 @@ export default class Chat extends View {
       kind: "ask.answer",
       tasks: [body.task],
       extra: { ask: body.ask, remaining },
-      send: () => this.client.answerAsk(body.task, body.ask, body.answer),
+      send: async () => {
+        try {
+          return await this.client.answerAsk(body.task, body.ask, body.answer);
+        } catch (err) {
+          if (err?.code === "no-user-key") this.keyMissing = true;
+          throw err;
+        }
+      },
     });
     if (sent.ok) {
       this.typing = null;
@@ -1845,6 +1853,14 @@ export default class Chat extends View {
           )
           .when(refused, (el) =>
             el.child(div().text_size(TEXT.label).text_color(colors.red).child(this.answerRefusal.text)),
+          )
+          .when(refused && this.answerRefusal.settings === true, (el) =>
+            el.child(
+              panelButton(t, "answer-settings", "Open Settings", {
+                kind: "secondary",
+                onClick: () => openSettings({ page: "remote", focus: "password" }),
+              }),
+            ),
           ),
       ),
     );
