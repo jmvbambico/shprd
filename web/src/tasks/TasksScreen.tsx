@@ -35,6 +35,8 @@ export interface TasksScreenProps {
   onDrop?: (id: string) => void;
   /** Counts the passwords entered again: a row verb the service refused for a stale one is sent once more on each. */
   reauthed?: number;
+  /** Counts the times the password prompt was dismissed; a verb waiting on it is dropped. */
+  reauthCancelled?: number;
 }
 
 /** Reads one remembered value; storage may be missing or throw. */
@@ -57,7 +59,7 @@ function save(key: string, value: unknown): void {
 }
 
 /** The Tasks screen. */
-export function TasksScreen({ client, board, onOpen, onReview, onDrop, reauthed = 0 }: TasksScreenProps) {
+export function TasksScreen({ client, board, onOpen, onReview, onDrop, reauthed = 0, reauthCancelled = 0 }: TasksScreenProps) {
   const { state } = board;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<string>(() => load("filter", "all"));
@@ -119,6 +121,15 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop, reauthed 
     // `verb` closes over the board only through `reload`; the count is the trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reauthed]);
+
+  // A dismissed prompt cancels the verb it was asked for: a later login sends nothing.
+  const cancelledSeen = useRef(reauthCancelled);
+  useEffect(() => {
+    if (reauthCancelled !== cancelledSeen.current) {
+      cancelledSeen.current = reauthCancelled;
+      refused.current = null;
+    }
+  }, [reauthCancelled]);
 
   async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop") {
     if (sending.current.has(task.id)) {

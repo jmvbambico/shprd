@@ -154,6 +154,54 @@ describe("TasksScreen verbs", () => {
     expect(calls.filter((c) => c.method === "POST")[1]?.body).toEqual({ kind: "task.start", task: "T4" });
   });
 
+  it("a Start whose password prompt was dismissed is not sent by a later login", async () => {
+    let posts = 0;
+    const { api, calls } = scripted({
+      "POST /api/action": () => {
+        posts += 1;
+        return posts === 1 ? json(401, { code: "reauth", message: "enter your password again" }) : json(200, { ok: true, seq: 5 });
+      },
+    });
+    const reload = vi.fn(async () => undefined);
+    const props = { client: api, onOpen: vi.fn(), onReview: vi.fn() };
+    const mk = (reauthed: number, reauthCancelled: number) => (
+      <TasksScreen {...props} board={board(snapshot([task("T4", "to_do")]), { reload })} reauthed={reauthed} reauthCancelled={reauthCancelled} />
+    );
+    const view = render(mk(0, 0));
+    fireEvent.click(screen.getByRole("button", { name: "Start T4" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeDefined());
+    view.rerender(mk(0, 1));
+    view.rerender(mk(1, 1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  });
+
+  it("a Start refused again after a dismissed prompt is sent once by the prompt's own login", async () => {
+    let posts = 0;
+    const { api, calls } = scripted({
+      "POST /api/action": () => {
+        posts += 1;
+        return posts <= 2 ? json(401, { code: "reauth", message: "enter your password again" }) : json(200, { ok: true, seq: 5 });
+      },
+    });
+    const reload = vi.fn(async () => undefined);
+    const props = { client: api, onOpen: vi.fn(), onReview: vi.fn() };
+    const mk = (reauthed: number, reauthCancelled: number) => (
+      <TasksScreen {...props} board={board(snapshot([task("T4", "to_do")]), { reload })} reauthed={reauthed} reauthCancelled={reauthCancelled} />
+    );
+    const view = render(mk(0, 0));
+    fireEvent.click(screen.getByRole("button", { name: "Start T4" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(1));
+    view.rerender(mk(0, 1));
+    fireEvent.click(screen.getByRole("button", { name: "Start T4" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(2));
+    view.rerender(mk(1, 1));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(3));
+    view.rerender(mk(2, 1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(3);
+  });
+
   it("a refusal is drawn where the person pressed", async () => {
     const { api } = scripted({
       "POST /api/action": json(409, { code: "conflict", message: "T4 is already started" }),

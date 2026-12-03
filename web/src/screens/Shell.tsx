@@ -55,6 +55,12 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   const [dropFirst, setDropFirst] = useState(false);
   // Counts the passwords entered again, for a row verb that waits to be re-sent.
   const [reauthed, setReauthed] = useState(0);
+  // Counts the times the password prompt was dismissed: a verb it was asked for is dropped.
+  const [reauthCancelled, setReauthCancelled] = useState(0);
+  const cancelReauth = useCallback(() => {
+    setReauthCancelled((count) => count + 1);
+    onReauthClose();
+  }, [onReauthClose]);
   const review = (id: string) => {
     setDropFirst(false);
     setAccepting(id);
@@ -67,9 +73,9 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   // prompt is for every other refused action.
   useEffect(() => {
     if (reauth && accepting !== null) {
-      onReauthClose();
+      cancelReauth();
     }
-  }, [reauth, accepting, onReauthClose]);
+  }, [reauth, accepting, cancelReauth]);
 
   // Escape closes the password prompt, and only it: the dialog under it keeps its
   // pending verb instead of closing with it.
@@ -81,12 +87,12 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
       if (event.key === "Escape") {
         event.stopPropagation();
         event.preventDefault();
-        onReauthClose();
+        cancelReauth();
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [reauth, onReauthClose]);
+  }, [reauth, cancelReauth]);
 
   function setScreen(next: Screen) {
     if (next === "settings") {
@@ -185,6 +191,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
               onReview={review}
               onDrop={dropTask}
               reauthed={reauthed}
+              reauthCancelled={reauthCancelled}
             />
           )
         ) : null}
@@ -263,7 +270,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
 
       {reauth && accepting === null ? (
         <div className="overlay" role="dialog" aria-modal="true" aria-label="Enter your password again">
-          <button type="button" className="overlay-cancel" onClick={onReauthClose}>
+          <button type="button" className="overlay-cancel" onClick={cancelReauth}>
             Cancel
           </button>
           <Login
