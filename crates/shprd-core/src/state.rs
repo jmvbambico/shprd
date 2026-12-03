@@ -989,7 +989,7 @@ impl RunState {
                     && let Some(request) = current.reviews.last_mut()
                 {
                     request.head = Some(head.clone());
-                } else if let Some(entry) = self.tasks.get_mut(task)
+                } else if let Some(entry) = self.task_mut(task)
                     && let Some(carried) = entry
                         .carried_over
                         .iter_mut()
@@ -1044,7 +1044,7 @@ impl RunState {
             } => {
                 // The person's decision stands for the redo: the task passes on
                 // it, and the record is what a landing pins its head to.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && entry.status == TaskStatus::Reported
                     && entry.latest_attempt().is_some_and(|a| a.n == *attempt)
                 {
