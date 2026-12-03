@@ -2205,7 +2205,7 @@ mod tests {
         };
         stuck.status = TaskStatus::Reported;
         state.tasks.insert(String::from("T1"), stuck.into());
-        state.escalations.push(Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(Escalation {
             task: Some(String::from("T1")),
             body: String::from(
                 "T1 clashed with work that landed after it; it is being redone on top of the latest (files in conflict: a.rs)",

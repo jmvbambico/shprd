@@ -306,7 +306,7 @@ pub fn plan(
     };
     let mut per_task: BTreeMap<TaskId, DueResources> = BTreeMap::new();
     let mut stale: Vec<Action> = Vec::new();
-    for ((kind, name), record) in &state.resources {
+    for ((kind, name), record) in state.resources.iter() {
         // An archived branch stays plannable for its deletion: a kept worktree
         // held it back, and once that worktree is gone nothing else would.
         let archived_branch =
@@ -475,7 +475,7 @@ pub fn plan(
         .map(|pr| (pr.head.as_str(), pr.url.as_str()))
         .collect();
     if !merged_heads.is_empty() {
-        for ((kind, name), record) in &state.resources {
+        for ((kind, name), record) in state.resources.iter() {
             if *kind != ResourceKind::RemoteBranch
                 || record.status != ResourceStatus::Live
                 || !layout.owns_branch(name)
@@ -731,7 +731,7 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
             _ => actions.push(Action::KeepDirtyWorktree { path: path.clone() }),
         }
     }
-    for ((kind, name), record) in &state.resources {
+    for ((kind, name), record) in state.resources.iter() {
         if let (ResourceKind::Worktree, ResourceStatus::Live, Some(task)) =
             (kind, &record.status, &record.task)
         {
@@ -1128,7 +1128,7 @@ mod tests {
         let (_home, layout, _dir) = home_with_packets();
         let path = layout.path("repo", "r1", "_int");
         let mut state = a_run(true, true);
-        state.resources.insert(
+        std::sync::Arc::make_mut(&mut state.resources).insert(
             (ResourceKind::Worktree, path.display().to_string()),
             shprd_core::state::ResourceRecord {
                 task: None,

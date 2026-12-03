@@ -341,7 +341,14 @@ impl HerdrMux {
     }
 
     /// Run `herdr` with `args` and capture both streams.
+    ///
+    /// The hot read verbs go over the kept socket connection first (A21); the
+    /// CLI runs for everything else and whenever the socket will not carry a
+    /// call.
     pub(crate) fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
+        if let Some(answer) = self.socket_answer(args) {
+            return Ok(answer);
+        }
         let mut command = self.command(args);
         let deadline = if args.contains(&"wait-output") {
             WAIT_TIMEOUT

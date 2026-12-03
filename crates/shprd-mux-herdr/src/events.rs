@@ -673,18 +673,26 @@ mod tests {
         let socket = dir.path().join("s.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || {
-            if let Ok((stream, _)) = listener.accept() {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                let _ = reader.read_line(&mut request);
-                let mut stream = stream;
-                let _ = writeln!(stream, "{ACK}");
-                std::thread::sleep(Duration::from_millis(1500));
-                let _ = writeln!(
-                    stream,
-                    r#"{{"event":"pane_exited","data":{{"pane_id":"w1:p1"}}}}"#
-                );
-                std::thread::sleep(Duration::from_secs(2));
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    let _ = reader.read_line(&mut request);
+                    // Only the subscription is served here; any other
+                    // connection is hung up on, and its call runs the CLI.
+                    if !request.contains("events.subscribe") {
+                        return;
+                    }
+                    let mut stream = stream;
+                    let _ = writeln!(stream, "{ACK}");
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let _ = writeln!(
+                        stream,
+                        r#"{{"event":"pane_exited","data":{{"pane_id":"w1:p1"}}}}"#
+                    );
+                    std::thread::sleep(Duration::from_secs(2));
+                });
             }
         });
         let mux = HerdrMux::with_bin(&bin).with_environment(&socket, dir.path());

@@ -1470,6 +1470,59 @@ mod tests {
         assert!(new_state.tasks["T1"].last_status.is_some());
     }
 
+    /// NC15: the run state's own collections (escalations, asks, resources)
+    /// are shared with an older snapshot by an append that does not touch them.
+    /// Before, the `Arc::make_mut` on the state deep-copied every one of them
+    /// (200 escalation records an append); now it bumps three reference counts.
+    #[test]
+    fn an_append_shares_the_run_collections_an_older_snapshot_holds() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, task_added("T1"));
+        for n in 0..200 {
+            append(
+                &mut log,
+                EventKind::Escalated {
+                    task: None,
+                    body: format!("need {n}"),
+                    default_action: "wait".to_string(),
+                },
+            );
+        }
+        let older = load(log.path());
+        append(&mut log, status("T1", 1));
+        let newer = load(log.path());
+        let (old_state, new_state) = (
+            older.state().unwrap_or_else(|err| panic!("{err}")),
+            newer.state().unwrap_or_else(|err| panic!("{err}")),
+        );
+        assert_eq!(new_state.escalations.len(), 200);
+        assert!(
+            std::sync::Arc::ptr_eq(&old_state.escalations, &new_state.escalations),
+            "200 escalations were deep-copied by an append that did not touch them"
+        );
+        assert!(std::sync::Arc::ptr_eq(&old_state.asks, &new_state.asks));
+        assert!(std::sync::Arc::ptr_eq(
+            &old_state.resources,
+            &new_state.resources
+        ));
+        // An append that does add one copies for change, and the old snapshot
+        // keeps what it had.
+        append(
+            &mut log,
+            EventKind::Escalated {
+                task: None,
+                body: "one more".to_string(),
+                default_action: "wait".to_string(),
+            },
+        );
+        let latest = load(log.path());
+        let latest_state = latest.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(latest_state.escalations.len(), 201);
+        assert_eq!(new_state.escalations.len(), 200);
+    }
+
     #[test]
     fn a_log_rewritten_in_place_is_read_again_from_the_start() {
         let dir = tempdir();

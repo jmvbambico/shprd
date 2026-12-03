@@ -469,49 +469,38 @@ pub(crate) fn truncate(text: &str) -> String {
 /// (the SQLite readers keep no message text in the row this module reads).
 pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) -> Option<String> {
     let record = locate::newest_record(program, at, cwd)?;
-    let mut said: std::collections::VecDeque<(bool, String)> = std::collections::VecDeque::new();
-    match program {
+    let said = match program {
         "claude" | "codex" | "pi" => {
             // Only what the tail keeps is held: the first person's message is the
             // brief and is never kept, and only the last twelve entries after it
-            // are, so a long session costs a line's buffer and twelve entries.
-            let mut brief_seen = false;
-            each_json_line(&record, |line| {
+            // are. A pass reads the lines appended since the last one, so a long
+            // session costs its new bytes, not its whole length (NA18, A18).
+            let kept = fold_appended(tail_cache(), &record, 0, |line, tail: &mut TailProgress| {
                 if let Some((person, words)) = conversation_line(program, line)
                     && !words.trim().is_empty()
                 {
-                    if person && !brief_seen {
-                        brief_seen = true;
+                    if person && !tail.brief_seen {
+                        tail.brief_seen = true;
                         return;
                     }
-                    if said.len() == TAIL_ENTRIES {
-                        said.pop_front();
+                    if tail.said.len() == TAIL_ENTRIES {
+                        tail.said.pop_front();
                     }
-                    said.push_back((person, words));
+                    tail.said.push_back((person, words));
                 }
             })
             .ok()?;
+            kept.said
         }
         "opencode" | "kilo" => return sqlite::chat_tail_sqlite(&record, cwd).ok(),
         _ => return None,
-    }
+    };
     // The brief is already left out above.
     Some(render_tail(said.into_iter().collect()))
 }
 
 /// How many conversation entries the handover's chat tail keeps.
 const TAIL_ENTRIES: usize = 12;
-
-/// Renders conversation entries as the handover's chat tail.
-///
-/// The first person's message is the brief the agent started with, so it is
-/// dropped: a backup gets its own brief instead of the outgoing agent's.
-pub(crate) fn tail_lines(mut said: Vec<(bool, String)>) -> String {
-    if let Some(first) = said.iter().position(|(person, _)| *person) {
-        said.remove(first);
-    }
-    render_tail(said)
-}
 
 /// Renders entries whose brief is already gone: the last twelve, each capped,
 /// the whole capped again.
@@ -754,41 +743,61 @@ pub(crate) fn cut_incremental(
     Ok(out)
 }
 
-/// Where a scan reader stopped in one record, with what it had found.
+/// Where an incremental reader stopped in one record, with what it had found.
 #[derive(Clone, Default)]
-struct ScanProgress {
+struct Progress<S> {
     inode: u64,
     offset: u64,
-    since_ms: u64,
+    /// The reader's own key (a scan's `since_ms`); a different key starts over.
+    key: u64,
     /// The record's first bytes, so a file rewritten in place is read afresh.
     head: Vec<u8>,
-    scan: Scan,
+    found: S,
 }
 
-/// Scan progress per record path, bounded like [`cut_cache`].
-fn scan_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, ScanProgress>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, ScanProgress>>,
-    > = std::sync::OnceLock::new();
+/// Progress per record path, bounded like [`cut_cache`].
+type ProgressCache<S> = std::sync::Mutex<std::collections::HashMap<PathBuf, Progress<S>>>;
+
+fn scan_cache() -> &'static ProgressCache<Scan> {
+    static CACHE: std::sync::OnceLock<ProgressCache<Scan>> = std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+/// What the chat tail keeps of one record: whether its brief was passed, and
+/// the last entries after it.
+#[derive(Clone, Default)]
+struct TailProgress {
+    brief_seen: bool,
+    said: std::collections::VecDeque<(bool, String)>,
+}
+
+fn tail_cache() -> &'static ProgressCache<TailProgress> {
+    static CACHE: std::sync::OnceLock<ProgressCache<TailProgress>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes of complete lines [`fold_appended`] has stepped over on this thread.
+    static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many leading bytes tell one record from another written over it.
 const SCAN_HEAD: usize = 256;
 
-/// Fold the lines of `path` appended since the last pass through `step` into a
-/// [`Scan`], and return the scan of the whole record.
+/// Fold the lines of `path` appended since the last pass through `step`, and
+/// return what has been found over the whole record.
 ///
-/// What `scan_claude` and `scan_pi` did by reading the whole file on every
-/// pass (A18): progress is kept per path as `(inode, offset, since_ms, head)`
-/// and restarts from the top when the file shrinks, its inode or opening bytes
-/// change, or the `since_ms` cutoff differs. A half-written last line is left
-/// for the next pass.
-pub(crate) fn scan_incremental(
+/// Progress is kept per path as `(inode, offset, key, head)` and restarts from
+/// the top when the file shrinks, its inode or opening bytes change, or `key`
+/// differs. A half-written last line is left for the next pass, even when it
+/// parses.
+fn fold_appended<S: Clone + Default>(
+    cache: &ProgressCache<S>,
     path: &Path,
-    since_ms: u64,
-    mut step: impl FnMut(&serde_json::Value, &mut Scan),
-) -> Result<Scan, ReadError> {
+    key: u64,
+    mut step: impl FnMut(&serde_json::Value, &mut S),
+) -> Result<S, ReadError> {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;
     let io = |source| ReadError::Io {
@@ -799,23 +808,20 @@ pub(crate) fn scan_incremental(
     let meta = file.metadata().map_err(io)?;
     let mut head = vec![0u8; SCAN_HEAD.min(usize::try_from(meta.len()).unwrap_or(SCAN_HEAD))];
     file.read_exact(&mut head).map_err(io)?;
-    let kept = scan_cache()
-        .lock()
-        .ok()
-        .and_then(|mut cache| cache.remove(path));
+    let kept = cache.lock().ok().and_then(|mut cache| cache.remove(path));
     let mut progress = match kept {
         Some(p)
             if p.inode == meta.ino()
                 && p.offset <= meta.len()
-                && p.since_ms == since_ms
+                && p.key == key
                 && head.starts_with(&p.head) =>
         {
             p
         }
-        _ => ScanProgress {
+        _ => Progress {
             inode: meta.ino(),
-            since_ms,
-            ..ScanProgress::default()
+            key,
+            ..Progress::default()
         },
     };
     progress.head = head;
@@ -827,29 +833,40 @@ pub(crate) fn scan_incremental(
         if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
             break;
         }
-        let complete = line.last() == Some(&b'\n');
+        // A half-written last line is left for the next pass, even when the
+        // text so far happens to parse.
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        #[cfg(test)]
+        BYTES_READ.with(|n| n.set(n.get() + line.len() as u64));
+        progress.offset += line.len() as u64;
         let parsed = std::str::from_utf8(&line)
             .ok()
             .filter(|text| !text.trim().is_empty())
             .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
-        // A half-written last line is left for the next pass, even when the
-        // text so far happens to parse.
-        if !complete {
-            break;
-        }
-        progress.offset += line.len() as u64;
         if let Some(value) = parsed {
-            step(&value, &mut progress.scan);
+            step(&value, &mut progress.found);
         }
     }
-    let out = progress.scan.clone();
-    if let Ok(mut cache) = scan_cache().lock() {
+    let out = progress.found.clone();
+    if let Ok(mut cache) = cache.lock() {
         if cache.len() >= CUT_CACHE_CAP {
             cache.clear();
         }
         cache.insert(path.to_path_buf(), progress);
     }
     Ok(out)
+}
+
+/// Fold the lines of `path` appended since the last pass through `step` into a
+/// [`Scan`], and return the scan of the whole record (A18).
+pub(crate) fn scan_incremental(
+    path: &Path,
+    since_ms: u64,
+    step: impl FnMut(&serde_json::Value, &mut Scan),
+) -> Result<Scan, ReadError> {
+    fold_appended(scan_cache(), path, since_ms, step)
 }
 
 /// Resolve a wall-clock time in the IANA zone `tz` to epoch milliseconds.
@@ -1051,7 +1068,8 @@ mod tests {
             r#"{"timestamp":"2026-10-27T06:01:00Z","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I am halfway"}]}}"#,
             r#"{"timestamp":"2026-10-27T06:02:00Z","type":"user","message":{"role":"user","content":[{"type":"text","text":"carry on"}]}}"#,
         ]
-        .join("\n");
+        .join("\n")
+            + "\n";
         std::fs::write(dir.join("s.jsonl"), lines).unwrap();
         let tail = chat_tail("claude", home.path(), cwd).expect("a tail");
         assert!(!tail.contains("the brief"), "{tail}");
@@ -1073,6 +1091,111 @@ mod tests {
         assert_eq!(seen, vec![Some(2)], "the finished line is read once");
     }
 
+    /// A18: a second pass over a grown record steps over the new lines only
+    /// (before: every line of the file, on every pass).
+    #[test]
+    fn a_second_pass_reads_only_the_appended_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.jsonl");
+        let mut text = String::new();
+        for n in 0..5000 {
+            text.push_str(&format!("{{\"n\":{n}}}\n"));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let mut steps = 0;
+        scan_incremental(&path, 0, |_, _| steps += 1).unwrap();
+        assert_eq!(steps, 5000);
+        text.push_str("{\"n\":5000}\n{\"n\":5001}\n");
+        std::fs::write(&path, &text).unwrap();
+        let mut steps = 0;
+        scan_incremental(&path, 0, |_, _| steps += 1).unwrap();
+        assert_eq!(steps, 2, "only the two appended lines are read");
+    }
+
+    /// A18/NA18 for `chat_tail` itself: on a large transcript, a second pass
+    /// reads only the bytes appended since the first. Before, `chat_tail` ran
+    /// `each_json_line` over the whole file on every pass (the same byte count
+    /// as pass 1, measured below as `whole`).
+    #[test]
+    fn a_second_chat_tail_pass_reads_only_the_appended_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/tmp/worktree-bytes");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
+        let dir = home.path().join(".claude").join("projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |role: &str, text: &str| {
+            format!(
+                "{{\"type\":\"{role}\",\"message\":{{\"role\":\"{role}\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n"
+            )
+        };
+        let path = dir.join("s.jsonl");
+        let mut text = line("user", "the brief");
+        for n in 0..5000 {
+            text.push_str(&line(
+                "assistant",
+                &format!("message number {n} {}", "x".repeat(60)),
+            ));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let total = text.len() as u64;
+
+        BYTES_READ.with(|n| n.set(0));
+        chat_tail("claude", home.path(), cwd).unwrap();
+        let first = BYTES_READ.with(|n| n.get());
+        assert_eq!(first, total, "the first pass reads the whole record once");
+
+        let appended = line("assistant", "fresh one") + &line("assistant", "fresh two");
+        text.push_str(&appended);
+        std::fs::write(&path, &text).unwrap();
+        BYTES_READ.with(|n| n.set(0));
+        let tail = chat_tail("claude", home.path(), cwd).unwrap();
+        let second = BYTES_READ.with(|n| n.get());
+        eprintln!("chat_tail bytes read: pass 1 {first}, pass 2 {second}");
+        assert!(tail.contains("fresh two"), "{tail}");
+        assert_eq!(
+            second,
+            appended.len() as u64,
+            "the second pass reads {second} of {} bytes (before: all of them)",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn the_chat_tail_follows_a_growing_record_without_rereading_it() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/tmp/worktree-grow");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
+        let dir = home.path().join(".claude").join("projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |role: &str, text: &str| {
+            format!(
+                "{{\"type\":\"{role}\",\"message\":{{\"role\":\"{role}\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n"
+            )
+        };
+        let path = dir.join("s.jsonl");
+        let mut text = line("user", "the brief") + &line("assistant", "first");
+        std::fs::write(&path, &text).unwrap();
+        let tail = chat_tail("claude", home.path(), cwd).unwrap();
+        assert!(
+            tail.contains("agent: first") && !tail.contains("the brief"),
+            "{tail}"
+        );
+        text.push_str(&line("assistant", "second"));
+        std::fs::write(&path, &text).unwrap();
+        let tail = chat_tail("claude", home.path(), cwd).unwrap();
+        assert!(
+            tail.contains("agent: first") && tail.contains("agent: second"),
+            "{tail}"
+        );
+        assert!(!tail.contains("the brief"), "{tail}");
+    }
+
     #[test]
     fn a_long_chat_keeps_only_the_last_twelve_entries_after_the_brief() {
         let home = tempfile::tempdir().unwrap();
@@ -1091,7 +1214,7 @@ mod tests {
                 r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"said {n}"}}]}}}}"#
             ));
         }
-        std::fs::write(dir.join("s.jsonl"), lines.join("\n")).unwrap();
+        std::fs::write(dir.join("s.jsonl"), lines.join("\n") + "\n").unwrap();
         let tail = chat_tail("claude", home.path(), cwd).expect("a tail");
         assert!(!tail.contains("the brief"), "{tail}");
         assert!(!tail.contains("said 27"), "{tail}");

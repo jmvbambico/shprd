@@ -1127,8 +1127,7 @@ mod tests {
         ] {
             let mut state = run_with_a_task();
             let record = record("q-1", None, None);
-            state
-                .asks
+            std::sync::Arc::make_mut(&mut state.asks)
                 .insert(("T1".to_string(), record.id.clone()), record);
             assert_eq!(snapshot(&state, NOW).asks.len(), 1, "open while queued");
             state.task_mut("T1").expect("task").status = status;
@@ -1317,7 +1316,7 @@ mod tests {
         // task back after the task had landed: a board reading `needs` would ask
         // a person to approve work that is already in.
         let mut state = run_with_a_task();
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: "T1 is ready to land: run `shprd approve T1`".to_string(),
             default_action: "wait for a human to approve T1".to_string(),
@@ -1339,7 +1338,7 @@ mod tests {
         );
 
         // A run-wide escalation is not a task's, so it stays.
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: None,
             body: "the orchestrator is waiting on its own prompt".to_string(),
             default_action: "answer it in its tab".to_string(),
@@ -1394,7 +1393,7 @@ mod tests {
             1,
             2,
         );
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: body.clone(),
             default_action: String::from("retry, take it, or drop it"),
@@ -1402,7 +1401,7 @@ mod tests {
             by_agent: false,
             at_ms: 0,
         });
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
             AskRecord {
                 id: shprd_core::gate::rounds_spent_ask(1),
@@ -1471,7 +1470,7 @@ mod tests {
                 gates: Vec::new(),
                 reviews: Vec::new(),
             });
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: format!(
                 "{}no workspace",
@@ -1545,7 +1544,7 @@ mod tests {
             1,
             1,
         );
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: body.clone(),
             default_action: String::from(shprd_core::gate::ESCALATION_ACTION),
@@ -1553,7 +1552,7 @@ mod tests {
             by_agent: false,
             at_ms: 0,
         });
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
             AskRecord {
                 id: shprd_core::gate::rounds_spent_ask(1),
@@ -1603,7 +1602,7 @@ mod tests {
         // Bug 4 of gate run #4: the row said Working while the card sat in
         // `needs`. The derived word and the card now come from one place.
         let mut state = run_with_a_task();
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: String::from("T1: the engine's review did not start: no workspace yet"),
             default_action: String::from("create the workspace"),
@@ -1634,15 +1633,15 @@ mod tests {
         // `GET /api/asks` — otherwise a card would offer an ask that answers
         // with `Expired`.
         let mut state = RunState::default();
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "open".to_string()),
             record("open", None, None),
         );
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "expired".to_string()),
             record("expired", Some(5_000), None),
         );
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "answered".to_string()),
             record("answered", None, Some("allow")),
         );
@@ -1665,7 +1664,7 @@ mod tests {
             "the stored state stays its own field"
         );
 
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "ask-1".to_string()),
             record("ask-1", None, None),
         );
@@ -1678,7 +1677,7 @@ mod tests {
         );
 
         // The answer takes it back out.
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "ask-1".to_string()),
             record("ask-1", None, Some("allow")),
         );
@@ -2492,7 +2491,7 @@ mod tests {
             snap.tasks[0].derived
         );
         // An operational card: not the person's (an agent's ask is, see the views test).
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             seq: 90,
             task: Some("T1".to_string()),
             body: "review brief not delivered".to_string(),
@@ -2538,8 +2537,7 @@ mod tests {
         }
         let mut ask = record("ask-1", None, None);
         ask.task = "T7".to_string();
-        state
-            .asks
+        std::sync::Arc::make_mut(&mut state.asks)
             .insert(("T7".to_string(), "ask-1".to_string()), ask);
         let mut snap = snapshot(&state, NOW);
         let mut landing = LandWaits::default();
@@ -2584,7 +2582,7 @@ mod tests {
             worktree: "/wt".to_string(),
             branch: "b".to_string(),
         }]);
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             seq: 90,
             task: Some("T1".to_string()),
             body: "review brief not delivered".to_string(),
@@ -2608,8 +2606,8 @@ mod tests {
             by_agent,
             at_ms: 0,
         };
-        state.escalations.push(escalation(90, false));
-        state.escalations.push(escalation(91, true));
+        std::sync::Arc::make_mut(&mut state.escalations).push(escalation(90, false));
+        std::sync::Arc::make_mut(&mut state.escalations).push(escalation(91, true));
         let needs = snapshot(&state, NOW).needs;
         let for_you = |seq| {
             needs

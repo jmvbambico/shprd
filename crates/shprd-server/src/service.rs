@@ -119,17 +119,71 @@ pub struct ServiceRecord {
 /// A failure is the step's own business: it must not turn a recorded write into
 /// an error the client sees.
 #[derive(Clone)]
-pub struct AfterWrite(std::sync::Arc<dyn Fn(&Path) + Send + Sync>);
+pub struct AfterWrite {
+    step: std::sync::Arc<dyn Fn(&Path) + Send + Sync>,
+    /// Per repository: is a step running, and did another write arrive meanwhile.
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>>,
+}
 
 impl AfterWrite {
     /// Wraps `step`, which receives the repository the action wrote to.
     pub fn new(step: impl Fn(&Path) + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(step))
+        Self {
+            step: std::sync::Arc::new(step),
+            busy: Default::default(),
+        }
     }
 
-    /// Runs the step for `repo`.
+    /// Runs the step for `repo`, once for every burst of writes.
+    ///
+    /// The step is a full projection of the log (NS30). A write that arrives
+    /// while one is running does not start another full load: it marks the
+    /// repository dirty and returns, and the running step goes round once more,
+    /// so a burst of N writes costs at most two projections and the document
+    /// still ends at the newest write. No lock is held while the step runs.
     pub fn call(&self, repo: &Path) {
-        (self.0)(repo);
+        {
+            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            match busy.get_mut(repo) {
+                Some(dirty) => {
+                    *dirty = true;
+                    return;
+                }
+                None => {
+                    busy.insert(repo.to_path_buf(), false);
+                }
+            }
+        }
+        // A step that panics must not leave the repository marked busy. A
+        // panic propagates to this caller only; a write that set `dirty` while
+        // it ran is not lost to the board for long, because the next write to
+        // the repository starts a fresh pass over the whole log.
+        // The normal exit removes the entry in the same lock hold that saw
+        // `dirty == false`, so no write can slip in between the check and the
+        // removal; the guard only covers a panic.
+        struct Release<'a>(&'a AfterWrite, &'a Path, bool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                if self.2 {
+                    return;
+                }
+                let mut busy = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+                busy.remove(self.1);
+            }
+        }
+        let mut release = Release(self, repo, false);
+        loop {
+            (self.step)(repo);
+            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            match busy.get_mut(repo) {
+                Some(dirty) if *dirty => *dirty = false,
+                _ => {
+                    busy.remove(repo);
+                    release.2 = true;
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1015,6 +1069,98 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// NS30: a burst of writes does not project once per write. Before: 8
+    /// concurrent writes ran the step 8 times (8 full loads); now the one
+    /// running step goes round once more.
+    #[test]
+    fn a_burst_of_writes_projects_at_most_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let counted = runs.clone();
+        let after = AfterWrite::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = go_rx.lock().unwrap().recv();
+        });
+        let repo = PathBuf::from("/repo");
+        let first = {
+            let (after, repo) = (after.clone(), repo.clone());
+            std::thread::spawn(move || after.call(&repo))
+        };
+        entered_rx.recv().unwrap();
+        // The step is mid-projection: seven more writes arrive and return.
+        for _ in 0..7 {
+            after.call(&repo);
+        }
+        go_tx.send(()).unwrap();
+        entered_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "8 writes, 2 projections");
+        // A later write projects again.
+        let again = std::thread::spawn({
+            let (after, repo) = (after.clone(), repo.clone());
+            move || after.call(&repo)
+        });
+        entered_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        again.join().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// A write that arrives during the last pass is still projected: the final
+    /// dirty check and the entry removal are one lock hold, so no write can
+    /// land between them and be dropped.
+    #[test]
+    fn a_write_during_the_last_pass_is_still_projected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let counted = runs.clone();
+        let after = AfterWrite::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = go_rx.lock().unwrap().recv();
+        });
+        let repo = PathBuf::from("/repo");
+        let first = {
+            let (after, repo) = (after.clone(), repo.clone());
+            std::thread::spawn(move || after.call(&repo))
+        };
+        entered_rx.recv().unwrap();
+        // One write during the pass makes a second pass; a write during that
+        // second (last) pass must make a third.
+        after.call(&repo);
+        go_tx.send(()).unwrap();
+        entered_rx.recv().unwrap();
+        after.call(&repo);
+        go_tx.send(()).unwrap();
+        entered_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            3,
+            "the last write is projected"
+        );
+        // Nothing is left marked busy: the next write starts its own pass.
+        let again = std::thread::spawn({
+            let (after, repo) = (after.clone(), repo.clone());
+            move || after.call(&repo)
+        });
+        entered_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        again.join().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+    }
 
     #[test]
     fn a_token_is_made_once_and_kept_private() {
