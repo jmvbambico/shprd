@@ -212,25 +212,66 @@ fn cut_progress()
 pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadError> {
     let connection = open_read_only(db)?;
     let directory = session_dir.to_string_lossy().to_string();
+    // A18: the session is found first and progress is kept per database and
+    // directory, so a pass reads only the messages written since the last one.
+    // The newest message is read again each pass: its parts may still be
+    // arriving after its row was written.
+    let session: Option<String> = connection
+        .query_row(
+            &format!(
+                "SELECT id FROM session WHERE directory = ?1{} \
+                 ORDER BY time_updated DESC LIMIT 1",
+                root_only(&connection)
+            ),
+            (&directory,),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| ReadError::storage(db, e))?;
+    let Some(session) = session else {
+        return Err(ReadError::storage(db, "no message rows to read"));
+    };
+    let key = (db.to_path_buf(), directory);
+    let mut progress = chat_progress()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.remove(&key))
+        .filter(|kept| kept.session == session)
+        .unwrap_or_else(|| ChatProgress {
+            session: session.clone(),
+            created: i64::MIN,
+            id: String::new(),
+            said: Vec::new(),
+            last_id: None,
+        });
     let mut messages = connection
-        .prepare(&format!(
-            "SELECT m.id, m.data FROM message m \
-             JOIN session s ON m.session_id = s.id \
-             WHERE s.id = (SELECT id FROM session WHERE directory = ?1{} \
-                           ORDER BY time_updated DESC LIMIT 1) \
+        .prepare(
+            "SELECT m.id, m.data, m.time_created FROM message m \
+             WHERE m.session_id = ?1 \
+               AND (m.time_created > ?2 OR (m.time_created = ?2 AND m.id >= ?3)) \
              ORDER BY m.time_created, m.id",
-            root_only(&connection)
-        ))
+        )
         .map_err(|e| ReadError::storage(db, e))?;
     let rows = messages
-        .query_map((&directory,), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        .query_map((&session, progress.created, &progress.id), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(|e| ReadError::storage(db, e))?;
-    let mut said = Vec::new();
-    let mut any = false;
     for row in rows {
-        let (id, data) = row.map_err(|e| ReadError::storage(db, e))?;
+        let (id, data, created) = row.map_err(|e| ReadError::storage(db, e))?;
+        #[cfg(test)]
+        ROWS_READ.with(|n| n.set(n.get() + 1));
+        progress.created = created;
+        progress.id = id.clone();
+        // The message read again last pass is replaced, not repeated.
+        if progress.last_id.as_deref() == Some(id.as_str()) {
+            progress.said.pop();
+            progress.last_id = None;
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
             continue;
         };
@@ -239,13 +280,45 @@ pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadErr
             Some("user") => true,
             _ => continue,
         };
-        any = true;
-        said.push((person, part_text(&connection, &id)));
+        progress.said.push((person, part_text(&connection, &id)));
+        progress.last_id = Some(id);
+    }
+    let any = !progress.said.is_empty() || progress.created != i64::MIN;
+    let text = super::tail_lines(progress.said.clone());
+    if let Ok(mut cache) = chat_progress().lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, progress);
     }
     if !any {
         return Err(ReadError::storage(db, "no message rows to read"));
     }
-    Ok(super::tail_lines(said))
+    Ok(text)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Message rows `chat_tail_sqlite` has read on this thread (test only).
+    static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the chat reader stopped in one session of one database.
+struct ChatProgress {
+    session: String,
+    created: i64,
+    id: String,
+    said: Vec<(bool, String)>,
+    last_id: Option<String>,
+}
+
+/// Chat progress per `(database, directory)`, bounded like the cut progress.
+fn chat_progress()
+-> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), ChatProgress>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, String), ChatProgress>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 /// The words of one message's parts, or empty when the table or row is absent.
@@ -636,6 +709,46 @@ mod tests {
             .execute("DELETE FROM message WHERE id = 'm0'", ())
             .unwrap();
         assert_eq!(cut_sqlite(&path, worktree).unwrap().unwrap().tries, 2);
+    }
+
+    /// A18: a second chat pass reads the newest message again and the new ones,
+    /// not the whole session; the words of a message that grew are picked up.
+    #[test]
+    fn a_second_chat_pass_reads_only_new_rows() {
+        let worktree = Path::new("/tmp/worktree");
+        let rows: Vec<_> = (0..200)
+            .map(|i| {
+                let at = 1_793_073_000_000 + i;
+                let data = if i % 2 == 0 { user(at) } else { assistant(at, None) };
+                ("s1", "/tmp/worktree", at, data)
+            })
+            .collect();
+        let refs: Vec<_> = rows.iter().map(|(a, b, c, d)| (*a, *b, *c, d.as_str())).collect();
+        let (_dir, path) = fixture("opencode.db", &refs);
+        add_words(&path, 199, "first words");
+        ROWS_READ.with(|n| n.set(0));
+        let first = chat_tail_sqlite(&path, worktree).unwrap();
+        assert_eq!(ROWS_READ.with(|n| n.get()), 200);
+        assert!(first.contains("first words"), "{first}");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO part (id, message_id, data) VALUES ('p-late', (SELECT id FROM message ORDER BY time_created DESC, id DESC LIMIT 1), ?1)",
+                (r#"{"text":"late words"}"#,),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('m999', 's1', 1793073999000, 1793073999000, ?1)",
+                (&user(1_793_073_999_000),),
+            )
+            .unwrap();
+        ROWS_READ.with(|n| n.set(0));
+        let second = chat_tail_sqlite(&path, worktree).unwrap();
+        // Before the fix: 201 rows. After: the newest old row and the new one.
+        assert_eq!(ROWS_READ.with(|n| n.get()), 2);
+        assert!(second.contains("late words"), "{second}");
+        assert!(second.contains("person:"), "{second}");
     }
 
     #[test]
