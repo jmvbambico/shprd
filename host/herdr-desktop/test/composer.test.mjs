@@ -255,9 +255,9 @@ test("choosing a model writes the Settings keys once, restarts the coordinator a
   });
   view.chat = { ...empty(), session: "s1", messages: [{ role: "user", text: "earlier", tools: [], at_ms: 1 }] };
   // Two answers of the menu (a model, then a level), then quiet.
-  herdr.setShared(PICK_KEY, { key: "chat:coordinator", field: "selection", value: { agent: "claude", model: "sonnet", effort: null, fast: false, perm: null }, at: 1 });
+  herdr.setShared(PICK_KEY, { key: view.pickKey, field: "selection", value: { agent: "claude", model: "sonnet", effort: null, fast: false, perm: null }, at: 1 });
   view.takeReply();
-  herdr.setShared(PICK_KEY, { key: "chat:coordinator", field: "selection", value: { agent: "claude", model: "sonnet", effort: "high", fast: false, perm: null }, at: 2 });
+  herdr.setShared(PICK_KEY, { key: view.pickKey, field: "selection", value: { agent: "claude", model: "sonnet", effort: "high", fast: false, perm: null }, at: 2 });
   view.takeReply();
   assert.equal(timers.length, 2);
   timers[0].fn();
@@ -282,13 +282,24 @@ test("another window's answer, and a refused write, change nothing for good", as
   other.view.takeReply();
   assert.equal(other.timers.length, 0, "Settings' own answers are not the chat's");
   const { view, calls, timers } = panel({ refuse: true, state: { live_agents: [{ role: "coordinator", state: "idle" }] } });
-  herdr.setShared(PICK_KEY, { key: "chat:coordinator", field: "selection", value: { agent: "claude", model: "sonnet", effort: "high", fast: false, perm: null }, at: 11 });
+  herdr.setShared(PICK_KEY, { key: view.pickKey, field: "selection", value: { agent: "claude", model: "sonnet", effort: "high", fast: false, perm: null }, at: 11 });
   view.takeReply();
   timers[0].fn();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(view.refusal, "refused");
   assert.ok(!calls.some((c) => c.method === "RESTART"), "a refused write restarts nothing");
   assert.equal(view.modelWords(), "Opus 5.5 · Medium", "the earlier write was put back");
+});
+
+test("ND18: two loaded chats do not both take one model answer", () => {
+  const a = panel();
+  const b = panel();
+  assert.notEqual(a.view.pickKey, b.view.pickKey);
+  herdr.setShared(PICK_KEY, { key: a.view.pickKey, field: "selection", value: { agent: "claude", model: "sonnet", effort: null, fast: false, perm: null }, at: 50 });
+  a.view.takeReply();
+  b.view.takeReply();
+  assert.equal(a.timers.length, 1, "the chat that opened the menu takes it");
+  assert.equal(b.timers.length, 0, "the other chat does not");
 });
 
 test("attached files go with the message by path, are kept when it is refused, and clear when it is sent", async () => {

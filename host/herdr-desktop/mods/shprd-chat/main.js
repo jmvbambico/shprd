@@ -463,9 +463,18 @@ export default class Chat extends View {
       if (next.restarted) {
         // The same service shown for another repository keeps every conversation;
         // a service that restarted wrote none of the cursors held.
-        const sameService = this.client !== null && this.client.id() === next.client.id();
-        this.forget(!sameService);
+        // A restart keeps the conversations too: the cursors are positions in the transcript,
+        // which a restarted service still has (ND24); only another repository's switch clears.
+        this.forget(false);
       }
+      // The board is one slot: another repository's cards are not drawn in this one's chat.
+      const folder = next.client.folder ?? null;
+      if (this.boardFolder !== undefined && this.boardFolder !== folder) {
+        this.state = null;
+        this.asks = null;
+        this.boardDue = true;
+      }
+      this.boardFolder = folder;
       this.client = next.client;
       this.carry();
       // The conversation this read is for: a switch of space while it runs makes
@@ -803,7 +812,7 @@ export default class Chat extends View {
       at: place,
       props: {
         mode: "models",
-        key: "chat:coordinator",
+        key: this.pickKey,
         current: sel,
         menus: this.menus,
         icons: this.icons,
@@ -831,6 +840,15 @@ export default class Chat extends View {
   }
 
   /**
+   * The key this chat's model menu answers under: one per chat, so two loaded chats never both
+   * take one answer (ND18).
+   */
+  get pickKey() {
+    this.pickKeyOf ??= `chat:coordinator:${Math.random().toString(36).slice(2, 10)}`;
+    return this.pickKeyOf;
+  }
+
+  /**
    * Takes what the model menu answered. The menu answers on every change (a model, then
    * a level), so the switch waits until the answers stop, then writes them once and
    * restarts the coordinator once. Answers of the Settings window are not this chat's.
@@ -839,7 +857,7 @@ export default class Chat extends View {
     const reply = shared(PICK_KEY);
     if (!reply || reply.at === (this.lastReply ?? null) || typeof reply.key !== "string") return;
     this.lastReply = reply.at;
-    if (reply.key !== "chat:coordinator" || reply.field !== "selection" || !reply.value) return;
+    if (reply.key !== this.pickKey || reply.field !== "selection" || !reply.value) return;
     this.pickSeq = (this.pickSeq ?? 0) + 1;
     const stamp = this.pickSeq;
     this.picked = { value: reply.value, stamp };
