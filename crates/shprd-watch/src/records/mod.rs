@@ -787,6 +787,12 @@ fn tail_cache() -> &'static ProgressCache<TailProgress> {
     CACHE.get_or_init(Default::default)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes of complete lines [`fold_appended`] has stepped over on this thread.
+    static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// How many leading bytes tell one record from another written over it.
 const SCAN_HEAD: usize = 256;
 
@@ -843,6 +849,8 @@ fn fold_appended<S: Clone + Default>(
         if line.last() != Some(&b'\n') {
             break;
         }
+        #[cfg(test)]
+        BYTES_READ.with(|n| n.set(n.get() + line.len() as u64));
         progress.offset += line.len() as u64;
         let parsed = std::str::from_utf8(&line)
             .ok()
@@ -1113,6 +1121,57 @@ mod tests {
         let mut steps = 0;
         scan_incremental(&path, 0, |_, _| steps += 1).unwrap();
         assert_eq!(steps, 2, "only the two appended lines are read");
+    }
+
+    /// A18/NA18 for `chat_tail` itself: on a large transcript, a second pass
+    /// reads only the bytes appended since the first. Before, `chat_tail` ran
+    /// `each_json_line` over the whole file on every pass (the same byte count
+    /// as pass 1, measured below as `whole`).
+    #[test]
+    fn a_second_chat_tail_pass_reads_only_the_appended_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/tmp/worktree-bytes");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
+        let dir = home.path().join(".claude").join("projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |role: &str, text: &str| {
+            format!(
+                "{{\"type\":\"{role}\",\"message\":{{\"role\":\"{role}\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n"
+            )
+        };
+        let path = dir.join("s.jsonl");
+        let mut text = line("user", "the brief");
+        for n in 0..5000 {
+            text.push_str(&line(
+                "assistant",
+                &format!("message number {n} {}", "x".repeat(60)),
+            ));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let total = text.len() as u64;
+
+        BYTES_READ.with(|n| n.set(0));
+        chat_tail("claude", home.path(), cwd).unwrap();
+        let first = BYTES_READ.with(|n| n.get());
+        assert_eq!(first, total, "the first pass reads the whole record once");
+
+        let appended = line("assistant", "fresh one") + &line("assistant", "fresh two");
+        text.push_str(&appended);
+        std::fs::write(&path, &text).unwrap();
+        BYTES_READ.with(|n| n.set(0));
+        let tail = chat_tail("claude", home.path(), cwd).unwrap();
+        let second = BYTES_READ.with(|n| n.get());
+        eprintln!("chat_tail bytes read: pass 1 {first}, pass 2 {second}");
+        assert!(tail.contains("fresh two"), "{tail}");
+        assert_eq!(
+            second,
+            appended.len() as u64,
+            "the second pass reads {second} of {} bytes (before: all of them)",
+            text.len()
+        );
     }
 
     #[test]

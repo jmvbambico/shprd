@@ -105,7 +105,7 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
     if state.escalations.is_empty() {
         out.push("none".to_string());
     } else {
-        for escalation in &state.escalations {
+        for escalation in state.escalations.iter() {
             out.push(format!("- {}", cell(&escalation.body)));
         }
     }

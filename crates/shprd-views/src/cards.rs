@@ -203,7 +203,7 @@ impl<'a> EscalationIndex<'a> {
     /// Index every escalation in `state` in one pass.
     pub fn new(state: &'a RunState) -> Self {
         let mut index = Self::default();
-        for escalation in &state.escalations {
+        for escalation in state.escalations.iter() {
             if let Some(task) = escalation.task.as_deref() {
                 index.by_task.entry(task).or_default().push(escalation);
             } else if is_update_failure(escalation) {
@@ -728,7 +728,7 @@ mod tests {
             String::from("T1"),
             task(TaskStatus::Failed, vec![attempt(1)]).into(),
         );
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             (String::from("T1"), gate::rounds_spent_ask(1)),
             AskRecord {
                 id: gate::rounds_spent_ask(1),
@@ -756,7 +756,7 @@ mod tests {
             by_agent: false,
             at_ms: 0,
         };
-        state.escalations.push(escalation.clone());
+        std::sync::Arc::make_mut(&mut state.escalations).push(escalation.clone());
         (state, escalation)
     }
 
@@ -1121,7 +1121,7 @@ mod tests {
         let ok = |seq| mk(seq, update_settled_body("9.9"), "nothing needs doing");
         let cards = |all: Vec<Escalation>| -> usize {
             let state = RunState {
-                escalations: all.clone(),
+                escalations: all.clone().into(),
                 ..Default::default()
             };
             all.iter().filter_map(|e| card(&state, e)).count()
@@ -1169,7 +1169,7 @@ mod tests {
                 task(TaskStatus::Failed, vec![attempt(1)]).into(),
             );
             for k in 0..5u64 {
-                state.escalations.push(Escalation {
+                std::sync::Arc::make_mut(&mut state.escalations).push(Escalation {
                     task: Some(id.clone()),
                     body: format!(
                         "{id} lint step has failed the same way (attempt 1): boom {}",
@@ -1186,7 +1186,7 @@ mod tests {
         assert_eq!(index.of_task("T7").len(), 5);
         assert!(index.of_task("nope").is_empty());
         let mut drawn = 0;
-        for escalation in &state.escalations {
+        for escalation in state.escalations.iter() {
             let fast = card_at_indexed(&state, &index, escalation, 0);
             assert_eq!(fast, card_at(&state, escalation, 0));
             drawn += usize::from(fast.is_some());
@@ -1248,7 +1248,7 @@ mod tests {
             repeated_failure_family(&x1.body),
             repeated_failure_family(&y.body)
         );
-        state.escalations = vec![x1.clone(), y.clone(), x2.clone()];
+        state.escalations = std::sync::Arc::new(vec![x1.clone(), y.clone(), x2.clone()]);
         assert!(!drawn(&state, &x1), "replaced by Y");
         assert!(!drawn(&state, &y), "replaced by the last X");
         assert!(
@@ -1257,18 +1257,19 @@ mod tests {
         );
         // X, Y, X, X: the third X repeats its immediate predecessor; the second
         // X stays the one card.
-        state.escalations = vec![x1.clone(), y.clone(), x2.clone(), x3.clone()];
+        state.escalations =
+            std::sync::Arc::new(vec![x1.clone(), y.clone(), x2.clone(), x3.clone()]);
         assert!(drawn(&state, &x2));
         assert!(!drawn(&state, &x3));
         // An identical immediate predecessor is the card already drawn.
-        state.escalations = vec![x1.clone(), x2.clone(), x3.clone()];
+        state.escalations = std::sync::Arc::new(vec![x1.clone(), x2.clone(), x3.clone()]);
         assert!(drawn(&state, &x1));
         assert!(!drawn(&state, &x2));
         assert!(!drawn(&state, &x3));
         // A card about something else raised in between is not part of the
         // family's sequence: the repeat is still the card already drawn.
         let other = raised(6, "T1 is ready to land: Review and Accept it", "wait");
-        state.escalations = vec![x1.clone(), other, x2.clone()];
+        state.escalations = std::sync::Arc::new(vec![x1.clone(), other, x2.clone()]);
         assert!(drawn(&state, &x1));
         assert!(!drawn(&state, &x2));
     }
@@ -1476,7 +1477,7 @@ mod tests {
             gate::UPDATE_FAILED_ACTIONS[2],
         );
         let state = RunState {
-            escalations: vec![a.clone(), b.clone(), c.clone()],
+            escalations: vec![a.clone(), b.clone(), c.clone()].into(),
             ..Default::default()
         };
         assert!(card_at(&state, &a, 0).is_none());
@@ -1487,7 +1488,7 @@ mod tests {
         assert_eq!(ids(&newest), ["ask_assistant", "dismiss"]);
         // A failure that leaves shprd as it was is a notice with only Dismiss.
         let state = RunState {
-            escalations: vec![a.clone()],
+            escalations: vec![a.clone()].into(),
             ..Default::default()
         };
         let only = card_at(&state, &a, 0).unwrap();
@@ -1536,7 +1537,8 @@ mod tests {
             "retry",
         );
         let mut state = run_with(TaskStatus::Failed);
-        state.escalations = vec![first.clone(), second.clone(), other_step.clone()];
+        state.escalations =
+            std::sync::Arc::new(vec![first.clone(), second.clone(), other_step.clone()]);
         assert!(
             card_at(&state, &first, 0).is_none(),
             "the older repeat folds away"
@@ -1556,7 +1558,7 @@ mod tests {
         let first = raised(5, body, "retry");
         let again = raised(9, body, "retry");
         let mut state = run_with(TaskStatus::Failed);
-        state.escalations = vec![first.clone(), again.clone()];
+        state.escalations = std::sync::Arc::new(vec![first.clone(), again.clone()]);
         assert!(card_at(&state, &first, 0).is_some(), "the first card stays");
         assert!(
             card_at(&state, &again, 0).is_none(),

@@ -143,7 +143,7 @@ pub(crate) fn close_stale_asks(
 ) {
     let queue = shprd_core::ask::AskQueue::for_repo(&env.ctx.root);
     let engine = env.ctx.as_actor(Actor::Engine);
-    for ((task, ask), record) in &state.asks {
+    for ((task, ask), record) in state.asks.iter() {
         if record.answer.is_some() || record.expires_at_ms.is_some_and(|until| until <= now_ms) {
             continue;
         }

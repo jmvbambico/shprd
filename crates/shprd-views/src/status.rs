@@ -216,7 +216,7 @@ mod tests {
     /// The fixture with one open ask on `task`.
     fn asked(task: &str) -> RunState {
         let mut state = fixture::state();
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             (task.to_string(), "ask-1".to_string()),
             AskRecord {
                 id: "ask-1".to_string(),

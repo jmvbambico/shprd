@@ -1830,7 +1830,7 @@ impl Worker {
     /// are already ignored. A failure is a warning, never a failed pass: the
     /// work in the task matters more than a tidy `git status`.
     fn repair_worktree_excludes(&self, state: &RunState) {
-        for ((kind, name), record) in &state.resources {
+        for ((kind, name), record) in state.resources.iter() {
             if *kind != ResourceKind::Worktree || record.status != ResourceStatus::Live {
                 continue;
             }
@@ -4765,14 +4765,14 @@ mod diverged_tests {
         assert!(
             matches!(&first[..], [EventKind::Escalated { task: None, body, .. }] if body == BODY)
         );
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         assert!(diverged_events("main", &kept(), &state).is_empty());
     }
 
     #[test]
     fn a_dismissal_sticks_for_the_same_commits_and_a_new_set_is_a_new_card() {
         let mut state = RunState::default();
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         state.dismissed_needs.insert(5);
         assert!(diverged_events("main", &kept(), &state).is_empty());
         let other = Realign::Kept(vec!["def5678 other".to_string()]);
@@ -4782,7 +4782,7 @@ mod diverged_tests {
     #[test]
     fn the_engine_retires_the_card_once_the_cause_is_gone() {
         let mut state = RunState::default();
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         for gone in [Realign::Moved, Realign::Aligned] {
             let events = diverged_events("main", &gone, &state);
             assert!(matches!(
@@ -4800,7 +4800,7 @@ mod diverged_tests {
     #[test]
     fn a_card_the_engine_retired_is_raised_again_when_the_cause_returns() {
         let mut state = RunState::default();
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         state.dismissed_needs.insert(5);
         state.retired_needs.insert(5);
         assert_eq!(diverged_events("main", &kept(), &state).len(), 1);

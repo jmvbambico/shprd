@@ -305,7 +305,7 @@ fn escalation_lines(state: &RunState, events: &[Event]) -> Vec<String> {
     // Each escalation scanned the whole log, and the brief is drawn on every
     // board derive: one index, read once per escalation (A48).
     let index = resolver_index(events);
-    for escalation in &state.escalations {
+    for escalation in state.escalations.iter() {
         let by = resolved_in(escalation, &index);
         if by.is_none() && cards::card(state, escalation).is_some() {
             open.push(escalation);

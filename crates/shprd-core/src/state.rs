@@ -26,7 +26,7 @@ pub struct RunState {
     /// Agents seen in this run, keyed by id.
     pub agents: BTreeMap<AgentId, AgentInfo>,
     /// Escalations raised during the run, in order.
-    pub escalations: Vec<Escalation>,
+    pub escalations: Arc<Vec<Escalation>>,
     /// Sequence numbers of escalations a person dismissed.
     pub dismissed_needs: std::collections::BTreeSet<u64>,
     /// The subset of [`Self::dismissed_needs`] the engine retired itself because
@@ -46,7 +46,7 @@ pub struct RunState {
     /// The queue's files hold the same asks; the fold is what the board and
     /// the derived status read, so an answer recorded here is the one every
     /// view sees.
-    pub asks: BTreeMap<(TaskId, AskId), AskRecord>,
+    pub asks: Arc<BTreeMap<(TaskId, AskId), AskRecord>>,
     /// Rule overrides that name no task, so they apply to the whole run.
     ///
     /// Per-task overrides live on [`Task::overrides`]; these have no task to
@@ -58,7 +58,7 @@ pub struct RunState {
     /// This ledger is what makes cleanup safe: the janitor may only remove
     /// what shprd itself recorded here, never whatever happens to look like
     /// its own work.
-    pub resources: BTreeMap<(ResourceKind, String), ResourceRecord>,
+    pub resources: Arc<BTreeMap<(ResourceKind, String), ResourceRecord>>,
     /// Whether the run has finished.
     pub finished: bool,
     /// The tasks the finished run ended with unfinished, in log order.
@@ -209,11 +209,22 @@ impl RunState {
     /// than a walk of every ask the run ever raised: the fold calls it on
     /// every report, verdict, landing and override.
     fn open_asks_mut<'a>(&'a mut self, task: &'a str) -> impl Iterator<Item = &'a mut AskRecord> {
-        self.asks
-            .range_mut((task.to_string(), String::new())..)
-            .take_while(move |((owner, _), _)| owner == task)
-            .map(|(_, record)| record)
-            .filter(|record| record.answer.is_none())
+        // Copy the map for change only when this task has an open ask: a
+        // reader sharing it keeps it otherwise.
+        let any_open = self
+            .asks
+            .range((task.to_string(), String::new())..)
+            .take_while(|((owner, _), _)| owner == task)
+            .any(|(_, record)| record.answer.is_none());
+        any_open
+            .then(|| Arc::make_mut(&mut self.asks))
+            .into_iter()
+            .flat_map(move |asks| {
+                asks.range_mut((task.to_string(), String::new())..)
+                    .take_while(move |((owner, _), _)| owner == task)
+                    .map(|(_, record)| record)
+                    .filter(|record| record.answer.is_none())
+            })
     }
 
     /// Closes every open ask and escalation of `task`, recording `reason`.
@@ -224,7 +235,7 @@ impl RunState {
                 seq,
             });
         }
-        for escalation in &self.escalations {
+        for escalation in self.escalations.iter() {
             if escalation.task.as_deref() == Some(task)
                 && !self.dismissed_needs.contains(&escalation.seq)
             {
@@ -856,7 +867,7 @@ impl RunState {
                 created_at_ms,
                 expires_at_ms,
             } => {
-                self.asks.insert(
+                Arc::make_mut(&mut self.asks).insert(
                     (task.clone(), ask.clone()),
                     AskRecord {
                         id: ask.clone(),
@@ -872,7 +883,8 @@ impl RunState {
                 );
             }
             EventKind::AskAnswered { task, ask, answer } => {
-                if let Some(record) = self.asks.get_mut(&(task.clone(), ask.clone()))
+                if let Some(record) =
+                    Arc::make_mut(&mut self.asks).get_mut(&(task.clone(), ask.clone()))
                     && record.answer.is_none()
                 {
                     record.answer = Some(AskAnswerRecord {
@@ -1216,7 +1228,7 @@ impl RunState {
                 body,
                 default_action,
             } => {
-                self.escalations.push(Escalation {
+                Arc::make_mut(&mut self.escalations).push(Escalation {
                     task: task.clone(),
                     body: body.clone(),
                     default_action: default_action.clone(),
@@ -1269,7 +1281,7 @@ impl RunState {
                             record.status == ResourceStatus::Live && record.task == *task
                         }) => {}
                     ResourceAction::Created => {
-                        self.resources.insert(
+                        Arc::make_mut(&mut self.resources).insert(
                             key,
                             ResourceRecord {
                                 task: task.clone(),
@@ -1279,12 +1291,12 @@ impl RunState {
                         );
                     }
                     ResourceAction::Archived => {
-                        if let Some(record) = self.resources.get_mut(&key) {
+                        if let Some(record) = Arc::make_mut(&mut self.resources).get_mut(&key) {
                             record.status = ResourceStatus::Archived;
                         }
                     }
                     ResourceAction::Removed => {
-                        if let Some(record) = self.resources.get_mut(&key) {
+                        if let Some(record) = Arc::make_mut(&mut self.resources).get_mut(&key) {
                             record.status = ResourceStatus::Removed;
                         }
                     }

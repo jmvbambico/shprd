@@ -765,6 +765,37 @@ mod tests {
         assert!(fold.apply(Notice::Event(change)).is_empty());
     }
 
+    /// A23, measured: terminal records copied by publishes over a 500-terminal
+    /// state. Before the fix every publish deep-copied every terminal (500
+    /// record copies each, `Terminal` held by value, 5000 for ten events);
+    /// counting the terminals whose allocation differs from the previously
+    /// published one gives one per event now (10).
+    #[test]
+    fn a_publish_copies_one_terminal_record_not_all_of_them() {
+        let names: Vec<String> = (0..500).map(|n| format!("t{n}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut fold = Fold::new();
+        fold.apply(snapshot(10, &refs));
+        let mut copied = 0usize;
+        for seq in 11..21u64 {
+            let published = fold.state().clone();
+            fold.apply(Notice::Event(Change {
+                seq,
+                terminal: Some(names[(seq as usize) % 500].clone()),
+                machine: None,
+                kind: ChangeKind::Turn,
+                data: json!({"turn": seq}),
+            }));
+            let now = fold.state();
+            copied += now
+                .terminals
+                .iter()
+                .filter(|(name, terminal)| !Arc::ptr_eq(&published.terminals[*name], terminal))
+                .count();
+        }
+        assert_eq!(copied, 10, "each event copies only the terminal it changed");
+    }
+
     /// A23: a cloned state (what every publish makes) shares its terminals, and
     /// an event copies only the terminal it changes. Before, each event
     /// deep-cloned every terminal: with N terminals that was N record copies a

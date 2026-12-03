@@ -1317,7 +1317,7 @@ mod tests {
     /// A run whose ask `id` of `task` was answered with `answer`.
     fn answered_state(task: &str, id: &str, answer: Option<&str>) -> RunState {
         let mut state = RunState::default();
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             (task.to_string(), id.to_string()),
             crate::state::AskRecord {
                 id: id.to_string(),
@@ -1486,7 +1486,7 @@ mod tests {
 
     fn state_of(escalations: Vec<super::Escalation>) -> super::RunState {
         super::RunState {
-            escalations,
+            escalations: escalations.into(),
             ..Default::default()
         }
     }

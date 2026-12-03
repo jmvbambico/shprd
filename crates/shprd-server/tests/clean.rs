@@ -333,7 +333,8 @@ impl Fixture {
     fn cards(&self) -> Vec<String> {
         self.state()
             .escalations
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|escalation| escalation.body)
             .collect()
     }
