@@ -239,38 +239,39 @@ pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadErr
         .filter(|kept| kept.session == session)
         .unwrap_or_else(|| ChatProgress {
             session: session.clone(),
-            created: i64::MIN,
-            id: String::new(),
-            said: Vec::new(),
-            last_id: None,
+            rowid: 0,
+            said: std::collections::VecDeque::new(),
+            brief_rowid: None,
+            seen: false,
+            last_rowid: None,
         });
+    // The watermark is the table's own monotonic rowid, not a timestamp, so a
+    // row committed late (with an older `time_created`) is still after it.
     let mut messages = connection
         .prepare(
-            "SELECT m.id, m.data, m.time_created FROM message m \
-             WHERE m.session_id = ?1 \
-               AND (m.time_created > ?2 OR (m.time_created = ?2 AND m.id >= ?3)) \
-             ORDER BY m.time_created, m.id",
+            "SELECT m.rowid, m.id, m.data FROM message m \
+             WHERE m.session_id = ?1 AND m.rowid >= ?2 \
+             ORDER BY m.rowid",
         )
         .map_err(|e| ReadError::storage(db, e))?;
     let rows = messages
-        .query_map((&session, progress.created, &progress.id), |row| {
+        .query_map((&session, progress.rowid), |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
+                row.get::<_, String>(2)?,
             ))
         })
         .map_err(|e| ReadError::storage(db, e))?;
     for row in rows {
-        let (id, data, created) = row.map_err(|e| ReadError::storage(db, e))?;
+        let (rowid, id, data) = row.map_err(|e| ReadError::storage(db, e))?;
         #[cfg(test)]
         ROWS_READ.with(|n| n.set(n.get() + 1));
-        progress.created = created;
-        progress.id = id.clone();
+        progress.rowid = rowid;
         // The message read again last pass is replaced, not repeated.
-        if progress.last_id.as_deref() == Some(id.as_str()) {
-            progress.said.pop();
-            progress.last_id = None;
+        if progress.last_rowid == Some(rowid) {
+            progress.said.pop_back();
+            progress.last_rowid = None;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
             continue;
@@ -280,11 +281,28 @@ pub fn chat_tail_sqlite(db: &Path, session_dir: &Path) -> Result<String, ReadErr
             Some("user") => true,
             _ => continue,
         };
-        progress.said.push((person, part_text(&connection, &id)));
-        progress.last_id = Some(id);
+        progress.seen = true;
+        // The brief row is read again like any newest row; it stays out.
+        if progress.brief_rowid == Some(rowid) {
+            continue;
+        }
+        // The first person's message is the brief and is never kept; only the
+        // last TAIL_ENTRIES entries are, so the state does not grow (A18).
+        if person && progress.brief_rowid.is_none() {
+            progress.brief_rowid = Some(rowid);
+            continue;
+        }
+        if progress.said.len() == super::TAIL_ENTRIES {
+            progress.said.pop_front();
+        }
+        progress
+            .said
+            .push_back((person, part_text(&connection, &id)));
+        progress.last_rowid = Some(rowid);
     }
-    let any = !progress.said.is_empty();
-    let text = super::tail_lines(progress.said.clone());
+    drop(messages);
+    let any = progress.seen;
+    let text = super::render_tail(progress.said.iter().cloned().collect());
     if let Ok(mut cache) = chat_progress().lock() {
         if cache.len() >= 256 {
             cache.clear();
@@ -306,10 +324,16 @@ thread_local! {
 /// Where the chat reader stopped in one session of one database.
 struct ChatProgress {
     session: String,
-    created: i64,
-    id: String,
-    said: Vec<(bool, String)>,
-    last_id: Option<String>,
+    /// The rowid of the newest message row read; the next pass starts there.
+    rowid: i64,
+    /// The last `TAIL_ENTRIES` entries after the brief.
+    said: std::collections::VecDeque<(bool, String)>,
+    /// The rowid of the first person's message, which is never kept.
+    brief_rowid: Option<i64>,
+    /// Whether any message row has been read, for the no-rows error.
+    seen: bool,
+    /// The rowid of the entry at the back of `said`, read again next pass.
+    last_rowid: Option<i64>,
 }
 
 /// Chat progress per `(database, directory)`, bounded like the cut progress.
@@ -756,6 +780,86 @@ mod tests {
         assert_eq!(ROWS_READ.with(|n| n.get()), 2);
         assert!(second.contains("late words"), "{second}");
         assert!(second.contains("person:"), "{second}");
+    }
+
+    /// A row committed late, with an older timestamp than the newest one read,
+    /// is still picked up: the watermark is the rowid, not the time.
+    #[test]
+    fn a_late_committed_row_with_an_older_time_is_not_skipped() {
+        let worktree = Path::new("/tmp/worktree");
+        let (_dir, path) = fixture(
+            "opencode.db",
+            &[
+                (
+                    "s1",
+                    "/tmp/worktree",
+                    1_793_073_600_000,
+                    &user(1_793_073_600_000),
+                ),
+                (
+                    "s1",
+                    "/tmp/worktree",
+                    1_793_073_900_000,
+                    &assistant(1_793_073_900_000, None),
+                ),
+            ],
+        );
+        add_words(&path, 1, "newest words");
+        assert!(
+            chat_tail_sqlite(&path, worktree)
+                .unwrap()
+                .contains("newest words")
+        );
+        let connection = Connection::open(&path).unwrap();
+        // Older time_created and an id that sorts before the newest.
+        connection
+            .execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('a0', 's1', 1793073700000, 1793073700000, ?1)",
+                (&assistant(1_793_073_700_000, None),),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO part (id, message_id, data) VALUES ('p-a0', 'a0', ?1)",
+                (r#"{"text":"late arrival"}"#,),
+            )
+            .unwrap();
+        let tail = chat_tail_sqlite(&path, worktree).unwrap();
+        assert!(tail.contains("late arrival"), "{tail}");
+    }
+
+    /// The kept state is the last TAIL_ENTRIES entries, not the whole session.
+    #[test]
+    fn the_chat_progress_keeps_only_the_tail() {
+        let worktree = Path::new("/tmp/worktree");
+        let rows: Vec<_> = (0..100)
+            .map(|i| {
+                let at = 1_793_073_000_000 + i;
+                (
+                    "s1",
+                    "/tmp/worktree",
+                    at,
+                    if i % 2 == 0 {
+                        user(at)
+                    } else {
+                        assistant(at, None)
+                    },
+                )
+            })
+            .collect();
+        let refs: Vec<_> = rows
+            .iter()
+            .map(|(a, b, c, d)| (*a, *b, *c, d.as_str()))
+            .collect();
+        let (_dir, path) = fixture("opencode.db", &refs);
+        chat_tail_sqlite(&path, worktree).unwrap();
+        let key = (path.clone(), worktree.to_string_lossy().to_string());
+        let kept = chat_progress()
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|p| p.said.len());
+        assert_eq!(kept, Some(super::super::TAIL_ENTRIES));
     }
 
     #[test]

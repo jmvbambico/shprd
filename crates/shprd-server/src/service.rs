@@ -154,7 +154,10 @@ impl AfterWrite {
                 }
             }
         }
-        // A step that panics must not leave the repository marked busy.
+        // A step that panics must not leave the repository marked busy. A
+        // panic propagates to this caller only; a write that set `dirty` while
+        // it ran is not lost to the board for long, because the next write to
+        // the repository starts a fresh pass over the whole log.
         // The normal exit removes the entry in the same lock hold that saw
         // `dirty == false`, so no write can slip in between the check and the
         // removal; the guard only covers a panic.
