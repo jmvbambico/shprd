@@ -930,9 +930,8 @@ thread_local! {
 fn build_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::Mutex<Vec<(PathBuf, Arc<tokio::sync::Mutex<()>>)>> =
         std::sync::Mutex::new(Vec::new());
-    let Ok(mut locks) = LOCKS.lock() else {
-        return Arc::default();
-    };
+    // A poisoned map still holds the shared locks: keep serializing.
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, lock)) = locks.iter().find(|(path, _)| path == repo) {
         return lock.clone();
     }

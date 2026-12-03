@@ -469,14 +469,25 @@ pub(crate) fn truncate(text: &str) -> String {
 /// (the SQLite readers keep no message text in the row this module reads).
 pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) -> Option<String> {
     let record = locate::newest_record(program, at, cwd)?;
-    let mut said: Vec<(bool, String)> = Vec::new();
+    let mut said: std::collections::VecDeque<(bool, String)> = std::collections::VecDeque::new();
     match program {
         "claude" | "codex" | "pi" => {
+            // Only what the tail keeps is held: the first person's message is the
+            // brief and is never kept, and only the last twelve entries after it
+            // are, so a long session costs a line's buffer and twelve entries.
+            let mut brief_seen = false;
             each_json_line(&record, |line| {
                 if let Some((person, words)) = conversation_line(program, line)
                     && !words.trim().is_empty()
                 {
-                    said.push((person, words));
+                    if person && !brief_seen {
+                        brief_seen = true;
+                        return;
+                    }
+                    if said.len() == TAIL_ENTRIES {
+                        said.pop_front();
+                    }
+                    said.push_back((person, words));
                 }
             })
             .ok()?;
@@ -484,8 +495,12 @@ pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) 
         "opencode" | "kilo" => return sqlite::chat_tail_sqlite(&record, cwd).ok(),
         _ => return None,
     }
-    Some(tail_lines(said))
+    // The brief is already left out above.
+    Some(render_tail(said.into_iter().collect()))
 }
+
+/// How many conversation entries the handover's chat tail keeps.
+const TAIL_ENTRIES: usize = 12;
 
 /// Renders conversation entries as the handover's chat tail.
 ///
@@ -495,6 +510,12 @@ pub(crate) fn tail_lines(mut said: Vec<(bool, String)>) -> String {
     if let Some(first) = said.iter().position(|(person, _)| *person) {
         said.remove(first);
     }
+    render_tail(said)
+}
+
+/// Renders entries whose brief is already gone: the last twelve, each capped,
+/// the whole capped again.
+fn render_tail(said: Vec<(bool, String)>) -> String {
     let tail: Vec<String> = said
         .iter()
         .map(|(person, words)| {
@@ -505,7 +526,7 @@ pub(crate) fn tail_lines(mut said: Vec<(bool, String)>) -> String {
             )
         })
         .collect();
-    let start = tail.len().saturating_sub(12);
+    let start = tail.len().saturating_sub(TAIL_ENTRIES);
     let mut text = tail[start..].join("\n\n");
     while text.chars().count() > 12_000 {
         match text.split_once("\n\n") {
@@ -811,7 +832,9 @@ pub(crate) fn scan_incremental(
             .ok()
             .filter(|text| !text.trim().is_empty())
             .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
-        if !complete && parsed.is_none() {
+        // A half-written last line is left for the next pass, even when the
+        // text so far happens to parse.
+        if !complete {
             break;
         }
         progress.offset += line.len() as u64;
@@ -1034,6 +1057,47 @@ mod tests {
         assert!(!tail.contains("the brief"), "{tail}");
         assert!(tail.contains("agent: I am halfway"), "{tail}");
         assert!(tail.contains("person: carry on"), "{tail}");
+    }
+
+    #[test]
+    fn a_partial_last_line_that_parses_waits_for_its_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "{\"n\":1}\n{\"n\":2}").unwrap();
+        let mut seen = Vec::new();
+        scan_incremental(&path, 0, |line, _| seen.push(line["n"].as_i64())).unwrap();
+        assert_eq!(seen, vec![Some(1)], "the unfinished line was read early");
+        std::fs::write(&path, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+        let mut seen = Vec::new();
+        scan_incremental(&path, 0, |line, _| seen.push(line["n"].as_i64())).unwrap();
+        assert_eq!(seen, vec![Some(2)], "the finished line is read once");
+    }
+
+    #[test]
+    fn a_long_chat_keeps_only_the_last_twelve_entries_after_the_brief() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/tmp/worktree-long");
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            cwd,
+        );
+        let dir = home.path().join(".claude").join("projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lines = vec![
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"the brief"}]}}"#.to_string(),
+        ];
+        for n in 0..40 {
+            lines.push(format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"said {n}"}}]}}}}"#
+            ));
+        }
+        std::fs::write(dir.join("s.jsonl"), lines.join("\n")).unwrap();
+        let tail = chat_tail("claude", home.path(), cwd).expect("a tail");
+        assert!(!tail.contains("the brief"), "{tail}");
+        assert!(!tail.contains("said 27"), "{tail}");
+        assert!(tail.contains("said 28"), "{tail}");
+        assert!(tail.contains("agent: said 39"), "{tail}");
+        assert_eq!(tail.matches("agent: ").count(), 12, "{tail}");
     }
 
     #[test]

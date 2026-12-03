@@ -69,6 +69,121 @@ pub fn lock_run_in(
     })
 }
 
+/// The run's start lock: held from the cap check to the recorded attempt,
+/// except across the worker's readiness wait ([`StartLock::released`]).
+pub struct StartLock {
+    /// The open file the advisory lock sits on.
+    file: std::fs::File,
+    /// Where the run's pending-start reservations live.
+    pending: PathBuf,
+}
+
+impl Drop for StartLock {
+    /// Unlocks explicitly, as [`shprd_git::integrate::RunLock`] does.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// A start in flight: the slot (and the task) it took, held while the start
+/// lock is let go across the readiness wait. Dropping it frees both.
+pub struct Reservation {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = self.file.unlock();
+    }
+}
+
+impl StartLock {
+    /// Runs `wait` with the start lock let go, then takes it back.
+    ///
+    /// For the readiness wait, which can last a minute: a start that only
+    /// waits must not hold up every other start of the run (NS30). The caller
+    /// holds a [`Reservation`] meanwhile, so the freed slot cannot be taken.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the lock cannot be taken back.
+    pub fn released<T>(&self, wait: impl FnOnce() -> T) -> Result<T, CliError> {
+        let _ = self.file.unlock();
+        let out = wait();
+        shprd_git::integrate::lock_within(&self.file, shprd_git::integrate::LOCK_WAIT)
+            .context("locking the start lock again")
+            .map_err(CliError::other)?;
+        Ok(out)
+    }
+
+    /// Reserves a slot for `task`'s start. `None` when a start of the same task
+    /// is already in flight. The caller must hold the start lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the reservation file cannot be made or locked.
+    pub fn reserve(&self, task: &str) -> Result<Option<Reservation>, CliError> {
+        std::fs::create_dir_all(&self.pending)
+            .with_context(|| format!("creating {}", self.pending.display()))
+            .map_err(CliError::other)?;
+        let path = self.pending.join(task);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))
+            .map_err(CliError::other)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Reservation { file, path })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(CliError::other(err)),
+        }
+    }
+}
+
+/// How many starts other than `task`'s are in flight for this run.
+///
+/// A reservation is a file locked by the process that made it, so one left by
+/// a process that died holds nothing and is not counted.
+pub fn pending_starts(home: &Path, repo: &Path, repo_name: &str, run: &str, task: &str) -> usize {
+    let Ok(layout) = resolve_layout(Some(home), repo) else {
+        return 0;
+    };
+    let dir = pending_dir(&layout, repo_name, run);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy() != task)
+        .filter(|entry| {
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+            else {
+                return false;
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    false
+                }
+                Err(_) => true,
+            }
+        })
+        .count()
+}
+
+/// The folder of one run's pending-start reservations.
+fn pending_dir(layout: &shprd_git::worktree::Layout, repo_name: &str, run: &str) -> PathBuf {
+    shprd_git::integrate::locks_dir(layout).join(format!("{repo_name}-{run}-starting"))
+}
+
 /// Takes the run's start lock for `repo`, which is part of its name.
 ///
 /// Keyed on the repository as the integration lock is ([`lock_run_in`]), so two
@@ -78,13 +193,19 @@ pub fn lock_start_in(
     repo: &Path,
     repo_name: &str,
     run: &str,
-) -> Result<RunLock, CliError> {
+) -> Result<StartLock, CliError> {
     let layout = resolve_layout(Some(home), repo)?;
-    take(shprd_git::integrate::locks_dir(&layout).join(format!("{repo_name}-{run}-start.lock")))
+    let held = take(
+        shprd_git::integrate::locks_dir(&layout).join(format!("{repo_name}-{run}-start.lock")),
+    )?;
+    Ok(StartLock {
+        file: held,
+        pending: pending_dir(&layout, repo_name, run),
+    })
 }
 
 /// Opens `path` and takes an exclusive advisory lock on it.
-fn take(path: PathBuf) -> Result<RunLock, CliError> {
+fn take(path: PathBuf) -> Result<std::fs::File, CliError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating {}", dir.display()))
@@ -101,11 +222,8 @@ fn take(path: PathBuf) -> Result<RunLock, CliError> {
     shprd_git::integrate::lock_within(&file, shprd_git::integrate::LOCK_WAIT)
         .with_context(|| format!("locking {}", path.display()))
         .map_err(CliError::other)?;
-    // The start lock is the CLI's own: no verb outside this binary reads it, so
-    // it keeps its own handle rather than borrowing the integration lock's.
-    Ok(RunLock {
-        _held: shprd_git::integrate::RunLock::from_locked(file),
-    })
+    // The start lock is the CLI's own: no verb outside this binary reads it.
+    Ok(file)
 }
 
 #[cfg(test)]
