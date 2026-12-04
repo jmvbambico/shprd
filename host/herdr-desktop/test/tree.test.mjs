@@ -302,3 +302,16 @@ test("a row's space resolves to the Herdr space a click switches to, whichever s
   assert.equal(herdrSpaceOf(two, rows.find((row) => row.id === "a2").space, herdr), "h-alpha");
   assert.deepEqual(two.tasks.map((task) => task.id), ["A-1", "B-1"]);
 });
+
+test("a stale repository's rows stay and say so", () => {
+  const merged = mergeViews({
+    repos: [
+      { repo: "a", stale: true, view: view("sp-alpha", "alpha", [{ id: "a1", task: "A-1", role: "worker", state: "working" }], [{ id: "A-1", title: "Add alpha" }]) },
+      { repo: "b", stale: false, view: view("sp-beta", "beta", [{ id: "b1", task: "B-1", role: "worker", state: "working" }], [{ id: "B-1", title: "Add beta" }]) },
+      { repo: "c", stale: true, view: null },
+    ],
+  });
+  assert.equal(merged.stale, 2);
+  const rows = agentRows(merged, { now: NOW });
+  assert.deepEqual(rows.map((row) => [row.id, row.stale]).sort(), [["a1", true], ["b1", false]]);
+});

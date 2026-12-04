@@ -368,9 +368,12 @@ export function plainSpaces(served, herdrSpaces = []) {
  * what a click resolves a row's space and task against.
  */
 export function mergeViews(answer) {
-  const views = (answer?.repos ?? []).map((repo) => repo?.view).filter((view) => view && typeof view === "object");
+  // A repository the service could not read in time keeps its last rows, marked `stale`.
+  const repos = (answer?.repos ?? []).filter((repo) => repo?.view && typeof repo.view === "object");
+  const views = repos.map((repo) => (repo.stale === true ? { ...repo.view, stale: true } : repo.view));
   return {
     version: answer?.version ?? null,
+    stale: (answer?.repos ?? []).filter((repo) => repo?.stale === true).length,
     views,
     spaces: views.flatMap((view) => view.spaces ?? []),
     tasks: views.flatMap((view) => view.tasks ?? []),
@@ -416,6 +419,7 @@ export function agentRows(state, { grouped = false, now = Date.now(), icons = {}
         color: shape.color,
         pct: shape.pct,
         state: agent.state,
+        stale: view?.stale === true,
         task: task?.id ?? null,
         title: task?.title ?? "",
         space: agent.space ?? null,

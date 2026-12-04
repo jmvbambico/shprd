@@ -172,6 +172,8 @@ export default class Agents extends View {
     const rows = all === null ? null : foldHelpers(all, { mode: helpers, overrides: this.load("helpers", {}) });
     const line = heldLine(this);
     const held = line ? [note(t, line)] : [];
+    // A space the service was slow to read keeps its last rows, and says so.
+    if (this.state?.stale > 0) held.push(note(t, "Some spaces were slow to answer: their agents are as of the last read."));
     const body = [
       ...held,
       ...(rows === null
