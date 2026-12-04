@@ -699,6 +699,8 @@ test("a late delivery failure is drawn over a chat with messages, the words come
   assert.equal(echo.failed, true, "the echo is marked failed");
   const shown = withEchoes(view.chat, view.myEchoes()).messages.at(-1).text;
   assert.match(shown, /what landed\?\n.*not delivered/);
+  const was = withEchoes(view.chat, [{ ...echo, failed: false }]).messages.at(-1);
+  assert.notEqual(messageKey(withEchoes(view.chat, view.myEchoes()).messages.at(-1)), messageKey(was), "the failed echo has its own row key, so a window draws the mark");
   assert.equal(settleEchoes([echo], [], echo.at_ms + 10 * 60_000).length, 1, "a failed echo outlives the two minutes");
 });
 

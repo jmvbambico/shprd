@@ -519,7 +519,9 @@ export function safeLink(url) {
 
 /** A stable key for a message, for its fold state and its row. */
 export function messageKey(message) {
-  return `m:${message?.at_ms ?? "-"}:${message?.role}:${String(message?.text ?? "").slice(0, 24)}`;
+  // The length is in the key: an echo marked failed grows by a line, and a window that keys its drawn text by this must draw it again.
+  const text = String(message?.text ?? "");
+  return `m:${message?.at_ms ?? "-"}:${message?.role}:${text.length}:${text.slice(0, 24)}`;
 }
 
 /**
