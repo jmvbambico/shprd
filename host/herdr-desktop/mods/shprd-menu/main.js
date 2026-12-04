@@ -278,7 +278,7 @@ export default class Menu extends View {
       // One builder for every role write: a new program is never left with the
       // old one's model, effort or access mode (`selectionWrites`).
       const settings = await this.client.settings().catch(() => null);
-      const plan = coordinatorSwitch(settings, program);
+      const plan = coordinatorSwitch(settings, program, this.roster);
       if (plan.unread || plan.blocked) {
         this.failure = plan.unread ? "Could not read the settings, so the agent was not changed. Try again." : plan.blocked;
         this.cx?.notify?.();

@@ -967,7 +967,7 @@ export default class Settings extends View {
 
   /** Writes the worker's lines as one choice. */
   setLines(roleId, lines) {
-    const { writes, blocked } = lineWritesIn(this.settings, roleId, lines, forRepo(this.scope));
+    const { writes, blocked } = lineWritesIn(this.settings, roleId, lines, forRepo(this.scope), this.roster);
     if (blocked) {
       this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
       this.cx.notify();
@@ -2111,7 +2111,7 @@ export default class Settings extends View {
 
   /** One role choice in the shown scope; a pair this scope cannot hold is said, not stored. */
   applySelection(roleId, before, after) {
-    const { writes, blocked } = planRoleWrites(this.settings, roleId, before, after, forRepo(this.scope) ? "repo" : "you");
+    const { writes, blocked } = planRoleWrites(this.settings, roleId, before, after, forRepo(this.scope) ? "repo" : "you", this.roster);
     if (blocked) {
       this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
       this.cx.notify();

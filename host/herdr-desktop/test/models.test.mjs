@@ -39,6 +39,8 @@ import {
   selectionLabel,
   selectionWrites,
   planRoleWrites,
+  fittingWrites,
+  coordinatorSwitch,
   sendWrites,
   switchFailure,
   LEVEL,
@@ -777,4 +779,42 @@ test("D31 / SHP-233: a line switch in This repo is written, never refused, and k
   const everywhere = lineWritesIn(doc, "worker", lines, false);
   assert.equal(everywhere.blocked, null);
   assert.ok(everywhere.writes.some((w) => w.key === "roles.worker.agent" && w.value === "pi"));
+});
+
+test("SHP-235: a per-repo switch gives the repo values that fit the new program and leaves Everywhere alone", () => {
+  const roster = {
+    programs: [
+      { id: "claude", name: "Claude", installed: true, models: [{ id: "opus", name: "Opus", efforts: ["low", "high", "max"], fast: true }], efforts: [], permissions: [{ id: "plan" }, { id: "acceptEdits" }], default_permission: "plan" },
+      {
+        id: "codex", name: "Codex", installed: true, efforts: [], fast: false,
+        models: [{ id: "gpt-5.2-codex", name: "GPT", efforts: ["low", "medium", "high"], fast: false }],
+        permissions: [{ id: "read-only" }, { id: "auto" }], default_permission: "auto",
+      },
+    ],
+  };
+  const document = {
+    values: [
+      { key: "roles.coordinator.agent", value: "claude", source: "repo_entry", yours: "claude" },
+      { key: "roles.coordinator.model", value: "opus", source: "you" },
+      { key: "roles.coordinator.effort", value: "max", source: "you" },
+      { key: "roles.coordinator.fast", value: true, source: "you" },
+      { key: "roles.coordinator.perm", value: "acceptEdits", source: "you" },
+    ],
+  };
+  const before = { agent: "claude", model: "opus", effort: "max", fast: true, perm: "acceptEdits" };
+  const after = { agent: "codex", model: null, effort: null, fast: false, perm: null };
+  const { writes } = planRoleWrites(document, "coordinator", before, after, "repo", roster);
+  const at = (key) => writes.findLast((w) => w.key === `roles.coordinator.${key}`);
+  assert.ok(writes.every((w) => w.repo === true), "nothing reaches Everywhere");
+  assert.equal(at("agent").value, "codex");
+  assert.equal(at("model").value, "gpt-5.2-codex", "codex is not left under opus");
+  assert.equal(at("effort").value, "high", "the nearest level the model offers");
+  assert.equal(at("fast").value, false);
+  assert.equal(at("perm").value, "auto", "an access mode codex lacks gives its default");
+  // The tab menu agrees.
+  assert.deepEqual(coordinatorSwitch(document, "codex", roster).writes.map((w) => [w.key, w.value]),
+    writes.map((w) => [w.key, w.value]));
+  // Values that already fit are left to inherit.
+  const fits = { values: [{ key: "roles.coordinator.agent", value: "codex", source: "you" }] };
+  assert.deepEqual(fittingWrites(fits, "coordinator", { agent: "codex" }, roster), []);
 });

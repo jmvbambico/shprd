@@ -905,7 +905,7 @@ export default class Chat extends View {
     this.picked = null;
     const before = this.selection();
     if (!after || !before || !this.client) return;
-    const writes = planRoleWrites(this.doc, "coordinator", before, after, "repo").writes;
+    const writes = planRoleWrites(this.doc, "coordinator", before, after, "repo", this.roster).writes;
     if (writes.length === 0) return;
     const label = pickLabel(this.menus, after) || after.model || after.agent;
     this.switching = label;
