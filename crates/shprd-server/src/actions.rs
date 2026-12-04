@@ -571,6 +571,9 @@ fn commit_failed(
     )
 }
 
+/// Serializes the claim-and-commit of every answer this service takes.
+static ANSWER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Answers one ask, exactly once, and records it in the log.
 ///
 /// The queue file is claimed first: its atomic create-new answer is what makes
@@ -625,6 +628,13 @@ pub(crate) fn answer_ask(
     };
     let queue = shprd_core::ask::AskQueue::for_repo(ctx.repo);
     let now_ms = SystemClock.now_ms();
+    // Claim and commit are one step per service: without the lock a second
+    // answer in other words could replace the claimed file between the first
+    // answer's claim and its commit, leaving the log with one answer and the
+    // hook with the other. The first answer wins in both.
+    let answer_guard = ANSWER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let answered = claim_answer(ctx.repo, &queue, task, ask, answer, now_ms)?;
     // The answer and what it confirms are one decision: the card's answer is
     // the person's confirmation, so what it chose (the override `take it as it
@@ -670,6 +680,7 @@ pub(crate) fn answer_ask(
         }
         Err(err) => return Err(commit_failed(&queue, task, ask, err)),
     };
+    drop(answer_guard);
     for written in &events {
         ctx.hub.publish(written.seq);
     }
@@ -1608,5 +1619,113 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Two different answers to one card sent together: the first stands in
+    /// both the log and the answer file the hook reads.
+    #[test]
+    fn two_concurrent_answers_leave_the_log_and_the_hook_agreeing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        for kind in [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                ask_kind: AskKind::Question,
+                text: "which?".to_string(),
+                options: Vec::new(),
+                created_at_ms: 1,
+                expires_at_ms: None,
+            },
+        ] {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(&shprd_core::ask::Ask::new(
+                "A1",
+                "T1",
+                AskKind::Question,
+                "which?",
+                1,
+            ))
+            .unwrap();
+        let hub = Hub::new();
+        let actor = Actor::Engine;
+        // Deterministic part: while another answer holds the claim-and-commit
+        // lock, a second one claims nothing, so it cannot replace a file whose
+        // commit is still pending.
+        {
+            let held = ANSWER_LOCK.lock().unwrap();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let ctx = Context {
+                        repo,
+                        actor: &actor,
+                        hub: &hub,
+                        after_write: None,
+                        engine: None,
+                        merge: None,
+                        id_prefix: String::new(),
+                    };
+                    answer_ask(&ctx, "T1", "A1", "waiting").map(|_| ())
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(
+                    queue.answer_of("T1", "A1").unwrap().is_none(),
+                    "an answer behind the lock has claimed nothing yet"
+                );
+                drop(held);
+                waiter.join().unwrap().unwrap();
+            });
+            assert_eq!(
+                queue.answer_of("T1", "A1").unwrap().unwrap().text,
+                "waiting"
+            );
+        }
+        {
+            std::thread::scope(|scope| {
+                for word in ["alpha", "beta", "gamma", "delta"] {
+                    let (hub, actor) = (&hub, &actor);
+                    scope.spawn(move || {
+                        let ctx = Context {
+                            repo,
+                            actor,
+                            hub,
+                            after_write: None,
+                            engine: None,
+                            merge: None,
+                            id_prefix: String::new(),
+                        };
+                        let _ = answer_ask(&ctx, "T1", "A1", word);
+                    });
+                }
+            });
+        }
+        let (state, _) = ledger::load(repo).unwrap();
+        let logged = state
+            .asks
+            .get(&("T1".to_string(), "A1".to_string()))
+            .and_then(|r| r.answer.as_ref())
+            .map(|a| a.text.clone())
+            .unwrap();
+        let hook = queue.answer_of("T1", "A1").unwrap().unwrap().text;
+        assert_eq!(logged, hook, "the log and the hook agree");
+        assert_eq!(logged, "waiting", "the first answer stands");
     }
 }
