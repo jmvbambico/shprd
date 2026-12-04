@@ -235,7 +235,8 @@ impl LiveFallback {
     /// The program and the cut of the coordinator's newest record, if it ends
     /// on one.
     fn coordinator_cut(&self) -> Option<(String, records::Cut)> {
-        coordinator_cut_in(&self.roots, &self.repo)
+        let who = running_coordinator(&*self.mux, &self.home, &self.repo);
+        coordinator_cut_in(&self.roots, &self.repo, who.as_ref())
     }
 
     /// Types the carry-on line into the coordinator's pane.
@@ -402,24 +403,53 @@ fn probe_all(
     check
 }
 
-/// The program and the cut of the coordinator's newest record in `repo`, if it
-/// ends on one: the program whose record there was written last.
-pub(crate) fn coordinator_cut_in(roots: &Roots, repo: &Path) -> Option<(String, records::Cut)> {
-    let mut newest: Option<(std::time::SystemTime, &str)> = None;
-    for program in ["claude", "codex"] {
-        let Some(record) = records::locate::newest_record(program, roots, repo) else {
-            continue;
-        };
-        let Ok(at) = std::fs::metadata(&record).and_then(|meta| meta.modified()) else {
-            continue;
-        };
-        if newest.is_none_or(|(kept, _)| at > kept) {
-            newest = Some((at, program));
+/// The coordinator running in `repo`'s space, as the host and the recorded
+/// pane say: its program and when its terminal started.
+pub(crate) fn running_coordinator(
+    mux: &dyn shprd_mux::Host,
+    home: &Path,
+    repo: &Path,
+) -> Option<spawn::FoundCoordinator> {
+    let name = spawn::repo_name(repo).ok()?;
+    let space = shprd_mux::find_marked_space(mux, &spawn::repo_space_name(&name)).ok()??;
+    spawn::find_coordinator(home, repo, mux, &space)
+}
+
+/// The program and the cut the coordinator's own record ends on, if it ends on
+/// one.
+///
+/// `who` is the running coordinator. Its program names the record to read, and
+/// the start of its terminal is a floor: a cut older than that ended an earlier
+/// session, and a newer record in the same folder (another Claude session the
+/// person opened there) is not read as the coordinator's. With no coordinator
+/// found there is no record to read: nothing is nudged or held for one.
+pub(crate) fn coordinator_cut_in(
+    roots: &Roots,
+    repo: &Path,
+    who: Option<&spawn::FoundCoordinator>,
+) -> Option<(String, records::Cut)> {
+    let who = who?;
+    let program = if who.program.is_empty() {
+        // A record that names no program: the program whose record there was
+        // written last.
+        let mut newest: Option<(std::time::SystemTime, &str)> = None;
+        for program in ["claude", "codex"] {
+            let Some(record) = records::locate::newest_record(program, roots, repo) else {
+                continue;
+            };
+            let Ok(at) = std::fs::metadata(&record).and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            if newest.is_none_or(|(kept, _)| at > kept) {
+                newest = Some((at, program));
+            }
         }
-    }
-    let (_, program) = newest?;
-    let cut = records::locate::cut(program, roots, repo)?;
-    Some((program.to_string(), cut))
+        newest?.1.to_string()
+    } else {
+        who.program.clone()
+    };
+    let cut = records::locate::cut_since(&program, roots, repo, who.started_ms)?;
+    Some((program, cut))
 }
 
 /// The program a task's latest attempt runs, or its first worker.
@@ -637,6 +667,44 @@ mod tests {
         assert!(kept.signed_out.contains("pi/nokey/m"));
     }
 
+    fn coordinator(program: &str, started_ms: Option<u64>) -> spawn::FoundCoordinator {
+        spawn::FoundCoordinator {
+            pane: shprd_mux::PaneId::new("p1"),
+            program: program.to_string(),
+            started_ms,
+        }
+    }
+
+    /// MA10: a newer record in the folder whose cut ended an earlier session
+    /// (before the coordinator's terminal started) is not the coordinator's:
+    /// nothing is nudged and the news is not held.
+    #[test]
+    fn a_cut_older_than_the_coordinators_start_is_not_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(repo.path()).unwrap();
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            &cwd,
+        );
+        let dir = home.path().join(".claude").join("projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"assistant","uuid":"u1","isApiErrorMessage":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your 5-hour limit \u00b7 resets 1:30am (Asia/Saigon)"}]}}"#;
+        std::fs::write(dir.join("other.jsonl"), line).unwrap();
+        let roots = Roots::at(home.path());
+        let cut_at = coordinator("claude", None);
+        let (_, cut) = coordinator_cut_in(&roots, &cwd, Some(&cut_at)).expect("a cut");
+        let started = coordinator("claude", Some(cut.at_ms + 1));
+        assert!(coordinator_cut_in(&roots, &cwd, Some(&started)).is_none());
+        let before_reset = cut.resets_at_ms.unwrap() - 1;
+        assert!(
+            crate::cmd::live_news::held_by_limit(&roots, &cwd, Some(&started), before_reset)
+                .is_none()
+        );
+        // No coordinator found: no record is read at all.
+        assert!(coordinator_cut_in(&roots, &cwd, None).is_none());
+    }
+
     /// NA16: the coordinator's record is read from the repository's own
     /// folder, under the roots the CLI wrote to.
     #[test]
@@ -653,13 +721,18 @@ mod tests {
         let line = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"assistant","uuid":"u1","isApiErrorMessage":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your 5-hour limit \u00b7 resets 1:30am (Asia/Saigon)"}]}}"#;
         std::fs::write(dir.join("s.jsonl"), line).unwrap();
         let roots = Roots::at(home.path());
-        let (program, cut) = coordinator_cut_in(&roots, &cwd).expect("a cut");
+        let who = coordinator("claude", None);
+        let (program, cut) = coordinator_cut_in(&roots, &cwd, Some(&who)).expect("a cut");
         assert_eq!(program, "claude");
         assert_eq!(cut.kind, records::ErrorKind::Quota);
         // The news waits while the coordinator is held at its limit.
         let before_reset = cut.resets_at_ms.unwrap() - 1;
-        assert!(crate::cmd::live_news::held_by_limit(&roots, &cwd, before_reset).is_some());
+        assert!(
+            crate::cmd::live_news::held_by_limit(&roots, &cwd, Some(&who), before_reset).is_some()
+        );
         let after_reset = cut.resets_at_ms.unwrap() + 1;
-        assert!(crate::cmd::live_news::held_by_limit(&roots, &cwd, after_reset).is_none());
+        assert!(
+            crate::cmd::live_news::held_by_limit(&roots, &cwd, Some(&who), after_reset).is_none()
+        );
     }
 }

@@ -2157,6 +2157,8 @@ struct ScriptedFallback {
     installed: BTreeSet<String>,
     /// Programs signed in here.
     signed_in: BTreeSet<String>,
+    /// How many times the sign-in probes were run.
+    probes: Arc<Mutex<u32>>,
 }
 
 impl FallbackSource for ScriptedFallback {
@@ -2169,6 +2171,7 @@ impl FallbackSource for ScriptedFallback {
     }
 
     fn sign_ins(&self, _lines: &[String]) -> shprd_watch::fallback::SignIns {
+        *self.probes.lock().unwrap() += 1;
         shprd_watch::fallback::SignIns {
             signed_in: self.signed_in.clone(),
             unverified: BTreeSet::new(),
@@ -2308,6 +2311,28 @@ fn coordinator_facts(kind: ErrorKind, tries: u32, age_ms: u64) -> AgentFacts {
     fact.attempt = 0;
     fact.handover = Handover::default();
     fact
+}
+
+/// MA16: a coordinator whose only cut is older than the stale window does not
+/// run the sign-in probes (which launch every CLI), and is not nudged.
+#[test]
+fn a_stale_cut_does_not_turn_the_sign_in_probes_on() {
+    let source = ScriptedFallback {
+        agents: vec![coordinator_facts(
+            ErrorKind::Overloaded,
+            1,
+            shprd_watch::fallback::STALE_CUT_MS + 60_000,
+        )],
+        installed: BTreeSet::from([String::from("claude"), String::from("codex")]),
+        signed_in: BTreeSet::from([String::from("claude"), String::from("codex")]),
+        ..ScriptedFallback::default()
+    };
+    let probes = Arc::clone(&source.probes);
+    let nudges = Arc::clone(&source.nudges);
+    let (_fixture, worker, _) = ladder_pass(source);
+    worker.tick().expect("the pass ran");
+    assert_eq!(*probes.lock().unwrap(), 0, "no probe for an old cut");
+    assert!(nudges.lock().unwrap().is_empty());
 }
 
 /// NA16: a coordinator cut on a passing error is nudged once, with no task
