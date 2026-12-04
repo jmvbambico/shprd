@@ -30,6 +30,8 @@ export interface TasksScreenProps {
   board: Board;
   /** Opens a task's thread. */
   onOpen: (id: string) => void;
+  /** Opens the coordinator's chat: a run-wide need has its card there. */
+  onCoordinator?: () => void;
   /** Opens a task's Accept card. */
   onReview: (id: string) => void;
   /** Opens the card on its Drop step. */
@@ -60,7 +62,7 @@ function save(key: string, value: unknown): void {
 }
 
 /** The Tasks screen. */
-export function TasksScreen({ client, board, onOpen, onReview, onDrop, reauthed = 0, reauthCancelled = 0 }: TasksScreenProps) {
+export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, onDrop, reauthed = 0, reauthCancelled = 0 }: TasksScreenProps) {
   const { state } = board;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<string>(() => load("filter", "all"));
@@ -269,7 +271,7 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop, reauthed 
               Try again
             </button>
           </div>
-        ) : (state?.tasks ?? []).length === 0 ? (
+        ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 ? (
           <div className="note">
             <p>No tasks yet.</p>
             <p className="dim">Add one with + above; the engine starts it when it may.</p>
@@ -316,6 +318,17 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop, reauthed 
                     <ul className="tasks-rows">
                       {group.tasks.map((task) => (
                         <TaskRow key={task.id} task={task} onOpen={onOpen} onReview={onReview} onDrop={onDrop} onVerb={verb} />
+                      ))}
+                      {(group.runWide ?? []).map((need) => (
+                        <li key={`run-wide:${need.key}`} className="task-row" data-status="needs_you" data-row="run-wide">
+                          <span className="task-row-main">
+                            <span className="task-row-text">
+                              <button type="button" className="task-row-title" onClick={onCoordinator}>
+                                {need.text}
+                              </button>
+                            </span>
+                          </span>
+                        </li>
                       ))}
                       {group.integration ? (
                         <li className="task-row" data-status="needs_you" data-row="integration-pr">

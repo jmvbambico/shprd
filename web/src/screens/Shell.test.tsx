@@ -127,3 +127,39 @@ describe("Shell: tasks", () => {
     expect(await screen.findByText("No messages yet")).toBeDefined();
   });
 });
+
+describe("Shell: run-wide needs (MD14)", () => {
+  const base = {
+    seq: 3,
+    run: { id: "r1", repo: "/r", base_branch: "main", integration_branch: "integration/m11" },
+    tasks: [],
+    agents: [],
+    needs: [],
+    asks: [],
+    finished: false,
+    spaces: [],
+    live_agents: [],
+    role_titles: {},
+    needs_you: {
+      count: 2,
+      items: [
+        { kind: "run_wide", key: "a", text: "the self-update failed" },
+        { kind: "run_wide", key: "b", text: "pick a model" },
+      ],
+    },
+  };
+  const chat = json(200, { space: "coordinator", program: null, session: null, messages: [], cursor: "", more: false, note: null });
+
+  it("draws two run-wide needs as two rows on a phone, and a click opens the coordinator's chat", async () => {
+    Object.defineProperty(globalThis, "innerWidth", { value: 390, configurable: true, writable: true });
+    const { api } = scripted(reads({ "GET /api/state": json(200, base), "GET /api/chat": chat }));
+    render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
+    const row = await screen.findByRole("button", { name: "the self-update failed" });
+    expect(screen.getByRole("button", { name: "pick a model" })).toBeDefined();
+    expect(document.querySelectorAll('[data-row="run-wide"]')).toHaveLength(2);
+    fireEvent.click(row);
+    await screen.findByRole("heading", { name: "Chat" });
+    const picker = document.querySelector(".agent-pick select") as HTMLSelectElement;
+    expect(picker.value).toBe("coordinator");
+  });
+});

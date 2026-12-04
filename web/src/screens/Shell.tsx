@@ -45,6 +45,11 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   // The space the Chat and Terminal screens show: one choice for both, as a
   // pane's Chat │ Terminal switch is one pane.
   const [agentSpace, setAgentSpace] = useState<string>(COORDINATOR);
+  // A run-wide need's card is in the coordinator's chat, whatever space was open.
+  const openCoordinator = useCallback(() => {
+    setAgentSpace(COORDINATOR);
+    setSelected("chat");
+  }, []);
   const screen = selected === "settings" ? under : selected;
   const settingsOpen = selected === "settings";
   const board = useBoard(client);
@@ -172,6 +177,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             space={agentSpace}
             onSpace={setAgentSpace}
             board={board.state}
+            asks={board.asks}
             onReload={board.reload}
             onReview={review}
           />
@@ -189,6 +195,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
               client={client}
               board={board}
               onOpen={openThread}
+              onCoordinator={openCoordinator}
               onReview={review}
               onDrop={dropTask}
               reauthed={reauthed}
@@ -202,7 +209,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
         <aside className="side" aria-label="Needs you">
           <section className="card side-card">
             <h2 className="side-title">Needs you</h2>
-            <NeedsYou board={board} onOpen={openThread} onChat={() => setScreen("chat")} />
+            <NeedsYou board={board} onOpen={openThread} onChat={openCoordinator} />
           </section>
           <section className="card side-card">
             <h2 className="side-title">Chat</h2>
