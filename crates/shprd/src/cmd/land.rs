@@ -1261,7 +1261,7 @@ mod tests {
         assert!(marker.starts_with(REVIEW_DEGRADED), "{marker}");
         assert!(!marker.contains(REVIEW_PASSED), "{marker}");
         assert!(marker.contains("T1"), "{marker}");
-        assert!(marker.contains("every review requested"), "{marker}");
+        assert!(marker.contains("review that passed attempt"), "{marker}");
         assert!(marker.contains("w2"), "{marker}");
     }
 
