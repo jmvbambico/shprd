@@ -18,6 +18,11 @@ import termios
 import time
 import tty
 
+if "--version" in sys.argv[1:]:
+    # shprd probes an agent program with `--version` to learn it is installed.
+    print("2.1.0 (Claude Code)")
+    sys.exit(0)
+
 cwd = os.path.realpath(os.getcwd())
 slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
 folder = os.path.join(os.path.expanduser("~"), ".claude", "projects", slug)
