@@ -292,8 +292,12 @@ export function settings() {
 }
 
 /** `window()`: the window's facts; the platform is not macOS here. */
+export let WINDOW_VISIBLE = true;
+export function setWindowVisible(next) {
+  WINDOW_VISIBLE = next;
+}
 export function window() {
-  return { platform: "linux", fullscreen: false };
+  return { platform: "linux", fullscreen: false, visible: WINDOW_VISIBLE };
 }
 
 /** What `agents()` answers (Herdr's live agent state); a test sets it. */

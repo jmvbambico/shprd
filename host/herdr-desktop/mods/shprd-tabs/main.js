@@ -63,7 +63,7 @@ import {
   restartable,
   tabMenu,
 } from "./lib/menu.js";
-import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpace, sweepTaskTabs } from "./lib/panel.js";
+import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpace, paletteCommand, sweepTaskTabs } from "./lib/panel.js";
 import { panelButtons, pillRelease, rememberPanel, seenWith, shownPanel, strayTab, tabRows, coordinatorProgram } from "./lib/tabstrip.js";
 import { RADIUS, TEXT, surfaceInk, tone } from "./lib/tokens.js";
 
@@ -169,6 +169,8 @@ export default class Tabs extends View {
         const command = await nextCommand();
         if (command === "new-task") openAddTask();
         if (command === "new-space") openNewSpace();
+        // The command palette's shprd entries (`PALETTE` in `lib/jump.js`, `mod.json`).
+        if (paletteCommand(command)) continue;
         // Ctrl+Shift+A: the Tasks panel, shown (never toggled away).
         if (command === "show-tasks") {
           this.showPanel("tasks");

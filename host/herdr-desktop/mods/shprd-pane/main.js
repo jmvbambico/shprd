@@ -31,6 +31,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, hc, home, openOverlay, panes, props, run, shared, spaces, terminals, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import { CHAT_MOD, PARK_LABEL, TERMINAL_KEY, agentLabel, chatLabel, endAgent, paneChat } from "./lib/chat.js";
 import { gitBranch } from "./lib/client.js";
 import { fitHeader } from "./lib/panehead.js";
@@ -64,10 +65,10 @@ export default class Pane extends View {
     this.terminalSeen = shared(TERMINAL_KEY)?.at ?? null;
     // The chat asks for its agent's terminal (`shprd.pane.terminal`, from its "Show
     // terminal" button); a header has no command of its own to be called, so it looks.
-    cx.timer.every(500, (own) => this.takeTerminalRequest(own));
+    everyVisible(cx, 500, (own) => this.takeTerminalRequest(own));
     // The branch follows a checkout: HEAD is read again every 1.5 s, and the
     // header redraws only when it changed.
-    cx.timer.every(1500, (own) => this.readBranch(own));
+    everyVisible(cx, 1500, (own) => this.readBranch(own));
   }
 
   /** Reads the git branch of the folder the header shows (a checkout moves it). */
