@@ -18,6 +18,11 @@ import termios
 import time
 import tty
 
+if "--version" in sys.argv[1:]:
+    # shprd probes an agent program with `--version` to learn it is installed.
+    print("2.1.0 (Claude Code)")
+    sys.exit(0)
+
 cwd = os.path.realpath(os.getcwd())
 slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
 folder = os.path.join(os.path.expanduser("~"), ".claude", "projects", slug)
@@ -108,15 +113,26 @@ def ask(spec, number):
     osc("idle")
 
 
+# A marker file in the private HOME makes the stand-in look like a calmer agent for a screenshot: no canned
+# failure chat for the coordinator, the ready line the engine waits for (so a spawn returns at once), and
+# "working" for the tasks named in $HOME/.fake-working (one id a line).
+home_dir = os.path.expanduser("~")
+polished = os.path.exists(os.path.join(home_dir, ".fake-polished"))
+working_ids = []
+if polished and os.path.exists(os.path.join(home_dir, ".fake-working")):
+    working_ids = open(os.path.join(home_dir, ".fake-working")).read().split()
+
 if re.fullmatch(r"[A-Z]+-?\d+", os.path.basename(cwd)):
     # A task's worktree is named for its task: its worker's own conversation.
     append("user", f"Work on {os.path.basename(cwd)}.")
     append("assistant", [{"type": "text", "text": f"I am the worker of {os.path.basename(cwd)}. Reading the task now."}])
-else:
+elif not polished:
     append("user", "Reviews fail to start, why?")
     append("assistant", [{"type": "text", "text": "The retry failed the same way. I need one decision from you."}])
-osc("idle")
+osc("working" if os.path.basename(cwd) in working_ids else "idle")
 out.write("fake claude ready\r\n")
+if polished:
+    out.write('Try "how do I log an error?"\r\n')
 out.flush()
 asked = 0
 buffer = ""
