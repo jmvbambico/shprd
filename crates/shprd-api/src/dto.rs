@@ -1818,6 +1818,24 @@ pub struct SettingsPutDto {
     /// Write this repository's entry instead of the person's own defaults.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_repo: bool,
+    /// More keys written to the same layer in the same write, in order, judged
+    /// together with `key`: a program and the values it takes, which no one-key
+    /// write can reach when each alone does not fit the other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<SettingsAlsoDto>,
+}
+
+/// One more key of a [`SettingsPutDto`] write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "SettingsAlsoDto.ts")]
+pub struct SettingsAlsoDto {
+    /// The key to write.
+    pub key: String,
+    /// The value to store, or absent to remove the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "string | number | boolean | Array<string>")]
+    pub value: Option<Value>,
 }
 
 /// One prompt, as the file on this machine holds it.

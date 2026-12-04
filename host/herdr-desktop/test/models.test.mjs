@@ -40,6 +40,7 @@ import {
   selectionWrites,
   planRoleWrites,
   fittingWrites,
+  foldRepoSwitch,
   coordinatorSwitch,
   sendWrites,
   switchFailure,
@@ -817,4 +818,23 @@ test("SHP-235: a per-repo switch gives the repo values that fit the new program 
   // Values that already fit are left to inherit.
   const fits = { values: [{ key: "roles.coordinator.agent", value: "codex", source: "you" }] };
   assert.deepEqual(fittingWrites(fits, "coordinator", { agent: "codex" }, roster), []);
+});
+
+test("SHP-235: a repo program switch is sent as one write that carries the values it takes", async () => {
+  const document = { values: [{ key: "roles.coordinator.agent", value: "claude", source: "repo_entry" }] };
+  const writes = [
+    { key: "roles.coordinator.perm", value: null, prior: "auto", repo: true },
+    { key: "roles.coordinator.agent", value: "codex", prior: "claude", repo: true },
+    { key: "roles.coordinator.perm", value: "read-only", prior: null, repo: true },
+  ];
+  const folded = foldRepoSwitch(writes);
+  assert.equal(folded.length, 1);
+  assert.deepEqual(folded[0].also.map((w) => w.key), ["roles.coordinator.agent", "roles.coordinator.perm"]);
+  const calls = [];
+  const sent = await sendWrites(async (...args) => calls.push(args), document, writes, true);
+  assert.equal(sent.error, null);
+  assert.equal(calls.length, 1, "one request, so the service judges them together");
+  assert.equal(calls[0][3].length, 2);
+  // Everywhere writes are never folded.
+  assert.equal(foldRepoSwitch([{ key: "roles.coordinator.agent", value: "codex", repo: false }]).length, 1);
 });

@@ -276,6 +276,7 @@ impl SettingsState {
             key,
             value,
             for_repo: self.target == Target::Repo,
+            also: Vec::new(),
         }))
     }
 
@@ -597,6 +598,7 @@ mod tests {
                 key: "tasks.max_running".into(),
                 value: Some(json!(2)),
                 for_repo: false,
+                also: Vec::new(),
             })
         );
         // The repository target and a remove.
@@ -615,6 +617,7 @@ mod tests {
                 key: "tasks.max_running".into(),
                 value: None,
                 for_repo: true,
+                also: Vec::new(),
             })
         );
     }

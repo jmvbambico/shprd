@@ -49,6 +49,19 @@ def repos(env):
         return [x["root"] for x in json.loads(r.read().decode())["repos"]]
 
 
+PASSWORD = "shprd test password 2099"
+
+
+def put_settings(env, folder, key, value, also=None):
+    """A repo-layer settings write with the person's password, as Settings sends it."""
+    svc = sc.service(env)
+    url = f"{svc['base']}/api/settings?repo={urllib.request.quote(folder, safe='')}"
+    headers = {"authorization": f"Bearer {svc['token']}", "content-type": "application/json", "x-shprd": "1", "x-shprd-password": PASSWORD}
+    body = json.dumps({"key": key, "value": value, "for_repo": True, **({"also": also} if also else {})}).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers, method="PUT"), timeout=30) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--shprd", required=True)
@@ -74,7 +87,12 @@ def main():
     os.makedirs(stand, exist_ok=True)
     for name in STAND_INS:
         path = f"{stand}/{name}"
-        open(path, "w").write(f"#!/bin/sh\necho 'stand-in {name}'\nexec sleep 3600\n")
+        catalog = ""
+        if name == "codex":
+            # `codex debug models` answers the repo's own catalog fixture, so the roster lists codex's models.
+            fixture = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../crates/shprd-agents/tests/fixtures/codex-models.json"))
+            catalog = f'[ "$1" = debug ] && exec cat "{fixture}"\n'
+        open(path, "w").write(f"#!/bin/sh\n{catalog}echo 'stand-in {name}'\nexec sleep 3600\n")
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
     zdot = f"{base}/zdot"
     os.makedirs(zdot, exist_ok=True)
@@ -97,7 +115,7 @@ def main():
             shutil.copytree(sc.REAL_CORE, f"{env.dirs['cfg']}/herdr-core", symlinks=True, ignore=shutil.ignore_patterns("*.sock"))
         cfg = f"{home}/.config/shprd"
         os.makedirs(cfg, exist_ok=True)
-        open(f"{cfg}/settings.toml", "w").write('version = 1\n\n[roles.worker]\nagent = "claude"\n\n[roles.coordinator]\nagent = "claude"\nmodel = "opus"\n')
+        open(f"{cfg}/settings.toml", "w").write('version = 1\n\n[roles.worker]\nagent = "claude"\n\n[roles.coordinator]\nagent = "claude"\nmodel = "opus"\nperm = "bypassPermissions"\n')
         shared_path = f"{env.app}/shared.json"
         shared = json.load(open(shared_path))
         shared["layout"] = "shprd"
@@ -131,21 +149,47 @@ def main():
         sc.shot(e, out, "00-window")
         repo_dir = repo
         sc.shot(e, out, "00-window")
-        # Everywhere (the person's layer) holds the coordinator's model before the switch.
-        sc.shot(e, out, "01-before-settings-agents") if False else None
-        # The per-repository switch: the planner's repo-layer writes for claude -> codex, sent the way Settings sends them.
-        steps = [("roles.coordinator.agent", "codex"), ("roles.coordinator.model", "gpt-5.2-codex")]
-        for key, value in steps:
-            try:
-                r = sc.api(e, "PUT", "/api/settings", repo_dir, {"key": key, "value": value, "for_repo": True})
-                sc.say(f"PUT repo {key}={value}: ok {json.dumps(r)[:200]}")
-            except Exception as err:
-                sc.say(f"PUT repo {key}={value}: FAILED {err}")
+        # SHP-235: Everywhere holds a model, level and access mode of claude; the per-repository switch to
+        # codex must give the repo values that fit codex, never touch Everywhere, and never be refused.
+        roster = sc.api(e, "GET", "/api/roster", repo_dir)
+        prog = {p["id"]: p for p in roster["programs"]}
+        assert "claude" in prog and "codex" in prog, f"roster lacks claude/codex: {list(prog)}"
+        lack = [m["id"] for m in prog["claude"].get("permissions", []) if m["id"] not in {x["id"] for x in prog["codex"].get("permissions", [])}]
+        sc.say(f"claude-only access modes: {lack}")
+        assert "bypassPermissions" in lack, "the Everywhere access mode must be one codex lacks"
+        lack = ["bypassPermissions"]
+        doc = sc.api(e, "GET", "/api/settings", repo_dir)
+        planner = (
+            "import {planRoleWrites,roleSelection} from '" + os.path.abspath(os.path.join(mods, "mods/lib/settings.js")) + "';"
+            "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const i=JSON.parse(s);"
+            "const b=roleSelection(i.doc,'coordinator');const p=planRoleWrites(i.doc,'coordinator',b,{agent:'codex',model:null,effort:null,fast:false,perm:null},'repo',i.roster);console.log(JSON.stringify({writes:p.writes,forRepo:true}))})"
+        )
+        sc.api(e, "POST", "/api/password", repo_dir, {"password": PASSWORD})
+        planned = json.loads(subprocess.run(["node", "--import", os.path.abspath(os.path.join(mods, "test/boot.mjs")), "--input-type=module", "-e", planner], input=json.dumps({"doc": doc, "roster": roster}), capture_output=True, text=True).stdout)
+        sc.say(f"planned: {json.dumps(planned)}")
+        assert all(w.get("repo") for w in planned["writes"]) or not planned["forRepo"], "a repo switch wrote to Everywhere"
+        ws = planned["writes"]
+        first, rest = ws[0], ws[1:]
+        # The service judges the program with the values it takes as one write (the tab menu and Settings send it so).
+        also = [{"key": w["key"], **({"value": w["value"]} if w["value"] is not None else {})} for w in rest]
+        r = put_settings(e, repo_dir, first["key"], first["value"], also)
+        sc.say(f"PUT repo switch ({len(ws)} keys in one write): ok")
         got = sc.api(e, "GET", "/api/settings", repo_dir)
         json.dump(got, open(f"{out}/settings-after.json", "w"), indent=1)
-        for row in got.get("values", []):
-            if row["key"].startswith("roles.coordinator."):
-                sc.say(f"row {row['key']} value={row.get('value')} source={row.get('source')} yours={row.get('yours')}")
+        rows = {r["key"]: r for r in got.get("values", [])}
+        for k, r in rows.items():
+            if k.startswith("roles.coordinator."):
+                sc.say(f"row {k} value={r.get('value')} source={r.get('source')} yours={r.get('yours')}")
+        assert rows["roles.coordinator.agent"]["value"] == "codex", "the repo runs codex"
+        model = rows["roles.coordinator.model"]
+        assert model["source"] == "repo_entry" and model["value"] != "opus", f"codex is under {model}"
+        assert model["value"] in {m["id"] for m in prog["codex"]["models"]}, "the repo's model is one codex lists"
+        assert model.get("yours") == "opus", "Everywhere still holds opus"
+        if lack:
+            perm = rows["roles.coordinator.perm"]
+            assert perm["value"] in {m["id"] for m in prog["codex"]["permissions"]}, f"access does not fit codex: {perm}"
+            assert perm.get("yours") == lack[0], "Everywhere keeps its access mode"
+        sc.say("ASSERTED: repo has codex with a codex model; Everywhere unchanged")
         sc.app_do(e, "shprd-spaces.settings:agents")
         time.sleep(6)
         sc.shot(e, out, "02-settings-agents-after-repo-switch")

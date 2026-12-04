@@ -1648,6 +1648,24 @@ export function planRoleWrites(document, roleId, before, after, layer, roster = 
 }
 
 /**
+ * Folds the leading repository-layer writes of a program switch into ONE write:
+ * the service judges the program and the values it takes together, since each
+ * alone does not fit the other (codex under the Everywhere access mode, then that
+ * mode under claude). The first write carries the rest as `also` (`key`, `value`,
+ * `prior`). Anything else, and a list without a repository program write, is
+ * returned as it came.
+ */
+export function foldRepoSwitch(writes) {
+  let end = 0;
+  while (end < writes.length && writes[end].repo === true) end += 1;
+  const head = writes.slice(0, end);
+  if (head.length < 2 || !head.some((write) => write.key.endsWith(".agent"))) return writes;
+  const [first, ...rest] = head;
+  const also = rest.map(({ key, value, prior }) => ({ key, value, prior: prior ?? null }));
+  return [{ ...first, also }, ...writes.slice(end)];
+}
+
+/**
  * Sends one choice's writes in order through `put(key, value, forRepo)`, and puts
  * back what was already written when a later write is refused, newest first, so
  * a role is never left half switched (a program changed under its old model).
@@ -1662,11 +1680,11 @@ export function planRoleWrites(document, roleId, before, after, layer, roster = 
  */
 export async function sendWrites(put, document, writes, forRepo) {
   const sent = [];
-  for (const write of writes) {
+  for (const write of foldRepoSwitch(writes)) {
     const where = write.repo ?? forRepo;
     try {
-      await put(write.key, write.value, where);
-      sent.push(write);
+      await put(write.key, write.value, where, write.also ?? null);
+      sent.push(write, ...(write.also ?? []).map((more) => ({ ...more, repo: where })));
     } catch (error) {
       if (error?.code === "no-answer") return { error, noAnswer: true, stuck: [] };
       const stuck = [];
