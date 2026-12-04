@@ -200,3 +200,12 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   Same threat model as 2026-12-03: it stops the token or a prompt, not an agent
   that reads the key file or writes the settings file itself. See
   [remote.md](remote.md#what-accept-guards-against).
+
+- **v0.1.0 ships as the Herdr desktop plugin first.** The person decided that
+  the first release is the Herdr desktop plugin only: release binaries for
+  macOS arm64 and x86_64 with the web app embedded, a Homebrew tap,
+  `shprd install herdr-desktop`, install docs for the desktop, a clean-machine
+  run on the desktop and the `THIRD_PARTY_NOTICES.md` audit. The herdr TUI
+  release (with Linux binaries), the cross-machine spikes, Rex and tuios (last)
+  follow it, in that order. M14 keeps its number. See
+  [plan.md](plan.md#m14--v010).

@@ -1,177 +1,299 @@
 <h1><img src="assets/icon.png" height="32" valign="middle"> shprd</h1>
 
-A shepherd for your coding agents, right in the terminal.
+A shepherd for your coding agents: plan, delegate, review and land, from your desktop, terminal or phone.
 
 <p align="center">
-  <img src="assets/banner.png" alt="shprd: detect, delegate, review, land" width="850">
+  <img src="assets/banner.png" alt="shprd: plan, delegate, review, land" width="850">
 </p>
 
-**shprd** (*shepherd*; **SH**ell for **P**rojects, **R**elay and **D**agr) runs a
-flock of coding agents on one repo. One orchestrator plans and delegates. Workers
-from different vendors build in isolated git worktrees. A reviewer from another
-vendor judges the work. Then shprd lands it as one pull request and cleans up
-after itself.
+**shprd** (*shepherd*) runs a flock of coding agents on your repositories. You
+talk to one coordinator. It turns what you ask for into tasks, and each task
+gets its own worker in its own git worktree. A reviewer from a different vendor
+judges every change against the task's acceptance criteria. When the checks
+pass, shprd lands the work through a pull request, and nothing reaches your
+main branch until you accept it.
 
-It runs inside [herdr](https://herdr.dev) or [tuios](https://github.com/Gaurav-Gosain/tuios),
-uses the agent CLIs you already have, and lets you watch and steer the whole run
-from your phone.
+It works with the agent CLIs you already have (Claude Code, Codex, OpenCode,
+Kilo, Pi). The first release ships as a **Herdr desktop plugin**: shprd's own
+layout and mods inside the [Herdr](https://herdr.dev) desktop app, with a **web
+app** for your phone or any browser. Terminal hosts (herdr TUI, Rex, tuios)
+follow; see the [Roadmap](#roadmap).
 
 [![Status](https://img.shields.io/badge/status-pre--alpha-orange)](#status)
-[![herdr](https://img.shields.io/badge/mux-herdr-6b5bd6)](https://herdr.dev)
-[![tuios](https://img.shields.io/badge/mux-tuios-2f8f83)](https://github.com/Gaurav-Gosain/tuios)
+[![Herdr desktop](https://img.shields.io/badge/desktop-herdr-6b5bd6)](https://herdr.dev)
+[![Roadmap](https://img.shields.io/badge/roadmap-herdr%20TUI%20·%20Rex%20·%20tuios-2f8f83)](#roadmap)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ```
-shprd setup               # once per machine: pick your agents, models and skills
-cd ~/projects/your-repo
-shprd up                  # start the run: chat, orchestrator, task graph
+shprd install herdr-desktop   # put shprd's layout into the Herdr desktop app
+# open Herdr, switch to the "shprd" layout (ctrl-shift-l), then
+# Spaces › + › pick a repository, and say what you want in the chat
 ```
 
-> **Status:** design is done, code is not. Nothing above runs yet. This README
-> describes what shprd is being built to do; [Status](#status) says what exists.
+Full steps: [Install](#install).
+
+> **Status:** pre-alpha. The service, the Herdr desktop layout and the web app
+> are built and used daily to build shprd itself; v0.1.0 is the next milestone.
+> See [Status](#status).
 
 ---
 
-## Why this exists
+## Install
 
-Multi-agent coding works. Setting it up is the hard part. Wiring several agent
-CLIs, their models, their skills, a reviewer, worktrees, merge rules and remote
-access by hand is a weekend, and every new teammate repeats it.
+shprd is one program, `shprd`, plus a small set of files for the app you run it
+in. v0.1.0 ships for the **Herdr desktop app** only; the other hosts are listed
+below with where they stand.
 
-shprd's bet is that most of that can be detected instead of configured, and the
-rest decided once in a TUI:
+| Host | Status | Jump to |
+|---|---|---|
+| Herdr desktop | **supported** (v0.1.0) | [Herdr desktop](#herdr-desktop) |
+| herdr TUI | built, not released yet | [herdr TUI](#herdr-tui-coming-after-v010) |
+| Rex | planned | [Rex](#rex-planned) |
+| tuios | planned | [tuios](#tuios-planned) |
 
-- **Any CLI, no setup marathon.** `shprd setup` finds the agent CLIs on your
-  machine and checks they're signed in. You star one as the orchestrator, then
-  pick models and skills per role.
-- **A flock, not a pile.** Every task gets its own git worktree and its own tab.
-  A live task graph ([dagr](https://github.com/aemrebarut/herdr-dagr)) shows who
-  is doing what, what was sent back, and why.
-- **Strays come back fast.** When an agent runs out of quota or goes silent,
-  shprd notices within minutes, checkpoints its work and hands the task to the
-  next agent in line, in the same worktree.
-- **Review you can trust.** The reviewer is a different vendor than the
-  implementers, and whether work passes is decided by rules, not by a model's
-  mood.
-- **It tidies up.** shprd only touches the branches, worktrees and tabs it
-  created. It archives before it deletes, and it asks you only about things it
-  doesn't own.
-- **Your phone is a remote.** Approve, steer and read diffs from anywhere
-  through [herdr-mobile-relay](https://github.com/0cv/herdr-mobile-relay) on
-  herdr, or tuios's own web and SSH access on tuios.
+### Before you start (every host)
+
+- **macOS** (Apple silicon or Intel). Linux builds come with the herdr TUI release.
+- **git**, and the **GitHub CLI** (`gh`) signed in with `gh auth login`: shprd
+  opens and merges pull requests through it.
+- **At least two agent CLIs from different vendors**, installed and signed in,
+  so the reviewer is never the worker's vendor: [Claude Code](https://docs.anthropic.com/claude-code),
+  [Codex](https://github.com/openai/codex), [OpenCode](https://opencode.ai),
+  [Kilo](https://kilocode.ai) or [Pi](https://github.com/badlogic/pi-mono).
+  `shprd roster` lists what it finds and whether each is signed in.
+
+### 1. Get `shprd`
+
+With Homebrew *(from v0.1.0)*:
+
+```
+brew install jmvbambico/tap/shprd
+```
+
+Or from the release page *(from v0.1.0)*: download the macOS archive for your
+chip from [Releases](https://github.com/jmvbambico/shprd/releases), check it
+against `SHA256SUMS`, and put `shprd` on your `PATH`.
+
+Or from source (today, before v0.1.0). You need [rustup](https://rustup.rs) and
+Node 24 (what CI builds the web app with; Vite 7 needs at least 20.19):
+
+```
+git clone https://github.com/jmvbambico/shprd
+cd shprd
+(cd web && npm ci && npm run build)          # the web app the binary embeds
+cargo install --path crates/shprd --locked   # rust-toolchain.toml picks the Rust version
+```
+
+Then check the machine:
+
+```
+shprd --version
+shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
+```
+
+### Herdr desktop
+
+1. **Install Herdr** from [herdr.dev](https://herdr.dev) (desktop 0.1.20 or
+   newer; it brings `herdr-core` 0.9.5 or newer) and open it once.
+2. **Add shprd's layout and mods** to it:
+
+   ```
+   shprd install herdr-desktop --dry-run   # see what it will write
+   shprd install herdr-desktop
+   ```
+
+   It writes only into Herdr's folder (`~/.config/herdr-app`, or
+   `$HERDR_APP_HOME`), keeps a manifest of exactly what it wrote, never
+   overwrites a file or key binding of yours (it stops and names the clash
+   instead), and `--uninstall` takes back exactly those files.
+3. **Switch to the shprd layout:** in Herdr press `ctrl-shift-l` and pick
+   **shprd**. The footer starts the shprd service for you; nobody types
+   `shprd serve`.
+4. **Add a repository:** Spaces › **+** › choose the repository's folder (a git
+   repository with a GitHub remote). shprd prepares it and starts the
+   coordinator in the space's chat.
+5. **Pick your agents:** footer › **shprd** › Settings › Agents: the
+   coordinator, the workers and the reviewer (a different vendor from the
+   workers), with model, effort and access per role, for every repository or
+   just this one. Settings › Look has the layout options (pane gaps, space
+   marks).
+6. **Set a login password** (needed to Accept work, and for the web app), at a
+   terminal so it never travels over the web:
+
+   ```
+   shprd web password set
+   ```
+
+7. **Ask for something** in the chat. Tasks appear in the Tasks panel; when one
+   is ready, review it and press **Accept**.
+
+**Updating:** install the new `shprd` (Homebrew: `brew upgrade shprd`), then run
+`shprd install herdr-desktop` again; it upgrades the files it owns and leaves
+yours alone. **Removing:** `shprd install herdr-desktop --uninstall`.
+
+#### Phone and browser (optional)
+
+The web app shows the same board, chat and Accept from anywhere, behind the
+login password from step 6:
+
+```
+shprd web up                # tailscale by default; or --tunnel cloudflared|ngrok|tunnl
+shprd web status --show-url
+shprd web down
+```
+
+`shprd web sessions` lists signed-in browsers and `--revoke` ends one.
+
+### herdr TUI *(coming after v0.1.0)*
+
+Built and used, not released yet. When it ships: install
+[herdr](https://herdr.dev) 0.9.5 or newer, then `shprd setup` links the shprd
+plugin into herdr and binds its keys between `# >>> shprd` and `# <<< shprd`
+markers in herdr's `config.toml` (`--dry-run` shows the change first). Remote
+access through the shprd web app or herdr-mobile-relay.
+
+### Rex *(planned)*
+
+Waits on Rex's public plugin/block API. First a Lua action that opens shprd's
+board in a Rex block, then native blocks. Remote access through the shprd web
+app or a Rex server over ssh / Tailscale.
+
+### tuios *(planned)*
+
+The last host: one tuios session per repository, windows per agent; remote
+access through the shprd web app, tuios-web or SSH.
+
+### Troubleshooting
+
+| Symptom | Try |
+|---|---|
+| The **shprd** layout is missing in Herdr | run `shprd install herdr-desktop` again; it also puts back a layout Herdr pruned |
+| The install stops on a clash | a file or key it wants is yours; it names each one and writes nothing; move it aside or keep yours |
+| The footer says the service did not answer | `shprd doctor`, then reopen the space |
+| Accept asks for a password you never set | `shprd web password set` at a terminal |
+| An agent shows as not signed in | sign in with that CLI, then `shprd roster` |
+
+## What it does
+
+- **One chat, many agents.** Tell the coordinator what you want. It plans the
+  work into tasks with acceptance criteria and dependencies, and starts a
+  worker per task, up to the number you allow at once.
+- **Isolated by default.** Every task runs in its own worktree and branch, in
+  its own tab. Nothing an agent does touches your checkout.
+- **Review you can trust.** Workers hand in with proof (check results, and
+  screenshots for visible changes). A reviewer from a *different vendor* reads
+  the diff and the contract and decides. Whether work may land is decided by
+  rules, not by a model's mood.
+- **You stay in charge.** Accept, Reopen, Drop and Override are yours, guarded
+  by your login password. Changes to protected paths are flagged before you
+  accept.
+- **Strays come back.** When an agent runs out of quota, stalls or exits,
+  shprd notices, keeps its work and hands the task to the next agent in line.
+- **Lands cleanly.** Each task lands through its own pull request once its
+  checks pass, and the milestone goes to `main` as one PR you merge.
+- **Tidies up.** shprd only touches the branches, worktrees and tabs it made,
+  and archives before it deletes.
+
+## Where you use it
+
+| Surface | What you get |
+|---|---|
+| **Herdr desktop app** | shprd's own layout: spaces per repository, the coordinator chat, a Tasks and Graph panel, task tabs with chat, terminal, changes and pull request, Accept cards, Settings (agents, tasks, prompts, remote, look). |
+| **Web app** | The same board, chat and Accept flow in any browser or on your phone, through a tunnel you start, behind a login password. |
+| **Terminal** *(after v0.1.0)* | herdr TUI, Rex or tuios: one workspace per repository, one tab per agent, chords for the common moves, `shprd status` and `shprd brief` for everything else. |
+
+All three read the same service and the same event log, so what you see in one
+is what you see in the others.
 
 ## How it works
 
 ```
- you ──► shprd·chat ──types into──► ★ orchestrator CLI ──shprd agent …──► engine
-            ▲                                                              │
-            │ reads its conversation          spawns, watches, hands off   │
-            └──────────────────────────────── ● workers  ◇ reviewer ◄─────┘
-                                                   │
- phone ◄── relay / tuios-web          events.jsonl ──► dagr view · brief · PR body
+ you ─► chat ─► ★ coordinator CLI ─ shprd agent … ─►  engine (event log)
+                                                        │  starts, watches, hands off
+                      ● workers ◄────────────────────────┤
+                      ◇ reviewer ◄───────────────────────┘
+ desktop · web · terminal  ◄──  shprd serve (API)  ◄──  folded state, PR bodies, graph
 ```
 
 - **The engine owns the truth.** Every action is an event in an append-only
-  log. The task graph, the rehydration brief, the PR body and phone cards are
-  all rendered from that log by code. No agent hand-writes status.
-- **The orchestrator is a real CLI.** It runs in its own tab where you, the mux
-  and the phone can all see it. `shprd·chat` is a nicer window onto the same
-  conversation.
-- **Agents only act through verbs.** `shprd agent task|spawn|gate|report|escalate`.
-  The engine checks each one, so an illegal move (integrating past a failed
-  review) is refused, not just discouraged.
+  log. Status, the task graph, the PR body and every card are rendered from it
+  by code; no agent writes status by hand.
+- **Agents only act through verbs** (`shprd agent task|spawn|report|gate|escalate`).
+  The engine checks each one and refuses illegal moves.
+- **One service per machine** (`shprd serve`) serves every repository to the
+  desktop, the web app and the terminal views.
 
 ### Roles
 
-| Symbol | Role | Does |
+| | Role | Does |
 |---|---|---|
-| ★ | **Orchestrator** | plans, splits work into tasks, routes skills, talks to you |
-| ● | **Worker** | implements one task in its own worktree, runs the repo's checks |
-| ◇ | **Reviewer** | reviews the diff against the task's acceptance criteria; never edits |
-| ◌ | (state) | an agent that is out of quota or waiting |
+| ★ | **Coordinator** | talks to you, plans tasks, starts workers |
+| ● | **Worker** | builds one task in its own worktree and proves it |
+| ◇ | **Reviewer** | judges the diff against the task's contract; never edits |
 
-Integration, landing and cleanup are not roles. They're deterministic steps the
-engine runs itself.
-
-## What it looks like
-
-One workspace per repo. Tab names say who is in them:
-
-```
-shprd·chat │ ★ claude·orchestrator │ ● pi·middleware │ ● kilo·docs │ ◇ codex·middleware
-```
-
-`shprd·chat` holds the chat on the left, the task graph on the right, and a
-remote-access box under it. The invite QR stays hidden until you ask, because
-it's a one-use credential.
+Roles are configurable per repository: which CLI, which model, effort and
+access, with fallbacks when one runs dry.
 
 ## Supported agents
 
-First release targets these five. Each is detected, signed-in-checked and
-launched the way its own CLI expects:
-
-| CLI | Can orchestrate | Can work | Can review | Quota visible before dispatch |
-|---|---|---|---|---|
-| Claude Code (`claude`) | ✓ | ✓ | ✓ | expected (to be confirmed) |
-| Codex (`codex`) | ✓ | ✓ | ✓ | ✓ |
-| OpenCode (`opencode`) | ✓ | ✓ | ✓ | no; watched on screen |
-| Kilo (`kilo`) | ✓ | ✓ | ✓ | no; watched on screen |
-| Pi (`pi`) | ✓ | ✓ | ✓ | no; watched on screen |
-
-## Supported terminal multiplexers
-
-| Mux | Layout | Remote access | Keys |
+| CLI | Coordinator | Worker | Reviewer |
 |---|---|---|---|
-| [herdr](https://herdr.dev) ≥ 0.9.5 | one workspace per repo, one tab per agent | herdr-mobile-relay | `prefix+alt+<key>` |
-| [tuios](https://github.com/Gaurav-Gosain/tuios) ≥ 0.10 | one session per repo, windows per agent | tuios-web / SSH | `ctrl+b alt+<key>` |
+| Claude Code (`claude`) | ✓ | ✓ | ✓ |
+| Codex (`codex`) | ✓ | ✓ | ✓ |
+| OpenCode (`opencode`) | ✓ | ✓ | ✓ |
+| Kilo (`kilo`) | ✓ | ✓ | ✓ |
+| Pi (`pi`) | ✓ | ✓ | ✓ |
 
-The same chords work on both:
+## Hosts
 
-| Chord | Does |
-|---|---|
-| `prefix+alt+u` | `shprd up` |
-| `prefix+alt+c` | go to `shprd·chat` |
-| `prefix+alt+o` | go to the orchestrator |
-| `prefix+alt+n` | jump to the next thing that needs you |
-| `prefix+alt+r` | show or hide the remote box |
-| `prefix+alt+s` | status |
-| `prefix+alt+d` | doctor |
+| Host | Version | Remote | Ships in |
+|---|---|---|---|
+| [Herdr desktop](https://herdr.dev) (plugin) | ≥ 0.1.20 (herdr-core ≥ 0.9.5) | shprd web app | **v0.1.0** |
+| [herdr](https://herdr.dev) TUI | ≥ 0.9.5 | shprd web app, herdr-mobile-relay | built; released after v0.1.0 |
+| Rex | when its plugin/block API is public | shprd web app, Rex server over ssh / Tailscale | planned |
+| [tuios](https://github.com/Gaurav-Gosain/tuios) | ≥ 0.10 | shprd web app, tuios-web / SSH | planned, last |
 
 ## Commands
 
 | Command | Does |
 |---|---|
-| `shprd setup` | the setup wizard (TUI) |
-| `shprd up` | start or resume this repo's run |
-| `shprd down` | finish the run |
-| `shprd` / `shprd status` | tasks, agents, quota, and what needs you |
-| `shprd brief` | a short, paste-able summary of the run, for any agent that lost context |
-| `shprd remote [--invite]` | remote access status; `--invite` shows a fresh pairing QR |
-| `shprd land` | land approved work now |
-| `shprd doctor` | check CLIs, sign-ins, skills, mux, relay, git and gh |
-| `shprd set …` / `shprd roster` | change agents, models or skills without re-running setup |
-| `shprd restore <task>` | bring back archived work |
+| `shprd roster` | the agent CLIs installed here, their version and sign-in state |
+| `shprd run start` / `shprd run finish` | start or finish a run by hand (the desktop does this for you) |
+| `shprd` / `shprd status` | where every task stands, and what needs you |
+| `shprd brief` | a short summary any agent can resume from |
+| `shprd serve` | the service the desktop and web app talk to (the desktop starts it) |
+| `shprd install herdr-desktop` | put shprd's layout and mods into the Herdr desktop app (`--uninstall` takes them out) |
+| `shprd setup` | link shprd into the herdr TUI and bind its keys |
+| `shprd web password set` / `shprd web up` / `shprd web down` | set the login password; open or close a tunnel for the web app |
+| `shprd settings` / `shprd prompts` | roles, workflow keys and the prompts roles start with |
+| `shprd land` / `shprd approve` | land ready work; approve where your forge needs it |
+| `shprd doctor` | check CLIs, sign-ins, host, git and gh |
 
-## Skills
-
-shprd uses your global agent skills (`~/.agents/skills`, managed with
-[`npx skills`](https://github.com/vercel-labs/skills)). It assigns them by role
-and by task type, e.g. design skills for UI tasks and debugging skills for bugs.
-Skills already in a CLI's own folder are left as they are.
-
-Some popular skills fight a multi-agent flow: they spawn hidden sub-agents, make
-their own worktrees or merge on their own. shprd keeps a curated compatibility
-list and turns those off by default, with the reason shown in setup.
+Full list: [docs/commands.md](docs/commands.md).
 
 ## Status
 
 | Area | State |
 |---|---|
-| Design | done (see [Docs](#docs)); language: Rust |
-| Engine, event log, verbs | not started |
-| Setup TUI, `shprd·chat` | prototyped as mockups |
-| herdr adapter | not started |
-| tuios adapter | not started |
+| Engine, event log, verbs, review gate, landing | built |
+| Service and API (`shprd serve`) | built |
+| Herdr desktop layout and mods | built |
+| Web app and remote login | built |
+| herdr TUI host | built (M12); released after the desktop plugin |
+| Rex, tuios hosts | planned |
+| v0.1.0 (Herdr desktop plugin) | next milestone |
+
+## Roadmap
+
+| Milestone | What ships |
+|---|---|
+| **M14 · v0.1.0, Herdr desktop plugin** | `shprd` release binaries with the web app embedded (macOS arm64 + x86_64), a Homebrew tap, `shprd install herdr-desktop` into the Herdr desktop app, install docs, a clean-machine run, `THIRD_PARTY_NOTICES.md` audit. From here every merge to `main` is a tagged release. |
+| **v0.2 · herdr TUI** | the herdr TUI host (built in M12) released and documented, with Linux binaries. |
+| **Cross-machine** | two report-only spikes first: a second Mac through Herdr desktop's Add machine, and "two boards" (one coordinator filing work on another Mac's board). Built only if they hold up. |
+| **Rex** | a Rex host once Rex's plugin/block API is public: first a Lua action opening `shprd-tui` in a block, then native blocks. |
+| **tuios** | the tuios host, last. |
+
+Dates are not promised; each milestone ships when its gate passes.
 
 ## Credits
 
@@ -226,3 +348,5 @@ changes, update the page and add a dated entry to
 - [Run lifecycle](docs/workflow.md): from `shprd up` to a landed PR
 - [Decisions](docs/decisions.md): what was decided and why
 - [Open questions](docs/open-questions.md): what still needs verifying
+- [Remote access](docs/remote.md): the web app, tunnels and the login password
+- [Commands](docs/commands.md): human verbs and agent verbs
