@@ -46,7 +46,7 @@ import {
   pickLabel,
   priorInScope,
   roleSelection,
-  selectionWrites,
+  planRoleWrites,
 } from "./lib/settings.js";
 import { answeredAsks, errorLine, noticeLine, overlay, probe, read as readOps } from "./lib/optimistic.js";
 import { answerBody, cards as cardsOf, footer, forSpace, questionCard } from "./lib/asks.js";
@@ -904,7 +904,7 @@ export default class Chat extends View {
     this.picked = null;
     const before = this.selection();
     if (!after || !before || !this.client) return;
-    const writes = selectionWrites("coordinator", before, after);
+    const writes = planRoleWrites(this.doc, "coordinator", before, after, "repo").writes;
     if (writes.length === 0) return;
     const label = pickLabel(this.menus, after) || after.model || after.agent;
     this.switching = label;
@@ -914,9 +914,9 @@ export default class Chat extends View {
     const done = [];
     try {
       for (const write of writes) {
-        const prior = priorInScope(this.doc, write.key, true);
-        await this.client.putSetting(write.key, write.value, true);
-        done.push({ key: write.key, prior });
+        const prior = priorInScope(this.doc, write.key, write.repo);
+        await this.client.putSetting(write.key, write.value, write.repo);
+        done.push({ key: write.key, prior, repo: write.repo });
       }
       this.doc = await this.client.settings();
       if (coordinatorRunning(this.state)) {
@@ -929,7 +929,7 @@ export default class Chat extends View {
       this.refusalNeedsPassword = err?.code === "no-user-key";
       for (const write of done.reverse()) {
         try {
-          await this.client.putSetting(write.key, write.prior, true);
+          await this.client.putSetting(write.key, write.prior, write.repo);
         } catch {
           // Leave it: the Settings window shows what is stored.
         }

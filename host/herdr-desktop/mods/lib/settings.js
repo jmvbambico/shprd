@@ -433,7 +433,7 @@ export function coordinatorSwitch(settings, program) {
   };
   const after = { agent: program, model: null, effort: null, fast: false, perm: null };
   const forRepo = rows.find((item) => item?.key === "roles.coordinator.agent")?.source === "repo_entry";
-  const plan = roleWrites(settings, "coordinator", before, after, forRepo);
+  const plan = planRoleWrites(settings, "coordinator", before, after, forRepo ? "repo" : "you");
   return { ...plan, forRepo, unread: false };
 }
 
@@ -1529,7 +1529,48 @@ export function roleWrites(document, roleId, before, after, repo) {
 export function priorInScope(document, key, forRepo) {
   const row = (document?.values ?? []).find((entry) => entry.key === key);
   const mine = forRepo ? "repo_entry" : "you";
-  return row && row.source === mine ? (row.value ?? null) : null;
+  if (row && row.source === mine) return row.value ?? null;
+  // The person's own value under the repo's one (the service's `yours`).
+  if (!forRepo && row?.source === "repo_entry") return row.yours ?? null;
+  return null;
+}
+
+/**
+ * The one planner of a role's writes for the tab menu, the chat's model button
+ * and any caller that has no "Applies to" control. Every write carries the layer
+ * it goes to (`repo`: true for this repository's entry, false for the person's
+ * own). The program and the new values go to `layer` ("repo" or "you"); when the
+ * program changes, the model, level, speed and access mode the OTHER layer holds
+ * are cleared too, so the new program is never left under a value the old one
+ * chose in a layer this write does not touch (MD15). Nothing is ever answered
+ * with an instruction for a control the caller does not draw.
+ *
+ * @returns {{ writes: object[], blocked: null }}
+ */
+export function planRoleWrites(document, roleId, before, after, layer) {
+  const repo = layer === "repo";
+  const own = selectionWrites(roleId, before, after).map((write) => ({ ...write, repo }));
+  if ((after.agent ?? null) === (before.agent ?? null)) return { writes: own, blocked: null };
+  const rows = document?.values ?? [];
+  const other = [];
+  for (const field of ["model", "effort", "fast", "perm"]) {
+    const key = `roles.${roleId}.${field}`;
+    const row = rows.find((entry) => entry.key === key);
+    if (!row) continue;
+    const set = (value) => value !== null && value !== undefined && value !== false;
+    // The value the other layer holds, if any.
+    const held = repo
+      ? row.source === "you"
+        ? row.value
+        : row.source === "repo_entry"
+          ? row.yours
+          : null
+      : row.source === "repo_entry"
+        ? row.value
+        : null;
+    if (set(held)) other.push({ key, value: field === "fast" ? false : null, prior: held, repo: !repo });
+  }
+  return { writes: [...other, ...own], blocked: null };
 }
 
 /**
@@ -1548,8 +1589,9 @@ export function priorInScope(document, key, forRepo) {
 export async function sendWrites(put, document, writes, forRepo) {
   const sent = [];
   for (const write of writes) {
+    const where = write.repo ?? forRepo;
     try {
-      await put(write.key, write.value, forRepo);
+      await put(write.key, write.value, where);
       sent.push(write);
     } catch (error) {
       if (error?.code === "no-answer") return { error, noAnswer: true, stuck: [] };
@@ -1561,7 +1603,8 @@ export async function sendWrites(put, document, writes, forRepo) {
           continue;
         }
         try {
-          await put(done.key, priorInScope(document, done.key, forRepo), forRepo);
+          const at = done.repo ?? forRepo;
+          await put(done.key, priorInScope(document, done.key, at), at);
         } catch (undo) {
           stuck.push(done.key);
           dead = undo?.code === "no-answer";
