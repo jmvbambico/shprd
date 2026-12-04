@@ -108,6 +108,51 @@ fn repeated_lookups_read_the_layout_once_until_something_changes_it() {
 }
 
 #[test]
+fn an_event_for_another_document_leaves_the_next_lookup_a_cache_hit() {
+    let (fake, _window, host) = host_with_window("doc-other");
+    // Let the `doc` event for the other document arrive.
+    std::thread::sleep(Duration::from_millis(400));
+    for _ in 0..4 {
+        host.list_spaces().expect("the layout is readable");
+        host.list_tabs(&SpaceId::new(SPACE)).expect("tabs");
+    }
+    let docs = fake
+        .requests()
+        .iter()
+        .filter(|method| method.as_str() == "doc.get")
+        .count();
+    assert_eq!(docs, 1, "{:?}", fake.requests());
+}
+
+#[test]
+fn a_doc_get_reply_older_than_a_doc_event_does_not_make_the_layout_trusted() {
+    let (fake, _window, host) = host_with_window("doc-race");
+    host.list_spaces().expect("the layout is readable");
+    std::thread::sleep(Duration::from_millis(300));
+    // The reply was at version 3, the event at 4: the layout is still pending,
+    // so the next lookup reads it again and gets version 4.
+    host.list_spaces().expect("the layout is readable");
+    let docs = fake
+        .requests()
+        .iter()
+        .filter(|method| method.as_str() == "doc.get")
+        .count();
+    assert_eq!(docs, 2, "{:?}", fake.requests());
+    host.list_spaces().expect("the layout is readable");
+    let docs = fake
+        .requests()
+        .iter()
+        .filter(|method| method.as_str() == "doc.get")
+        .count();
+    assert_eq!(
+        docs,
+        2,
+        "the version-4 read is trusted: {:?}",
+        fake.requests()
+    );
+}
+
+#[test]
 fn without_a_window_the_flags_say_exactly_what_hc_has() {
     let (_fake, host) = host("normal");
     let caps = host.capabilities();

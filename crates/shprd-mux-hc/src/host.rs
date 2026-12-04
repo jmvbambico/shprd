@@ -558,6 +558,9 @@ struct Inner {
     /// document write, a terminal run or removal). The core's own `doc` events
     /// mark the fold stale, which also forces a read.
     layout_valid: std::sync::atomic::AtomicBool,
+    /// Counts every invalidation, so a read that a command raced is not marked
+    /// valid after the command said the layout may have changed (MA19).
+    layout_gen: std::sync::atomic::AtomicU64,
 }
 
 /// The last state `subscribe` reported, so a diff is never reported twice.
@@ -656,6 +659,7 @@ impl HcHost {
                 seen: Mutex::new(Seen::default()),
                 layout: Mutex::new(Value::Null),
                 layout_valid: std::sync::atomic::AtomicBool::new(false),
+                layout_gen: std::sync::atomic::AtomicU64::new(0),
             }),
         };
         // The baseline the first `subscribe` diffs against, read now so a
@@ -848,10 +852,16 @@ impl HcHost {
             method,
             "doc.get" | "terminal.get" | "terminal.list" | "terminal.read" | "terminal.wait"
         ) {
-            self.inner
-                .layout_valid
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.invalidate_layout();
         }
+    }
+
+    /// Says the layout may have changed: the next lookup reads it again, even
+    /// when a read is in flight now.
+    fn invalidate_layout(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.inner.layout_gen.fetch_add(1, SeqCst);
+        self.inner.layout_valid.store(false, SeqCst);
     }
 
     /// The layout and the fold's state, reading the `herdr-app` document only
@@ -864,11 +874,17 @@ impl HcHost {
     fn refresh_layout(&self) -> Result<Arc<State>> {
         use std::sync::atomic::Ordering::SeqCst;
         let state = self.inner.client.state();
-        if self.inner.layout_valid.load(SeqCst) && state.synced && !state.is_stale() {
+        // Only the layout document's own pending read makes the cache stale: a
+        // `doc` event for another document says nothing about the layout (MA11).
+        if self.inner.layout_valid.load(SeqCst)
+            && state.synced
+            && !state.pending.contains(crate::events::LAYOUT_DOCUMENT)
+        {
             return Ok(state);
         }
-        // Cleared before the read: a change racing it leaves the next lookup to
-        // read again instead of trusting this one.
+        // The generation is taken before the read: a change racing it moves it,
+        // and this read is then not trusted (MA19).
+        let generation = self.inner.layout_gen.load(SeqCst);
         self.inner.layout_valid.store(false, SeqCst);
         let value = self
             .inner
@@ -879,7 +895,9 @@ impl HcHost {
         if let Ok(mut layout) = self.inner.layout.lock() {
             *layout = value;
         }
-        self.inner.layout_valid.store(true, SeqCst);
+        if self.inner.layout_gen.load(SeqCst) == generation {
+            self.inner.layout_valid.store(true, SeqCst);
+        }
         Ok(self.inner.client.state())
     }
 
@@ -951,9 +969,7 @@ impl HcHost {
         if !self.window_attached() {
             return Err(MuxError::unsupported(what));
         }
-        self.inner
-            .layout_valid
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.invalidate_layout();
         self.inner
             .window
             .call(command, args)

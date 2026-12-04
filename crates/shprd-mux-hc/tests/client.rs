@@ -204,10 +204,30 @@ async fn slow_calls_on_a_core_that_still_sends_bytes_do_not_bury_the_link() {
 }
 
 #[tokio::test]
+async fn concurrent_timeouts_on_a_core_that_talks_do_not_bury_the_link() {
+    let fake = Fake::new("chatty");
+    let client = open(&fake).await;
+    let generation = client.generation();
+    // Three calls in flight together read the same `heard` when they give up;
+    // each was sent before a heartbeat, so none is silent (MA18).
+    let call = || client.call_with("terminal.list", json!({}), QUICK);
+    let (a, b, c) = tokio::join!(call(), call(), call());
+    for result in [a, b, c] {
+        assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(client.generation(), generation);
+    assert!(client.state().synced);
+}
+
+#[tokio::test]
 async fn a_core_that_sends_nothing_and_answers_nothing_is_buried() {
     let fake = Fake::new("quiet");
     let client = open(&fake).await;
     let generation = client.generation();
+    // Let the connect-time bytes land first: a call that overlaps them is
+    // heard, not silent, and would not count toward burying.
+    tokio::time::sleep(Duration::from_millis(400)).await;
     for _ in 0..3 {
         let _ = client.call_with("terminal.list", json!({}), QUICK).await;
     }

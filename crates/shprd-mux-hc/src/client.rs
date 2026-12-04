@@ -384,9 +384,6 @@ struct Link {
     /// every chunk. A slow call on a core whose bytes still arrive is a busy
     /// core, not a dead link.
     heard: Arc<AtomicU64>,
-    /// What `heard` read when the first call of the current run of timeouts
-    /// gave up.
-    heard_at_first_timeout: AtomicU64,
 }
 
 /// How many calls in a row may time out before the link is buried.
@@ -551,6 +548,9 @@ impl HcClient {
         timeout: Duration,
     ) -> Result<Value> {
         let id = self.next_id();
+        // What the link had heard when this call went out: a call is silent
+        // only if nothing arrived while it waited (MA18).
+        let heard_at_send = link.heard.load(Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         {
             let mut pending = link
@@ -599,23 +599,21 @@ impl HcClient {
                 if let Ok(mut pending) = link.pending.lock() {
                     pending.remove(&id);
                 }
-                let heard = link.heard.load(Ordering::Relaxed);
-                let count = link.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
-                if count == 1 {
-                    link.heard_at_first_timeout.store(heard, Ordering::Relaxed);
-                } else if count >= MAX_CONSECUTIVE_TIMEOUTS {
-                    if heard == link.heard_at_first_timeout.load(Ordering::Relaxed) {
+                if link.heard.load(Ordering::Relaxed) != heard_at_send {
+                    // The core spoke while this call waited (events,
+                    // heartbeats): it is slow, not gone. Burying the link would
+                    // throw the fold away and make every call fail until a
+                    // reconnect lands.
+                    tracing::debug!("slow call on a core that still sends bytes");
+                    link.timeouts.store(0, Ordering::Relaxed);
+                } else {
+                    let count = link.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count >= MAX_CONSECUTIVE_TIMEOUTS {
                         tracing::warn!(
                             count,
                             "herdr-core answered nothing and sent nothing: burying the link"
                         );
                         link.bury("herdr-core stopped answering");
-                    } else {
-                        // The core is still talking (events, heartbeats): it is
-                        // slow, not gone. Burying the link would throw the fold
-                        // away and make every call fail until a reconnect lands.
-                        tracing::debug!(count, "slow calls on a core that still sends bytes");
-                        link.timeouts.store(0, Ordering::Relaxed);
                     }
                 }
                 Err(Error::Timeout {
@@ -1108,7 +1106,6 @@ async fn open(inner: &Arc<Shared>) -> Result<Arc<Link>> {
         _child: child,
         timeouts: AtomicU32::new(0),
         heard: reader_heard_for_link,
-        heard_at_first_timeout: AtomicU64::new(0),
     }))
 }
 
