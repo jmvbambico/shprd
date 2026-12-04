@@ -100,7 +100,9 @@ const MOD_PREFIX: &str = "shprd-";
 /// took the Asks stack and the sidebar's coordinator block away; the layout before
 /// that is `shprd-m11-accept.json`. SHPR-28 gave the thread a read-only stream child
 /// (the Terminal view's fallback) and an Artifacts child; the layout before that is
-/// `shprd-m11-thread.json`.
+/// `shprd-m11-thread.json`. SHP-217 moved the layout to Herdr 0.1.20's look (one
+/// rounded sheet, Look options, bare Files and Changes); the layout before that is
+/// `shprd-m13-link.json`.
 const PREVIOUS_LAYOUTS: &[&str] = &[
     include_str!("previous-layouts/shprd-m10.3.json"),
     include_str!("previous-layouts/shprd-m10.4.json"),
@@ -109,6 +111,7 @@ const PREVIOUS_LAYOUTS: &[&str] = &[
     include_str!("previous-layouts/shprd-m11-menu.json"),
     include_str!("previous-layouts/shprd-m11-accept.json"),
     include_str!("previous-layouts/shprd-m11-thread.json"),
+    include_str!("previous-layouts/shprd-m13-link.json"),
 ];
 
 /// Runs `shprd install`, whichever mode the command line asked for.
