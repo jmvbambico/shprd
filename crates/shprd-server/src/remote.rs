@@ -451,17 +451,25 @@ pub(crate) async fn password_write(
 /// Posts a notice on the board (a run-wide escalation with no default action).
 /// It never carries a password, a key or an address.
 pub(crate) fn notify(state: &AppState, body: String) {
-    match crate::ledger::commit(
-        &state.repo,
-        &state.actor,
-        shprd_core::event::EventKind::Escalated {
-            task: None,
-            body,
-            default_action: "none".to_string(),
-        },
-    ) {
-        Ok(event) => state.hub.publish(event.seq),
-        Err(err) => tracing::warn!(%err, "could not post a notice"),
+    // A service-wide notice goes on every registered repository's board; the
+    // state's own repository is the fallback when none is registered.
+    let mut targets = state.boards.states();
+    if targets.is_empty() {
+        targets.push(state.clone());
+    }
+    for target in targets {
+        match crate::ledger::commit(
+            &target.repo,
+            &target.actor,
+            shprd_core::event::EventKind::Escalated {
+                task: None,
+                body: body.clone(),
+                default_action: "none".to_string(),
+            },
+        ) {
+            Ok(event) => target.hub.publish(event.seq),
+            Err(err) => tracing::warn!(%err, "could not post a notice"),
+        }
     }
 }
 

@@ -245,6 +245,28 @@ impl std::fmt::Debug for Slot {
     }
 }
 
+/// A shared, late-bound handle to the [`Registry`], carried in every state so a
+/// route that has no repository of its own can still reach all of them.
+#[derive(Clone, Default)]
+pub(crate) struct Boards(Arc<RwLock<std::sync::Weak<Registry>>>);
+
+impl std::fmt::Debug for Boards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Boards").finish_non_exhaustive()
+    }
+}
+
+impl Boards {
+    /// The state of every registered repository; empty when none is (or there is
+    /// no registry), and then the caller falls back to its own repository.
+    pub(crate) fn states(&self) -> Vec<AppState> {
+        let registry = self.0.read().ok().and_then(|weak| weak.upgrade());
+        registry
+            .map(|registry| registry.counted().into_iter().map(|(_, s)| s).collect())
+            .unwrap_or_default()
+    }
+}
+
 /// The repositories one service serves, and how a request finds its own.
 pub struct Registry {
     base: AppState,
@@ -297,7 +319,8 @@ impl Registry {
     /// A registry over the shared `base` state, making slots with `factory`.
     pub(crate) fn new(base: AppState, factory: Option<Arc<dyn RepoFactory>>) -> Arc<Self> {
         let global = router(base.clone());
-        Arc::new(Self {
+        let boards = base.boards.clone();
+        let registry = Arc::new(Self {
             dir: base.state_dir.clone(),
             base,
             factory,
@@ -305,7 +328,11 @@ impl Registry {
             registering: Mutex::new(()),
             ticking: AtomicBool::new(false),
             global,
-        })
+        });
+        if let Ok(mut weak) = boards.0.write() {
+            *weak = Arc::downgrade(&registry);
+        }
+        registry
     }
 
     /// The state every slot shares.

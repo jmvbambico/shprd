@@ -784,3 +784,30 @@ async fn showing_a_removed_root_needs_the_restore_flag() {
     registry.sync(&[shop.clone().into()]);
     assert_eq!(registry.list().len(), 1);
 }
+
+// ---- SHP-193: a service-wide notice reaches every repository's board ----
+
+#[tokio::test]
+async fn setting_the_first_password_puts_the_notice_on_every_repositorys_board() {
+    let state = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let (_a, shop) = folder("shop");
+    let (_b, blog) = folder("blog");
+    for f in [&shop, &blog] {
+        let (status, body) = fx
+            .call("POST", "/api/repos", Some(json!({"folder": f})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        add_task(f, "T1", false);
+    }
+    person_key(&fx, home.path()).await;
+    for f in [&shop, &blog] {
+        let log =
+            std::fs::read_to_string(Path::new(f).join(".shprd").join("events.jsonl")).unwrap();
+        assert!(
+            log.contains("The login password was set from the desktop"),
+            "{f} has no notice: {log}"
+        );
+    }
+}

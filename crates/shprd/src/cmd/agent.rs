@@ -402,7 +402,10 @@ pub(crate) fn start_for_tick(
         agent: None,
         effort: None,
     };
-    let report = spawn::spawn_locked(&mux, &env, &request, held).map_err(|err| err.to_string())?;
+    let report = match spawn::spawn_locked(&mux, &env, &request, held) {
+        Ok(report) => report,
+        Err(err) => return tick_outcome(err),
+    };
     let warnings = match report.warnings.is_empty() {
         true => String::new(),
         false => format!(" ({})", report.warnings.join("; ")),
@@ -414,6 +417,23 @@ pub(crate) fn start_for_tick(
         report.worktree.display(),
         report.tab
     ))
+}
+
+/// Maps a refused start to the tick's answer.
+///
+/// A start another start already holds is no failure: it answers as a line, so
+/// the pass plans the same step again and no "send-back failed" card is raised
+/// for it (NS30). Every other error stays one.
+pub(crate) fn tick_outcome(err: crate::ctx::CliError) -> Result<String, String> {
+    if let crate::ctx::CliError::Invalid(inner) = &err
+        && let Some(held) = inner.downcast_ref::<spawn::AlreadyStarting>()
+    {
+        return Ok(format!(
+            "{} is already being started; the next pass tries again",
+            held.task
+        ));
+    }
+    Err(err.to_string())
 }
 
 /// Environment variable that makes a tick's start record the attempt only.
