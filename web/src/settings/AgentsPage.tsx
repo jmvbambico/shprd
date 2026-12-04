@@ -28,6 +28,7 @@ import {
   hasLines,
   lineLabel,
   lineWrites,
+  switchWrites,
   menusOf,
   newLine,
   nextLineProgram,
@@ -37,7 +38,6 @@ import {
   repoKeysOf,
   roleSelection,
   selectionLabel,
-  selectionWrites,
   withLine,
   workerLines,
   type Selection,
@@ -190,7 +190,7 @@ function RoleRow({
   const [restarting, setRestarting] = useState<"working" | "done" | string | null>(null);
 
   async function choose(next: Selection) {
-    await state.writeAll(selectionWrites(role.id, sel, next), repo);
+    await state.writeAll(switchWrites(state.settings, state.roster, role.id, sel, next, repo), repo);
   }
   async function restartNow() {
     setRestarting("working");
@@ -206,7 +206,7 @@ function RoleRow({
   const lines = chained ? workerLines(state.settings, role.id) : [];
   const canAdd = chained && lines.length > 0 && nextLineProgram(state.settings, state.roster, role.id) !== null;
   async function setLines(next: Selection[]) {
-    await state.writeAll(lineWrites(state.settings, role.id, next), repo);
+    await state.writeAll(lineWrites(state.settings, role.id, next, state.roster, repo), repo);
   }
   async function addLine() {
     const line = newLine(state.settings, state.roster, role.id);
