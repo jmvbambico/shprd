@@ -122,10 +122,8 @@ def main():
         time.sleep(30)
         json.dump(sc.ls(e), open(f"{out}/ls-after-open.json", "w"), indent=1)
         sc.shot(e, out, "2-task-tab")
-        # Narrow: split the task's chat pane twice so its header is a quarter wide.
+        # Narrow: split the task's chat pane once so its header is half wide.
         pane = made.get("pane")
-        sc.app_do(e, "pane.split", pane=pane, direction="right")
-        time.sleep(2)
         sc.app_do(e, "pane.split", pane=pane, direction="right")
         time.sleep(6)
         sc.shot(e, out, "3-task-tab-narrow")
