@@ -147,6 +147,21 @@ pub(crate) fn merge_policy(state: &AppState) -> Option<MergePolicy> {
 }
 
 /// `PUT /api/settings`: write one key, and answer the settings as they now are.
+/// Whether a settings write is one only the person may make over the token door:
+/// the merge mode (`tasks.merge`) and a role's permission mode
+/// (`roles.<id>.perm`), which decide what runs or lands with no one watching. A body that is not a write is not one (the write
+/// refuses it itself).
+pub(crate) fn needs_person(body: &Bytes) -> bool {
+    let Ok(request) = serde_json::from_slice::<SettingsPutDto>(body) else {
+        return false;
+    };
+    // Read from the parsed key, so an alias (`land.merge`), padding or a
+    // role id's case cannot go round the check on the raw text.
+    std::iter::once(&request.key)
+        .chain(request.also.iter().map(|more| &more.key))
+        .any(|key| Key::parse(key).is_ok_and(|key| key.needs_person()))
+}
+
 pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, ApiReject> {
     let place = Place::of(state)?;
     let request: SettingsPutDto = serde_json::from_slice(body).map_err(|err| {
@@ -154,23 +169,31 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
             "the body is not a settings write: {err}; send {{\"key\": \"tasks.merge\", \"value\": \"checks\"}}"
         ))
     })?;
-    let key = Key::parse(&request.key)
-        .map_err(|err| ApiReject::bad_request(format!("`{}`: {err}", request.key)))?;
-    let value = match &request.value {
-        Some(json) => Some(Value::from_json(json).ok_or_else(|| {
-            ApiReject::bad_request(format!(
-                "`{}`: a value is a string, a number, a boolean or a list of strings",
-                key.name()
-            ))
-        })?),
-        None => None,
-    };
-    if let Some(value) = &value {
-        key.check(value)
-            .map_err(|reason| ApiReject::bad_request(format!("`{}` {reason}", key.name())))?;
+    // The key itself first, then the ones written with it, each checked alone.
+    let mut changes: Vec<(Key, Option<Value>)> = Vec::new();
+    let sent = std::iter::once((&request.key, &request.value))
+        .chain(request.also.iter().map(|more| (&more.key, &more.value)));
+    for (name, json) in sent {
+        let key =
+            Key::parse(name).map_err(|err| ApiReject::bad_request(format!("`{name}`: {err}")))?;
+        let value = match json {
+            Some(json) => Some(Value::from_json(json).ok_or_else(|| {
+                ApiReject::bad_request(format!(
+                    "`{}`: a value is a string, a number, a boolean or a list of strings",
+                    key.name()
+                ))
+            })?),
+            None => None,
+        };
+        if let Some(value) = &value {
+            key.check(value)
+                .map_err(|reason| ApiReject::bad_request(format!("`{}` {reason}", key.name())))?;
+        }
+        // A role's name is stored trimmed and cut; an empty one is no name at all.
+        let value = key.normalized(value);
+        changes.push((key, value));
     }
-    // A role's name is stored trimmed and cut; an empty one is no name at all.
-    let value = key.normalized(value);
+    let key = changes[0].0.clone();
     let loaded = place.load()?;
     let scope = match request.for_repo {
         true => Scope::Repo(loaded.repo.clone().ok_or_else(|| {
@@ -181,7 +204,7 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
     let checker = checker(state);
     // A role is only stored once the harness table has been asked: storing an
     // unchecked one would let a same-vendor reviewer in with no warning at all.
-    if key.decides_a_review()
+    if changes.iter().any(|(key, _)| key.decides_a_review())
         && let Some(reason) = checker.reason()
     {
         return Err(ApiReject::refused(format!(
@@ -194,10 +217,7 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
     // already in the file is not this write's to answer, so only the new ones
     // count.
     let before = check(&loaded.resolve(None), &checker);
-    let after = check(
-        &loaded.preview(&scope, &key, value.as_ref(), None),
-        &checker,
-    );
+    let after = check(&loaded.preview_all(&scope, &changes, None), &checker);
     let introduced = after.introduced(&before);
     if !introduced.is_empty() {
         return Err(ApiReject::refused(format!(
@@ -206,9 +226,23 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
             introduced.join("; ")
         )));
     }
-    let written = loaded
-        .write(place.home, &scope, &key, value, None)
-        .map_err(read_failure)?;
+    // One write per key, each against the files as the one before left them.
+    let mut written = None;
+    let mut current = loaded;
+    for (more, value) in &changes {
+        if written.is_some() {
+            current = place.load()?;
+        }
+        written = Some(
+            current
+                .write(place.home, &scope, more, value.clone(), None)
+                .map_err(read_failure)?,
+        );
+    }
+    let Some(written) = written else {
+        return Err(ApiReject::internal("a settings write had no key"));
+    };
+    let loaded = current;
     // The board is cached on the settings files' stamps; this also moves it
     // when a write lands inside the file system's time resolution.
     WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

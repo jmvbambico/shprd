@@ -150,6 +150,13 @@ pub struct ChatState {
     /// The ask a `!` line was started against, fixed when the `!` was typed.
     bang_ask: Option<String>,
     wrapped: RefCell<Option<(WrapKey, Vec<Line<'static>>)>>,
+    /// How many of the newest messages are wrapped: [`HISTORY_CAP`], grown by
+    /// every older page the person scrolls up to, so a page that was fetched
+    /// is a page that shows.
+    window: usize,
+    /// Bumped by every page applied, so the wrap cache cannot keep lines that
+    /// were built from other content of the same length.
+    revision: u64,
 }
 
 /// What the wrapped conversation was built from; equal keys mean equal lines.
@@ -161,6 +168,8 @@ struct WrapKey {
     notice: Option<String>,
     note: Option<String>,
     loaded: bool,
+    window: usize,
+    revision: u64,
 }
 
 impl Default for ChatState {
@@ -188,6 +197,8 @@ impl Default for ChatState {
             last_sent: None,
             bang_ask: None,
             wrapped: RefCell::new(None),
+            window: HISTORY_CAP,
+            revision: 0,
         }
     }
 }
@@ -284,18 +295,21 @@ impl ChatState {
                     return;
                 }
                 self.in_flight = false;
-                self.error = None;
+                self.revision = self.revision.wrapping_add(1);
+                self.error = page.failure.clone();
                 self.program = page.program.clone().or(self.program.take());
                 self.note = page.note.clone();
                 self.question = page.question.clone();
                 match kind {
                     PageKind::Older => {
                         let mut merged = page.messages;
+                        self.window = self.window.saturating_add(merged.len());
                         merged.append(&mut self.messages);
                         self.messages = merged;
                         self.older = page.older;
                     }
                     PageKind::Newest => {
+                        self.window = HISTORY_CAP;
                         self.messages = page.messages;
                         self.older = page.older;
                         self.cursor = page.cursor;
@@ -398,9 +412,10 @@ impl ChatState {
 
     /// The open asks that belong to this space.
     pub fn asks<'a>(&self, view: &'a View) -> Vec<&'a AskDto> {
+        let now_ms = crate::view::wall_clock_ms();
         view.asks
             .iter()
-            .filter(|ask| ask.task == self.space)
+            .filter(|ask| ask.task == self.space && crate::view::ask_is_open(ask, now_ms))
             .collect()
     }
 
@@ -485,6 +500,8 @@ impl ChatState {
             notice: self.notice.clone(),
             note: self.note.clone(),
             loaded: self.loaded,
+            window: self.window,
+            revision: self.revision,
         };
         if let Some((cached, lines)) = &*self.wrapped.borrow()
             && *cached == key
@@ -516,7 +533,7 @@ impl ChatState {
             )));
         }
         // Only the newest messages are wrapped: a long history costs no more.
-        let from = self.messages.len().saturating_sub(HISTORY_CAP);
+        let from = self.messages.len().saturating_sub(self.window);
         for message in &self.messages[from..] {
             let (label, color) = if message.role == "user" {
                 ("you   ", Color::LightCyan)
@@ -849,6 +866,7 @@ mod tests {
             older: None,
             note: None,
             question: None,
+            failure: None,
         }
     }
 
@@ -1010,6 +1028,35 @@ mod tests {
     }
 
     #[test]
+    fn an_older_page_past_the_cap_is_wrapped_and_shown() {
+        let many: Vec<_> = (0..HISTORY_CAP)
+            .map(|n| msg("user", &format!("late {n}")))
+            .collect();
+        let mut newest = page(COORDINATOR, many, "c9");
+        newest.older = Some("o1".to_owned());
+        let mut state = ChatState::default();
+        state.due(0).unwrap();
+        state.apply(ChatEvent::Page {
+            kind: PageKind::Newest,
+            page: Box::new(newest),
+            generation: 0,
+        });
+        let before = state.lines(60);
+        assert!(!before.iter().any(|l| l.to_string().contains("earliest")));
+        let early = page(COORDINATOR, vec![msg("user", "earliest")], "ignored");
+        state.apply(ChatEvent::Page {
+            kind: PageKind::Older,
+            page: Box::new(early),
+            generation: 0,
+        });
+        let after = state.lines(60);
+        assert!(
+            after.iter().any(|l| l.to_string().contains("earliest")),
+            "a fetched older page must show"
+        );
+    }
+
+    #[test]
     fn scrolling_up_shows_earlier_lines() {
         let many: Vec<_> = (0..30).map(|n| msg("user", &format!("line {n}"))).collect();
         let mut state = loaded(many);
@@ -1074,6 +1121,18 @@ mod tests {
             state.command_for(&view, "!1").is_err(),
             "another space's ask"
         );
+    }
+
+    #[test]
+    fn an_expired_ask_is_not_offered() {
+        let state = loaded(vec![]);
+        let mut view = View::default();
+        let mut expired = ask();
+        expired.expires_at_ms = Some(1);
+        view.asks.push(expired);
+        let mut state = state;
+        state.switch("T1");
+        assert!(state.asks(&view).is_empty(), "an expired ask is hidden");
     }
 
     #[test]

@@ -213,4 +213,20 @@ describe("LiveFeed", () => {
     expect(links).toContain(false);
     feed.stop();
   });
+
+  it("does not report the link lost at the service's routine session cap, only when a reconnect fails (ND3)", async () => {
+    const { client, sockets } = fakeClient();
+    const links: boolean[] = [];
+    const feed = new LiveFeed(client, vi.fn(), { retryMs: 50, onLink: (c) => links.push(c) });
+    feed.start();
+    sockets[0]?.handlers.open?.();
+    sockets[0]?.handlers.close?.();
+    // A socket that had opened and closed is the session cap: no banner.
+    expect(links).toEqual([true]);
+    await vi.advanceTimersByTimeAsync(50);
+    sockets[1]?.handlers.close?.();
+    // The reconnect failed: now the link is lost.
+    expect(links).toEqual([true, false]);
+    feed.stop();
+  });
 });

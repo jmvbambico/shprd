@@ -47,8 +47,25 @@ impl Fixture {
 
     /// Runs `shprd settings <args>` for this fixture.
     fn run(&self, args: &[&str]) -> Output {
+        // The person's accept key, for the keys only the person may write.
+        let key = shprd_remote::UserKey::new(shprd_remote::user_key_file(self.home.path()));
+        key.ensure().expect("the accept key");
+        self.run_with(args, key.read().as_deref(), None)
+    }
+
+    /// Runs `shprd settings <args>` with the given accept key and actor.
+    fn run_with(&self, args: &[&str], user_key: Option<&str>, actor: Option<&str>) -> Output {
         let mut command = Command::new(BIN);
         isolate(&mut command, self.home.path());
+        command
+            .env_remove("SHPRD_USER_KEY")
+            .env_remove("SHPRD_ACTOR");
+        if let Some(key) = user_key {
+            command.env("SHPRD_USER_KEY", key);
+        }
+        if let Some(actor) = actor {
+            command.env("SHPRD_ACTOR", actor);
+        }
         command
             .arg("settings")
             .args(args)
@@ -809,4 +826,52 @@ fn release_flow_settings_round_trip_for_a_repository() {
     fixture.ok(&["unset", "tasks.release_sync", "--for-repo"]);
     let document = json(&fixture.ok(&["show", "--json"]));
     assert_eq!(row(&document, "tasks.release_sync")["source"], "built_in");
+}
+
+#[test]
+fn the_merge_mode_needs_the_person_and_their_key_through_the_binary() {
+    let fixture = Fixture::new();
+    let key = shprd_remote::UserKey::new(shprd_remote::user_key_file(fixture.home.path()));
+    key.ensure().expect("the accept key");
+    let secret = key.read().expect("key");
+    for name in [
+        "tasks.merge",
+        "land.merge",
+        " tasks.merge ",
+        "roles.docs.perm",
+    ] {
+        let value = if name.contains("perm") {
+            "read-only"
+        } else {
+            "auto"
+        };
+        let bare = fixture.run_with(&["set", name, value], None, None);
+        assert_eq!(bare.status.code(), Some(2), "{name}");
+        assert!(String::from_utf8_lossy(&bare.stderr).contains("accept key"));
+        let wrong = fixture.run_with(&["set", name, value], Some("nope"), None);
+        assert_eq!(wrong.status.code(), Some(2), "{name}");
+        let agent = fixture.run_with(&["set", name, value], Some(&secret), Some("worker"));
+        assert_eq!(agent.status.code(), Some(2), "{name}");
+        assert!(String::from_utf8_lossy(&agent.stderr).contains("only a human"));
+        let unset = fixture.run_with(&["unset", name], None, None);
+        assert_eq!(unset.status.code(), Some(2), "{name}");
+    }
+    assert!(!fixture.settings().exists(), "nothing was written");
+    let person = fixture.run_with(&["set", "land.merge", "auto"], Some(&secret), None);
+    assert!(person.status.success(), "{person:?}");
+    assert!(fixture.settings().exists());
+}
+
+/// N1: with no login password there is no accept key file; the refusal says to
+/// set a password first rather than point at a file that does not exist.
+#[test]
+fn with_no_accept_key_the_refusal_says_to_set_a_login_password_first() {
+    let fixture = Fixture::new();
+    let output = fixture.run_with(&["set", "land.merge", "auto"], None, None);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("set a login password first"), "{stderr}");
+    assert!(stderr.contains("shprd web password set"), "{stderr}");
+    assert!(!stderr.contains("user.key"), "{stderr}");
+    assert!(!fixture.settings().exists(), "nothing was written");
 }

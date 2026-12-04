@@ -85,6 +85,7 @@ pub fn source_name(source: Option<SettingsSourceDto>) -> &'static str {
         Some(SettingsSourceDto::Legacy) => "legacy",
         Some(SettingsSourceDto::RepoFile) => "repo_file",
         Some(SettingsSourceDto::BuiltIn) => "built_in",
+        Some(SettingsSourceDto::Unknown) => "a newer layer",
         None => "unset",
     }
 }
@@ -145,6 +146,9 @@ pub struct SettingsState {
     pub busy: bool,
     /// The key a first `d` was pressed on: the second one removes it.
     confirm_remove: Option<String>,
+    /// When the first `d` was pressed: a held key repeats before a person
+    /// could have decided, so a second press under 300 ms is not one.
+    confirm_at: Option<std::time::Instant>,
 }
 
 impl SettingsState {
@@ -230,9 +234,18 @@ impl SettingsState {
             }
             KeyCode::Char('d') | KeyCode::Delete if self.current().is_some() => {
                 let key_name = self.current().map(|row| row.key.clone());
-                if self.confirm_remove.take() == key_name {
+                let armed = self.confirm_remove.take() == key_name;
+                let at = self.confirm_at.take();
+                if armed {
+                    if at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300)) {
+                        // Auto-repeat: still waiting for a real second press.
+                        self.confirm_remove = key_name;
+                        self.confirm_at = at;
+                        return None;
+                    }
                     return self.write(None);
                 }
+                self.confirm_at = Some(std::time::Instant::now());
                 self.notice = Some(format!(
                     "press d again to remove {}",
                     key_name.as_deref().unwrap_or("")
@@ -263,6 +276,7 @@ impl SettingsState {
             key,
             value,
             for_repo: self.target == Target::Repo,
+            also: Vec::new(),
         }))
     }
 
@@ -378,6 +392,9 @@ fn outcome(outcome: SettingsOutcomeDto) -> &'static str {
         SettingsOutcomeDto::EqualToInherited => "same as what it inherits, nothing stored",
         SettingsOutcomeDto::Removed => "removed, it inherits again",
         SettingsOutcomeDto::WasUnset => "was not set there, nothing to remove",
+        SettingsOutcomeDto::Unknown => {
+            "done (the service reported a result this client does not know)"
+        }
     }
 }
 
@@ -581,6 +598,7 @@ mod tests {
                 key: "tasks.max_running".into(),
                 value: Some(json!(2)),
                 for_repo: false,
+                also: Vec::new(),
             })
         );
         // The repository target and a remove.
@@ -589,6 +607,9 @@ mod tests {
             press(&mut state, KeyCode::Char('d')).is_none(),
             "asks first"
         );
+        // A repeat at once is not the second press.
+        assert!(press(&mut state, KeyCode::Char('d')).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(320));
         let put = press(&mut state, KeyCode::Char('d')).expect("a remove");
         assert_eq!(
             put,
@@ -596,6 +617,7 @@ mod tests {
                 key: "tasks.max_running".into(),
                 value: None,
                 for_repo: true,
+                also: Vec::new(),
             })
         );
     }

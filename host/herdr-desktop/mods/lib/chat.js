@@ -334,14 +334,38 @@ export function settleEchoes(echoes, messages, now = Date.now()) {
     const at = left.findIndex((echo) => confirms(echo, message));
     if (at !== -1) left.splice(at, 1);
   }
-  return left.filter((echo) => now - echo.at_ms < ECHO_TTL_MS);
+  // A failed echo is the record of a lost message: it stays until the person sends again.
+  return left.filter((echo) => echo.failed === true || now - echo.at_ms < ECHO_TTL_MS);
 }
+
+/**
+ * A page said the newest message of `slot` failed delivery late (`failure`):
+ * that echo is marked failed (it stays, with a line saying so, and does not
+ * expire) and its words are handed back for the composer.
+ *
+ * Returns `{ echoes, words }`; `words` is `null` when the slot has no live echo.
+ */
+export function failLatest(echoes, slot) {
+  const list = (echoes ?? []).slice();
+  for (let at = list.length - 1; at >= 0; at -= 1) {
+    if (list[at].slot !== slot || list[at].failed === true) continue;
+    const words = list[at].typed ?? list[at].text;
+    list[at] = { ...list[at], failed: true };
+    return { echoes: list, words };
+  }
+  return { echoes: list, words: null };
+}
+
+/** The line under a failed echo's words. */
+export const NOT_DELIVERED = "⚠ not delivered";
 
 /** The chat as drawn: what the transcript holds, then the turns it has not shown yet. */
 export function withEchoes(chat, echoes) {
   if (!echoes || echoes.length === 0) return chat;
   const messages = (chat?.messages ?? []).concat(
-    echoes.map((echo) => normalize({ role: "user", text: echo.shown, tools: [], at_ms: echo.at_ms })),
+    echoes.map((echo) =>
+      normalize({ role: "user", text: echo.failed === true ? `${echo.shown}\n${NOT_DELIVERED}` : echo.shown, tools: [], at_ms: echo.at_ms }),
+    ),
   );
   return { ...chat, messages };
 }
@@ -495,7 +519,9 @@ export function safeLink(url) {
 
 /** A stable key for a message, for its fold state and its row. */
 export function messageKey(message) {
-  return `m:${message?.at_ms ?? "-"}:${message?.role}:${String(message?.text ?? "").slice(0, 24)}`;
+  // The length is in the key: an echo marked failed grows by a line, and a window that keys its drawn text by this must draw it again.
+  const text = String(message?.text ?? "");
+  return `m:${message?.at_ms ?? "-"}:${message?.role}:${text.length}:${text.slice(0, 24)}`;
 }
 
 /**
@@ -577,7 +603,10 @@ export function spaceOfTab(tabId, list = []) {
 
 /** Whether a tab's name is a task id (`SHP-12`). */
 export function looksLikeTask(name) {
-  return /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(String(name ?? "").trim());
+  // `SHP-12` and a short prefix with no dash (`T37`): both are ids a repository can choose (D9).
+  // Not any word ending in digits: `Terminal2` or `main3` are tab names, not ids.
+  const text = String(name ?? "").trim();
+  return /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(text) || /^[A-Z]{1,3}\d+$/.test(text);
 }
 
 /** The words an empty chat shows, by the space it is for (`lost`: a tab that lost its task). */

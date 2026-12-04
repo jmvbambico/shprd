@@ -30,13 +30,14 @@
 
 import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, props, setShared, shared, spaces, terminals, theme } from "herdr";
+import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, panes, props, setShared, shared, spaces, terminals, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
 import { needsUserKey } from "./lib/userkey.js";
-import { harnessIcons, iconFile, openAccept, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
+import { button as panelButton, harnessIcons, iconFile, openAccept, openSettings, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
   MENU_W,
   PICK_KEY,
@@ -46,7 +47,9 @@ import {
   pickLabel,
   priorInScope,
   roleSelection,
-  selectionWrites,
+  planRoleWrites,
+  foldRepoSwitch,
+  foldUndo,
 } from "./lib/settings.js";
 import { answeredAsks, errorLine, noticeLine, overlay, probe, read as readOps } from "./lib/optimistic.js";
 import { answerBody, cards as cardsOf, footer, forSpace, questionCard } from "./lib/asks.js";
@@ -76,6 +79,7 @@ import {
   outgoing,
   safeLink,
   settleEchoes,
+  failLatest,
   spaceOf,
   status,
   taskOfTab,
@@ -86,9 +90,9 @@ import {
   when,
   withEchoes,
 } from "./lib/chat.js";
-import { herdrSpaceOf } from "./lib/tree.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { BEAT_MS, PANE_FLOOR_MS, keyOf, readFeed } from "./lib/feed.js";
+import { followDir } from "./lib/watch.js";
 
 /** How often the chat reads the conversation when nothing wakes it, ms. */
 const FLOOR_MS = 3000;
@@ -145,6 +149,8 @@ const QUESTION_WAITING = "A question is waiting above: answer it, and your messa
 
 /** How long a just-answered terminal question stays hidden while the record catches up. */
 const ANSWER_GRACE_MS = 6000;
+/** How long a card says "You chose: …" before a card the service still lists draws its buttons again, ms (ND23). */
+const CHOSE_HOLD_MS = 5000;
 
 /** What an answered terminal question's card says once the record should have caught up but has not. */
 const ANSWER_WAITING = "Sent, waiting for the agent: this dialog is not answered twice.";
@@ -275,8 +281,8 @@ export default class Chat extends View {
     // The conversation's own floor: an agent's transcript moves with no ledger write, so
     // the chat page is read on it. The board and its asks are not (D18): they are read
     // when the window's one reader says the board moved (`lib/feed.js`), on [`beat`].
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx, "floor"));
-    cx.timer.every(BEAT_MS, (cx) => this.beat(cx));
+    everyVisible(cx, FLOOR_MS, (cx) => this.refresh(cx, "floor"));
+    everyVisible(cx, BEAT_MS, (cx) => this.beat(cx));
     // The app's way into a focusable mod (`herdr-app do shprd-chat.<command>`, the palette, a
     // key): one command at a time. A live check has no pointer or keyboard for the window, so
     // these press the composer's own handlers by name; each is the function the key or the
@@ -294,7 +300,7 @@ export default class Chat extends View {
    * `enter` (what the Enter key calls), `send` (what the send button calls), `attach:<path>`,
    * `menu` (the model menu), `pick:<agent>:<model>[:<effort>]` (what the menu's answer does),
    * `terminal` (the Terminal view of the switch), `choose:<n>` and `reply:<words>` (press the waiting terminal question's n-th button, or answer it
-   * with words, as the card's own button and Send do), `stop`, `mic`.
+   * with words, as the card's own button and Send do), `button:<label>` (press the shown card's button of that name, as a click does), `stop`, `mic`.
    */
   command(command, cx) {
     const [name, ...rest] = command.split(":");
@@ -311,6 +317,7 @@ export default class Chat extends View {
       this.applyPick();
     } else if (name === "choose") this.pressShown(Number(arg));
     else if (name === "reply") this.pressShown(null, arg);
+    else if (name === "button") this.pressLabel(arg);
     else if (name === "terminal") this.showTerminal();
     else if (name === "stop") this.stop();
     else if (name === "mic") this.toggleDictation();
@@ -341,8 +348,7 @@ export default class Chat extends View {
    */
   lostTab() {
     if (this.thread || this.fixed) return false;
-    const active = (spaces() ?? []).find((space) => space?.active);
-    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    const tab = this.ownTab();
     if (!tab || /(^|\/)shprd-coordinator(-|$)/.test(String(tab.id))) return false;
     return looksLikeTask(tab.name) && !this.namedTask();
   }
@@ -351,10 +357,25 @@ export default class Chat extends View {
   namedTask() {
     if (this.thread) return null;
     if (this.fixed && this.fixed !== COORDINATOR) return this.fixed;
-    const active = (spaces() ?? []).find((space) => space?.active);
-    const tab = (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
+    const tab = this.ownTab();
     const named = tab ? taskOfTab(tab.id, spaces(), terminals()) : null;
     return named ?? null;
+  }
+
+  /**
+   * The tab this chat pane sits in. `panes()` lists each pane with its `tab`, but the app gives a
+   * mod no way to ask which pane it is, so a props-less chat pane is found only when it is the one
+   * such pane open; otherwise the shown tab stands in for it (D9).
+   */
+  ownTab() {
+    const mine = (panes() ?? []).filter((pane) => pane?.mod === "shprd-chat" && !pane?.props?.space && !pane?.props?.thread);
+    const all = (spaces() ?? []).flatMap((space) => space?.tabs ?? []);
+    if (mine.length === 1) {
+      const found = all.find((entry) => entry?.id === mine[0].tab);
+      if (found) return found;
+    }
+    const active = (spaces() ?? []).find((space) => space?.active);
+    return (active?.tabs ?? []).find((entry) => entry?.active) ?? null;
   }
 
   /** The composer's hint, by whose chat this is. */
@@ -460,9 +481,18 @@ export default class Chat extends View {
       if (next.restarted) {
         // The same service shown for another repository keeps every conversation;
         // a service that restarted wrote none of the cursors held.
-        const sameService = this.client !== null && this.client.id() === next.client.id();
-        this.forget(!sameService);
+        // A restart keeps the conversations too: the cursors are positions in the transcript,
+        // which a restarted service still has (ND24); only another repository's switch clears.
+        this.forget(false);
       }
+      // The board is one slot: another repository's cards are not drawn in this one's chat.
+      const folder = next.client.folder ?? null;
+      if (this.boardFolder !== undefined && this.boardFolder !== folder) {
+        this.state = null;
+        this.asks = null;
+        this.boardDue = true;
+      }
+      this.boardFolder = folder;
       this.client = next.client;
       this.carry();
       // The conversation this read is for: a switch of space while it runs makes
@@ -550,6 +580,17 @@ export default class Chat extends View {
     const others = (this.echoes ?? []).filter((echo) => echo.slot !== slot);
     this.echoes = [...others, ...settleEchoes(here, answer?.messages ?? [])];
     if (this.chat.session !== was && was !== null) this.echoes = (this.echoes ?? []).filter((echo) => echo.slot !== slot);
+    // The service accepted the message and then could not type it: say so in
+    // any chat, mark the echo failed and give the words back to the composer.
+    if (typeof answer?.failure === "string" && answer.failure !== "") {
+      const lost = failLatest(this.echoes, slot);
+      this.echoes = lost.echoes;
+      if (lost.words !== null) {
+        const now = this.input.value();
+        this.input.set_value(now.trim() === "" ? lost.words : `${lost.words}\n${now}`);
+      }
+      this.refusal = answer.failure;
+    }
     return true;
   }
 
@@ -659,12 +700,51 @@ export default class Chat extends View {
   }
 
   /**
+   * Follows the change file for this chat's own page: the service bumps its `chat`
+   * counter when an agent's transcript grows, and only the chat reads that. The
+   * window's token carries no such poke (ND20), so the reader, the tab bar and the
+   * other panes are left alone while an agent streams.
+   */
+  followTranscript(cx) {
+    const dir = this.client?.dir;
+    if (!dir || typeof cx?.spawn !== "function") return;
+    followDir(
+      this,
+      dir,
+      (change) => {
+        const chat = change.chat ?? null;
+        if (this.chatSeen === undefined) {
+          this.chatSeen = chat;
+          return;
+        }
+        if (chat === null || chat === this.chatSeen) return;
+        this.chatSeen = chat;
+        this.chatDue = true;
+        this.refresh(cx, "feed");
+      },
+      { spawn: (work) => cx.spawn(work) },
+    );
+  }
+
+  /**
    * The chat's short beat: the shared requests it takes (a pick from the model menu,
    * "show the card", "take the keyboard"), here and never from `render`, because a
    * shared write repaints every mod (D19); and the reader's token, which says when
    * the board or the settings moved.
    */
   beat(cx) {
+    // Which conversation is shown is worked out here, not in `render`, which a read
+    // must not start from (D19): the task the panel opened, or another repository's space.
+    if (this.thread || this.fixed === null) this.follow_space();
+    // A stale chat catches up here, not from a paint (D19).
+    this.revalidate();
+    // Another repository's space: its conversation as last read is drawn now and
+    // the read adds what is new (the same service, so its cursors still hold).
+    if (this.slot !== undefined && this.slotKey() !== this.slot) {
+      this.forget(false);
+      this.refresh();
+    }
+    this.followTranscript(cx);
     this.takeReply();
     this.focusCard();
     this.takeComposer();
@@ -761,7 +841,7 @@ export default class Chat extends View {
       at: place,
       props: {
         mode: "models",
-        key: "chat:coordinator",
+        key: this.pickKey,
         current: sel,
         menus: this.menus,
         icons: this.icons,
@@ -789,6 +869,15 @@ export default class Chat extends View {
   }
 
   /**
+   * The key this chat's model menu answers under: one per chat, so two loaded chats never both
+   * take one answer (ND18).
+   */
+  get pickKey() {
+    this.pickKeyOf ??= `chat:coordinator:${Math.random().toString(36).slice(2, 10)}`;
+    return this.pickKeyOf;
+  }
+
+  /**
    * Takes what the model menu answered. The menu answers on every change (a model, then
    * a level), so the switch waits until the answers stop, then writes them once and
    * restarts the coordinator once. Answers of the Settings window are not this chat's.
@@ -797,7 +886,7 @@ export default class Chat extends View {
     const reply = shared(PICK_KEY);
     if (!reply || reply.at === (this.lastReply ?? null) || typeof reply.key !== "string") return;
     this.lastReply = reply.at;
-    if (reply.key !== "chat:coordinator" || reply.field !== "selection" || !reply.value) return;
+    if (reply.key !== this.pickKey || reply.field !== "selection" || !reply.value) return;
     this.pickSeq = (this.pickSeq ?? 0) + 1;
     const stamp = this.pickSeq;
     this.picked = { value: reply.value, stamp };
@@ -818,18 +907,22 @@ export default class Chat extends View {
     this.picked = null;
     const before = this.selection();
     if (!after || !before || !this.client) return;
-    const writes = selectionWrites("coordinator", before, after);
+    const writes = planRoleWrites(this.doc, "coordinator", before, after, "repo", this.roster).writes;
     if (writes.length === 0) return;
     const label = pickLabel(this.menus, after) || after.model || after.agent;
     this.switching = label;
     this.refusal = null;
+    this.refusalNeedsPassword = false;
     this.cx.notify();
     const done = [];
     try {
-      for (const write of writes) {
-        const prior = priorInScope(this.doc, write.key, true);
-        await this.client.putSetting(write.key, write.value, true);
-        done.push({ key: write.key, prior });
+      for (const write of foldRepoSwitch(writes)) {
+        const prior = priorInScope(this.doc, write.key, write.repo);
+        await this.client.putSetting(write.key, write.value, write.repo, write.also ?? null);
+        done.push({ key: write.key, prior, repo: write.repo });
+        for (const more of write.also ?? []) {
+          done.push({ key: more.key, prior: priorInScope(this.doc, more.key, write.repo), repo: write.repo });
+        }
       }
       this.doc = await this.client.settings();
       if (coordinatorRunning(this.state)) {
@@ -839,9 +932,10 @@ export default class Chat extends View {
       }
     } catch (err) {
       this.refusal = reason(err);
-      for (const write of done.reverse()) {
+      this.refusalNeedsPassword = err?.code === "no-user-key";
+      for (const write of foldUndo(done)) {
         try {
-          await this.client.putSetting(write.key, write.prior, true);
+          await this.client.putSetting(write.key, write.value, write.repo, write.also ?? null);
         } catch {
           // Leave it: the Settings window shows what is stored.
         }
@@ -981,7 +1075,7 @@ export default class Chat extends View {
     }
     const taken = this.files ?? [];
     const typed = this.input.value();
-    const echo = { ...echoOf(body), slot };
+    const echo = { ...echoOf(body), slot, typed };
     this.echoes = [...(this.echoes ?? []), echo];
     this.inflight = (this.inflight ?? 0) + 1;
     this.sending = true;
@@ -1075,15 +1169,38 @@ export default class Chat extends View {
   }
 
   /** Shows what a pressed button is doing on its card: its busy word, then what was chosen. */
-  mark(card, button, phase) {
-    this.held().set(card.id, { label: button?.chose ?? button?.label ?? "", busy: button?.busy ?? "Working\u2026", phase });
+  mark(card, button, phase, { sticky = false } = {}) {
+    const at = Date.now();
+    this.held().set(card.id, { label: button?.chose ?? button?.label ?? "", busy: button?.busy ?? "Working\u2026", phase, at, sticky });
     this.cx.notify();
+    // A card the service still lists after its button was pressed gets its
+    // buttons back (ND23): "You chose" is a short word for a press that retires
+    // the card. The terminal question has its own grace (`answered`).
+    if (phase === "chose" && !sticky) {
+      this.cx.timer?.after?.(CHOSE_HOLD_MS, () => {
+        if (this.held().get(card.id)?.at === at) {
+          this.held().delete(card.id);
+          this.cx.notify();
+        }
+      });
+    }
+  }
+
+  /** What a card's pressed button shows now: a "chose" word older than `CHOSE_HOLD_MS` has lapsed, so the card draws its buttons again. */
+  pressOf(id) {
+    const entry = this.held().get(id) ?? null;
+    if (entry && entry.phase === "chose" && !entry.sticky && Date.now() - (entry.at ?? 0) >= CHOSE_HOLD_MS) {
+      this.held().delete(id);
+      return null;
+    }
+    return entry;
   }
 
   /** A refusal puts the card back as it was, with the reason under it. */
   restore(card, text) {
     this.held().delete(card.id);
-    this.answerRefusal = { card: card.id, text };
+    this.answerRefusal = this.keyMissing === true ? { card: card.id, text, settings: true } : { card: card.id, text };
+    this.keyMissing = false;
     this.answering = null;
     this.cx.notify();
   }
@@ -1099,7 +1216,9 @@ export default class Chat extends View {
       this.mark(card, { ...button, busy: button.busy ?? "Opening\u2026" }, "busy");
       if (button.task) {
         const task = (this.state?.tasks ?? []).find((entry) => entry.id === button.task);
-        openTaskChat({ task: button.task, herdr: herdrSpaceOf(this.state, task?.space ?? null, spaces() ?? []) });
+        // The Accept card is where a task is reviewed (the row's Review and the
+        // task head's do the same); the tab this card sits in is already shown (ND22).
+        openAccept({ task: button.task, title: task?.title ?? "", ...(task ? { snapshot: task } : {}) });
       }
       this.mark(card, button, "chose");
       return;
@@ -1134,7 +1253,14 @@ export default class Chat extends View {
       kind: "ask.answer",
       tasks: [body.task],
       extra: { ask: body.ask, remaining },
-      send: () => this.client.answerAsk(body.task, body.ask, body.answer),
+      send: async () => {
+        try {
+          return await this.client.answerAsk(body.task, body.ask, body.answer);
+        } catch (err) {
+          if (err?.code === "no-user-key") this.keyMissing = true;
+          throw err;
+        }
+      },
     });
     if (sent.ok) {
       this.typing = null;
@@ -1182,7 +1308,7 @@ export default class Chat extends View {
       this.typing = null;
       this.draft?.set_value?.("");
       this.answering = null;
-      this.mark(card, button ?? { chose: said }, "chose");
+      this.mark(card, button ?? { chose: said }, "chose", { sticky: true });
       // The card closes now; the record catches up on the next read.
       this.chat = { ...this.chat, question: null };
       this.cx.notify();
@@ -1298,11 +1424,11 @@ export default class Chat extends View {
   }
 
   /**
-   * Reads again when the chat is drawn with an old answer.
+   * Reads again when the chat's answer is old, from the beat (never from a paint, D19).
    *
    * A block that is hidden in a stack (the thread's chat, while its terminal is
-   * shown) is not guaranteed to keep the timer `init` started, so being drawn is
-   * also when a stale chat catches up. `loading` keeps one read in flight and the
+   * shown) is not guaranteed to keep the timer `init` started, so the beat of a
+   * shown chat is also when a stale chat catches up. `loading` keeps one read in flight and the
    * floor keeps a repaint from becoming a poll.
    */
   revalidate() {
@@ -1317,14 +1443,6 @@ export default class Chat extends View {
   }
 
   render() {
-    if (this.thread || this.fixed === null) this.follow_space();
-    // Another repository's space: its conversation as last read is drawn now and
-    // the read adds what is new (the same service, so its cursors still hold).
-    if (this.slot !== undefined && this.slotKey() !== this.slot) {
-      this.forget(false);
-      this.refresh();
-    }
-    this.revalidate();
     const t = theme();
     const colors = tone(t);
     // What the person just pressed shows at once: the board with the pending actions
@@ -1388,7 +1506,10 @@ export default class Chat extends View {
               .text_size(TEXT.label)
               .text_color(t.muted)
               .child(div().flex_1().min_w(0).child(said))
-              .when(said === SEND_REFUSED, (row) => row.child(this.button(t, "Show terminal", () => this.showTerminal(), false))),
+              .when(said === SEND_REFUSED, (row) => row.child(this.button(t, "Show terminal", () => this.showTerminal(), false)))
+              .when(said !== null && said === this.refusal && this.refusalNeedsPassword === true, (row) =>
+                row.child(panelButton(t, "model-settings", "Open Settings", { kind: "secondary", onClick: () => openSettings({ page: "remote", focus: "password" }) })),
+              ),
           ),
         ),
       )
@@ -1399,7 +1520,16 @@ export default class Chat extends View {
       .child(this.composer(t, colors));
   }
 
-  /** The waiting terminal question's card, pressed the way its button or Send presses it (live checks). */
+  /** The shown card's button of that name, pressed the way a click presses it (the `button` command; live checks). */
+  pressLabel(label) {
+    for (const card of this.shown ?? []) {
+      const button = card.buttons.find((b) => b.label === label);
+      if (button) return this.choose(card, button);
+    }
+    return null;
+  }
+
+  /** Presses the terminal question's n-th button, or answers it with `words` (the `choose` and `reply` commands). */
   pressShown(n, words = null) {
     const card = (this.shown ?? []).find((c) => c.from === "terminal");
     if (!card) return;
@@ -1699,7 +1829,7 @@ export default class Chat extends View {
     // the record catches up: a second press would type its keys blind (D12).
     const sent = Boolean(card_.question) && this.answeredQ === card_.question;
     const busy = this.answering === card_.id || sent;
-    const pressed = this.held().get(card_.id) ?? null;
+    const pressed = this.pressOf(card_.id);
     const buttons = card_.buttons ?? [];
     const line = footer(card_);
     const lit = Date.now() < this.litUntil;
@@ -1778,6 +1908,14 @@ export default class Chat extends View {
           )
           .when(refused, (el) =>
             el.child(div().text_size(TEXT.label).text_color(colors.red).child(this.answerRefusal.text)),
+          )
+          .when(refused && this.answerRefusal.settings === true, (el) =>
+            el.child(
+              panelButton(t, "answer-settings", "Open Settings", {
+                kind: "secondary",
+                onClick: () => openSettings({ page: "remote", focus: "password" }),
+              }),
+            ),
           ),
       ),
     );

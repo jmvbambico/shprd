@@ -161,12 +161,61 @@ fn the_cli_password_writes_a_new_user_key_and_a_clear_removes_it() {
     assert_eq!(first.trim().len(), 64, "32 random bytes as hex");
     ok(&fixture.run(
         &["web", "password", "set"],
-        &format!("{PASSWORD}\n{PASSWORD}\n"),
+        &format!("{PASSWORD}\n{PASSWORD}\n{PASSWORD}\n"),
     ));
     let second = std::fs::read_to_string(&key).expect("still there");
     assert_ne!(first, second, "a change replaces the key");
-    ok(&fixture.run(&["web", "password", "clear"], ""));
+    ok(&fixture.run(&["web", "password", "clear"], &format!("{PASSWORD}\n")));
     assert!(!key.exists(), "a clear removes the key");
+}
+
+/// MS3: clearing the password asks for the current one, so a process that can
+/// run the verb cannot open the web by clearing it.
+#[test]
+fn clearing_a_password_needs_the_current_one() {
+    let fixture = Fixture::new();
+    let key = fixture.home.path().join(".config/shprd/user.key");
+    ok(&fixture.run(
+        &["web", "password", "set"],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    ));
+    let auth = std::fs::read_to_string(fixture.state().join("web-auth.json")).expect("a file");
+    let refusal = refused(&fixture.run(&["web", "password", "clear"], ""));
+    assert!(refusal.contains("current password"), "{refusal}");
+    let refusal = refused(&fixture.run(&["web", "password", "clear"], "not the one\n"));
+    assert!(refusal.contains("current password"), "{refusal}");
+    assert!(key.exists(), "the key stays");
+    assert_eq!(
+        std::fs::read_to_string(fixture.state().join("web-auth.json")).expect("kept"),
+        auth
+    );
+    // With none set, a clear asks nothing.
+    ok(&fixture.run(&["web", "password", "clear"], &format!("{PASSWORD}\n")));
+    ok(&fixture.run(&["web", "password", "clear"], ""));
+}
+
+/// NS2: replacing a password asks for the current one, so a process that can run
+/// the verb cannot swap the second factor for one it chose.
+#[test]
+fn changing_a_password_needs_the_current_one() {
+    let fixture = Fixture::new();
+    let key = fixture.home.path().join(".config/shprd/user.key");
+    ok(&fixture.run(
+        &["web", "password", "set"],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    ));
+    let before = std::fs::read_to_string(&key).expect("a key");
+    let auth = std::fs::read_to_string(fixture.state().join("web-auth.json")).expect("a file");
+    let refusal = refused(&fixture.run(
+        &["web", "password", "set"],
+        "not the one\nanother long password\nanother long password\n",
+    ));
+    assert!(refusal.contains("current password"), "{refusal}");
+    assert_eq!(std::fs::read_to_string(&key).expect("kept"), before);
+    assert_eq!(
+        std::fs::read_to_string(fixture.state().join("web-auth.json")).expect("kept"),
+        auth
+    );
 }
 
 #[test]
@@ -209,7 +258,7 @@ fn setting_a_password_ends_every_session_and_so_does_clearing_it() {
 
     fixture.session(false);
     assert_eq!(fixture.sessions().len(), 1);
-    let cleared = ok(&fixture.run(&["web", "password", "clear"], ""));
+    let cleared = ok(&fixture.run(&["web", "password", "clear"], &format!("{PASSWORD}\n")));
     assert!(cleared.contains("cleared"), "{cleared}");
     assert!(!fixture.state().join("web-auth.json").exists());
     assert!(fixture.sessions().is_empty());

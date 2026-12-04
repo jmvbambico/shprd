@@ -82,6 +82,19 @@ pub trait FactsSource: Send + Sync {
     /// takes no action that depends on the answer.
     fn pr(&self, task: &Task, state: &RunState) -> Option<PrFacts>;
 
+    /// [`FactsSource::pr`], told which commit a landing of `task` would push
+    /// this pass (`tips`, from the pass's one branch-tip read), or `None` when
+    /// it was not read.
+    ///
+    /// The commit is what the wait for a checks verdict is timed at: a pull
+    /// request left at an older head is replaced by that push, so its clock
+    /// says nothing about the work that would land. The default keeps the
+    /// forge's own head, which is the only commit a source without a tip read
+    /// has.
+    fn pr_at(&self, task: &Task, state: &RunState, _tip: Option<&str>) -> Option<PrFacts> {
+        self.pr(task, state)
+    }
+
     /// The tasks that have an agent running right now.
     fn live(&self, state: &RunState) -> BTreeSet<String>;
 
@@ -109,7 +122,63 @@ pub trait FactsSource: Send + Sync {
     fn odd_states(&self, _state: &RunState) -> BTreeMap<String, Option<Activity>> {
         BTreeMap::new()
     }
+
+    /// One checked reading of the host for a pass: the live tasks, the idle ones
+    /// with when each was first seen idle, and the blocked or unreported ones.
+    ///
+    /// `None` is a host that could not be asked, which is "unknown", never "no
+    /// agent is live": the caller takes no action that depends on the answer.
+    /// The default composes the separate readings; the production source takes
+    /// one reading from the host and shares it, so a pass asks the host once.
+    fn reading(&self, state: &RunState, now_ms: u64) -> Option<HostReading> {
+        let live = self.live_checked(state)?;
+        let idle = self.idle_since(state, now_ms);
+        let odd = if live.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.odd_states(state)
+        };
+        Some(HostReading {
+            live,
+            idle,
+            odd,
+            written: BTreeMap::new(),
+        })
+    }
 }
+
+/// What one checked reading of the host says about the run's workers.
+#[derive(Debug, Clone, Default)]
+pub struct HostReading {
+    /// The tasks with an agent at work or waiting in its tab.
+    pub live: BTreeSet<String>,
+    /// The live tasks whose agent is idle, with when each was first seen so
+    /// (ms since the epoch).
+    pub idle: BTreeMap<String, u64>,
+    /// The live tasks whose host state is blocked (`Some`) or unreported
+    /// (`None`).
+    pub odd: BTreeMap<String, Option<Activity>>,
+    /// For a live task the host cannot report, when its session record was last
+    /// written (ms since the epoch). The record is the only sign of life such a
+    /// worker gives, so it stands in for the host's word on whether it is at
+    /// work.
+    pub written: BTreeMap<String, u64>,
+}
+
+/// One checked reading of the host for the run: the live tasks, the idle ones
+/// and the blocked or unreported ones, or `None` when the host could not be
+/// asked.
+pub type ReadingFn = Arc<
+    dyn Fn(
+            &RunState,
+        ) -> Option<(
+            BTreeSet<String>,
+            BTreeSet<String>,
+            BTreeMap<String, Option<Activity>>,
+            BTreeMap<String, u64>,
+        )> + Send
+        + Sync,
+>;
 
 /// A forge a pass may read and write from its own thread.
 ///
@@ -144,9 +213,51 @@ pub struct LiveFacts {
     /// The live reading that says when the host could not be asked; `None`
     /// trusts [`LiveFacts::live`] always.
     pub checked: Option<CheckedLiveFn>,
+    /// One reading that gives the live, idle and blocked sets together; when
+    /// set, a pass asks the host once through it and the separate readings above
+    /// are not used.
+    pub reading: Option<ReadingFn>,
+    /// When each task's pull request was first seen without a checks verdict at
+    /// its current head, kept across passes: the head, when, and how many
+    /// `keep waiting` answers had been given then (a new one restarts the wait).
+    /// A restart of the service starts the wait again, which only delays a card.
+    seen_unsettled: std::sync::Mutex<BTreeMap<String, (String, u64, usize)>>,
+    /// Where `seen_unsettled` is kept on disk, so a restart of the service does
+    /// not start the wait again; `None` keeps it in memory only.
+    clock_file: Option<std::path::PathBuf>,
     /// When each task was first seen idle, kept across passes.
     seen_idle: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// When the host was last read for idleness, so a long gap between two
+    /// readings restarts the idle clocks (see [`IDLE_GAP_MS`]).
+    last_idle_reading: std::sync::Mutex<Option<u64>>,
 }
+
+/// The wait clock as a file: one `task<TAB>commit<TAB>since_ms<TAB>kept` line each.
+fn render_clock(seen: &BTreeMap<String, (String, u64, usize)>) -> String {
+    seen.iter()
+        .map(|(task, (commit, at, kept))| format!("{task}\t{commit}\t{at}\t{kept}\n"))
+        .collect()
+}
+
+/// Reads [`render_clock`]'s file; `None` when a line is not one.
+fn parse_clock(text: &str) -> Option<BTreeMap<String, (String, u64, usize)>> {
+    text.lines()
+        .map(|line| {
+            let mut parts = line.split('\t');
+            let task = parts.next()?.to_string();
+            let commit = parts.next()?.to_string();
+            let at = parts.next()?.parse().ok()?;
+            let kept = parts.next()?.parse().ok()?;
+            Some((task, (commit, at, kept)))
+        })
+        .collect()
+}
+
+/// The longest gap between two host readings that still counts as watching an
+/// agent be idle. Past it the passes stalled (a loaded machine, a host that did
+/// not answer), and two sightings that far apart prove nothing about the time
+/// between them: the agent may have worked through it. The idle clock restarts.
+pub const IDLE_GAP_MS: u64 = 45_000;
 
 impl LiveFacts {
     /// Facts from a forge and the host's live set, with no idle reading.
@@ -157,13 +268,98 @@ impl LiveFacts {
             idle: None,
             blocked: None,
             checked: None,
+            reading: None,
+            seen_unsettled: std::sync::Mutex::new(BTreeMap::new()),
+            clock_file: None,
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
+            last_idle_reading: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The pull request facts for a status read from the forge: the verdict, and
+    /// when the pull request was first seen without one at this head.
+    fn pr_facts(
+        &self,
+        task: &Task,
+        state: &RunState,
+        status: shprd_git::forge::PrStatus,
+        number: u64,
+        tip: Option<&str>,
+    ) -> PrFacts {
+        let open = !status.merged;
+        let unsettled = open && status.checks_passed.is_none();
+        // The wait is timed at the commit a landing would push, not at the
+        // forge's head: a pull request behind the tip is replaced by the push
+        // and the planner lands it rather than waiting. With no tip read, the
+        // forge's head is the only commit there is.
+        let at_commit = tip.unwrap_or(&status.head_sha).to_string();
+        let mut seen = self
+            .seen_unsettled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let since = if unsettled {
+            let kept = shprd_core::gate::checks_kept_waiting(state, &task.id, &at_commit);
+            let now = SystemClock.now_ms();
+            let entry = seen
+                .entry(task.id.clone())
+                .and_modify(|(seen_at, at, seen_kept)| {
+                    if *seen_at != at_commit || *seen_kept != kept {
+                        *seen_at = at_commit.clone();
+                        *at = now;
+                        *seen_kept = kept;
+                    }
+                })
+                .or_insert((at_commit, now, kept));
+            Some(entry.1)
+        } else {
+            seen.remove(&task.id);
+            None
+        };
+        if let Some(path) = &self.clock_file {
+            let text = render_clock(&seen);
+            if std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()) {
+                // A clock that cannot be written only delays a card after a restart.
+                let _ = std::fs::write(path, text);
+            }
+        }
+        PrFacts {
+            open,
+            merged: status.merged,
+            checks: status.checks_passed,
+            head: Some(status.head_sha),
+            number: Some(number),
+            checks_since_ms: since,
+            checks_none_reported: unsettled && status.checks_detail.none_reported,
+            conflicting: open && status.checks_detail.conflicting,
+            checks_unfinished: if unsettled {
+                status.checks_detail.unfinished
+            } else {
+                Vec::new()
+            },
         }
     }
 
     /// The same facts with a live reading that can say "could not ask".
     pub fn with_checked(mut self, checked: CheckedLiveFn) -> Self {
         self.checked = Some(checked);
+        self
+    }
+
+    /// The same facts with the checks wait clock kept in `path`: it is read now
+    /// and written whenever it changes, so a restart keeps the wait.
+    pub fn with_clock_file(mut self, path: std::path::PathBuf) -> Self {
+        let loaded = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| parse_clock(&text))
+            .unwrap_or_default();
+        self.seen_unsettled = std::sync::Mutex::new(loaded);
+        self.clock_file = Some(path);
+        self
+    }
+
+    /// The same facts with one shared reading of the host.
+    pub fn with_reading(mut self, reading: ReadingFn) -> Self {
+        self.reading = Some(reading);
         self
     }
 
@@ -181,12 +377,13 @@ impl LiveFacts {
 }
 
 impl FactsSource for LiveFacts {
-    /// The forge's word on the task's pull request.
+    /// The forge's word on the task's pull request, timed at the commit a
+    /// landing would push.
     ///
     /// The pull request is found by the task's branch, which is how
     /// `shprd_git::land` finds it too, so a pull request a human opened by hand
     /// for that branch counts as the task's.
-    fn pr(&self, task: &Task, _state: &RunState) -> Option<PrFacts> {
+    fn pr_at(&self, task: &Task, state: &RunState, tip: Option<&str>) -> Option<PrFacts> {
         let branch = task
             .latest_attempt()
             .map(|attempt| attempt.branch.as_str())?;
@@ -195,13 +392,7 @@ impl FactsSource for LiveFacts {
         match forge.find_open(branch) {
             Ok(Some(found)) => {
                 let status = forge.status(found.number).ok()?;
-                Some(PrFacts {
-                    open: !status.merged,
-                    merged: status.merged,
-                    checks: status.checks_passed,
-                    head: Some(status.head_sha),
-                    number: Some(found.number),
-                })
+                Some(self.pr_facts(task, state, status, found.number, tip))
             }
             Ok(None) => {
                 // Nothing is open. A pull request the log knows about may still
@@ -228,18 +419,18 @@ impl FactsSource for LiveFacts {
                 if closed {
                     return Some(PrFacts::default());
                 }
-                Some(PrFacts {
-                    open: !status.merged,
-                    merged: status.merged,
-                    checks: status.checks_passed,
-                    head: Some(status.head_sha),
-                    number: Some(number),
-                })
+                Some(self.pr_facts(task, state, status, number, tip))
             }
             // The forge could not be asked: the pass takes no action that
             // depends on its answer.
             Err(_) => None,
         }
+    }
+
+    /// [`FactsSource::pr`] with no tip read: the forge's own head times the
+    /// wait.
+    fn pr(&self, task: &Task, state: &RunState) -> Option<PrFacts> {
+        self.pr_at(task, state, None)
     }
 
     fn live(&self, state: &RunState) -> BTreeSet<String> {
@@ -263,16 +454,95 @@ impl FactsSource for LiveFacts {
         let Some(idle) = &self.idle else {
             return BTreeMap::new();
         };
-        let now_idle = idle(state);
+        self.track_idle(idle(state), now_ms)
+    }
+
+    fn reading(&self, state: &RunState, now_ms: u64) -> Option<HostReading> {
+        let Some(reading) = &self.reading else {
+            let live = self.live_checked(state)?;
+            let idle = self.idle_since(state, now_ms);
+            let odd = if live.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.odd_states(state)
+            };
+            return Some(HostReading {
+                live,
+                idle,
+                odd,
+                written: BTreeMap::new(),
+            });
+        };
+        // A host that could not be asked leaves the idle clocks as they were: an
+        // error is no sighting, so it neither starts nor restarts a grace.
+        let (live, idle, odd, written) = reading(state)?;
+        Some(HostReading {
+            live,
+            idle: self.track_idle(idle, now_ms),
+            odd,
+            written,
+        })
+    }
+}
+
+impl LiveFacts {
+    /// Keeps when each task was first seen idle, across passes.
+    fn track_idle(&self, now_idle: BTreeSet<String>, now_ms: u64) -> BTreeMap<String, u64> {
         let Ok(mut seen) = self.seen_idle.lock() else {
             return BTreeMap::new();
         };
+        if let Ok(mut last) = self.last_idle_reading.lock() {
+            if last.is_some_and(|at| now_ms.saturating_sub(at) > IDLE_GAP_MS) {
+                seen.clear();
+            }
+            *last = Some(now_ms);
+        }
         // A task that is no longer idle starts its grace over next time.
         seen.retain(|task, _| now_idle.contains(task));
         for task in now_idle {
             seen.entry(task).or_insert(now_ms);
         }
         seen.clone()
+    }
+}
+
+/// The asks open at one look, as (task, ask) pairs.
+type OpenAsks = BTreeSet<(String, String)>;
+
+/// The asks each repository had open on the pass before, by repository.
+fn open_ask_memory() -> &'static std::sync::Mutex<BTreeMap<PathBuf, OpenAsks>> {
+    static OPEN: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, OpenAsks>>> =
+        std::sync::OnceLock::new();
+    OPEN.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Whether an ask open in `before` is no longer open in `now`.
+fn ask_set_shrank(before: &BTreeSet<(String, String)>, now: &BTreeSet<(String, String)>) -> bool {
+    before.iter().any(|key| !now.contains(key))
+}
+
+/// The coordinator cuts a nudge was already sent for, by repository and cut.
+fn coordinator_nudges() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static NUDGED: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    NUDGED.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
+}
+
+/// Whether the coordinator was already nudged for `cut` in `repo`.
+fn coordinator_nudged(repo: &Path, cut: &str) -> bool {
+    coordinator_nudges()
+        .lock()
+        .is_ok_and(|set| set.contains(&format!("{}|{cut}", repo.display())))
+}
+
+/// Remembers that the coordinator was nudged for `cut` in `repo`.
+fn remember_coordinator_nudge(repo: &Path, cut: &str) {
+    if let Ok(mut set) = coordinator_nudges().lock() {
+        // A newer cut replaces the repository's older ones: the set holds one
+        // entry per repository, so it never grows with the service's life.
+        let prefix = format!("{}|", repo.display());
+        set.retain(|entry| !entry.starts_with(&prefix));
+        set.insert(format!("{prefix}{cut}"));
     }
 }
 
@@ -300,6 +570,15 @@ pub trait FallbackSource: Send + Sync {
     /// `lines`: a program whose sign-in depends on its model (pi) is probed
     /// with each line's model.
     fn sign_ins(&self, lines: &[String]) -> fallback::SignIns;
+
+    /// What a backup of `task` needs to know about the work so far.
+    ///
+    /// Built when a backup is planned, not on every pass a cut stands: it reads
+    /// git and the whole record (NA18). The default is empty, for a source whose
+    /// facts already carry a handover.
+    fn handover(&self, _state: &RunState, _task: &str) -> fallback::Handover {
+        fallback::Handover::default()
+    }
 
     /// Send `text` to the agent working on `task`.
     fn nudge(&self, task: &str, agent: &str, text: &str) -> Result<String, String>;
@@ -498,6 +777,15 @@ pub type ReviewCloser = Arc<dyn Fn(&Path, &str, u32) -> Result<(), String> + Sen
 /// logged and never fails the step: the landing is already in the log.
 pub type WorkerCloser = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
+/// What the tick needs to close the cards whose prompt is gone and to watch
+/// the reviewers that ended without a verdict.
+///
+/// The binary passes the watchdog's own sweep (`Watcher::sweep`), which reads
+/// the host's panes: the service has no `shprd watch` beside it, so this is the
+/// only way those checks run in a service-driven run. The closure takes the
+/// repository and returns one line per thing it did.
+pub type AskSweeper = Arc<dyn Fn(&Path) -> Vec<String> + Send + Sync>;
+
 /// Everything one pass runs against.
 pub struct Worker {
     /// The repository whose run log is advanced.
@@ -552,6 +840,10 @@ pub struct Worker {
     /// back, and only before it is integrated — so this is the last moment the
     /// worker's tab is still useful.
     pub close_worker: Option<WorkerCloser>,
+    /// Closes the cards whose prompt is gone and watches the reviewers.
+    ///
+    /// `None` when the caller has no host (a test, a record-only pass).
+    pub sweep_asks: Option<AskSweeper>,
     /// Who the pass's writes act as. The engine, always: the tick is shprd's
     /// own automation rather than a human's or an agent's action.
     pub actor: Actor,
@@ -603,6 +895,41 @@ fn realign_due(repo: &Path, reset: bool) -> bool {
     }
 }
 
+/// The activity the status rules read for a live task, from what the host said.
+///
+/// A blocked agent reads blocked, so it shows "Needs you · asks" even with no
+/// hook ask. A program the host cannot report at all (`Some(None)`: its tab is
+/// listed, its launch record says the host never hears it) is not silent
+/// evidence of anything: it stays at work, as it did before the host's word was
+/// read, rather than reading "Waits for your reply" once its start grace ends.
+/// An agent seen idle reads idle, and every other live agent is at work.
+///
+/// A program the host cannot report is judged by its record instead:
+/// `written` is when its session record was last written, and one that has not
+/// moved for [`shprd_views::news::QUIET_MS`] is an agent that wedged or ended
+/// its turn, so it reads idle (quiet since that write) rather than at work for
+/// ever. A record that cannot be found leaves it at work.
+fn overlay_activity(
+    host: Option<&Option<Activity>>,
+    quiet: Option<u64>,
+    written: Option<u64>,
+    now_ms: u64,
+) -> Option<Activity> {
+    match host {
+        Some(Some(state)) => Some(*state),
+        Some(None) if unreported_quiet(written, now_ms).is_some() => Some(Activity::Idle),
+        Some(None) => Some(Activity::Working),
+        None if quiet.is_some() => Some(Activity::Idle),
+        None => Some(Activity::Working),
+    }
+}
+
+/// Since when an unreported worker's record has been still, when for long
+/// enough to be quiet.
+fn unreported_quiet(written: Option<u64>, now_ms: u64) -> Option<u64> {
+    written.filter(|at| now_ms.saturating_sub(*at) >= shprd_views::news::QUIET_MS)
+}
+
 impl Worker {
     /// Runs one pass and records what it did.
     ///
@@ -641,22 +968,39 @@ impl Worker {
         // runs gets it on the next pass, exactly as the roles and the fallbacks
         // already do.
         let (config, interval) = self.pass_config();
-        let live = self.facts.live(&state);
+        // An ask that timed out leaves the open set with no event: say so now,
+        // so a page that refetches only on a notice drops the dead card.
+        self.publish_ask_shrink(&state);
+        // One reading of the host serves the whole pass. A host that could not be
+        // asked is unknown, not empty: the steps that read which workers are
+        // alive (a start, a send-back, a clean, the stall news) are held, and
+        // everything else (forge reads, verdicts, landings that need no
+        // liveness, the ask sweep, the release pass) goes on. The pass says so
+        // in its last-pass record, and three in a row are one card.
+        let reading = self.facts.reading(&state, SystemClock.now_ms());
+        let host_known = reading.is_some();
+        if !host_known {
+            tracing::warn!("the host could not be asked: steps that need it are skipped");
+        }
+        let reading = reading.unwrap_or_default();
+        let live = reading.live.clone();
         let (tips, moved) = self.tips_and_moved(&state);
         let facts = Facts {
-            prs: self.state_prs(&state),
+            prs: self.state_prs(&state, &tips),
             live: live.clone(),
+            live_unknown: !host_known,
             local: self.local,
             settled_findings: self.settled_findings(&state),
             rewritten_findings: self.rewritten_findings(&state),
             protected: self.protected_tasks(&state),
             moved,
             tips,
+            now_ms: SystemClock.now_ms(),
         };
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
         let ladder = self.ladder_plan(&state);
-        let phases = self.phases(&state, &facts, &ladder.retries);
+        let phases = self.phases(&state, &facts, &reading, &ladder.retries);
         crate::snapshot::remember_facts(&state, &facts);
         let steps = tick::plan(&Input {
             state: &state,
@@ -679,15 +1023,36 @@ impl Worker {
         let quiet = self.quiet_failures(&state);
         let landing = steps.iter().any(|step| matches!(step, Step::Land { .. }));
         self.clear_scope_waits(&state);
+        if host_known {
+            self.clear_host_cards(&state);
+        }
         self.clear_disk_cards(&state);
         let planned: BTreeSet<String> = steps.iter().map(|step| step.task().to_string()).collect();
+        // A step that keeps failing the same way waits out a growing back-off
+        // rather than run, and touch the forge, every pass. It is reported
+        // with its last error, so the record of repeats carries on unchanged.
+        let previous_failures = pass::Failures::read(&self.state_dir, &self.repo);
+        let now_ms = SystemClock.now_ms();
+        let mut held: BTreeSet<(String, String)> = BTreeSet::new();
         for step in steps {
+            let hold = previous_failures
+                .as_ref()
+                .and_then(|failures| failures.held(step.task(), step.action(), now_ms));
+            if let Some(run) = hold {
+                held.insert((run.task.clone(), run.step.clone()));
+                report.steps.push(StepReport::err(
+                    step.action(),
+                    step.task(),
+                    run.error.clone(),
+                ));
+                continue;
+            }
             let result = self.run_step(&config, &state, &step, &quiet);
             report.steps.push(result);
         }
         // Starts the cap held back (a retry, a start action, an agent spawn)
         // go next, once a slot is free, so a wait is never a refusal.
-        self.start_queued(&config, &planned, &mut report);
+        self.start_queued(&config, &planned, host_known, &mut report);
         // With no land pending, the `_int` worktree must not hold the integration
         // branch: a base sync takes it back and nothing else lets it go.
         if landing {
@@ -703,19 +1068,26 @@ impl Worker {
         // Finished tasks give their worktrees back after the steps, so a task
         // this pass just landed has its windows closed now and is cleaned on the
         // next pass, once those windows are gone.
-        self.auto_clean(&facts.live, &mut report);
-        // The ladder runs after the advance steps so a task this pass just
-        // started is looked at on the next one, with its record already open.
-        for action in &ladder.actions {
-            report.steps.push(self.run_ladder(&state, action));
+        // Both read or change which workers are alive, so neither runs on a
+        // pass that could not ask the host.
+        if host_known {
+            self.auto_clean(&facts.live, &mut report);
+            // The ladder runs after the advance steps so a task this pass just
+            // started is looked at on the next one, with its record already open.
+            for action in &ladder.actions {
+                report.steps.push(self.run_ladder(&state, action));
+            }
         }
         // A review that has been out too long is a card, whatever its reviewer
         // is doing: the pass cannot see into the reviewer, only how long ago it
         // was asked.
         self.watch_reviews(SystemClock.now_ms());
+        // A card whose prompt is gone, and a reviewer that ended without a
+        // verdict, are the watchdog's to find; the service has none beside it.
+        self.sweep_asks();
         // And the news last, from the log as the steps left it, so a task this
         // pass started is news on this pass rather than the next one.
-        report.news = self.news_pass(&ladder.retries);
+        report.news = self.news_pass(&ladder.retries, host_known.then_some(&reading));
         // The release pull request reaches the board only clean and green: a
         // conflict is synced or told, a red check is told, both once.
         self.release_pass(&state);
@@ -725,7 +1097,12 @@ impl Worker {
             tracing::warn!(%line, "the forge is rate limited");
             self.tell_coordinator(&state, &line);
         }
-        self.record_failures(&report);
+        if !host_known {
+            report
+                .steps
+                .push(StepReport::err("host", "", HOST_UNKNOWN.to_string()));
+        }
+        self.record_failures(&report, &held);
         self.record(&pass::LastPass::of(
             &report,
             &self.repo,
@@ -734,13 +1111,72 @@ impl Worker {
         Ok(report)
     }
 
+    /// Runs the watchdog's sweep and publishes what it changed.
+    fn sweep_asks(&self) {
+        if let Some(sweep) = &self.sweep_asks {
+            for line in sweep(&self.repo) {
+                tracing::info!(%line, "the sweep");
+            }
+        }
+        if let Ok((state, _)) = ledger::load(&self.repo) {
+            self.publish_ask_shrink(&state);
+        }
+    }
+
+    /// Publishes a change when an ask that was open on the last look is not now.
+    ///
+    /// An ask leaves the open set by being answered, by a task that ended, or by
+    /// its clock running out; the last has no event, so a client that refetches
+    /// only on a notice would keep the card until something unrelated happened.
+    fn publish_ask_shrink(&self, state: &RunState) {
+        let now_ms = SystemClock.now_ms();
+        let open: BTreeSet<(String, String)> = state
+            .asks
+            .iter()
+            .filter(|(_, ask)| ask.is_open_at(now_ms))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let shrank = match open_ask_memory().lock() {
+            Ok(mut memory) => {
+                let before = memory.insert(self.repo.clone(), open.clone());
+                before.is_some_and(|before| ask_set_shrank(&before, &open))
+            }
+            Err(_) => false,
+        };
+        if shrank {
+            self.hub.poke();
+        }
+    }
+
     /// Starts the tasks whose start waited for a slot, while slots are free.
     ///
     /// A queued task leaves the queue when it started, or can no longer start
     /// (it is working, handed in, landed or gone); one the cap still holds
     /// back stays for the next pass. A task the pass planned a step for is left
     /// to that step.
-    fn start_queued(&self, config: &Config, planned: &BTreeSet<String>, report: &mut TickReport) {
+    ///
+    /// With the host unknown every queued start is held, not tried: a start
+    /// spawns a worker and counts the live ones, and a failed try would drop
+    /// the queued start. Each is recorded as skipped and kept in the queue for
+    /// the first pass the host answers.
+    fn start_queued(
+        &self,
+        config: &Config,
+        planned: &BTreeSet<String>,
+        host_known: bool,
+        report: &mut TickReport,
+    ) {
+        if !host_known {
+            for task in start_queue::waiting(&self.state_dir) {
+                report.steps.push(StepReport::ok(
+                    "start",
+                    &task,
+                    "skipped: the host could not be asked; the start stays queued",
+                    None,
+                ));
+            }
+            return;
+        }
         for task in start_queue::waiting(&self.state_dir) {
             let Ok((state, _)) = ledger::load(&self.repo) else {
                 return;
@@ -907,7 +1343,7 @@ impl Worker {
         else {
             return;
         };
-        let Ok(Some(lock)) = integrate::try_lock_run(&self.home, &name, &run.run_id) else {
+        let Ok(Some(lock)) = integrate::try_lock_run_in(layout, &name, &run.run_id) else {
             return;
         };
         let actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state);
@@ -983,7 +1419,7 @@ impl Worker {
         // exactly as they were, and look again next pass.
         let lock = match repo_name
             .as_deref()
-            .map(|name| integrate::try_lock_run(&self.home, name, &run.run_id))
+            .map(|name| integrate::try_lock_run_in(&layout, name, &run.run_id))
         {
             Some(Ok(Some(lock))) => Some(lock),
             Some(Ok(None)) | None => return,
@@ -1004,6 +1440,11 @@ impl Worker {
                             outcome.action.describe(),
                             self.last_seq(),
                         ));
+                    }
+                    // A worktree kept on purpose (uncommitted work) is not a
+                    // failure: no card, no retry count.
+                    Err(error) if outcome.kept => {
+                        tracing::info!(%task, step = %outcome.action.describe(), %error, "a cleanup kept work in place");
                     }
                     Err(error) => {
                         tracing::warn!(%task, step = %outcome.action.describe(), %error, "a cleanup failed; it is tried again");
@@ -1081,7 +1522,8 @@ impl Worker {
         else {
             return;
         };
-        let Ok(Some(_lock)) = integrate::try_lock_run(&self.home, &repo_name, &run.run_id) else {
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let Ok(Some(_lock)) = integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) else {
             return;
         };
         // The idle sweep has just let go of the worktree, so the branch is
@@ -1200,10 +1642,10 @@ impl Worker {
         else {
             return false;
         };
-        let Ok(Some(_lock)) = integrate::try_lock_run(&self.home, &repo_name, &run.run_id) else {
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let Ok(Some(_lock)) = integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) else {
             return false;
         };
-        let layout = Layout::from_settings(&self.home, &self.repo);
         let Ok(worktree) = integrate::open_integration_branch(
             &self.repo,
             &layout,
@@ -1287,7 +1729,7 @@ impl Worker {
         }
         // Held for exactly the detach: a verb that starts between the check and
         // the switch waits for it, and one already running makes this a no-op.
-        let _lock = match integrate::try_lock_run(&self.home, &repo_name, &run.run_id) {
+        let _lock = match integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) {
             Ok(Some(lock)) => lock,
             Ok(None) => {
                 tracing::debug!(run = %run.run_id, "a verb holds the integration lock, so the idle sweep left the worktree alone");
@@ -1421,14 +1863,26 @@ impl Worker {
     /// passes are warnings, because a host that was busy or a worktree another
     /// writer held clears itself; the third is a card, recorded once, naming the
     /// error and the verb that fixes it.
-    fn record_failures(&self, report: &TickReport) {
+    fn record_failures(&self, report: &TickReport, held: &BTreeSet<(String, String)>) {
         let previous = pass::Failures::read(&self.state_dir, &self.repo);
-        let failures = pass::Failures::next(previous.as_ref(), report, &self.repo);
+        let failures = pass::Failures::next_at(
+            previous.as_ref(),
+            report,
+            &self.repo,
+            SystemClock.now_ms(),
+            held,
+        );
         for run in &failures.runs {
             // Only on the pass that reached the count: the record carries the
             // count forward, so a card written every pass after it would bury
             // the log in the same decision.
             if run.passes != pass::REPEATS_BEFORE_A_CARD {
+                continue;
+            }
+            if run.task.is_empty() && run.step == "host" {
+                if let Err(err) = self.escalate_host_unknown() {
+                    tracing::warn!(%err, "the card for an unreadable host could not be recorded");
+                }
                 continue;
             }
             if let Err(err) = self.escalate_repeated_failure(run) {
@@ -1437,6 +1891,36 @@ impl Worker {
         }
         if let Err(err) = failures.write(&self.state_dir) {
             tracing::warn!(%err, "could not write the repeated-failure record");
+        }
+    }
+
+    /// Puts a host that cannot be asked in front of a person, once: a run-wide
+    /// card, closed by [`Self::clear_host_cards`] when the host answers.
+    fn escalate_host_unknown(&self) -> Result<(), String> {
+        let seq = self.commit(EventKind::Escalated {
+            task: None,
+            body: format!("{HOST_CARD_PREFIX}{HOST_UNKNOWN}"),
+            default_action: String::from(
+                "shprd keeps asking the host every pass and closes this card when it answers",
+            ),
+        })?;
+        self.notify(Some(seq));
+        Ok(())
+    }
+
+    /// Closes the host card once the host has answered.
+    fn clear_host_cards(&self, state: &RunState) {
+        for escalation in state.escalations.iter().filter(|escalation| {
+            escalation.task.is_none()
+                && !escalation.by_agent
+                && escalation.body.starts_with(HOST_CARD_PREFIX)
+                && !state.dismissed_needs.contains(&escalation.seq)
+        }) {
+            if let Err(err) = self.commit(EventKind::NeedDismissed {
+                need: escalation.seq,
+            }) {
+                tracing::warn!(%err, "could not close the host card");
+            }
         }
     }
 
@@ -1523,7 +2007,7 @@ impl Worker {
     /// are already ignored. A failure is a warning, never a failed pass: the
     /// work in the task matters more than a tidy `git status`.
     fn repair_worktree_excludes(&self, state: &RunState) {
-        for ((kind, name), record) in &state.resources {
+        for ((kind, name), record) in state.resources.iter() {
             if *kind != ResourceKind::Worktree || record.status != ResourceStatus::Live {
                 continue;
             }
@@ -1588,7 +2072,7 @@ impl Worker {
                 };
                 let path =
                     shprd_core::review::findings_path(&reviews, &run.run_id, &task.id, attempt);
-                shprd_core::review::settled_mtime(&path).is_some()
+                shprd_core::review::settled_since(&path, review_requested_at(task)).is_some()
             })
             .map(|task| task.id.clone())
             .collect()
@@ -1614,7 +2098,7 @@ impl Worker {
                 };
                 let path =
                     shprd_core::review::findings_path(&reviews, &run.run_id, &task.id, attempt);
-                shprd_core::review::settled_mtime(&path)
+                shprd_core::review::settled_since(&path, review_requested_at(task))
                     .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
                     .is_some_and(|since| since.as_millis() > u128::from(escalated_ms))
             })
@@ -1646,8 +2130,10 @@ impl Worker {
             ) else {
                 continue;
             };
-            let git = Git::new(PathBuf::from(&attempt.worktree));
-            let Ok(tip) = git.head_sha() else { continue };
+            let Ok(tip) = land::task_tip(&self.repo, Path::new(&attempt.worktree), &attempt.branch)
+            else {
+                continue;
+            };
             if !shprd_core::rules::moved_after_review(task, &tip) {
                 continue;
             }
@@ -1678,7 +2164,7 @@ impl Worker {
     /// must not land at their tip ([`read_tips`]); an unreadable tip is told to
     /// the coordinator once.
     fn tips_and_moved(&self, state: &RunState) -> (BTreeMap<String, String>, BTreeSet<String>) {
-        let read = read_tips(state);
+        let read = read_tips(&self.repo, state);
         for (task, reason) in &read.unreadable {
             self.tell_unreadable_tip(state, task, reason);
         }
@@ -1769,7 +2255,11 @@ impl Worker {
     /// The state is folded again so the pass's own writes are news on this pass.
     /// A fold that fails here is logged and not raised: the advance steps have
     /// already been recorded, and the next pass reads the log it can.
-    fn news_pass(&self, retries: &BTreeMap<String, derived::ProviderCut>) -> Vec<NewsSent> {
+    fn news_pass(
+        &self,
+        retries: &BTreeMap<String, derived::ProviderCut>,
+        reading: Option<&HostReading>,
+    ) -> Vec<NewsSent> {
         let Some(desk) = &self.news else {
             return Vec::new();
         };
@@ -1781,22 +2271,30 @@ impl Worker {
             }
         };
         let now_ms = desk.clock.now_ms();
-        // A host that could not be asked is no word at all: the pass is skipped
-        // rather than reading every worker as gone.
-        let Some(live) = self.facts.live_checked(&state) else {
+        // The pass's own reading of the host serves the news too, so a pass asks
+        // the host once. A host that could not be asked is no word at all: the
+        // news is skipped rather than reading every worker as gone.
+        let Some(reading) = reading else {
             tracing::warn!("the news pass skipped: the host could not be asked");
             return Vec::new();
         };
-        let idle = self.facts.idle_since(&state, now_ms);
+        let live = reading.live.clone();
         let rows = self.rows(
             &state,
-            &live,
-            &idle,
+            reading,
             retries,
             Some(&news::started_at(&events)),
             now_ms,
         );
-        let snapshot = news::readings(&state, &self.repo, &rows, &events, &live, now_ms);
+        let snapshot = news::readings(
+            &state,
+            &self.repo,
+            &rows,
+            &events,
+            &live,
+            &reading.written,
+            now_ms,
+        );
         // The settle window is read afresh, so a change saved in the settings is
         // the next pass's window and not the next service start's.
         let desk = NewsDesk {
@@ -1820,7 +2318,21 @@ impl Worker {
         // Nothing was cut off, so the ladder has nothing to do. The sign-in
         // probe behind `installed`/`signed_in` launches every CLI, so it is
         // only paid for when a backup could actually be chosen.
-        if !agents.iter().any(|agent| agent.cut.is_some()) {
+        // A cut older than the stale window is left to the person by the
+        // ladder (unless it was already nudged), so it does not turn the
+        // probes on either (MA16).
+        let now = SystemClock.now_ms();
+        let known = ladder_state(state);
+        if !agents.iter().any(|agent| {
+            agent.cut.as_ref().is_some_and(|cut| {
+                now.saturating_sub(cut.at_ms) <= fallback::STALE_CUT_MS
+                    || known
+                        .tasks
+                        .get(&agent.task)
+                        .and_then(|task| task.agents.get(&agent.agent))
+                        .is_some_and(|seen| seen.nudged.contains(&cut.id))
+            })
+        }) {
             return LadderPass::default();
         }
         let (worker_list, worker_lines) = self.worker_fallbacks();
@@ -1832,13 +2344,29 @@ impl Worker {
             installed: source.installed(),
             signed_in: sign_ins.signed_in,
             unverified: sign_ins.unverified,
+            signed_out: sign_ins.signed_out,
         };
-        let actions = fallback::plan(&ladder_state(state), &agents, SystemClock.now_ms(), &config);
+        let mut actions =
+            fallback::plan(&ladder_state(state), &agents, SystemClock.now_ms(), &config);
+        // The coordinator is planned with the rest, and answered apart: its
+        // nudge is remembered here (it is no task with a ledger entry), and a
+        // cut from before this pass's window is old news, not a card.
+        actions.retain(|action| {
+            if action.task() != fallback::COORDINATOR_TASK {
+                return true;
+            }
+            match action {
+                LadderAction::Nudge { cut, .. } => !coordinator_nudged(&self.repo, cut),
+                LadderAction::GiveUp { reason, .. } => !fallback::is_stale_give_up(reason),
+                LadderAction::Backup { .. } => false,
+            }
+        });
         let waits = config.waits().to_vec();
         let mut retries = BTreeMap::new();
         for agent in &agents {
-            // A reviewer is never retried, so its cut is not the task's status.
-            if agent.role == Role::Reviewer {
+            // A reviewer is never retried, so its cut is not the task's status;
+            // and the coordinator is no task of the run.
+            if matches!(agent.role, Role::Reviewer | Role::Coordinator) {
                 continue;
             }
             let Some(cut) = &agent.cut else {
@@ -1864,20 +2392,21 @@ impl Worker {
     ///
     /// A local landing has no forge to ask, so there is no pull request fact to
     /// have; the planner reads the hand-in's checks instead.
-    fn state_prs(&self, state: &RunState) -> BTreeMap<String, PrFacts> {
-        let mut prs = BTreeMap::new();
+    ///
+    /// `tips` is this pass's branch-tip reading: the commit a landing would
+    /// push, which is what the wait for a checks verdict is timed at. The
+    /// forge's head is not: a pull request left at an older commit is replaced
+    /// by the push, so its clock says nothing about the work that would land
+    /// (the planner lands that case rather than waiting).
+    fn state_prs(
+        &self,
+        state: &RunState,
+        tips: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, PrFacts> {
         if self.local {
-            return prs;
+            return BTreeMap::new();
         }
-        for (id, task) in &state.tasks {
-            if task.latest_attempt().is_none() {
-                continue;
-            }
-            if let Some(facts) = self.facts.pr(task, state) {
-                prs.insert(id.clone(), facts);
-            }
-        }
-        prs
+        collect_pr_facts(self.facts.as_ref(), state, wants_forge_facts, tips)
     }
 
     /// Every task's phase, from the fold, the live overlay and the provider cut
@@ -1885,12 +2414,12 @@ impl Worker {
     fn phases(
         &self,
         state: &RunState,
-        facts: &Facts,
+        _facts: &Facts,
+        reading: &HostReading,
         retries: &BTreeMap<String, derived::ProviderCut>,
     ) -> BTreeMap<String, Phase> {
         let now_ms = SystemClock.now_ms();
-        let idle = self.facts.idle_since(state, now_ms);
-        self.rows(state, &facts.live, &idle, retries, None, now_ms)
+        self.rows(state, reading, retries, None, now_ms)
             .into_iter()
             .map(|(id, (row, _))| (id, phase_of(row.status)))
             .collect()
@@ -1917,26 +2446,13 @@ impl Worker {
     fn rows(
         &self,
         state: &RunState,
-        live: &BTreeSet<String>,
-        idle: &BTreeMap<String, u64>,
+        reading: &HostReading,
         retries: &BTreeMap<String, derived::ProviderCut>,
         started: Option<&BTreeMap<String, u64>>,
         now_ms: u64,
     ) -> BTreeMap<String, (Derived, TaskSignal)> {
-        let odd = if live.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.facts.odd_states(state)
-        };
-        // An agent the host cannot report is held as starting for `STARTING_MS`
-        // after its spawn: the caller without the log still gets that grace for
-        // it, and for no other task.
-        let unreported_started =
-            (started.is_none() && odd.values().any(Option::is_none)).then(|| {
-                ledger::load(&self.repo)
-                    .map(|(_, events)| news::started_at(&events))
-                    .unwrap_or_default()
-            });
+        let (live, idle, odd) = (&reading.live, &reading.idle, &reading.odd);
+        let written = &reading.written;
         let index = shprd_views::cards::EscalationIndex::new(state);
         state
             .tasks
@@ -1951,26 +2467,28 @@ impl Worker {
                 .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
-                if signal.started_ms.is_none()
-                    && matches!(odd.get(id), Some(None))
-                    && let Some(at) = &unreported_started
-                {
-                    signal.started_ms = at.get(id).copied();
-                }
                 let agents = if live.contains(id) {
                     // An agent seen idle is quiet since it was first seen so: the
                     // status rules give it their grace and then read the task as
                     // waiting for a person, which frees its slot.
-                    let quiet = idle.get(id).copied();
+                    let mut quiet = idle.get(id).copied();
+                    // An unreported worker whose record has been still is quiet
+                    // since its last write, not since it was first seen.
+                    if matches!(odd.get(id), Some(None))
+                        && let Some(since) = unreported_quiet(written.get(id).copied(), now_ms)
+                    {
+                        quiet = Some(since);
+                    }
                     LiveAgents::new(vec![LiveAgent {
                         address: id.clone(),
                         // The host's state goes through unchanged: a blocked
                         // agent reads "Needs you · asks" even with no hook ask.
-                        activity: match odd.get(id) {
-                            Some(host) => *host,
-                            None if quiet.is_some() => Some(Activity::Idle),
-                            None => Some(Activity::Working),
-                        },
+                        activity: overlay_activity(
+                            odd.get(id),
+                            quiet,
+                            written.get(id).copied(),
+                            now_ms,
+                        ),
                         since_ms: quiet,
                         ..LiveAgent::default()
                     }])
@@ -1985,6 +2503,9 @@ impl Worker {
 
     /// Runs one ladder action, recording its event and publishing it.
     fn run_ladder(&self, state: &RunState, action: &LadderAction) -> StepReport {
+        if action.task() == fallback::COORDINATOR_TASK {
+            return self.run_coordinator_action(state, action);
+        }
         let result = match action {
             LadderAction::Nudge {
                 task,
@@ -2032,6 +2553,57 @@ impl Worker {
             Err(reason) => {
                 tracing::warn!(action = action.name(), task = action.task(), %reason, "ladder action failed");
                 StepReport::err(action.name(), action.task(), reason)
+            }
+        }
+    }
+
+    /// The ladder's answer to a cut on the coordinator's own record (NA16): a
+    /// passing cut is nudged once when its wait is due, and a lasting one is a
+    /// card on the board, once. The coordinator is never replaced.
+    fn run_coordinator_action(&self, state: &RunState, action: &LadderAction) -> StepReport {
+        let task = fallback::COORDINATOR_TASK;
+        let Some(source) = &self.fallback else {
+            return StepReport::err(action.name(), task, "no fallback source is wired");
+        };
+        match action {
+            LadderAction::Nudge {
+                agent, text, cut, ..
+            } => match source.nudge(task, agent, text) {
+                Ok(detail) => {
+                    remember_coordinator_nudge(&self.repo, cut);
+                    StepReport::ok("nudge", task, detail, None)
+                }
+                Err(reason) => {
+                    tracing::warn!(%reason, "the coordinator could not be nudged");
+                    StepReport::err("nudge", task, reason)
+                }
+            },
+            LadderAction::GiveUp { reason, .. } => {
+                let body = format!("The coordinator can't answer: {reason}");
+                if state
+                    .escalations
+                    .iter()
+                    .any(|card| card.task.is_none() && card.body == body)
+                {
+                    return StepReport::ok("give_up", task, body, None);
+                }
+                let result = self.commit(EventKind::Escalated {
+                    task: None,
+                    body: body.clone(),
+                    default_action: String::from(
+                        "wait for the limit to lift, or move the coordinator to another program",
+                    ),
+                });
+                match result {
+                    Ok(seq) => {
+                        self.notify(Some(seq));
+                        StepReport::ok("give_up", task, body, Some(seq))
+                    }
+                    Err(reason) => StepReport::err("give_up", task, reason),
+                }
+            }
+            LadderAction::Backup { .. } => {
+                StepReport::err("backup", task, "the coordinator is never replaced")
             }
         }
     }
@@ -2090,6 +2662,14 @@ impl Worker {
             .get(task)
             .and_then(|task| task.latest_attempt())
             .ok_or_else(|| format!("task {task:?} has no attempt to continue"))?;
+        // A planned backup with no handover in its facts builds it now, once.
+        let built;
+        let handover = if *handover == fallback::Handover::default() {
+            built = source.handover(state, task);
+            &built
+        } else {
+            handover
+        };
         let brief = fallback::handover_brief(task, from, to, reason, handover);
         let started = source.backup(task, attempt, from, to, &brief);
         let (started, detail) = match started {
@@ -2202,12 +2782,15 @@ impl Worker {
             } => self.mark_landed(state, task, *outcome, head.as_deref(), *number),
             Step::NeedsYou { task, body } => self.needs_you(task, body),
             Step::DepDropped { task, dep, body } => self.dep_dropped_card(step, task, dep, body),
+            Step::ChecksStuck { task, ask, body } => self.checks_stuck_card(step, task, ask, body),
+            Step::ChecksStuckClose { task, ask } => self.checks_stuck_close(step, task, ask),
             Step::SendBack { task, attempt } => self.send_back(state, task, *attempt),
             Step::Escalate {
                 task,
                 body,
+                ask,
                 default_action,
-            } => self.escalate_review(state, task, body, default_action),
+            } => self.escalate_review(state, task, body, ask, default_action),
         };
         match result {
             Ok(report) => {
@@ -2349,11 +2932,13 @@ impl Worker {
         state: &RunState,
         task: &str,
         body: &str,
+        ask: &str,
         default_action: &str,
     ) -> Result<StepReport, String> {
         let step = Step::Escalate {
             task: task.to_string(),
             body: body.to_string(),
+            ask: ask.to_string(),
             default_action: default_action.to_string(),
         };
         let found = state
@@ -2368,11 +2953,20 @@ impl Worker {
         // One card per failure: the marker names the attempt and its failed
         // rounds, and the verdict decision writes the same one, so the two
         // never make two cards.
-        let marker = shprd_core::gate::rounds_spent_prefix(
-            task,
-            attempt,
-            shprd_core::gate::failed_review_rounds(found),
-        );
+        let landing = ask.contains("-landing-");
+        let marker = if landing {
+            shprd_core::gate::landing_spent_prefix(
+                task,
+                attempt,
+                shprd_core::gate::failed_landing_rounds(found),
+            )
+        } else {
+            shprd_core::gate::rounds_spent_prefix(
+                task,
+                attempt,
+                shprd_core::gate::failed_review_rounds(found),
+            )
+        };
         let told = state.escalations.iter().any(|escalation| {
             escalation.task.as_deref() == Some(task) && escalation.body.starts_with(&marker)
         });
@@ -2388,9 +2982,11 @@ impl Worker {
         // The choices are a card the person answers through the API, which is
         // what makes the escalation something a board can act on rather than
         // read. It is raised once, by the id that names the attempt.
-        let ask = shprd_core::gate::rounds_spent_ask(attempt);
-        if !state.asks.contains_key(&(task.to_string(), ask.clone())) {
-            let seq = self.raise_rounds_card(task, &ask, body)?;
+        if !state
+            .asks
+            .contains_key(&(task.to_string(), ask.to_string()))
+        {
+            let seq = self.raise_rounds_card(found, ask, body)?;
             if seq.is_some() {
                 last = seq;
             }
@@ -2421,6 +3017,44 @@ impl Worker {
         Ok(StepReport::done(step, body.to_string(), seq))
     }
 
+    /// Raises the card of a pull request whose checks never settle, once.
+    ///
+    /// Its id names the head and a number, so a second pass finds the ask in the
+    /// log and plans nothing; the answer is read by the land step
+    /// (`land anyway`) and the follow-up (`drop it`).
+    fn checks_stuck_card(
+        &self,
+        step: &Step,
+        task: &str,
+        ask: &str,
+        body: &str,
+    ) -> Result<StepReport, String> {
+        let options: Vec<String> = shprd_core::gate::CHECKS_STUCK_OPTIONS
+            .iter()
+            .map(|choice| (*choice).to_string())
+            .collect();
+        let seq = self.raise_card(task, ask, body, options)?;
+        if let Some(seq) = seq {
+            self.notify(Some(seq));
+        }
+        Ok(StepReport::done(step, body.to_string(), seq))
+    }
+
+    /// Closes a stuck-checks card that says "no checks" now that checks exist.
+    fn checks_stuck_close(&self, step: &Step, task: &str, ask: &str) -> Result<StepReport, String> {
+        let seq = self.commit(EventKind::AskAnswered {
+            task: task.to_string(),
+            ask: ask.to_string(),
+            answer: shprd_core::state::CLOSED_CHECKS_STARTED.to_string(),
+        })?;
+        self.notify(Some(seq));
+        Ok(StepReport::done(
+            step,
+            format!("{task}: closed the card {ask}, its checks started"),
+            Some(seq),
+        ))
+    }
+
     /// Writes the answerable card for a review that spent its rounds.
     ///
     /// Both halves are the ask machinery the CLI uses: the queue file, which is
@@ -2428,12 +3062,8 @@ impl Worker {
     /// what the fold, `/api/asks` and the derived status read. The card never
     /// expires, because the decision is the person's to make when they get to
     /// it, and its id names the failed attempt so one failure has one card.
-    fn raise_rounds_card(&self, task: &str, id: &str, text: &str) -> Result<Option<u64>, String> {
-        let options: Vec<String> = shprd_core::gate::ROUNDS_SPENT_OPTIONS
-            .iter()
-            .map(|choice| (*choice).to_string())
-            .collect();
-        self.raise_card(task, id, text, options)
+    fn raise_rounds_card(&self, task: &Task, id: &str, text: &str) -> Result<Option<u64>, String> {
+        self.raise_card(&task.id, id, text, shprd_core::gate::spent_options(task))
     }
 
     /// Writes an answerable card with `options`: the queue file and the event.
@@ -2546,6 +3176,9 @@ impl Worker {
         if let Some(report) = self.clash_before_review(state, task)? {
             return Ok(report);
         }
+        if let Some(report) = self.carry_decision_over(state, task)? {
+            return Ok(report);
+        }
         let review = self
             .review
             .as_ref()
@@ -2606,7 +3239,8 @@ impl Worker {
         };
         // The finding names the ref the work clashed with, so the redo merges
         // the very tip it has to land on, not a stale local ref.
-        let seq = self.record_conflict(found, &clashing, &err)?;
+        let redone = self.redo_follows(state, found);
+        let seq = self.record_conflict(found, &clashing, &err, redone)?;
         after_write(&self.after_write, &self.repo);
         let step = Step::Review {
             task: task.to_string(),
@@ -2615,6 +3249,71 @@ impl Worker {
             &step,
             conflict_message(task, &err),
             seq,
+        )))
+    }
+
+    /// Carries a person's decision to a redo that only resolved a merge clash,
+    /// so the redo is not reviewed from scratch.
+    ///
+    /// The earlier attempt was taken as it is by the person and then clashed
+    /// with later work; this attempt redid it on top of the latest. When what
+    /// the worker changed beyond merging the base and resolving the conflicts is
+    /// nothing ([`shprd_git::changed::beyond_conflict_resolution`]; a file the worker had to resolve is a change, so it is reviewed), the person's
+    /// decision stands for the redo and the engine records that, citing the
+    /// answer, the accepted head and the redo's head. Any other change goes to a
+    /// review of that change alone (the packet carries only the delta). `None`
+    /// when there is no decision to carry, or git cannot tell.
+    fn carry_decision_over(
+        &self,
+        state: &RunState,
+        task: &str,
+    ) -> Result<Option<StepReport>, String> {
+        let (Some(run), Some(found)) = (state.run.as_ref(), state.tasks.get(task)) else {
+            return Ok(None);
+        };
+        let (Some(decision), Some(attempt)) = (
+            shprd_core::rules::carried_decision(found),
+            found.latest_attempt(),
+        ) else {
+            return Ok(None);
+        };
+        // The tip is the task's own branch ref, never a bare name a tag or a
+        // remote branch could shadow.
+        let Ok(head) =
+            Git::new(&self.repo).rev_parse(&format!("refs/heads/{}^{{commit}}", attempt.branch))
+        else {
+            return Ok(None);
+        };
+        // A redo that made no commit of its own is the accepted work again, and
+        // it clashed again: nothing was done about the clash, so nothing carries.
+        if head == decision.head {
+            return Ok(None);
+        }
+        // The same base the review packet's delta reads.
+        let base = run.review_base(self.local);
+        let delta =
+            shprd_git::changed::beyond_conflict_resolution(&self.repo, base, &decision.head, &head);
+        if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {
+            return Ok(None);
+        }
+        let seq = self.commit(EventKind::ReviewCarriedOver {
+            task: task.to_string(),
+            attempt: attempt.n,
+            decision_seq: decision.seq,
+            accepted_head: decision.head.clone(),
+            head: head.clone(),
+        })?;
+        self.notify(Some(seq));
+        let step = Step::Review {
+            task: task.to_string(),
+        };
+        Ok(Some(StepReport::done(
+            &step,
+            format!(
+                "{task}: redone only to resolve a clash; the person's answer (event {}) on {} carries over to {head}",
+                decision.seq, decision.head
+            ),
+            Some(seq),
         )))
     }
 
@@ -2692,6 +3391,13 @@ impl Worker {
         let layout = Layout::from_settings(&self.home, &self.repo);
         let reviews = layout.reviews_root();
         let path = shprd_core::review::findings_path(&reviews, &run.run_id, task, attempt);
+        // A file written before the review was requested is not its verdict.
+        if shprd_core::review::settled_since(&path, review_requested_at(found)).is_none() {
+            return Err(format!(
+                "{}: no findings written since the review was requested",
+                path.display()
+            ));
+        }
         let bytes =
             std::fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
         let findings = match shprd_core::review::parse_findings(&bytes, &path) {
@@ -2958,8 +3664,22 @@ impl Worker {
         // One land of a task at a time across processes: a hand-run `shprd tick`
         // or `shprd land` waits here, then finds the task landed.
         let layout = Layout::from_settings(&self.home, &self.repo);
-        let _land = integrate::lock_land_in(&layout, &repo_name, task)
-            .map_err(|err| LandFail::at(task, "taking the land lock", err))?;
+        // `try_`: another lander may hold it for as long as a gate takes, and
+        // waiting would freeze the pass; the next pass finds the task landed or
+        // lands it.
+        let _land = match integrate::try_lock_land_in(&layout, &repo_name, task) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Ok(StepReport::err(
+                    "land",
+                    task,
+                    waiting_message(
+                        "another command is landing this task; landing is retried next pass",
+                    ),
+                ));
+            }
+            Err(err) => return Err(LandFail::at(task, "taking the land lock", err)),
+        };
         // What the pass planned from is older than whatever landed while this
         // one waited, so the log is read again under the lock.
         let fresh = ledger::load(&self.repo).ok().map(|(fresh, _)| fresh);
@@ -3001,7 +3721,7 @@ impl Worker {
         let worktree = PathBuf::from(&attempt.worktree);
         let git = Git::new(&worktree);
         // The branch's tip, not the worktree's `HEAD` (see `land::tip_of_branch`).
-        let head = land::tip_of_branch(&worktree, &attempt.branch)
+        let head = land::task_tip(&self.repo, &worktree, &attempt.branch)
             .map_err(|err| LandFail::at(task, "reading the branch tip", err))?;
         // The tip read here is what this landing pushes and merges: it lands
         // only if it is the commit the review saw, under every policy (a task
@@ -3019,6 +3739,7 @@ impl Worker {
                 policy,
                 approved,
                 has_work,
+                self.redo_follows(state, found),
             );
         }
         let base = run.base_branch.clone();
@@ -3038,15 +3759,25 @@ impl Worker {
             task,
             branch: &attempt.branch,
             base: &base,
+            tip: &head,
             title: &title,
             body: &body,
             has_work,
+            checks_accepted: shprd_core::rules::accepted_failed_ci(found)
+                || shprd_core::gate::checks_land_anyway(state, found),
         };
         let landed = match land::land(forge, &git, &landing, policy, approved) {
             Ok(landed) => landed,
             // A branch that clashes with what landed after it is closed out and
             // sent back for a fresh attempt: the planner does the sending.
             Err(err @ LandError::Conflict { .. }) => {
+                // Not a failure: the clash is recorded as the gate the planner
+                // sends the task back on, so this pass has done its job. It is
+                // recorded first: a record the rules refuse must not leave a
+                // pull request closed and nothing changed, or the next pass
+                // opens and closes another one.
+                let redone = self.redo_follows(state, found);
+                let seq = self.record_conflict(found, &base, &err, redone)?;
                 if let LandError::Conflict {
                     pr: Some(number), ..
                 } = &err
@@ -3057,15 +3788,13 @@ impl Worker {
                         self.record_pr_closed(task, *number);
                     }
                 }
-                // Not a failure: the clash is recorded as the gate the planner
-                // sends the task back on, so this pass has done its job.
-                let seq = self.record_conflict(found, &base, &err)?;
                 return Ok(StepReport::done(&step, conflict_message(task, &err), seq));
             }
             // Red CI under `checks`: the task goes back with the failing check's
             // name and log tail, as a failed `ci` gate the planner reads.
             Err(LandError::ChecksFailed { number }) => {
-                let seq = self.record_ci_failure(found, forge, number)?;
+                let redone = self.redo_follows(state, found);
+                let seq = self.record_ci_failure(found, forge, number, redone)?;
                 return Ok(StepReport::done(
                     &step,
                     format!(
@@ -3103,6 +3832,7 @@ impl Worker {
         policy: MergePolicy,
         approved: bool,
         has_work: bool,
+        redone: bool,
     ) -> Result<StepReport, LandFail> {
         let repo_name = self
             .repo
@@ -3119,7 +3849,8 @@ impl Worker {
         // there, and a second merge at the same time can rewind the first.
         // Waiting would hold the pass, so a busy lock ends this attempt and the
         // next pass lands the task.
-        let _run_lock = match integrate::try_lock_run(&self.home, &repo_name, &run.run_id) {
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let _run_lock = match integrate::try_lock_run_in(&layout, &repo_name, &run.run_id) {
             Ok(Some(lock)) => lock,
             Ok(None) => {
                 return Ok(StepReport::failed(
@@ -3131,7 +3862,6 @@ impl Worker {
             }
             Err(err) => return Err(LandFail::at(&task.id, "taking the run lock", err)),
         };
-        let layout = Layout::from_settings(&self.home, &self.repo);
         let worktree = integrate::open_integration_branch(
             &self.repo,
             &layout,
@@ -3163,7 +3893,7 @@ impl Worker {
         let landed = match result {
             Ok(landed) => landed,
             Err(err @ LandError::Conflict { .. }) => {
-                let seq = self.record_conflict(task, &run.integration_branch, &err)?;
+                let seq = self.record_conflict(task, &run.integration_branch, &err, redone)?;
                 return Ok(StepReport::done(
                     step,
                     conflict_message(&task.id, &err),
@@ -3223,6 +3953,25 @@ impl Worker {
         }
     }
 
+    /// Whether the planner will send `task` back after a landing failure
+    /// recorded now: the failure counts against the landing allowance, and a
+    /// spent allowance is a card for a person instead of a redo.
+    fn redo_follows(&self, state: &RunState, task: &Task) -> bool {
+        let (config, _) = self.pass_config();
+        let allowed = shprd_core::gate::allowance(state, task, config.review.rounds);
+        // The failure about to be recorded is one more spent landing round,
+        // unless this attempt already ended on a failed landing.
+        let counted = task.latest_attempt().is_some_and(|attempt| {
+            attempt.gates.iter().any(|gate| {
+                !gate.passed
+                    && (gate.gate == shprd_core::rules::LANDING_CONFLICT_GATE
+                        || gate.gate == shprd_core::rules::CI_FAILED_GATE)
+            })
+        });
+        let spent = shprd_core::gate::failed_landing_rounds(task) + u32::from(!counted);
+        spent < allowed
+    }
+
     /// Records a landing that clashed with the integration branch as a failed
     /// `integrate` gate.
     ///
@@ -3235,27 +3984,31 @@ impl Worker {
         task: &Task,
         base: &str,
         err: &LandError,
+        redone: bool,
     ) -> Result<Option<u64>, String> {
         let LandError::Conflict { files, .. } = err else {
             return Ok(None);
         };
         let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
-        // The failed gate and its card are one decision: written all or none,
-        // so no reader sees the failure without the card that says what to do.
-        let seqs = self.commit_all(vec![
-            EventKind::GateFailed {
-                task: task.id.clone(),
-                attempt,
-                gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
-                findings: vec![land::conflict_finding(base, files)],
-                source: None,
-            },
-            EventKind::Escalated {
+        // The failed gate and its note are one decision: written all or none,
+        // so no reader sees the failure without the note that says what is
+        // next. The note says "being redone" only when the planner will send
+        // the task back; a spent allowance gets the planner's card instead.
+        let mut events = vec![EventKind::GateFailed {
+            task: task.id.clone(),
+            attempt,
+            gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
+            findings: vec![land::conflict_finding(base, files)],
+            source: None,
+        }];
+        if redone {
+            events.push(EventKind::Escalated {
                 task: Some(task.id.clone()),
                 body: conflict_message(&task.id, err),
                 default_action: String::from("redo the task on top of the latest"),
-            },
-        ])?;
+            });
+        }
+        let seqs = self.commit_all(events)?;
         self.notify(seqs.last().copied());
         Ok(seqs.first().copied())
     }
@@ -3271,6 +4024,7 @@ impl Worker {
         task: &Task,
         forge: &dyn Forge,
         number: u64,
+        redone: bool,
     ) -> Result<Option<u64>, String> {
         let names = forge
             .failing_checks(number)
@@ -3294,24 +4048,29 @@ impl Worker {
             .collect();
         let checks = names.join(", ");
         let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
-        let failed = self.commit(EventKind::GateFailed {
+        // The failed gate and the coordinator's note are one decision: written
+        // all or none. The note ("being redone") is only written when the
+        // planner will send the task back; a spent allowance gets a card.
+        let mut events = vec![EventKind::GateFailed {
             task: task.id.clone(),
             attempt,
             gate: shprd_core::rules::CI_FAILED_GATE.to_string(),
             findings,
             source: None,
-        })?;
-        self.notify(Some(failed));
-        // The coordinator is told once: a note in the ledger, not a question.
-        let told = self.commit(EventKind::Escalated {
-            task: Some(task.id.clone()),
-            body: format!(
-                "{} pull request {number}'s CI check failed ({checks}); it is being redone with the failing log in the new attempt's brief",
-                task.id
-            ),
-            default_action: String::from("redo the task with the failing check's log"),
-        })?;
-        self.notify(Some(told));
+        }];
+        if redone {
+            events.push(EventKind::Escalated {
+                task: Some(task.id.clone()),
+                body: format!(
+                    "{} pull request {number}'s CI check failed ({checks}); it is being redone with the failing log in the new attempt's brief",
+                    task.id
+                ),
+                default_action: String::from("redo the task with the failing check's log"),
+            });
+        }
+        let seqs = self.commit_all(events)?;
+        let failed = seqs.first().copied().unwrap_or_default();
+        self.notify(seqs.last().copied());
         // Best effort: the new attempt opens its own pull request.
         let closed = forge.close(
             number,
@@ -3352,6 +4111,23 @@ impl Worker {
             let already =
                 known.is_some_and(|known| known.number == found.number && known.head == found.head);
             if !already {
+                // The pushed task branch is recorded so the janitor can delete
+                // it from `origin` once this pull request merges.
+                let live = matches!(
+                    state
+                        .resources
+                        .get(&(ResourceKind::RemoteBranch, found.head.clone()))
+                        .map(|record| record.status),
+                    Some(shprd_core::state::ResourceStatus::Live)
+                );
+                if !live {
+                    self.commit(EventKind::Resource {
+                        action: ResourceAction::Created,
+                        kind: ResourceKind::RemoteBranch,
+                        name: found.head.clone(),
+                        task: Some(task.to_string()),
+                    })?;
+                }
                 let event = self.commit(EventKind::TaskPrOpened {
                     task: task.to_string(),
                     number: found.number,
@@ -3665,6 +4441,12 @@ pub fn repeated_failure_prefix(task: &str, step: &str, attempt: u32) -> String {
     )
 }
 
+/// What a pass that could not ask the host records and the card says.
+pub const HOST_UNKNOWN: &str = "the host could not be asked: starts, send-backs, clean-up and stall news were skipped; the rest of the pass ran";
+
+/// How a run-wide card about an unreadable host begins.
+pub const HOST_CARD_PREFIX: &str = "the host has not answered for 3 passes in a row: ";
+
 /// How many attempts the task has had, as the fold counts them.
 ///
 /// A repeated-failure card names it, so the card is about the attempt the
@@ -3684,6 +4466,7 @@ fn provider_class(kind: CutKind) -> ProviderClass {
         CutKind::Quota => ProviderClass::Quota,
         CutKind::Auth => ProviderClass::Auth,
         CutKind::Overloaded => ProviderClass::Overloaded,
+        CutKind::ModelNotFound => ProviderClass::ModelNotFound,
         CutKind::Other => ProviderClass::Other,
     }
 }
@@ -3998,16 +4781,19 @@ pub async fn run(
         let held = Arc::clone(&permit);
         let marker = marker.clone();
         // The pass blocks (a fold, an fsync, a push), so it runs off the reactor.
-        let pass = tokio::task::spawn_blocking(move || {
+        let mut pass = tokio::task::spawn_blocking(move || {
             let _held = held.blocking_lock();
             let _marker = PassMarker::set(marker);
             // An answer file with no logged event (a failed commit whose undo
             // failed too) is recorded on every pass, not only at start.
             crate::actions::reconcile_answers(&running.repo);
+            // A self-update a quiet period deferred is started again once the
+            // period is over (NS15).
+            crate::self_update::recheck(&running.repo);
             running.tick()
         });
         tokio::select! {
-            joined = pass => match joined {
+            joined = &mut pass => match joined {
                 Ok(Ok(report)) => {
                     tracing::info!(
                         steps = report.steps.len(),
@@ -4026,7 +4812,11 @@ pub async fn run(
                 // A pass already running is allowed to finish: it may be in the
                 // middle of a landing, and stopping it would leave a pull
                 // request nobody recorded.
+                // The loop waits for it, so the service does not remove its
+                // record and release the state lock under a pass still writing
+                // (NS31).
                 tracing::info!("tick stopping after the pass in flight");
+                let _ = (&mut pass).await;
                 return;
             }
         }
@@ -4038,7 +4828,7 @@ pub async fn run(
 }
 
 /// What a card's status line begins with while a step is refused.
-const WAITING_PREFIX: &str = "Waiting: ";
+pub(crate) const WAITING_PREFIX: &str = "Waiting: ";
 
 /// The status line for a step that failed with `reason`.
 fn waiting_message(reason: &str) -> String {
@@ -4076,7 +4866,7 @@ pub(crate) struct Tips {
 /// board judge an approval and a review by. A tip git cannot read counts as
 /// moved: it may be a commit made after the review, so the land waits until it
 /// reads and matches.
-pub(crate) fn read_tips(state: &RunState) -> Tips {
+pub(crate) fn read_tips(repo: &Path, state: &RunState) -> Tips {
     let mut read = Tips {
         tips: BTreeMap::new(),
         moved: BTreeSet::new(),
@@ -4089,7 +4879,7 @@ pub(crate) fn read_tips(state: &RunState) -> Tips {
         let Some(attempt) = task.latest_attempt() else {
             continue;
         };
-        match Git::new(PathBuf::from(&attempt.worktree)).head_sha() {
+        match land::task_tip(repo, Path::new(&attempt.worktree), &attempt.branch) {
             Ok(tip) => {
                 if shprd_core::rules::moved_after_review(task, &tip) {
                     read.moved.insert(task.id.clone());
@@ -4103,6 +4893,56 @@ pub(crate) fn read_tips(state: &RunState) -> Tips {
         }
     }
     read
+}
+
+/// The forge's word on each task `wants` asks about and that has a branch,
+/// each timed at the commit a landing would push (`tips`).
+fn collect_pr_facts(
+    facts: &dyn FactsSource,
+    state: &RunState,
+    wants: impl Fn(TaskStatus) -> bool,
+    tips: &BTreeMap<String, String>,
+) -> BTreeMap<String, PrFacts> {
+    let mut prs = BTreeMap::new();
+    for (id, task) in &state.tasks {
+        if task.latest_attempt().is_none() || !wants(task.status) {
+            continue;
+        }
+        if let Some(found) = facts.pr_at(task, state, tips.get(id).map(String::as_str)) {
+            prs.insert(id.clone(), found);
+        }
+    }
+    prs
+}
+
+/// Whether the forge is asked about a task in `status` this pass.
+///
+/// A landed or dropped task has no pull request question left: the planner
+/// reads facts only for the rest (NC6), and asking the forge about each
+/// finished task cost a `gh pr list` every pass for ever.
+fn wants_forge_facts(status: TaskStatus) -> bool {
+    !matches!(status, TaskStatus::Integrated | TaskStatus::Dropped)
+}
+
+#[cfg(test)]
+mod forge_skip_tests {
+    use super::wants_forge_facts;
+    use shprd_core::state::TaskStatus;
+
+    #[test]
+    fn finished_tasks_are_not_asked_about_on_the_forge() {
+        for (status, asked) in [
+            (TaskStatus::Queued, true),
+            (TaskStatus::Working, true),
+            (TaskStatus::Reported, true),
+            (TaskStatus::Passed, true),
+            (TaskStatus::Failed, true),
+            (TaskStatus::Integrated, false),
+            (TaskStatus::Dropped, false),
+        ] {
+            assert_eq!(wants_forge_facts(status), asked, "{status:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4182,14 +5022,14 @@ mod diverged_tests {
         assert!(
             matches!(&first[..], [EventKind::Escalated { task: None, body, .. }] if body == BODY)
         );
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         assert!(diverged_events("main", &kept(), &state).is_empty());
     }
 
     #[test]
     fn a_dismissal_sticks_for_the_same_commits_and_a_new_set_is_a_new_card() {
         let mut state = RunState::default();
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         state.dismissed_needs.insert(5);
         assert!(diverged_events("main", &kept(), &state).is_empty());
         let other = Realign::Kept(vec!["def5678 other".to_string()]);
@@ -4199,7 +5039,7 @@ mod diverged_tests {
     #[test]
     fn the_engine_retires_the_card_once_the_cause_is_gone() {
         let mut state = RunState::default();
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         for gone in [Realign::Moved, Realign::Aligned] {
             let events = diverged_events("main", &gone, &state);
             assert!(matches!(
@@ -4217,7 +5057,7 @@ mod diverged_tests {
     #[test]
     fn a_card_the_engine_retired_is_raised_again_when_the_cause_returns() {
         let mut state = RunState::default();
-        state.escalations.push(card(5));
+        std::sync::Arc::make_mut(&mut state.escalations).push(card(5));
         state.dismissed_needs.insert(5);
         state.retired_needs.insert(5);
         assert_eq!(diverged_events("main", &kept(), &state).len(), 1);
@@ -4230,6 +5070,14 @@ type BadSeen = std::sync::Mutex<BTreeMap<PathBuf, (std::time::SystemTime, std::t
 fn bad_seen() -> &'static BadSeen {
     static SEEN: std::sync::OnceLock<BadSeen> = std::sync::OnceLock::new();
     SEEN.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// When the task's latest review was requested (milliseconds since the epoch);
+/// a findings file counts only when written at or after it.
+fn review_requested_at(task: &Task) -> u64 {
+    task.latest_attempt()
+        .and_then(|attempt| attempt.reviews.last())
+        .map_or(0, |request| request.at_ms)
 }
 
 /// How long this service has seen `path` unreadable at its current mtime.
@@ -4263,6 +5111,30 @@ pub fn backdate_bad_findings(path: &Path, by: std::time::Duration) {
 }
 
 #[cfg(test)]
+mod coordinator_nudge_tests {
+    use super::*;
+
+    #[test]
+    fn the_nudge_memory_keeps_one_cut_per_repository() {
+        let repo = Path::new("/private/tmp/shprd-nudge-prune-test-repo");
+        for n in 0..50 {
+            remember_coordinator_nudge(repo, &format!("cut-{n}"));
+        }
+        assert!(coordinator_nudged(repo, "cut-49"));
+        assert!(!coordinator_nudged(repo, "cut-0"), "an older cut is pruned");
+        let held = coordinator_nudges()
+            .lock()
+            .map(|set| {
+                set.iter()
+                    .filter(|entry| entry.starts_with("/private/tmp/shprd-nudge-prune-test-repo|"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(held, 1);
+    }
+}
+
+#[cfg(test)]
 mod pass_marker_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -4290,5 +5162,227 @@ mod pass_marker_tests {
         });
         assert!(panicked.is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_program_the_host_cannot_report_stays_working() {
+        assert_eq!(
+            overlay_activity(Some(&None), None, None, 0),
+            Some(Activity::Working),
+            "an unreported program is at work, not waiting for a reply"
+        );
+        assert_eq!(
+            overlay_activity(Some(&Some(Activity::Blocked)), None, None, 0),
+            Some(Activity::Blocked)
+        );
+        assert_eq!(
+            overlay_activity(None, Some(5), None, 0),
+            Some(Activity::Idle)
+        );
+        assert_eq!(
+            overlay_activity(None, None, None, 0),
+            Some(Activity::Working)
+        );
+    }
+
+    #[test]
+    fn an_unreported_worker_whose_record_is_still_reads_idle() {
+        let quiet = shprd_views::news::QUIET_MS;
+        let now = 10 * quiet;
+        assert_eq!(
+            overlay_activity(Some(&None), None, Some(now - quiet), now),
+            Some(Activity::Idle),
+            "a record still for the quiet time is a wedged or finished worker"
+        );
+        assert_eq!(
+            overlay_activity(Some(&None), None, Some(now - 1_000), now),
+            Some(Activity::Working),
+            "a record written a second ago is a worker at work"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ask_shrink_tests {
+    use std::collections::BTreeSet;
+
+    use super::ask_set_shrank;
+
+    fn set(ids: &[&str]) -> BTreeSet<(String, String)> {
+        ids.iter()
+            .map(|id| ("T1".to_string(), (*id).to_string()))
+            .collect()
+    }
+
+    /// NS17: an ask that left the open set is a change; a new one is not.
+    #[test]
+    fn a_shrinking_open_set_is_a_change() {
+        assert!(ask_set_shrank(&set(&["a", "b"]), &set(&["a"])));
+        assert!(!ask_set_shrank(&set(&["a"]), &set(&["a", "b"])));
+        assert!(!ask_set_shrank(&set(&["a"]), &set(&["a"])));
+    }
+}
+
+#[cfg(test)]
+mod forge_calls_tests {
+    use super::*;
+    use shprd_core::event::{Actor, Event};
+    use shprd_git::forge::{Forge, ForgeError, Pr, PrStatus};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A forge that answers "nothing open, nothing merged" and counts every call,
+    /// as a fake `gh` that records its argv would.
+    #[derive(Default)]
+    struct Recording(AtomicU64);
+
+    impl Forge for Recording {
+        fn find_open(&self, _head: &str) -> Result<Option<Pr>, ForgeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn create(&self, _: &str, _: &str, _: &str, _: &Path) -> Result<Pr, ForgeError> {
+            unreachable!("not used")
+        }
+        fn edit_body(&self, _: u64, _: &Path) -> Result<(), ForgeError> {
+            unreachable!("not used")
+        }
+        fn status(&self, _: u64) -> Result<PrStatus, ForgeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            unreachable!("no task here has a known pull request")
+        }
+        fn merge(&self, _: u64, _: &str) -> Result<(), ForgeError> {
+            unreachable!("not used")
+        }
+    }
+
+    /// A state with `open` working tasks and `finished` landed ones, each with
+    /// one attempt and so a branch.
+    fn state(open: u32, finished: u32) -> Result<RunState, shprd_core::rules::RuleError> {
+        let mut events = vec![Event {
+            seq: 1,
+            at_ms: 1,
+            actor: Actor::Engine,
+            kind: EventKind::RunStarted {
+                run_id: "run-1".to_string(),
+                repo: "/tmp/repo".to_string(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+        }];
+        for n in 0..open + finished {
+            let task = format!("T{n}");
+            for kind in [
+                EventKind::TaskAdded {
+                    task: task.clone(),
+                    title: task.clone(),
+                    scope: Vec::new(),
+                    acceptance: vec!["it runs".to_string()],
+                    tags: Vec::new(),
+                    skills: Vec::new(),
+                    deps: Vec::new(),
+                },
+                EventKind::Spawned {
+                    task: task.clone(),
+                    attempt: 1,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: format!("/w/{task}"),
+                    branch: format!("b/{task}"),
+                },
+            ] {
+                let seq = events.len() as u64 + 1;
+                events.push(Event {
+                    seq,
+                    at_ms: seq,
+                    actor: Actor::Engine,
+                    kind,
+                });
+            }
+        }
+        let mut state = RunState::fold(&events)?;
+        for n in open..open + finished {
+            if let Some(task) = state.tasks.get_mut(&format!("T{n}")) {
+                std::sync::Arc::make_mut(task).status = TaskStatus::Integrated;
+            }
+        }
+        Ok(state)
+    }
+
+    /// NC6, measured with a recording forge: 5 open and 40 landed tasks, one
+    /// idle pass, before (every task asked) and after (finished ones skipped).
+    /// At the tick's 15 s default that is 240 passes an hour.
+    #[test]
+    fn an_idle_pass_costs_forge_calls_only_for_open_tasks() {
+        let state = state(5, 40).unwrap_or_else(|err| panic!("{err}"));
+        let count = |wants: fn(TaskStatus) -> bool| {
+            let forge = Arc::new(Recording::default());
+            let facts = LiveFacts::new(forge.clone(), Arc::new(|_| BTreeSet::new()));
+            let _ = collect_pr_facts(&facts, &state, wants, &BTreeMap::new());
+            forge.0.load(Ordering::SeqCst)
+        };
+        let before = count(|_| true);
+        let after = count(wants_forge_facts);
+        eprintln!(
+            "forge calls per idle pass: before {before}, after {after}; per idle hour at 15 s: \
+             before {}, after {}",
+            before * 240,
+            after * 240
+        );
+        assert_eq!(before, 45);
+        assert_eq!(after, 5);
+    }
+
+    #[test]
+    fn the_checks_wait_clock_round_trips_through_its_file() {
+        let mut seen = BTreeMap::new();
+        seen.insert("A".to_string(), ("abc123".to_string(), 1_234_u64, 2_usize));
+        seen.insert("B".to_string(), ("def456".to_string(), 99, 0));
+        assert_eq!(parse_clock(&render_clock(&seen)), Some(seen));
+        assert_eq!(parse_clock("garbage"), None);
+    }
+
+    /// A restart keeps the wait: a second `LiveFacts` on the same file reads the
+    /// time the first one stamped, where one with no file starts the wait again.
+    #[test]
+    fn the_checks_wait_clock_survives_a_restart() {
+        let state = state(1, 0).unwrap_or_else(|err| panic!("{err}"));
+        let task = state.tasks.get("T0").unwrap_or_else(|| panic!("no T0"));
+        let dir = std::env::temp_dir().join(format!("shprd-169-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
+        let file = dir.join("checks-clock");
+        let status = || shprd_git::forge::PrStatus {
+            approved: false,
+            checks_passed: None,
+            merged: false,
+            head_sha: "abc123".to_string(),
+            checks_detail: Default::default(),
+        };
+        let facts = |file: Option<&std::path::Path>| {
+            let live = LiveFacts::new(
+                Arc::new(Recording::default()),
+                Arc::new(|_| BTreeSet::new()),
+            );
+            match file {
+                Some(path) => live.with_clock_file(path.to_path_buf()),
+                None => live,
+            }
+        };
+        let first = facts(Some(&file));
+        let stamped = first
+            .pr_facts(task, &state, status(), 7, None)
+            .checks_since_ms;
+        assert!(stamped.is_some());
+        drop(first);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let restarted = facts(Some(&file));
+        let carried = restarted
+            .pr_facts(task, &state, status(), 7, None)
+            .checks_since_ms;
+        let forgetful = facts(None)
+            .pr_facts(task, &state, status(), 7, None)
+            .checks_since_ms;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(carried, stamped, "the wait carried over the restart");
+        assert!(forgetful > stamped, "with no file the wait starts again");
     }
 }

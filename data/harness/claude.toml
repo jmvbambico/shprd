@@ -217,3 +217,18 @@ pattern = "Is this a project you created or one you trust"
 # "Yes"), so shprd moves the highlight to the line naming this choice, then presses
 # Enter. Without it a worker sat on the dialog until someone opened its terminal.
 answer = "Yes, I trust this folder"
+
+[[blocking_prompts]]
+name = "autocompact"
+pattern = "Esc to close"
+# Both lines of the dialog, within its last 12 lines: the footer alone is a generic
+# phrase a transcript can quote, and the heading is gone once the dialog closes, so
+# answering stops with it.
+also = ["Autocompact now defaults to"]
+lines = 12
+# Claude Code's start-up "Autocompact now defaults to ..." dialog (Apply / Keep 1M,
+# footer "Enter to confirm · Esc to close"); the real screen is the fixture
+# crates/shprd/tests/fixtures/claude-autocompact.txt. Matched on the footer, not
+# the token counts, and answered by Esc, which closes it without taking a choice. Without it the kickoff
+# and Enter were typed onto the dialog and the worker sat there (NA3).
+answer = "key:Esc"

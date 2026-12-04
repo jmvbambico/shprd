@@ -34,6 +34,18 @@ export async function readTextFile(path) {
   return entry ?? MISSING;
 }
 
+/** What `writeTextFile` was given, in order: `{ path, text, expected }`. */
+export const WRITTEN = [];
+
+/** Stands in for `writeTextFile`: compare-and-swap against [`FILES`], as Herdr does. */
+export async function writeTextFile(path, text, expected) {
+  const now = FILES.get(path) ?? null;
+  if (now !== expected) throw new Error("settings.json changed since it was read");
+  WRITTEN.push({ path, text, expected });
+  FILES.set(path, text);
+  return null;
+}
+
 /** Sets the home the next `home()` call answers. */
 export function setHome(dir) {
   HOME = dir;
@@ -48,6 +60,7 @@ export function putFile(path, text) {
 export function reset() {
   HOME = "/tmp/shprd-test-home";
   FILES.clear();
+  WRITTEN.length = 0;
   READS.length = 0;
   MISSING = null;
   WATCH = async () => [];
@@ -57,11 +70,13 @@ export function reset() {
   SPACES = [];
   RUNS.length = 0;
   KNOWN = [];
+  AGENTS = [];
   OVERLAYS.length = 0;
   CLOSED.length = 0;
   SHARED.clear();
   PROPS = {};
   LAYOUT = null;
+  LAYOUT_OPTIONS = {};
   OVERLAYS.length = 0;
   CLOSED.length = 0;
 }
@@ -162,6 +177,18 @@ export function setLayout(next) {
 
 export function layout() {
   return LAYOUT;
+}
+
+/** The layout's Look options, as `layoutOptions()` answers; a test sets it. */
+export let LAYOUT_OPTIONS = {};
+
+/** Sets what `layoutOptions()` answers. */
+export function setLayoutOptions(next) {
+  LAYOUT_OPTIONS = next;
+}
+
+export function layoutOptions() {
+  return LAYOUT_OPTIONS;
 }
 
 /** Every overlay a mod opened, in order: what `openOverlay` was given. */
@@ -272,7 +299,25 @@ export function keys() {
   return [];
 }
 
+/** Herdr's own settings, as `settings()` answers: a test has none. */
+export function settings() {
+  return {};
+}
+
 /** `window()`: the window's facts; the platform is not macOS here. */
+export let WINDOW_VISIBLE = true;
+export function setWindowVisible(next) {
+  WINDOW_VISIBLE = next;
+}
 export function window() {
-  return { platform: "linux", fullscreen: false };
+  return { platform: "linux", fullscreen: false, visible: WINDOW_VISIBLE };
+}
+
+/** What `agents()` answers (Herdr's live agent state); a test sets it. */
+export let AGENTS = [];
+export function setAgents(next) {
+  AGENTS = next;
+}
+export function agents() {
+  return AGENTS;
 }

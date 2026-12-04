@@ -17,24 +17,33 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { openOverlay, panes, run, setShared, shared, spaces } from "herdr";
+import { layoutOptions, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
 import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
 /**
- * A card: the panel's rounded, bordered background. Every panel in the layout is
- * one, and a pane frame uses the same 10/1 treatment so a panel and a pane read
- * as siblings (Shepherdr's rule).
+ * True when the layout's Pane gaps option is off (the default look): the panel
+ * sits flush in the sheet, so it draws no frame of its own. Read live, so
+ * switching the option redraws.
  */
+export function flushPanel() {
+  const gaps = layoutOptions()?.pane_gaps;
+  return gaps === undefined || gaps === null || gaps === "off";
+}
+
+/**
+ * Styles a panel's outer surface: with pane gaps on, its own rounded, bordered
+ * card (the same 10/1 treatment as a pane, so they read as siblings); with gaps
+ * off, flush: background only, the sheet's one divider is the only line.
+ */
+export function panelSurface(t, el) {
+  const flat = el.size_full().bg(t.background);
+  return flushPanel() ? flat : flat.border_1().border_color(t.border).rounded(RADIUS.panel).overflow_hidden();
+}
+
+/** A card: the panel's surface (see `panelSurface`) around its children. */
 export function card(t, children) {
-  return v_flex()
-    .size_full()
-    .bg(t.background)
-    .border_1()
-    .border_color(t.border)
-    .rounded(RADIUS.panel)
-    .overflow_hidden()
-    .children(children);
+  return panelSurface(t, v_flex()).children(children);
 }
 
 /** A panel's 42 px header row: its title, then whatever sits at the right. */
@@ -383,6 +392,9 @@ export function toggleSwitch(t, id, on, onToggle) {
  */
 export const SETTINGS_WINDOW = "shprd.settings.window";
 
+/** A request to the open Settings window to show a page (`{ page, focus, at }`). */
+export const SETTINGS_GOTO = "shprd.settings.goto";
+
 /**
  * How long a window's word that it is open is believed, in ms.
  *
@@ -448,7 +460,12 @@ export function settingsWindowClosed(id) {
  */
 export function openSettings(p = {}) {
   const open = settingsWindow();
-  if (open !== null) return open.id;
+  if (open !== null) {
+    // The open window is not opened again: it is asked to move to the page and
+    // the box the caller wants (it reads this on its next beat) (ND7).
+    if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
+    return open.id;
+  }
   const id = openOverlay({
     mod: "shprd-settings",
     kind: "dialog",
@@ -513,6 +530,23 @@ export function taskTabOf(taskId) {
   if (named) return named.id;
   const remembered = (shared(TASK_TABS_KEY) ?? {})[taskId];
   return remembered && tabs.some((tab) => tab?.id === remembered) ? remembered : null;
+}
+
+/**
+ * Shows the coordinator's chat tab of the SHOWN space, where a run-wide card is drawn, and asks
+ * the chat to scroll to the card (`shprd.chat.focus`, with the row's `key`). Another space's
+ * coordinator tab is never taken. Returns the tab id, or null when the shown space has no
+ * coordinator tab open (nothing is made here).
+ */
+export function openCoordinatorChat(key = null) {
+  const space = (spaces() ?? []).find((entry) => entry?.active);
+  const tab = (space?.tabs ?? []).find(isCoordinatorTab);
+  if (!tab) return null;
+  // A stack shows one child at a time: the Tasks list is selected first (the `openThread` pattern).
+  run("layout.select", { stack: "panel-body", child: "tasks" });
+  setShared(FOCUS_KEY, { space: "coordinator", key, at: Date.now() });
+  run("tab.select", { id: tab.id });
+  return tab.id;
 }
 
 /**
@@ -746,6 +780,44 @@ export function openAddTask() {
   run("layout.select", { stack: "panel-body", child: "tasks" });
   run("layout.select", { stack: "tasks", child: "tasks-list" });
   run("layout.show", { id: "panel" });
+}
+
+/**
+ * The shared key the palette's "Accept task…" and "Open task…" write before they open
+ * Jump (`{mode: "accept" | "open", at}`): a palette entry can open a mod but cannot hand
+ * it props, so the mode travels in shared state and Jump takes it once, as it opens.
+ */
+export const PICK_KEY = "shprd.jump.mode";
+
+/**
+ * A palette entry heard by the always-shown tab bar (`shprd-tabs`): New task is the form
+ * Ctrl+Shift+N opens; Accept and Open open Jump's popup in that pick mode. Returns whether
+ * the command was one of the three.
+ */
+export function paletteCommand(command) {
+  if (command === "palette-new") {
+    openAddTask();
+    return true;
+  }
+  if (command === "palette-accept" || command === "palette-open") {
+    setShared(PICK_KEY, { mode: command.slice("palette-".length), at: Date.now() });
+    run("mod.open", { name: "shprd-jump" });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * What a palette pick does once a task row is chosen (the popup has closed): Accept opens
+ * the Accept dialog exactly as the Tasks pane's Accept does (`openAccept` with the
+ * `task.accept` press, so the user-key rules are the dialog's own, never skipped); Open
+ * opens the task's tab. `pick` is `pickTarget(...)`, `task` the board's task, `herdr` the
+ * task's Herdr space (or null).
+ */
+export function runPick(pick, task, herdr = null) {
+  if (!pick) return null;
+  if (pick.accept) return openAccept({ task: pick.accept, title: pick.title, snapshot: task ?? undefined, press: "task.accept" });
+  return openTaskChat({ task: pick.task, herdr });
 }
 
 /** The New space dialog: a folder, Browse… and Create (`shprd-newspace`). */

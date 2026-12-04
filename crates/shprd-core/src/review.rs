@@ -141,8 +141,14 @@ pub fn ended_options(repeat: bool) -> Vec<String> {
     }
 }
 
-/// The verdict JSON in a reviewer's last message: the last fenced block that
-/// reads as findings, else the whole text when it reads as findings.
+/// The verdict JSON in a reviewer's last message: the last fenced block when it
+/// reads as findings, else the whole text when it reads as findings, else a raw
+/// JSON value that reads as findings. In every case the verdict must END the
+/// message: only whitespace may follow it.
+///
+/// A verdict followed by more words is an interim message ("Findings so far:
+/// ... now checking the diff") or a block quoted from the diff after the real
+/// findings, and neither is the reviewer's final word.
 ///
 /// A pi reviewer in read-only mode has no tool that writes `findings.json`, so
 /// it says its verdict in its last message instead; the engine takes it from
@@ -153,13 +159,14 @@ pub fn extract_verdict_json(text: &str) -> Option<String> {
         (!candidate.is_empty() && parse_findings(candidate.as_bytes(), Path::new("")).is_ok())
             .then(|| candidate.to_owned())
     };
-    let mut blocks = Vec::new();
+    // The last fenced block, and whether anything but whitespace follows it.
+    let mut last: Option<(String, bool)> = None;
     let mut open: Option<String> = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
         match open.as_mut() {
             Some(block) if trimmed.starts_with("```") => {
-                blocks.push(std::mem::take(block));
+                last = Some((std::mem::take(block), false));
                 open = None;
             }
             Some(block) => {
@@ -167,26 +174,69 @@ pub fn extract_verdict_json(text: &str) -> Option<String> {
                 block.push('\n');
             }
             None if trimmed.starts_with("```") => open = Some(String::new()),
+            None => {
+                if let Some((_, trailing)) = last.as_mut()
+                    && !trimmed.is_empty()
+                {
+                    *trailing = true;
+                }
+            }
+        }
+    }
+    // A block the message never closed (cut off by a limit) is the last one,
+    // and it ends the message.
+    if let Some(block) = open {
+        last = Some((block, false));
+    }
+    if let Some((block, false)) = &last
+        && let Some(json) = readable(block)
+    {
+        return Some(json);
+    }
+    readable(text).or_else(|| last_raw_json(text, readable))
+}
+
+/// [`extract_verdict_json`], for a reviewer the host says has stopped and whose
+/// record has settled: a last fenced block that reads as NON-EMPTY findings is
+/// the verdict even when words follow it ("Let me know if you want more").
+///
+/// Nothing more is coming, so the trailing words are a sign-off, not more work.
+/// The strict rule still holds for an empty verdict (`[]` followed by "now
+/// checking" is a cut-off pass) and wherever the reviewer may still be working.
+pub fn extract_settled_verdict_json(text: &str) -> Option<String> {
+    if let Some(json) = extract_verdict_json(text) {
+        return Some(json);
+    }
+    let mut last: Option<String> = None;
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        match open.as_mut() {
+            Some(block) if fence => {
+                let block = std::mem::take(block);
+                let candidate = block.trim();
+                if parse_findings(candidate.as_bytes(), Path::new(""))
+                    .is_ok_and(|found| !found.is_empty())
+                {
+                    last = Some(candidate.to_owned());
+                }
+                open = None;
+            }
+            Some(block) => {
+                block.push_str(line);
+                block.push('\n');
+            }
+            None if fence => open = Some(String::new()),
             None => {}
         }
     }
-    // A block the message never closed (cut off by a limit) is tried too.
-    if let Some(block) = open {
-        blocks.push(block);
-    }
-    blocks
-        .iter()
-        .rev()
-        .find_map(|block| readable(block))
-        .or_else(|| readable(text))
-        .or_else(|| last_raw_json(text, readable))
+    last
 }
 
-/// The last top-level JSON value in unfenced text that reads as findings: an
-/// object or a non-empty array, tried from each `[` or `{`. A bare `[]` in
-/// prose is not a verdict.
+/// The last top-level JSON value in unfenced text that reads as findings and
+/// ends the text: an object or a non-empty array, tried from each `[` or `{`. A
+/// bare `[]` in prose is not a verdict.
 fn last_raw_json(text: &str, readable: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let mut found = None;
     let mut from = 0;
     while let Some(rel) = text[from..].find(['[', '{']) {
         let start = from + rel;
@@ -196,16 +246,15 @@ fn last_raw_json(text: &str, readable: impl Fn(&str) -> Option<String>) -> Optio
             let end = start + stream.byte_offset();
             let candidate = &text[start..end];
             if candidate != "[]"
+                && text[end..].trim().is_empty()
                 && let Some(json) = readable(candidate)
             {
-                found = Some(json);
-                from = end;
-                continue;
+                return Some(json);
             }
         }
         from = start + 1;
     }
-    found
+    None
 }
 
 /// Whether the text ends inside a fenced block that was never closed, which
@@ -305,7 +354,7 @@ pub struct StuckReview {
 /// again`) starts the clock over.
 pub fn stuck_reviews(
     state: &RunState,
-    events: &[Event],
+    events: &[impl std::borrow::Borrow<Event>],
     now_ms: u64,
     after_ms: u64,
 ) -> Vec<StuckReview> {
@@ -396,6 +445,19 @@ pub fn settled_mtime(path: &Path) -> Option<SystemTime> {
         .duration_since(modified)
         .unwrap_or(FINDINGS_SETTLE);
     (age >= FINDINGS_SETTLE).then_some(modified)
+}
+
+/// [`settled_mtime`] for a findings file that also counts only when it was
+/// written at or after `requested_at_ms`, the time the review was requested.
+///
+/// A file older than the request was left by an earlier review or planted by
+/// the worker whose work is under review; it is never this review's verdict.
+pub fn settled_since(path: &Path, requested_at_ms: u64) -> Option<SystemTime> {
+    let modified = settled_mtime(path)?;
+    let at = modified
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .ok()?;
+    (at.as_millis() >= u128::from(requested_at_ms)).then_some(modified)
 }
 
 /// Reads the JSON array of findings a reviewer wrote.
@@ -771,9 +833,9 @@ mod tests {
 
     use super::{
         CUT_OFF_PHRASE, ENDED_PHRASE, FINDINGS_SETTLE, REVIEW_AGAIN_CHOICE, RemarkAnswer,
-        RemarkRef, STUCK_DROP_CHOICE, ended_body, ended_options, extract_verdict_json,
-        findings_path, packet_dir, parse_remark_ask, parse_report, read_findings, remark_ask,
-        remark_title, report_schema, settled_mtime, verdict_cut_off,
+        RemarkRef, STUCK_DROP_CHOICE, ended_body, ended_options, extract_settled_verdict_json,
+        extract_verdict_json, findings_path, packet_dir, parse_remark_ask, parse_report,
+        read_findings, remark_ask, remark_title, report_schema, settled_mtime, verdict_cut_off,
     };
 
     #[test]
@@ -955,25 +1017,70 @@ mod tests {
     }
 
     #[test]
-    fn the_verdict_is_the_last_readable_fenced_block_of_a_message() {
+    fn findings_count_only_when_written_at_or_after_the_request() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = file_at(dir.path(), "f.json", "[]", FINDINGS_SETTLE);
+        let written = settled_mtime(&path).expect("settled");
+        let ms = u64::try_from(
+            written
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_millis(),
+        )
+        .expect("fits");
+        assert!(
+            super::settled_since(&path, ms).is_some(),
+            "written at the request"
+        );
+        assert!(
+            super::settled_since(&path, ms + 1_000).is_none(),
+            "written before the request"
+        );
+    }
+
+    #[test]
+    fn the_verdict_is_the_last_fenced_block_when_it_ends_the_message() {
         let text = "Done.\n```json\n[{\"severity\":\"minor\",\"title\":\"old\",\"detail\":\"x\"}]\n```\n\
                     Final:\n```json\n[{\"severity\":\"major\",\"title\":\"new\",\"detail\":\"y\"}]\n```\n";
         let json = extract_verdict_json(text).expect("a verdict");
         assert!(json.contains("\"new\""), "{json}");
-        // A trailing block that is not findings does not hide the earlier one.
-        let text = format!("{text}\n```sh\ncargo test\n```\n");
-        assert!(
-            extract_verdict_json(&text)
-                .expect("a verdict")
-                .contains("new")
-        );
         // An empty array is a real verdict: nothing found.
         assert_eq!(
-            extract_verdict_json("```json\n[]\n```").as_deref(),
+            extract_verdict_json("```json\n[]\n```\n\n").as_deref(),
             Some("[]")
         );
         assert_eq!(extract_verdict_json("[]").as_deref(), Some("[]"));
         assert!(extract_verdict_json("I read the diff and it looks fine").is_none());
+    }
+
+    /// NC18, NS26, NA7: a verdict that does not end the message is not one.
+    #[test]
+    fn a_verdict_followed_by_more_words_is_not_the_final_word() {
+        // An interim fenced `[]` then more work: cut off, not a pass.
+        let interim = "Findings so far:\n```json\n[]\n```\nNow checking the diff.";
+        assert!(extract_verdict_json(interim).is_none());
+        // A block quoted after the real findings does not replace them.
+        let quoted = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"detail\":\"d\"}]\n```\n\
+                      The expected shape is:\n```json\n{\"findings\": []}\n```\nThat is all.";
+        assert!(extract_verdict_json(quoted).is_none());
+        // A raw object quoted mid-message is not a verdict either.
+        let raw = "Reply with {\"findings\": [{\"severity\":\"major\",\"title\":\"t\",\"detail\":\"d\"}]} when done.";
+        assert!(extract_verdict_json(raw).is_none());
+        // The same raw object ending the message is.
+        let ends = "My verdict: [{\"severity\":\"major\",\"title\":\"t\",\"detail\":\"d\"}]\n";
+        assert!(extract_verdict_json(ends).is_some());
+    }
+
+    /// MA6: an idle, settled reviewer's non-empty verdict followed by a line of prose.
+    #[test]
+    fn a_non_empty_verdict_followed_by_prose_is_a_verdict_once_settled() {
+        let text = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"detail\":\"d\"}]\n```\nLet me know if you want more.";
+        assert!(extract_verdict_json(text).is_none(), "strict rule stays");
+        let json = extract_settled_verdict_json(text).expect("a settled verdict");
+        assert!(json.contains("\"t\""), "{json}");
+        // An empty verdict followed by words is still no verdict.
+        let interim = "Findings so far:\n```json\n[]\n```\nNow checking the diff.";
+        assert!(extract_settled_verdict_json(interim).is_none());
     }
 
     #[test]

@@ -46,12 +46,38 @@ pub struct Touch {
     pub seq: u64,
     /// When it was written, ms since the Unix epoch.
     pub at_ms: u64,
+    /// When the last write that was **not** a growing transcript happened. A
+    /// transcript poke moves `at_ms` and `chat` but keeps this, so a mod that reads
+    /// the settings or the board "when something moved" can ignore it (ND20). A file
+    /// from an older service has none: `at_ms` stands in for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<u64>,
+    /// How many times an agent's transcript grew since the service started; only a
+    /// chat reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<u64>,
 }
 
 impl Touch {
     /// A touch of `seq` at `now_ms`.
     pub fn new(seq: u64, now_ms: u64) -> Self {
-        Self { seq, at_ms: now_ms }
+        Self {
+            seq,
+            at_ms: now_ms,
+            stamp: Some(now_ms),
+            chat: None,
+        }
+    }
+
+    /// A touch of `seq` at `now_ms` that keeps the earlier `stamp` and carries the
+    /// transcript counter `chat`: the write for a transcript that grew.
+    pub fn transcript(seq: u64, now_ms: u64, stamp: u64, chat: u64) -> Self {
+        Self {
+            seq,
+            at_ms: now_ms,
+            stamp: Some(stamp),
+            chat: Some(chat),
+        }
     }
 
     /// The touch as it is written to the file.
@@ -82,7 +108,19 @@ pub fn touch(state_dir: &Path, seq: u64) -> io::Result<Touch> {
 
 /// [`touch`] at a stated time, for a caller that has a clock of its own (a test).
 pub fn touch_at(state_dir: &Path, seq: u64, now_ms: u64) -> io::Result<Touch> {
-    let record = Touch::new(seq, now_ms);
+    write(state_dir, Touch::new(seq, now_ms))
+}
+
+/// Writes the change file for a transcript that grew (see [`Touch::transcript`]).
+///
+/// The `stamp` is the one the caller holds (the last non-transcript write), so a
+/// transcript poke never moves it, even when the file cannot be read back.
+pub fn touch_transcript(state_dir: &Path, seq: u64, stamp: u64, chat: u64) -> io::Result<Touch> {
+    let now_ms = SystemClock.now_ms();
+    write(state_dir, Touch::transcript(seq, now_ms, stamp, chat))
+}
+
+fn write(state_dir: &Path, record: Touch) -> io::Result<Touch> {
     std::fs::create_dir_all(state_dir)?;
     let target = path(state_dir);
     // Unique per write: the API, the tick and a chat watcher can write at once.
@@ -109,8 +147,19 @@ mod tests {
         assert_eq!(Touch::read(&state), Some(written));
         assert_eq!(
             std::fs::read_to_string(path(&state)).expect("read"),
-            r#"{"seq":42,"at_ms":1763200000000}"#
+            r#"{"seq":42,"at_ms":1763200000000,"stamp":1763200000000}"#
         );
+    }
+
+    #[test]
+    fn a_transcript_touch_keeps_the_stamp_and_counts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = dir.path().join("shprd");
+        let first = touch_at(&state, 7, 1000).expect("write");
+        let poke = touch_transcript(&state, 7, first.stamp.expect("stamp"), 3).expect("write");
+        assert_eq!(poke.stamp, first.stamp);
+        assert_eq!(poke.chat, Some(3));
+        assert_eq!(Touch::read(&state), Some(poke));
     }
 
     #[test]

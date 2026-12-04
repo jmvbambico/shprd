@@ -15,7 +15,7 @@ import { GraphScreen } from "../graph/GraphScreen";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { AcceptDialog } from "../tasks/AcceptDialog";
 import { canReview } from "../tasks/accept";
-import { NEED, isLive, isMine, ref, taskById } from "../tasks/board";
+import { needsYou, ref, taskById } from "../tasks/board";
 import { TaskThread } from "../tasks/TaskThread";
 import { TasksScreen } from "../tasks/TasksScreen";
 import type { Toast } from "../tasks/toasts";
@@ -45,6 +45,11 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   // The space the Chat and Terminal screens show: one choice for both, as a
   // pane's Chat │ Terminal switch is one pane.
   const [agentSpace, setAgentSpace] = useState<string>(COORDINATOR);
+  // A run-wide need's card is in the coordinator's chat, whatever space was open.
+  const openCoordinator = useCallback(() => {
+    setAgentSpace(COORDINATOR);
+    setSelected("chat");
+  }, []);
   const screen = selected === "settings" ? under : selected;
   const settingsOpen = selected === "settings";
   const board = useBoard(client);
@@ -53,6 +58,15 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   const [accepting, setAccepting] = useState<string | null>(null);
   // Whether the card opens on its Drop step: a row's Drop goes straight there.
   const [dropFirst, setDropFirst] = useState(false);
+  // Counts the passwords entered again, for a row verb that waits to be re-sent.
+  const [reauthed, setReauthed] = useState(0);
+  // Counts the times the password prompt was dismissed: a verb it was asked for is dropped.
+  const [reauthCancelled, setReauthCancelled] = useState(0);
+  const cancelReauth = useCallback(() => {
+    setReauthCancelled((count) => count + 1);
+    client.dismissReauth();
+    onReauthClose();
+  }, [client, onReauthClose]);
   const review = (id: string) => {
     setDropFirst(false);
     setAccepting(id);
@@ -65,9 +79,9 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
   // prompt is for every other refused action.
   useEffect(() => {
     if (reauth && accepting !== null) {
-      onReauthClose();
+      cancelReauth();
     }
-  }, [reauth, accepting, onReauthClose]);
+  }, [reauth, accepting, cancelReauth]);
 
   // Escape closes the password prompt, and only it: the dialog under it keeps its
   // pending verb instead of closing with it.
@@ -79,12 +93,12 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
       if (event.key === "Escape") {
         event.stopPropagation();
         event.preventDefault();
-        onReauthClose();
+        cancelReauth();
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [reauth, onReauthClose]);
+  }, [reauth, cancelReauth]);
 
   function setScreen(next: Screen) {
     if (next === "settings") {
@@ -107,6 +121,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
     if (task && canReview(task)) {
       setSelected("tasks");
       setThread(task.id);
+      setDropFirst(false);
       setAccepting(task.id);
     } else if (task && toast.level === "warning") {
       openThread(task.id);
@@ -162,7 +177,9 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             space={agentSpace}
             onSpace={setAgentSpace}
             board={board.state}
+            asks={board.asks}
             onReload={board.reload}
+            onReview={review}
           />
         ) : screen === "tasks" ? (
           thread !== null && layout !== "phone" ? (
@@ -174,7 +191,16 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
               onReview={review}
             />
           ) : (
-            <TasksScreen client={client} board={board} onOpen={openThread} onReview={review} onDrop={dropTask} />
+            <TasksScreen
+              client={client}
+              board={board}
+              onOpen={openThread}
+              onCoordinator={openCoordinator}
+              onReview={review}
+              onDrop={dropTask}
+              reauthed={reauthed}
+              reauthCancelled={reauthCancelled}
+            />
           )
         ) : null}
       </main>
@@ -183,7 +209,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
         <aside className="side" aria-label="Needs you">
           <section className="card side-card">
             <h2 className="side-title">Needs you</h2>
-            <NeedsYou board={board} onOpen={openThread} />
+            <NeedsYou board={board} onOpen={openThread} onChat={openCoordinator} />
           </section>
           <section className="card side-card">
             <h2 className="side-title">Chat</h2>
@@ -227,7 +253,10 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
           taskId={accepting}
           startDropping={dropFirst}
           device={layout}
-          onClose={() => setAccepting(null)}
+          onClose={() => {
+            setAccepting(null);
+            setDropFirst(false);
+          }}
         />
       ) : null}
 
@@ -249,7 +278,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
 
       {reauth && accepting === null ? (
         <div className="overlay" role="dialog" aria-modal="true" aria-label="Enter your password again">
-          <button type="button" className="overlay-cancel" onClick={onReauthClose}>
+          <button type="button" className="overlay-cancel" onClick={cancelReauth}>
             Cancel
           </button>
           <Login
@@ -257,6 +286,7 @@ export function Shell({ client, reauth, onReauthClose, onSignedOut }: ShellProps
             reauth
             onSignedIn={() => {
               onReauthClose();
+              setReauthed((count) => count + 1);
             }}
           />
         </div>
@@ -294,41 +324,58 @@ function ScreenList({
   );
 }
 
-/** The tasks that need the person, as the desktop's needs-you list shows them. */
-function NeedsYou({ board, onOpen }: { board: ReturnType<typeof useBoard>; onOpen: (id: string) => void }) {
-  // The person's own: needs-you tasks the coordinator does not settle, then Ready ones, as For you lists them.
-  const live = (board.state?.tasks ?? []).filter(isLive);
-  const waiting = [
-    ...live.filter((task) => task.derived.status === "needs_you" && isMine(task)),
-    ...live.filter((task) => task.derived.status === "ready"),
-  ];
+/** What waits on the person: the service's one list (`needs_you`), the one the badge counts. */
+function NeedsYou({
+  board,
+  onOpen,
+  onChat,
+}: {
+  board: ReturnType<typeof useBoard>;
+  onOpen: (id: string) => void;
+  onChat?: () => void;
+}) {
   const pr = board.state?.integration_pr ?? null;
-  if (waiting.length === 0 && !pr) {
+  const { items } = needsYou(board.state);
+  if (items.length === 0) {
     return <p className="side-note">Nothing needs you right now.</p>;
   }
   return (
     <ul className="needs-list">
-      {pr ? (
-        <li key="integration-pr">
-          {pr.url ? (
-            <a href={pr.url} target="_blank" rel="noreferrer">
-              <span className="needs-says">Review the pull request into {pr.base}</span>
-            </a>
-          ) : (
-            <span className="needs-says">Review the pull request into {pr.base}</span>
-          )}
-        </li>
-      ) : null}
-      {waiting.map((task) => (
-        <li key={task.id}>
-          <button type="button" onClick={() => onOpen(task.id)}>
-            <span className="mono dim">{ref(task.id)}</span>
-            <span className="needs-says">
-              {task.derived.reason ?? (task.derived.need ? NEED[task.derived.need] : task.title)}
-            </span>
-          </button>
-        </li>
-      ))}
+      {items.map((item) => {
+        const key = `${item.kind}:${item.task ?? item.key}`;
+        if (item.kind === "integration_pr") {
+          return (
+            <li key={key}>
+              {pr?.url ? (
+                <a href={pr.url} target="_blank" rel="noreferrer">
+                  <span className="needs-says">{item.text}</span>
+                </a>
+              ) : (
+                <span className="needs-says">{item.text}</span>
+              )}
+            </li>
+          );
+        }
+        if (item.task) {
+          const id = item.task;
+          return (
+            <li key={key}>
+              <button type="button" onClick={() => onOpen(id)}>
+                <span className="mono dim">{ref(id)}</span>
+                <span className="needs-says">{item.text}</span>
+              </button>
+            </li>
+          );
+        }
+        // A run-wide card has no task: its card is in the coordinator's chat.
+        return (
+          <li key={key}>
+            <button type="button" onClick={onChat}>
+              <span className="needs-says">{item.text}</span>
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }

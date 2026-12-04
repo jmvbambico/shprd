@@ -32,6 +32,19 @@ export interface CardButton {
   payload: Action | null;
   /** Whether pressing it asks first (dropping a task). */
   confirm: boolean;
+  /**
+   * What the page does itself when the service has no action for it: `review` opens the
+   * Accept card, `reply` puts the cursor in the chat's composer (the desktop's own moves).
+   */
+  local?: "review" | "reply" | null;
+}
+
+/** The button moves the page makes itself (no service action behind them). */
+export function localOf(id: string): "review" | "reply" | null {
+  if (id === "review") {
+    return "review";
+  }
+  return id === "reply" || id === "ask_assistant" ? "reply" : null;
 }
 
 /** The words a button of each service action id wears (the desktop's `ACTION_LABEL`). */
@@ -51,7 +64,7 @@ export const ACTION_LABEL: Record<string, string> = {
 };
 
 /** The service action a button of this id sends for `need`, or null when it is a thing only the desktop does. */
-export function payloadOf(id: string, need: { task?: string; seq: number }): Action | null {
+export function payloadOf(id: string, need: { task?: string; seq: number; agent?: string }): Action | null {
   const task = need.task;
   switch (id) {
     case "retry":
@@ -68,6 +81,8 @@ export function payloadOf(id: string, need: { task?: string; seq: number }): Act
       return task ? { kind: "task.override", task, reason: "overridden from its card" } : null;
     case "sync":
       return { kind: "run.sync" };
+    case "readmit":
+      return need.agent ? { kind: "agent.readmit", agent: need.agent, reason: "readmitted from its card" } : null;
     case "dismiss":
       return { kind: "need.dismiss", seq: need.seq };
     default:
@@ -163,11 +178,14 @@ function fromNeed(need: SnapshotDto["needs"][number]): Card {
         label: ACTION_LABEL[id] ?? id,
         payload: payloadOf(id, need),
         confirm: id === "drop",
+        local: localOf(id),
       }))
     : [];
-  // A need with no actions of its own (an old service) still offers Dismiss.
-  if (!buttons.some((button) => button.id === "dismiss")) {
-    buttons.push({ id: "dismiss", label: ACTION_LABEL.dismiss ?? "Dismiss", payload: payloadOf("dismiss", need), confirm: false });
+  // Only a need with no actions of its own (an old service) is given Dismiss: a
+  // classified card stands until the person decides it, with the buttons the service
+  // chose (ND4).
+  if (!classified) {
+    buttons.push({ id: "dismiss", label: ACTION_LABEL.dismiss ?? "Dismiss", payload: payloadOf("dismiss", need), confirm: false, local: null });
   }
   return {
     id: `need:${need.seq}`,
@@ -189,6 +207,32 @@ function fromNeed(need: SnapshotDto["needs"][number]): Card {
     expires: null,
     seq: need.seq,
   };
+}
+
+/** A task's escalation card also offers Readmit for each agent of the task that the run marks dry. */
+function withReadmits(card: Card, state: SnapshotDto | null): Card {
+  if (card.notice || !card.task) {
+    return card;
+  }
+  const task = (state?.tasks ?? []).find((t) => t.id === card.task);
+  const dry = new Set((state?.agents ?? []).filter((a) => a.dry).map((a) => a.id));
+  const seen = new Set<string>();
+  const buttons = [...card.buttons];
+  for (const attempt of task?.attempts ?? []) {
+    const id = attempt.agent;
+    if (!id || seen.has(id) || !dry.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    buttons.push({
+      id: `readmit:${id}`,
+      label: `Readmit ${id}`,
+      payload: payloadOf("readmit", { agent: id, seq: card.seq ?? 0 }),
+      confirm: false,
+      local: null,
+    });
+  }
+  return { ...card, buttons };
 }
 
 /** One card out of two that share a key: their buttons are the union, their words each once. */
@@ -226,7 +270,7 @@ export function cards(state: SnapshotDto | null, asks: AskListDto | null): Card[
   const needs = (state?.needs ?? [])
     .filter((need) => need.for_you !== false)
     .filter((need) => !quoted(need.body).some((part) => ids.has(part)))
-    .map(fromNeed);
+    .map((need) => withReadmits(fromNeed(need), state));
   const out: Card[] = [];
   for (const card of [...open, ...needs]) {
     const at = out.findIndex((have) => have.key === card.key);

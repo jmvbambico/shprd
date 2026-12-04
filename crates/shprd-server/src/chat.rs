@@ -247,6 +247,7 @@ pub(crate) fn page(
         older: None,
         note: place.note.clone(),
         question: None,
+        failure: None,
     };
     let Some(program) = place.program.as_deref() else {
         return Ok(answer);
@@ -436,7 +437,7 @@ pub(crate) fn page_with_failure(
         .ok()
         .and_then(|mut held| held.remove(space.name()));
     if let Some(reason) = failed {
-        answer.note = Some(format!(
+        answer.failure = Some(format!(
             "Your last message was not delivered: {reason}. Nothing was sent"
         ));
     }
@@ -484,7 +485,7 @@ fn watch_transcript(state: &AppState, transcript: &Transcript) {
             let now = size(&path);
             if now != last {
                 last = now;
-                hub.poke();
+                hub.poke_transcript();
             }
         }
         if let Ok(mut held) = shared.watched.lock() {
@@ -617,6 +618,9 @@ impl BackgroundSend {
 
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on,
 /// pressing the keys a person would.
+///
+/// `option` counts from 1 (the first choice is 1); the web app sends the
+/// pressed button's position plus one. 0 and anything past the last is refused.
 pub(crate) fn answer(state: &AppState, body: &[u8]) -> Result<ChatAnswerReply, ApiReject> {
     let request: ChatAnswerDto = serde_json::from_slice(body).map_err(|err| {
         ApiReject::bad_request(format!(
@@ -780,7 +784,7 @@ fn task_place(state: &AppState, task: &str) -> Result<Place, ApiReject> {
 
 /// One task by id, whether it was ever started or not.
 fn task_of<'a>(state: &'a RunState, task: &str) -> Option<&'a Task> {
-    state.tasks.get(task)
+    state.tasks.get(task).map(|t| &**t)
 }
 
 /// The harness entry of `program`, from the data this build ships.

@@ -246,6 +246,10 @@ pub struct ContractInput<'a> {
     /// not declare ([`shprd_git::changed::protected_touches`]). Flagged for the
     /// reviewer, never refused.
     pub protected: &'a [String],
+    /// Set when this attempt redoes one a person already decided on and only
+    /// the change beyond conflict resolution is under review: the head the
+    /// person decided on. The contract says the diff is that delta alone.
+    pub delta_since: Option<&'a str>,
 }
 
 /// Renders the contract a reviewer checks the diff against.
@@ -271,6 +275,15 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
                 None => String::new(),
             },
             attempt.branch
+        ));
+    }
+    if let Some(accepted) = input.delta_since {
+        out.push_str(&format!(
+            "## Only the change since the person's decision is under review\n\n\
+             An earlier attempt of this task was decided on by the person at `{accepted}`; \
+             it was redone only because it clashed with work that landed since. `diff.patch` \
+             is what the redo changed beyond merging the base and resolving the conflicts. \
+             Only a problem in that change is a finding: do not review the earlier work again.\n\n"
         ));
     }
     out.push_str("## Acceptance criteria\n\n");
@@ -373,12 +386,28 @@ fn is_image_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
+/// Whether `model` reads images: the program's own catalog column first (pi's
+/// `images`), the name table when the catalog has none (NA24).
+pub(crate) fn reviewer_reads_images(
+    catalog: Option<&shprd_agents::models::Catalog>,
+    model: &str,
+) -> Option<bool> {
+    match catalog {
+        Some(catalog) => catalog.reads_images(model),
+        None => shprd_agents::detect::model_reads_images(model),
+    }
+}
+
 /// The image proofs among `proofs` a reviewer on `model` cannot see: all of
 /// them when the model is known not to read images, none otherwise (an unknown
 /// model is never guessed blind).
-fn withheld_images(proofs: &[String], model: Option<&str>) -> Vec<String> {
+fn withheld_images(
+    proofs: &[String],
+    model: Option<&str>,
+    catalog: Option<&shprd_agents::models::Catalog>,
+) -> Vec<String> {
     let blind = model
-        .map(|model| shprd_agents::detect::model_reads_images(model) == Some(false))
+        .map(|model| reviewer_reads_images(catalog, model) == Some(false))
         .unwrap_or(false);
     if !blind {
         return Vec::new();
@@ -417,23 +446,6 @@ const PROOF_COPY_LIMIT: u64 = shprd_core::event::PROOF_MAX_BYTES;
 /// retina resolution reads at this size, and the copy stays a few hundred KB.
 const PROOF_IMAGE_SIDE: u32 = 1600;
 
-/// Whether `relative` (a path inside the worktree) may be copied into a review
-/// packet: an image (png, jpg, jpeg, gif, webp) or a `.md`/`.txt` note, under
-/// the worktree's `proof/` or `.shprd/proof/` folder. A log may hold an older,
-/// wider proof list, so the packet applies this itself: it goes to another
-/// vendor and must never carry a stray file from the tree.
-fn is_packet_proof(relative: &Path) -> bool {
-    let in_proof_folder = relative.starts_with("proof") || relative.starts_with(".shprd/proof");
-    let allowed_type = relative
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|ext| {
-            ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"].contains(&ext.as_str())
-        });
-    in_proof_folder && allowed_type
-}
-
 /// Copies the proof files an attempt named from its worktree into
 /// `<packet>/proof/`, and returns where each one went.
 ///
@@ -467,7 +479,9 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
                     .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
                     .unwrap_or(false)
             })
-            .filter(|real| is_packet_proof(real.strip_prefix(&root).unwrap_or(real)))
+            .filter(|real| {
+                shprd_core::event::is_packet_proof(real.strip_prefix(&root).unwrap_or(real))
+            })
             .filter(|real| {
                 // The hand-in refuses these, but a log may hold an older one: a
                 // proof the reader cannot open is not copied at all.
@@ -721,8 +735,30 @@ fn write_packet(
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
     // read it leaves nothing behind.
-    let (diff, head) =
+    let (mut diff, head) =
         diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
+    // The clash redo's delta reads the base the service decided it on.
+    let local = crate::cmd::land::local_landing(&shprd_git::git::Git::new(&env.spawn.ctx.root));
+    let review_base = env.spawn.ctx.state()?.run.as_ref().map_or_else(
+        || env.spawn.base_branch.clone(),
+        |run| run.review_base(local).to_string(),
+    );
+    // A redo of an attempt a person decided on, made only because it clashed,
+    // is judged on what it changed beyond resolving the clash: the person's
+    // decision stands for the rest. A delta git cannot compute is a full review.
+    let decided = shprd_core::rules::carried_decision(task);
+    let mut delta_since = None;
+    if let Some(decision) = &decided
+        && let Ok(Some(delta)) = shprd_git::changed::beyond_conflict_resolution(
+            &env.spawn.ctx.root,
+            &review_base,
+            &decision.head,
+            &head,
+        )
+    {
+        diff = delta;
+        delta_since = Some(decision.head.clone());
+    }
     std::fs::create_dir_all(&dir).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("creating {}", dir.display())))
     })?;
@@ -765,6 +801,7 @@ fn write_packet(
             proof_copies: &proof_copies,
             withheld_images: withheld,
             protected: &protected,
+            delta_since: delta_since.as_deref(),
         }),
     )?;
     write_file(&dir.join("findings.schema.json"), &schema_text()?)?;
@@ -841,9 +878,12 @@ fn passed_attempt<'a>(env: &ReviewEnv<'_>, task: &'a Task) -> Result<&'a Attempt
     // A verdict that covers the branch's current head is final: a second review
     // of the same commit would only spend a round. The head that cannot be read
     // goes on to the review, whose diff reads it again and fails loudly.
-    let head = Git::new(&env.spawn.ctx.root)
-        .rev_parse(&format!("{}^{{commit}}", attempt.branch))
-        .ok();
+    let head = shprd_git::land::task_tip(
+        &env.spawn.ctx.root,
+        Path::new(&attempt.worktree),
+        &attempt.branch,
+    )
+    .ok();
     if let (Some(head), Some(reviewed)) = (head, shprd_core::rules::reviewed_head(task))
         && shprd_core::tick::same_commit(reviewed, &head)
     {
@@ -1629,33 +1669,19 @@ fn open_reviewer(
     // A host that does not answer once may answer a moment later: the request
     // is already in the log, and a failed start would otherwise wait for a
     // person to run `review --again`.
-    let mut tries = 0_usize;
-    let tab = loop {
-        let launched = mux.spawn_agent(&shprd_mux::AgentLaunch {
-            space: &space.id,
-            title: &title,
-            argv: &argv,
-            env: &pairs,
-            cwd: &real_cwd,
-            role: shprd_mux::AgentRole::Reviewer,
-            task: Some(task),
-            program: &reviewer.agent,
-            parent: parent.as_ref(),
-        });
-        match launched {
-            Ok(tab) => break tab,
-            Err(err) if tries < LAUNCH_BACKOFF_MS.len() => {
-                std::thread::sleep(std::time::Duration::from_millis(LAUNCH_BACKOFF_MS[tries]));
-                tries += 1;
-                let _ = err;
-            }
-            Err(err) => {
-                return Err(CliError::other(
-                    anyhow!(err).context("starting the reviewer"),
-                ));
-            }
-        }
+    let launch = shprd_mux::AgentLaunch {
+        space: &space.id,
+        title: &title,
+        argv: &argv,
+        env: &pairs,
+        cwd: &real_cwd,
+        role: shprd_mux::AgentRole::Reviewer,
+        task: Some(task),
+        program: &reviewer.agent,
+        parent: parent.as_ref(),
     };
+    let tab = launch_reviewer(mux, &env.spawn, &launch, &LAUNCH_BACKOFF_MS)
+        .map_err(|err| CliError::other(anyhow!(err).context("starting the reviewer")))?;
     // The tab is recorded right after the launch, before the brief goes in, so
     // a crash from here on leaves a tab the watchdog can find, not a reviewer
     // nobody tracks.
@@ -1669,6 +1695,44 @@ fn open_reviewer(
             spawn::close_tab(mux, &tab.id);
             let _ = std::fs::remove_file(&record);
             Err(err)
+        }
+    }
+}
+
+/// Starts the reviewer, trying again after each pause in `backoff` when the host
+/// failed the launch.
+///
+/// A launch the host answered too late can have started the reviewer all the
+/// same: retrying blind would put a second one on the same findings file
+/// (NS18). After a timeout the host is looked at for several seconds (as for a
+/// worker, S12); the reviewer that is up is adopted, any more are closed, and
+/// only when none shows up is the launch tried again.
+pub(crate) fn launch_reviewer(
+    mux: &dyn Host,
+    env: &spawn::SpawnEnv<'_>,
+    launch: &shprd_mux::AgentLaunch<'_>,
+    backoff: &[u64],
+) -> Result<shprd_mux::Tab, shprd_mux::MuxError> {
+    let task = launch.task.unwrap_or_default();
+    let mut tries = 0_usize;
+    loop {
+        match mux.spawn_agent(launch) {
+            Ok(tab) => return Ok(tab),
+            Err(err) if tries < backoff.len() => {
+                if err.may_have_taken_effect() {
+                    let mut up = spawn::late_agents(mux, env, task, shprd_mux::AgentRole::Reviewer);
+                    if !up.is_empty() {
+                        let adopted = up.remove(0);
+                        for extra in up {
+                            spawn::close_tab(mux, &extra.id);
+                        }
+                        return Ok(adopted);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(backoff[tries]));
+                tries += 1;
+            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -1945,13 +2009,18 @@ pub fn review(
             &task.id,
             attempt.n,
         )?;
-        clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
     }
-    let withheld = attempt
-        .report
-        .as_ref()
-        .map(|report| withheld_images(&report.proofs, reviewer.model.as_deref()))
-        .unwrap_or_default();
+    // Whatever stands at the findings path before the request is not this
+    // review's verdict (an earlier review left it, or the worker planted it):
+    // every review starts from an empty packet.
+    clear_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
+    let withheld = match attempt.report.as_ref() {
+        Some(report) if report.proofs.iter().any(|proof| is_image_path(proof)) => {
+            let catalog = spawn::catalog_for(&env.spawn, &reviewer.agent);
+            withheld_images(&report.proofs, reviewer.model.as_deref(), catalog.as_ref())
+        }
+        _ => Vec::new(),
+    };
     let (dir, head) = write_packet(env, task, attempt, &withheld)?;
     let brief_path = brief_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n);
     let brief = ReviewBrief {
@@ -2183,6 +2252,31 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
     })
 }
 
+/// What a reviewer's own record says when it ends on an allowance or a rate
+/// limit: the account is spent whatever the pane shows, and the record's reset
+/// time (when it names one) is when the reviewer may be asked again.
+///
+/// `None` for a working agent, for a cut of another kind, and for a cut whose
+/// printed reset has already passed (a stale record, not a spent account).
+pub fn spent_record(cut: &shprd_watch::records::Cut, working: bool, now_ms: u64) -> Option<Spent> {
+    use shprd_watch::records::ErrorKind;
+    if working {
+        return None;
+    }
+    let (state, cooldown) = match cut.kind {
+        ErrorKind::Quota => ("out of quota", QUOTA_COOLDOWN_MS),
+        ErrorKind::RateLimit => ("rate-limited", RATE_COOLDOWN_MS),
+        _ => return None,
+    };
+    if cut.resets_at_ms.is_some_and(|at| at <= now_ms) {
+        return None;
+    }
+    Some(Spent {
+        reason: format!("{state}: {}", cut.message.trim()),
+        reset_at_ms: cut.resets_at_ms.or(Some(now_ms + cooldown)),
+    })
+}
+
 /// Whether a second signal agrees with a spent pane: the reviewer's own record
 /// ends on an allowance, rate-limit or sign-in error, or its quota probe says
 /// the account is spent.
@@ -2209,6 +2303,19 @@ fn quota_state(program: &str, home: &Path, now_ms: u64) -> Option<shprd_agents::
     Some(shprd_agents::quota::probe(program, &ctx).state)
 }
 
+/// When the review of `attempt` of `task` was requested, from the log: written
+/// before the reviewer is spawned, so it is earlier than any session file the
+/// reviewer's program makes, however slow the host is to name the tab.
+fn request_time_ms(env: &ReviewEnv<'_>, task: &str, attempt: u32) -> Option<u64> {
+    let state = env.spawn.ctx.state().ok()?;
+    let found = state.tasks.get(task)?;
+    let attempt = found
+        .attempts
+        .iter()
+        .find(|candidate| candidate.n == attempt)?;
+    attempt.reviews.last().map(|request| request.at_ms)
+}
+
 /// How long a reviewer's record must sit untouched before its last message is
 /// taken for its final word.
 const RECORD_SETTLE: Duration = Duration::from_secs(10);
@@ -2228,20 +2335,35 @@ fn last_reviewer_text(
     dir: &Path,
     task: &str,
     attempt: u32,
+    settled_host: bool,
 ) -> Option<String> {
     use shprd_agents::transcript::{Role, Transcript};
+    // `settled_host`: the host says the reviewer stopped, so a non-empty
+    // verdict followed by words is its final word (MA6).
+    let extract = |text: &str| {
+        if settled_host {
+            shprd_core::review::extract_settled_verdict_json(text)
+        } else {
+            shprd_core::review::extract_verdict_json(text)
+        }
+    };
     // Only a session begun after this review was requested is its own. The
-    // request is when its tab record was written.
-    let since_ms = std::fs::metadata(tab_record_path(
-        &env.spawn.briefs_dir,
-        &env.spawn.run,
-        task,
-        attempt,
-    ))
-    .ok()
-    .and_then(|meta| meta.modified().ok())
-    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-    .and_then(|d| u64::try_from(d.as_millis()).ok());
+    // request time is the one `ReviewRequested` records, taken before the
+    // reviewer is spawned: a CLI that makes its session file at start-up, while the host is
+    // still naming the tab, began after it. The tab record's own time is the
+    // fallback for a packet from before the request time was kept.
+    let since_ms = request_time_ms(env, task, attempt).or_else(|| {
+        std::fs::metadata(tab_record_path(
+            &env.spawn.briefs_dir,
+            &env.spawn.run,
+            task,
+            attempt,
+        ))
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+    });
     let sessions = Transcript::locate_all_since(
         &spec.transcript,
         &env.spawn.transcript_roots,
@@ -2259,7 +2381,7 @@ fn last_reviewer_text(
                 let now_ms = shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock);
                 now_ms.saturating_sub(at_ms) >= settle_ms()
             }
-            None => transcript.path().is_none(),
+            None => transcript.is_folder_store(),
         };
         // The newest session still being written is the reviewer's live one:
         // its final word is not in yet, and an older one is not its answer.
@@ -2279,9 +2401,7 @@ fn last_reviewer_text(
         }) else {
             continue;
         };
-        if last.role == Role::Assistant
-            && shprd_core::review::extract_verdict_json(&last.text).is_some()
-        {
+        if last.role == Role::Assistant && extract(&last.text).is_some() {
             return Some(last.text.clone());
         }
         // The newest session said no verdict: it is the answer unless an older
@@ -2302,8 +2422,19 @@ fn last_reviewer_text(
 /// Kilo reviewers write `findings.json` themselves (checked live in SHP-122),
 /// and this is their fallback when one only says its verdict: their session
 /// record is their program's database, read the same way.
-fn collect_verdict(env: &ReviewEnv<'_>, task: &str, attempt: u32, text: &str) -> bool {
-    let Some(json) = shprd_core::review::extract_verdict_json(text) else {
+fn collect_verdict(
+    env: &ReviewEnv<'_>,
+    task: &str,
+    attempt: u32,
+    text: &str,
+    settled_host: bool,
+) -> bool {
+    let json = if settled_host {
+        shprd_core::review::extract_settled_verdict_json(text)
+    } else {
+        shprd_core::review::extract_verdict_json(text)
+    };
+    let Some(json) = json else {
         return false;
     };
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
@@ -2342,9 +2473,9 @@ fn reviewer_ended(
         .find(|program| program.spec.id == reviewer)?;
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
     let mut cut_off = false;
-    match last_reviewer_text(env, &program.spec, &dir, task, attempt) {
+    match last_reviewer_text(env, &program.spec, &dir, task, attempt, true) {
         Some(text) => {
-            if collect_verdict(env, task, attempt, &text) {
+            if collect_verdict(env, task, attempt, &text, true) {
                 return None;
             }
             cut_off = shprd_core::review::verdict_cut_off(&text);
@@ -2426,8 +2557,30 @@ fn switch_exhausted_in(
                 .find(|program| program.spec.id == reviewer)
         {
             let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
-            if let Some(text) = last_reviewer_text(env, &program.spec, &dir, &task, attempt)
-                && collect_verdict(env, &task, attempt, &text)
+            // The card does not make a working reviewer's interim message its
+            // verdict: the host must say it stopped (Idle or Done), or that
+            // its tab is gone.
+            let stopped = match std::fs::read_to_string(tab_record_path(
+                &env.spawn.briefs_dir,
+                &env.spawn.run,
+                &task,
+                attempt,
+            )) {
+                Ok(tab) => match crate::cmd::watch::pane_for(mux, &env.spawn, tab.trim()) {
+                    Ok(Some(pane)) => matches!(
+                        mux.agent_state(&pane),
+                        Ok(shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done)
+                    ),
+                    Ok(None) => true,
+                    Err(_) => false,
+                },
+                // No tab record: there is no live reviewer to wait for.
+                Err(_) => true,
+            };
+            if stopped
+                && let Some(text) =
+                    last_reviewer_text(env, &program.spec, &dir, &task, attempt, false)
+                && collect_verdict(env, &task, attempt, &text, false)
             {
                 continue;
             }
@@ -2470,16 +2623,31 @@ fn switch_exhausted_in(
         // "the change adds a rate limit" is not out of anything. Its program is
         // only stopped and remembered as dry when its own record or its quota
         // probe says so too (A50).
-        let spent = spent_pane(&patterns, &screen, working, now_ms).filter(|_| {
-            let program = shprd_watch::fallback::program_of(&reviewer);
-            let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
-            let home = &env.spawn.transcript_roots.home;
-            let record =
-                shprd_watch::records::locate::cut(program, home, &packet).map(|cut| cut.kind);
-            // The record answers first; the probe (a network call) only when
-            // the record says nothing.
-            corroborates(record, None) || corroborates(record, quota_state(program, home, now_ms))
-        });
+        let program = shprd_watch::fallback::program_of(&reviewer);
+        let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
+        let roots = &env.spawn.transcript_roots;
+        // Only a session begun after the request is this reviewer's (MA7).
+        let cut = shprd_watch::records::locate::cut_since(
+            program,
+            roots,
+            &real_dir(&packet),
+            request_time_ms(env, &task, attempt),
+        );
+        // The record decides first: Claude's own words ("You've hit your 5-hour
+        // limit · resets 1:30am (Asia/Saigon)") match no pane phrase, and the
+        // record has the reset (NA6). The pane is read only when the record
+        // says nothing, and then still wants a second signal (A50).
+        let spent = cut
+            .as_ref()
+            .and_then(|cut| spent_record(cut, working, now_ms))
+            .or_else(|| {
+                spent_pane(&patterns, &screen, working, now_ms).filter(|_| {
+                    let record = cut.as_ref().map(|cut| cut.kind);
+                    // The probe (a network call) only when the record says nothing.
+                    corroborates(record, None)
+                        || corroborates(record, quota_state(program, &roots.home, now_ms))
+                })
+            });
         let Some(spent) = spent else {
             // A reviewer that stopped without a verdict is not hung: it is
             // finished, and a card says so at once.
@@ -3018,7 +3186,7 @@ project_dirs = []
 
     /// Every `Escalated` event in the run log, as (task, body, default action).
     fn escalations(ctx: &Ctx) -> Vec<(Option<String>, String, String)> {
-        let (_, events) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let (_, events) = ctx.load_owned().unwrap_or_else(|err| panic!("{err}"));
         events
             .iter()
             .cloned()
@@ -3199,7 +3367,38 @@ project_dirs = []
             proof_copies: &[],
             withheld_images: &[],
             protected: &[],
+            delta_since: None,
         })
+    }
+
+    #[test]
+    fn a_redo_of_a_decided_attempt_is_reviewed_on_its_delta_alone() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = &state.tasks["T1"];
+        let render = |delta_since| {
+            render_contract(&ContractInput {
+                task,
+                asks: &[],
+                proof_copies: &[],
+                withheld_images: &[],
+                protected: &[],
+                delta_since,
+            })
+        };
+        let delta = render(Some("abc1234"));
+        assert!(
+            delta.contains("Only the change since the person's decision is under review")
+                && delta.contains("abc1234")
+                && delta.contains("do not review the earlier work again"),
+            "{delta}"
+        );
+        assert!(
+            !render(None).contains("under review"),
+            "an ordinary review has no such section"
+        );
     }
 
     #[test]
@@ -3208,7 +3407,7 @@ project_dirs = []
         let ctx = scratch.ctx();
         scratch.reported(&ctx);
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
-        let mut task = state.tasks["T1"].clone();
+        let mut task = (*state.tasks["T1"]).clone();
         // The attempt changed README.md; the task declared only docs.
         task.scope = vec!["docs".to_string()];
         let contract = render_contract(&ContractInput {
@@ -3217,6 +3416,7 @@ project_dirs = []
             proof_copies: &[],
             withheld_images: &[],
             protected: &[],
+            delta_since: None,
         });
         assert!(
             contract.contains("## Where the task was expected to work (a hint, not a limit)"),
@@ -3238,6 +3438,7 @@ project_dirs = []
             proof_copies: &[],
             withheld_images: &[],
             protected: &["AGENTS.md".to_string()],
+            delta_since: None,
         });
         assert!(
             flagged.contains("Touches protected paths: AGENTS.md. The task did not name them"),
@@ -3465,6 +3666,143 @@ project_dirs = []
                 .all(|call| !matches!(call, Call::Spawn(..))),
             "no tab may be opened"
         );
+    }
+
+    /// The packet's delta for a clash redo reads the run's integration branch,
+    /// the base the service judged it on, not the run's base branch.
+    #[test]
+    fn a_clash_redo_packet_holds_the_delta_against_the_integration_branch() {
+        let scratch = Scratch::new();
+        let root = scratch.root();
+        // Work lands on the integration branch that clashes with the task.
+        git(root, &["checkout", "-q", "integration/m4"]);
+        std::fs::write(root.join("README.md"), "scratch\ntheirs\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "integration moves"]);
+        let accepted = {
+            git(root, &["checkout", "-q", "feature/t1"]);
+            let out = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .unwrap_or_else(|err| panic!("{err}"));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // The redo merges the integration branch and writes the resolution.
+        let merged = Command::new("git")
+            .args(["merge", "--no-edit", "integration/m4"])
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(!merged.status.success(), "the merge must clash");
+        std::fs::write(root.join("README.md"), "scratch\nresolved\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "resolve the clash"]);
+        git(root, &["checkout", "-q", "main"]);
+
+        let human = scratch.ctx();
+        let engine = Ctx::new(root.to_path_buf(), Actor::Engine, false, true);
+        let spawned = |attempt| EventKind::Spawned {
+            task: "T1".to_string(),
+            attempt,
+            agent: "sh".to_string(),
+            model: None,
+            worktree: "/tmp/wt/T1".to_string(),
+            branch: "feature/t1".to_string(),
+        };
+        let reported = |attempt, commit: Option<String>| EventKind::Reported {
+            task: "T1".to_string(),
+            attempt,
+            status: ReportStatus::Completed,
+            summary: "made it real".to_string(),
+            tests: vec!["cargo test".to_string()],
+            checks: vec![shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            )],
+            changed_paths: vec!["README.md".to_string()],
+            commit,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        };
+        let commit = |ctx: &Ctx, kind| {
+            ctx.commit(kind).unwrap_or_else(|err| panic!("{err}"));
+        };
+        commit(&engine, spawned(1));
+        commit(&engine, reported(1, Some(accepted.clone())));
+        commit(
+            &engine,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "codex".to_string(),
+                degraded: false,
+                note: None,
+                head: Some(accepted.clone()),
+            },
+        );
+        commit(
+            &engine,
+            EventKind::GateFailed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: "review".to_string(),
+                findings: vec![shprd_core::event::Finding {
+                    severity: shprd_core::event::Severity::Major,
+                    title: "a finding".to_string(),
+                    location: None,
+                    detail: String::new(),
+                }],
+                source: Some(shprd_core::event::ReviewSource {
+                    reviewer: "codex".to_string(),
+                    findings_sha256:
+                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                            .to_string(),
+                    request_seq: 5,
+                }),
+            },
+        );
+        commit(
+            &human,
+            EventKind::Override {
+                task: "T1".to_string(),
+                rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "take it as it is".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        );
+        commit(
+            &engine,
+            EventKind::GateFailed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        );
+        commit(&engine, spawned(2));
+        commit(&engine, reported(2, None));
+
+        let mut env = scratch.review_env(&human, Some("codex/m1"));
+        // The run's base differs from its integration branch.
+        env.spawn.base_branch = "main".to_string();
+        let report =
+            review(&scratch.mux(), &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        let patch = std::fs::read_to_string(report.dir.join("diff.patch"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // Against the integration branch the delta is the resolution of the
+        // clash; against the run's base it would be the integration's own work.
+        assert!(
+            patch.contains("resolved") && patch.contains("<<<<<<<"),
+            "the packet holds the resolution delta: {patch}"
+        );
+        let contract = std::fs::read_to_string(report.dir.join("contract.md"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(contract.contains("Only the change since"), "{contract}");
     }
 
     #[test]
@@ -4148,6 +4486,8 @@ project_dirs = []
         claude.blocking_prompts = vec![BlockingPrompt {
             name: "folder trust".to_string(),
             pattern: "Is this a project you created or one you trust".to_string(),
+            also: Vec::new(),
+            lines: None,
             answer: None,
         }];
         let mut env = scratch.review_env_with(
@@ -4341,7 +4681,14 @@ project_dirs = []
             .write(true)
             .open(&path)
             .unwrap_or_else(|err| panic!("{err}"));
-        file.set_modified(SystemTime::now() - age)
+        // A settled file was written after the review was requested: a
+        // future mtime reads as settled and is never before the request.
+        let written = if age >= shprd_core::review::FINDINGS_SETTLE {
+            SystemTime::now() + Duration::from_secs(60)
+        } else {
+            SystemTime::now() - age
+        };
+        file.set_modified(written)
             .unwrap_or_else(|err| panic!("{err}"));
         path
     }
@@ -5412,15 +5759,30 @@ project_dirs = []
     /// A task with a pi review requested, optionally with its stuck card raised.
     fn pi_review_waiting(scratch: &Scratch, ctx: &Ctx, stuck: bool) {
         scratch.reported(ctx);
-        ctx.commit(EventKind::ReviewRequested {
-            task: "T1".to_string(),
-            attempt: 1,
-            reviewer: "pi".to_string(),
-            degraded: false,
-            note: None,
-            head: None,
-        })
-        .unwrap_or_else(|err| panic!("{err}"));
+        // The request stands from five minutes ago, as a real one does by the
+        // time its reviewer has said anything: a session file a test backdates
+        // would otherwise predate the request.
+        struct Earlier;
+        impl shprd_core::log::Clock for Earlier {
+            fn now_ms(&self) -> u64 {
+                shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock) - 300_000
+            }
+        }
+        shprd_core::log::EventLog::open(&ctx.log_path)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .append(
+                Actor::Human,
+                EventKind::ReviewRequested {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    reviewer: "pi".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: None,
+                },
+                &Earlier,
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
         if stuck {
             ctx.commit(EventKind::AskRaised {
                 task: "T1".to_string(),
@@ -5498,6 +5860,98 @@ project_dirs = []
         let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
         let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
         assert_eq!(findings[0].title, "raw");
+    }
+
+    /// MA6: an idle, settled reviewer's non-empty verdict followed by a line of
+    /// prose is collected; the same words after an empty verdict are not.
+    #[test]
+    fn an_idle_reviewers_findings_followed_by_prose_are_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        let verdict = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n```";
+        pi_record_for(
+            &scratch,
+            &mut env,
+            &format!("{verdict}\nLet me know if you want more."),
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json"))
+            .expect("findings.json is written");
+        assert_eq!(findings[0].title, "t");
+        // An empty verdict then more words stays no verdict.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(
+            &scratch,
+            &mut env,
+            "```json\n[]\n```\nNow checking the diff.",
+        );
+        let _ = reviewer_ended(&env, "T1", 1, "pi", false);
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    /// MA7: a cut left in the packet folder by a session from before the
+    /// request is not the fresh reviewer's, so it is not marked dry.
+    #[test]
+    fn an_old_sessions_limit_cut_does_not_make_the_fresh_reviewer_dry() {
+        use shprd_agents::transcript::{Roots, cwd_slug};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        // The request stands now; the cut below is stamped 2026-10-27.
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "claude".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap();
+        let mut env = program_env(&scratch, &ctx, "claude");
+        env.spawn.transcript_roots = Roots::at(scratch.home.path());
+        let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
+        std::fs::create_dir_all(&packet).unwrap();
+        let slug = cwd_slug(shprd_agents::spec::TranscriptFormat::ClaudeJsonl, &packet);
+        let dir = scratch.home.path().join(".claude/projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"timestamp":"2026-10-27T06:30:00Z","type":"assistant","isApiErrorMessage":true,"error":"rate_limit","message":{"role":"assistant","content":[{"type":"text","text":"Rate limit reached"}]}}"#;
+        std::fs::write(dir.join("old.jsonl"), line).unwrap();
+        let mux = shprd_mux::fake::FakeMux::default()
+            .with_ready_agent()
+            .with_starter_tab();
+        let space = mux
+            .create_space(
+                &spawn::repo_space_name(&scratch.repo_name()),
+                scratch.root(),
+            )
+            .unwrap();
+        let tab = mux.list_tabs(&space.id).unwrap().remove(0);
+        let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, tab.id.as_str()).unwrap();
+        let state = ctx.state().unwrap();
+        let out = switch_exhausted_in(
+            &mux,
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            vec![("T1".to_string(), 1, "claude".to_string())],
+            shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+        );
+        assert!(
+            !ctx.state()
+                .unwrap()
+                .agents
+                .get("claude")
+                .is_some_and(|info| info.dry),
+            "claude was marked dry from an old session's cut: {out:?}"
+        );
     }
 
     #[test]
@@ -5881,15 +6335,70 @@ project_dirs = []
             ".shprd/proof/run.txt".to_string(),
         ];
         assert_eq!(
-            withheld_images(&proofs, Some("z-ai/glm-5.3-flash")),
+            withheld_images(&proofs, Some("z-ai/glm-5.3-flash"), None),
             vec![".shprd/proof/ui.png".to_string()]
         );
-        assert!(withheld_images(&proofs, Some("claude-opus-5-5")).is_empty());
-        assert!(withheld_images(&proofs, None).is_empty());
+        assert!(withheld_images(&proofs, Some("claude-opus-5-5"), None).is_empty());
+        assert!(withheld_images(&proofs, None, None).is_empty());
+        // NA24: pi's own `images` column outranks the name table, both ways.
+        let catalog = shprd_agents::models::Catalog {
+            models: vec![
+                shprd_agents::models::CatalogModel {
+                    id: "z-ai/glm-5.3-flash".into(),
+                    name: "glm".into(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    fast: false,
+                    images: Some(true),
+                },
+                shprd_agents::models::CatalogModel {
+                    id: "acme/claude-lookalike".into(),
+                    name: "x".into(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    fast: false,
+                    images: Some(false),
+                },
+            ],
+            efforts: Vec::new(),
+        };
+        assert!(withheld_images(&proofs, Some("z-ai/glm-5.3-flash"), Some(&catalog)).is_empty());
+        assert_eq!(
+            withheld_images(&proofs, Some("acme/claude-lookalike"), Some(&catalog)),
+            vec![".shprd/proof/ui.png".to_string()]
+        );
         let text = withheld_section(&[".shprd/proof/ui.png".to_string()]);
         assert!(
             text.contains("cannot see") || text.contains("does not read images"),
             "{text}"
+        );
+    }
+
+    /// NA6: Claude's own limit wording matches no pane phrase; the record's cut
+    /// says the reviewer is spent, with the reset it printed.
+    #[test]
+    fn a_claude_five_hour_limit_in_the_record_is_spent() {
+        use shprd_watch::records::{Cut, ErrorKind};
+        let cut = Cut {
+            id: String::from("u1"),
+            kind: ErrorKind::Quota,
+            message: String::from(
+                "You've hit your 5-hour limit \u{b7} resets 1:30am (Asia/Saigon)",
+            ),
+            at_ms: 1_000,
+            resets_at_ms: Some(10_000),
+            tries: 1,
+        };
+        let spent = spent_record(&cut, false, 2_000).expect("spent");
+        assert!(spent.reason.starts_with("out of quota"));
+        assert_eq!(spent.reset_at_ms, Some(10_000));
+        assert!(
+            spent_record(&cut, true, 2_000).is_none(),
+            "working is not read"
+        );
+        assert!(
+            spent_record(&cut, false, 20_000).is_none(),
+            "a reset that has passed is stale"
         );
     }
 }

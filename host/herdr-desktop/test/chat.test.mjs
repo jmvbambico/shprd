@@ -15,7 +15,8 @@ import assert from "node:assert/strict";
 import * as herdr from "herdr";
 import { record, walk } from "gpui-kit";
 import Chat from "../mods/shprd-chat/main.js";
-import { serviceFile } from "../mods/lib/client.js";
+import { changeFile, serviceFile } from "../mods/lib/client.js";
+import { stopFollowing } from "../mods/lib/watch.js";
 import {
   BUBBLE_MAX,
   CHAT_MOD,
@@ -225,6 +226,9 @@ test("the next request asks from the cursor the last page answered with", () => 
  * that is running; a client with no record beside it would look like a restart.
  */
 function panel(answers = [page()]) {
+  // A change-file watch that waits, as Herdr's does: the stub's default answers at once,
+  // which a followed change file (the chat's own transcript follow) would spin on.
+  herdr.setWatch(() => new Promise(() => {}));
   const run = context();
   const calls = [];
   const queue = Array.isArray(answers) ? answers.slice() : [answers];
@@ -679,6 +683,27 @@ test("the transcript's copy replaces the echo: no duplicate, no flicker", async 
   assert.equal(view.myEchoes().length, 0);
 });
 
+test("a late delivery failure is drawn over a chat with messages, the words come back and the echo is marked failed", async () => {
+  const { view } = panel([page({ cursor: "s1@1" })]);
+  await view.pull(COORDINATOR, view.slot);
+  view.input.set_value("what landed?");
+  await view.send();
+  assert.equal(view.input.value(), "", "emptied while the send is in flight");
+  const failure = "Your last message was not delivered: the pane is gone. Nothing was sent";
+  view.client.call = async () => page({ messages: [], cursor: "s1@1", failure });
+  await view.pull(COORDINATOR, view.slot);
+  assert.equal(view.chat.messages.length > 0, true, "the chat has messages, so the note would not be drawn");
+  assert.equal(view.refusal, failure, "the line is shown");
+  assert.equal(view.input.value(), "what landed?", "the words are back in the composer");
+  const echo = view.myEchoes()[0];
+  assert.equal(echo.failed, true, "the echo is marked failed");
+  const shown = withEchoes(view.chat, view.myEchoes()).messages.at(-1).text;
+  assert.match(shown, /what landed\?\n.*not delivered/);
+  const was = withEchoes(view.chat, [{ ...echo, failed: false }]).messages.at(-1);
+  assert.notEqual(messageKey(withEchoes(view.chat, view.myEchoes()).messages.at(-1)), messageKey(was), "the failed echo has its own row key, so a window draws the mark");
+  assert.equal(settleEchoes([echo], [], echo.at_ms + 10 * 60_000).length, 1, "a failed echo outlives the two minutes");
+});
+
 test("two identical turns keep two echoes, and one transcript line settles only one", () => {
   const a = echoOf({ text: "ok" }, 1000);
   const b = echoOf({ text: "ok" }, 1001);
@@ -821,7 +846,8 @@ test("a pressed button shows its busy word at once, then what was chosen; a refu
   let release;
   view.client.answerAsk = () => new Promise((resolve) => { release = () => resolve({ ok: true }); });
   const pending = view.choose(card, card.buttons[0]);
-  assert.deepEqual(view.pressed.get(card.id), { label: "CLI only", busy: "Sending…", phase: "busy" });
+  const busy = view.pressed.get(card.id);
+  assert.deepEqual({ label: busy.label, busy: busy.busy, phase: busy.phase }, { label: "CLI only", busy: "Sending…", phase: "busy" });
   release();
   await pending;
   assert.equal(view.pressed.get(card.id).phase, "chose");
@@ -1147,4 +1173,104 @@ test("a pass moves only the board: the chat reads the board, not its conversatio
   // A send or a switch reads it whatever the floor.
   await view.refresh();
   assert.equal(chats(), 3);
+});
+
+test("a growing transcript reads the chat alone: the chat follows the change file's chat counter (ND20)", async () => {
+  const { view, calls, cx } = panel([page(), page(), page(), page()]);
+  view.loaded = new Set();
+  view.client.state = async () => ({ version: "v1", tasks: [], asks: [] });
+  await view.refresh();
+  const chats = () => calls.filter((call) => call.method === "GET" && call.path.startsWith("/api/chat")).length;
+  const before = chats();
+  const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  let n = 0;
+  const write = (chat) => herdr.putFile(changeFile("/state"), JSON.stringify({ seq: 1, at_ms: 100 + chat, stamp: 100, chat }));
+  write(1);
+  herdr.setWatch(() => new Promise((resolve) => setTimeout(() => resolve([changeFile("/state")]), 3)));
+  view.followTranscript({ ...cx, spawn: (work) => work });
+  await settle();
+  assert.equal(chats(), before, "the first look at the file is only a baseline");
+  for (n = 2; n <= 3; n += 1) {
+    write(n);
+    await settle();
+  }
+  assert.ok(chats() > before, "a transcript poke reads the conversation");
+  assert.ok(!view.settingsDue, "and never the settings");
+  herdr.setWatch(() => new Promise(() => {}));
+  stopFollowing(view);
+});
+
+test("a paint starts no read and works out no conversation: that is the beat's (D19)", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  const calls = [];
+  for (const name of ["follow_space", "refresh", "forget"]) view[name] = () => {
+    calls.push(name);
+    return Promise.resolve();
+  };
+  view.render();
+  view.render();
+  assert.deepEqual(calls, [], "render calls none of follow_space, refresh, forget");
+  view.beat(view.cx);
+  assert.ok(calls.includes("follow_space"), "the beat is where the thread follows the open task");
+  assert.ok(calls.includes("refresh"), "and where a stale chat catches up");
+});
+
+test("a card's Review opens the Accept card, and a chose word lapses so the card has its buttons back (ND22, ND23)", async () => {
+  herdr.OVERLAYS.length = 0;
+  const { view } = panel();
+  view.state = { tasks: [{ id: "T9", title: "nine", status: "ready" }] };
+  const card = { id: "need:9", title: "Ready", text: "t", buttons: [
+    { label: "Review", action: "review", task: "T9" },
+    { label: "Dismiss", action: "dismiss", payload: { kind: "need.dismiss", seq: 9 } },
+  ] };
+  await view.choose(card, card.buttons[0]);
+  assert.equal(herdr.OVERLAYS.length, 1, "the Accept card opened");
+  assert.equal(herdr.OVERLAYS[0].mod, "shprd-accept");
+  assert.equal(herdr.OVERLAYS[0].props.task, "T9");
+  assert.equal(view.pressOf(card.id).phase, "chose");
+  const real = Date.now;
+  try {
+    Date.now = () => real() + 6000;
+    assert.equal(view.pressOf(card.id), null, "the card draws its buttons again");
+  } finally {
+    Date.now = real;
+  }
+});
+
+test("the `button:<label>` command presses the shown card's button as a click does (live proof hook)", async () => {
+  herdr.OVERLAYS.length = 0;
+  const { view } = panel();
+  view.state = { tasks: [{ id: "T8", title: "eight", status: "ready" }] };
+  const card = { id: "need:8", title: "Ready", text: "t", buttons: [{ label: "Review", action: "review", task: "T8" }] };
+  view.shown = [card];
+  view.command("button:Review", null);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(herdr.OVERLAYS.length, 1, "the Accept card opened");
+});
+
+// -- SHP-148 D9: a task id with no dash is still a task's name --
+
+test("D9: a tab named T37 is a task's, not the coordinator's", async () => {
+  const { looksLikeTask } = await import("../mods/lib/chat.js");
+  assert.equal(looksLikeTask("T37"), true);
+  assert.equal(looksLikeTask("SHP-12"), true);
+  assert.equal(looksLikeTask("Terminal"), false);
+  assert.equal(looksLikeTask("api"), false);
+  // Ordinary tab names that end in digits are not ids.
+  for (const name of ["Terminal2", "main3", "claude2", "zsh1"]) assert.equal(looksLikeTask(name), false, name);
+});
+
+test("D9: a lone props-less chat pane's own tab is used, not the shown one", () => {
+  herdr.setSpaces([{ id: "sp", active: true, tabs: [{ id: "tabA", name: "Terminal", active: true }, { id: "tabB", name: "T37" }] }]);
+  herdr.setPanes([{ pane: "c1", mod: "shprd-chat", tab: "tabB" }]);
+  const view = new Chat();
+  assert.equal(view.ownTab()?.id, "tabB");
+  herdr.setPanes([{ pane: "c1", mod: "shprd-chat", tab: "tabB" }, { pane: "c2", mod: "shprd-chat", tab: "tabA" }]);
+  assert.equal(view.ownTab()?.id, "tabA", "two such panes: the shown tab stands in");
+  herdr.setPanes([]);
+  herdr.setSpaces([]);
 });

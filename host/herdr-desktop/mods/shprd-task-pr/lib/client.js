@@ -58,8 +58,9 @@
 
 import { exec, home, readTextFile, shared, spaces } from "herdr";
 
-import { needsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
+import { needsUserKey, settingNeedsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
+import { everyVisible } from "./visible.js";
 
 /** The first look at a service gives up after this many ms. */
 export const HEALTH_WAIT = 6000;
@@ -463,6 +464,16 @@ export async function readBoard(owner, client = owner.client) {
   return remember(owner, client, await client.state(heldVersion(owner, client)));
 }
 
+/**
+ * The line a pane draws above the rows it still holds: "Reconnecting…" while the
+ * hold lasts, then the failure itself once it ends (ND21). A pane with no board
+ * says its failure in place of the rows, so no line is asked of it here.
+ */
+export function heldLine(owner) {
+  if (owner.holding) return owner.holding;
+  return owner.state && owner.failure ? owner.failure : null;
+}
+
 /** Throws every cached board away: the service they came from is gone. */
 export function forgetAll(owner) {
   adoptCache(owner);
@@ -471,7 +482,7 @@ export function forgetAll(owner) {
 
 /** Notices a switch of space on a 300 ms beat: draws the cached board and reads at once. */
 export function watchSwitch(owner, cx) {
-  cx.timer.every(300, (cx) => {
+  everyVisible(cx, 300, (cx) => {
     if (!owner.cache || owner.cache.key() === owner.shownKey) return;
     syncRepo(owner);
     cx.notify();
@@ -532,6 +543,9 @@ export async function press(owner, { kind, tasks, send, extra = {} }) {
     return { ok: false, error: line, reason: why, op };
   }
 }
+
+/** What a card says when no login password was set in Settings yet (SHP-124). */
+export const NO_USER_KEY = "A password must be set in Settings first to answer this here.";
 
 /** The terminal the one service runs in (`hc` takes 1-32 of `a-z 0-9 - _`). */
 export const SERVICE_TERMINAL = "shprd-service";
@@ -944,8 +958,9 @@ export class Client {
    * at once with `{id, root, dir}`; the service prepares the repository's space and
    * coordinator in the background. It is idempotent, so a repeat is only an answer.
    */
-  async register(folder = this.folder) {
-    return this.call("POST", "/api/repos", { body: { folder } });
+  async register(folder = this.folder, { restore = false } = {}) {
+    // `restore` brings back a space the person removed; only New space sends it.
+    return this.call("POST", "/api/repos", { body: restore ? { folder, restore: true } : { folder } });
   }
 
   /**
@@ -995,7 +1010,7 @@ export class Client {
    * for that, because a service that went away is exactly a read that never
    * answers.
    */
-  async call(method, path, { body = null, wait = READ_WAIT, strict = false, headers = null } = {}) {
+  async call(method, path, { body = null, wait = READ_WAIT, strict = false, headers = null, writeWait = WRITE_WAIT } = {}) {
     const write = method !== "GET";
     const url = `${this.base}${this.scoped(path)}`;
     const init = { method, headers: { ...this.headers(write), ...(headers ?? {}) } };
@@ -1038,7 +1053,7 @@ export class Client {
     // A write is bounded too (D3): a POST a dying service accepted and never answered would
     // freeze the control that sent it. Its refusal is kept (a rejection is the service
     // talking); only a wait that ran out is a [`noAnswer`], and the outcome is then unknown.
-    if (write) return boundedWrite(call, this.wait, WRITE_WAIT);
+    if (write) return boundedWrite(call, this.wait, writeWait);
     const bounded = guard(call, this.wait, wait);
     return strict ? answered(bounded) : bounded;
   }
@@ -1056,6 +1071,16 @@ export class Client {
    */
   async state(since = null) {
     const path = since ? `/api/state?since=${encodeURIComponent(since)}` : "/api/state";
+    return this.call("GET", path, { strict: true });
+  }
+
+  /**
+   * `GET /api/live-agents`: every repository's live agents in one answer (the
+   * sidebar's Agents list shows them across all spaces). `since` is the `version`
+   * the caller holds: still the service's, the answer is [`UNCHANGED`], no body.
+   */
+  async liveAgents(since = null) {
+    const path = since ? `/api/live-agents?since=${encodeURIComponent(since)}` : "/api/live-agents";
     return this.call("GET", path, { strict: true });
   }
 
@@ -1097,8 +1122,19 @@ export class Client {
   }
 
   /** `POST /api/asks/answer`: answer one card, exactly once. */
-  answerAsk(task, ask, answer) {
-    return this.call("POST", "/api/asks/answer", { body: { task, ask, answer } });
+  async answerAsk(task, ask, answer) {
+    // Taking a review as it is, dropping, confirming a proposal are the person's own
+    // decision: the service wants the user key (read fresh, as Accept does) on every
+    // card answer. With none, say where to set the password, never "enter it again".
+    const headers = await this.userKeyHeader();
+    try {
+      return await this.call("POST", "/api/asks/answer", { body: { task, ask, answer }, headers });
+    } catch (err) {
+      if (headers === null && err?.code === "reauth") {
+        throw new ServiceError(NO_USER_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
   }
 
   /**
@@ -1119,7 +1155,9 @@ export class Client {
     // also wants the user key Settings had it write when the login password was set
     // (`userkey.js`). It is read fresh and sent in a header, never in the body.
     const headers = needsUserKey(payload?.kind) ? await userKeyHeader(this.record?.userKey || userKeyFile()) : null;
-    return this.call("POST", "/api/action", { body: payload, headers });
+    // A spawn verb answers when the agent is up (up to a minute), so its write waits that long.
+    const writeWait = optimistic.SPAWN_KINDS.has(payload?.kind) ? optimistic.SPAWN_WRITE_MS : WRITE_WAIT;
+    return this.call("POST", "/api/action", { body: payload, headers, writeWait });
   }
 
   /** `POST /api/action` `need.dismiss`: take one notice or decision card off the board. */
@@ -1172,17 +1210,63 @@ export class Client {
     return this.call("GET", "/api/repos");
   }
 
+  /**
+   * `POST /api/repos/remove`: the person removes a space from shprd (SHP-163). The
+   * service forgets the repository for good, or refuses in words when it has an
+   * unfinished task or a live worker or reviewer. It wants the user key, as Accept
+   * does; no file, branch or worktree is deleted.
+   */
+  async removeRepo(folder) {
+    const headers = await this.userKeyHeader();
+    try {
+      return await this.call("POST", "/api/repos/remove", { body: { folder }, headers });
+    } catch (err) {
+      if (headers === null && err?.code === "reauth") {
+        throw new ServiceError(NO_USER_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
+  }
+
   /** `GET /api/settings`: every key, its value and the layer it came from. */
   settings() {
     return this.call("GET", "/api/settings");
   }
 
   /** `PUT /api/settings`: write one key, and answer the settings as they now are. */
-  putSetting(key, value, forRepo = null) {
+  async putSetting(key, value, forRepo = null, also = null) {
     const body = { key };
     if (value !== null && value !== undefined) body.value = value;
     if (forRepo) body.for_repo = forRepo;
-    return this.call("PUT", "/api/settings", { body });
+    // More keys of the same layer, judged together with this one.
+    if (also?.length) {
+      body.also = also.map((more) => (more.value === null || more.value === undefined ? { key: more.key } : { key: more.key, value: more.value }));
+    }
+    // The merge mode and a role's permission are the person's own decision: over
+    // the token the service also wants the user key (`userkey.js`).
+    const needs = settingNeedsUserKey(key) || (also ?? []).some((more) => settingNeedsUserKey(more.key));
+    const headers = needs ? await this.userKeyHeader() : null;
+    try {
+      return await this.call("PUT", "/api/settings", { body, headers });
+    } catch (err) {
+      // With no user key the service answers "enter your password again": say where
+      // to set the password instead (as `answerAsk` does).
+      if (needs && headers === null && err?.code === "reauth") {
+        throw new ServiceError(NO_USER_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
+  }
+
+  /** The user key as a header, read fresh, or null with none. */
+  userKeyHeader() {
+    return userKeyHeader(this.record?.userKey || userKeyFile());
+  }
+
+  /** `POST /api/tunnels/start`: over the token a public tunnel carries the user key. */
+  async startTunnel(provider) {
+    const headers = await this.userKeyHeader();
+    return this.call("POST", "/api/tunnels/start", { body: { provider }, headers });
   }
 
   /**

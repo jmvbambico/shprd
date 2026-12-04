@@ -28,7 +28,8 @@ import { setShared, shared } from "herdr";
 
 import { UNCHANGED, activeFolder, attach, heldVersion, isMiss, normalizeFolder, singleFlight } from "./client.js";
 import { sweep } from "./optimistic.js";
-import { followDir } from "./watch.js";
+import { followDir, settingsStamp } from "./watch.js";
+import { everyVisible } from "./visible.js";
 
 /** The shared key the reader publishes its token under. */
 export const FEED = "board.feed";
@@ -95,8 +96,8 @@ export class BoardReader {
   /** Reads now, then on the floor, on every change-file bump and at once on a switch of space. */
   start(cx) {
     this.read(cx);
-    cx.timer.every(READER_FLOOR_MS, (cx) => this.read(cx));
-    cx.timer.every(BEAT_MS, (cx) => {
+    everyVisible(cx, READER_FLOOR_MS, (cx) => this.read(cx));
+    everyVisible(cx, BEAT_MS, (cx) => {
       if (this.key !== null && keyOf(activeFolder()) !== this.key) this.read(cx);
     });
   }
@@ -151,7 +152,11 @@ export class BoardReader {
       this,
       dir,
       (change) => {
-        this.stamps.set(dir, `${change.seq ?? ""}:${change.at ?? ""}`);
+        // A transcript that grew moves neither the board nor the settings: the chats
+        // follow their own transcript, and no token, repaint or read is due (ND20).
+        const stamp = settingsStamp(change);
+        if (this.stamps.get(dir) === stamp) return;
+        this.stamps.set(dir, stamp);
         this.read(cx);
       },
       { spawn: (work) => cx.spawn(work), ...(this.io.watchIo ?? {}) },
@@ -169,7 +174,7 @@ export class BoardReader {
  */
 export function followFeed(owner, cx, options = {}) {
   owner.feedBorn = Date.now();
-  cx.timer.every(BEAT_MS, (cx) => feedBeat(owner, cx, options));
+  everyVisible(cx, BEAT_MS, (cx) => feedBeat(owner, cx, options));
 }
 
 /**

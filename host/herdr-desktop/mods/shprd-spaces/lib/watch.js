@@ -37,16 +37,32 @@ export function parseChange(text) {
     const seq = Number.isInteger(value.seq) ? value.seq : null;
     const at = Number.isInteger(value.at_ms) ? value.at_ms : null;
     if (seq === null && at === null) return null;
-    return { seq, at: at === null ? null : at };
+    // `stamp` is when the last write that was not a growing transcript happened and
+    // `chat` counts transcript pokes (ND20); a service older than that has neither.
+    const stamp = Number.isInteger(value.stamp) ? value.stamp : null;
+    const chat = Number.isInteger(value.chat) ? value.chat : null;
+    const change = { seq, at: at === null ? null : at };
+    if (stamp !== null) change.stamp = stamp;
+    if (chat !== null) change.chat = chat;
+    return change;
   } catch {
     return null;
   }
 }
 
+/**
+ * The word for "something other than a growing transcript changed": the board's
+ * sequence and the stamp of the last such write. A service older than the stamp
+ * gives its write time, which every poke moves.
+ */
+export function settingsStamp(change) {
+  return `${change.seq ?? ""}:${change.stamp ?? change.at ?? ""}`;
+}
+
 /** Whether two readings of the change file say the same thing. */
 export function sameChange(left, right) {
   if (left === null || right === null) return left === right;
-  return left.seq === right.seq && left.at === right.at;
+  return left.seq === right.seq && left.at === right.at && (left.stamp ?? null) === (right.stamp ?? null) && (left.chat ?? null) === (right.chat ?? null);
 }
 
 /**
@@ -145,6 +161,11 @@ export function followDir(owner, dir, onChange, io = {}) {
     onWatch: (pending) => {
       token.pending = pending;
     },
+  }).finally(() => {
+    // A watch that rejected ended the loop: the owner is no longer following, so
+    // the next call starts one again instead of answering "already followed" for
+    // good (ND24).
+    if (owner.__follow === token) owner.__follow = null;
   });
   return io.spawn ? io.spawn(() => loop) : loop;
 }

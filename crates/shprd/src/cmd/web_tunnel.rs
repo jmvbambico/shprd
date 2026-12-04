@@ -33,11 +33,26 @@ const SHORT_WAIT: Duration = Duration::from_secs(30);
 struct Service {
     port: u16,
     token: String,
+    /// The person's user key, sent with a tunnel start: over the token door a
+    /// start needs proof it is the person (NS8).
+    user_key: Option<String>,
 }
 
 /// `shprd web up`.
-pub(super) fn up(args: &UpArgs, dir: &Path, json: bool) -> Result<(), CliError> {
-    let service = connect(dir)?;
+pub(super) fn up(args: &UpArgs, dir: &Path, home: &Path, json: bool) -> Result<(), CliError> {
+    let mut service = connect(dir)?;
+    // The person's key is theirs: a process that is not the person (an agent,
+    // `SHPRD_ACTOR`) must type the current password for it, as the person's
+    // terminal would (MS3).
+    let actor = super::confirm::named_actor();
+    let person = actor.trim().is_empty() || actor.trim() == "human";
+    if !person {
+        let store = shprd_remote::PasswordStore::new(dir);
+        if store.is_set_closed() {
+            super::web::require_current_password(&store, "start a tunnel as an agent")?;
+        }
+    }
+    service.user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home)).read();
     let mut body = serde_json::Map::new();
     if let Some(provider) = &args.tunnel {
         body.insert("provider".into(), json!(provider));
@@ -197,6 +212,7 @@ fn connect(dir: &Path) -> Result<Service, CliError> {
     let service = Service {
         port: record.port,
         token,
+        user_key: None,
     };
     let health = service
         .request("GET", "/api/health", None, SHORT_WAIT, false)
@@ -245,6 +261,7 @@ impl Service {
                 .header("Authorization", format!("Bearer {}", self.token))
                 .header("Origin", &origin)
                 .header("x-shprd", "1")
+                .header("x-shprd-user-key", self.user_key.as_deref().unwrap_or(""))
                 .header("Content-Type", "application/json")
                 .send(body.unwrap_or(Value::Null).to_string())
         }

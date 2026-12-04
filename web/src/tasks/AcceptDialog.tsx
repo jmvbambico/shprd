@@ -40,7 +40,7 @@ import { taskById } from "./board";
 import { reason, type Board } from "./useBoard";
 
 /** The engine's verbs this card posts. */
-type Verb = "task.accept" | "task.retry" | "task.drop";
+type Verb = "task.accept" | "task.retry" | "task.drop" | "task.override" | "task.reopen" | "run.sync";
 
 /** What the card needs. */
 export interface AcceptDialogProps {
@@ -106,12 +106,14 @@ export function AcceptDialog({
   // The branch is a git read at the service: asked for when the task or its
   // attempt moves, not on every wake-up.
   const key = task
-    ? `${task.id}:${task.attempts.length}:${task.status}:${task.last_status?.seq ?? 0}`
+    ? `${task.id}:${task.attempts.length}:${task.status}`
     : taskId;
   useEffect(() => {
     let live = true;
     readAt.current = Date.now();
-    setChanges(null);
+    // A re-read of the same task keeps what is drawn until the new answer lands: a
+    // task that is still reporting would otherwise flicker to "Reading…".
+    setChanges((held) => (held && held.task === taskId ? held : null));
     client
       .taskChanges(taskId)
       .then((next) => {
@@ -158,12 +160,19 @@ export function AcceptDialog({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // In the password step, Escape leaves that step and keeps the card (and
+        // what is on it); a second one closes the card (ND10).
+        if (askPassword) {
+          setAskPassword(false);
+          setPassword("");
+          return;
+        }
         onClose();
       }
     };
     globalThis.addEventListener("keydown", onKey);
     return () => globalThis.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, askPassword]);
 
   const send = useCallback(
     async (verb: Verb, extra: { reason?: string } = {}) => {
@@ -176,6 +185,10 @@ export function AcceptDialog({
       try {
         if (verb === "task.drop") {
           await client.action({ kind: "task.drop", task: taskId, reason: extra.reason ?? "" });
+        } else if (verb === "task.override") {
+          await client.action({ kind: "task.override", task: taskId, reason: "overridden from its card" });
+        } else if (verb === "run.sync") {
+          await client.action({ kind: "run.sync" });
         } else {
           await client.action({ kind: verb, task: taskId });
         }
@@ -464,6 +477,36 @@ export function AcceptDialog({
                     onClick={() => void send("task.retry")}
                   >
                     {busy === "task.retry" ? WORDS.sendingBack : WORDS.sendBack}
+                  </button>
+                ) : null}
+                {wired.reopen ? (
+                  <button
+                    type="button"
+                    className="plain-button"
+                    disabled={busy !== null}
+                    onClick={() => void send("task.reopen")}
+                  >
+                    {busy === "task.reopen" ? WORDS.reopening : WORDS.reopen}
+                  </button>
+                ) : null}
+                {wired.sync ? (
+                  <button
+                    type="button"
+                    className="plain-button"
+                    disabled={busy !== null}
+                    onClick={() => void send("run.sync")}
+                  >
+                    {busy === "run.sync" ? WORDS.syncing : WORDS.sync}
+                  </button>
+                ) : null}
+                {wired.override ? (
+                  <button
+                    type="button"
+                    className="plain-button"
+                    disabled={busy !== null}
+                    onClick={() => void send("task.override")}
+                  >
+                    {busy === "task.override" ? WORDS.overriding : WORDS.override}
                   </button>
                 ) : null}
                 {wired.accept ? (

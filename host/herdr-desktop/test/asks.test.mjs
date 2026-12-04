@@ -15,6 +15,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { verbs as acceptVerbs } from "../mods/lib/accept.js";
 
 import {
   HEADING,
@@ -336,6 +337,9 @@ test("the board offers Reopen, Override and Sync only where they apply", () => {
   const gated = { id: "T2", status: "failed", accept_blocked: "gate lint failed", derived: { status: "needs_you" } };
   assert.ok(extraActions(gated).some((a) => a.id === "override" && a.action === "task.override"));
   assert.ok(!extraActions({ ...gated, accepted_failure: true }).some((a) => a.id === "override"));
+  const held = { id: "T6", status: "passed", accept_blocked: "review is not independent", override_releases: true, derived: { status: "ready" } };
+  assert.ok(extraActions(held).some((a) => a.id === "override"));
+  assert.ok(!extraActions({ ...held, accepted_failure: true }).some((a) => a.id === "override"));
   assert.deepEqual(extraActions({ id: "T3", status: "working", derived: { status: "working" } }), []);
   assert.ok(extraActions({ id: "T4", status: "queued", derived: { reason: "behind main: sync" } }).some((a) => a.action === "run.sync"));
 });
@@ -379,4 +383,33 @@ test("an operational run-wide card the coordinator settles is drawn nowhere a pe
   };
   const drawn = cards(state, { asks: [] });
   assert.deepEqual(drawn.map((card) => card.text), ["Which database?", "an old service's card"]);
+});
+
+test("the service's needs list is the badge and the For you rows, run-wide cards included (ND2)", async () => {
+  const { counts, listView } = await import("../mods/lib/board.js");
+  const state = {
+    tasks: [],
+    needs: [{ seq: 1, body: "update failed", key: "k", kind: "decision" }],
+    needs_you: { count: 1, items: [{ kind: "run_wide", key: "k", text: "update failed" }] },
+  };
+  assert.equal(counts(state).needs, 1);
+  const you = listView(state, {}).groups.find((g) => g.key === "you");
+  assert.equal(you?.tasks.length, 1, "the badge's one need has a row");
+  assert.equal(you.tasks[0].synthetic, "run_wide");
+  assert.equal(counts({ tasks: [], needs: [], needs_you: { count: 0, items: [] } }).needs, 0);
+});
+
+test("each run-wide For you row has its own id, so selecting one is not selecting all", async () => {
+  const { runWideRows } = await import("../mods/lib/board.js");
+  const rows = runWideRows({
+    needs_you: { count: 2, items: [{ kind: "run_wide", key: "a", text: "one" }, { kind: "run_wide", key: "b", text: "two" }] },
+  });
+  assert.deepEqual(rows.map((row) => row.id), ["NEED:a", "NEED:b"]);
+});
+
+test("a task held by a same-vendor review shows its block reason in every merge mode", () => {
+  const held = { id: "T6", status: "passed", accept_blocked: "review is not independent", override_releases: true, derived: { status: "ready" } };
+  for (const mode of ["ask", "checks", "auto"]) {
+    assert.equal(acceptVerbs(held, mode).note, "Can't accept yet: review is not independent");
+  }
 });

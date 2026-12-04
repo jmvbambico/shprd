@@ -92,10 +92,18 @@ impl Fixture {
     fn write_config(&self, merge: &str) {
         let dir = self.root.join(".shprd");
         std::fs::create_dir_all(&dir).expect("mkdir .shprd");
-        let body = format!(
-            "[gates]\nworker = [\"true\"]\n\n[tick]\nmax_running = 1\n\n[land]\nmerge = \"{merge}\"\nprotected = []\n"
-        );
+        let body =
+            "[gates]\nworker = [\"true\"]\n\n[tick]\nmax_running = 1\n\n[land]\nprotected = []\n";
         std::fs::write(dir.join("config.toml"), body).expect("write the config");
+        {
+            let dir = self.home.join(".config").join("shprd");
+            std::fs::create_dir_all(&dir).expect("mkdir the settings dir");
+            std::fs::write(
+                dir.join("settings.toml"),
+                format!("version = 1\n\n[tasks]\nmerge = \"{merge}\"\n"),
+            )
+            .expect("write the settings");
+        }
     }
 
     /// Runs git in the repository, asserting success.
@@ -597,6 +605,29 @@ fn a_second_pass_over_the_same_state_repeats_nothing() {
         .map(|task| task.attempts.len())
         .unwrap_or(0);
     assert_eq!(attempts, 1, "A has one attempt");
+}
+
+#[test]
+fn a_repository_config_merge_auto_with_no_settings_resolves_to_ask() {
+    let fixture = Fixture::new("ask");
+    // The person's settings are gone; the repository file now says `auto`.
+    std::fs::remove_file(fixture.home.join(".config/shprd/settings.toml")).expect("no settings");
+    std::fs::write(
+        fixture.root.join(".shprd/config.toml"),
+        "[gates]\nworker = [\"true\"]\n\n[tick]\nmax_running = 1\n\n[land]\nmerge = \"auto\"\nprotected = []\n",
+    )
+    .expect("write the repo config");
+    fixture.start();
+    fixture.add_task("A", "task-A.txt", None);
+    fixture.tick();
+    let head = fixture.hand_in("A");
+    fixture.script_forge(&forge_at("A", &head));
+    let first = fixture.tick();
+    assert_eq!(
+        actions(&first),
+        vec!["needs_you:A".to_string()],
+        "a repository file cannot turn on auto: {first:?}"
+    );
 }
 
 #[test]

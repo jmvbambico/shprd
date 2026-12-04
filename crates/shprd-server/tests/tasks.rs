@@ -1857,6 +1857,26 @@ async fn the_password_route_sets_changes_and_clears_without_echoing_it() {
             .verify_blocking("first long passphrase")
             .expect("verify")
     );
+    // A new password the rules refuse (too short) with the right current one is
+    // refused and leaves the key file in place (MD13).
+    let too_short = fixture
+        .act_with_path(
+            "/api/password",
+            json!({"password": "short", "current": "first long passphrase"}),
+            "POST",
+        )
+        .await;
+    assert_eq!(
+        too_short.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        too_short.body
+    );
+    assert_eq!(
+        read_key().as_deref(),
+        Some(first_key.as_str()),
+        "a refused new password keeps the key"
+    );
     // With the current one it changes, and the key is replaced.
     let changed = fixture
         .act_with_path(

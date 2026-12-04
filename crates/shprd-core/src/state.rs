@@ -6,6 +6,7 @@
 //! state.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::ask::{AskId, AskKind};
 use crate::event::{
@@ -21,11 +22,11 @@ pub struct RunState {
     /// The run, once it has started.
     pub run: Option<RunInfo>,
     /// Tasks, keyed by id.
-    pub tasks: BTreeMap<TaskId, Task>,
+    pub tasks: BTreeMap<TaskId, Arc<Task>>,
     /// Agents seen in this run, keyed by id.
     pub agents: BTreeMap<AgentId, AgentInfo>,
     /// Escalations raised during the run, in order.
-    pub escalations: Vec<Escalation>,
+    pub escalations: Arc<Vec<Escalation>>,
     /// Sequence numbers of escalations a person dismissed.
     pub dismissed_needs: std::collections::BTreeSet<u64>,
     /// The subset of [`Self::dismissed_needs`] the engine retired itself because
@@ -45,7 +46,7 @@ pub struct RunState {
     /// The queue's files hold the same asks; the fold is what the board and
     /// the derived status read, so an answer recorded here is the one every
     /// view sees.
-    pub asks: BTreeMap<(TaskId, AskId), AskRecord>,
+    pub asks: Arc<BTreeMap<(TaskId, AskId), AskRecord>>,
     /// Rule overrides that name no task, so they apply to the whole run.
     ///
     /// Per-task overrides live on [`Task::overrides`]; these have no task to
@@ -57,7 +58,7 @@ pub struct RunState {
     /// This ledger is what makes cleanup safe: the janitor may only remove
     /// what shprd itself recorded here, never whatever happens to look like
     /// its own work.
-    pub resources: BTreeMap<(ResourceKind, String), ResourceRecord>,
+    pub resources: Arc<BTreeMap<(ResourceKind, String), ResourceRecord>>,
     /// Whether the run has finished.
     pub finished: bool,
     /// The tasks the finished run ended with unfinished, in log order.
@@ -169,6 +170,22 @@ pub struct RunInfo {
     pub integration_branch: String,
 }
 
+impl RunInfo {
+    /// The branch a clash redo is compared with: the one its landing targets,
+    /// the integration branch for a local landing and the run's base branch for
+    /// a pull request.
+    ///
+    /// The service's carry-over decision and the review packet's delta both
+    /// call this, so they read the same base.
+    pub fn review_base(&self, local: bool) -> &str {
+        if local {
+            &self.integration_branch
+        } else {
+            &self.base_branch
+        }
+    }
+}
+
 /// One ask as the log records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskRecord {
@@ -200,6 +217,14 @@ pub const CLOSED_DROPPED: &str = "task dropped";
 pub const CLOSED_OVERRIDDEN: &str = "overridden";
 /// The reason recorded when a new attempt answers a spent review's card.
 pub const CLOSED_RETRIED: &str = "retried";
+/// The reason recorded when a stuck-checks card's pull request, head or attempt
+/// is gone.
+pub const CLOSED_CHECKS_GONE: &str = "its pull request, commit or attempt is gone";
+/// The reason recorded when a permission card's prompt is gone. It is not a
+/// choice of the card and no hook reads it as one.
+pub const CLOSED_PROMPT_GONE: &str = "prompt gone";
+/// The reason recorded when a stuck-checks card's checks started.
+pub const CLOSED_CHECKS_STARTED: &str = "its checks started";
 
 impl RunState {
     /// The unanswered asks of `task`.
@@ -208,11 +233,22 @@ impl RunState {
     /// than a walk of every ask the run ever raised: the fold calls it on
     /// every report, verdict, landing and override.
     fn open_asks_mut<'a>(&'a mut self, task: &'a str) -> impl Iterator<Item = &'a mut AskRecord> {
-        self.asks
-            .range_mut((task.to_string(), String::new())..)
-            .take_while(move |((owner, _), _)| owner == task)
-            .map(|(_, record)| record)
-            .filter(|record| record.answer.is_none())
+        // Copy the map for change only when this task has an open ask: a
+        // reader sharing it keeps it otherwise.
+        let any_open = self
+            .asks
+            .range((task.to_string(), String::new())..)
+            .take_while(|((owner, _), _)| owner == task)
+            .any(|(_, record)| record.answer.is_none());
+        any_open
+            .then(|| Arc::make_mut(&mut self.asks))
+            .into_iter()
+            .flat_map(move |asks| {
+                asks.range_mut((task.to_string(), String::new())..)
+                    .take_while(move |((owner, _), _)| owner == task)
+                    .map(|(_, record)| record)
+                    .filter(|record| record.answer.is_none())
+            })
     }
 
     /// Closes every open ask and escalation of `task`, recording `reason`.
@@ -223,12 +259,25 @@ impl RunState {
                 seq,
             });
         }
-        for escalation in &self.escalations {
+        for escalation in self.escalations.iter() {
             if escalation.task.as_deref() == Some(task)
                 && !self.dismissed_needs.contains(&escalation.seq)
             {
                 self.dismissed_needs.insert(escalation.seq);
                 self.closed_needs.insert(escalation.seq, reason.to_string());
+            }
+        }
+    }
+
+    /// Closes the open stuck-checks cards of `task`: what they describe (a pull
+    /// request at a head, an attempt) no longer exists.
+    fn close_checks_stuck_asks(&mut self, task: &str, reason: &str, seq: u64) {
+        for record in self.open_asks_mut(task) {
+            if record.id.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX) {
+                record.answer = Some(AskAnswerRecord {
+                    text: reason.to_string(),
+                    seq,
+                });
             }
         }
     }
@@ -337,6 +386,9 @@ pub struct Task {
     /// because a repository with no forge lands locally and has no pull request
     /// to hang it on. A forge landing keeps the same value on [`Task::pr`].
     pub approved_head: Option<String>,
+    /// Reviews the engine carried over from a person's earlier decision, one
+    /// per attempt it did so for (see [`CarriedOver`]).
+    pub carried_over: Vec<CarriedOver>,
     /// The head a landing found nothing of its own to merge at, if one did.
     ///
     /// The branch had no work beyond its base, so nothing moved, but the task
@@ -486,6 +538,10 @@ pub struct ReviewRequest {
     /// told apart by position: a verdict answers the request whose seq it
     /// carries, and only the latest one is still answerable.
     pub seq: u64,
+    /// When the request was recorded (milliseconds since the epoch). A findings
+    /// file counts as this review's verdict only when it was written at or
+    /// after this time: an earlier file was planted or left by another review.
+    pub at_ms: u64,
 }
 
 /// What an agent reported about an attempt.
@@ -516,6 +572,22 @@ pub struct Report {
     /// reviewer can look at what the worker says it produced while the summary
     /// stays one plain line for the person.
     pub proofs: Vec<String>,
+}
+
+/// A person's decision on an earlier attempt that the engine carried over to a
+/// redo of it, because the redo only resolved a merge clash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedOver {
+    /// The attempt (the redo) the decision was carried to.
+    pub attempt: u32,
+    /// The `seq` of the person's original answer (the override).
+    pub decision_seq: u64,
+    /// The head the person decided on.
+    pub accepted_head: String,
+    /// The redo's head, which the decision now stands for.
+    pub head: String,
+    /// The `seq` of the engine's record of the carry-over.
+    pub seq: u64,
 }
 
 /// The outcome of one gate against one attempt.
@@ -613,6 +685,11 @@ impl Task {
 }
 
 impl RunState {
+    /// The task `id` for change, copied first only when a reader still shares it.
+    pub fn task_mut(&mut self, id: &str) -> Option<&mut Task> {
+        self.tasks.get_mut(id).map(Arc::make_mut)
+    }
+
     /// Replays a whole log from the initial state.
     ///
     /// Every event goes through [`RunState::apply`], so a log that breaks a
@@ -659,7 +736,7 @@ impl RunState {
         );
         if !engine_note
             && let Some(id) = event.kind.task()
-            && let Some(task) = self.tasks.get_mut(id)
+            && let Some(task) = self.task_mut(id)
         {
             task.touched_at_ms = event.at_ms;
         }
@@ -694,7 +771,7 @@ impl RunState {
             } => {
                 self.tasks.insert(
                     task.clone(),
-                    Task {
+                    Arc::new(Task {
                         id: task.clone(),
                         title: title.clone(),
                         scope: paths
@@ -708,6 +785,7 @@ impl RunState {
                         status: TaskStatus::Queued,
                         attempts: Vec::new(),
                         overrides: Vec::new(),
+                        carried_over: Vec::new(),
                         dropped_reason: None,
                         last_status: None,
                         pr: None,
@@ -716,7 +794,7 @@ impl RunState {
                         fallbacks: Vec::new(),
                         added_at_ms: event.at_ms,
                         touched_at_ms: event.at_ms,
-                    },
+                    }),
                 );
             }
             EventKind::Spawned {
@@ -729,7 +807,8 @@ impl RunState {
             } => {
                 self.agents.entry(agent.clone()).or_default();
                 self.close_review_asks(task, CLOSED_RETRIED, event.seq);
-                if let Some(entry) = self.tasks.get_mut(task) {
+                self.close_checks_stuck_asks(task, crate::state::CLOSED_CHECKS_GONE, event.seq);
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Working;
                     // A fresh attempt is fresh work, so a "nothing to merge"
                     // a landing found on the attempt before it says nothing
@@ -783,7 +862,7 @@ impl RunState {
                 } else {
                     TaskStatus::Failed
                 };
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = next;
                     if let Some(current) = entry.attempts.last_mut() {
                         current.report = Some(Report {
@@ -809,7 +888,7 @@ impl RunState {
             } => {
                 // A progress line never moves the task's status: the report
                 // and the gates decide that.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.last_status = Some(TaskProgress {
                         message: message.clone(),
                         progress: *progress,
@@ -826,7 +905,7 @@ impl RunState {
                 created_at_ms,
                 expires_at_ms,
             } => {
-                self.asks.insert(
+                Arc::make_mut(&mut self.asks).insert(
                     (task.clone(), ask.clone()),
                     AskRecord {
                         id: ask.clone(),
@@ -842,8 +921,10 @@ impl RunState {
                 );
             }
             EventKind::AskAnswered { task, ask, answer } => {
-                if let Some(record) = self.asks.get_mut(&(task.clone(), ask.clone()))
-                    && record.answer.is_none()
+                let key = (task.clone(), ask.clone());
+                // Only an open ask is written, so only then is the shared map copied.
+                if self.asks.get(&key).is_some_and(|r| r.answer.is_none())
+                    && let Some(record) = Arc::make_mut(&mut self.asks).get_mut(&key)
                 {
                     record.answer = Some(AskAnswerRecord {
                         text: answer.clone(),
@@ -878,7 +959,7 @@ impl RunState {
                         }
                     }
                 }
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     // Passed is the review's verdict and nothing else: a passing
                     // lint or test gate (a worker records its own) leaves the
                     // status alone. The rules (`check_verdict`) are what make a
@@ -914,7 +995,10 @@ impl RunState {
                 // until the review gate records its verdict. One that follows a
                 // passing verdict (the branch moved after it) takes the task
                 // back to Reported with that verdict set aside; the log keeps it.
-                if let Some(entry) = self.tasks.get_mut(task)
+                // A new review is a new commit's story: a card about the old
+                // pull request head is closed.
+                self.close_checks_stuck_asks(task, CLOSED_CHECKS_GONE, event.seq);
+                if let Some(entry) = self.task_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
                     if entry.status == TaskStatus::Passed {
@@ -939,6 +1023,7 @@ impl RunState {
                         note: note.clone(),
                         head,
                         seq: event.seq,
+                        at_ms: event.at_ms,
                     });
                 }
             }
@@ -950,7 +1035,7 @@ impl RunState {
             } => {
                 // The review stands for the new head: the newest request now
                 // says it, so what may land is judged at that commit.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && let Some(current) = entry
                         .attempts
                         .iter_mut()
@@ -958,16 +1043,23 @@ impl RunState {
                     && let Some(request) = current.reviews.last_mut()
                 {
                     request.head = Some(head.clone());
+                } else if let Some(entry) = self.task_mut(task)
+                    && let Some(carried) = entry
+                        .carried_over
+                        .iter_mut()
+                        .rfind(|carried| carried.attempt == *attempt)
+                {
+                    carried.head = head.clone();
                 }
             }
             EventKind::Integrated { task, .. } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Integrated;
                 }
                 self.close_task_cards(task, CLOSED_LANDED, event.seq);
             }
             EventKind::ScopeWidened { task, paths } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     for path in paths {
                         let path = scope::normalize(path).unwrap_or_else(|_| path.clone());
                         if !entry.scope.contains(&path) {
@@ -984,7 +1076,7 @@ impl RunState {
                 // (M10 gate bug 1). An attempt that already reported keeps its
                 // task's status: the hand-in is still the engine's to review and
                 // land, and closing its tab takes nothing away from it.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     if entry.status == TaskStatus::Working {
                         entry.status = TaskStatus::Failed;
                     }
@@ -997,11 +1089,34 @@ impl RunState {
                     }
                 }
             }
+            EventKind::ReviewCarriedOver {
+                task,
+                attempt,
+                decision_seq,
+                accepted_head,
+                head,
+            } => {
+                // The person's decision stands for the redo: the task passes on
+                // it, and the record is what a landing pins its head to.
+                if let Some(entry) = self.task_mut(task)
+                    && entry.status == TaskStatus::Reported
+                    && entry.latest_attempt().is_some_and(|a| a.n == *attempt)
+                {
+                    entry.status = TaskStatus::Passed;
+                    entry.carried_over.push(CarriedOver {
+                        attempt: *attempt,
+                        decision_seq: *decision_seq,
+                        accepted_head: accepted_head.clone(),
+                        head: head.clone(),
+                        seq: event.seq,
+                    });
+                }
+            }
             EventKind::ReviewSkipped { task, attempt, .. } => {
                 // Review is off: the hand-in's own passing checks are all the
                 // verdict there is. The rules admit it only for a Reported task
                 // with no review request.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && entry.status == TaskStatus::Reported
                     && entry.latest_attempt().is_some_and(|a| a.n == *attempt)
                 {
@@ -1013,7 +1128,7 @@ impl RunState {
                 // and its gate results belong to the work as it was handed in,
                 // so they are cleared and the worker's next hand-in is judged
                 // afresh. The log keeps the earlier ones.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Working;
                     if let Some(current) = entry
                         .attempts
@@ -1029,7 +1144,7 @@ impl RunState {
             EventKind::TaskDropped { task, reason } => {
                 // Terminal, and the reason is kept with it: a view that draws
                 // the task out of the folded state has to say why it is gone.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Dropped;
                     entry.dropped_reason = Some(reason.clone());
                 }
@@ -1057,7 +1172,7 @@ impl RunState {
                 to_model,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && let Some(current) = entry.attempts.last_mut()
                 {
                     current.agent = to_agent.clone();
@@ -1078,7 +1193,7 @@ impl RunState {
                 tries,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::Nudged,
                         agent: agent.clone(),
@@ -1107,7 +1222,7 @@ impl RunState {
                 started,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::Backup,
                         agent: from_agent.clone(),
@@ -1133,7 +1248,7 @@ impl RunState {
                 tries,
                 ..
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     entry.fallbacks.push(FallbackRecord {
                         action: FallbackAction::GaveUp,
                         agent: agent.clone(),
@@ -1155,7 +1270,7 @@ impl RunState {
                 body,
                 default_action,
             } => {
-                self.escalations.push(Escalation {
+                Arc::make_mut(&mut self.escalations).push(Escalation {
                     task: task.clone(),
                     body: body.clone(),
                     default_action: default_action.clone(),
@@ -1188,7 +1303,7 @@ impl RunState {
                 };
                 if task.is_empty() {
                     self.run_overrides.push(record);
-                } else if let Some(entry) = self.tasks.get_mut(task) {
+                } else if let Some(entry) = self.task_mut(task) {
                     entry.overrides.push(record);
                     self.close_review_asks(task, CLOSED_OVERRIDDEN, event.seq);
                 }
@@ -1208,7 +1323,7 @@ impl RunState {
                             record.status == ResourceStatus::Live && record.task == *task
                         }) => {}
                     ResourceAction::Created => {
-                        self.resources.insert(
+                        Arc::make_mut(&mut self.resources).insert(
                             key,
                             ResourceRecord {
                                 task: task.clone(),
@@ -1218,12 +1333,12 @@ impl RunState {
                         );
                     }
                     ResourceAction::Archived => {
-                        if let Some(record) = self.resources.get_mut(&key) {
+                        if let Some(record) = Arc::make_mut(&mut self.resources).get_mut(&key) {
                             record.status = ResourceStatus::Archived;
                         }
                     }
                     ResourceAction::Removed => {
-                        if let Some(record) = self.resources.get_mut(&key) {
+                        if let Some(record) = Arc::make_mut(&mut self.resources).get_mut(&key) {
                             record.status = ResourceStatus::Removed;
                         }
                     }
@@ -1272,7 +1387,7 @@ impl RunState {
                 // Refreshing the body is not a new approval, exactly as for the
                 // run's pull request: the approval names one head, and landing
                 // honours it only while that head is still the tip.
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     let approved_head = entry
                         .pr
                         .as_ref()
@@ -1289,10 +1404,11 @@ impl RunState {
                 }
             }
             EventKind::TaskPrClosed { task, number } => {
+                self.close_checks_stuck_asks(task, CLOSED_CHECKS_GONE, event.seq);
                 // A closed pull request is no pull request for the task; an
                 // approval stays on the task (it names a commit, not a pull
                 // request) and is honoured only at that commit.
-                if let Some(entry) = self.tasks.get_mut(task)
+                if let Some(entry) = self.task_mut(task)
                     && entry
                         .pr
                         .as_ref()
@@ -1306,7 +1422,7 @@ impl RunState {
                 number,
                 head_sha,
             } => {
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     // A local landing has no pull request: the task itself
                     // carries the approval, and a forge landing reads the same
                     // value from its pull request.
@@ -1332,7 +1448,7 @@ impl RunState {
                 if self.tasks.contains_key(task) {
                     self.close_task_cards(task, CLOSED_LANDED, event.seq);
                 }
-                if let Some(entry) = self.tasks.get_mut(task) {
+                if let Some(entry) = self.task_mut(task) {
                     match outcome {
                         crate::event::LandOutcome::Merged
                         | crate::event::LandOutcome::AlreadyMerged
@@ -2344,6 +2460,108 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used)]
+    fn a_retry_closes_a_stuck_checks_card_but_not_a_question() {
+        // MC4: a card about a pull request head outlives the attempt that made it.
+        let state = fold_extra(vec![
+            raise(3, "checks-stuck-2eae12c3-1"),
+            raise(4, "q-1"),
+            ev(
+                5,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "checks-stuck-2eae12c3-1").as_deref(),
+            Some(CLOSED_CHECKS_GONE)
+        );
+        assert_eq!(answer_of(&state, "q-1"), None);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_send_back_closes_a_stuck_checks_card() {
+        // MC4: a send-back starts the next attempt with a `Spawned` event
+        // (`Worker::send_back` -> `start`), and that event closes the card.
+        let spawn = |seq, attempt| {
+            ev(
+                seq,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            )
+        };
+        let state = fold_extra(vec![
+            spawn(3, 1),
+            ev(
+                4,
+                EventKind::Reported {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    status: ReportStatus::Failed,
+                    summary: "could not".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: None,
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+            raise(5, "checks-stuck-2eae12c3-1"),
+            ev(
+                6,
+                EventKind::Spawned {
+                    task: "a".to_string(),
+                    attempt: 2,
+                    agent: "claude".to_string(),
+                    model: None,
+                    worktree: "/tmp/wt".to_string(),
+                    branch: "feature/a".to_string(),
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "checks-stuck-2eae12c3-1").as_deref(),
+            Some(CLOSED_CHECKS_GONE)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_closed_pull_request_and_a_new_review_close_a_stuck_checks_card() {
+        let state = fold_extra(vec![
+            raise(3, "checks-stuck-2eae12c3-1"),
+            ev(
+                4,
+                EventKind::TaskPrClosed {
+                    task: "a".to_string(),
+                    number: 9,
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "checks-stuck-2eae12c3-1").as_deref(),
+            Some(CLOSED_CHECKS_GONE)
+        );
+    }
+
+    #[test]
     fn a_task_landed_with_nothing_to_merge_is_done() {
         let state = match fold_extra(vec![ev(
             3,
@@ -2543,5 +2761,23 @@ mod tests {
             state.check(&kind, 3_000),
             Err(RuleError::UnknownTask { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod review_base_tests {
+    use super::RunInfo;
+
+    #[test]
+    fn the_review_base_is_the_landings_target() {
+        let run = RunInfo {
+            run_id: String::from("r1"),
+            repo: String::from("/repo"),
+            base_branch: String::from("main"),
+            integration_branch: String::from("integration/m8"),
+        };
+        assert_eq!(run.review_base(true), "integration/m8");
+        // A pull request lands on the run's base branch.
+        assert_eq!(run.review_base(false), "main");
     }
 }

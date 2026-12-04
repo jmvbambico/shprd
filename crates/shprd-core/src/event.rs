@@ -54,7 +54,7 @@ pub fn clean_id_prefix(prefix: &str) -> String {
 /// names, and is bumped past any id in use, so a long id a person gave, or an
 /// old `T<n>` id, never blocks it. Ids that do not match are ignored when
 /// counting. An empty `prefix` falls back to the old `T<n>` form.
-pub fn next_task_id(events: &[Event], prefix: &str) -> TaskId {
+pub fn next_task_id(events: &[impl std::borrow::Borrow<Event>], prefix: &str) -> TaskId {
     let lead = if prefix.is_empty() {
         "T".to_owned()
     } else {
@@ -62,7 +62,7 @@ pub fn next_task_id(events: &[Event], prefix: &str) -> TaskId {
     };
     let used: std::collections::HashSet<&str> = events
         .iter()
-        .filter_map(|event| match &event.kind {
+        .filter_map(|event| match &event.borrow().kind {
             EventKind::TaskAdded { task, .. } => Some(task.as_str()),
             _ => None,
         })
@@ -182,6 +182,8 @@ pub enum ProviderClass {
     Auth,
     /// The provider is down or overloaded.
     Overloaded,
+    /// The model the launch named does not exist for the provider.
+    ModelNotFound,
     /// Anything else the reader could not classify.
     Other,
 }
@@ -272,9 +274,40 @@ pub fn is_proof_file(path: &str) -> bool {
     }
 }
 
+/// The extensions a review packet copies as proof: the pictures and notes a
+/// reviewer can read.
+pub const PACKET_PROOF_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"];
+
+/// Whether `relative` (a path inside the worktree) is a proof a review packet
+/// carries: one of [`PACKET_PROOF_EXTENSIONS`], under the worktree's `proof/` or
+/// `.shprd/proof/` folder.
+///
+/// The hand-in and the packet both ask this one predicate, so a proof the
+/// hand-in accepts is one the review gets (NS20).
+pub fn is_packet_proof(relative: &std::path::Path) -> bool {
+    let in_proof_folder = relative.starts_with("proof") || relative.starts_with(".shprd/proof");
+    let allowed_type = relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| PACKET_PROOF_EXTENSIONS.contains(&ext.as_str()));
+    in_proof_folder && allowed_type
+}
+
 #[cfg(test)]
 mod proof_tests {
     use super::*;
+
+    #[test]
+    fn the_packet_predicate_is_one_for_hand_in_and_review() {
+        use std::path::Path;
+        assert!(is_packet_proof(Path::new(".shprd/proof/shot.PNG")));
+        assert!(is_packet_proof(Path::new("proof/notes.md")));
+        // Accepted by `is_proof_file` once, dropped by the packet: now refused.
+        assert!(!is_packet_proof(Path::new(".shprd/proof/out.log")));
+        assert!(!is_packet_proof(Path::new(".shprd/proof/icon.svg")));
+        assert!(!is_packet_proof(Path::new("docs/shot.png")));
+    }
 
     #[test]
     fn a_proof_is_a_picture_or_a_text_file_and_never_a_credential() {
@@ -781,6 +814,26 @@ pub enum EventKind {
         /// The commit the review now stands for.
         head: String,
     },
+    /// The engine carried a person's decision to a redo that only resolved a
+    /// merge clash, so the redo was not reviewed again.
+    ///
+    /// The person took the earlier attempt as it is; it then clashed with
+    /// later work and was redone on top of the latest. When the redo's own
+    /// change is the same as the accepted one (it only merged the base and
+    /// resolved conflicts), the decision stands for it. Recorded by the engine,
+    /// citing the person's answer, so the carry-over is auditable.
+    ReviewCarriedOver {
+        /// The task.
+        task: TaskId,
+        /// The redo's attempt number.
+        attempt: u32,
+        /// The `seq` of the person's original answer.
+        decision_seq: u64,
+        /// The head the person decided on.
+        accepted_head: String,
+        /// The redo's head the decision now stands for.
+        head: String,
+    },
     /// Review is off for this repository, so a hand-in that passed its own
     /// checks passes on them alone.
     ///
@@ -1169,11 +1222,14 @@ pub enum EventKind {
 /// A log's `seq` is its 1-based position (the reader refuses a log where it is
 /// not), so this is an index, not a search; a slice that is not a whole log
 /// falls back to one.
-pub fn by_seq(events: &[Event], seq: u64) -> Option<&Event> {
+pub fn by_seq<E: std::borrow::Borrow<Event>>(events: &[E], seq: u64) -> Option<&Event> {
     let index = usize::try_from(seq).ok()?.checked_sub(1)?;
-    match events.get(index) {
+    match events.get(index).map(std::borrow::Borrow::borrow) {
         Some(event) if event.seq == seq => Some(event),
-        _ => events.iter().find(|event| event.seq == seq),
+        _ => events
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .find(|event| event.seq == seq),
     }
 }
 
@@ -1216,6 +1272,7 @@ impl EventKind {
             | Self::ReviewRequested { task, .. }
             | Self::ReviewRepinned { task, .. }
             | Self::ReviewSkipped { task, .. }
+            | Self::ReviewCarriedOver { task, .. }
             | Self::HandedOff { task, .. }
             | Self::Override { task, .. }
             | Self::TaskPrOpened { task, .. }
@@ -1280,7 +1337,7 @@ mod tests {
 
     #[test]
     fn the_next_task_id_is_one_past_the_highest_id_with_that_prefix() {
-        assert_eq!(next_task_id(&[], "SHP"), "SHP-1");
+        assert_eq!(next_task_id(&[] as &[Event], "SHP"), "SHP-1");
         let log = [
             added(1, "SHP-1"),
             added(2, "long-slug"),
@@ -1425,6 +1482,13 @@ mod tests {
                 from: "abc1234".to_string(),
                 head: "def5678".to_string(),
             },
+            EventKind::ReviewCarriedOver {
+                task: "M1.1".to_string(),
+                attempt: 2,
+                decision_seq: 7,
+                accepted_head: "abc1234".to_string(),
+                head: "def5678".to_string(),
+            },
             EventKind::ReviewSkipped {
                 task: "M1.1".to_string(),
                 attempt: 1,
@@ -1562,7 +1626,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 33, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 34, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {

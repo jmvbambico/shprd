@@ -8,9 +8,9 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import { answerBody, footer, type Card, type CardButton } from "./asks";
 import { reason } from "./useBoard";
 
@@ -19,15 +19,40 @@ export function AskCard({
   client,
   card,
   onAnswered,
+  onReview,
+  onReply,
 }: {
   client: ApiClient;
   card: Card;
   onAnswered: () => Promise<void>;
+  /** Opens the Accept card of a task (the `review` button); the button is not drawn without it. */
+  onReview?: (task: string) => void;
+  /** Puts the cursor in the chat's composer (the `reply` and `ask_assistant` buttons). */
+  onReply?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [typing, setTyping] = useState(false);
   const [draft, setDraft] = useState("");
   const [refusal, setRefusal] = useState<string | null>(null);
+  // The listener that sends a refused answer again once the password dialog is done.
+  const again = useRef<(() => void) | null>(null);
+  useEffect(() => () => again.current?.(), []);
+
+  /** Holds a refused send until the login; dismissing the prompt drops it. */
+  function holdForLogin(send: () => void) {
+    again.current?.();
+    const offLogin = client.onLoggedIn(() => {
+      off();
+      send();
+    });
+    const offDismiss = client.onReauthDismissed(() => off());
+    const off = () => {
+      offLogin();
+      offDismiss();
+      again.current = null;
+    };
+    again.current = off;
+  }
 
   async function answer(text: string) {
     const body = answerBody(card, text);
@@ -40,6 +65,12 @@ export function AskCard({
       await client.answerAsk(body);
       await onAnswered();
     } catch (error) {
+      if (error instanceof ApiError && error.code === "reauth") {
+        // The app's password dialog is up; the answer goes again once it is accepted.
+        holdForLogin(() => void answer(text));
+        setBusy(false);
+        return;
+      }
       setRefusal(reason(error));
       // A refused answer (already answered, expired) leaves a dead card: read the asks again.
       try {
@@ -51,8 +82,27 @@ export function AskCard({
     setBusy(false);
   }
 
+  /** Whether the button can do something here: a service action, or a move this page can make. */
+  function usable(button: CardButton): boolean {
+    if (button.payload !== null) {
+      return true;
+    }
+    if (button.local === "review") {
+      return Boolean(onReview && card.task);
+    }
+    return button.local === "reply" && Boolean(onReply);
+  }
+
   async function act(button: CardButton) {
-    if (button.payload === null || busy) {
+    if (button.payload === null) {
+      if (button.local === "review" && card.task) {
+        onReview?.(card.task);
+      } else if (button.local === "reply") {
+        onReply?.();
+      }
+      return;
+    }
+    if (busy) {
       return;
     }
     if (button.confirm && !window.confirm(`${button.label.replace(/\u2026$/, "")}? This cannot be undone.`)) {
@@ -64,7 +114,20 @@ export function AskCard({
       await client.action(button.payload);
       await onAnswered();
     } catch (error) {
+      if (error instanceof ApiError && error.code === "reauth") {
+        // The app's password dialog is up; the action goes again once it is accepted.
+        holdForLogin(() => void act({ ...button, confirm: false }));
+        setBusy(false);
+        return;
+      }
       setRefusal(reason(error));
+      // A refused action (already decided, the task moved) leaves a card the service
+      // may have retired: read again, as a refused answer does (ND10).
+      try {
+        await onAnswered();
+      } catch {
+        // The refusal stays on the card.
+      }
     }
     setBusy(false);
   }
@@ -80,6 +143,15 @@ export function AskCard({
     return () => clearInterval(timer);
   }, [card.expires]);
   const expired = card.expires !== null && card.expires <= now;
+  // Nothing else re-reads when an ask runs out: the service stops listing it, and
+  // the card goes at the next read instead of staying disabled (ND10).
+  const reread = useRef(onAnswered);
+  reread.current = onAnswered;
+  useEffect(() => {
+    if (expired) {
+      void Promise.resolve(reread.current()).catch(() => undefined);
+    }
+  }, [expired]);
   const note = footer(card, now);
   return (
     <article className="ask-card" data-from={card.from} data-refused={refusal !== null} data-expired={expired} aria-label={card.title}>
@@ -135,10 +207,10 @@ export function AskCard({
           </button>
         )
       ) : null}
-      {card.buttons.some((button) => button.payload !== null) ? (
+      {card.buttons.some(usable) ? (
         <div className="ask-card-options">
           {card.buttons.map((button) =>
-            button.payload === null ? null : (
+            !usable(button) ? null : (
               <button
                 key={button.id}
                 type="button"

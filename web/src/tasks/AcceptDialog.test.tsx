@@ -53,6 +53,18 @@ describe("AcceptDialog", () => {
     expect(screen.getByText("T5-usage.txt")).toBeDefined();
   });
 
+  it("a task that keeps reporting is not re-read, nor blanked to Reading…", async () => {
+    const { api, calls } = scripted(routes());
+    const at = (seq: number) =>
+      board(snapshot([task("T1", "ready", { attempts: [attemptWithReport()], last_status: { message: "m", progress: 1, seq } })]));
+    const props = { client: api, taskId: "T1", device: "desktop" as const, onClose: vi.fn() };
+    const view = render(<AcceptDialog {...props} board={at(1)} />);
+    await waitFor(() => expect(screen.getByText("src/a.rs")).toBeDefined());
+    view.rerender(<AcceptDialog {...props} board={at(2)} />);
+    expect(screen.getByText("src/a.rs")).toBeDefined();
+    expect(calls.filter((c) => c.url.includes("/changes"))).toHaveLength(1);
+  });
+
   it("is a modal on a desktop and a sheet on a phone", () => {
     const { api } = scripted(routes());
     const view = render(
@@ -198,6 +210,19 @@ describe("AcceptDialog", () => {
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("not right"));
     expect(onClose).not.toHaveBeenCalled();
     expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it("Esc in the password step leaves the step and keeps the card (ND10)", async () => {
+    const { api } = scripted(routes({ "POST /api/action": () => refusal(401, "reauth", "enter your password again") }));
+    const onClose = vi.fn();
+    render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await screen.findByLabelText("Your password", {}, { timeout: 10_000 });
+    fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByLabelText("Your password")).toBeNull(), { timeout: 10_000 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 10_000 });
   });
 
   it("Esc and × close it without doing anything", () => {

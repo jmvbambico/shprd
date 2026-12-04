@@ -137,7 +137,7 @@ fn prints_a_json_array_when_asked() {
     write_script(
         &bin,
         "claude",
-        "case \"$1\" in\n  --version) echo '9.9.9 (fake)' ;;\n  auth) exit 1 ;;\nesac",
+        "case \"$1\" in\n  --version) echo '9.9.9 (fake)' ;;\n  auth) echo \'{\"loggedIn\": false}\'; exit 1 ;;\nesac",
     );
     let output = run(&bin, &data, &["--json"]);
     assert!(

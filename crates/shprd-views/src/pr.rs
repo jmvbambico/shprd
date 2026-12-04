@@ -15,6 +15,7 @@
 //! guesses.
 
 use shprd_core::event::{Event, EventKind, Finding, Severity};
+use shprd_core::gate::REVIEW_GATE;
 use shprd_core::state::{OverrideRecord, RunState, Task, TaskStatus};
 
 /// The Markdown body describing `state`, as recorded in `events`.
@@ -38,7 +39,7 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
     let mut out: Vec<String> = Vec::new();
     out.push("## Tasks".to_string());
     out.push(String::new());
-    let tasks: Vec<&Task> = state.tasks.values().collect();
+    let tasks: Vec<&Task> = state.tasks.values().map(|t| &**t).collect();
     if tasks.is_empty() {
         out.push("none".to_string());
     } else {
@@ -104,7 +105,7 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
     if state.escalations.is_empty() {
         out.push("none".to_string());
     } else {
-        for escalation in &state.escalations {
+        for escalation in state.escalations.iter() {
             out.push(format!("- {}", cell(&escalation.body)));
         }
     }
@@ -118,15 +119,108 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
 /// request reads one claim about the review.
 pub const REVIEW_PASSED: &str = "cross-vendor-review: passed";
 
+/// The line a body ends with when no independent review backs the task.
+pub const REVIEW_DEGRADED: &str = "degraded-review";
+
+/// Why `task`'s latest attempt lacks an independent, passing review, or `None`
+/// when it has one: a review that was not degraded, no human override of the
+/// review gate, and a passed `review` gate that carries its reviewer's
+/// provenance.
+pub fn review_gap(task: &Task) -> Option<String> {
+    let Some(attempt) = task.latest_attempt() else {
+        return Some(format!("{}: no attempt to review", task.id));
+    };
+    if attempt.reviews.is_empty() {
+        return Some(format!(
+            "{}: no review was requested for attempt {}",
+            task.id, attempt.n
+        ));
+    }
+    // The request the passing verdict answers decides: an earlier undegraded
+    // request that ran out proves nothing about a verdict a same-vendor
+    // reviewer wrote (a person released it, which is not independence).
+    let answered = attempt
+        .gates
+        .iter()
+        .rev()
+        .find(|gate| gate.gate == REVIEW_GATE)
+        .and_then(|gate| gate.source.as_ref())
+        .and_then(|source| {
+            attempt
+                .reviews
+                .iter()
+                .find(|review| review.seq == source.request_seq)
+        });
+    if let Some(review) = answered.filter(|review| review.degraded) {
+        return Some(format!(
+            "{}: the review that passed attempt {} was degraded ({})",
+            task.id, attempt.n, review.reviewer
+        ));
+    }
+    if !attempt.reviews.iter().any(|review| !review.degraded) {
+        let reviewers: Vec<&str> = attempt
+            .reviews
+            .iter()
+            .map(|review| review.reviewer.as_str())
+            .collect();
+        return Some(format!(
+            "{}: every review requested for attempt {} was degraded ({})",
+            task.id,
+            attempt.n,
+            reviewers.join(", ")
+        ));
+    }
+    // A human who overrode the review gate took the decision themselves: that
+    // is not a cross-vendor review, and the body has to say so.
+    if let Some(record) = task
+        .overrides
+        .iter()
+        .rev()
+        .find(|record| record.rule == REVIEW_GATE)
+    {
+        return Some(format!(
+            "{}: the review gate was overridden ({})",
+            task.id, record.reason
+        ));
+    }
+    match attempt
+        .gates
+        .iter()
+        .rev()
+        .find(|gate| gate.gate == REVIEW_GATE)
+    {
+        // A pass with no provenance proves only that something recorded a
+        // pass: no reviewer wrote the findings it names.
+        Some(gate) if gate.passed && gate.source.is_none() => Some(format!(
+            "{}: review verdict has no reviewer provenance",
+            task.id
+        )),
+        Some(gate) if gate.passed => None,
+        _ => Some(format!(
+            "{}: attempt {} has no passed review gate",
+            task.id, attempt.n
+        )),
+    }
+}
+
+/// The review marker for one task's body: `cross-vendor-review: passed` only
+/// when [`review_gap`] finds nothing, else `degraded-review` and the reason.
+pub fn review_marker(task: &Task) -> String {
+    match review_gap(task) {
+        None => REVIEW_PASSED.to_string(),
+        Some(gap) => format!("{REVIEW_DEGRADED}\n- {gap}"),
+    }
+}
+
 /// The attribution line every generated pull request ends with.
 pub const ATTRIBUTION: &str = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
 
 /// The Markdown body of one task's own pull request, as it is pushed: the
 /// task's facts, the review line, the attribution.
 ///
-/// The review marker is a claim the log already proves: every landing verb asks
-/// [`shprd_core::rules::ready_to_land`] before it builds a body, and that rule
-/// refuses a task whose review was not independent and engine-recorded.
+/// The review marker states the task's real review outcome ([`review_marker`]):
+/// a task that landed with review off, after an accepted failure or after a
+/// degraded review says `degraded-review` and why.
 ///
 /// It lives here rather than in the binary so the service's tick and the CLI's
 /// `land` verb compose one body, byte for byte: a body a reviewer read through
@@ -150,7 +244,7 @@ pub fn task_pr_body_flagged(task: &Task, protected: &[String]) -> String {
         body.push('\n');
     }
     body.push('\n');
-    body.push_str(REVIEW_PASSED);
+    body.push_str(&review_marker(task));
     body.push('\n');
     body.push('\n');
     body.push_str(ATTRIBUTION);
@@ -490,7 +584,7 @@ mod tests {
     #[test]
     fn a_pre_existing_failure_is_labelled_in_the_body() {
         let mut state = fixture::state();
-        let Some(task) = state.tasks.get_mut("M1.1") else {
+        let Some(task) = state.task_mut("M1.1") else {
             panic!("fixture task");
         };
         let Some(report) = task
@@ -716,7 +810,7 @@ mod tests {
     #[test]
     fn a_dropped_task_is_listed_with_the_reason_a_human_gave() {
         let mut state = fixture::many_tasks(1);
-        match state.tasks.get_mut("T00") {
+        match state.task_mut("T00") {
             Some(task) => {
                 task.status = TaskStatus::Dropped;
                 task.dropped_reason = Some("the human changed their mind".to_string());
@@ -842,5 +936,71 @@ mod tests {
             "{flagged}"
         );
         assert!(!task_pr_body_marked(task).contains("Touches protected paths"));
+    }
+
+    /// NA15: a task with no review says `degraded-review`, never `passed`.
+    #[test]
+    fn a_task_body_states_the_real_review_outcome() {
+        let events = retried_events();
+        let state = match RunState::fold(&events) {
+            Ok(state) => state,
+            Err(err) => panic!("the log must fold: {err}"),
+        };
+        let task = &state.tasks["T1"];
+        let body = task_pr_body_marked(task);
+        assert!(body.contains("degraded-review"), "{body}");
+        assert!(!body.contains(REVIEW_PASSED), "{body}");
+    }
+
+    /// QA2: an undegraded request that ran out does not make a verdict a
+    /// same-vendor reviewer wrote, released by a person, independent.
+    #[test]
+    fn a_released_degraded_verdict_is_degraded_review_beside_an_earlier_undegraded_request() {
+        let mut events = retried_events();
+        events.truncate(4); // run, task, spawn, report of attempt 1
+        let n = events.len() as u64;
+        events.push(ev(
+            n + 1,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "claude/m1".to_string(),
+                degraded: false,
+                note: None,
+                head: None,
+            },
+        ));
+        events.push(ev(
+            n + 2,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "codex/m1".to_string(),
+                degraded: true,
+                note: None,
+                head: None,
+            },
+        ));
+        events.push(ev(
+            n + 3,
+            EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: "review".to_string(),
+                findings: vec![],
+                source: Some(ReviewSource {
+                    reviewer: "codex/m1".to_string(),
+                    findings_sha256: "ba7816bf8f01cfea".to_string(),
+                    request_seq: n + 2,
+                }),
+            },
+        ));
+        let state = match RunState::fold(&events) {
+            Ok(state) => state,
+            Err(err) => panic!("the log must fold: {err}"),
+        };
+        let body = task_pr_body_marked(&state.tasks["T1"]);
+        assert!(body.contains("degraded-review"), "{body}");
+        assert!(!body.contains(REVIEW_PASSED), "{body}");
     }
 }

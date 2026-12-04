@@ -30,11 +30,13 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, focused, layout, nextCommand, props, run, setShared, shared, terminals, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import { RepoCache, activeFolder, attach, downNotice, ensureClient, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { finishReview, startReview } from "./lib/optimistic.js";
 import { actionBody, extraActions as more, rowVerb } from "./lib/board.js";
 import {
   WORDS,
+  lockedWords,
   card,
   changeRows,
   changeCounts,
@@ -56,7 +58,7 @@ import {
   whereNow,
   words,
 } from "./lib/accept.js";
-import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
+import { button as panelButton, openAccept, openSettings, panelSurface, segmented, statusGlyph } from "./lib/panel.js";
 import { needsUserKey } from "./lib/userkey.js";
 import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
@@ -146,7 +148,7 @@ export default class Accept extends View {
       //
       // And it repaints only when what the head draws moved (D19): the task, the shown
       // view and the task's agent, or every few seconds for the ages it shows.
-      cx.timer.every(500, (cx) => {
+      everyVisible(cx, 500, (cx) => {
         this.settle();
         const task = this.selected();
         const agent = task ? threadAgent(this.state, task.id) : null;
@@ -220,10 +222,12 @@ export default class Accept extends View {
       this.state = this.cache.get();
       this.failure = null;
       // A row's or the chat's Accept opened this popup to press it: once, now the task is read.
-      if (this.pressOnOpen && !this.headCopy && this.selected()) {
+      // It is taken after the first read whatever it found: a popup opened for a
+      // task that is not on this board must not press by itself on a later read (ND7).
+      if (this.pressOnOpen && !this.headCopy) {
         const action = this.pressOnOpen;
         this.pressOnOpen = null;
-        void this.verb(action);
+        if (this.selected()) void this.verb(action);
       }
       // A 304 on the head is the board it already draws: no repaint (D19).
       if (this.headCopy && !changed && quiet) return;
@@ -336,13 +340,19 @@ export default class Accept extends View {
           return await this.client.action(act ? actionBody(act, task) : { kind: action, task: task.id, ...extra });
         } catch (err) {
           // No user key (no login password set here yet, or cleared): say where to set it.
-          if (err?.code === "reauth" && needsUserKey(action)) this.locked = true;
+          if (err?.code === "reauth" && needsUserKey(action)) {
+            this.locked = true;
+            // Is the password missing, or only this machine's key? The line says which (ND7).
+            this.passwordRead = await this.client.call("GET", "/api/password").catch(() => null);
+          }
           throw err;
         }
       },
     });
     this.busy = null;
     if (sent.ignored) {
+      // Another op is live on the task: say so, never a card that did nothing (ND7).
+      this.error = WORDS.underway;
       this.cx.notify();
       return;
     }
@@ -521,16 +531,10 @@ export default class Accept extends View {
           .on_click(() => this.review(task))
           .child(rowVerb(task))
       : null;
-    return v_flex()
-      .size_full()
+    return panelSurface(t, v_flex())
       .pt(8)
       .pb(12)
       .gap(12)
-      .bg(t.background)
-      .border_1()
-      .border_color(t.border)
-      .rounded(RADIUS.panel)
-      .overflow_hidden()
       .child(
         v_flex()
           .flex_none()
@@ -1049,7 +1053,7 @@ export default class Accept extends View {
     return h_flex()
       .gap(12)
       .items_center()
-      .child(div().flex_1().min_w(0).text_size(TEXT.label).text_color(colors.red).child(WORDS.locked))
+      .child(div().flex_1().min_w(0).text_size(TEXT.label).text_color(colors.red).child(lockedWords(this.passwordRead)))
       .child(
         panelButton(t, "locked-settings", WORDS.openSettings, {
           kind: "secondary",

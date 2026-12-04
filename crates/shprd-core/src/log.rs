@@ -120,29 +120,36 @@ pub enum AppendError {
 
 /// A log read up to its last complete line, and folded.
 ///
-/// Cloning one is cheap: the events and the state are shared. The fold is
-/// all-or-nothing, as [`RunState::fold`] is: once the rules refuse an event,
-/// [`Snapshot::state`] answers that refusal for this log from then on.
+/// Cloning one is cheap: the events and the state are shared. An event the
+/// rules refuse at replay (a build with other rules wrote it) is skipped and
+/// listed in [`Snapshot::skipped`]; the events after it still fold, so one
+/// such event does not make every later read fail. A refused event changes
+/// nothing in the state ([`RunState::apply`] checks before it mutates).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
-    events: Arc<Vec<Event>>,
+    events: Arc<Vec<Arc<Event>>>,
     state: Arc<RunState>,
-    refused: Option<RuleError>,
+    skipped: Vec<(u64, RuleError)>,
     truncated_tail: bool,
 }
 
 impl Snapshot {
     /// Every event, in log order; an event's `seq` is its index plus one.
-    pub fn events(&self) -> &Arc<Vec<Event>> {
+    pub fn events(&self) -> &Arc<Vec<Arc<Event>>> {
         &self.events
     }
 
-    /// The folded state, or the rule that refused an event of the log.
+    /// The folded state. Events the rules refused at replay are left out of it
+    /// (see [`Snapshot::skipped`]); the error arm is kept for callers and is
+    /// never produced.
     pub fn state(&self) -> Result<&Arc<RunState>, RuleError> {
-        match &self.refused {
-            None => Ok(&self.state),
-            Some(refused) => Err(refused.clone()),
-        }
+        Ok(&self.state)
+    }
+
+    /// The `seq` and refusal of every event the fold skipped because the
+    /// rules refuse it, in log order.
+    pub fn skipped(&self) -> &[(u64, RuleError)] {
+        &self.skipped
     }
 
     /// True when the file ended mid-line (see [`ReadOutcome::truncated_tail`]).
@@ -525,6 +532,9 @@ fn one_event(events: Vec<Event>) -> Result<Event, LogError> {
     })
 }
 
+/// How long a writer waits for the log's exclusive lock before giving up.
+const LOG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The log's exclusive lock, released when dropped.
 struct Exclusive<'a> {
     file: &'a File,
@@ -535,10 +545,32 @@ struct Exclusive<'a> {
 impl<'a> Exclusive<'a> {
     /// Waits for and takes the lock on `file`.
     fn take(file: &'a File, path: &'a Path) -> Result<Self, LogError> {
-        file.lock().map_err(|source| LogError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        // Bounded: a holder that hangs must fail one append, not freeze every
+        // writer (and the service's pass) with no message.
+        let deadline = std::time::Instant::now() + LOG_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::Error(source)) => {
+                    return Err(LogError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(LogError::Io {
+                            path: path.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out waiting for the log's lock",
+                            ),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
         Ok(Self {
             file,
             path,
@@ -705,12 +737,13 @@ fn catch_up(cached: &mut Cached, file: &File, path: &Path) -> Result<Snapshot, L
         let events = Arc::make_mut(&mut snapshot.events);
         events.reserve(parsed.len());
         for event in parsed {
-            if snapshot.refused.is_none()
-                && let Err(refused) = state.apply(&event)
-            {
-                snapshot.refused = Some(refused);
+            if let Err(refused) = state.apply(&event) {
+                // Nothing was changed by the refused event; its place in the
+                // sequence is still taken.
+                state.last_seq = event.seq;
+                snapshot.skipped.push((event.seq, refused));
             }
-            events.push(event);
+            events.push(Arc::new(event));
         }
     }
     cached.snapshot.truncated_tail = truncated_tail;
@@ -778,6 +811,16 @@ fn parse_line(text: &[u8], line: usize) -> Result<Event, LogError> {
         Ok(event) => Ok(event),
         Err(source) => match serde_json::from_slice::<Envelope>(text) {
             Ok(envelope) if !crate::event::is_known_kind(&envelope.kind) => Ok(Event {
+                seq: envelope.seq,
+                at_ms: envelope.at_ms,
+                actor: envelope.actor,
+                kind: EventKind::Unknown {
+                    name: envelope.kind,
+                },
+            }),
+            // A known kind carrying a value this build does not know (a new
+            // enum case in a field) is a newer build's event as well.
+            Ok(envelope) if source.to_string().contains("unknown variant") => Ok(Event {
                 seq: envelope.seq,
                 at_ms: envelope.at_ms,
                 actor: envelope.actor,
@@ -1305,7 +1348,14 @@ mod tests {
             append(&mut log, kind);
             let snapshot = load(&path);
             let full = read_all(&log);
-            assert_eq!(**snapshot.events(), full.events);
+            assert_eq!(
+                snapshot
+                    .events()
+                    .iter()
+                    .map(|e| (**e).clone())
+                    .collect::<Vec<_>>(),
+                full.events
+            );
             let expected = match RunState::fold(&full.events) {
                 Ok(state) => state,
                 Err(err) => panic!("fold: {err}"),
@@ -1316,17 +1366,161 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_does_not_fold_says_so_on_every_load() {
+    fn a_refused_event_is_skipped_and_later_reads_still_fold() {
         let dir = tempdir();
         let mut log = open_log(dir.path());
         append(&mut log, started());
         append(&mut log, started());
         let first = load(log.path());
-        assert!(matches!(first.state(), Err(RuleError::RunAlreadyStarted)));
-        append(&mut log, finished());
+        assert!(first.state().is_ok());
+        assert!(matches!(
+            first.skipped(),
+            [(2, RuleError::RunAlreadyStarted)]
+        ));
+        append(&mut log, task_added("T1"));
         let second = load(log.path());
         assert_eq!(second.events().len(), 3, "the events still read");
-        assert!(matches!(second.state(), Err(RuleError::RunAlreadyStarted)));
+        assert!(folded(&second).tasks.contains_key("T1"));
+        assert_eq!(folded(&second).last_seq, 3);
+        assert_eq!(second.skipped().len(), 1);
+    }
+
+    #[test]
+    fn a_new_enum_value_inside_a_known_kind_is_skipped_not_corrupt() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, task_added("T1"));
+        let reported = Event {
+            seq: 3,
+            at_ms: 4_070_908_800_000,
+            actor: Actor::Engine,
+            kind: reported(),
+        };
+        let line = line_of(&reported);
+        let mut value: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(err) => panic!("parse: {err}"),
+        };
+        value["status"] = serde_json::json!("from_a_newer_build");
+        let mut text = match std::fs::read_to_string(log.path()) {
+            Ok(text) => text,
+            Err(err) => panic!("read failed: {err}"),
+        };
+        text.push_str(&format!("{value}\n"));
+        write_raw(log.path(), &text);
+        let snapshot = load(log.path());
+        assert_eq!(snapshot.events().len(), 3);
+        assert!(matches!(
+            snapshot.events()[2].kind,
+            EventKind::Unknown { .. }
+        ));
+        // A body that is simply broken stays corrupt.
+        value["status"] = serde_json::json!(5);
+        text.push_str(&format!("{value}\n"));
+        write_raw(log.path(), &text);
+        assert!(matches!(
+            EventLog::load(log.path()),
+            Err(LogError::Corrupt { .. })
+        ));
+    }
+
+    /// NC15: a new event while an older snapshot is alive must not copy the
+    /// events already held; they are shared, only the pointers are copied.
+    #[test]
+    fn an_append_shares_the_events_an_older_snapshot_holds() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, finished());
+        let older = load(log.path());
+        append(&mut log, status("T1", 1));
+        let newer = load(log.path());
+        assert_eq!(older.events().len(), 2);
+        assert_eq!(newer.events().len(), 3);
+        for index in 0..2 {
+            assert!(
+                std::sync::Arc::ptr_eq(&older.events()[index], &newer.events()[index]),
+                "event {index} was deep-copied"
+            );
+        }
+    }
+
+    /// NS30: an append while an older snapshot is alive copies only the task
+    /// it changes; the other tasks are shared with that snapshot.
+    #[test]
+    fn an_append_shares_the_tasks_an_older_snapshot_holds() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, task_added("T1"));
+        append(&mut log, task_added("T2"));
+        let older = load(log.path());
+        append(&mut log, status("T1", 1));
+        let newer = load(log.path());
+        let (old_state, new_state) = (
+            older.state().unwrap_or_else(|err| panic!("{err}")),
+            newer.state().unwrap_or_else(|err| panic!("{err}")),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&old_state.tasks["T2"], &new_state.tasks["T2"]),
+            "an untouched task was deep-copied by the append"
+        );
+        assert!(old_state.tasks["T1"].last_status.is_none());
+        assert!(new_state.tasks["T1"].last_status.is_some());
+    }
+
+    /// NC15: the run state's own collections (escalations, asks, resources)
+    /// are shared with an older snapshot by an append that does not touch them.
+    /// Before, the `Arc::make_mut` on the state deep-copied every one of them
+    /// (200 escalation records an append); now it bumps three reference counts.
+    #[test]
+    fn an_append_shares_the_run_collections_an_older_snapshot_holds() {
+        let dir = tempdir();
+        let mut log = open_log(dir.path());
+        append(&mut log, started());
+        append(&mut log, task_added("T1"));
+        for n in 0..200 {
+            append(
+                &mut log,
+                EventKind::Escalated {
+                    task: None,
+                    body: format!("need {n}"),
+                    default_action: "wait".to_string(),
+                },
+            );
+        }
+        let older = load(log.path());
+        append(&mut log, status("T1", 1));
+        let newer = load(log.path());
+        let (old_state, new_state) = (
+            older.state().unwrap_or_else(|err| panic!("{err}")),
+            newer.state().unwrap_or_else(|err| panic!("{err}")),
+        );
+        assert_eq!(new_state.escalations.len(), 200);
+        assert!(
+            std::sync::Arc::ptr_eq(&old_state.escalations, &new_state.escalations),
+            "200 escalations were deep-copied by an append that did not touch them"
+        );
+        assert!(std::sync::Arc::ptr_eq(&old_state.asks, &new_state.asks));
+        assert!(std::sync::Arc::ptr_eq(
+            &old_state.resources,
+            &new_state.resources
+        ));
+        // An append that does add one copies for change, and the old snapshot
+        // keeps what it had.
+        append(
+            &mut log,
+            EventKind::Escalated {
+                task: None,
+                body: "one more".to_string(),
+                default_action: "wait".to_string(),
+            },
+        );
+        let latest = load(log.path());
+        let latest_state = latest.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(latest_state.escalations.len(), 201);
+        assert_eq!(new_state.escalations.len(), 200);
     }
 
     #[test]

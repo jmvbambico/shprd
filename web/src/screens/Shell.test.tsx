@@ -78,6 +78,28 @@ describe("Shell: tasks", () => {
     expect(screen.queryByRole("dialog", { name: /T1/ })).toBeNull();
   });
 
+  it("a Drop that was cancelled does not make the next Accept card open on its Drop step", async () => {
+    Object.defineProperty(globalThis, "innerWidth", { value: 1280, configurable: true, writable: true });
+    const t1 = state.tasks[0]!;
+    const withFailed = {
+      ...state,
+      tasks: [t1, { ...t1, id: "T2", title: "Broken thing", status: "failed", derived: { status: "failed" } }],
+    };
+    const { api } = scripted({ ...routes(), "GET /api/state": json(200, withFailed) });
+    render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
+    await screen.findAllByText("Broken thing");
+    fireEvent.click(screen.getByRole("button", { name: "Drop T2" }));
+    await screen.findByRole("dialog", { name: /T2/ });
+    // The Drop step asks why.
+    expect(screen.getByLabelText("Why drop it")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: /T2/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /(Accept|Review) T1/ }));
+    await screen.findByRole("dialog", { name: /T1/ });
+    expect(screen.queryByLabelText("Why drop it")).toBeNull();
+  });
+
   it("opens a task as a full-screen sheet on a phone, with the Accept card as a sheet", async () => {
     Object.defineProperty(globalThis, "innerWidth", { value: 390, configurable: true, writable: true });
     const { api } = scripted(routes());
@@ -103,5 +125,68 @@ describe("Shell: tasks", () => {
     expect(screen.getAllByRole("heading", { name: "Chat" }).length).toBeGreaterThan(0);
     expect(document.querySelector(".agent")).not.toBeNull();
     expect(await screen.findByText("No messages yet")).toBeDefined();
+  });
+});
+
+describe("Shell: run-wide needs (MD14)", () => {
+  const base = {
+    seq: 3,
+    run: { id: "r1", repo: "/r", base_branch: "main", integration_branch: "integration/m11" },
+    tasks: [
+      {
+        id: "T1",
+        title: "Add the board",
+        status: "passed",
+        derived: { status: "ready" },
+        scope: [],
+        acceptance: [],
+        tags: [],
+        skills: [],
+        deps: [],
+        attempts: [],
+        added_at_ms: 0,
+        touched_at_ms: 0,
+        accepted_failure: false,
+      },
+    ],
+    agents: [],
+    needs: [],
+    asks: [],
+    finished: false,
+    spaces: [],
+    live_agents: [],
+    role_titles: {},
+    needs_you: {
+      count: 2,
+      items: [
+        { kind: "run_wide", key: "a", text: "the self-update failed" },
+        { kind: "run_wide", key: "b", text: "pick a model" },
+      ],
+    },
+  };
+  const chat = json(200, { space: "coordinator", program: null, session: null, messages: [], cursor: "", more: false, note: null });
+
+  it("draws two run-wide needs as two rows on a phone, and a click opens the coordinator's chat", async () => {
+    const before = globalThis.innerWidth;
+    Object.defineProperty(globalThis, "innerWidth", { value: 390, configurable: true, writable: true });
+    try {
+      const { api } = scripted(reads({ "GET /api/state": json(200, base), "GET /api/chat": chat }));
+      render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
+      await screen.findAllByRole("button", { name: /the self-update failed/ });
+      expect(screen.getAllByRole("button", { name: /pick a model/ })).toBeDefined();
+      expect(document.querySelectorAll('[data-row="run-wide"]')).toHaveLength(2);
+      // Leave the coordinator: open Chat and pick the task's space.
+      fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+      const picker = (await screen.findByLabelText("Space")) as HTMLSelectElement;
+      fireEvent.change(picker, { target: { value: "T1" } });
+      expect(picker.value).toBe("T1");
+      fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
+      fireEvent.click((await screen.findAllByRole("button", { name: /the self-update failed/ }))[0]!);
+      await screen.findByRole("heading", { name: "Chat" });
+      const after = document.querySelector(".agent-pick select") as HTMLSelectElement;
+      expect(after.value).toBe("coordinator");
+    } finally {
+      Object.defineProperty(globalThis, "innerWidth", { value: before, configurable: true, writable: true });
+    }
   });
 });

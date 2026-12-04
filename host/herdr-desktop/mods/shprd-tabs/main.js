@@ -34,6 +34,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import {
+  agents,
   knownAgents,
   layout,
   nextCommand,
@@ -48,24 +49,32 @@ import {
   window,
 } from "herdr";
 
-import { attach, isMiss, readBoard, reason, singleFlight } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, heldLine, isMiss, onNoService, onReadError, readBoard, reason, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { agentsMoved } from "./lib/agentwatch.js";
 import { followFeed } from "./lib/feed.js";
 import {
   MENU,
   appMenu,
   isCoordinator,
   menuHeight,
+  tabMenuHeight,
   newMenu,
   renamable,
   restartable,
   tabMenu,
 } from "./lib/menu.js";
-import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpace, sweepTaskTabs } from "./lib/panel.js";
+import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpace, paletteCommand, sweepTaskTabs } from "./lib/panel.js";
 import { panelButtons, pillRelease, rememberPanel, seenWith, shownPanel, strayTab, tabRows, coordinatorProgram } from "./lib/tabstrip.js";
-import { RADIUS, TEXT, tone } from "./lib/tokens.js";
+import { RADIUS, TEXT, surfaceInk, tone } from "./lib/tokens.js";
 
 /** How often the bar keeps a shprd space on its coordinator's tab, ms (Herdr's own data, no request). */
 const KEEP_MS = 1000;
+/**
+ * The floor under the bar's look at the shown tab and panel, ms. Herdr's agent state and the
+ * shown tab repaint the bar and ask for a look at once; the timer stays only for the layout's
+ * shown panel, which Herdr gives no change signal for.
+ */
+const LOOK_MS = 2000;
 
 /**
  * How wide the bar has to be for a panel button to keep its word.
@@ -104,6 +113,9 @@ export default class Tabs extends View {
     this.cx = cx;
     this.state = null;
     this.client = null;
+    /** Why the board is held or stale ([`heldLine`]); null when it is fresh. */
+    this.failure = null;
+    this.holding = null;
     /** Harness icons by id (`{icon, tint}`), from the app's known agents: a task tab wears its agent's. */
     this.icons = {};
     this.iconsRead = false;
@@ -129,6 +141,10 @@ export default class Tabs extends View {
     // The pill a left press went down on: a drag to another pill is a `tab.move`,
     // a release on the same one is a `tab.select`.
     this.pressed = null;
+    // One board per repository, as every board pane keeps (ND19): a switch of space
+    // draws the shown repository's board at once, and the bar reads it from the
+    // reader's entry for that repository, not for the one just left.
+    adoptCache(this);
     this.refresh();
     // The board comes from the window's one reader (`lib/feed.js`, D17), and the settings
     // are read again only when the change file moved (a settings write touches it), not
@@ -141,7 +157,9 @@ export default class Tabs extends View {
     });
     // Keeping the coordinator's tab selected may select a tab and write shared state:
     // that is a beat's work, never `render`'s (D19).
+    watchSwitch(this, cx);
     cx.timer.every(KEEP_MS, () => this.keepCoordinator(this.space()));
+    cx.timer.every(LOOK_MS, () => this.look());
     // The keys' way in (`layout:shprd` in keys.json): Ctrl+Shift+N comes here as
     // `new-task`, because this bar is always on screen and the Tasks panel's own
     // mod is not when the panel is hidden — so it is shown first, then asked for
@@ -151,6 +169,8 @@ export default class Tabs extends View {
         const command = await nextCommand();
         if (command === "new-task") openAddTask();
         if (command === "new-space") openNewSpace();
+        // The command palette's shprd entries (`PALETTE` in `lib/jump.js`, `mod.json`).
+        if (paletteCommand(command)) continue;
         // Ctrl+Shift+A: the Tasks panel, shown (never toggled away).
         if (command === "show-tasks") {
           this.showPanel("tasks");
@@ -185,13 +205,19 @@ export default class Tabs extends View {
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
       if (!next.client) {
-        this.client = null;
+        // A service being replaced keeps the pills for a minute under a quiet line (ND21).
+        if (!onNoService(this)) {
+          forgetAll(this);
+          this.failure = downNotice();
+        }
         cx.notify();
         return;
       }
       const restarted = next.client !== this.client && this.client !== null;
       this.client = next.client;
       const changed = await readBoard(this);
+      this.failure = null;
+      this.holding = null;
       // Once, then when the change file moved: a role's new program shows without a
       // restart, and an idle bar asks nothing.
       let settingsMoved = false;
@@ -225,7 +251,7 @@ export default class Tabs extends View {
       // new port rather than dialling a dead one; the pills keep working without
       // it, on the host's status alone.
       if (!isMiss(err)) this.client = null;
-      void reason(err);
+      onReadError(this, err);
     }
     cx.notify();
   }
@@ -264,6 +290,26 @@ export default class Tabs extends View {
     const space = this.space()?.id;
     if (space) this.memory.set(space, child);
     this.cx?.notify?.();
+  }
+
+  /**
+   * What the bar used to do while drawing: closing an ended task's tab when the shown
+   * tab changed, and putting a space's panel back. Both close tabs, write shared
+   * state or run layout commands, which is a beat's work and never `render`'s (D19).
+   */
+  look() {
+    try {
+      const rows = tabRows(this.space(), panes(), this.state, coordinatorProgram(this.settings, this.icons), this.icons);
+      // Leaving a tab is when an ended task's tab can close: sweep when the shown tab changes.
+      const shownTab = rows.find((row) => row.active)?.id ?? null;
+      if (shownTab !== this.sweptActive) {
+        this.sweptActive = shownTab;
+        sweepTaskTabs(this.state);
+      }
+      this.syncPanel();
+    } catch {
+      // A window that is changing has nothing to look at; the next beat will.
+    }
   }
 
   /**
@@ -334,7 +380,11 @@ export default class Tabs extends View {
       mod: "shprd-menu",
       kind: "popup",
       width: MENU.tab,
-      height: menuHeight(rows),
+      height: tabMenuHeight(rows, {
+        restartable: restartable(row, panes()),
+        coordinator: isCoordinator(tab),
+        installed: (this.roster?.programs ?? []).filter((program) => program?.installed).length,
+      }),
       props: { tab: "tab", target: { id: row.id, space: this.space()?.id ?? null } },
     });
   }
@@ -365,7 +415,7 @@ export default class Tabs extends View {
       mod: "shprd-new-menu",
       kind: "popup",
       width: MENU.new,
-      height: menuHeight(rows),
+      height: menuHeight(rows, { status: true }),
       props: { roster: this.roster ?? null },
     });
   }
@@ -435,20 +485,22 @@ export default class Tabs extends View {
   }
 
   render() {
+    syncRepo(this);
     const t = theme();
     const colors = tone(t);
     const space = this.space();
     const rows = tabRows(space, panes(), this.state, coordinatorProgram(this.settings, this.icons), this.icons);
-    // Leaving a tab is when an ended task's tab can close: sweep when the shown tab changes.
-    const shownTab = rows.find((row) => row.active)?.id ?? null;
-    if (shownTab !== this.sweptActive) {
-      this.sweptActive = shownTab;
-      sweepTaskTabs(this.state);
-    }
-    const pills = rows.map((row) => this.pill(t, colors, row));
+    // Herdr's agent state or the shown tab moved: look now, from a task, never from `render` (D19).
+    const moved = agentsMoved(this, agents());
+    if (moved || (rows.find((row) => row.active)?.id ?? null) !== this.sweptActive) this.cx?.spawn?.(async () => this.look());
+    // The shown tab joins the sheet: it takes the program's color under it when the
+    // tab holds one program (or a zoomed one), else the sheet's background.
+    const shown = rows.find((row) => row.active);
+    const onSheet = shown ? panes().filter((p) => p.tab === shown.id) : [];
+    const surface = (onSheet.find((p) => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
+    const pills = rows.map((row) => this.pill(t, colors, row, surface));
     // The buttons are data until they are drawn: the same list is what says which
     // stacks the panel has, and each becomes one element below.
-    this.syncPanel();
     const buttons = panelButtons(this.state, shownPanel(layout()));
     const w = window();
     // A bare window with its own title bar keeps the traffic lights clear: the
@@ -463,8 +515,6 @@ export default class Tabs extends View {
       .gap(3)
       .items_center()
       .bg(t.chrome)
-      .border_b(1)
-      .border_color(t.border)
       .text_size(TEXT.label)
       .on_size_change((size, cx) => {
         this.width = size?.width ?? 0;
@@ -487,6 +537,9 @@ export default class Tabs extends View {
         cx?.stop_propagation?.();
         this.appMenu();
       })
+      .when(heldLine(this) !== null, (el) =>
+        el.child(div().flex_none().text_size(TEXT.id).text_color(t.dim).child(heldLine(this))),
+      )
       .child(
         h_flex()
           .id("tab-scroll")
@@ -598,24 +651,25 @@ export default class Tabs extends View {
    * drawn, because Shepherdr's pill has neither and the badge and the spinner say
    * what matters.
    */
-  pill(t, colors, row) {
+  pill(base, colors, row, surface = null) {
+    // The shown tab is the sheet's top edge: its program's surface, its ink.
+    const t = row.active && surface ? surfaceInk(base, surface) : base;
     const fill = row.tone === "dim" ? t.dim : (colors[row.color ?? row.tone] ?? t.dim);
-    const line = row.active ? t.raised : t.chrome;
+    const sheet = row.active ? surface ?? t.background : t.chrome;
+    const line = sheet;
     return h_flex()
       .id(`tab-${row.id}`)
-      .h(24)
+      .h(row.active ? 36 : 24)
+      .when(row.active, (el) => el.self_end().px(14).rounded_t(10))
+      .when(!row.active, (el) => el.px(8).rounded(RADIUS.control))
       .flex_none()
-      .px(8)
       .gap(6)
       .items_center()
-      .rounded(RADIUS.control)
-      .border_1()
-      .border_color(row.active ? t.border : t.chrome)
-      .bg(row.active ? t.raised : t.chrome)
+      .bg(sheet)
       .text_size(TEXT.body)
       .text_color(row.active ? t.foreground : t.muted)
       .cursor_pointer()
-      .hover((style) => style.bg(t.hover))
+      .when(!row.active, (el) => el.hover((style) => style.bg(t.hover)))
       .on_mouse_down("left", (event, cx) => {
         cx?.stop_propagation?.();
         this.pressed = row;

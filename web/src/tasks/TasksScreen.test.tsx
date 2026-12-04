@@ -46,6 +46,16 @@ describe("TasksScreen states", () => {
     render(<TasksScreen client={none()} board={board(snapshot([]))} onOpen={vi.fn()} onReview={vi.fn()} />);
     expect(screen.getByText("No tasks yet.")).toBeDefined();
   });
+
+  it("a search that hides every row says no match, not 'No tasks yet'", () => {
+    const need = { seq: 1, body: "the self-update failed", default_action: "", kind: "decision", actions: [], key: "k", for_you: true };
+    const state = { ...snapshot([]), needs: [need] } as never;
+    render(<TasksScreen client={none()} board={board(state)} onOpen={vi.fn()} onReview={vi.fn()} />);
+    expect(screen.getAllByText("the self-update failed").length).toBeGreaterThan(0);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "zzz" } });
+    expect(screen.queryByText("No tasks yet.")).toBeNull();
+    expect(screen.getByText(/No tasks match/)).toBeDefined();
+  });
 });
 
 describe("TasksScreen with data", () => {
@@ -135,6 +145,73 @@ describe("TasksScreen verbs", () => {
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({ kind: "task.start", task: "T4" });
   });
 
+  it("a Start refused for a stale password is sent again once the password is entered", async () => {
+    let posts = 0;
+    const { api, calls } = scripted({
+      "POST /api/action": () => {
+        posts += 1;
+        return posts === 1 ? json(401, { code: "reauth", message: "enter your password again" }) : json(200, { ok: true, seq: 5 });
+      },
+    });
+    const reload = vi.fn(async () => undefined);
+    const props = { client: api, onOpen: vi.fn(), onReview: vi.fn() };
+    const view = render(<TasksScreen {...props} board={board(snapshot([task("T4", "to_do")]), { reload })} reauthed={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "Start T4" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeDefined());
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+    view.rerender(<TasksScreen {...props} board={board(snapshot([task("T4", "to_do")]), { reload })} reauthed={1} />);
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(2));
+    expect(calls.filter((c) => c.method === "POST")[1]?.body).toEqual({ kind: "task.start", task: "T4" });
+  });
+
+  it("a Start whose password prompt was dismissed is not sent by a later login", async () => {
+    let posts = 0;
+    const { api, calls } = scripted({
+      "POST /api/action": () => {
+        posts += 1;
+        return posts === 1 ? json(401, { code: "reauth", message: "enter your password again" }) : json(200, { ok: true, seq: 5 });
+      },
+    });
+    const reload = vi.fn(async () => undefined);
+    const props = { client: api, onOpen: vi.fn(), onReview: vi.fn() };
+    const mk = (reauthed: number, reauthCancelled: number) => (
+      <TasksScreen {...props} board={board(snapshot([task("T4", "to_do")]), { reload })} reauthed={reauthed} reauthCancelled={reauthCancelled} />
+    );
+    const view = render(mk(0, 0));
+    fireEvent.click(screen.getByRole("button", { name: "Start T4" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeDefined());
+    view.rerender(mk(0, 1));
+    view.rerender(mk(1, 1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  });
+
+  it("a Start refused again after a dismissed prompt is sent once by the prompt's own login", async () => {
+    let posts = 0;
+    const { api, calls } = scripted({
+      "POST /api/action": () => {
+        posts += 1;
+        return posts <= 2 ? json(401, { code: "reauth", message: "enter your password again" }) : json(200, { ok: true, seq: 5 });
+      },
+    });
+    const reload = vi.fn(async () => undefined);
+    const props = { client: api, onOpen: vi.fn(), onReview: vi.fn() };
+    const mk = (reauthed: number, reauthCancelled: number) => (
+      <TasksScreen {...props} board={board(snapshot([task("T4", "to_do")]), { reload })} reauthed={reauthed} reauthCancelled={reauthCancelled} />
+    );
+    const view = render(mk(0, 0));
+    fireEvent.click(screen.getByRole("button", { name: "Start T4" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(1));
+    view.rerender(mk(0, 1));
+    fireEvent.click(screen.getByRole("button", { name: "Start T4" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(2));
+    view.rerender(mk(1, 1));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(3));
+    view.rerender(mk(2, 1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(3);
+  });
+
   it("a refusal is drawn where the person pressed", async () => {
     const { api } = scripted({
       "POST /api/action": json(409, { code: "conflict", message: "T4 is already started" }),
@@ -167,6 +244,52 @@ describe("TasksScreen add a task", () => {
       deps: [],
     });
     expect(screen.queryByRole("form", { name: "New task" })).toBeNull();
+  });
+
+  function fillForm() {
+    fireEvent.click(screen.getByRole("button", { name: "Add a task" }));
+    const form = screen.getByRole("form", { name: "New task" });
+    fireEvent.change(within(form).getByLabelText("Title"), { target: { value: "Do it" } });
+    fireEvent.change(within(form).getByLabelText("Paths it may change"), { target: { value: "web" } });
+    fireEvent.change(within(form).getByLabelText("What must be true when it is done"), { target: { value: "tests pass" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Add task" }));
+  }
+
+  it("holds a task refused for a stale password, asks inline, and adds it once after the login (MD10)", async () => {
+    let tries = 0;
+    const { api, calls } = scripted({
+      "POST /api/tasks": () => (++tries === 1 ? json(401, { code: "reauth", message: "enter your password again" }) : json(200, { ok: true, seq: 6 })),
+      "POST /api/login": json(200, { ok: true }),
+    });
+    const fullPage = vi.fn();
+    api.onReauth(fullPage);
+    const reload = vi.fn(async () => undefined);
+    render(<TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
+    fillForm();
+    const field = await screen.findByLabelText("Your password");
+    expect(fullPage).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    expect(calls.filter((c) => c.url === "/api/tasks").length).toBe(2);
+    expect(screen.queryByRole("form", { name: "New task" })).toBeNull();
+  });
+
+  it("drops the held task when the inline prompt is cancelled: nothing is added, the form keeps its words (MD10)", async () => {
+    const { api, calls } = scripted({
+      "POST /api/tasks": json(401, { code: "reauth", message: "enter your password again" }),
+      "POST /api/login": json(200, { ok: true }),
+    });
+    render(<TasksScreen client={api} board={board(snapshot([]))} onOpen={vi.fn()} onReview={vi.fn()} />);
+    fillForm();
+    await screen.findByLabelText("Your password");
+    const form = screen.getByRole("form", { name: "New task" });
+    fireEvent.click(within(screen.getByRole("form", { name: "Enter your password again" })).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Your password")).toBeNull();
+    await api.login("pw", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls.filter((c) => c.url === "/api/tasks").length).toBe(1);
+    expect((within(form).getByLabelText("Title") as HTMLInputElement).value).toBe("Do it");
   });
 
   it("keeps the form and says what the service said when it refuses", async () => {

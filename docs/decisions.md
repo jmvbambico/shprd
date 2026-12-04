@@ -165,3 +165,47 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   (fix plan P1-P13 and L1-L8, tasks SHP-71 to SHP-91). The release is now M14;
   rex, tuios and the two cross-machine spikes follow it. See
   [plan.md](plan.md#m13--audit-hardening).
+
+## 2026-12-02
+
+- **M13 is done; M13.5 is the re-audit hardening milestone, between M13 and
+  M14.** M13.5 fixes everything in the re-audit of 2026-12-02 (plan rows
+  T1-T20, tasks SHP-133 to SHP-152) on `integration/m13.5`. No milestone is
+  renumbered: v0.1.0 stays M14. See
+  [plan.md](plan.md#m135--re-audit-hardening).
+
+## 2026-12-03
+
+- **Accept guards against accidents, not a hostile agent (audit NS2, S34).**
+  The person chose this threat model: ask 1796249273168.92737.0 (SHP-144, raised again
+  in attempt 1 after the first ask expired; event seq 426) was answered by the
+  person "(a) Accidents only" (seq 427, actor human). The first ask,
+  1796229249988.46327.0, expired unanswered. The user key stays a `0600` file in
+  `~/.config/shprd`; it keeps an agent that only holds the bearer token, or that
+  acts by mistake, from landing a task. It is not a control against an agent
+  running as the same user that reads the key or the other state files. Not
+  chosen, and still open if the threat changes: the key in the macOS keychain
+  behind user presence (Touch ID or password), or agents under a separate uid
+  or a sandbox profile that denies `~/.config/shprd`. See
+  [remote.md](remote.md#what-accept-guards-against).
+
+## 2026-12-04
+
+- **The merge mode is inside the Accept guard, by every route (audit MS2).**
+  The person decided, after audit round 2, that `tasks.merge` (ask, checks,
+  auto) and its alias `land.merge` need the person like Accept does. The check
+  on `PUT /api/settings` now reads the parsed key, so an alias, padding or case
+  no longer goes round it, and `shprd settings set` / `unset` of the merge mode
+  or a role's permission mode refuses an agent actor and needs the user key.
+  Same threat model as 2026-12-03: it stops the token or a prompt, not an agent
+  that reads the key file or writes the settings file itself. See
+  [remote.md](remote.md#what-accept-guards-against).
+
+- **v0.1.0 ships as the Herdr desktop plugin first.** The person decided that
+  the first release is the Herdr desktop plugin only: release binaries for
+  macOS arm64 and x86_64 with the web app embedded, a Homebrew tap,
+  `shprd install herdr-desktop`, install docs for the desktop, a clean-machine
+  run on the desktop and the `THIRD_PARTY_NOTICES.md` audit. The herdr TUI
+  release (with Linux binaries), the cross-machine spikes, Rex and tuios (last)
+  follow it, in that order. M14 keeps its number. See
+  [plan.md](plan.md#m14--v010).

@@ -2,13 +2,16 @@
 
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { json, refusal, scripted, type Answer } from "../settings/testkit";
-import { ChatView } from "./ChatView";
+import { ANSWER_GRACE_MS, ChatView } from "./ChatView";
 
 afterEach(cleanup);
+
+/** The real setTimeout, kept before any test fakes it. */
+const realTimeout = globalThis.setTimeout.bind(globalThis);
 
 /** A change feed that never answers, so the screen's own reads are all there is. */
 const QUIET: Answer = () => new Promise<Response>(() => undefined);
@@ -25,6 +28,131 @@ function chatPage(over: Record<string, unknown> = {}) {
     ...over,
   };
 }
+
+describe("ChatView: the terminal's question", () => {
+  const question = {
+    id: "q1",
+    header: "Pick",
+    question: "Which one?",
+    options: [
+      { label: "First", description: "" },
+      { label: "Second", description: "" },
+    ],
+    multi_select: false,
+    more: 0,
+    answerable: true,
+  };
+
+  it("draws the buttons again when the record still shows the question after the grace (a3 minor)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": () => json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": () => json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    const second = await screen.findByRole("button", { name: "Second" }, { timeout: 10_000 });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const armed = vi.spyOn(globalThis, "setTimeout");
+    // The answer's reply lands over real macrotasks: wait for the exact state change, the grace timer armed.
+    const graceArmed = async (times: number) => {
+      for (let i = 0; i < 5000 && armed.mock.calls.filter((c) => c[1] === ANSWER_GRACE_MS).length < times; i++) {
+        await new Promise<void>((resolve) => realTimeout(resolve, 0));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+      expect(armed.mock.calls.filter((c) => c[1] === ANSWER_GRACE_MS).length).toBe(times);
+    };
+    try {
+      fireEvent.click(second);
+      await graceArmed(1);
+      expect(screen.getByText(/Sent, waiting for the agent/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Second" })).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ANSWER_GRACE_MS + 10);
+      });
+      expect(screen.getByRole("button", { name: "Second" })).toBeTruthy();
+      expect(screen.queryByText(/Sent, waiting for the agent/)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "First" }));
+      await graceArmed(2);
+      expect(calls.filter((c) => c.method === "POST" && c.url.startsWith("/api/chat/answer")).length).toBe(2);
+    } finally {
+      armed.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds a dialog answer refused for a stale password and sends it once after the login (MS5)", async () => {
+    let tries = 0;
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": () =>
+        ++tries === 1 ? refusal(401, "reauth", "enter your password again") : json(200, { space: "coordinator", answered: true }),
+      "POST /api/login": json(200, { ok: true }),
+    });
+    const fullPage = vi.fn();
+    api.onReauth(fullPage);
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Second" }));
+    const field = await screen.findByLabelText("Your password");
+    expect(fullPage).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    const posts = calls.filter((c) => c.method === "POST" && c.url === "/api/chat/answer");
+    expect(posts.length).toBe(2);
+    expect(posts[1]?.body).toEqual({ space: "coordinator", id: "q1", option: 2 });
+  });
+
+  it("answers with the option pressed, through the service, and says it was sent (D50)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Second" }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 2 });
+  });
+
+  it("counts options from 1: the first button sends 1 and the last sends the option count (SHP-177)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": json(200, { space: "coordinator", answered: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "First" }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 1 });
+  });
+
+  it("draws no buttons for a multi-select question: the service marks it not answerable, so the terminal is where it is answered", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question: { ...question, multi_select: true, answerable: false } })),
+      "GET /api/changes": QUIET,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByTestId("chat-question");
+    expect(screen.queryByRole("button", { name: "First" })).toBeNull();
+    expect(screen.getByTestId("chat-question").textContent).toContain("First / Second");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("puts the buttons back and says why when the answer did not go through", async () => {
+    const { api } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": refusal(409, "conflict", "the question has moved on"),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "First" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("the question has moved on"));
+    expect(screen.getByRole("button", { name: "First" })).toBeDefined();
+  });
+});
 
 describe("ChatView", () => {
   it("says it is reading, before the first page", () => {
@@ -139,6 +267,50 @@ describe("ChatView", () => {
     expect(box.value).toBe("hello");
   });
 
+  it("holds a line refused for a stale password, asks inline, and sends it once after the login (MD10)", async () => {
+    let tries = 0;
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage()),
+      "POST /api/chat": () => (++tries === 1 ? refusal(401, "reauth", "enter your password again") : json(200, { space: "coordinator", sent: true })),
+      "POST /api/login": json(200, { ok: true }),
+      "GET /api/changes": QUIET,
+    });
+    const fullPage = vi.fn();
+    api.onReauth(fullPage);
+    render(<ChatView client={api} space="coordinator" />);
+    const box = (await screen.findByPlaceholderText("Message the coordinator")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "status?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const field = await screen.findByLabelText("Your password");
+    expect(fullPage).not.toHaveBeenCalled();
+    expect(box.value).toBe("status?");
+    fireEvent.change(field, { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(box.value).toBe(""));
+    expect(calls.filter((c) => c.method === "POST" && c.url === "/api/chat").length).toBe(2);
+    expect(screen.queryByLabelText("Your password")).toBeNull();
+  });
+
+  it("drops the held line when the inline prompt is cancelled: nothing is sent, the words stay (MD10)", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage()),
+      "POST /api/chat": refusal(401, "reauth", "enter your password again"),
+      "POST /api/login": json(200, { ok: true }),
+      "GET /api/changes": QUIET,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    const box = (await screen.findByPlaceholderText("Message the coordinator")) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "status?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByLabelText("Your password");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Your password")).toBeNull();
+    await api.login("pw", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls.filter((c) => c.method === "POST" && c.url === "/api/chat").length).toBe(1);
+    expect(box.value).toBe("status?");
+  });
+
   it("does not send an empty message", async () => {
     const { api, calls } = scripted({ "GET /api/chat": json(200, chatPage()), "GET /api/changes": QUIET });
     render(<ChatView client={api} space="coordinator" />);
@@ -161,5 +333,30 @@ describe("ChatView", () => {
     // The new space's first read asks from the start, not from the old cursor.
     const asked = calls.filter((call) => call.url.includes("T2"));
     expect(asked[0]?.url).not.toContain("since=");
+  });
+});
+
+describe("ChatView: a late delivery failure (QD4)", () => {
+  it("shows the failure in a chat that has messages and puts the sent words back", async () => {
+    let page = chatPage({ messages: [{ role: "assistant", text: "hello there", tools: [], at_ms: 1 }] });
+    const { api } = scripted({
+      "GET /api/chat": () => json(200, page),
+      "GET /api/changes": QUIET,
+      "POST /api/chat": () => json(200, { space: "coordinator", sent: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("hello there");
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "my words" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(box.value).toBe(""));
+    page = chatPage({
+      messages: [{ role: "assistant", text: "hello there", tools: [], at_ms: 1 }],
+      failure: "The agent never got your message.",
+    });
+    fireEvent.focus(window);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(await screen.findByText(/The agent never got your message/)).toBeTruthy();
+    await waitFor(() => expect(box.value).toBe("my words"));
   });
 });

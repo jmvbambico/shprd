@@ -182,7 +182,18 @@ impl Ctx {
             .state()
             .map_err(|err| CliError::other(anyhow!(err).context("folding the event log")))?;
         warn_skipped(state);
-        Ok((RunState::clone(state), snapshot.events().clone()))
+        Ok((
+            RunState::clone(state),
+            std::sync::Arc::clone(snapshot.events()),
+        ))
+    }
+
+    /// Like [`Ctx::load`], but the events are owned copies, for the verbs
+    /// whose projectors take a plain `&[Event]`. It costs one copy of the log
+    /// for the verb's run; [`Ctx::load`] copies nothing.
+    pub fn load_owned(&self) -> Result<(RunState, Vec<Event>), CliError> {
+        let (state, events) = self.load()?;
+        Ok((state, events.iter().map(|e| (**e).clone()).collect()))
     }
 
     /// Checks `kind` against the current state, and appends nothing.
@@ -273,7 +284,7 @@ impl Ctx {
 }
 
 /// The events a log was folded from, shared with the process's cache of it.
-pub type Events = std::sync::Arc<Vec<Event>>;
+pub type Events = std::sync::Arc<Vec<std::sync::Arc<Event>>>;
 
 /// Says once per process that the log holds events a newer shprd wrote.
 fn warn_skipped(state: &RunState) {
@@ -704,5 +715,35 @@ mod tests {
     fn a_directory_that_is_not_a_worktree_resolves_to_itself() {
         let temp = TempDir::new().expect("tempdir");
         assert_eq!(run_repo(temp.path()), temp.path());
+    }
+
+    #[test]
+    fn the_cli_shares_the_events_the_log_cache_holds() {
+        use super::{Ctx, SystemClock};
+        use shprd_core::event::{Actor, EventKind};
+        use shprd_core::log::EventLog;
+
+        let temp = TempDir::new().expect("tempdir");
+        let ctx = Ctx::new(temp.path().to_path_buf(), Actor::Engine, false, true);
+        std::fs::create_dir_all(ctx.log_path.parent().expect("parent")).expect("mkdir");
+        let mut log = EventLog::open(&ctx.log_path).expect("open");
+        log.append(
+            Actor::Engine,
+            EventKind::RunStarted {
+                run_id: String::from("r1"),
+                repo: String::from("/repo"),
+                base_branch: String::from("main"),
+                integration_branch: String::from("integration/m1"),
+            },
+            &SystemClock,
+        )
+        .expect("append");
+        let (_, events) = ctx.load().expect("load");
+        let cached = EventLog::load(&ctx.log_path).expect("snapshot");
+        assert!(
+            std::sync::Arc::ptr_eq(&events, cached.events()),
+            "a command must share the cache's events, not copy them"
+        );
+        assert_eq!(events.len(), 1);
     }
 }

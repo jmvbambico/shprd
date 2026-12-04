@@ -798,7 +798,9 @@ impl Gh for RealGh {
         if let Some(token) = token {
             command.env("GH_TOKEN", token);
         }
-        let output = command.output().map_err(|err| err.to_string())?;
+        let output =
+            shprd_core::spawn::output_timeout(&mut command, std::time::Duration::from_secs(60))
+                .map_err(|err| err.to_string())?;
         Ok(GhOut {
             ok: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),

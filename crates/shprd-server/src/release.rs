@@ -158,6 +158,7 @@ mod tests {
                 checks_passed: self.checks,
                 merged: false,
                 head_sha: "abc123".into(),
+                checks_detail: Default::default(),
             })
         }
         fn merge(&self, _: u64, _: &str) -> Result<(), ForgeError> {

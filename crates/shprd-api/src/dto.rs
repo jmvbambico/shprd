@@ -149,6 +149,9 @@ pub enum ReportStatusDto {
     Blocked,
     /// The attempt failed.
     Failed,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::event::ReportStatus> for ReportStatusDto {
@@ -174,6 +177,9 @@ pub enum SeverityDto {
     Minor,
     /// Cosmetic.
     Trivial,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::event::Severity> for SeverityDto {
@@ -298,6 +304,11 @@ pub struct TaskDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub accept_blocked: Option<String>,
+    /// True when `accept_blocked` is a same-vendor review
+    /// (`RuleError::ReviewNotIndependent`): a person's override releases the
+    /// task, so a board offers the Override button for it.
+    #[serde(default)]
+    pub override_releases: bool,
     /// True when the engine's land step waits for this task's Accept (the merge
     /// policy asks, or its diff touches a protected path it did not declare):
     /// exactly the tasks a board shows under For you, each with a working
@@ -333,6 +344,9 @@ pub enum PrStateDto {
     Open,
     /// It was merged: the task's work is in its base branch.
     Merged,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A task's own pull request, as its card reads it.
@@ -393,6 +407,9 @@ pub enum RowActionDto {
     /// Anything else with a button: it reads Review.
     #[default]
     Review,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `true`, for a field that an older service never sent.
@@ -538,6 +555,9 @@ pub enum RemarkAnswerDto {
     FixIt,
     /// Not for this task: a new task takes it.
     FollowUp,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::review::RemarkAnswer> for RemarkAnswerDto {
@@ -551,12 +571,16 @@ impl From<shprd_core::review::RemarkAnswer> for RemarkAnswerDto {
     }
 }
 
-impl From<RemarkAnswerDto> for shprd_core::review::RemarkAnswer {
-    fn from(answer: RemarkAnswerDto) -> Self {
+/// An answer this build does not know (a newer client's) cannot be recorded.
+impl TryFrom<RemarkAnswerDto> for shprd_core::review::RemarkAnswer {
+    type Error = String;
+
+    fn try_from(answer: RemarkAnswerDto) -> Result<Self, String> {
         match answer {
-            RemarkAnswerDto::AcceptedAsIs => Self::AcceptedAsIs,
-            RemarkAnswerDto::FixIt => Self::FixIt,
-            RemarkAnswerDto::FollowUp => Self::FollowUp,
+            RemarkAnswerDto::AcceptedAsIs => Ok(Self::AcceptedAsIs),
+            RemarkAnswerDto::FixIt => Ok(Self::FixIt),
+            RemarkAnswerDto::FollowUp => Ok(Self::FollowUp),
+            RemarkAnswerDto::Unknown => Err("that answer is not one this service knows".into()),
         }
     }
 }
@@ -778,6 +802,56 @@ pub struct NeedDto {
     pub for_you: bool,
 }
 
+/// What a row of the person's needs list is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "NeedsYouKindDto.ts")]
+pub enum NeedsYouKindDto {
+    /// A task that needs the person.
+    #[default]
+    Task,
+    /// A task that is ready for the person's review.
+    Ready,
+    /// The run's integration pull request.
+    IntegrationPr,
+    /// A run-wide card: it names no task.
+    RunWide,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One row of the person's needs list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "NeedsYouItemDto.ts")]
+pub struct NeedsYouItemDto {
+    /// What the row is about.
+    pub kind: NeedsYouKindDto,
+    /// The task, for a task row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task: Option<String>,
+    /// The card's key, for a run-wide row (cards with one key are one row).
+    #[serde(default)]
+    pub key: String,
+    /// The words the row says.
+    pub text: String,
+}
+
+/// The one list of what is waiting on the person, with its count.
+///
+/// Every client draws `items` and shows `count`: the badge cannot say 2 beside
+/// a list that is empty. `count` is the items that are not `ready` (a Ready
+/// task is listed, and counted apart in the board's Ready count).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "NeedsYouDto.ts")]
+pub struct NeedsYouDto {
+    /// How many items need the person (every item but `ready`).
+    pub count: u32,
+    /// The rows: needs-you tasks, ready tasks, the pull request, run-wide cards.
+    pub items: Vec<NeedsYouItemDto>,
+}
+
 /// Whether a card asks the person to choose or only tells them something.
 ///
 /// It is [`shprd_views::cards::CardKind`] with a TypeScript type on it.
@@ -844,6 +918,11 @@ pub struct SnapshotDto {
     pub needs: Vec<NeedDto>,
     /// Every ask still waiting for the person, oldest first.
     pub asks: Vec<AskDto>,
+    /// What is waiting on the person, as one list with its count. Absent from an
+    /// old service: a client then counts for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub needs_you: Option<NeedsYouDto>,
     /// Whether the run has finished.
     pub finished: bool,
     /// The integration pull request, once every task has landed or been
@@ -1394,17 +1473,26 @@ impl Action {
     ///
     /// Through the session door these need a password entered in the last five
     /// minutes ([`crate::remote`]); the loopback token door is exempt because the
-    /// token is already local. Dropping a task and accepting one (which merges
-    /// its work) are the two today; "stop everything" joins them when its action
+    /// token is already local. Dropping a task, accepting one (which merges
+    /// its work), starting, stopping, retrying, reopening, re-sending a brief,
+    /// asking for a new review, readmitting an agent, adding a task (the pass starts it by itself) and syncing the run all count; "stop everything" joins them when its action
     /// exists. It is one place so the rule cannot drift.
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,
-            Self::TaskDrop { .. }
+            Self::TaskAdd { .. }
+                | Self::RunSync { .. }
+                | Self::TaskDrop { .. }
                 | Self::TaskDropMany { .. }
                 | Self::TaskAccept { .. }
                 | Self::TaskOverride { .. }
                 | Self::TaskStart { .. }
+                | Self::TaskStop { .. }
+                | Self::TaskRetry { .. }
+                | Self::TaskResendBrief { .. }
+                | Self::TaskReviewAgain { .. }
+                | Self::TaskReopen { .. }
+                | Self::AgentReadmit { .. }
         )
     }
 
@@ -1656,6 +1744,9 @@ pub enum SettingsSourceDto {
     RepoFile,
     /// The values shprd ships.
     BuiltIn,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One settings key, its value and the layer it came from.
@@ -1729,6 +1820,24 @@ pub struct SettingsPutDto {
     /// Write this repository's entry instead of the person's own defaults.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_repo: bool,
+    /// More keys written to the same layer in the same write, in order, judged
+    /// together with `key`: a program and the values it takes, which no one-key
+    /// write can reach when each alone does not fit the other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<SettingsAlsoDto>,
+}
+
+/// One more key of a [`SettingsPutDto`] write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "SettingsAlsoDto.ts")]
+pub struct SettingsAlsoDto {
+    /// The key to write.
+    pub key: String,
+    /// The value to store, or absent to remove the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "string | number | boolean | Array<string>")]
+    pub value: Option<Value>,
 }
 
 /// One prompt, as the file on this machine holds it.
@@ -1759,6 +1868,9 @@ pub enum PromptStateDto {
     /// The file holds the person's own words, or an older build's untracked
     /// default.
     Edited,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One prompt write: the words to store over the file.
@@ -1900,6 +2012,9 @@ pub enum ModelsSourceDto {
     Command,
     /// The program names no model list at all.
     None,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What `GET /api/roster` answers with: the programs a role may run.
@@ -1988,6 +2103,10 @@ pub struct ChatDto {
     /// The question the agent's terminal is waiting on, when it is: the chat
     /// shows it as a card and answers it with `POST /api/chat/answer`.
     pub question: Option<ChatQuestionDto>,
+    /// A message that failed delivery after the send had already been accepted,
+    /// in words, said once on the next page. It is its own field, not the
+    /// `note`, because a chat that has messages never shows the note.
+    pub failure: Option<String>,
 }
 
 /// One choice of a waiting question.
@@ -2133,6 +2252,9 @@ pub enum SettingsOutcomeDto {
     Removed,
     /// The key was not in the scope's layer, so there was nothing to remove.
     WasUnset,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<shprd_core::settings::Source> for SettingsSourceDto {
@@ -2251,6 +2373,9 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<ReviewDto>(cfg)?,
         one::<AgentDto>(cfg)?,
         one::<NeedDto>(cfg)?,
+        one::<NeedsYouDto>(cfg)?,
+        one::<NeedsYouItemDto>(cfg)?,
+        one::<NeedsYouKindDto>(cfg)?,
         one::<AskKindDto>(cfg)?,
         one::<AskDto>(cfg)?,
         one::<AskListDto>(cfg)?,
@@ -2296,6 +2421,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<SettingsValueDto>(cfg)?,
         one::<SettingsDto>(cfg)?,
         one::<SettingsPutDto>(cfg)?,
+        one::<SettingsAlsoDto>(cfg)?,
         one::<SettingsWriteDto>(cfg)?,
         one::<PromptDto>(cfg)?,
         one::<PromptStateDto>(cfg)?,
@@ -2319,6 +2445,47 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn every_client_read_enum_survives_a_value_from_a_newer_service() {
+        let newer = "\"from_a_newer_build\"";
+        assert_eq!(
+            serde_json::from_str::<RowActionDto>(newer).unwrap(),
+            RowActionDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PrStateDto>(newer).unwrap(),
+            PrStateDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<ReportStatusDto>(newer).unwrap(),
+            ReportStatusDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<SeverityDto>(newer).unwrap(),
+            SeverityDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RemarkAnswerDto>(newer).unwrap(),
+            RemarkAnswerDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<SettingsSourceDto>(newer).unwrap(),
+            SettingsSourceDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<PromptStateDto>(newer).unwrap(),
+            PromptStateDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelsSourceDto>(newer).unwrap(),
+            ModelsSourceDto::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<SettingsOutcomeDto>(newer).unwrap(),
+            SettingsOutcomeDto::Unknown
+        );
+    }
 
     #[test]
     fn an_enum_value_from_a_newer_service_reads_as_unknown() {
@@ -2444,6 +2611,20 @@ mod tests {
         }))
         .expect("a resend");
         assert_eq!(resend.kind(), "task.resend_brief");
+    }
+
+    #[test]
+    fn adding_a_task_and_syncing_the_run_are_destructive_but_a_status_is_not() {
+        let add = Action::from_value(serde_json::json!({"kind": "task.add", "title": "t"}))
+            .expect("an add");
+        assert!(add.is_destructive(), "the pass starts an added task");
+        let sync = Action::from_value(serde_json::json!({"kind": "run.sync"})).expect("a sync");
+        assert!(sync.is_destructive());
+        let status = Action::from_value(serde_json::json!({
+            "kind": "task.status", "task": "T1", "msg": "x",
+        }))
+        .expect("a status");
+        assert!(!status.is_destructive());
     }
 
     #[test]

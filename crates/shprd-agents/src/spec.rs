@@ -41,6 +41,13 @@ pub struct HarnessSpec {
     /// the model. Defaults to `false`, the single-vendor CLI.
     #[serde(default)]
     pub multi_model: bool,
+    /// The model families this single-vendor CLI also runs, because it is
+    /// pointed at a gateway that speaks its API (`claude` behind an
+    /// Anthropic-compatible endpoint serving `glm-5`): a person's override of
+    /// the spec names them, e.g. `["zhipu"]`. Empty by default, so the shipped
+    /// `claude` refuses a model of another vendor's (NA23).
+    #[serde(default)]
+    pub gateway_families: Vec<String>,
     /// The CLI version the facts in this spec were checked against.
     pub verified_version: String,
     /// How to find the CLI and tell whether it is signed in.
@@ -124,6 +131,16 @@ pub struct BlockingPrompt {
     pub name: String,
     /// Case-insensitive screen substring that means the prompt is showing.
     pub pattern: String,
+    /// More case-insensitive substrings that must all be on screen with
+    /// `pattern` for the prompt to count as showing. A generic footer such as
+    /// `Esc to close` is not enough alone, so a dialog names its heading too.
+    #[serde(default)]
+    pub also: Vec<String>,
+    /// How many of the last screen lines are searched. Absent means the
+    /// caller's default; a short window keeps scrollback that only quotes the
+    /// dialog from matching.
+    #[serde(default)]
+    pub lines: Option<usize>,
     /// The text of the menu choice shprd may take for a person, e.g.
     /// `Yes, I trust this folder`: it moves the highlight to the line naming it
     /// and presses Enter. Absent means the prompt is only reported, never

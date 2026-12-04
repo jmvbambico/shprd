@@ -283,9 +283,15 @@ impl HerdrMux {
     /// Poll [`HerdrMux::exit_of`] until the pane's program is gone or the time
     /// is up.
     fn poll_exit(&self, pane: &PaneId, timeout: Duration) -> Result<Outcome> {
-        /// How long between two process-info calls while waiting for an exit.
+        /// How long between two process-info calls while waiting for an exit
+        /// with no event stream to wait on.
         const POLL: Duration = Duration::from_millis(250);
+        /// How long a wait on the event stream runs before the exit is looked
+        /// at again, in case the host exited the program without an event.
+        const RECHECK: Duration = Duration::from_secs(5);
         let started = std::time::Instant::now();
+        // Subscribed before the first look, so an exit between the two is seen.
+        let mut stream = self.exit_stream();
         loop {
             match self.exit_of(pane) {
                 Ok(Some(outcome)) => return Ok(outcome),
@@ -298,7 +304,24 @@ impl HerdrMux {
             if waited >= timeout {
                 return Ok(Outcome::running());
             }
-            std::thread::sleep(POLL.min(timeout - waited));
+            let remaining = timeout - waited;
+            match stream.as_mut() {
+                // Blocks on the host's socket: no process is started while the
+                // program runs.
+                Some(reader) => {
+                    match crate::events::exit_event_within(reader, pane, remaining.min(RECHECK)) {
+                        Some(true) => {
+                            return match self.exit_of(pane) {
+                                Ok(Some(outcome)) => Ok(outcome),
+                                _ => Ok(Outcome::exited(None)),
+                            };
+                        }
+                        Some(false) => {}
+                        None => stream = None,
+                    }
+                }
+                None => std::thread::sleep(POLL.min(remaining)),
+            }
         }
     }
 
@@ -410,13 +433,15 @@ impl HerdrMux {
 ///
 /// herdr reports `idle`, `working`, `blocked`, `done` and `unknown`; anything
 /// else (a newer herdr, a typo) is [`AgentState::Unknown`] so an unknown word
-/// can never look like a finished agent.
+/// can never look like a finished agent. herdr's `done` means "idle, not looked
+/// at yet" (the agent finished a turn and nobody focused the pane), never
+/// "the process ended", so it maps to [`AgentState::Idle`].
 pub(crate) fn map_status(word: &str) -> AgentState {
     match word {
         "working" => AgentState::Working,
         "idle" => AgentState::Idle,
         "blocked" => AgentState::Blocked,
-        "done" => AgentState::Done,
+        "done" => AgentState::Idle,
         _ => AgentState::Unknown,
     }
 }
@@ -458,7 +483,7 @@ mod tests {
         assert_eq!(map_status("working"), AgentState::Working);
         assert_eq!(map_status("idle"), AgentState::Idle);
         assert_eq!(map_status("blocked"), AgentState::Blocked);
-        assert_eq!(map_status("done"), AgentState::Done);
+        assert_eq!(map_status("done"), AgentState::Idle);
         assert_eq!(map_status("unknown"), AgentState::Unknown);
         assert_eq!(map_status("thinking"), AgentState::Unknown);
         assert_eq!(map_status(""), AgentState::Unknown);
@@ -606,6 +631,47 @@ mod tests {
             "the failed spawn is not promised again"
         );
         assert!(mux.capabilities().split, "the other verbs are untouched");
+    }
+
+    /// A `herdr` whose pane is there and whose agent state is `status`: what a
+    /// TUI host shows for a program that ended at start (S4).
+    #[cfg(unix)]
+    fn herdr_with_agent_status(dir: &Path, status: &str) -> HerdrMux {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(dir.join("info.json"), PROCESS_INFO).unwrap();
+        std::fs::write(
+            dir.join("agent.json"),
+            AGENT.replace("\"working\"", &format!("\"{status}\"")),
+        )
+        .unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*process-info*) cat '{0}/info.json';;\n*) cat '{0}/agent.json';;\nesac\n",
+            dir.display()
+        );
+        let temp = dir.join("herdr.tmp");
+        std::fs::write(&temp, script).unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.join("herdr");
+        std::fs::rename(&temp, &bin).unwrap();
+        HerdrMux::with_bin(&bin)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pane_whose_agent_is_done_has_not_exited_and_neither_has_a_working_one() {
+        use shprd_mux::Host;
+        let pane = PaneId::new("w1:p1");
+        let dir = tempfile::tempdir().unwrap();
+        let done = herdr_with_agent_status(dir.path(), "done");
+        assert!(
+            done.exit_of(&pane).unwrap().is_none(),
+            "HERDR-DONE: done is idle-not-looked-at, not a process end"
+        );
+        assert_eq!(done.state_of(&pane).unwrap(), shprd_mux::AgentState::Idle);
+        let dir = tempfile::tempdir().unwrap();
+        let working = herdr_with_agent_status(dir.path(), "working");
+        assert!(working.exit_of(&pane).unwrap().is_none());
     }
 
     /// A herdr that cannot be run is an error, not an output wait that timed

@@ -1870,9 +1870,13 @@ mod tests {
             derive_status(&signal_at(NOW - STARTING_MS + 1_000), &silent, NOW),
             Derived::working(None)
         );
-        assert_ne!(
-            derive_status(&signal_at(NOW - STARTING_MS), &silent, NOW).status,
-            DerivedStatus::Working,
+        // Past the start grace a never-reported agent is judged like a quiet
+        // one: it waits for a reply. The status is asserted, not merely "not
+        // Working". (A program the host cannot report at all is held Working by
+        // the tick's overlay, which never hands the rules a `None` for it.)
+        assert_eq!(
+            derive_status(&signal_at(NOW - STARTING_MS), &silent, NOW),
+            Derived::needs(Need::Reply, REPLY),
             "an agent that never reported must not read Working for ever"
         );
     }
@@ -2189,6 +2193,7 @@ mod tests {
             status: TaskStatus::Failed,
             attempts: Vec::new(),
             overrides: Vec::new(),
+            carried_over: Vec::new(),
             dropped_reason: None,
             pr: None,
             approved_head: None,
@@ -2199,8 +2204,8 @@ mod tests {
             touched_at_ms: 1_000_000,
         };
         stuck.status = TaskStatus::Reported;
-        state.tasks.insert(String::from("T1"), stuck);
-        state.escalations.push(Escalation {
+        state.tasks.insert(String::from("T1"), stuck.into());
+        std::sync::Arc::make_mut(&mut state.escalations).push(Escalation {
             task: Some(String::from("T1")),
             body: String::from(
                 "T1 clashed with work that landed after it; it is being redone on top of the latest (files in conflict: a.rs)",

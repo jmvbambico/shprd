@@ -345,8 +345,24 @@ export function subtitle(space) {
 export function plainSpaces(served, herdrSpaces = []) {
   const ids = new Set(served.map((space) => space.herdr_id).filter(Boolean));
   const names = new Set(served.filter((space) => !space.herdr_id).map((space) => `shprd · ${space.name}`));
-  return (herdrSpaces ?? [])
-    .filter((space) => space?.id && !ids.has(space.id) && !names.has(space.name))
+  // One folder is one space (SHP-222): a Herdr space in a served row's folder, or a second
+  // one in a folder another plain row already has, is the same space listed twice (a folder
+  // added again, or its `shprd · <repo>` coordinator space made twice), not another row.
+  const folders = new Set(served.map((space) => trimFolder(space.folder)).filter(Boolean));
+  const open = (herdrSpaces ?? []).filter((space) => space?.id && !ids.has(space.id) && !names.has(space.name));
+  const chosen = new Map();
+  for (const space of open) {
+    const folder = trimFolder(space.folder);
+    if (folder === "" || folders.has(folder)) continue;
+    const kept = chosen.get(folder);
+    if (!kept || (space.active && !kept.active)) chosen.set(folder, space);
+  }
+  const keep = (space) => {
+    const folder = trimFolder(space.folder);
+    return folder === "" || (!folders.has(folder) && chosen.get(folder) === space);
+  };
+  return open
+    .filter(keep)
     .map((space) => ({
       id: `herdr:${space.id}`,
       herdr: space.id,
@@ -362,40 +378,71 @@ export function plainSpaces(served, herdrSpaces = []) {
 }
 
 /**
- * The Agents pane's rows. Ungrouped: one row per live agent, needs-you first.
- * Grouped: a `head` row per space, then its agents.
+ * One answer of `GET /api/live-agents` as the state the Agents pane keeps:
+ * `views` (one per repository: its `spaces`, `live_agents`, `tasks`,
+ * `role_titles`), and every repository's `spaces` and `tasks` together, which is
+ * what a click resolves a row's space and task against.
+ */
+export function mergeViews(answer) {
+  // A repository the service could not read in time keeps its last rows, marked `stale`.
+  const repos = (answer?.repos ?? []).filter((repo) => repo?.view && typeof repo.view === "object");
+  const views = repos.map((repo) => (repo.stale === true ? { ...repo.view, stale: true } : repo.view));
+  return {
+    version: answer?.version ?? null,
+    stale: (answer?.repos ?? []).filter((repo) => repo?.stale === true).length,
+    views,
+    spaces: views.flatMap((view) => view.spaces ?? []),
+    tasks: views.flatMap((view) => view.tasks ?? []),
+  };
+}
+
+/**
+ * The Agents pane's rows. Ungrouped: one row per live agent of every space,
+ * needs-you first. Grouped: a `head` row per space that has live agents, then its
+ * agents.
  *
- * A row is `{kind: "agent", id, name, role, program, icon, tint, line, glyph, tone, pct,
- * task, space}`; `name` is the task's `id title`, or the space's name for a
- * coordinator.
+ * `state` is one board (`GET /api/state`) or a [`mergeViews`] state holding every
+ * repository's. A row is `{kind: "agent", id, name, role, program, icon, tint, line,
+ * glyph, tone, pct, task, space, spaceName}`; `name` is the task's `id title`, or
+ * the space's name for a coordinator; `space` is the served space id and
+ * `spaceName` its name, which an ungrouped row shows.
  */
 export function agentRows(state, { grouped = false, now = Date.now(), icons = {} } = {}) {
-  const spaces = new Map(spacesOf(state).map((space) => [space.id, space]));
+  const views = Array.isArray(state?.views) ? state.views : [state];
   const order = { needs_you: 0, working: 1, done: 2, idle: 3 };
-  const rows = liveAgents(state, now).map((agent) => {
-    const task = taskOf(state, agent);
-    const shape = agentLook(agent);
-    const harness = icons?.[String(agent.program ?? "")];
-    return {
-      kind: "agent",
-      id: agent.id,
-      name: task ? `${task.id} ${task.title}` : (spaces.get(agent.space)?.name ?? agent.space ?? ""),
-      role: roleTitle(state, agent.role),
-      program: String(agent.program ?? ""),
-      // The harness's icon, from `harnessIcons` (Herdr's own, plus shprd's for Kilo).
-      icon: harness?.icon ?? null,
-      tint: Boolean(harness?.tint),
-      line: agentLine(agent, now),
-      glyph: shape.glyph,
-      tone: shape.tone,
-      color: shape.color,
-      pct: shape.pct,
-      state: agent.state,
-      task: task?.id ?? null,
-      title: task?.title ?? "",
-      space: agent.space ?? null,
-    };
-  });
+  const spaces = new Map();
+  const rows = [];
+  for (const view of views) {
+    const here = new Map(spacesOf(view).map((space) => [space.id, space]));
+    for (const [id, space] of here) spaces.set(id, space);
+    for (const agent of liveAgents(view, now)) {
+      const task = taskOf(view, agent);
+      const shape = agentLook(agent);
+      const harness = icons?.[String(agent.program ?? "")];
+      const home = here.get(agent.space);
+      rows.push({
+        kind: "agent",
+        id: agent.id,
+        name: task ? `${task.id} ${task.title}` : (home?.name ?? agent.space ?? ""),
+        role: roleTitle(view, agent.role),
+        program: String(agent.program ?? ""),
+        // The harness's icon, from `harnessIcons` (Herdr's own, plus shprd's for Kilo).
+        icon: harness?.icon ?? null,
+        tint: Boolean(harness?.tint),
+        line: agentLine(agent, now),
+        glyph: shape.glyph,
+        tone: shape.tone,
+        color: shape.color,
+        pct: shape.pct,
+        state: agent.state,
+        stale: view?.stale === true,
+        task: task?.id ?? null,
+        title: task?.title ?? "",
+        space: agent.space ?? null,
+        spaceName: home?.name ?? agent.space ?? "",
+      });
+    }
+  }
   const sorted = rows.slice().sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9));
   if (!grouped) return sorted;
   const out = [];
@@ -404,6 +451,38 @@ export function agentRows(state, { grouped = false, now = Date.now(), icons = {}
     if (own.length === 0) continue;
     out.push({ kind: "head", id: `head-${id}`, name: space.name, count: own.length });
     out.push(...own);
+  }
+  return out;
+}
+
+/**
+ * The Agents list with the layout's "Helpers" option applied.
+ *
+ * A helper is a task's worker or reviewer (a row with a `task`); the space's
+ * coordinator is the agent they help. With `mode` "folded" a space's helpers
+ * start folded under one "N helpers" row; the person's own fold per space
+ * (`overrides[space]`: true is folded, false is shown) wins over the option and is
+ * kept across restarts. A helper that needs the person always shows. With "show"
+ * and no override of the person's, the rows come back untouched.
+ */
+export function foldHelpers(rows, { mode = "show", overrides = {} } = {}) {
+  const folded = (space) => (typeof overrides[space] === "boolean" ? overrides[space] : mode === "folded");
+  const managed = (space) => mode === "folded" || typeof overrides[space] === "boolean";
+  const counts = new Map();
+  for (const row of rows) if (row.kind === "agent" && row.task) counts.set(row.space, (counts.get(row.space) ?? 0) + 1);
+  const out = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (row.kind !== "agent" || !row.task || !managed(row.space)) {
+      out.push(row);
+      continue;
+    }
+    if (!seen.has(row.space)) {
+      seen.add(row.space);
+      const n = counts.get(row.space);
+      out.push({ kind: "fold", id: `fold-${row.space}`, space: row.space, folded: folded(row.space), count: n, name: `${n} ${n === 1 ? "helper" : "helpers"}` });
+    }
+    if (!folded(row.space) || row.state === "needs_you") out.push(row);
   }
   return out;
 }

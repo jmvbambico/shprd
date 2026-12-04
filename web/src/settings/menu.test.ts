@@ -27,6 +27,9 @@ import {
   roleSelection,
   selectionLabel,
   selectionWrites,
+  fittingWrites,
+  foldSwitch,
+  switchWrites,
 } from "./menu";
 import { ROSTER, row, settings } from "./testkit";
 
@@ -233,5 +236,52 @@ describe("a reviewer's list and a refusal in plain words", () => {
     const plain = plainRefusal(later, roster);
     expect(plain).toBe("Claude Code is the same vendor as a Worker (s) line; pick another harness for review.");
     expect(plainRefusal("`roles.x` would be refused: no `thing` here")).toBe("no thing here");
+  });
+});
+
+describe("a program switch for one repository", () => {
+  const pi = {
+    ...ROSTER.programs[1]!,
+    id: "pi",
+    name: "Pi",
+    vendor: "pi",
+    needs_provider: true,
+    efforts: ["low", "medium"],
+    models: [{ id: "glm", name: "GLM", efforts: ["low", "medium"], default_effort: null, fast: false }],
+    permissions: [{ id: "auto", label: "Auto" }],
+    default_permission: "auto",
+  };
+  const fits = { programs: [ROSTER.programs[0]!, pi] } as never;
+  const doc = settings([
+    row("roles.worker.agent", "claude", "you"),
+    row("roles.worker.model", "opus", "you"),
+    row("roles.worker.effort", "high", "you"),
+    row("roles.worker.fast", true, "you"),
+    row("roles.worker.perm", "bypass", "you"),
+  ]);
+  const before = roleSelection(doc, "worker");
+  const after = { agent: "pi", model: null, effort: null, fast: false, perm: null };
+
+  it("gives the repository the new program's own model, nearest level, no speed and its default access mode", () => {
+    expect(fittingWrites(doc, "worker", after, fits).map((w) => [w.key, w.value])).toEqual([
+      ["roles.worker.model", "glm"],
+      ["roles.worker.effort", "medium"],
+      ["roles.worker.fast", false],
+      ["roles.worker.perm", "auto"],
+    ]);
+  });
+
+  it("writes nothing for Everywhere: every key is the repository's own, and one write carries them all", () => {
+    const writes = switchWrites(doc, fits, "worker", before, after, true);
+    const [one, ...more] = foldSwitch(writes);
+    expect(more).toEqual([]);
+    expect(one!.also!.some((w) => w.key === "roles.worker.agent" && w.value === "pi")).toBe(true);
+    expect(one!.also!.find((w) => w.key === "roles.worker.model" && w.value === "glm")).toBeDefined();
+  });
+
+  it("does not fit the repository for an Everywhere switch, and leaves other writes alone", () => {
+    expect(switchWrites(doc, fits, "worker", before, after, false)).toEqual(selectionWrites("worker", before, after));
+    const lone = [{ key: "roles.worker.model", value: "x" }];
+    expect(foldSwitch(lone)).toEqual(lone);
   });
 });

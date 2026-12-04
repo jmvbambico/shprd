@@ -75,6 +75,10 @@ impl Fixture {
             .header("host", "127.0.0.1")
             .header("authorization", format!("Bearer {}", self.token))
             .header(extra.0, extra.1);
+        // A person's call carries the user key beside the write header.
+        if extra.0 == "x-shprd-user-key" {
+            request = request.header("x-shprd", "1");
+        }
         let body = match body {
             Some(body) => {
                 request = request.header("content-type", "application/json");
@@ -428,6 +432,15 @@ async fn the_health_check_refuses_a_folder_with_no_log_and_a_page() {
         .call_with_header("GET", &uri, None, ("origin", "https://evil.example"))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A no-CORS GET from a page has no Origin, only the browser's own
+    // `Sec-Fetch-Site`: that page is refused too (S37).
+    for site in ["cross-site", "same-site"] {
+        let (status, _) = fx
+            .call_with_header("GET", &uri, None, ("sec-fetch-site", site))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{site}");
+    }
 }
 
 #[tokio::test]
@@ -452,4 +465,420 @@ async fn the_health_check_folds_a_named_repository_the_service_has_not_registere
     assert_eq!(bad["failed"].as_array().unwrap().len(), 1, "{bad}");
     let (_, unnamed) = fx.call("GET", "/api/health/repos", None).await;
     assert_eq!(unnamed["checked"], 0, "{unnamed}");
+}
+
+// ---- SHP-163: the person removes a space ----
+
+/// A service with a home (so a person can set the password and hold the user key).
+async fn with_home(state: &Path, home: &Path) -> Fixture {
+    let mut config = Config::service(state.join("shprd"), Arc::new(Plain));
+    config.home = Some(home.to_path_buf());
+    let service = Service::start(config).await.expect("the service starts");
+    let token = std::fs::read_to_string(&service.info().token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    Fixture {
+        service,
+        token,
+        state: tempfile::tempdir().unwrap(),
+    }
+}
+
+/// Sets the login password and answers the user key the service wrote.
+async fn person_key(fx: &Fixture, home: &Path) -> String {
+    let (status, _) = fx
+        .call(
+            "POST",
+            "/api/password",
+            Some(json!({"password": "a long test passphrase"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    std::fs::read_to_string(shprd_remote::user_key_file(home))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn add_task(root: &str, id: &str, status_done: bool) {
+    use shprd_core::event::{Actor, EventKind};
+    use shprd_core::log::{EventLog, SystemClock};
+    let path = Path::new(root).join(".shprd").join("events.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let fresh = !path.exists();
+    let mut log = EventLog::open(&path).unwrap();
+    if fresh {
+        log.append(
+            Actor::Human,
+            EventKind::RunStarted {
+                run_id: "r1".into(),
+                repo: root.into(),
+                base_branch: "main".into(),
+                integration_branch: "integration/m1".into(),
+            },
+            &SystemClock,
+        )
+        .unwrap();
+    }
+    log.append(
+        Actor::Human,
+        EventKind::TaskAdded {
+            task: id.into(),
+            title: "shprd test".into(),
+            scope: vec!["a.txt".into()],
+            acceptance: vec!["it works".into()],
+            tags: vec![],
+            skills: vec![],
+            deps: vec![],
+        },
+        &SystemClock,
+    )
+    .unwrap();
+    if status_done {
+        log.append(
+            Actor::Human,
+            EventKind::TaskDropped {
+                task: id.into(),
+                reason: "test".into(),
+            },
+            &SystemClock,
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn removing_a_space_needs_the_person_and_forgets_the_repository() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let key = person_key(&fx, home.path()).await;
+    let (_dir, shop) = folder("shop");
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let body = || Some(json!({"folder": shop}));
+
+    // The token alone is not the person.
+    let (status, _) = fx.call("POST", "/api/repos/remove", body()).await;
+    assert_ne!(status, StatusCode::NO_CONTENT);
+    assert_eq!(fx.service.registry().list().len(), 1);
+
+    let (status, out) = fx
+        .call_with_header(
+            "POST",
+            "/api/repos/remove",
+            body(),
+            ("x-shprd-user-key", &key),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+    assert!(fx.service.registry().list().is_empty());
+    // Nothing on disk was deleted.
+    assert!(Path::new(&shop).is_dir());
+    // Removing it twice is a plain not-found.
+    let (status, _) = fx
+        .call_with_header(
+            "POST",
+            "/api/repos/remove",
+            body(),
+            ("x-shprd-user-key", &key),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_space_with_an_unfinished_task_is_refused_by_name_and_a_finished_one_goes() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let key = person_key(&fx, home.path()).await;
+    let (_dir, shop) = folder("shop");
+    add_task(&shop, "T1", false);
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let remove = || {
+        fx.call_with_header(
+            "POST",
+            "/api/repos/remove",
+            Some(json!({"folder": shop})),
+            ("x-shprd-user-key", &key),
+        )
+    };
+    let (status, out) = remove().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert!(out.to_string().contains("T1"), "names the task: {out}");
+    assert_eq!(fx.service.registry().list().len(), 1, "nothing was removed");
+
+    add_task(&shop, "T2", true);
+    // T1 is still open: still refused. Drop it by finishing a fresh repo instead.
+    let (status, _) = remove().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_dir2, done) = folder("done");
+    add_task(&done, "T9", true);
+    fx.call("POST", "/api/repos", Some(json!({"folder": done})))
+        .await;
+    let (status, out) = fx
+        .call_with_header(
+            "POST",
+            "/api/repos/remove",
+            Some(json!({"folder": done})),
+            ("x-shprd-user-key", &key),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+}
+
+#[tokio::test]
+async fn a_removed_space_stays_removed_after_a_restart_until_it_is_added_again() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (_dir, shop) = folder("shop");
+    {
+        let fx = with_home(state.path(), home.path()).await;
+        let key = person_key(&fx, home.path()).await;
+        fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+            .await;
+        let (status, _) = fx
+            .call_with_header(
+                "POST",
+                "/api/repos/remove",
+                Some(json!({"folder": shop})),
+                ("x-shprd-user-key", &key),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    // A new service on the same state: the layout still lists the folder.
+    let fx = with_home(state.path(), home.path()).await;
+    let registry = fx.service.registry();
+    registry.sync(&[shop.clone().into()]);
+    assert!(
+        registry.list().is_empty(),
+        "a layout does not bring it back"
+    );
+    // Adding it by hand (+ / New space, which says `restore`) does.
+    let (status, _) = fx
+        .call(
+            "POST",
+            "/api/repos",
+            Some(json!({"folder": shop, "restore": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(registry.list().len(), 1);
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(registry.list().len(), 1, "and it stays once added again");
+}
+
+#[tokio::test]
+async fn one_read_lists_every_repositorys_space_and_a_held_version_answers_304() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    let (_b, blog) = folder("blog");
+    for path in [&shop, &blog] {
+        let (status, body) = fx
+            .call("POST", "/api/repos", Some(json!({"folder": path})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, all) = fx.call("GET", "/api/live-agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let mut spaces: Vec<String> = all["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|repo| repo["view"]["spaces"].as_array().unwrap().clone())
+        .map(|space| space["id"].as_str().unwrap().to_string())
+        .collect();
+    spaces.sort();
+    assert_eq!(spaces, ["sp-blog", "sp-shop"]);
+
+    // The version the answer carries, sent back, gets no body.
+    let version = all["version"].as_str().unwrap().to_string();
+    let (status, none) = fx
+        .call("GET", &format!("/api/live-agents?since={version}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(none, Value::Null);
+}
+
+#[tokio::test]
+async fn a_slow_repository_is_marked_stale_and_does_not_hold_up_the_others() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    let (_b, blog) = folder("blog");
+    for path in [&shop, &blog] {
+        fx.call("POST", "/api/repos", Some(json!({"folder": path})))
+            .await;
+    }
+    // Both boards built once, so each has a last board.
+    let (_, first) = fx.call("GET", "/api/live-agents", None).await;
+    assert!(
+        first["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["stale"] == false),
+        "{first}"
+    );
+    // Hold the shop's build, and move its log so the cached board is not fresh.
+    let roots = fx.service.registry().list();
+    let held_root = roots.iter().find(|r| r.root.contains("shop")).unwrap();
+    let _held = shprd_server::api::hold_board_build(Path::new(&held_root.root)).await;
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let started = std::time::Instant::now();
+    let (status, all) = fx.call("GET", "/api/live-agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "waited for the held repository: {:?}",
+        started.elapsed()
+    );
+    let repos = all["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "{all}");
+    for repo in repos {
+        let is_shop = repo["view"]["spaces"][0]["id"] == "sp-shop";
+        assert_eq!(repo["stale"], is_shop, "{repo}");
+        assert!(repo["view"].is_object(), "the last board stays: {repo}");
+    }
+}
+
+#[tokio::test]
+async fn delete_repos_refuses_a_space_with_an_unfinished_task() {
+    let fx = fixture().await;
+    let (_dir, shop) = folder("shop");
+    add_task(&shop, "T1", false);
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let (status, out) = fx
+        .call("DELETE", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert!(out.to_string().contains("T1"), "names the task: {out}");
+    assert_eq!(fx.service.registry().list().len(), 1, "still served");
+
+    let (_dir2, idle) = folder("idle");
+    fx.call("POST", "/api/repos", Some(json!({"folder": idle})))
+        .await;
+    let (status, out) = fx
+        .call("DELETE", "/api/repos", Some(json!({"folder": idle})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+}
+
+#[tokio::test]
+async fn a_sync_does_not_retire_a_busy_space() {
+    let fx = fixture().await;
+    let (_a, busy) = folder("busy");
+    let (_b, idle) = folder("idle");
+    add_task(&busy, "T1", false);
+    for path in [&busy, &idle] {
+        fx.call("POST", "/api/repos", Some(json!({"folder": path})))
+            .await;
+    }
+    let (status, _) = fx
+        .call("PUT", "/api/repos", Some(json!({"folders": []})))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let left = fx.service.registry().list();
+    assert_eq!(left.len(), 1, "only the idle space was retired");
+    assert!(left[0].root.contains("busy"));
+}
+
+#[tokio::test]
+async fn showing_a_removed_root_needs_the_restore_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let key = person_key(&fx, home.path()).await;
+    let (_dir, shop) = folder("shop");
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let (status, _) = fx
+        .call_with_header(
+            "POST",
+            "/api/repos/remove",
+            Some(json!({"folder": shop})),
+            ("x-shprd-user-key", &key),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // A pane looking at the folder again does not undo the removal.
+    let (status, _) = fx
+        .call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a plain show is refused");
+    let registry = fx.service.registry();
+    // Before any sync: nothing registered, so no coordinator started.
+    assert!(registry.list().is_empty(), "a plain show registers nothing");
+    registry.sync(&[shop.clone().into()]);
+    assert!(
+        registry.list().is_empty(),
+        "still removed after a plain show"
+    );
+    // The explicit flag restores it.
+    fx.call(
+        "POST",
+        "/api/repos",
+        Some(json!({"folder": shop, "restore": true})),
+    )
+    .await;
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(registry.list().len(), 1);
+}
+
+// ---- SHP-193: a service-wide notice reaches every repository's board ----
+
+#[tokio::test]
+async fn setting_the_first_password_puts_the_notice_on_every_repositorys_board() {
+    let state = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let (_a, shop) = folder("shop");
+    let (_b, blog) = folder("blog");
+    for f in [&shop, &blog] {
+        let (status, body) = fx
+            .call("POST", "/api/repos", Some(json!({"folder": f})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        add_task(f, "T1", false);
+    }
+    person_key(&fx, home.path()).await;
+    for f in [&shop, &blog] {
+        let log =
+            std::fs::read_to_string(Path::new(f).join(".shprd").join("events.jsonl")).unwrap();
+        assert!(
+            log.contains("The login password was set from the desktop"),
+            "{f} has no notice: {log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_password_with_no_run_reaches_the_board() {
+    let state = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let (_a, shop) = folder("shop");
+    let (status, body) = fx
+        .call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // No run was ever started in this repository.
+    person_key(&fx, home.path()).await;
+    let path = Path::new(&shop).join(".shprd").join("events.jsonl");
+    let read = shprd_core::log::EventLog::read_all(&path).unwrap();
+    let state = shprd_core::state::RunState::fold(&read.events).expect("a notice-only log folds");
+    assert!(state.run.is_none());
+    let snap = shprd_server::snapshot::snapshot(&state, 0);
+    assert!(
+        snap.needs
+            .iter()
+            .any(|n| n.task.is_none() && n.body.contains("The login password was set")),
+        "the board draws no notice: {:?}",
+        snap.needs.iter().map(|n| &n.body).collect::<Vec<_>>()
+    );
 }

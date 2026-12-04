@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
@@ -245,6 +245,28 @@ impl std::fmt::Debug for Slot {
     }
 }
 
+/// A shared, late-bound handle to the [`Registry`], carried in every state so a
+/// route that has no repository of its own can still reach all of them.
+#[derive(Clone, Default)]
+pub(crate) struct Boards(Arc<RwLock<std::sync::Weak<Registry>>>);
+
+impl std::fmt::Debug for Boards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Boards").finish_non_exhaustive()
+    }
+}
+
+impl Boards {
+    /// The state of every registered repository; empty when none is (or there is
+    /// no registry), and then the caller falls back to its own repository.
+    pub(crate) fn states(&self) -> Vec<AppState> {
+        let registry = self.0.read().ok().and_then(|weak| weak.upgrade());
+        registry
+            .map(|registry| registry.counted().into_iter().map(|(_, s)| s).collect())
+            .unwrap_or_default()
+    }
+}
+
 /// The repositories one service serves, and how a request finds its own.
 pub struct Registry {
     base: AppState,
@@ -297,7 +319,8 @@ impl Registry {
     /// A registry over the shared `base` state, making slots with `factory`.
     pub(crate) fn new(base: AppState, factory: Option<Arc<dyn RepoFactory>>) -> Arc<Self> {
         let global = router(base.clone());
-        Arc::new(Self {
+        let boards = base.boards.clone();
+        let registry = Arc::new(Self {
             dir: base.state_dir.clone(),
             base,
             factory,
@@ -305,7 +328,11 @@ impl Registry {
             registering: Mutex::new(()),
             ticking: AtomicBool::new(false),
             global,
-        })
+        });
+        if let Ok(mut weak) = boards.0.write() {
+            *weak = Arc::downgrade(&registry);
+        }
+        registry
     }
 
     /// The state every slot shares.
@@ -469,11 +496,30 @@ impl Registry {
     /// coordinator are made if they are not yet. Quick like registering: the
     /// preparation runs on its own thread.
     ///
+    /// A removed root is brought back only when `restore` is set.
+    ///
     /// # Errors
     ///
     /// As [`Registry::register_folder`].
-    pub fn show(&self, folder: &Path) -> Result<RepoInfo, String> {
+    pub fn show(&self, folder: &Path, restore: bool) -> Result<RepoInfo, String> {
+        // A pane looking at a removed folder again does not undo the removal,
+        // and does not register it or start its coordinator: only an explicit
+        // add (New space, `restore`) brings it back.
+        let removed = self.removed_roots();
+        if let Some(root) = removed.iter().find(|root| folder.starts_with(root)) {
+            if restore {
+                self.forget_removal(root);
+            } else {
+                return Err(format!(
+                    "{} was removed: add it with New space to serve it again",
+                    root.display()
+                ));
+            }
+        }
         let found = self.register_folder(folder, false)?;
+        if restore {
+            self.forget_removal(Path::new(&found.root));
+        }
         if let Some(slot) = self
             .slots
             .read()
@@ -495,7 +541,13 @@ impl Registry {
     pub fn sync(&self, folders: &[PathBuf]) -> (Vec<RepoInfo>, Vec<(PathBuf, String)>) {
         let mut wanted = Vec::new();
         let mut failed = Vec::new();
+        let removed = self.removed_roots();
         for folder in folders {
+            // A folder the person removed is not served again by a layout that
+            // still lists it: only adding it by hand (`show`) brings it back.
+            if removed.iter().any(|root| folder.starts_with(root)) {
+                continue;
+            }
             match self.register_folder(folder, false) {
                 Ok(found) => wanted.push(found.id),
                 Err(why) => failed.push((folder.clone(), why)),
@@ -513,9 +565,98 @@ impl Registry {
             })
             .unwrap_or_default();
         for slot in stale {
+            // A space with unfinished work or a live agent is not retired by a
+            // layout that no longer lists it: it stays served until it is idle.
+            if self
+                .removal_blockers(&slot.id)
+                .is_some_and(|why| !why.is_empty())
+            {
+                continue;
+            }
             self.remove(&slot.id);
         }
         (self.list(), failed)
+    }
+
+    /// Where the removed repositories are remembered, so a restart does not
+    /// serve them again.
+    fn removed_file(&self) -> PathBuf {
+        self.dir.join("removed-repos.json")
+    }
+
+    /// The repository roots the person removed, in the order removed.
+    fn removed_roots(&self) -> Vec<PathBuf> {
+        std::fs::read_to_string(self.removed_file())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn write_removed(&self, roots: &[PathBuf]) -> Result<(), String> {
+        let names: Vec<String> = roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        let text = serde_json::to_string(&names).map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
+        std::fs::write(self.removed_file(), text).map_err(|err| err.to_string())
+    }
+
+    /// Takes `root` off the removed list (the person added it again).
+    fn forget_removal(&self, root: &Path) {
+        let mut roots = self.removed_roots();
+        let before = roots.len();
+        roots.retain(|kept| kept != root);
+        if roots.len() != before {
+            let _ = self.write_removed(&roots);
+        }
+    }
+
+    /// What keeps the repository `key` names from being removed now: each
+    /// unfinished task and each live worker or reviewer, in words. `None` when
+    /// no repository is registered under `key`.
+    pub fn removal_blockers(&self, key: &str) -> Option<Vec<String>> {
+        let slot = self.find(key)?;
+        let mut why = Vec::new();
+        if let Ok((folded, _)) = crate::ledger::load(&slot.root) {
+            for task in folded.tasks.values() {
+                if !matches!(
+                    task.status,
+                    shprd_core::state::TaskStatus::Integrated
+                        | shprd_core::state::TaskStatus::Dropped
+                ) {
+                    why.push(format!("{} “{}” is not finished", task.id, task.title));
+                }
+            }
+        }
+        for agent in slot.state.live.rows() {
+            if matches!(agent.role.as_str(), "worker" | "reviewer") && agent.state != "done" {
+                let on = agent.task.as_deref().unwrap_or("a task");
+                why.push(format!("a live {} is running on {on}", agent.role));
+            }
+        }
+        Some(why)
+    }
+
+    /// Removes the repository `key` names: stops serving it, stops its agents
+    /// and remembers the removal across a restart. Its files are not touched.
+    ///
+    /// # Errors
+    ///
+    /// The removal could not be remembered.
+    pub fn forget(&self, key: &str) -> Result<bool, String> {
+        let Some(slot) = self.find(key) else {
+            return Ok(false);
+        };
+        let mut roots = self.removed_roots();
+        if !roots.contains(&slot.root) {
+            roots.push(slot.root.clone());
+        }
+        self.write_removed(&roots)?;
+        Ok(self.remove(&slot.id))
     }
 
     /// Stops serving the repository `key` names; whether there was one.
@@ -639,6 +780,8 @@ impl Registry {
                     .put(sync_repos)
                     .delete(drop_repo),
             )
+            .route("/api/repos/remove", post(remove_repo))
+            .route("/api/live-agents", get(live_agents))
             .layer(middleware::from_fn_with_state(base.clone(), auth::require))
             .layer(middleware::from_fn_with_state(base.clone(), auth::host))
             .layer(middleware::from_fn_with_state(base.clone(), auth::peer))
@@ -796,6 +939,16 @@ async fn health_repos(
     if headers.contains_key(axum::http::header::ORIGIN) {
         return Err(ApiReject::not_found("not found"));
     }
+    // A no-CORS GET from a page carries no `Origin` but does carry the browser's
+    // own `Sec-Fetch-Site`: a page of another site (or another port) is refused
+    // before it can have the service fold every repository (S37).
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        && !matches!(site, "none" | "same-origin")
+    {
+        return Err(ApiReject::not_found("not found"));
+    }
     if let Some(folder) = params.get("folder").map(PathBuf::from) {
         let canon =
             |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -829,6 +982,80 @@ async fn health_repos(
     })))
 }
 
+/// How long `GET /api/live-agents` waits for one repository's board.
+const LIVE_AGENTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// `GET /api/live-agents`: every repository's live agents in one answer, for the
+/// sidebar's Agents list, which shows them across all spaces. One read of the
+/// cached boards instead of a request per repository. `?since=<version>` (or
+/// `If-None-Match`) answers `304` with no body while nothing moved.
+///
+/// The body is `{repos: [{repo, spaces, live_agents, tasks, role_titles}], version}`.
+async fn live_agents(
+    State(registry): State<Arc<Registry>>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    // Every repository is read at once, each with its own budget: one whose
+    // board is slow to build answers from its last board, marked `stale`, and
+    // goes on building in the background for the next read.
+    let reads = registry
+        .counted()
+        .into_iter()
+        .map(|(repo, state)| async move {
+            let root = state.repo.clone();
+            let build = tokio::spawn(async move { crate::api::board_agents(&state).await });
+            let view = match tokio::time::timeout(LIVE_AGENTS_BUDGET, build).await {
+                Ok(Ok(Ok(view))) => Some((view, false)),
+                // A board that cannot be built, or a build that overran: the last one.
+                _ => crate::api::last_board_agents(&root).map(|view| (view, true)),
+            };
+            (repo, view)
+        });
+    let mut repos = Vec::new();
+    for (repo, view) in futures_util::future::join_all(reads).await {
+        match view {
+            Some((view, stale)) => {
+                repos.push(serde_json::json!({"repo": repo.id, "view": *view, "stale": stale}));
+            }
+            // Never built and slow: still named, so the list says so.
+            None => repos.push(serde_json::json!({"repo": repo.id, "view": null, "stale": true})),
+        }
+    }
+    let body = serde_json::to_vec(&serde_json::json!({ "repos": repos })).unwrap_or_default();
+    let version = crate::api::content_version(&body);
+    let known = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .to_string()
+        })
+        .or_else(|| params.get("since").cloned());
+    let mut response = if known.as_deref() == Some(version.as_str()) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )],
+            // The version rides inside the body too, so a client keeps it with the data.
+            crate::api::with_version(body, &version),
+        )
+            .into_response()
+    };
+    if let Ok(value) = format!("\"{version}\"").parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, value);
+    }
+    response
+}
+
 #[derive(Serialize)]
 struct ReposDto {
     repos: Vec<RepoInfo>,
@@ -856,6 +1083,9 @@ async fn list_repos(State(registry): State<Arc<Registry>>) -> Json<ReposDto> {
 #[derive(Deserialize)]
 struct FolderBody {
     folder: String,
+    /// Bring a removed space back (only New space sends it).
+    #[serde(default)]
+    restore: bool,
 }
 
 async fn add_repo(
@@ -864,10 +1094,11 @@ async fn add_repo(
     Json(body): Json<FolderBody>,
 ) -> Result<Json<RepoInfo>, ApiReject> {
     token_only(&door)?;
-    let found = tokio::task::spawn_blocking(move || registry.show(Path::new(&body.folder)))
-        .await
-        .map_err(|err| ApiReject::internal(err.to_string()))?
-        .map_err(ApiReject::bad_request)?;
+    let found =
+        tokio::task::spawn_blocking(move || registry.show(Path::new(&body.folder), body.restore))
+            .await
+            .map_err(|err| ApiReject::internal(err.to_string()))?
+            .map_err(ApiReject::bad_request)?;
     Ok(Json(found))
 }
 
@@ -910,12 +1141,67 @@ async fn sync_repos(
     }))
 }
 
+/// `POST /api/repos/remove {folder}`: the person removes a space from shprd.
+/// Token door plus the user key or password (an agent holding only the token
+/// cannot), refused with the unfinished tasks and live agents named when the
+/// repository is busy. It forgets the repository (and remembers that across a
+/// restart); no file, branch or worktree is deleted.
+async fn remove_repo(
+    State(registry): State<Arc<Registry>>,
+    Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<FolderBody>,
+) -> Result<StatusCode, ApiReject> {
+    token_only(&door)?;
+    crate::remote::require_person(registry.base(), &headers).await?;
+    let folder = body.folder.clone();
+    let reg = Arc::clone(&registry);
+    let blockers = tokio::task::spawn_blocking(move || reg.removal_blockers(&folder))
+        .await
+        .map_err(|err| ApiReject::internal(err.to_string()))?;
+    let Some(blockers) = blockers else {
+        return Err(ApiReject::not_found(format!(
+            "no repository {:?} is registered",
+            body.folder
+        )));
+    };
+    if !blockers.is_empty() {
+        return Err(ApiReject::refused(format!(
+            "this space cannot be removed yet: {}",
+            blockers.join("; ")
+        )));
+    }
+    let folder = body.folder;
+    tokio::task::spawn_blocking(move || registry.forget(&folder))
+        .await
+        .map_err(|err| ApiReject::internal(err.to_string()))?
+        .map_err(ApiReject::internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn drop_repo(
     State(registry): State<Arc<Registry>>,
     Extension(door): Extension<shprd_remote::Door>,
     Json(body): Json<FolderBody>,
 ) -> Result<StatusCode, ApiReject> {
     token_only(&door)?;
+    let folder = body.folder.clone();
+    let reg = Arc::clone(&registry);
+    let blockers = tokio::task::spawn_blocking(move || reg.removal_blockers(&folder))
+        .await
+        .map_err(|err| ApiReject::internal(err.to_string()))?;
+    let Some(blockers) = blockers else {
+        return Err(ApiReject::not_found(format!(
+            "no repository {:?} is registered",
+            body.folder
+        )));
+    };
+    if !blockers.is_empty() {
+        return Err(ApiReject::refused(format!(
+            "this space cannot be stopped yet: {}",
+            blockers.join("; ")
+        )));
+    }
     if registry.unregister(&body.folder) {
         Ok(StatusCode::NO_CONTENT)
     } else {

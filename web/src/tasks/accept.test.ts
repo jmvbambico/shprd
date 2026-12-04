@@ -122,9 +122,35 @@ describe("verbs", () => {
     expect(v.note).toBe("tasks.merge is auto: T1 lands without an approval");
   });
 
+  it("offers Override and the block reason for a same-vendor review, in every merge mode", () => {
+    const held = { ...ready, accept_blocked: "review is not independent", override_releases: true };
+    for (const mode of ["ask", "checks", "auto"]) {
+      const v = verbs(held, mode);
+      expect(v.override).toBe(true);
+      expect(v.note).toBe("Can't accept yet: review is not independent");
+    }
+    expect(verbs({ ...held, accepted_failure: true }, "auto").override).toBe(false);
+    expect(verbs(ready, "auto").override).toBe(false);
+  });
+
+  it("offers Override for a gate-held task without the flag, and tolerates a missing derived", () => {
+    const gated = { ...ready, accept_blocked: "gate: review pending" };
+    expect(verbs(gated, "auto").override).toBe(true);
+    expect(verbs({ ...ready, derived: undefined } as never, "ask").sync).toBe(false);
+  });
+
+  it("offers Reopen for a handed-in task and Sync for one behind its base", () => {
+    expect(verbs({ ...ready, status: "reported" }, "ask").reopen).toBe(true);
+    expect(verbs({ ...ready, status: "passed" }, "ask").reopen).toBe(true);
+    expect(verbs(task("F", "queued", { status: "failed" }), "ask").reopen).toBe(false);
+    const behind = { ...ready, derived: { ...ready.derived, reason: "behind its base" } };
+    expect(verbs(behind, "ask").sync).toBe(true);
+    expect(verbs(ready, "ask").sync).toBe(false);
+  });
+
   it("offers Send back only for a failed attempt, and nothing for a settled task", () => {
     expect(verbs(task("F", "queued", { status: "failed" }), "ask").sendBack).toBe(true);
-    expect(verbs(task("D", "done"), "ask")).toEqual({ accept: false, sendBack: false, drop: false, note: null, acceptBlocked: null });
+    expect(verbs(task("D", "done"), "ask")).toEqual({ accept: false, override: false, reopen: false, sync: false, sendBack: false, drop: false, note: null, acceptBlocked: null });
     expect(whereNow(task("D", "done"))).toBe("Landed: its work is in the base branch.");
     expect(whereNow(null)).toBe("This task is no longer on the board.");
   });

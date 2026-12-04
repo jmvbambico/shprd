@@ -225,6 +225,11 @@ pub(crate) struct AppState {
     /// How a tunnel is built, kept so the manager can be rebuilt when the `PATH`
     /// it looks for programs on is replaced.
     pub(crate) tunnel_factory: Arc<dyn shprd_remote::tunnel::TunnelFactory>,
+    /// The registry of the repositories this service serves, once there is one.
+    ///
+    /// Service-wide notices (a first password, a tunnel started) are posted on
+    /// every registered repository's board through it ([`crate::remote::notify`]).
+    pub(crate) boards: crate::repos::Boards,
 }
 
 /// The directories the binary resolved for the service.
@@ -337,6 +342,7 @@ impl Shared {
             web: crate::web::Source::Embedded,
             tunnels,
             tunnel_factory,
+            boards: crate::repos::Boards::default(),
         };
         Ok((files, state))
     }
@@ -901,6 +907,10 @@ struct Board {
     /// A hash of [`Board::body`]: anything the board shows moves it, and
     /// nothing else does.
     version: Box<str>,
+    /// What the sidebar's Agents list reads of this repository: its space, its
+    /// live agents, the tasks they work on and the role titles. Built with the
+    /// board, so a read of every repository costs a lookup each.
+    agents: Arc<serde_json::Value>,
 }
 
 /// What a built board depends on that a `stat` can see: the log's stamp, and
@@ -919,6 +929,30 @@ thread_local! {
     static BOARD_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The lock that serializes builds of one repository's board.
+///
+/// One lock per repository: a slow host or forge call for one repository must
+/// not hold up the board of another (NS30).
+fn build_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: BuildLocks = std::sync::Mutex::new(Vec::new());
+    build_lock_in(&LOCKS, repo)
+}
+
+/// The build locks of every repository seen, in the order first asked for.
+type BuildLocks = std::sync::Mutex<Vec<(PathBuf, Arc<tokio::sync::Mutex<()>>)>>;
+
+/// [`build_lock`] over `locks`.
+fn build_lock_in(locks: &BuildLocks, repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    // A poisoned map still holds the shared locks: keep serializing.
+    let mut locks = locks.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, lock)) = locks.iter().find(|(path, _)| path == repo) {
+        return lock.clone();
+    }
+    let lock: Arc<tokio::sync::Mutex<()>> = Arc::default();
+    locks.push((repo.to_path_buf(), lock.clone()));
+    lock
+}
+
 /// The board from the cache, built when a stamp it depends on has moved.
 async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     // One build serves every panel: the board is rebuilt when the log's or the
@@ -927,10 +961,8 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     // requests wait for the one build instead of each running their own. A hit
     // costs a few `stat`s and a reference count: no fold, no settings read, no
     // clone and no serialization.
-    static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>> = std::sync::Mutex::new(Vec::new());
-    static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let fresh = |key: &BoardKey| {
-        CACHE.lock().ok().and_then(|cache| {
+        board_cache().lock().ok().and_then(|cache| {
             cache
                 .iter()
                 .find(|(repo, board)| {
@@ -947,7 +979,8 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     if let Some(board) = key.as_ref().and_then(fresh) {
         return Ok(board);
     }
-    let _building = BUILD.lock().await;
+    let build = build_lock(&state.repo);
+    let _building = build.lock().await;
     // Whoever built while this request waited has already answered it. The key
     // is read before the build, so a write during it files the board under the
     // older key and the next request rebuilds.
@@ -958,6 +991,7 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     let mut snapshot = build_snapshot(state).await?;
     let titles_state = state.clone();
     snapshot.role_titles = blocking(move || settings_api::role_titles(&titles_state)).await?;
+    let agents = Arc::new(agents_view(&snapshot));
     let body = serde_json::to_vec(&snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
     #[cfg(test)]
     BOARD_BUILDS.with(|builds| builds.set(builds.get() + 1));
@@ -968,9 +1002,10 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
         body: Bytes::from(body),
         built: Instant::now(),
         key: key.clone().unwrap_or_default(),
+        agents,
     });
     if key.is_some()
-        && let Ok(mut cache) = CACHE.lock()
+        && let Ok(mut cache) = board_cache().lock()
     {
         cache.retain(|(repo, _)| *repo != state.repo);
         cache.push((state.repo.clone(), board.clone()));
@@ -978,9 +1013,63 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     Ok(board)
 }
 
+/// One repository's part of `GET /api/live-agents`: its space, its live agents,
+/// and the id, title and status of each task (an agent's row names its task).
+fn agents_view(snapshot: &SnapshotDto) -> serde_json::Value {
+    let tasks: Vec<serde_json::Value> = snapshot
+        .tasks
+        .iter()
+        .map(|task| {
+            serde_json::json!({
+                "id": task.id,
+                "title": task.title,
+                "space": task.space,
+                "status": task.status,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "spaces": snapshot.spaces,
+        "live_agents": snapshot.live_agents,
+        "tasks": tasks,
+        "role_titles": snapshot.role_titles,
+    })
+}
+
+/// The last Agents-list view built for `repo`, however old: what the list shows
+/// of a repository whose board is slow to build, marked stale.
+pub(crate) fn last_board_agents(repo: &Path) -> Option<Arc<serde_json::Value>> {
+    board_cache()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(path, _)| path == repo)
+        .map(|(_, board)| board.agents.clone())
+}
+
+/// Holds `repo`'s board build lock, so its next build waits: how a test makes a
+/// repository slow.
+#[doc(hidden)]
+pub async fn hold_board_build(repo: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    build_lock(repo).lock_owned().await
+}
+
+type BoardCache = std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>>;
+
+fn board_cache() -> &'static BoardCache {
+    static CACHE: BoardCache = std::sync::Mutex::new(Vec::new());
+    &CACHE
+}
+
+/// The Agents-list view of one repository, from the cached board (rebuilt only
+/// when a stamp it depends on moved).
+pub(crate) async fn board_agents(state: &AppState) -> Result<Arc<serde_json::Value>, ApiReject> {
+    Ok(cached_board(state).await?.agents.clone())
+}
+
 /// A version for `body`: a fixed-key hash, so a rebuild that changed nothing
 /// (and a restart of the same build) still answers `304`.
-fn content_version(body: &[u8]) -> String {
+pub(crate) fn content_version(body: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut hasher);
@@ -989,21 +1078,16 @@ fn content_version(body: &[u8]) -> String {
 
 /// The version of a built snapshot, whose serialization is `body`.
 ///
-/// A clean pass moves its time (`last_tick.at_ms`) every tick, which gave an idle
-/// board a new version (and a full body read for every client) every pass. So the
-/// time is zeroed on the struct and the snapshot serialized again for the hash. A
-/// pass that failed keeps its time in the version: a client toasts each failed pass.
+/// A pass moves its time (`last_tick.at_ms`) every tick, which gave an idle board
+/// (or a board whose pass keeps failing the same way) a new version, and a full
+/// body read for every client, every pass. So the time is zeroed on the struct and
+/// the snapshot serialized again for the hash. What failed stays in the hash: a
+/// pass that fails differently is a new version; the same failure again is not.
 fn snapshot_version(snapshot: &mut SnapshotDto, body: &[u8]) -> Result<String, ApiReject> {
-    let clean_pass = snapshot
-        .last_tick
-        .as_ref()
-        .is_some_and(|tick| tick.failed.is_empty());
-    if !clean_pass {
+    let Some(tick) = snapshot.last_tick.as_mut() else {
         return Ok(content_version(body));
-    }
-    if let Some(tick) = snapshot.last_tick.as_mut() {
-        tick.at_ms = 0;
-    }
+    };
+    tick.at_ms = 0;
     let timeless =
         serde_json::to_vec(&*snapshot).map_err(|err| ApiReject::internal(err.to_string()))?;
     Ok(content_version(&timeless))
@@ -1017,7 +1101,7 @@ fn snapshot_version(snapshot: &mut SnapshotDto, body: &[u8]) -> Result<String, A
 /// serializing the board twice. A client that cannot read the `ETag` header (a
 /// Herdr mod's `fetch` has no headers) reads it here and sends it back as
 /// `?since=`.
-fn with_version(body: Vec<u8>, version: &str) -> Vec<u8> {
+pub(crate) fn with_version(body: Vec<u8>, version: &str) -> Vec<u8> {
     let Some((&b'{', rest)) = body.split_first() else {
         return body;
     };
@@ -1098,6 +1182,7 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
     // Last: the review button's word reads the status the passes above settled.
     crate::snapshot::apply_row_action(&mut snapshot);
+    crate::snapshot::apply_needs_you(&mut snapshot);
     Ok(snapshot)
 }
 
@@ -1145,9 +1230,34 @@ async fn asks(State(state): State<AppState>) -> Result<Json<AskListDto>, ApiReje
 }
 
 /// `POST /api/asks/answer`: answer one ask, exactly once.
-async fn answer(State(state): State<AppState>, body: Bytes) -> Result<Json<AskReply>, ApiReject> {
+///
+/// An answer is an instruction to an agent, so a stale session may not give one
+/// (NS10). An answer that also records what a person alone may decide (an
+/// override, a drop, a proposal's verb) passes the check `/api/action` applies
+/// to the same event: a fresh session, or the token with the user key or the
+/// password (NS1). The bare token is refused for those.
+async fn answer(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Json<AskReply>, ApiReject> {
     let body: AnswerAsk = serde_json::from_slice(&body)
         .map_err(|err| ApiReject::bad_request(format!("the body is not an answer: {err}")))?;
+    state.remote.require_fresh(&door).map_err(login::reject)?;
+    if matches!(door, shprd_remote::Door::Token) {
+        let (repo, task, ask, text) = (
+            state.repo.clone(),
+            body.task.clone(),
+            body.ask.clone(),
+            body.answer.clone(),
+        );
+        let confirms =
+            blocking(move || actions::answer_confirms(&repo, &task, &ask, &text)).await?;
+        if confirms {
+            login::require_person(&state, &headers).await?;
+        }
+    }
     let repo = state.repo.clone();
     let actor = state.actor.clone();
     let hub = state.hub.clone();
@@ -1198,9 +1308,11 @@ async fn task_decisions(
 /// task's review (accepted as is, fix it, follow-up task), as an event.
 async fn answer_remark(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<AskReply>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let body: crate::dto::AnswerRemarkRequest = serde_json::from_slice(&body)
         .map_err(|err| ApiReject::bad_request(format!("the body is not an answer: {err}")))?;
     let repo = state.repo.clone();
@@ -1263,6 +1375,8 @@ async fn chat_send(
     // `attachments[].path` names a file on this machine: only the local token
     // door may use it (a session has no business copying the service's files).
     let paths_ok = matches!(door, shprd_remote::Door::Token);
+    // A stale session may not instruct the coordinator (NS10).
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || chat::send(&state, &body, paths_ok)).await?;
     Ok(Json(answer?))
 }
@@ -1281,9 +1395,11 @@ struct UploadQuery {
 /// service never opens a path a session named.
 async fn chat_upload(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     Query(query): Query<UploadQuery>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let uploads = crate::attachments::uploads_dir(&state.state_dir);
     let name = query.name.unwrap_or_default();
     let id = blocking(move || crate::attachments::stage(&uploads, &name, &body)).await??;
@@ -1293,8 +1409,10 @@ async fn chat_upload(
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on.
 async fn chat_answer(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ChatAnswerReply>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || chat::answer(&state, &body)).await?;
     Ok(Json(answer?))
 }
@@ -1302,8 +1420,10 @@ async fn chat_answer(
 /// `POST /api/chat/stop`: press Escape in a space's agent, as the person.
 async fn chat_stop(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ChatStopReply>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || chat::stop(&state, &body)).await?;
     Ok(Json(answer?))
 }
@@ -1440,31 +1560,7 @@ async fn action(
         Action::TaskAccept { .. } | Action::TaskOverride { .. }
     ) && matches!(door, shprd_remote::Door::Token)
     {
-        // Fail closed: with no password set there is no second factor, so the
-        // bearer alone is refused, and so is an unreadable password file.
-        let set = state.remote.password().is_set_closed();
-        let header_text = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string()
-        };
-        let key = header_text("x-shprd-user-key");
-        let given = header_text("x-shprd-password");
-        let key_ok = !key.is_empty() && login::user_key(&state).is_some_and(|k| k.matches(&key));
-        let ok = set
-            && (key_ok
-                || (!given.is_empty()
-                    && state
-                        .remote
-                        .password()
-                        .verify(&given)
-                        .await
-                        .unwrap_or(false)));
-        if !ok {
-            return Err(ApiReject::reauth());
-        }
+        login::require_person(&state, &headers).await?;
     }
 
     // The context borrows the service, and the work runs on a blocking thread,
@@ -1499,8 +1595,11 @@ async fn action(
 /// subordinate, and the same rules check it either way.
 async fn add_task(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ActionReply>, ApiReject> {
+    // A stale session may not queue work for agents (NS10).
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let hub = state.hub.clone();
     let after_write = state.after_write.clone();
     let reply = blocking(move || tasks::add(&state, &hub, after_write.as_ref(), &body)).await?;
@@ -1530,9 +1629,16 @@ async fn settings(State(state): State<AppState>) -> Result<Json<SettingsDto>, Ap
 async fn put_settings(
     State(state): State<AppState>,
     Extension(door): Extension<shprd_remote::Door>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<SettingsWriteDto>, ApiReject> {
     state.remote.require_fresh(&door).map_err(login::reject)?;
+    // The merge mode and a role's permission mode decide what lands or runs
+    // without the person: over the token door they carry the same proof Accept
+    // does, or an agent could skip Accept by writing `tasks.merge = auto` (NS2).
+    if matches!(door, shprd_remote::Door::Token) && settings_api::needs_person(&body) {
+        login::require_person(&state, &headers).await?;
+    }
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
     answer.map(Json)
 }
@@ -1594,8 +1700,10 @@ async fn agent_output(
 /// `POST /api/agents/{id}/attach`: what to bind a real terminal to.
 async fn agent_attach(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<crate::dto::AgentAttachDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let live = state.live.clone();
     Ok(Json(blocking(move || live.attach(&id)).await??))
 }
@@ -1897,6 +2005,40 @@ mod board_cache_tests {
         (app, repo, state, home)
     }
 
+    /// NS30: one repository's build lock is not another's.
+    #[tokio::test]
+    async fn two_repositories_do_not_share_a_build_lock() {
+        let (one, two) = (
+            super::build_lock(std::path::Path::new("/shprd-test/one")),
+            super::build_lock(std::path::Path::new("/shprd-test/two")),
+        );
+        assert!(!Arc::ptr_eq(&one, &two));
+        assert!(Arc::ptr_eq(
+            &one,
+            &super::build_lock(std::path::Path::new("/shprd-test/one"))
+        ));
+        let _held = one.lock().await;
+        assert!(two.try_lock().is_ok(), "another repository's build waited");
+    }
+
+    /// A panic while the map was held must not hand the next caller a fresh
+    /// lock: the repository keeps its one build lock.
+    #[test]
+    fn a_poisoned_lock_map_still_gives_the_shared_lock() {
+        let locks: super::BuildLocks = std::sync::Mutex::new(Vec::new());
+        let before = super::build_lock_in(&locks, std::path::Path::new("/shprd-test/p"));
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = locks.lock().unwrap();
+                panic!("poison the map");
+            })
+            .join()
+        });
+        assert!(locks.is_poisoned());
+        let after = super::build_lock_in(&locks, std::path::Path::new("/shprd-test/p"));
+        assert!(Arc::ptr_eq(&before, &after), "a poisoned map lost the lock");
+    }
+
     #[tokio::test]
     async fn a_hit_reuses_the_built_board_and_a_settings_change_rebuilds_it() {
         let (app, _repo, _state, home) = app();
@@ -1959,10 +2101,15 @@ mod board_cache_tests {
                 error: "boom".to_string(),
             }]
         };
-        assert_ne!(
+        assert_eq!(
             build(tick(1, failed()), 0),
             build(tick(2, failed()), 0),
-            "a failed pass keeps its time in the version"
+            "the same failure again is no new version"
+        );
+        assert_ne!(
+            build(tick(1, failed()), 0),
+            build(tick(1, vec![]), 0),
+            "a pass that stops failing is one"
         );
         assert_eq!(
             super::clamp_output_lines(usize::MAX),
@@ -2047,26 +2194,21 @@ mod board_cache_tests {
     }
 
     #[test]
-    fn a_write_to_a_log_that_does_not_fold_is_a_read_error_not_a_refusal() {
+    fn a_write_to_a_log_with_a_refused_event_still_lands() {
         let (_app, repo, _state, _home) = app();
         let path = repo.path().join(".shprd").join("events.jsonl");
         let first = std::fs::read_to_string(&path).unwrap();
         let second = first.replacen("\"seq\":1", "\"seq\":2", 1);
         std::fs::write(&path, format!("{first}{second}")).unwrap();
-        let err = crate::ledger::commit(
+        // The second start is refused at replay and skipped; later writes work.
+        let event = crate::ledger::commit(
             repo.path(),
             &Actor::Human,
             EventKind::RunFinished {
                 abandoned: Vec::new(),
             },
         )
-        .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                crate::ledger::CommitError::Read(crate::ledger::ReadError::Fold(_))
-            ),
-            "{err:?}"
-        );
+        .unwrap();
+        assert_eq!(event.seq, 3);
     }
 }

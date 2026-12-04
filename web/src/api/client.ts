@@ -24,6 +24,8 @@ import type {
   ChatDto,
   ChatSendDto,
   ChatSendReply,
+  ChatAnswerDto,
+  ChatAnswerReply,
   ClientMessage,
   LoginReply,
   LoginRequest,
@@ -206,6 +208,8 @@ export class ApiClient {
   #shown: string | null = null;
   readonly #unauthorized = new Set<() => void>();
   readonly #reauth = new Set<() => void>();
+  readonly #loggedIn = new Set<() => void>();
+  readonly #reauthDismissed = new Set<() => void>();
 
   /** Builds a client; the defaults are the browser's own `fetch`/`WebSocket`. */
   constructor(options: ClientOptions = {}) {
@@ -242,6 +246,27 @@ export class ApiClient {
     };
   }
 
+  /** Calls `listener` after a password was accepted (a fresh session), so a refused answer can go again. */
+  onLoggedIn(listener: () => void): () => void {
+    this.#loggedIn.add(listener);
+    return () => {
+      this.#loggedIn.delete(listener);
+    };
+  }
+
+  /** Calls `listener` when the password prompt was dismissed without a password, so a refused action waiting on it is dropped. */
+  onReauthDismissed(listener: () => void): () => void {
+    this.#reauthDismissed.add(listener);
+    return () => {
+      this.#reauthDismissed.delete(listener);
+    };
+  }
+
+  /** Tells every listener of {@link onReauthDismissed} that the password prompt was dismissed. */
+  dismissReauth(): void {
+    this.#emit(this.#reauthDismissed);
+  }
+
   // --- the login door -----------------------------------------------------
 
   /**
@@ -270,10 +295,12 @@ export class ApiClient {
    */
   async login(password: string, remember: boolean): Promise<LoginReply> {
     const body: LoginRequest = { password, remember };
-    return this.#request<LoginReply>("POST", "/api/login", {
+    const reply = await this.#request<LoginReply>("POST", "/api/login", {
       body,
       signOut: false,
     });
+    this.#emit(this.#loggedIn);
+    return reply;
   }
 
   /** `POST /api/logout`: deletes the session and shows the login screen. */
@@ -411,13 +438,18 @@ export class ApiClient {
   }
 
   /** `POST /api/tasks`: add a task, as `shprd agent task add` does. */
-  addTask(body: NewTaskDto): Promise<ActionReply> {
-    return this.#write<ActionReply>("/api/tasks", body);
+  addTask(body: NewTaskDto, options: { inlineReauth?: boolean } = {}): Promise<ActionReply> {
+    return this.#write<ActionReply>("/api/tasks", body, options.inlineReauth);
+  }
+
+  /** `POST /api/chat/answer`: answer the question a space's terminal waits on (the service presses the keys). */
+  answerChat(body: ChatAnswerDto, options: { inlineReauth?: boolean } = {}): Promise<ChatAnswerReply> {
+    return this.#write<ChatAnswerReply>("/api/chat/answer", body, options.inlineReauth);
   }
 
   /** `POST /api/chat`: type one turn into a space's agent. */
-  sendChat(body: ChatSendDto): Promise<ChatSendReply> {
-    return this.#write<ChatSendReply>("/api/chat", body);
+  sendChat(body: ChatSendDto, options: { inlineReauth?: boolean } = {}): Promise<ChatSendReply> {
+    return this.#write<ChatSendReply>("/api/chat", body, options.inlineReauth);
   }
 
   /**
@@ -552,14 +584,14 @@ export class ApiClient {
     return this.#request<T>("GET", path);
   }
 
-  #write<T>(path: string, body: unknown): Promise<T> {
-    return this.#request<T>("POST", path, { body });
+  #write<T>(path: string, body: unknown, inlineReauth = false): Promise<T> {
+    return this.#request<T>("POST", path, { body, inlineReauth });
   }
 
   async #request<T>(
     method: string,
     path: string,
-    options: { body?: unknown; signOut?: boolean } = {},
+    options: { body?: unknown; signOut?: boolean; inlineReauth?: boolean } = {},
   ): Promise<T> {
     const response = await this.#send(method, path, options.body);
     // A conditional read whose answer is the one held: no body.
@@ -567,7 +599,7 @@ export class ApiClient {
       return undefined as T;
     }
     if (!response.ok) {
-      throw await this.#failure(response, options.signOut ?? true);
+      throw await this.#failure(response, options.signOut ?? true, options.inlineReauth ?? false);
     }
     if (response.status === NO_CHANGE) {
       return undefined as T;
@@ -596,9 +628,13 @@ export class ApiClient {
       const same = shown ? list.find((repo) => repo.id === shown || repo.folder === shown) : undefined;
       this.#repo = same?.id ?? list[0]?.id ?? null;
     } catch {
-      this.#repo = null;
+      // One failed lookup must not stick: `undefined` is "not asked yet", so the
+      // next refused request asks again instead of every later one being refused
+      // until a reload (ND10).
+      this.#repo = undefined;
+      return null;
     }
-    return this.#repo;
+    return this.#repo ?? null;
   }
 
   async #send(method: string, path: string, body: unknown): Promise<Response> {
@@ -644,10 +680,13 @@ export class ApiClient {
     }
   }
 
-  async #failure(response: Response, signOut = true): Promise<ApiError> {
+  async #failure(response: Response, signOut = true, inlineReauth = false): Promise<ApiError> {
     const error = await readError(response);
     if (error.code === "reauth") {
-      this.#emit(this.#reauth);
+      // A caller that asks for the password in its own small field opens no full-page prompt.
+      if (!inlineReauth) {
+        this.#emit(this.#reauth);
+      }
     } else if (signOut && error.signsOut) {
       this.#emit(this.#unauthorized);
     }

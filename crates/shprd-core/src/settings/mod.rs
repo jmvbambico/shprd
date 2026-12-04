@@ -829,6 +829,22 @@ impl Key {
         matches!(self, Self::Role { .. } | Self::CrossVendor)
     }
 
+    /// Whether only the person may write this key: the merge mode
+    /// (`tasks.merge`, whatever alias, padding or case it was asked by, since
+    /// this is read from the parsed key) and a role's permission mode. They
+    /// decide what runs or lands with no one watching, so they sit inside the
+    /// Accept guard.
+    pub fn needs_person(&self) -> bool {
+        matches!(
+            self,
+            Self::Task(TaskKey::Merge)
+                | Self::Role {
+                    field: RoleField::Perm,
+                    ..
+                }
+        )
+    }
+
     /// Whether a key resolves inside a repository's committed file.
     pub fn is_repo_allowed(&self) -> bool {
         match self {
@@ -2647,12 +2663,26 @@ impl Loaded {
         change: Option<&Value>,
         task: Option<&Layer>,
     ) -> Resolved {
+        self.preview_all(scope, &[(key.clone(), change.cloned())], task)
+    }
+
+    /// [`Self::preview`] for several changes to one layer at once, applied in
+    /// order: the settings a batch of writes would leave behind, so a set that
+    /// only fits together (a new program and the values it takes) is judged as one.
+    pub fn preview_all(
+        &self,
+        scope: &Scope,
+        changes: &[(Key, Option<Value>)],
+        task: Option<&Layer>,
+    ) -> Resolved {
         let mut file = self.file.clone();
-        match scope {
-            Scope::You => apply(&mut file.you, key, change),
-            Scope::Repo(name) => {
-                let entry = file.repos.entry(name.clone()).or_default();
-                apply(entry, key, change);
+        for (key, change) in changes {
+            match scope {
+                Scope::You => apply(&mut file.you, key, change.as_ref()),
+                Scope::Repo(name) => {
+                    let entry = file.repos.entry(name.clone()).or_default();
+                    apply(entry, key, change.as_ref());
+                }
             }
         }
         resolve(

@@ -253,6 +253,11 @@ pub fn hook(args: &AskHookArgs, repo: Option<&Path>) -> Result<(), CliError> {
     let Some(answer) = wait_for_answer(&queue, &task, &id, timeout_secs) else {
         return Ok(());
     };
+    // The engine closed the card because its prompt is gone: that is no choice,
+    // so the hook says nothing and lets the program ask.
+    if answer.text == shprd_core::state::CLOSED_PROMPT_GONE {
+        return Ok(());
+    }
     let value = decision(
         made.kind,
         made.question.as_deref(),
@@ -320,6 +325,9 @@ pub fn raise(args: &AskRaiseArgs, ctx: &Ctx) -> Result<(), CliError> {
         timeout_secs,
     )?;
     let queue = AskQueue::for_repo(&ctx.root);
+    // The sweep closes the card when this process is gone: a CLI's shell-tool
+    // limit kills a long `ask raise`, and nobody would read the answer after.
+    let _ = queue.set_owner(&task, &id, std::process::id());
     let Some(answer) = wait_for_answer(&queue, &task, &id, timeout_secs) else {
         return Err(CliError::other(anyhow!(
             "no answer within {timeout_secs}s: card {id:?} is still open, so raise it again if the \
@@ -630,7 +638,13 @@ fn default_text(kind: AskKind) -> &'static str {
 /// `PermissionRequest`; a question's answer also goes back as the tool's input
 /// with `answers`, and a plan or permission is an `allow` or a `deny`.
 fn decision(kind: AskKind, question: Option<&str>, input: &Value, answer: &str) -> Value {
-    let denied = is_denial(answer);
+    // A permission or a plan is allowed only by an answer that says yes: free text
+    // that says neither ("nah", "n", "wait", "hmm") is a refusal, never a grant
+    // (S37). A question's free text is its answer, so only a refusal dismisses it.
+    let denied = match kind {
+        AskKind::Question => is_denial(answer),
+        AskKind::Permission | AskKind::Plan => !is_approval(answer) || is_denial(answer),
+    };
     if denied {
         let message = match kind {
             AskKind::Plan => "The person did not approve the plan.".to_string(),
@@ -821,6 +835,41 @@ fn is_denial(answer: &str) -> bool {
         || elided.starts_with("mustn't")
 }
 
+/// Whether an answer to a permission or a plan means "yes": its first word is an
+/// approving one. Anything else, a stray word included, is not an approval.
+fn is_approval(answer: &str) -> bool {
+    let lower = answer.trim_start().to_ascii_lowercase();
+    let word = lower
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|c: char| !c.is_ascii_alphabetic());
+    matches!(
+        word,
+        "allow"
+            | "allowed"
+            | "always"
+            | "approve"
+            | "approved"
+            | "yes"
+            | "y"
+            | "yep"
+            | "yeah"
+            | "yup"
+            | "ok"
+            | "okay"
+            | "sure"
+            | "proceed"
+            | "accept"
+            | "accepted"
+            | "continue"
+            | "lgtm"
+    ) || lower.starts_with("go ahead")
+        || lower.starts_with("do it")
+        || lower.starts_with("sounds good")
+        || lower.starts_with("looks good")
+}
+
 /// An ask id: the time, the process and a counter, so two callers in one
 /// millisecond still differ.
 fn ask_id(now_ms: u64) -> String {
@@ -1003,6 +1052,27 @@ mod tests {
         for answer in ["allow", "approve", "yes", "use SQLite"] {
             assert!(!is_denial(answer), "{answer}");
         }
+    }
+
+    #[test]
+    fn a_permission_is_allowed_only_by_an_answer_that_says_yes() {
+        for answer in ["nah", "n", "wait", "hmm", "later", "what?", "", "deny"] {
+            let value = decision(AskKind::Permission, None, &json!({}), answer);
+            assert_eq!(
+                value["hookSpecificOutput"]["decision"]["behavior"], "deny",
+                "{answer:?} must not allow"
+            );
+        }
+        for answer in ["allow", "Yes", "y", "ok", "Always allow", "go ahead"] {
+            let value = decision(AskKind::Permission, None, &json!({}), answer);
+            assert_eq!(
+                value["hookSpecificOutput"]["decision"]["behavior"], "allow",
+                "{answer:?} allows"
+            );
+        }
+        // A question's free text is still its answer.
+        let value = decision(AskKind::Question, Some("Which?"), &json!({}), "use SQLite");
+        assert_ne!(value["hookSpecificOutput"]["decision"]["behavior"], "deny");
     }
 
     #[test]

@@ -19,6 +19,7 @@ import * as herdr from "herdr";
 
 import { NEW_REPO, WORDS, assistantTabArgs, base, madeOf, offersRepo, pathOf, spaceNewArgs, tilde } from "./lib/newspace.js";
 import { H, RADIUS, TEXT } from "./lib/tokens.js";
+import { ensureClient } from "./lib/client.js";
 
 const { closeOverlay, exec, home, props, run, spaces, theme } = herdr;
 
@@ -127,8 +128,25 @@ export default class NewSpace extends View {
           this.repo.set(folder, true);
         }
         // A folder that already has a space is selected, not given a second one.
-        const same = (path) => String(path ?? "").replace(/\/+$/, "") === folder;
-        const have = (spaces?.() ?? []).find((space) => same(space?.folder));
+        // Compared as the folders they are (symlinks resolved), not as strings (ND18).
+        const real = async (path) => {
+          const text = String(path ?? "").replace(/\/+$/, "");
+          if (!text) return "";
+          try {
+            const out = await exec("sh", ["-c", 'cd -P -- "$1" 2>/dev/null && pwd', "sh", text]);
+            return out.code === 0 && out.stdout.trim() ? out.stdout.trim() : text;
+          } catch {
+            return text;
+          }
+        };
+        const target = await real(folder);
+        let have = null;
+        for (const space of spaces?.() ?? []) {
+          if ((await real(space?.folder)) === target) {
+            have = space;
+            break;
+          }
+        }
         if (have?.id) {
           run("space.select", { id: have.id });
           this.close();
@@ -144,6 +162,7 @@ export default class NewSpace extends View {
         if (out.code !== 0 || answer.error) {
           throw new Error(WORDS.cantSpace(String(answer.error ?? out.stderr ?? "").trim().split("\n").pop()));
         }
+        await this.restoreRepo(folder);
         await this.openAssistant(madeOf(answer));
         this.close();
         return;
@@ -153,6 +172,20 @@ export default class NewSpace extends View {
       this.busy = false;
       cx.notify();
     });
+  }
+
+  /**
+   * Tells the service this folder is added by hand, so a folder the person removed
+   * earlier is served again. Only New space does this; a pane looking at a folder
+   * never does. Best effort: no service up leaves the space to be served later.
+   */
+  async restoreRepo(folder) {
+    try {
+      const client = await ensureClient(this);
+      if (client) await client.forFolder(folder).register(folder, { restore: true });
+    } catch {
+      // The service restores nothing now; the space still opens.
+    }
   }
 
   /**

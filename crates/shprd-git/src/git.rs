@@ -53,6 +53,54 @@ fn timeout_for(args: &[&str]) -> Duration {
     }
 }
 
+/// The lock files a killed git can leave behind in its git directory.
+const STALE_LOCKS: [&str; 5] = [
+    "index.lock",
+    "HEAD.lock",
+    "packed-refs.lock",
+    "shallow.lock",
+    "config.lock",
+];
+
+/// The git directory of the checkout at `dir`: `.git` itself, or the folder a
+/// linked worktree's `.git` file points at. `None` when `dir` is neither.
+fn git_dir_of(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    let path = Path::new(target);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        dir.join(path)
+    })
+}
+
+/// Removes the lock files a timed-out git left in the git directory of `dir`.
+///
+/// Only a lock older than the call's deadline goes: a killed git made its lock
+/// at least that long ago, and a lock younger than that belongs to someone else
+/// who is working right now.
+pub fn clear_stale_locks(dir: &Path, older_than: Duration) {
+    let Some(git_dir) = git_dir_of(dir) else {
+        return;
+    };
+    for name in STALE_LOCKS {
+        let path = git_dir.join(name);
+        let old_enough = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= older_than);
+        if old_enough {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// git in one directory.
 ///
 /// Every call runs `git` directly, with prompts disabled and messages forced
@@ -84,8 +132,13 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
-        let output = spawn::output_timeout(&mut command, timeout_for(args))
-            .map_err(|source| GitError::Spawn { source })?;
+        let timeout = timeout_for(args);
+        let output = spawn::output_timeout(&mut command, timeout).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::TimedOut {
+                clear_stale_locks(&self.dir, timeout);
+            }
+            GitError::Spawn { source }
+        })?;
         if !output.status.success() {
             return Err(GitError::Failed {
                 args: args.iter().map(|arg| (*arg).to_string()).collect(),
@@ -165,7 +218,34 @@ fn trim_one_newline(mut text: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
+
+    #[test]
+    fn a_timeout_clears_only_old_git_locks() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let git_dir = temp.path().join(".git");
+        std::fs::create_dir_all(&git_dir).expect("git dir");
+        let old = git_dir.join("index.lock");
+        let young = git_dir.join("HEAD.lock");
+        for path in [&old, &young] {
+            std::fs::write(path, "").expect("lock");
+        }
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .expect("open")
+            .set_modified(long_ago)
+            .expect("mtime");
+        clear_stale_locks(temp.path(), Duration::from_secs(60));
+        assert!(!old.exists(), "an old lock is stale");
+        assert!(
+            young.exists(),
+            "a young lock belongs to someone working now"
+        );
+    }
 
     #[test]
     fn one_trailing_newline_goes() {

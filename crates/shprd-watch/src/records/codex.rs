@@ -12,8 +12,9 @@
 use std::path::Path;
 
 use super::{
-    Cut, NUDGE_MARK, ReadError, RecordError, Scan, Usage, classify, classify_coded,
+    Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, Usage, classify, classify_coded,
     cut_incremental, each_json_line, parse_rfc3339_ms, secs_to_ms, status_of, truncate,
+    value_words,
 };
 
 /// Scan one Codex rollout for errors and usage.
@@ -76,9 +77,45 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
         let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match (line.get("type").and_then(|v| v.as_str()), kind) {
             (Some("event_msg"), "task_started") => *cut = None,
+            // Codex's own `error` event is how a provider failure is recorded
+            // (`codex_error_info` is `usage_limit_exceeded` or an object for the
+            // connection kinds); `stream_error` is the same for a dropped
+            // stream. The turn then ends with a `task_complete` that carries no
+            // error of its own, so that line must not clear the cut (NA9).
+            (Some("event_msg"), "error" | "stream_error") => {
+                let message = payload
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("codex reported an error");
+                let code = error_code(payload.get("codex_error_info"));
+                let at = line
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_rfc3339_ms)
+                    .unwrap_or_default();
+                let stream = kind == "stream_error";
+                // A stream error is a retry notice: it counts as one try per
+                // standing cut, not one per reconnect attempt.
+                if !(stream && cut.is_some()) {
+                    *tries = tries.saturating_add(1);
+                }
+                let prefix = if stream { STREAM_CUT } else { EVENT_CUT };
+                *cut = Some(Cut {
+                    id: format!("{prefix}{at}"),
+                    kind: classify_coded(&code, status_of(Some(payload)), message),
+                    message: truncate(message),
+                    at_ms: at,
+                    resets_at_ms: shprd_agents::exhausted::reset_at_ms(message),
+                    tries: *tries,
+                });
+            }
             (Some("event_msg"), "task_complete" | "turn_aborted") => {
                 let Some(error) = payload.get("error").filter(|e| e.is_object()) else {
-                    *cut = None;
+                    // The end of a turn that already recorded its own error
+                    // event keeps that cut; any other end is a clean one.
+                    if !cut.as_ref().is_some_and(|c| c.id.starts_with(EVENT_CUT)) {
+                        *cut = None;
+                    }
                     return;
                 };
                 *tries = tries.saturating_add(1);
@@ -105,13 +142,23 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                     kind: classify_coded(code, status_of(Some(error)), message),
                     message: truncate(message),
                     at_ms: at,
-                    resets_at_ms: None,
+                    resets_at_ms: shprd_agents::exhausted::reset_at_ms(message),
                     tries: *tries,
                 });
             }
             (Some("response_item"), _) => {
-                if payload.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                let role = payload.get("role").and_then(|v| v.as_str());
+                // A retry notice that recovered is not a cut: any later item
+                // means the turn carried on (MA17). A real error stays until an
+                // assistant message or a person's line.
+                if role == Some("assistant") || cut.as_ref().is_some_and(is_stream_cut) {
                     *cut = None;
+                }
+                // Real rollouts record a person's line as a `response_item`
+                // with `role: user` (MA9).
+                if role == Some("user") {
+                    let words = payload.get("content").map(value_words).unwrap_or_default();
+                    person_line(&words, cut, tries);
                 }
             }
             (Some("event_msg"), "user_message") => {
@@ -119,14 +166,44 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                *cut = None;
-                if !words.contains(NUDGE_MARK) {
-                    *tries = 0;
-                }
+                person_line(words, cut, tries);
             }
             _ => {}
         }
     })
+}
+
+/// The id prefix of a cut read from an `error` or `stream_error` event.
+const EVENT_CUT: &str = "codex-event-";
+
+/// The id prefix of a cut read from a `stream_error` event (it starts with
+/// [`EVENT_CUT`], so the end of a turn keeps it).
+const STREAM_CUT: &str = "codex-event-stream-";
+
+/// Whether `cut` came from a `stream_error` retry notice.
+fn is_stream_cut(cut: &Cut) -> bool {
+    cut.id.starts_with(STREAM_CUT)
+}
+
+/// Fold a person's (or shprd's own) message into the cut and the tries.
+fn person_line(words: &str, cut: &mut Option<Cut>, tries: &mut u32) {
+    if words.contains(SHPRD_MARK) {
+        return;
+    }
+    *cut = None;
+    if !words.contains(NUDGE_MARK) {
+        *tries = 0;
+    }
+}
+
+/// The name of a `codex_error_info`: the string itself, or the single key of an
+/// object (`{"http_connection_failed": {...}}`).
+fn error_code(info: Option<&serde_json::Value>) -> String {
+    match info {
+        Some(serde_json::Value::String(name)) => name.clone(),
+        Some(serde_json::Value::Object(map)) => map.keys().next().cloned().unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 /// The usage of the busiest rate-limit window in a `token_count` payload.
@@ -317,5 +394,56 @@ mod tests {
         let (_dir, path) = fixture("rollout.jsonl", &[auth]);
         let scan = scan_codex(&path, 0).unwrap();
         assert_eq!(scan.last_error.unwrap().kind, ErrorKind::Auth);
+    }
+
+    /// The shape Codex's protocol gives a provider failure: an `error` event
+    /// with `codex_error_info`, then a `task_complete` that has no error of its
+    /// own. No real limited rollout exists on this machine, so the lines follow
+    /// the protocol's own field names (NA9).
+    const USAGE_ERROR: &str = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"event_msg","payload":{"type":"error","message":"You've hit your usage limit. Upgrade to Pro, or try again at Dec 18th, 2099 6:50 AM.","codex_error_info":"usage_limit_exceeded"}}"#;
+    const BARE_COMPLETE: &str = r#"{"timestamp":"2026-12-02T06:30:01Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t7","last_agent_message":null}}"#;
+
+    #[test]
+    fn an_error_event_is_the_cut_and_the_bare_task_complete_after_it_keeps_it() {
+        let (_dir, path) = fixture("rollout.jsonl", &[NEW_TURN, USAGE_ERROR, BARE_COMPLETE]);
+        let cut = cut_codex(&path).unwrap().expect("the error event is a cut");
+        assert_eq!(cut.kind, ErrorKind::Quota);
+        assert_eq!(cut.verdict(), Verdict::Lasting);
+        assert!(cut.resets_at_ms.is_some(), "the printed reset is read");
+        assert_eq!(cut.tries, 1);
+    }
+
+    #[test]
+    fn a_stream_error_with_an_object_code_is_a_passing_cut_and_a_new_turn_clears_it() {
+        let stream = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"event_msg","payload":{"type":"stream_error","message":"Reconnecting... 2/5","codex_error_info":{"response_stream_connection_failed":{"http_status_code":null}}}}"#;
+        let (_dir, path) = fixture("rollout.jsonl", &[stream]);
+        let cut = cut_codex(&path).unwrap().expect("a stream cut");
+        assert_eq!(cut.kind, ErrorKind::Overloaded);
+        let (_dir, path) = fixture("rollout.jsonl", &[stream, NEW_TURN]);
+        assert!(cut_codex(&path).unwrap().is_none());
+    }
+
+    /// A person's line as a real rollout records it: a `response_item` with
+    /// `role: user` and `input_text` parts.
+    const REAL_USER: &str = r#"{"timestamp":"2026-12-02T06:35:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"try again"}]}}"#;
+    const REAL_CALL: &str = r#"{"timestamp":"2026-12-02T06:30:05Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}","call_id":"c1"}}"#;
+    const STREAM: &str = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"event_msg","payload":{"type":"stream_error","message":"Reconnecting... 2/5","codex_error_info":{"response_stream_connection_failed":{"http_status_code":null}}}}"#;
+    const OVERLOAD_ERROR: &str = r#"{"timestamp":"2026-12-02T06:36:00Z","type":"event_msg","payload":{"type":"error","message":"server overloaded","codex_error_info":"server_overloaded"}}"#;
+
+    #[test]
+    fn a_real_shaped_person_line_restarts_the_tries() {
+        let (_dir, path) = fixture(
+            "rollout.jsonl",
+            &[OVERLOAD_ERROR, NEW_TURN, REAL_USER, OVERLOAD_ERROR],
+        );
+        assert_eq!(cut_codex(&path).unwrap().unwrap().tries, 1);
+    }
+
+    #[test]
+    fn a_stream_error_followed_by_a_tool_call_is_not_a_cut() {
+        let (_dir, path) = fixture("rollout.jsonl", &[STREAM, REAL_CALL]);
+        assert!(cut_codex(&path).unwrap().is_none());
+        let (_dir, path) = fixture("rollout.jsonl", &[STREAM]);
+        assert!(cut_codex(&path).unwrap().is_some());
     }
 }

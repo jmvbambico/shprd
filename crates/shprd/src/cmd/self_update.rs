@@ -41,6 +41,43 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The longest the release build may run before it is killed. The helper holds
+/// the machine-wide update lock while it builds, so a build that hangs would
+/// block every repository's update for ever (NS31).
+const BUILD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Runs the build command in `wt`, killing it and its children after `timeout`.
+fn run_build(
+    program: &str,
+    rest: &[String],
+    wt: &Path,
+    target: &Path,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    shprd_core::spawn::output_timeout(
+        Command::new(program)
+            .args(rest)
+            .current_dir(wt)
+            .env("CARGO_TARGET_DIR", target),
+        timeout,
+    )
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::TimedOut {
+            format!("the build was stopped: {err}")
+        } else {
+            format!("{program}: {err}")
+        }
+    })
+}
+
+/// Puts the previous binary back over the live one in one rename, so the live
+/// path never has a moment with no binary behind it (NS31). `prev` is a hard
+/// link of what ran before the swap, so nothing is lost by replacing the live
+/// file.
+fn put_previous_back(live: &Path, prev: &Path) -> Result<(), String> {
+    fs::rename(prev, live).map_err(|err| format!("{}: {err}", live.display()))
+}
+
 /// How long one `hc` call of the restart may run before it is killed.
 const HC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -60,7 +97,19 @@ const PASS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// directory. A marker holds its service's pid, and counts while that process is
 /// alive; one left by a service that died says nothing.
 fn pass_in_flight(state_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(state_dir) else {
+    // A registered repository's service keeps its markers in its own folder
+    // under `repos/` (the pass marker and the API work marker both), so those
+    // folders are read as well as the shared one (MS8).
+    let mut dirs = vec![state_dir.to_path_buf()];
+    if let Ok(repos) = fs::read_dir(state_dir.join("repos")) {
+        dirs.extend(repos.flatten().map(|entry| entry.path()));
+    }
+    dirs.iter().any(|dir| marker_alive_in(dir))
+}
+
+/// Whether `dir` holds a marker file whose service is still alive.
+fn marker_alive_in(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     entries.flatten().any(|entry| {
@@ -754,14 +803,9 @@ impl Steps for Machine<'_> {
         let Some((program, rest)) = command.split_first() else {
             return Err(String::from("no build command"));
         };
-        let result = Command::new(program)
-            .args(rest)
-            .current_dir(&wt)
-            .env("CARGO_TARGET_DIR", self.target())
-            .stdin(Stdio::null())
-            .output();
+        let result = run_build(program, rest, &wt, &self.target(), BUILD_TIMEOUT);
         self.clear_worktree();
-        let output = result.map_err(|err| format!("{program}: {err}"))?;
+        let output = result?;
         if !output.status.success() {
             return Err(tail(&output.stderr, &output.stdout));
         }
@@ -835,7 +879,12 @@ impl Steps for Machine<'_> {
             return;
         };
         let (_, host) = crate::host::select();
-        let news = crate::cmd::live_news::LiveNews::new(host, &self.args.home_dir, &self.args.repo);
+        let news = crate::cmd::live_news::LiveNews::new(
+            host,
+            &self.args.home_dir,
+            &self.args.repo,
+            crate::cmd::tick::agent_roots(&self.args.home_dir),
+        );
         use shprd_server::Coordinator;
         if let Some(pane) = news.pane(&state)
             && let Err(why) = news.tell(&pane, line)
@@ -875,18 +924,13 @@ impl Steps for Machine<'_> {
     fn rollback(&self) -> Result<(), String> {
         let live = &self.args.install_path;
         let prev = self.sibling(".prev");
-        let bad = self.sibling(".bad");
         if !prev.exists() {
             return Err(format!("there is no {} to go back to", prev.display()));
         }
         // Whatever service is up now runs the bad binary: it is stopped by its
         // recorded pid first, then the old file goes back.
         self.stop_service()?;
-        if live.exists() {
-            fs::rename(live, &bad).map_err(|err| format!("{}: {err}", bad.display()))?;
-        }
-        fs::rename(&prev, live).map_err(|err| format!("{}: {err}", live.display()))?;
-        let _ = fs::remove_file(&bad);
+        put_previous_back(live, &prev)?;
         let installed = self.install_desktop();
         let started = self.start_service();
         let up = match started {
@@ -978,6 +1022,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(started.exists(), "the fallback never ran serve");
+    }
+
+    #[test]
+    fn a_hung_build_is_stopped_at_its_deadline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let started = Instant::now();
+        let err = run_build(
+            "sleep",
+            &["30".to_string()],
+            dir.path(),
+            dir.path(),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.contains("stopped"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_rollback_replaces_the_live_binary_in_one_rename() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let live = dir.path().join("shprd");
+        let prev = dir.path().join("shprd.prev");
+        fs::write(&live, "new").unwrap();
+        fs::write(&prev, "old").unwrap();
+        put_previous_back(&live, &prev).unwrap();
+        assert_eq!(fs::read_to_string(&live).unwrap(), "old");
+        assert!(!prev.exists());
+        assert!(!dir.path().join("shprd.bad").exists(), "no moved-away copy");
     }
 
     #[test]
@@ -1100,6 +1173,19 @@ mod pass_marker_tests {
         assert!(!pass_in_flight(dir.path()));
         fs::write(&marker, std::process::id().to_string()).unwrap();
         fs::remove_file(&marker).unwrap();
+        assert!(!pass_in_flight(dir.path()));
+    }
+
+    #[test]
+    fn a_marker_in_a_repositorys_folder_is_a_pass_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = shprd_server::repo_dir_in(dir.path(), Path::new("/some/repo"));
+        fs::create_dir_all(&repo_dir).unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        let marker = repo_dir.join(format!("{}api-1-0", shprd_server::tick::PASS_MARKER_PREFIX));
+        fs::write(&marker, std::process::id().to_string()).unwrap();
+        assert!(pass_in_flight(dir.path()));
+        fs::write(&marker, "0").unwrap();
         assert!(!pass_in_flight(dir.path()));
     }
 }

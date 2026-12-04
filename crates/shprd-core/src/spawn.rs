@@ -113,46 +113,137 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
 /// The deadline for a local helper call (`git rev-parse`, `gh auth status`).
 pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How often [`output_timeout`] looks at the child.
-const POLL: Duration = Duration::from_millis(20);
+/// The first pause between two looks at a child; it doubles up to [`POLL_MAX`].
+///
+/// A fast child (`git rev-parse` takes 5 ms) is seen within a millisecond or
+/// two instead of after a flat 20 ms.
+const POLL_MIN: Duration = Duration::from_millis(1);
+
+/// The longest pause between two looks at a child.
+const POLL_MAX: Duration = Duration::from_millis(20);
 
 /// How long [`output_timeout`] waits for the pipes to drain once the child is
 /// gone, so a descendant that kept a pipe open cannot hold the caller.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
-/// A reader thread's answer: what it read.
-type Drained = mpsc::Receiver<Vec<u8>>;
-
-/// Reads `pipe` to the end on its own thread.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Drained {
-    let (send, receive) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buffer);
+/// Waits for `child` to exit, looking at it with a short, growing pause.
+///
+/// Returns `Ok(None)` when `deadline` passes first. The caller kills the child.
+pub fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    let mut pause = POLL_MIN;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
         }
-        let _ = send.send(buffer);
-    });
-    receive
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(pause.min(deadline - now));
+        pause = (pause * 2).min(POLL_MAX);
+    }
 }
 
-/// Kills `child` and, on unix, the process group it leads, then reaps it.
+/// One pipe of a child, read to the end on its own thread into a shared buffer.
+///
+/// The buffer is readable at any moment, so what a child wrote before a
+/// descendant kept the pipe open is never lost.
+#[derive(Debug)]
+pub struct Capture {
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Capture {
+    /// Starts reading `pipe` (or nothing, for `None`).
+    pub fn start<R: Read + Send + 'static>(pipe: Option<R>) -> Self {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (send, done) = mpsc::channel();
+        let shared = std::sync::Arc::clone(&buffer);
+        thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0_u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                        Ok(count) => {
+                            // A poisoned lock still holds the bytes read so far.
+                            let mut held = shared.lock().unwrap_or_else(|p| p.into_inner());
+                            held.extend_from_slice(&chunk[..count]);
+                        }
+                    }
+                }
+            }
+            let _ = send.send(());
+        });
+        Self { buffer, done }
+    }
+
+    /// Waits until `deadline` for the pipe to close. True when it did.
+    ///
+    /// A reader thread that died without finishing (it panicked) is not a
+    /// closed pipe: what it read is a prefix, and a caller that needs the whole
+    /// output must not take it for the whole.
+    pub fn wait_closed(&self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.done.recv_timeout(left) {
+            Ok(()) => true,
+            // The thread ended without sending only if it panicked; what it
+            // read is still in the buffer, but the pipe was not read to its end.
+            Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => false,
+        }
+    }
+
+    /// Everything read so far.
+    pub fn take(&self) -> Vec<u8> {
+        let mut held = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *held)
+    }
+}
+
+/// How long a child gets to clean up after `TERM` before it is killed.
+///
+/// git removes its `index.lock` and friends on `TERM`; a `KILL` leaves them.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Sends `signal` to the process group `child` leads. Best effort.
+#[cfg(unix)]
+fn signal_group(child: &Child, signal: &str) {
+    for program in ["/bin/kill", "/usr/bin/kill"] {
+        if std::path::Path::new(program).is_file() {
+            let group = format!("-{}", child.id());
+            let mut command = Command::new(program);
+            command
+                .args([signal, "--", group.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = status(&mut command);
+            break;
+        }
+    }
+}
+
+/// Stops `child` and, on unix, the process group it leads, then reaps it.
+///
+/// `TERM` first, so a child that cleans up after itself (git, with its lock
+/// files) can; after [`TERM_GRACE`] whatever is left is killed.
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        for program in ["/bin/kill", "/usr/bin/kill"] {
-            if std::path::Path::new(program).is_file() {
-                let group = format!("-{}", child.id());
-                let mut command = Command::new(program);
-                command
-                    .args(["-KILL", "--", group.as_str()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let _ = status(&mut command);
-                break;
+        signal_group(child, "-TERM");
+        let deadline = Instant::now() + TERM_GRACE;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                // The leader is gone; a descendant may not be.
+                signal_group(child, "-KILL");
+                return;
             }
+            thread::sleep(POLL_MAX);
         }
+        signal_group(child, "-KILL");
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -177,32 +268,67 @@ pub fn output_timeout(command: &mut Command, timeout: Duration) -> io::Result<Ou
         command.process_group(0);
     }
     let mut child = child(command)?;
-    let out = drain(child.stdout.take());
-    let err = drain(child.stderr.take());
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                kill_tree(&mut child);
-                return Err(error);
-            }
-        }
-        if Instant::now() >= deadline {
-            kill_tree(&mut child);
-            return Err(io::Error::new(
+    collect(&mut child, Instant::now() + timeout, false).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            // The length the child was given is what a log reader needs.
+            io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("timed out after {}s", timeout.as_secs()),
-            ));
+                format!(
+                    "timed out after {}s waiting for the child's output",
+                    timeout.as_secs_f64()
+                ),
+            )
+        } else {
+            error
         }
-        thread::sleep(POLL);
+    })
+}
+
+/// Waits for a spawned `child` (piped stdout and stderr, leading its own
+/// process group) until `deadline` and returns its output.
+///
+/// On expiry the group is stopped and reaped and the call returns
+/// [`io::ErrorKind::TimedOut`]. After the child exits, a descendant that kept a
+/// pipe open is waited for: with `strict` until `deadline`, and a pipe still
+/// open then is a timeout error (output that may be cut short is never handed
+/// back as a whole); without it for [`DRAIN_GRACE`], returning what was read.
+pub fn collect(child: &mut Child, deadline: Instant, strict: bool) -> io::Result<Output> {
+    let out = Capture::start(child.stdout.take());
+    let err = Capture::start(child.stderr.take());
+    let status = match wait_until(child, deadline) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            kill_tree(child);
+            return Err(timed_out());
+        }
+        Err(error) => {
+            kill_tree(child);
+            return Err(error);
+        }
     };
+    let grace = if strict {
+        deadline
+    } else {
+        Instant::now() + DRAIN_GRACE
+    };
+    let closed = out.wait_closed(grace) & err.wait_closed(grace);
+    if strict && !closed {
+        #[cfg(unix)]
+        signal_group(child, "-KILL");
+        return Err(timed_out());
+    }
     Ok(Output {
         status,
-        stdout: out.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
-        stderr: err.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
+        stdout: out.take(),
+        stderr: err.take(),
     })
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for the child's output",
+    )
 }
 
 #[cfg(test)]
@@ -211,6 +337,23 @@ mod tests {
 
     use super::*;
     use std::cell::Cell;
+
+    /// A timed-out child gets `TERM` before `KILL`, so it can clean up.
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_child_is_told_to_stop_before_it_is_killed() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let marker = dir.path().join("cleaned");
+        let script = format!(
+            "trap 'touch {}; exit 0' TERM; echo ready; while true; do sleep 0.05; done",
+            marker.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", script.as_str()]);
+        let err = output_timeout(&mut command, Duration::from_millis(700)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(marker.exists(), "the child never saw TERM");
+    }
 
     /// The error the kernel returns for a file that is open for writing.
     fn busy() -> io::Error {
@@ -307,7 +450,82 @@ mod tests {
         let error = output_timeout(&mut command, Duration::from_millis(200))
             .expect_err("a sleep that outlives the deadline must time out");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(error.to_string().contains("0.2s"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A pipe that is interrupted once, then yields bytes.
+    struct Interrupted(u8);
+    impl Read for Interrupted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(std::io::ErrorKind::Interrupted.into()),
+                2 => {
+                    buf[..2].copy_from_slice(b"ok");
+                    Ok(2)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried_not_the_end_of_the_pipe() {
+        let capture = Capture::start(Some(Interrupted(0)));
+        assert!(capture.wait_closed(Instant::now() + Duration::from_secs(5)));
+        assert_eq!(capture.take(), b"ok");
+    }
+
+    /// A reader that panics mid-read is not a pipe that closed.
+    #[test]
+    fn a_panicked_reader_is_not_a_closed_pipe() {
+        struct Panics;
+        impl std::io::Read for Panics {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("a reader that dies mid-read");
+            }
+        }
+        let capture = Capture::start(Some(Panics));
+        assert!(!capture.wait_closed(Instant::now() + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_poisoned_buffer_still_gives_up_its_chunks() {
+        let capture = Capture::start(None::<std::io::Empty>);
+        let shared = std::sync::Arc::clone(&capture.buffer);
+        let _ = thread::spawn(move || {
+            let mut held = shared.lock().unwrap_or_else(|p| p.into_inner());
+            held.extend_from_slice(b"kept");
+            panic!("poison");
+        })
+        .join();
+        assert_eq!(capture.take(), b"kept");
+    }
+
+    /// A descendant that keeps stdout open must not cost the output the child
+    /// wrote before it exited.
+    #[cfg(unix)]
+    #[test]
+    fn output_survives_a_descendant_holding_the_pipe() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo kept; (sleep 3 &) ; exit 0"]);
+        let output = output_timeout(&mut command, Duration::from_secs(10)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "kept\n");
+    }
+
+    /// The fastest call is not held to a 20 ms poll.
+    #[cfg(unix)]
+    #[test]
+    fn a_fast_child_returns_well_inside_one_old_poll() {
+        let mut best = Duration::from_secs(1);
+        for _ in 0..10 {
+            let started = Instant::now();
+            let mut command = Command::new("/usr/bin/true");
+            output_timeout(&mut command, Duration::from_secs(10)).unwrap();
+            best = best.min(started.elapsed());
+        }
+        assert!(best < Duration::from_millis(15), "{best:?}");
     }
 
     #[test]

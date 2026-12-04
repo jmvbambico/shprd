@@ -134,7 +134,36 @@ pub fn archive_log(ctx: &Ctx, run_id: &str) -> Result<std::path::PathBuf, CliErr
     })?;
     std::fs::remove_file(&ctx.log_path)
         .map_err(|err| CliError::other(anyhow!(err).context("removing the archived log")))?;
+    archive_asks(ctx, run_id);
     Ok(dest)
+}
+
+/// Moves the finished run's ask files (`.shprd/asks`) to `.shprd/runs/<run-id>.asks`.
+///
+/// A later run that reuses a task or ask id must not meet the old run's answer
+/// files (NS11), and the per-pass reconcile must not keep reading them (NS29).
+/// Best effort: the log is already archived, and a leftover folder is harmless
+/// now that the reconcile also ignores an answer older than its ask.
+fn archive_asks(ctx: &Ctx, run_id: &str) {
+    let repo = ctx.root.as_path();
+    let asks = shprd_core::ask::AskQueue::for_repo(repo);
+    let from = asks.root();
+    if !from.is_dir() {
+        return;
+    }
+    let to = repo
+        .join(".shprd")
+        .join("runs")
+        .join(format!("{run_id}.asks"));
+    if to.exists() {
+        return;
+    }
+    if let Err(err) = std::fs::rename(from, &to) {
+        eprintln!(
+            "could not archive the run's asks to {}: {err}",
+            to.display()
+        );
+    }
 }
 
 /// A start on a finished log offers to archive it, so the person types no `mv`.
@@ -208,6 +237,25 @@ fn refuse_a_held_branch(repo: &Path, run: &str, branch: &str) -> Result<(), CliE
     )))
 }
 
+/// One `git -C root <args> [path] [rev]` that is stopped after two minutes, so a
+/// hung git cannot stop `run start` for ever (NS31).
+fn git_quick(
+    root: &Path,
+    args: &[&str],
+    path: Option<&Path>,
+    rev: Option<&str>,
+) -> std::io::Result<std::process::Output> {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(root).args(args);
+    if let Some(path) = path {
+        command.arg(path);
+    }
+    if let Some(rev) = rev {
+        command.arg(rev);
+    }
+    shprd_core::spawn::output_timeout(&mut command, std::time::Duration::from_secs(120))
+}
+
 /// Seconds a baseline step may take: the same bound `shprd gate` gives a step.
 const BASELINE_STEP_SECS: u64 = 1800;
 
@@ -240,21 +288,20 @@ pub fn record_baselines(ctx: &Ctx, base: &str) -> Result<usize, anyhow::Error> {
         .join(".shprd")
         .join(format!("baseline-checkout-{}", std::process::id()));
     if checkout.exists() {
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["worktree", "remove", "--force"])
-            .arg(&checkout)
-            .output();
+        let _ = git_quick(
+            root,
+            &["worktree", "remove", "--force"],
+            Some(&checkout),
+            None,
+        );
         let _ = std::fs::remove_dir_all(&checkout);
     }
-    let added = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["worktree", "add", "--detach"])
-        .arg(&checkout)
-        .arg(&sha)
-        .output()?;
+    let added = git_quick(
+        root,
+        &["worktree", "add", "--detach"],
+        Some(&checkout),
+        Some(&sha),
+    )?;
     if !added.status.success() {
         let _ = std::fs::remove_dir_all(&checkout);
         return Err(anyhow!(
@@ -269,12 +316,12 @@ pub fn record_baselines(ctx: &Ctx, base: &str) -> Result<usize, anyhow::Error> {
         std::time::Duration::from_secs(BASELINE_STEP_SECS),
         &[],
     );
-    let _ = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["worktree", "remove", "--force"])
-        .arg(&checkout)
-        .output();
+    let _ = git_quick(
+        root,
+        &["worktree", "remove", "--force"],
+        Some(&checkout),
+        None,
+    );
     let count = ran.len();
     ctx.commit(EventKind::GateBaselined {
         base_sha: sha,
@@ -882,7 +929,7 @@ mod tests {
 
     /// The log's escalations, as their task and body.
     fn escalations(ctx: &Ctx) -> Result<Vec<(Option<String>, String)>> {
-        let (_, events) = ctx.load().map_err(|err| anyhow!("{err}"))?;
+        let (_, events) = ctx.load_owned().map_err(|err| anyhow!("{err}"))?;
         Ok(events
             .iter()
             .cloned()
@@ -1614,8 +1661,26 @@ mod tests {
         let (fixture, ctx, mux) = end_fixture()?;
         landed_on_the_base(&ctx)?;
         let id = run_id(&ctx.state().map_err(failed)?).to_string();
+        // NS11: an answer file of this run must not be met by a later run that
+        // reuses the ask id.
+        let asks = shprd_core::ask::AskQueue::for_repo(fixture.repo.path());
+        let stale = asks
+            .answer_path("T1", "review-out-2")
+            .map_err(|e| anyhow!("{e:?}"))?;
+        std::fs::create_dir_all(stale.parent().ok_or_else(|| anyhow!("no parent"))?)?;
+        std::fs::write(&stale, r#"{"text":"old","at_ms":1}"#)?;
         let end = EndRun::finish(false, false).archiving();
         finish(&mux, &ctx, Some(fixture.home.path()), end).map_err(failed)?;
+        assert!(!stale.exists(), "the run's answer files are gone");
+        assert!(
+            fixture
+                .repo
+                .path()
+                .join(".shprd/runs")
+                .join(format!("{id}.asks/T1/review-out-2.answer.json"))
+                .is_file(),
+            "they are kept with the archive"
+        );
         let archived = fixture
             .repo
             .path()

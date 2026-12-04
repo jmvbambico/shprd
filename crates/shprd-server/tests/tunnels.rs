@@ -145,8 +145,18 @@ impl Fixture {
             .header("x-shprd", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            // The person's proof, which a public tunnel start over the token needs
+            // once a password is set (NS8); with none set it is not read.
+            .header("x-shprd-password", PASSWORD)
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    /// A start over the bearer token with no proof of the person.
+    fn token_post_without_proof(&self, uri: &str, body: Value) -> Request<Body> {
+        let mut request = self.token_post(uri, body);
+        request.headers_mut().remove("x-shprd-password");
+        request
     }
 
     fn cookie_post(&self, uri: &str, cookie: &str, body: Value) -> Request<Body> {
@@ -701,4 +711,39 @@ async fn health_shows_its_id_to_loopback_and_hides_it_over_the_tunnel() {
     // A loopback name carrying the headers an edge adds is not a local caller.
     let (_, body, _) = fixture.send(health(HOST, true)).await;
     assert!(body.get("id").is_none(), "{body}");
+}
+
+/// NS8: with a password set, a public tunnel opened over the bearer token alone
+/// is refused; with the person's proof it opens, and the board is told.
+#[tokio::test]
+async fn a_public_tunnel_over_the_token_needs_the_persons_proof() {
+    let fixture = Fixture::new().with_password();
+    let start = json!({"provider": "cloudflared"});
+    let (status, _, _) = fixture
+        .send(fixture.token_post_without_proof("/api/tunnels/start", start.clone()))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no proof");
+    let (status, body, _) = fixture
+        .send(fixture.token_post("/api/tunnels/start", start))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// NS8, no-password branch: with no password set a public tunnel is refused over
+/// the token whatever proof is sent, by the manager's own rule.
+#[tokio::test]
+async fn a_public_tunnel_over_the_token_is_refused_while_no_password_is_set() {
+    let fixture = Fixture::new();
+    let start = json!({"provider": "cloudflared"});
+    for request in [
+        fixture.token_post("/api/tunnels/start", start.clone()),
+        fixture.token_post_without_proof("/api/tunnels/start", start.clone()),
+    ] {
+        let (status, body, _) = fixture.send(request).await;
+        assert!(!status.is_success(), "no tunnel without a password: {body}");
+        assert!(
+            body.to_string().contains("no login password"),
+            "the refusal says why: {body}"
+        );
+    }
 }

@@ -270,6 +270,10 @@ pub struct Outcome {
     /// The ledger events to append, in order, or the reason nothing was
     /// appended.
     pub result: Result<Vec<EventKind>, String>,
+    /// True when the step deliberately left work in place (a worktree with
+    /// uncommitted changes, or the branch it holds). The `Err` carries the
+    /// reason, but it is not a failure and is not retried as one.
+    pub kept: bool,
 }
 
 /// Plans the janitor's work. Pure: no git, no filesystem, no clock.
@@ -292,7 +296,7 @@ pub struct Outcome {
 /// review packet folder spent, so that folder is archived and deleted.
 pub fn plan(
     state: &RunState,
-    events: &[Event],
+    events: &[impl std::borrow::Borrow<Event>],
     layout: &Layout,
     now_ms: u64,
     archive_days: u32,
@@ -302,8 +306,12 @@ pub fn plan(
     };
     let mut per_task: BTreeMap<TaskId, DueResources> = BTreeMap::new();
     let mut stale: Vec<Action> = Vec::new();
-    for ((kind, name), record) in &state.resources {
-        if record.status != ResourceStatus::Live {
+    for ((kind, name), record) in state.resources.iter() {
+        // An archived branch stays plannable for its deletion: a kept worktree
+        // held it back, and once that worktree is gone nothing else would.
+        let archived_branch =
+            *kind == ResourceKind::Branch && record.status == ResourceStatus::Archived;
+        if record.status != ResourceStatus::Live && !archived_branch {
             continue;
         }
         let Some(task) = record.task.clone() else {
@@ -322,6 +330,23 @@ pub fn plan(
             }
             ResourceKind::Branch => {
                 if !cleanup_due(state, &task) || !layout.owns_branch(name) {
+                    continue;
+                }
+                if archived_branch {
+                    // Held only while a live worktree of the task still has it
+                    // checked out; otherwise the archive is done and it can go.
+                    let held = state.resources.iter().any(|((kind, _), other)| {
+                        *kind == ResourceKind::Worktree
+                            && other.status == ResourceStatus::Live
+                            && other.task.as_ref() == Some(&task)
+                    });
+                    if !held {
+                        per_task
+                            .entry(task)
+                            .or_default()
+                            .archived_branches
+                            .push(name.clone());
+                    }
                     continue;
                 }
                 per_task
@@ -347,7 +372,7 @@ pub fn plan(
     }
     let mut actions = Vec::new();
     for (task, due) in per_task {
-        let record = state.tasks.get(&task);
+        let record = state.tasks.get(&task).map(|t| &**t);
         for branch in &due.branches {
             // A branch whose ref cannot be named is not archived at all, and its
             // deletion is then skipped with it: no ref is ever invented.
@@ -371,7 +396,22 @@ pub fn plan(
                 spent,
             });
         }
-        for branch in due.branches {
+        // An archived branch is archived again before it goes: a commit made on
+        // it after the first archive (the way to rescue a kept worktree's work)
+        // would otherwise be deleted with it. Re-archiving the same tip is a
+        // no-op; a newer tip moves the ref forward or takes a free one.
+        for branch in &due.archived_branches {
+            let Some(ref_name) = task_archive_ref(layout, &run.run_id, record, &task, branch)
+            else {
+                continue;
+            };
+            actions.push(Action::ArchiveRef {
+                task: task.clone(),
+                branch: branch.clone(),
+                ref_name,
+            });
+        }
+        for branch in due.branches.into_iter().chain(due.archived_branches) {
             actions.push(Action::DeleteBranch {
                 task: task.clone(),
                 branch,
@@ -450,7 +490,7 @@ pub fn plan(
         .map(|pr| (pr.head.as_str(), pr.url.as_str()))
         .collect();
     if !merged_heads.is_empty() {
-        for ((kind, name), record) in &state.resources {
+        for ((kind, name), record) in state.resources.iter() {
             if *kind != ResourceKind::RemoteBranch
                 || record.status != ResourceStatus::Live
                 || !layout.owns_branch(name)
@@ -495,6 +535,9 @@ struct DueResources {
     worktree: Option<PathBuf>,
     /// The branches shprd created for it, inside the namespace.
     branches: Vec<String>,
+    /// Branches already archived whose worktree is gone: deleted, not archived
+    /// again.
+    archived_branches: Vec<String>,
 }
 
 /// Executes `actions` against the repository at `repo`, one at a time.
@@ -512,10 +555,26 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
     let mut unarchived_tasks: Vec<TaskId> = Vec::new();
     let mut kept_tasks: Vec<TaskId> = Vec::new();
     for action in actions {
+        let mut kept = false;
         let result = match action {
             // The ref the plan named is the one written, so the archive and the
             // event it records can never disagree. A failed archive skips the
             // deletion that follows it.
+            Action::ArchiveRef {
+                branch, ref_name, ..
+            } if {
+                let git = Git::new(repo);
+                !git.branch_exists(branch).unwrap_or(true)
+                    && git
+                        .run(&["rev-parse", "--verify", "-q", ref_name.as_str()])
+                        .is_ok()
+            } =>
+            {
+                // The branch is gone but its archive ref is there (an archived
+                // branch deleted by hand): nothing left to archive, and the
+                // deletion that follows records it as gone.
+                Ok(Vec::new())
+            }
             Action::ArchiveRef {
                 task,
                 branch,
@@ -540,6 +599,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                 }),
             Action::DeleteBranch { task, branch } => {
                 if kept_tasks.contains(task) && !failed_archive.contains(branch) {
+                    kept = true;
                     Err(format!("skipped: worktree of {task} was kept"))
                 } else if failed_archive.contains(branch) {
                     Err(format!("skipped: no archive ref for {branch}"))
@@ -556,6 +616,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                     outcomes.push(Outcome {
                         action: action.clone(),
                         result: Err(format!("{}: kept, its archive failed", path.display())),
+                        kept: false,
                     });
                     continue;
                 }
@@ -565,6 +626,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                 // worktree that is not spent keeps it and the step reports why.
                 match has_uncommitted(path) {
                     Ok(true) if !*spent => {
+                        kept = true;
                         kept_tasks.push(task.clone());
                         Err(format!(
                             "{}: kept, it has uncommitted changes or untracked files",
@@ -636,6 +698,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
         outcomes.push(Outcome {
             action: action.clone(),
             result,
+            kept,
         });
     }
     outcomes
@@ -698,7 +761,7 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
             _ => actions.push(Action::KeepDirtyWorktree { path: path.clone() }),
         }
     }
-    for ((kind, name), record) in &state.resources {
+    for ((kind, name), record) in state.resources.iter() {
         if let (ResourceKind::Worktree, ResourceStatus::Live, Some(task)) =
             (kind, &record.status, &record.task)
         {
@@ -1018,7 +1081,7 @@ fn cleanup_due(state: &RunState, task: &TaskId) -> bool {
 /// The record carries the seq of its own `Created` event, so a resource that
 /// was removed and created again is aged from the re-creation rather than from
 /// the first time it existed.
-fn created_at(events: &[Event], seq: u64) -> Option<u64> {
+fn created_at(events: &[impl std::borrow::Borrow<Event>], seq: u64) -> Option<u64> {
     shprd_core::event::by_seq(events, seq).map(|event| event.at_ms)
 }
 
@@ -1095,7 +1158,7 @@ mod tests {
         let (_home, layout, _dir) = home_with_packets();
         let path = layout.path("repo", "r1", "_int");
         let mut state = a_run(true, true);
-        state.resources.insert(
+        std::sync::Arc::make_mut(&mut state.resources).insert(
             (ResourceKind::Worktree, path.display().to_string()),
             shprd_core::state::ResourceRecord {
                 task: None,
@@ -1103,7 +1166,7 @@ mod tests {
                 created_seq: 1,
             },
         );
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let removed = actions
             .iter()
             .filter(|a| matches!(a, Action::RemoveWorktree { path: p, .. } if *p == path))
@@ -1122,7 +1185,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert_eq!(actions.len(), 1, "{actions:?}");
         match &actions[0] {
             Action::ArchiveReviewPackets { run, dir: planned } => {
@@ -1143,7 +1206,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(false, true);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert!(actions.is_empty(), "{actions:?}");
         assert!(
             dir.join("T1-a1/findings.json").is_file(),
@@ -1156,7 +1219,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(false, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert!(actions.is_empty(), "{actions:?}");
         let outcomes = execute(&layout.root, &layout, &actions);
         assert!(outcomes.is_empty(), "{outcomes:?}");
@@ -1171,7 +1234,7 @@ mod tests {
         let (_home, layout, dir) = home_with_packets();
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let outcomes = execute(&layout.root, &layout, &actions);
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
         let kinds = match &outcomes[0].result {
@@ -1216,7 +1279,7 @@ mod tests {
             panic!("write {}: {err}", blocker.display());
         }
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let outcomes = execute(&layout.root, &layout, &actions);
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
         assert!(outcomes[0].result.is_err(), "{outcomes:?}");
@@ -1235,7 +1298,7 @@ mod tests {
         // is recorded, because a cleanup the log cannot show cannot be audited.
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         assert_eq!(actions.len(), 1, "{actions:?}");
         let outcomes = execute(&layout.root, &layout, &actions);
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
@@ -1272,7 +1335,7 @@ mod tests {
         let (_home, layout, _dir) = home_with_packets();
         let state = a_run(true, false);
 
-        let actions = plan(&state, &[], &layout, 1_000, DAYS);
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
         let first = execute(&layout.root, &layout, &actions);
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(

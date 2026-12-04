@@ -13,11 +13,12 @@
 // - Commit: `a3f327a` (tag `v3.1.34`)
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
-import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
-import type { ApiClient } from "../api/client";
-import type { TaskDto } from "../gen";
-import { counts, filterChips, isLive, listView, look, newTask, progressOf, ref, rowActions, secondLine } from "./board";
+import { ApiError, type ApiClient } from "../api/client";
+import type { NewTaskDto, TaskDto } from "../gen";
+import { counts, filterChips, isLive, listView, look, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
+import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
 import { reason, type Board } from "./useBoard";
 
@@ -29,10 +30,16 @@ export interface TasksScreenProps {
   board: Board;
   /** Opens a task's thread. */
   onOpen: (id: string) => void;
+  /** Opens the coordinator's chat: a run-wide need has its card there. */
+  onCoordinator?: () => void;
   /** Opens a task's Accept card. */
   onReview: (id: string) => void;
   /** Opens the card on its Drop step. */
   onDrop?: (id: string) => void;
+  /** Counts the passwords entered again: a row verb the service refused for a stale one is sent once more on each. */
+  reauthed?: number;
+  /** Counts the times the password prompt was dismissed; a verb waiting on it is dropped. */
+  reauthCancelled?: number;
 }
 
 /** Reads one remembered value; storage may be missing or throw. */
@@ -55,7 +62,7 @@ function save(key: string, value: unknown): void {
 }
 
 /** The Tasks screen. */
-export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksScreenProps) {
+export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, onDrop, reauthed = 0, reauthCancelled = 0 }: TasksScreenProps) {
   const { state } = board;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<string>(() => load("filter", "all"));
@@ -100,6 +107,33 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
     save("filter", key);
   }
 
+  // The verb the service refused for a stale password: sent again once the person
+  // has entered it, so the tap they made is not lost.
+  const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.stop" } | null>(null);
+  const seen = useRef(reauthed);
+  useEffect(() => {
+    if (reauthed === seen.current) {
+      return;
+    }
+    seen.current = reauthed;
+    const again = refused.current;
+    refused.current = null;
+    if (again) {
+      void verb(again.task, again.action);
+    }
+    // `verb` closes over the board only through `reload`; the count is the trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reauthed]);
+
+  // A dismissed prompt cancels the verb it was asked for: a later login sends nothing.
+  const cancelledSeen = useRef(reauthCancelled);
+  useEffect(() => {
+    if (reauthCancelled !== cancelledSeen.current) {
+      cancelledSeen.current = reauthCancelled;
+      refused.current = null;
+    }
+  }, [reauthCancelled]);
+
   async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop") {
     if (sending.current.has(task.id)) {
       return;
@@ -110,6 +144,9 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
       await client.action({ kind: action, task: task.id });
       await board.reload();
     } catch (failure) {
+      if (failure instanceof ApiError && failure.code === "reauth") {
+        refused.current = { task, action };
+      }
       setActionError(`${action} ${task.id}: ${reason(failure)}`);
     } finally {
       sending.current.delete(task.id);
@@ -234,7 +271,7 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
               Try again
             </button>
           </div>
-        ) : (state?.tasks ?? []).length === 0 ? (
+        ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 && !searching ? (
           <div className="note">
             <p>No tasks yet.</p>
             <p className="dim">Add one with + above; the engine starts it when it may.</p>
@@ -282,6 +319,26 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                       {group.tasks.map((task) => (
                         <TaskRow key={task.id} task={task} onOpen={onOpen} onReview={onReview} onDrop={onDrop} onVerb={verb} />
                       ))}
+                      {(group.runWide ?? []).map((need) => (
+                        <li key={`run-wide:${need.key}`} className="task-row" data-status="needs_you" data-row="run-wide">
+                          <button type="button" className="task-row-main" onClick={onCoordinator}>
+                            <span className="task-row-glyph">
+                              <Glyph shape={STATUS.needs_you.glyph} tone={STATUS.needs_you.tone} label="Needs you" />
+                            </span>
+                            <span className="task-row-text">
+                              <span className="task-row-title">{need.text}</span>
+                              {need.sub ? (
+                                <span className="task-row-line">
+                                  <span className="task-row-says">{need.sub}</span>
+                                </span>
+                              ) : null}
+                            </span>
+                          </button>
+                          <button type="button" className="pill" aria-label={`Open the chat for ${need.text}`} onClick={onCoordinator}>
+                            Open chat
+                          </button>
+                        </li>
+                      ))}
                       {group.integration ? (
                         <li className="task-row" data-status="needs_you" data-row="integration-pr">
                           <span className="task-row-main">
@@ -308,7 +365,7 @@ export function TasksScreen({ client, board, onOpen, onReview, onDrop }: TasksSc
                       ) : null}
                     </ul>
                   )}
-                  {!group.shut && isDone && group.more && !searching ? (
+                  {!group.shut && isDone && group.more ? (
                     <button
                       type="button"
                       className="tasks-done-more"
@@ -458,6 +515,8 @@ function AddTask({
   const [after, setAfter] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The one request a stale password refused: sent once after the login the field takes.
+  const [held, setHeld] = useState<NewTaskDto | null>(null);
   const id = useId();
   const check = newTask({ title, scope, acceptance, deps: after }, known);
 
@@ -470,20 +529,29 @@ function AddTask({
       setError(check.why);
       return;
     }
+    await post({
+      title: check.title,
+      scope: check.scope,
+      acceptance: check.acceptance,
+      tags: [],
+      skills: [],
+      deps: check.deps,
+    });
+  }
+
+  async function post(body: NewTaskDto) {
     setSending(true);
     setError(null);
+    setHeld(null);
     try {
-      await client.addTask({
-        title: check.title,
-        scope: check.scope,
-        acceptance: check.acceptance,
-        tags: [],
-        skills: [],
-        deps: check.deps,
-      });
+      await client.addTask(body, { inlineReauth: true });
       await onDone();
     } catch (failure) {
-      setError(reason(failure));
+      if (failure instanceof ApiError && failure.code === "reauth") {
+        setHeld(body);
+      } else {
+        setError(reason(failure));
+      }
       setSending(false);
     }
   }
@@ -521,6 +589,13 @@ function AddTask({
         value={after}
         onChange={(event) => setAfter(event.target.value)}
       />
+      {held !== null ? (
+        <InlinePassword
+          client={client}
+          onAccepted={() => void post(held)}
+          onCancel={() => setHeld(null)}
+        />
+      ) : null}
       <div className="add-task-foot">
         <span className="add-task-why" data-bad={error !== null} role={error === null ? undefined : "alert"}>
           {error ?? (check.why || "A title, the paths, and what must be true")}

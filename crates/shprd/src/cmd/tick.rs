@@ -62,6 +62,20 @@ use crate::ctx::{CliError, Ctx, resolve_home};
 /// variable `shprd land` honours, so a test drives one forge through both paths.
 pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 
+/// The roots the agent CLIs write their records under: the environment they
+/// inherit (`HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`), which
+/// is not the engine's own home. A process with no `HOME` falls back to the
+/// engine's home, as the transcript routes do.
+pub(crate) fn agent_roots(engine_home: &Path) -> shprd_agents::transcript::Roots {
+    let base: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let roots = shprd_agents::transcript::Roots::for_launch(&base);
+    if roots.home.as_os_str().is_empty() {
+        shprd_agents::transcript::Roots::at(engine_home)
+    } else {
+        roots
+    }
+}
+
 /// Runs one advance pass.
 pub fn tick_verb(ctx: &Ctx, args: &TickArgs, home: Option<&Path>) -> Result<(), CliError> {
     let home = resolve_home(home)?;
@@ -141,11 +155,25 @@ pub(crate) fn worker_with_hub(
         }
         crate::cmd::spawn::live_tasks_checked(&*checked_host, &checked_home, state)
     });
+    let reading_repo = repo.display().to_string();
+    let reading_home = home.to_path_buf();
+    let reading_host = std::sync::Arc::clone(&host);
+    let reading: shprd_server::ReadingFn = std::sync::Arc::new(move |state| {
+        if record_only() || Path::new(&reading_repo).file_name().is_none() {
+            return Some(Default::default());
+        }
+        crate::cmd::spawn::host_reading(&*reading_host, &reading_home, state)
+    });
     let facts: std::sync::Arc<dyn shprd_server::FactsSource> = std::sync::Arc::new(
         shprd_server::LiveFacts::new(forge.clone(), live)
             .with_idle(idle)
             .with_blocked(blocked)
-            .with_checked(checked),
+            .with_checked(checked)
+            .with_reading(reading)
+            .with_clock_file(
+                shprd_server::repo_state_dir(&crate::ctx::resolve_state_home(home), &repo)
+                    .join("checks-clock"),
+            ),
     );
     let spawn_home = home.to_path_buf();
     let spawn_actor = actor.clone();
@@ -202,6 +230,32 @@ pub(crate) fn worker_with_hub(
                 .map_err(|err| err.to_string())
         }) as shprd_server::WorkerCloser
     });
+    // The watchdog's sweep, run by the pass: the service has no `shprd watch`
+    // beside it, so a card whose prompt is gone and a reviewer that ended with no
+    // verdict are looked for here. The watcher keeps its memory (which bad file
+    // it already escalated, which reviewer it already asked) across passes.
+    let sweep_home = home.to_path_buf();
+    let sweep_host = std::sync::Arc::clone(&host);
+    let sweeper = std::sync::Mutex::new(crate::cmd::watch::Watcher::new(
+        shprd_watch::machine::Policy::default(),
+    ));
+    let sweep_asks: Option<shprd_server::AskSweeper> = (!record_only()).then(|| {
+        std::sync::Arc::new(move |repo: &Path| {
+            let ctx = Ctx::new(repo.to_path_buf(), Actor::Engine, false, true);
+            let env = match crate::cmd::spawn::build_env(&ctx, Some(&sweep_home)) {
+                Ok(env) => env,
+                Err(err) => return vec![format!("the sweep has no run to look at: {err}")],
+            };
+            let Ok(mut watcher) = sweeper.lock() else {
+                return Vec::new();
+            };
+            watcher.sweep(
+                &*sweep_host,
+                &env,
+                shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+            )
+        }) as shprd_server::AskSweeper
+    });
     // The fallback ladder's host: transcript facts, sign-in probes, and the two
     // effects it may have. A record-only pass has no tabs and no CLIs to probe,
     // so it is not wired there.
@@ -211,8 +265,11 @@ pub(crate) fn worker_with_hub(
         // The run is read on each call, not now, so a run that starts after the
         // service does gets its own ladder and briefs directory.
         Some(
-            std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(&repo, home))
-                as shprd_server::FallbackSourceArc,
+            std::sync::Arc::new(crate::cmd::live_fallback::LiveFallback::new(
+                &repo,
+                home,
+                agent_roots(home),
+            )) as shprd_server::FallbackSourceArc,
         )
     };
     // The news' delivery: the coordinator's pane, through the host adapter. A
@@ -225,6 +282,7 @@ pub(crate) fn worker_with_hub(
                 Box::new(std::sync::Arc::clone(&host)),
                 home,
                 &repo,
+                agent_roots(home),
             )),
             settle_ms: settle_ms(home, &repo),
             clock: Arc::new(shprd_core::log::SystemClock),
@@ -245,6 +303,7 @@ pub(crate) fn worker_with_hub(
         close_reviewer,
         switch_reviewers,
         close_worker,
+        sweep_asks,
         actor,
         after_write: None,
         hub,
@@ -326,8 +385,9 @@ fn record_only() -> bool {
 pub(crate) fn load_config(ctx: &Ctx, home: &Path) -> Result<config::Config, CliError> {
     let global = home.join(".config").join("shprd").join("config.toml");
     let repo = ctx.root.join(".shprd").join("config.toml");
-    config::load(Some(&global), Some(&repo))
-        .map_err(|err| CliError::other(anyhow!(err).context("loading the shprd config")))
+    let base = config::load(Some(&global), Some(&repo))
+        .map_err(|err| CliError::other(anyhow!(err).context("loading the shprd config")))?;
+    Ok(shprd_server::tick::pass_config(home, &ctx.root, &base).0)
 }
 
 /// The forge one pass drives: `gh`, or the script a debug build is pointed at.

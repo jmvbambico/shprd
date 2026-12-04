@@ -188,7 +188,7 @@ pub fn archive_to(repo: &Path, branch: &str, ref_name: &str) -> Result<Archived,
         });
     }
     let git = Git::new(repo);
-    let wanted = git.rev_parse(branch)?;
+    let wanted = git.rev_parse_branch(branch)?;
     if let Some(found) = ref_sha(&git, ref_name)? {
         if found == wanted {
             return Ok(Archived {

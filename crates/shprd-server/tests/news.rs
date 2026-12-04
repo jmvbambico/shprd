@@ -140,6 +140,7 @@ impl Fixture {
             close_reviewer: None,
             switch_reviewers: None,
             close_worker: None,
+            sweep_asks: None,
             actor: Actor::Engine,
             after_write: None,
             hub: Hub::new(),
@@ -744,5 +745,106 @@ fn a_pass_without_a_news_desk_tells_nobody() {
     assert!(
         !memory_path(&fixture.repo).exists(),
         "nothing kept when there is no news"
+    );
+}
+
+/// A facts source that counts how often the pass asks the host.
+struct CountingHost(Arc<std::sync::atomic::AtomicU32>);
+
+impl FactsSource for CountingHost {
+    fn pr(&self, _task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        None
+    }
+
+    fn live(&self, _state: &RunState) -> std::collections::BTreeSet<String> {
+        std::collections::BTreeSet::new()
+    }
+
+    fn live_checked(&self, _state: &RunState) -> Option<std::collections::BTreeSet<String>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(std::collections::BTreeSet::new())
+    }
+}
+
+/// MA24: the news pass shares the pass's reading of the host, so one pass
+/// asks the host once, not once for the steps and once for the news.
+#[test]
+fn a_pass_with_a_news_desk_asks_the_host_once() {
+    let fixture = Fixture::new();
+    fixture.plan(&["A"]);
+    fixture.coordinator("pane-1");
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let host = FakeHost::new();
+    let clock = HandClock::at(NOW);
+    let mut worker = fixture.worker(&[], Some(desk(host, clock, 0)));
+    worker.facts = Arc::new(CountingHost(Arc::clone(&calls)));
+    fixture.pass(&worker);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A facts source whose host is the scripted fake multiplexer, so a scripted
+/// `list_agents` failure is a host nobody could ask.
+struct MuxHost(Arc<shprd_mux::fake::FakeMux>);
+
+impl FactsSource for MuxHost {
+    fn pr(&self, _task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        None
+    }
+
+    fn live(&self, _state: &RunState) -> std::collections::BTreeSet<String> {
+        std::collections::BTreeSet::new()
+    }
+
+    fn live_checked(&self, _state: &RunState) -> Option<std::collections::BTreeSet<String>> {
+        use shprd_mux::Host;
+        let agents = self.0.list_agents().ok()?;
+        Some(agents.into_iter().filter_map(|agent| agent.task).collect())
+    }
+}
+
+/// MA4: a host that cannot be asked cannot say a worker went quiet (or is
+/// gone), so the pass tells no stall news; the host answering, with the worker
+/// at work, tells none either.
+#[test]
+fn a_host_that_cannot_be_asked_holds_the_stall_news() {
+    use shprd_mux::Host;
+    let fixture = Fixture::new();
+    fixture.plan(&["A"]);
+    fixture.coordinator("pane-1");
+    fixture.spawn("A");
+    let host = FakeHost::new();
+    let base = SystemClock.now_ms();
+    let clock = HandClock::at(base);
+    let mux = Arc::new(shprd_mux::fake::FakeMux::default());
+    let space = mux.add_space("shprd test", Path::new("/tmp"));
+    mux.spawn_agent(&shprd_mux::AgentLaunch {
+        space: &space,
+        title: "worker",
+        argv: &["sh".to_string()],
+        env: &[],
+        cwd: Path::new("/tmp"),
+        role: shprd_mux::AgentRole::Worker,
+        task: Some("A"),
+        program: "sh",
+        parent: None,
+    })
+    .expect("the fake host starts a worker");
+    let mut worker = fixture.worker(&[], Some(desk(host.clone(), clock.clone(), 0)));
+    worker.facts = Arc::new(MuxHost(Arc::clone(&mux)));
+
+    // The first pass sees the worker alive; half an hour later the host goes
+    // silent. Read as "nothing running", the quiet worker would be news.
+    fixture.pass(&worker);
+    clock.set(base + shprd_views::news::QUIET_MS + 600_000);
+    mux.failing_call("list_agents", None, "the host does not answer");
+    for _ in 0..3 {
+        // A stop is told on the second look at it, so one pass would prove
+        // nothing.
+        worker.tick().expect("the pass with a silent host ran");
+    }
+    assert!(
+        host.told().is_empty(),
+        "no news on a host nobody could ask: {:?}",
+        host.told()
     );
 }

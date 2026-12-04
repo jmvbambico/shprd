@@ -19,6 +19,7 @@
 //! `missed` is the one bug this shape makes impossible.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -33,8 +34,14 @@ pub const LAYOUT_DOCUMENT: &str = "herdr-app";
 pub struct State {
     /// The combined sequence number of the last thing applied.
     pub seq: u64,
-    /// Every terminal the core has, by address (`t7`, or `machine/t7`).
-    pub terminals: BTreeMap<String, Terminal>,
+    /// Whether a snapshot from the core has been applied since the link came
+    /// up. A fresh core's first snapshot can carry `seq: 0`, so the watermark
+    /// alone cannot say "no snapshot yet".
+    pub synced: bool,
+    /// Every terminal the core has, by address (`t7`, or `machine/t7`). Each is
+    /// shared: publishing the state copies pointers, and an event copies only
+    /// the one terminal it changes (A23).
+    pub terminals: BTreeMap<String, Arc<Terminal>>,
     /// The window's spaces, from the `herdr-app` document.
     pub spaces: Vec<Space>,
     /// The version last seen of each document that changed, by name.
@@ -53,7 +60,7 @@ impl State {
 
     /// Every terminal, in address order.
     pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
-        self.terminals.values()
+        self.terminals.values().map(|terminal| &**terminal)
     }
 
     /// One terminal by address, comparing bare addresses.
@@ -61,6 +68,7 @@ impl State {
         let wanted = crate::model::bare(address);
         self.terminals
             .values()
+            .map(|terminal| &**terminal)
             .find(|terminal| terminal.bare_address() == wanted)
     }
 
@@ -85,6 +93,7 @@ impl State {
                 terminal.space_label().map(crate::model::bare) == Some(space)
                     && terminal.tab_label().map(crate::model::bare) == Some(tab)
             })
+            .map(|terminal| &**terminal)
             .collect()
     }
 }
@@ -146,9 +155,10 @@ impl Fold {
         let before = std::mem::take(&mut self.state.terminals);
         self.state.terminals = terminals
             .into_iter()
-            .map(|terminal| (terminal.address.clone(), terminal))
+            .map(|terminal| (terminal.address.clone(), Arc::new(terminal)))
             .collect();
         self.state.seq = self.state.seq.max(seq);
+        self.state.synced = true;
         if reset {
             self.state.spaces.clear();
             self.state.pending = self.documents().into_iter().collect();
@@ -226,7 +236,7 @@ impl Fold {
                 if let Ok(terminal) = serde_json::from_value::<Terminal>(change.data.clone()) {
                     self.state
                         .terminals
-                        .insert(terminal.address.clone(), terminal);
+                        .insert(terminal.address.clone(), Arc::new(terminal));
                     update.changed.push(address.clone());
                 }
             }
@@ -235,7 +245,8 @@ impl Fold {
                 update.changed.push(address.clone());
             }
             ChangeKind::Labels => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 if let Some(record) = change.data.get("record")
@@ -260,7 +271,8 @@ impl Fold {
                 }
             }
             ChangeKind::Status => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 let status = Status::from_event_data(&change.data);
@@ -288,7 +300,8 @@ impl Fold {
                 }
             }
             ChangeKind::Turn => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 if let Some(turn) = change.data.get("turn").and_then(Value::as_u64) {
@@ -304,7 +317,8 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Finished => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.state = Some("finished".to_string());
@@ -319,14 +333,16 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Lost => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.pid = None;
                 update.changed.push(address);
             }
             ChangeKind::Size => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.cols = change
@@ -342,7 +358,8 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Title => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.title = change
@@ -353,14 +370,16 @@ impl Fold {
                 update.changed.push(address);
             }
             ChangeKind::Keep => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.keep = change.data.get("keep").and_then(Value::as_bool);
                 update.changed.push(address);
             }
             ChangeKind::Foreground => {
-                let Some(terminal) = self.state.terminals.get_mut(&address) else {
+                let Some(terminal) = self.state.terminals.get_mut(&address).map(Arc::make_mut)
+                else {
                     return update;
                 };
                 terminal.foreground = if change.data.is_null() {
@@ -381,6 +400,16 @@ impl Fold {
     /// remembered by version, because what a document means is its owner's
     /// business.
     pub fn set_document(&mut self, name: &str, value: &Value, version: u64) {
+        if self
+            .state
+            .doc_versions
+            .get(name)
+            .is_some_and(|known| *known > version)
+        {
+            // A reply taken before a newer `doc` event: the event's version and
+            // its pending read stand, and this older value is not applied (MA19).
+            return;
+        }
         self.state.doc_versions.insert(name.to_string(), version);
         self.state.pending.remove(name);
         if name == LAYOUT_DOCUMENT {
@@ -394,6 +423,7 @@ impl Fold {
         self.state.terminals.clear();
         self.state.spaces.clear();
         self.state.seq = 0;
+        self.state.synced = false;
         self.state.pending = self.documents().into_iter().collect();
         Update {
             reset: true,
@@ -406,6 +436,25 @@ impl Fold {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    #[test]
+    fn a_first_snapshot_with_sequence_zero_still_counts_as_synced() {
+        let mut fold = Fold::new();
+        assert!(!fold.state().synced);
+        // A heartbeat proves the link, not that the core's terminals were read.
+        fold.apply(Notice::Heartbeat { seq: 9 });
+        assert!(!fold.state().synced);
+        fold.apply(Notice::Synced {
+            seq: 0,
+            terminals: Vec::new(),
+        });
+        assert!(
+            fold.state().synced,
+            "seq 0 is no reason to call it unsynced"
+        );
+        fold.reset();
+        assert!(!fold.state().synced);
+    }
 
     use serde_json::json;
 
@@ -501,6 +550,24 @@ mod tests {
         // Only the `doc` event asks for a document.
         assert_eq!(documents, vec![LAYOUT_DOCUMENT.to_string()]);
         assert_eq!(fold.state().seq, 334);
+    }
+
+    #[test]
+    fn a_reply_older_than_a_doc_event_keeps_the_newer_version_and_pending() {
+        let mut fold = Fold::new();
+        fold.apply(snapshot(10, &["t1"]));
+        fold.apply(Notice::Event(Change {
+            seq: 11,
+            terminal: None,
+            machine: None,
+            kind: ChangeKind::Doc,
+            data: json!({"name": LAYOUT_DOCUMENT, "version": 4}),
+        }));
+        fold.set_document(LAYOUT_DOCUMENT, &json!({"spaces": []}), 3);
+        assert_eq!(fold.state().doc_versions[LAYOUT_DOCUMENT], 4);
+        assert!(fold.state().pending.contains(LAYOUT_DOCUMENT));
+        fold.set_document(LAYOUT_DOCUMENT, &json!({"spaces": []}), 4);
+        assert!(!fold.state().pending.contains(LAYOUT_DOCUMENT));
     }
 
     #[test]
@@ -724,5 +791,61 @@ mod tests {
             data: json!({"brightness": 11}),
         };
         assert!(fold.apply(Notice::Event(change)).is_empty());
+    }
+
+    /// A23, measured: terminal records copied by publishes over a 500-terminal
+    /// state. Before the fix every publish deep-copied every terminal (500
+    /// record copies each, `Terminal` held by value, 5000 for ten events);
+    /// counting the terminals whose allocation differs from the previously
+    /// published one gives one per event now (10).
+    #[test]
+    fn a_publish_copies_one_terminal_record_not_all_of_them() {
+        let names: Vec<String> = (0..500).map(|n| format!("t{n}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut fold = Fold::new();
+        fold.apply(snapshot(10, &refs));
+        let mut copied = 0usize;
+        for seq in 11..21u64 {
+            let published = fold.state().clone();
+            fold.apply(Notice::Event(Change {
+                seq,
+                terminal: Some(names[(seq as usize) % 500].clone()),
+                machine: None,
+                kind: ChangeKind::Turn,
+                data: json!({"turn": seq}),
+            }));
+            let now = fold.state();
+            copied += now
+                .terminals
+                .iter()
+                .filter(|(name, terminal)| !Arc::ptr_eq(&published.terminals[*name], terminal))
+                .count();
+        }
+        assert_eq!(copied, 10, "each event copies only the terminal it changed");
+    }
+
+    /// A23: a cloned state (what every publish makes) shares its terminals, and
+    /// an event copies only the terminal it changes. Before, each event
+    /// deep-cloned every terminal: with N terminals that was N record copies a
+    /// publish, now it is 1 (the changed one) plus N pointer bumps.
+    #[test]
+    fn a_published_clone_shares_every_terminal_an_event_did_not_touch() {
+        let mut fold = Fold::new();
+        fold.apply(snapshot(10, &["t1", "t2", "t3"]));
+        let published = fold.state().clone();
+        fold.apply(Notice::Event(Change {
+            seq: 11,
+            terminal: Some("t2".into()),
+            machine: None,
+            kind: ChangeKind::Turn,
+            data: json!({"turn": 2}),
+        }));
+        let now = fold.state();
+        for same in ["t1", "t3"] {
+            assert!(
+                Arc::ptr_eq(&published.terminals[same], &now.terminals[same]),
+                "{same} was copied"
+            );
+        }
     }
 }

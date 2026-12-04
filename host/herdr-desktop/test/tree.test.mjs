@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 
-import { rebindSpaces, followPick, livePick, inWindowOrder, subtitle, age, agentKept, agentLine, agentRows, agentsOfTask, graphRows, plainSpaces, pickedName, resolveSpace, scopeToSpace, spaceTree, spacesOf } from "../mods/lib/tree.js";
+import { mergeViews, herdrSpaceOf, rebindSpaces, followPick, livePick, inWindowOrder, subtitle, age, agentKept, agentLine, agentRows, agentsOfTask, graphRows, plainSpaces, pickedName, resolveSpace, scopeToSpace, spaceTree, spacesOf } from "../mods/lib/tree.js";
 
 const NOW = 1_800_000_000_000;
 const state = JSON.parse(readFileSync(new URL("./fixtures/proto.json", import.meta.url), "utf8"));
@@ -84,16 +84,16 @@ const served = { run: null, tasks: [], spaces: [{ id: "sp-jmanager", name: "jman
 
 test("the served space is Herdr's real one, and only it is left out of the plain rows", () => {
   const tree = spaceTree(served, REAL, NOW);
-  assert.deepEqual(tree.map((space) => space.name), ["jmanager", "shprd", "shprd · jmanager"], "the window's own order, served row in its place");
-  const [mine, other, own] = tree;
+  assert.deepEqual(tree.map((space) => space.name), ["shprd", "shprd · jmanager"], "one folder is one row (SHP-222): the person's own space in the served folder is not a second row");
+  const [other, own] = tree;
   assert.deepEqual([own.plain, own.herdr, own.branch, own.id], [false, "w3", "main", "sp-jmanager"]);
-  assert.deepEqual([mine.plain, mine.herdr, other.plain, other.herdr], [true, "w1", true, "w2"], "the person's own space in the same folder still shows");
+  assert.deepEqual([other.plain, other.herdr], [true, "w2"]);
 });
 
 test("plainSpaces hides exactly the served space's id", () => {
-  assert.deepEqual(plainSpaces(served.spaces, REAL).map((space) => space.herdr), ["w1", "w2"]);
+  assert.deepEqual(plainSpaces(served.spaces, REAL).map((space) => space.herdr), ["w2"]);
   const noId = [{ id: "sp-jmanager", name: "jmanager", folder: JMANAGER, branch: "" }];
-  assert.deepEqual(plainSpaces(noId, REAL).map((space) => space.herdr), ["w1", "w2"], "without an id the `shprd · repo` name stands in");
+  assert.deepEqual(plainSpaces(noId, REAL).map((space) => space.herdr), ["w2"], "without an id the `shprd · repo` name stands in");
 });
 
 test("the Tasks list's scope keeps one space's tasks, and all when none is picked", () => {
@@ -255,4 +255,78 @@ test("SHP-105: one isOver rule, and one verb for row and head (D49, D48)", async
 test("SHP-105: a served pick in the herdr form highlights the served row (D6)", () => {
   const state = { spaces: [{ id: "sp-1", herdr_id: "h1", folder: "/r" }] };
   assert.equal(resolveSpace(state, "herdr:h1", [{ id: "h1", active: true, folder: "/r" }]), "sp-1");
+});
+
+// Two repositories' answers, as `GET /api/live-agents` sends them, for the all-spaces Agents list.
+const view = (space, name, agents, tasks) => ({
+  spaces: [{ id: space, name, folder: `/work/${name}`, branch: "main", herdr_id: `h-${name}` }],
+  live_agents: agents.map((agent) => ({ space, program: "claude", since_ms: NOW - 60_000, ...agent })),
+  tasks: tasks.map((task) => ({ space, status: "working", ...task })),
+  role_titles: {},
+});
+const two = mergeViews({
+  version: "v1",
+  repos: [
+    { repo: "a", view: view("sp-alpha", "alpha", [{ id: "a1", task: "A-1", role: "worker", state: "working" }, { id: "a2", role: "coordinator", state: "idle" }], [{ id: "A-1", title: "Add alpha" }]) },
+    { repo: "b", view: view("sp-beta", "beta", [{ id: "b1", task: "B-1", role: "worker", state: "needs_you" }], [{ id: "B-1", title: "Add beta" }]) },
+  ],
+});
+
+test("the Agents list holds every space's agents, each row naming its space, needs you first", () => {
+  const rows = agentRows(two, { now: NOW });
+  assert.deepEqual(rows.map((row) => row.id), ["b1", "a1", "a2"]);
+  assert.deepEqual(rows.map((row) => row.spaceName), ["beta", "alpha", "alpha"]);
+  assert.deepEqual(rows.map((row) => row.space), ["sp-beta", "sp-alpha", "sp-alpha"]);
+  assert.equal(rows[0].name, "B-1 Add beta");
+  // A coordinator is named by its space.
+  assert.equal(rows[2].name, "alpha");
+});
+
+test("grouped, a header per space with live agents holds its agents; the count is the total", () => {
+  const rows = agentRows(two, { grouped: true, now: NOW });
+  assert.deepEqual(rows.map((row) => (row.kind === "head" ? `# ${row.name} ${row.count}` : row.id)), ["# alpha 2", "a1", "a2", "# beta 1", "b1"]);
+  assert.equal(rows.filter((row) => row.kind === "agent").length, 3);
+});
+
+test("a space with no live agent has no header, and a space's own role names stay its own", () => {
+  const empty = mergeViews({ repos: [{ repo: "c", view: view("sp-gamma", "gamma", [], []) }, { repo: "b", view: { ...view("sp-beta", "beta", [{ id: "b1", task: "B-1", role: "reviewer", state: "working" }], [{ id: "B-1", title: "t" }]), role_titles: { reviewer: "QA" } } }] });
+  const rows = agentRows(empty, { grouped: true, now: NOW });
+  assert.deepEqual(rows.map((row) => row.name), ["beta", "B-1 t"]);
+  assert.equal(rows[1].role, "QA");
+});
+
+test("a row's space resolves to the Herdr space a click switches to, whichever space is shown", () => {
+  const rows = agentRows(two, { now: NOW });
+  const herdr = [{ id: "h-alpha", name: "alpha", folder: "/work/alpha", active: true }, { id: "h-beta", name: "beta", folder: "/work/beta" }];
+  assert.equal(herdrSpaceOf(two, rows.find((row) => row.id === "b1").space, herdr), "h-beta");
+  assert.equal(herdrSpaceOf(two, rows.find((row) => row.id === "a2").space, herdr), "h-alpha");
+  assert.deepEqual(two.tasks.map((task) => task.id), ["A-1", "B-1"]);
+});
+
+test("a stale repository's rows stay and say so", () => {
+  const merged = mergeViews({
+    repos: [
+      { repo: "a", stale: true, view: view("sp-alpha", "alpha", [{ id: "a1", task: "A-1", role: "worker", state: "working" }], [{ id: "A-1", title: "Add alpha" }]) },
+      { repo: "b", stale: false, view: view("sp-beta", "beta", [{ id: "b1", task: "B-1", role: "worker", state: "working" }], [{ id: "B-1", title: "Add beta" }]) },
+      { repo: "c", stale: true, view: null },
+    ],
+  });
+  assert.equal(merged.stale, 2);
+  const rows = agentRows(merged, { now: NOW });
+  assert.deepEqual(rows.map((row) => [row.id, row.stale]).sort(), [["a1", true], ["b1", false]]);
+});
+
+test("SHP-222: a folder in the service's list and twice in Herdr's is one row", () => {
+  // The shape seen twice: the served row (`shprd · repo`) and a second Herdr space for the same
+  // folder (made when the folder was added again), listed as a plain row with the same name and folder.
+  const F = "/private/tmp/claude-501/SHP-112/live/repo";
+  const svc = { run: null, tasks: [], spaces: [{ id: "sp-repo", name: "repo", folder: F, branch: "main", herdr_id: "h1", herdr_name: "shprd · repo" }] };
+  const herdr = [
+    { id: "h1", name: "shprd · repo", folder: F },
+    { id: "h2", name: "shprd · repo", folder: F + "/" },
+  ];
+  assert.deepEqual(spaceTree(svc, herdr, NOW).map((row) => row.herdr), ["h1"]);
+  // Two plain spaces in one folder (no service): one row, the window's active one.
+  const plain = [{ id: "a", name: "shop", folder: "/p/shop" }, { id: "b", name: "shop", folder: "/p/shop", active: true }];
+  assert.deepEqual(plainSpaces([], plain).map((row) => row.herdr), ["b"]);
 });

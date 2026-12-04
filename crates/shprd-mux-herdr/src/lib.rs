@@ -1,7 +1,9 @@
 //! Herdr adapter: [`HerdrMux`] implements [`shprd_mux::Host`] by shelling out to
 //! the `herdr` binary.
 //!
-//! Every call runs one `herdr` process and reads the single JSON object the CLI
+//! Every call runs one `herdr` process (the hot read verbs go over one kept
+//! socket connection first, see `socket.rs`, and fall back to the process) and
+//! reads the single JSON object the CLI
 //! prints (`{"id":…,"result":…}` or `{"id":…,"error":{"code":…,"message":…}}`),
 //! so no state is kept in this crate and a restarted herdr server is invisible
 //! to the adapter. The binary, the socket path and `HOME` are configuration: a
@@ -59,6 +61,7 @@ mod events;
 mod panes;
 mod probe;
 mod shell;
+mod socket;
 mod tabs;
 mod workspaces;
 
@@ -68,8 +71,8 @@ use std::path::{Path, PathBuf};
 
 /// Drives one herdr server through the `herdr` command line.
 ///
-/// It holds no connection, so every method is one independent process; the only
-/// state is the last snapshot [`shprd_mux::Host::subscribe`] saw, behind a mutex
+/// Apart from the kept socket link for the hot reads, a method is one
+/// independent process; the other state is the last snapshot [`shprd_mux::Host::subscribe`] saw, behind a mutex
 /// so the adapter is `Send + Sync` and can be shared by the scheduler and the
 /// event pump at once.
 #[derive(Debug)]
@@ -85,6 +88,10 @@ pub struct HerdrMux {
     refused: std::sync::Mutex<Refused>,
     /// What [`HerdrMux::probe`] last learned about the server, and when.
     probed: std::sync::Mutex<Option<(Probe, std::time::Instant)>>,
+    /// The kept connection to the host's socket for the hot read calls (A21).
+    link: std::sync::Mutex<socket::Link>,
+    /// Whether the resolved socket path has been logged yet.
+    socket_logged: std::sync::atomic::AtomicBool,
 }
 
 /// Which verbs a host has refused, so the capability flags can say so.
@@ -126,6 +133,8 @@ impl HerdrMux {
             seen: std::sync::Mutex::new(None),
             refused: std::sync::Mutex::new(Refused::default()),
             probed: std::sync::Mutex::new(None),
+            link: std::sync::Mutex::default(),
+            socket_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }

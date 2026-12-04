@@ -106,6 +106,25 @@ pub struct PrFacts {
     pub head: Option<String>,
     /// The forge's number for it, when known.
     pub number: Option<u64>,
+    /// Since when (ms since the epoch) `checks` has had no verdict at this
+    /// head: running, cancelled with no other run, or not there at all.
+    ///
+    /// The service keeps the first time it saw this state, because the forge
+    /// cache's own times are refreshed on every read. `None` when a verdict is
+    /// known, or the service has not seen the state yet.
+    #[serde(default)]
+    pub checks_since_ms: Option<u64>,
+    /// The forge reported no checks at all for the pull request.
+    #[serde(default)]
+    pub checks_none_reported: bool,
+    /// The checks that have not finished, by name.
+    #[serde(default)]
+    pub checks_unfinished: Vec<String>,
+    /// The forge says the pull request conflicts with its base. It never
+    /// merges as it is, and the forge runs no checks for it, so the land step
+    /// treats it as a clash (send back) rather than a wait for checks.
+    #[serde(default)]
+    pub conflicting: bool,
 }
 
 /// The facts a pass needs that the log does not hold.
@@ -120,6 +139,13 @@ pub struct Facts {
     pub prs: BTreeMap<String, PrFacts>,
     /// The tasks that have an agent running now.
     pub live: BTreeSet<String>,
+    /// True when the host could not be asked this pass, so [`Facts::live`] is
+    /// unknown rather than empty.
+    ///
+    /// A step that reads liveness (a start, a send-back, the card for a moved
+    /// branch whose worker has exited) is not planned; every other step is.
+    #[serde(default)]
+    pub live_unknown: bool,
     /// True when the repository has no remote or no forge, so a landing goes to
     /// the run's integration branch locally rather than through a pull request.
     ///
@@ -166,6 +192,10 @@ pub struct Facts {
     /// (and is in [`Facts::moved`]), and is never taken as approved.
     #[serde(default)]
     pub tips: BTreeMap<String, String>,
+    /// The time this pass read the forge, ms since the epoch: what a "since
+    /// when" in [`PrFacts`] is measured against, so the planner reads no clock.
+    #[serde(default)]
+    pub now_ms: u64,
 }
 
 impl Facts {
@@ -264,6 +294,26 @@ pub enum Step {
         /// What the card says.
         body: String,
     },
+    /// Close a stuck-checks card that says "no checks" once checks exist.
+    ChecksStuckClose {
+        /// The task whose card is stale.
+        task: String,
+        /// The id of the card to close.
+        ask: String,
+    },
+    /// Ask a person about a pull request whose checks never settle.
+    ///
+    /// Raised once checks have been unfinished for [`gate::CHECKS_WAIT_MS`], or
+    /// none were reported for [`gate::NO_CHECKS_GRACE_MS`], under the `checks`
+    /// policy: the land step would otherwise wait with no end and no card.
+    ChecksStuck {
+        /// The task whose pull request waits.
+        task: String,
+        /// The id of the ask that carries the choices.
+        ask: String,
+        /// What the card says, naming the checks.
+        body: String,
+    },
     /// Send a task whose review failed back for another attempt.
     ///
     /// The attempt is started by the same spawn path a person's
@@ -287,6 +337,8 @@ pub enum Step {
         task: String,
         /// What failed, and the person's choices, in one line.
         body: String,
+        /// The id of the ask that carries the choices.
+        ask: String,
         /// The action taken if nobody answers.
         default_action: String,
     },
@@ -304,6 +356,8 @@ impl Step {
             | Self::MarkLanded { task, .. }
             | Self::NeedsYou { task, .. }
             | Self::DepDropped { task, .. }
+            | Self::ChecksStuck { task, .. }
+            | Self::ChecksStuckClose { task, .. }
             | Self::SendBack { task, .. }
             | Self::Escalate { task, .. } => task,
         }
@@ -320,6 +374,8 @@ impl Step {
             Self::MarkLanded { .. } => "mark_landed",
             Self::NeedsYou { .. } => "needs_you",
             Self::DepDropped { .. } => "dep_dropped",
+            Self::ChecksStuck { .. } => "checks_stuck",
+            Self::ChecksStuckClose { .. } => "checks_stuck_close",
             Self::SendBack { .. } => "send_back",
             Self::Escalate { .. } => "escalate",
         }
@@ -427,7 +483,7 @@ fn start_order(state: &RunState) -> Vec<&Task> {
         })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.into_iter().map(|(_, task)| task).collect()
+    keyed.into_iter().map(|(_, task)| &**task).collect()
 }
 
 /// A task id as a sort key: the prefix, then the number as a number, then the
@@ -476,7 +532,13 @@ fn step_for(
     // The worker hands in; the engine reviews (decisions.md, 2026-11-14). A
     // hand-in that passed its own checks and has no request yet gets one, and
     // that recorded request is what stops the next pass asking again.
+    // A review start opens a reviewer tab on the host: with the host unknown it
+    // is held (not planned, and not passed as if review were off), and the
+    // first pass the host answers plans it.
     if input.review && awaiting_review(task) {
+        if facts.live_unknown {
+            return None;
+        }
         return Some(Step::Review {
             task: task.id.clone(),
         });
@@ -551,13 +613,23 @@ fn step_for(
     // so it does not sit on the board with nobody told. A task a person accepted
     // after a failed gate is held the same way: the acceptance was of the commit
     // the review saw, not of what was written after it.
-    if !landed && held && !facts.is_live(&task.id) && rules::ready_to_land(task).is_ok() {
+    if !landed
+        && held
+        && !facts.live_unknown
+        && !facts.is_live(&task.id)
+        && rules::ready_to_land(task).is_ok()
+    {
         if already_told_moved(state, task) {
             return None;
         }
         return Some(Step::NeedsYou {
             task: task.id.clone(),
-            body: if review_unpinned(task) {
+            body: if facts.tip(&task.id).is_none() {
+                // A tip nobody could read is not "new commits": the card the
+                // person gets must not offer a review of a commit that is not
+                // there.
+                needs_you_body_unreadable(&task.id)
+            } else if review_unpinned(task) {
                 needs_you_body_unpinned(&task.id)
             } else {
                 needs_you_body_moved(&task.id)
@@ -583,7 +655,32 @@ fn step_for(
             MergePolicy::Checks => match pr {
                 // The forge could not be asked: nothing is decided from it.
                 None => None,
-                Some(pr) if pr.open && pr.checks.is_none() => None,
+                // A conflicting pull request has no checks because of the
+                // conflict: land it, and the landing records the clash.
+                Some(pr) if pr.open && pr.conflicting => Some(land),
+                // The pull request is not at the commit the landing would push
+                // (a reopened and re-reviewed task, a push that never
+                // happened): whatever verdict its checks have is about work
+                // that will not land, and only a landing pushes the tip. Land
+                // it, and the landing waits on the new commit's own checks.
+                Some(pr) if pr.open && pull_request_behind_tip(facts, task, pr) => Some(land),
+                Some(pr) if pr.open && pr.checks.is_none() => {
+                    // Checks exist now: a card that says there are none is stale.
+                    if !pr.checks_none_reported
+                        && let Some(ask) = gate::open_no_checks_card(state, &task.id)
+                    {
+                        return Some(Step::ChecksStuckClose {
+                            task: task.id.clone(),
+                            ask: ask.to_string(),
+                        });
+                    }
+                    // A person who said `land anyway` released the wait.
+                    if gate::checks_land_anyway(state, task) {
+                        Some(land)
+                    } else {
+                        checks_stuck_step(state, facts, task, pr)
+                    }
+                }
                 Some(_) => Some(land),
             },
             MergePolicy::Ask => {
@@ -639,6 +736,11 @@ fn step_for(
         }
     }
     if !deps_landed(state, task) {
+        return None;
+    }
+    // A start spawns a worker and reads how many are alive: with the host
+    // unreadable it is not planned, and the next pass tries again.
+    if facts.live_unknown {
         return None;
     }
     // Declared paths are a hint, not a lock: two tasks that name the same file
@@ -708,19 +810,20 @@ fn after_failed_review(
         gate::after_failure(task, allowed)
     };
     match next {
-        // A send-back is a spawn, so it takes a slot and an agent that is still
-        // live on the task keeps it: the attempt it replaces must be finished.
+        // A send-back is a spawn, so it takes a slot. An agent still listed as
+        // live on the task does not hold it back: the attempt ended on a
+        // hand-in that was judged, and a worker idle in its pane stays listed
+        // as live until something closes it. Waiting for it would leave the
+        // redo undone for ever, and a worker that redoes the work on its own
+        // cannot hand it in, because the next attempt does not exist. The
+        // spawn closes the old worker as it archives the attempt it replaces.
+        // Only a task that is mid-step (Working or Merging) waits.
         Next::SendBack => {
-            //
-            // A clash is the exception to the live-agent rule: the attempt
-            // ended on a hand-in (or a landing) that was judged, and a worker
-            // idle in its pane after handing in stays listed as live until
-            // something closes it. Waiting for it would leave the redo
-            // undone for ever and the task on Needs you. The spawn closes
-            // the old worker as it archives the attempt it replaces.
-            if (input.facts.is_live(&task.id) && !conflict)
-                || matches!(phase, Phase::Working | Phase::Merging)
-            {
+            if matches!(phase, Phase::Working | Phase::Merging) {
+                return None;
+            }
+            // A send-back is a spawn: not while the host cannot be asked.
+            if input.facts.live_unknown {
                 return None;
             }
             // A send-back that did not start is a person's to start: one card
@@ -744,13 +847,28 @@ fn after_failed_review(
         // is planned until it can be answered: the choices are an ask, which is
         // what a board answers through the API.
         Next::Escalate => {
-            let ask = gate::rounds_spent_ask(attempt);
-            if state.asks.contains_key(&(task.id.clone(), ask)) {
+            // A landing failure has its own card: the attempt may already
+            // carry the review's `review-out-<n>` card (taken as it is), and
+            // sharing its id would plan nothing.
+            let (ask, body) = if conflict {
+                let rounds = gate::failed_landing_rounds(task);
+                (
+                    gate::landing_spent_ask(attempt, rounds),
+                    gate::landing_spent_body(task, attempt, rounds),
+                )
+            } else {
+                (
+                    gate::rounds_spent_ask(attempt),
+                    gate::rounds_spent_body(task, attempt, gate::failed_review_rounds(task)),
+                )
+            };
+            if state.asks.contains_key(&(task.id.clone(), ask.clone())) {
                 return None;
             }
             Some(Step::Escalate {
                 task: task.id.clone(),
-                body: gate::rounds_spent_body(task, attempt, gate::failed_review_rounds(task)),
+                body,
+                ask,
                 default_action: gate::ESCALATION_ACTION.to_string(),
             })
         }
@@ -782,13 +900,18 @@ fn running_count(state: &RunState, facts: &Facts, phases: &BTreeMap<String, Phas
 
 /// Whether one task counts as running.
 ///
+/// A task in `Merging` counts only while an agent is live on it.
+///
 /// A task whose derived phase is `NeedsYou` holds no slot, even while its agent
 /// is still there: an agent that stopped, or went idle without handing in,
 /// is waiting for a person, and counting it would starve the queue behind it.
 fn is_running(id: &str, task: &Task, facts: &Facts, phases: &BTreeMap<String, Phase>) -> bool {
     match phases.get(id) {
         Some(Phase::NeedsYou) => false,
-        Some(Phase::Working | Phase::Merging) => true,
+        Some(Phase::Working) => true,
+        // A task whose pull request waits on CI has no agent working on it, so
+        // it holds no slot; one whose agent is live (a CI fix) still does.
+        Some(Phase::Merging) => facts.is_live(id),
         // A task that is Ready or Done is finished with its agent, whatever pane
         // the host still lists for it: an idle pane of a handed-in task would
         // otherwise hold a start slot until something closed it.
@@ -943,6 +1066,122 @@ pub fn land_policy(
     effective_policy(configured, facts.protected.contains(&task.id))
 }
 
+/// Why `task`'s pull request has no checks verdict, in words a person reads.
+fn checks_why(pr: &PrFacts) -> String {
+    if pr.checks_none_reported {
+        String::from("its pull request has no checks (no CI, or no workflow matches it)")
+    } else if pr.checks_unfinished.is_empty() {
+        String::from("its pull request's checks have not finished")
+    } else {
+        format!(
+            "its pull request's checks have not finished: {}",
+            pr.checks_unfinished.join(", ")
+        )
+    }
+}
+
+/// The commit a landing of `task` would push: the branch tip this pass read,
+/// or the commit its review saw when no tip was read.
+///
+/// It is the commit an approval and a review are judged at
+/// ([`rules::may_land`]), so it is also the one a stuck-checks card names.
+fn landing_head<'a>(facts: &'a Facts, task: &'a Task) -> Option<&'a str> {
+    facts.tip(&task.id).or_else(|| rules::reviewed_head(task))
+}
+
+/// Whether `pr` is at a commit that a landing of `task` would replace.
+///
+/// The forge's checks then say nothing about the work that would land: a
+/// landing is the only thing that pushes a task branch, so waiting on the old
+/// head is a wait with no end (a task re-reviewed at a new commit, whose pull
+/// request still shows the old one). `false` when either commit is unknown:
+/// nothing is concluded from a fact nobody has.
+fn pull_request_behind_tip(facts: &Facts, task: &Task, pr: &PrFacts) -> bool {
+    let (Some(head), Some(tip)) = (pr.head.as_deref(), landing_head(facts, task)) else {
+        return false;
+    };
+    let head = head.trim();
+    let tip = tip.trim();
+    // A head the forge did not name is not "another commit": it is nothing to
+    // conclude from.
+    !head.is_empty() && !tip.is_empty() && !same_commit(head, tip)
+}
+
+/// Whether the wait for `pr`'s checks has outlasted its bound at this pass.
+///
+/// "No checks" gets the short grace only before a person has said `keep
+/// waiting` at this commit: after that, the long bound applies, so the card does
+/// not return every five minutes.
+fn checks_overdue(state: &RunState, facts: &Facts, task: &Task, pr: &PrFacts) -> bool {
+    let Some(since) = pr.checks_since_ms else {
+        return false;
+    };
+    let head = landing_head(facts, task).or(pr.head.as_deref());
+    let kept = head.is_some_and(|head| gate::checks_kept_waiting(state, &task.id, head) > 0);
+    let bound = if pr.checks_none_reported && !kept {
+        gate::NO_CHECKS_GRACE_MS
+    } else {
+        gate::CHECKS_WAIT_MS
+    };
+    facts.now_ms.saturating_sub(since) >= bound
+}
+
+/// The card owed for a pull request whose checks have had no verdict for too
+/// long, once: none while one is open, and a later one only after a `keep
+/// waiting` answer and another bound (the service re-arms `checks_since_ms`).
+fn checks_stuck_step(state: &RunState, facts: &Facts, task: &Task, pr: &PrFacts) -> Option<Step> {
+    if !checks_overdue(state, facts, task, pr) {
+        return None;
+    }
+    // Named after the commit the task would land, which is the one `land
+    // anyway` is compared with ([`gate::checks_land_anyway`]): a card named
+    // after an older head of the pull request could not be answered.
+    let head = landing_head(facts, task).or(pr.head.as_deref())?;
+    if gate::checks_card_open(state, &task.id, head) {
+        return None;
+    }
+    let n = gate::next_checks_stuck_number(state, &task.id, head);
+    Some(Step::ChecksStuck {
+        task: task.id.clone(),
+        ask: gate::checks_stuck_ask(head, n),
+        body: gate::checks_stuck_body(&task.id, &checks_why(pr)),
+    })
+}
+
+/// What a merging task waits for, when it waits on its pull request's checks:
+/// the words the board shows in place of a bare "Landing".
+///
+/// `None` when the land step is not waiting on checks (or the pass has no forge
+/// facts for it), so the caller keeps its own word.
+pub fn land_wait_reason(
+    config: &crate::config::Config,
+    state: &RunState,
+    facts: &Facts,
+    task: &Task,
+) -> Option<String> {
+    if facts.local || land_policy(config, state, facts, task) != MergePolicy::Checks {
+        return None;
+    }
+    let pr = facts.pr(&task.id)?;
+    // A pull request behind the tip is landed, not waited on: the row says
+    // Landing, because this pass pushes the tip and judges its checks.
+    if !pr.open
+        || pr.checks.is_some()
+        || pull_request_behind_tip(facts, task, pr)
+        || gate::checks_land_anyway(state, task)
+    {
+        return None;
+    }
+    let head = landing_head(facts, task).or(pr.head.as_deref())?;
+    let mut line = format!("Waiting: {}", checks_why(pr));
+    if gate::checks_card_open(state, &task.id, head) {
+        line.push_str("; a card asks what to do");
+    } else if !checks_overdue(state, facts, task, pr) {
+        line.push_str("; a card follows if they do not settle");
+    }
+    Some(line)
+}
+
 /// Whether the land step holds `task` for the person's Accept, decided from the
 /// pass's facts: the one decision the planner and the board share.
 pub fn awaits_person_from(
@@ -1026,6 +1265,7 @@ fn already_told_moved(state: &RunState, task: &Task) -> bool {
     let markers = [
         needs_you_body_moved(&task.id),
         needs_you_body_unpinned(&task.id),
+        needs_you_body_unreadable(&task.id),
     ];
     let since = task
         .latest_attempt()
@@ -1044,6 +1284,14 @@ fn already_told_moved(state: &RunState, task: &Task) -> bool {
 pub fn needs_you_body_moved(task: &str) -> String {
     format!(
         "{task} has new commits after its review and will not land by itself: send it back to its worker or drop it in the Tasks pane"
+    )
+}
+
+/// What a person is told when a passed task's branch tip cannot be read, so the
+/// land is held and no review of "the new commits" can be offered.
+pub fn needs_you_body_unreadable(task: &str) -> String {
+    format!(
+        "{task}'s branch tip cannot be read, so it will not land by itself: check that its branch still exists, or drop it in the Tasks pane"
     )
 }
 
@@ -1646,6 +1894,41 @@ mod tests {
     }
 
     #[test]
+    fn merging_tasks_without_a_live_agent_hold_no_slot() {
+        let state = folded(&run_with(&["A", "B", "C", "D"]));
+        let mut phases = phases(&state);
+        for id in ["A", "B", "C"] {
+            phases.insert(id.to_string(), Phase::Merging);
+        }
+        let cfg = config(MergePolicy::Checks, 3);
+        let run = |facts: &Facts| {
+            plan(&Input {
+                state: &state,
+                phases: &phases,
+                facts,
+                config: &cfg,
+                review: false,
+            })
+        };
+        let steps = run(&Facts::default());
+        assert!(
+            steps.contains(&Step::Start {
+                task: "D".to_string()
+            }),
+            "D starts while A-C wait on CI: {steps:?}"
+        );
+        let mut live = Facts::default();
+        live.live.insert("A".to_string());
+        live.live.insert("B".to_string());
+        live.live.insert("C".to_string());
+        let steps = run(&live);
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Start { .. })),
+            "three live Merging agents fill the cap: {steps:?}"
+        );
+    }
+
+    #[test]
     fn a_live_agent_counts_against_the_cap_even_when_the_fold_says_nothing() {
         let state = folded(&run_with(&["A", "B"]));
         let mut facts = Facts::default();
@@ -1715,6 +1998,7 @@ mod tests {
                 checks: None,
                 head: Some("A-commit".to_string()),
                 number: Some(7),
+                ..Default::default()
             },
         );
         let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
@@ -1800,6 +2084,7 @@ mod tests {
                 checks: None,
                 head: Some("A-commit".to_string()),
                 number: Some(12),
+                ..Default::default()
             },
         );
         let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
@@ -2136,6 +2421,7 @@ mod tests {
                 checks: Some(true),
                 head: Some("A-commit".to_string()),
                 number: Some(7),
+                ..Default::default()
             },
         );
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
@@ -2173,6 +2459,7 @@ mod tests {
                 checks: Some(true),
                 head: Some("A-commit".to_string()),
                 number: Some(7),
+                ..Default::default()
             },
         );
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
@@ -2245,6 +2532,10 @@ mod tests {
         let state = folded(&ready_log("A"));
         let mut facts = Facts::default();
         facts.moved.insert("A".to_string());
+        // The tip read, and is past the review: "new commits", not "unreadable".
+        facts
+            .tips
+            .insert("A".to_string(), "later-commit".to_string());
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
         assert!(
             matches!(&steps[..], [Step::NeedsYou { body, .. }] if *body == needs_you_body_moved("A")),
@@ -2840,6 +3131,57 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_cannot_be_asked_holds_the_send_back_and_the_start() {
+        // A send-back and a start spawn a worker and read liveness: with the
+        // host unknown neither is planned, and both come back once it answers.
+        let facts = Facts {
+            live_unknown: true,
+            ..Facts::default()
+        };
+        let state = folded(&review_failed_log("A"));
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
+        let queued = folded(&[started(1), added(2, "B", &[])]);
+        let steps = plan_for(&queued, &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
+        let steps = plan_for(&queued, &Facts::default(), &config(MergePolicy::Auto, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::Start { .. }]),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_asked_holds_the_review_start_until_it_answers() {
+        // MA4: a handed-in task is not given a review start while the host
+        // cannot be asked (and review on is not read as review off); the first
+        // pass the host answers plans it.
+        let state = folded(&[
+            started(1),
+            added(2, "A", &[]),
+            spawned(3, "A", 1),
+            reported(4, "A", 1),
+        ]);
+        let unknown = Facts {
+            live_unknown: true,
+            ..Facts::default()
+        };
+        let cfg = config(MergePolicy::Auto, 4);
+        let held = plan_with(&state, &unknown, &cfg, true);
+        assert!(
+            !held.iter().any(|s| matches!(s, Step::Review { .. })),
+            "{held:?}"
+        );
+        let answered = plan_with(&state, &Facts::default(), &cfg, true);
+        assert!(
+            answered
+                .iter()
+                .any(|s| matches!(s, Step::Review { task } if task == "A")),
+            "{answered:?}"
+        );
+    }
+
+    #[test]
     fn a_failed_review_with_rounds_left_is_sent_back_by_itself() {
         // The bug the M9 gate found: the review failed with a round left and
         // the pass planned nothing, so the run went quiet on a row nobody could
@@ -2901,6 +3243,7 @@ mod tests {
             task,
             body,
             default_action,
+            ..
         } = &steps[0]
         else {
             panic!("a task out of rounds asks a person: {steps:?}");
@@ -2979,12 +3322,21 @@ mod tests {
     }
 
     #[test]
-    fn a_send_back_waits_while_an_agent_is_live_on_the_task() {
+    fn a_failed_review_is_sent_back_while_the_old_agent_is_still_listed_live() {
+        // Audit MC3: the worker idle after its hand-in stays live, and the
+        // send-back must not wait for it. Phase NeedsYou, rounds left.
         let state = folded(&review_failed_log("A"));
         let mut facts = Facts::default();
         facts.live.insert(String::from("A"));
         let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
-        assert!(steps.is_empty(), "its agent is still there: {steps:?}");
+        assert_eq!(
+            steps,
+            vec![Step::SendBack {
+                task: String::from("A"),
+                attempt: 1,
+            }],
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -3091,6 +3443,193 @@ mod tests {
             matches!(steps.as_slice(), [Step::Escalate { task, body, .. }] if task == "A" && body.contains("the landing failed")),
             "{steps:?}"
         );
+    }
+
+    #[test]
+    fn a_landing_failure_after_a_rounds_card_gets_its_own_card() {
+        // NC3: attempt 2 already has its `review-out-2` card; its landing then
+        // fails with the landing rounds spent. The card of the landing is a
+        // separate one, planned with its own ask, never swallowed by the review's.
+        let mut log = ready_log("A");
+        log.push(landing_failed(7, "A", 1, "ci"));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        log.push(ev(
+            10,
+            EventKind::AskRaised {
+                task: String::from("A"),
+                ask: gate::rounds_spent_ask(2),
+                ask_kind: crate::ask::AskKind::Question,
+                text: String::from("out of rounds"),
+                options: Vec::new(),
+                created_at_ms: 10_000,
+                expires_at_ms: None,
+            },
+        ));
+        log.push(landing_failed(11, "A", 2, "ci"));
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        let [Step::Escalate { ask, body, .. }] = steps.as_slice() else {
+            panic!("the landing is put in front of a person: {steps:?}");
+        };
+        assert_eq!(ask, &gate::landing_spent_ask(2, 2));
+        assert!(body.contains("its landing of"), "{body}");
+        assert_eq!(gate::card_attempt("A", body), Some(2));
+    }
+
+    #[test]
+    fn a_clash_card_does_not_offer_taking_it_as_it_is() {
+        let mut log = ready_log("A");
+        log.push(landing_failed(7, "A", 1, "ci"));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        log.push(landing_failed(10, "A", 2, "integrate"));
+        let state = folded(&log);
+        let task = &state.tasks["A"];
+        assert_eq!(
+            gate::spent_options(task),
+            vec!["retry with another round", "drop it"]
+        );
+        assert!(
+            gate::rounds_spent_followup(task, "review-out-2-landing-2", "take it as it is")
+                .is_none()
+        );
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 4));
+        let [Step::Escalate { body, .. }] = steps.as_slice() else {
+            panic!("{steps:?}");
+        };
+        assert!(!body.contains("take it as it is"), "{body}");
+    }
+
+    /// The task taken as it is on attempt 1, whose landing then clashed, and
+    /// redone as attempt 2 that has handed in.
+    fn taken_as_is_then_clashed_and_redone(id: &str) -> Vec<Event> {
+        let mut log = review_failed_log(id);
+        log.push(Event {
+            seq: 7,
+            at_ms: 7_000,
+            actor: Actor::Human,
+            kind: EventKind::Override {
+                task: id.to_string(),
+                rule: crate::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: String::from("take it as it is"),
+                attempt: None,
+                gate: None,
+            },
+        });
+        log.push(landing_failed(
+            8,
+            id,
+            1,
+            crate::rules::LANDING_CONFLICT_GATE,
+        ));
+        log.push(spawned(9, id, 2));
+        log.push(reported(10, id, 2));
+        log
+    }
+
+    #[test]
+    fn a_redo_of_a_taken_as_is_clash_inherits_the_decision_and_lands_without_a_card() {
+        let mut log = taken_as_is_then_clashed_and_redone("A");
+        let state = folded(&log);
+        let decision = crate::rules::carried_decision(&state.tasks["A"])
+            .unwrap_or_else(|| panic!("the redo may inherit the person's answer"));
+        assert_eq!(decision.seq, 7);
+        assert_eq!(decision.head, "A-commit");
+        // Without the carry-over the redo is reviewed from scratch.
+        let steps = plan_with(
+            &state,
+            &Facts::default(),
+            &config(MergePolicy::Checks, 4),
+            true,
+        );
+        assert_eq!(
+            steps,
+            vec![Step::Review {
+                task: String::from("A")
+            }]
+        );
+        // The engine records the carry-over, citing the answer.
+        log.push(ev(
+            11,
+            EventKind::ReviewCarriedOver {
+                task: String::from("A"),
+                attempt: 2,
+                decision_seq: 7,
+                accepted_head: String::from("A-commit"),
+                head: String::from("A-redo"),
+            },
+        ));
+        let state = folded(&log);
+        let task = &state.tasks["A"];
+        assert_eq!(task.status, TaskStatus::Passed);
+        assert_eq!(task.carried_over.len(), 1);
+        assert_eq!(task.carried_over[0].decision_seq, 7);
+        crate::rules::may_land(task, "A-redo")
+            .unwrap_or_else(|err| panic!("the decision carried over: {err}"));
+        assert!(crate::rules::may_land(task, "elsewhere").is_err());
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts::default();
+        facts.prs.insert("A".to_string(), PrFacts::default());
+        let steps = plan_with(&state, &facts, &cfg, true);
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: String::from("A"),
+                policy: MergePolicy::Checks,
+            }],
+            "no review, no card: it lands once checks pass"
+        );
+    }
+
+    #[test]
+    fn a_redo_after_an_ordinary_review_failure_inherits_nothing() {
+        // Attempt 1 was not taken as it is: the review failed and the task went back.
+        let mut log = review_failed_log("A");
+        log.push(spawned(7, "A", 2));
+        log.push(reported(8, "A", 2));
+        let state = folded(&log);
+        assert_eq!(crate::rules::carried_decision(&state.tasks["A"]), None);
+        // A clash with no decision before it inherits nothing either.
+        let mut log = ready_log("A");
+        log.push(landing_failed(
+            7,
+            "A",
+            1,
+            crate::rules::LANDING_CONFLICT_GATE,
+        ));
+        log.push(spawned(8, "A", 2));
+        log.push(reported(9, "A", 2));
+        let state = folded(&log);
+        assert_eq!(crate::rules::carried_decision(&state.tasks["A"]), None);
+    }
+
+    #[test]
+    fn a_carried_decision_survives_a_second_clash() {
+        let mut log = taken_as_is_then_clashed_and_redone("A");
+        log.push(ev(
+            11,
+            EventKind::ReviewCarriedOver {
+                task: String::from("A"),
+                attempt: 2,
+                decision_seq: 7,
+                accepted_head: String::from("A-commit"),
+                head: String::from("A-redo"),
+            },
+        ));
+        log.push(landing_failed(
+            12,
+            "A",
+            2,
+            crate::rules::LANDING_CONFLICT_GATE,
+        ));
+        log.push(spawned(13, "A", 3));
+        log.push(reported(14, "A", 3));
+        let state = folded(&log);
+        let decision = crate::rules::carried_decision(&state.tasks["A"])
+            .unwrap_or_else(|| panic!("the person's answer outlives a second clash"));
+        assert_eq!(decision.seq, 7);
+        assert_eq!(decision.head, "A-redo");
     }
 
     #[test]
@@ -3305,5 +3844,460 @@ mod tests {
         assert!(matches!(kind, Some(EventKind::TaskDropped { .. })));
         let none = gate::rounds_spent_followup(task, &gate::dep_dropped_ask("A"), "start anyway");
         assert!(none.is_none());
+    }
+
+    // -- NS5 / NC5: checks that never settle get a deadline and a card --
+
+    fn open_pr(checks_since_ms: Option<u64>, none_reported: bool) -> PrFacts {
+        PrFacts {
+            open: true,
+            merged: false,
+            checks: None,
+            head: Some("A-commit".to_string()),
+            number: Some(7),
+            checks_since_ms,
+            checks_none_reported: none_reported,
+            checks_unfinished: if none_reported {
+                Vec::new()
+            } else {
+                vec!["ci".to_string(), "lint".to_string()]
+            },
+            conflicting: false,
+        }
+    }
+
+    fn stuck_card_log(n: usize, answer: Option<&str>) -> Vec<Event> {
+        stuck_card_log_at("A-commit", n, answer)
+    }
+
+    /// [`stuck_card_log`] with the card named after `head`: a card raised for
+    /// the commit the task would land.
+    fn stuck_card_log_at(head: &str, n: usize, answer: Option<&str>) -> Vec<Event> {
+        let ask = gate::checks_stuck_ask(head, n);
+        let mut log = ready_log("A");
+        log.push(ev(
+            7,
+            EventKind::AskRaised {
+                task: String::from("A"),
+                ask: ask.clone(),
+                ask_kind: crate::ask::AskKind::Question,
+                text: String::from("stuck"),
+                options: Vec::new(),
+                created_at_ms: 7000,
+                expires_at_ms: None,
+            },
+        ));
+        if let Some(answer) = answer {
+            log.push(ev(
+                8,
+                EventKind::AskAnswered {
+                    task: String::from("A"),
+                    ask,
+                    answer: answer.to_string(),
+                },
+            ));
+        }
+        log
+    }
+
+    #[test]
+    fn unfinished_checks_raise_one_card_after_the_deadline_and_not_before() {
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        let young = 100_000_000 - gate::CHECKS_WAIT_MS + 1;
+        facts
+            .prs
+            .insert("A".to_string(), open_pr(Some(young), false));
+        assert!(
+            plan_for(&state, &facts, &cfg).is_empty(),
+            "inside the bound"
+        );
+        let old = 100_000_000 - gate::CHECKS_WAIT_MS;
+        facts.prs.insert("A".to_string(), open_pr(Some(old), false));
+        let steps = plan_for(&state, &facts, &cfg);
+        match steps.as_slice() {
+            [Step::ChecksStuck { task, ask, body }] => {
+                assert_eq!(task, "A");
+                assert_eq!(ask, &gate::checks_stuck_ask("A-commit", 1));
+                assert!(body.contains("ci, lint"), "names the checks: {body}");
+            }
+            other => panic!("one card: {other:?}"),
+        }
+        // Said once: an open card plans nothing more.
+        let state = folded(&stuck_card_log(1, None));
+        assert!(plan_for(&state, &facts, &cfg).is_empty(), "card is open");
+    }
+
+    #[test]
+    fn a_pull_request_with_no_checks_gets_a_card_after_a_short_grace() {
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        facts.prs.insert(
+            "A".to_string(),
+            open_pr(Some(100_000_000 - gate::NO_CHECKS_GRACE_MS + 1), true),
+        );
+        assert!(
+            plan_for(&state, &facts, &cfg).is_empty(),
+            "workflow may not have registered yet"
+        );
+        facts.prs.insert(
+            "A".to_string(),
+            open_pr(Some(100_000_000 - gate::NO_CHECKS_GRACE_MS), true),
+        );
+        let steps = plan_for(&state, &facts, &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::ChecksStuck { body, .. }] if body.contains("no checks")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_conflicting_pull_request_with_no_checks_is_landed_for_its_clash_not_carded() {
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        let mut pr = open_pr(Some(0), true);
+        pr.conflicting = true;
+        facts.prs.insert("A".to_string(), pr);
+        assert_eq!(
+            plan_for(&state, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }],
+            "the landing records the clash; no checks-stuck card"
+        );
+    }
+
+    #[test]
+    fn land_anyway_releases_the_wait_and_keep_waiting_allows_a_second_card() {
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 10_000_000,
+            ..Facts::default()
+        };
+        facts.prs.insert("A".to_string(), open_pr(Some(0), false));
+        let state = folded(&stuck_card_log(1, Some("land anyway")));
+        assert_eq!(
+            plan_for(&state, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+        assert!(gate::checks_land_anyway(
+            &state,
+            state.tasks.get("A").expect("A")
+        ));
+        // `keep waiting` is not a release; once the wait runs out again the next
+        // card carries the next number.
+        let state = folded(&stuck_card_log(1, Some("keep waiting")));
+        assert!(!gate::checks_land_anyway(
+            &state,
+            state.tasks.get("A").expect("A")
+        ));
+        assert_eq!(gate::checks_kept_waiting(&state, "A", "A-commit"), 1);
+        let steps = plan_for(&state, &facts, &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::ChecksStuck { ask, .. }] if *ask == gate::checks_stuck_ask("A-commit", 2)),
+            "{steps:?}"
+        );
+    }
+
+    // -- MS6 / MC1: a pull request at an older head than the tip is landed --
+
+    #[test]
+    fn a_pull_request_behind_the_tip_is_landed_so_the_new_commit_is_pushed() {
+        // MS6 / MC1: a task re-reviewed at a new commit keeps the pull request
+        // its earlier attempt opened. The forge's checks are about a commit the
+        // landing would replace, and a landing is the only thing that pushes a
+        // task branch, so waiting on that head is a wait with no end.
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        // The tip the pass read is `A-commit`; the pull request is still at the
+        // head the attempt before it pushed, with no verdict.
+        let mut facts = Facts {
+            now_ms: 10_000_000,
+            ..tipped("A", "A-commit")
+        };
+        let mut pr = open_pr(Some(0), false);
+        pr.head = Some("0ldhead00000".to_string());
+        facts.prs.insert("A".to_string(), pr);
+        assert_eq!(
+            plan_for(&state, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }],
+            "the landing pushes the tip; nothing waits on the old head"
+        );
+        // Nor does the row say it waits on those checks.
+        assert!(land_wait_reason(&cfg, &state, &facts, state.tasks.get("A").expect("A")).is_none());
+        // A pull request at the tip itself still waits: its checks are about
+        // the commit that would land.
+        let mut same = Facts {
+            now_ms: 10_000_000,
+            ..tipped("A", "A-commit")
+        };
+        same.prs.insert("A".to_string(), open_pr(None, false));
+        assert!(plan_for(&state, &same, &cfg).is_empty(), "waits at the tip");
+    }
+
+    #[test]
+    fn the_stuck_checks_card_is_named_after_the_commit_the_landing_pushes() {
+        // MC1: a card is only raised for a pull request at the commit that
+        // would land, so its id names the tip: `land anyway`, which is compared
+        // with that commit, can release it. The wait is overdue here, and the
+        // card names the tip.
+        let cfg = config(MergePolicy::Checks, 4);
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..tipped("A", "A-commit")
+        };
+        facts.prs.insert(
+            "A".to_string(),
+            open_pr(Some(100_000_000 - gate::CHECKS_WAIT_MS), false),
+        );
+        let steps = plan_for(&state, &facts, &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::ChecksStuck { ask, .. }] if *ask == gate::checks_stuck_ask("A-commit", 1)),
+            "{steps:?}"
+        );
+        // With the pull request at another commit, that commit is not what
+        // lands, so the pass lands the tip and raises no card at all.
+        let mut behind = Facts {
+            now_ms: 100_000_000,
+            ..tipped("A", "A-commit")
+        };
+        let mut pr = open_pr(Some(100_000_000 - gate::CHECKS_WAIT_MS), false);
+        pr.head = Some("0ldhead00000".to_string());
+        behind.prs.insert("A".to_string(), pr);
+        assert!(
+            matches!(
+                plan_for(&state, &behind, &cfg).as_slice(),
+                [Step::Land { .. }]
+            ),
+            "no card for a commit that will not land"
+        );
+    }
+
+    #[test]
+    fn a_card_answering_land_anyway_releases_the_wait_only_when_it_names_the_tip() {
+        // MS6: the card is named after the commit the landing pushes, so an
+        // answer is compared with that commit. A card named after an older pull
+        // request head releases nothing, which is why naming it after the tip
+        // is what makes the button work. (The landing itself is planned for a
+        // pull request behind the tip, so the wait ends either way; the second
+        // half proves the release that the button is for.)
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 10_000_000,
+            ..tipped("A", "A-commit")
+        };
+        facts.prs.insert("A".to_string(), open_pr(Some(0), false));
+        let stale = folded(&stuck_card_log_at("0ldhead00000", 1, Some("land anyway")));
+        assert!(!gate::checks_land_anyway(
+            &stale,
+            stale.tasks.get("A").expect("A")
+        ));
+        let fresh = folded(&stuck_card_log_at("A-commit", 1, Some("land anyway")));
+        assert!(gate::checks_land_anyway(
+            &fresh,
+            fresh.tasks.get("A").expect("A")
+        ));
+        assert_eq!(
+            plan_for(&fresh, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_pull_request_behind_the_reviewed_commit_is_landed_with_no_tip_read() {
+        // A tip nobody could read is no reason to wait on a head the landing
+        // would replace: the commit the review saw is the one a landing may
+        // push, so a pull request at another head is landed too. (A tip that
+        // reads past the review is held before this arm, by `held_at_tip`.)
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 10_000_000,
+            ..Facts::default()
+        };
+        let mut pr = open_pr(Some(0), false);
+        pr.head = Some("0ldhead00000".to_string());
+        facts.prs.insert("A".to_string(), pr);
+        assert_eq!(
+            plan_for(&state, &facts, &cfg),
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
+        // With no commit to compare against at all, nothing is concluded.
+        assert!(
+            land_wait_reason(
+                &cfg,
+                &state,
+                &Facts {
+                    now_ms: 10_000_000,
+                    ..Facts::default()
+                },
+                state.tasks.get("A").expect("A")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_drop_answer_on_a_stuck_checks_card_drops_the_task() {
+        let state = folded(&stuck_card_log(1, None));
+        let task = state.tasks.get("A").expect("A");
+        let ask = gate::checks_stuck_ask("A-commit", 1);
+        assert!(matches!(
+            gate::rounds_spent_followup(task, &ask, "drop it"),
+            Some(EventKind::TaskDropped { .. })
+        ));
+        assert!(gate::rounds_spent_followup(task, &ask, "land anyway").is_none());
+    }
+
+    #[test]
+    fn a_merging_task_waiting_on_checks_says_what_it_waits_for() {
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let task = state.tasks.get("A").expect("A");
+        let mut facts = Facts {
+            now_ms: 1_000,
+            ..Facts::default()
+        };
+        facts.prs.insert("A".to_string(), open_pr(Some(0), false));
+        let line = land_wait_reason(&cfg, &state, &facts, task).expect("a reason");
+        assert!(
+            line.contains("ci, lint") && line.contains("a card follows"),
+            "{line}"
+        );
+        facts.prs.get_mut("A").expect("pr").checks = Some(true);
+        assert!(land_wait_reason(&cfg, &state, &facts, task).is_none());
+    }
+
+    // -- NS14 / S38: an unreadable tip is not "new commits" --
+
+    #[test]
+    fn an_unreadable_tip_gets_its_own_card_not_the_new_commits_one() {
+        let state = folded(&ready_log("A"));
+        let mut facts = Facts::default();
+        facts.moved.insert("A".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert_eq!(
+            steps,
+            vec![Step::NeedsYou {
+                task: "A".to_string(),
+                body: needs_you_body_unreadable("A"),
+            }]
+        );
+        // A tip that read, and is past the review, is the new-commits card.
+        facts.tips.insert("A".to_string(), "later".to_string());
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::NeedsYou { body, .. }] if *body != needs_you_body_unreadable("A")),
+            "{steps:?}"
+        );
+    }
+
+    // -- MC4 / MS18 / NC5: the stuck-checks card's edges --
+
+    #[test]
+    fn a_drop_on_a_card_naming_a_gone_head_drops_nothing() {
+        let state = folded(&stuck_card_log_at("0ldhead00000", 1, None));
+        let task = state.tasks.get("A").expect("A");
+        let ask = gate::checks_stuck_ask("0ldhead00000", 1);
+        assert!(gate::rounds_spent_followup(task, &ask, "drop it").is_none());
+    }
+
+    #[test]
+    fn a_named_head_with_dashes_is_not_cut_at_the_first_dash() {
+        // The log's head is `A-commit`: a card naming `A-other` is a gone head.
+        let mut log = stuck_card_log_at("A-commit", 1, None);
+        for event in &mut log {
+            if let EventKind::ReviewRequested { head, .. } = &mut event.kind {
+                *head = Some("A-commit".to_string());
+            }
+        }
+        let state = folded(&log);
+        let task = state.tasks.get("A").expect("A");
+        assert!(gate::checks_card_names_head(
+            task,
+            &gate::checks_stuck_ask("A-commit", 1)
+        ));
+        assert!(!gate::checks_card_names_head(
+            task,
+            &gate::checks_stuck_ask("A-other", 1)
+        ));
+    }
+
+    #[test]
+    fn keep_waiting_on_no_checks_waits_the_long_bound() {
+        let cfg = config(MergePolicy::Checks, 4);
+        let state = folded(&stuck_card_log(1, Some("keep waiting")));
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        // Past the short grace, inside the long bound: no second card.
+        let since = 100_000_000 - gate::NO_CHECKS_GRACE_MS - 1;
+        facts
+            .prs
+            .insert("A".to_string(), open_pr(Some(since), true));
+        assert!(plan_for(&state, &facts, &cfg).is_empty());
+        let since = 100_000_000 - gate::CHECKS_WAIT_MS;
+        facts
+            .prs
+            .insert("A".to_string(), open_pr(Some(since), true));
+        assert!(matches!(
+            plan_for(&state, &facts, &cfg).as_slice(),
+            [Step::ChecksStuck { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_no_checks_card_closes_when_checks_start() {
+        let mut log = stuck_card_log(1, None);
+        // Say what the card says: no checks.
+        for event in &mut log {
+            if let EventKind::AskRaised { text, .. } = &mut event.kind {
+                *text = gate::checks_stuck_body("A", &checks_why(&open_pr(Some(0), true)));
+            }
+        }
+        let state = folded(&log);
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        // Checks are running now: the card about "no checks" is stale.
+        facts
+            .prs
+            .insert("A".to_string(), open_pr(Some(99_000_000), false));
+        assert!(matches!(
+            plan_for(&state, &facts, &cfg).as_slice(),
+            [Step::ChecksStuckClose { ask, .. }] if *ask == gate::checks_stuck_ask("A-commit", 1)
+        ));
+        // Still none: the card stands.
+        facts.prs.insert("A".to_string(), open_pr(Some(0), true));
+        assert!(plan_for(&state, &facts, &cfg).is_empty());
     }
 }

@@ -435,6 +435,11 @@ impl Window {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
         for (key, value) in &self.environment {
             match value {
                 Some(value) => command.env(key, value),
@@ -447,47 +452,18 @@ impl Window {
                 self.binary.display()
             ))
         })?;
-        // The child is kept, so a window that stops answering is killed and
-        // reaped at the deadline instead of piling up one process and thread
-        // per attempted call.
-        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
-                }
-                let _ = sender.send(bytes);
-            });
-            receiver
-        };
-        let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-        let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-        let deadline = std::time::Instant::now() + self.timeout;
-        let outcome: std::result::Result<std::io::Result<std::process::Output>, ()> = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let grace = Duration::from_millis(500);
-                    break Ok(Ok(std::process::Output {
-                        status,
-                        stdout: out.recv_timeout(grace).unwrap_or_default(),
-                        stderr: err.recv_timeout(grace).unwrap_or_default(),
-                    }));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Ok(Err(error));
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        // The child is waited for to the call's own deadline: a window that
+        // stops answers is killed and reaped, and a call whose pipes are still
+        // open then is a timeout, never a success with empty output.
+        let outcome: std::result::Result<std::io::Result<std::process::Output>, ()> =
+            match shprd_core::spawn::collect(
+                &mut child,
+                std::time::Instant::now() + self.timeout,
+                true,
+            ) {
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(()),
+                other => Ok(other),
+            };
         let method = format!("{} {}", self.binary.display(), argv.join(" "));
         match outcome {
             Ok(Ok(output)) if output.status.success() => {
@@ -577,6 +553,14 @@ struct Inner {
     /// The `herdr-app` document's value as last read, for the pane ids the
     /// parsed layout does not keep.
     layout: Mutex<Value>,
+    /// Whether `layout` can be trusted without a read: set by a read, cleared by
+    /// anything this host does that can change the layout (a window command, a
+    /// document write, a terminal run or removal). The core's own `doc` events
+    /// mark the fold stale, which also forces a read.
+    layout_valid: std::sync::atomic::AtomicBool,
+    /// Counts every invalidation, so a read that a command raced is not marked
+    /// valid after the command said the layout may have changed (MA19).
+    layout_gen: std::sync::atomic::AtomicU64,
 }
 
 /// The last state `subscribe` reported, so a diff is never reported twice.
@@ -674,6 +658,8 @@ impl HcHost {
                 changes: Mutex::new(changes),
                 seen: Mutex::new(Seen::default()),
                 layout: Mutex::new(Value::Null),
+                layout_valid: std::sync::atomic::AtomicBool::new(false),
+                layout_gen: std::sync::atomic::AtomicU64::new(0),
             }),
         };
         // The baseline the first `subscribe` diffs against, read now so a
@@ -769,6 +755,7 @@ impl HcHost {
 
     /// One call, as the client's own error.
     fn core(&self, method: &str, params: Value) -> CoreResult<Value> {
+        self.touch_layout(method);
         self.inner
             .driver
             .block_on(self.inner.client.call(method, params))
@@ -777,6 +764,7 @@ impl HcHost {
 
     /// One call with a timeout, as the client's own error.
     fn core_with(&self, method: &str, params: Value, timeout: Duration) -> CoreResult<Value> {
+        self.touch_layout(method);
         self.inner
             .driver
             .block_on(self.inner.client.call_with(method, params, timeout))
@@ -858,8 +846,46 @@ impl HcHost {
         })
     }
 
-    /// Read the `herdr-app` document, take it into the fold, and answer it.
-    fn refresh_layout(&self) -> Result<State> {
+    /// Notes that `method` may change the layout, so the next lookup reads it.
+    fn touch_layout(&self, method: &str) {
+        if !matches!(
+            method,
+            "doc.get" | "terminal.get" | "terminal.list" | "terminal.read" | "terminal.wait"
+        ) {
+            self.invalidate_layout();
+        }
+    }
+
+    /// Says the layout may have changed: the next lookup reads it again, even
+    /// when a read is in flight now.
+    fn invalidate_layout(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.inner.layout_gen.fetch_add(1, SeqCst);
+        self.inner.layout_valid.store(false, SeqCst);
+    }
+
+    /// The layout and the fold's state, reading the `herdr-app` document only
+    /// when it may have changed.
+    ///
+    /// A lookup used to re-read the document every time: one `doc.get` per
+    /// space listing, six readings a pass. The read is kept while nothing this
+    /// host did can have changed it and the fold holds no `doc` event or reset
+    /// that says otherwise.
+    fn refresh_layout(&self) -> Result<Arc<State>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let state = self.inner.client.state();
+        // Only the layout document's own pending read makes the cache stale: a
+        // `doc` event for another document says nothing about the layout (MA11).
+        if self.inner.layout_valid.load(SeqCst)
+            && state.synced
+            && !state.pending.contains(crate::events::LAYOUT_DOCUMENT)
+        {
+            return Ok(state);
+        }
+        // The generation is taken before the read: a change racing it moves it,
+        // and this read is then not trusted (MA19).
+        let generation = self.inner.layout_gen.load(SeqCst);
+        self.inner.layout_valid.store(false, SeqCst);
         let value = self
             .inner
             .driver
@@ -868,6 +894,9 @@ impl HcHost {
             .map_err(|error| core_error("doc.get", error))?;
         if let Ok(mut layout) = self.inner.layout.lock() {
             *layout = value;
+        }
+        if self.inner.layout_gen.load(SeqCst) == generation {
+            self.inner.layout_valid.store(true, SeqCst);
         }
         Ok(self.inner.client.state())
     }
@@ -883,7 +912,7 @@ impl HcHost {
 
     /// Every space the layout holds, as the full model.
     fn spaces(&self) -> Result<Vec<placement::Space>> {
-        Ok(self.refresh_layout()?.spaces)
+        Ok(self.refresh_layout()?.spaces.clone())
     }
 
     /// Write `body` as the core document `document`, compare-and-set, retrying
@@ -940,6 +969,7 @@ impl HcHost {
         if !self.window_attached() {
             return Err(MuxError::unsupported(what));
         }
+        self.invalidate_layout();
         self.inner
             .window
             .call(command, args)
@@ -1119,6 +1149,14 @@ impl Host for HcHost {
     /// or space it was placed in.
     fn list_coordinators(&self) -> Result<Vec<LiveAgent>> {
         let state = self.inner.client.state();
+        // Before the first snapshot (or after a reset) the fold is empty: that is
+        // "could not tell", never "there is no coordinator".
+        if !state.synced {
+            return Err(MuxError::command(
+                "list coordinators",
+                "herdr-core has not sent its terminals yet",
+            ));
+        }
         Ok(state
             .terminals()
             .filter_map(|terminal| {
@@ -1429,7 +1467,7 @@ impl Host for HcHost {
         let state = self.inner.client.state();
         // No snapshot yet (or the link died and the fold was forgotten): that
         // is "could not tell", never "there are no agents".
-        if state.seq == 0 {
+        if !state.synced {
             return Err(MuxError::command(
                 "list agents",
                 "herdr-core has not sent its terminals yet",
@@ -1781,7 +1819,7 @@ fn diff_seen(seen: &mut Seen, now: &State) -> Vec<MuxEvent> {
         // A lost connection empties the fold until a fresh subscription answers
         // (`Fold::reset`): that is no news about any terminal, so nothing is
         // reported exited until the core says what is there again.
-        let reset = now.seq == 0 && now.terminals.is_empty();
+        let reset = !now.synced;
         for terminal in now.terminals() {
             let address = terminal.bare_address().to_string();
             let state = reported_state(terminal);
@@ -2065,6 +2103,11 @@ fn core_error(method: &str, error: Error) -> MuxError {
                 MuxError::command(format!("herdr-core `{method}` ({kind})"), detail)
             }
         }
+        // A call the core did not answer, or a link that was buried under it:
+        // the request may have been carried out all the same.
+        Error::Timeout { .. } | Error::Unreachable(_) => {
+            MuxError::timeout(format!("herdr-core `{method}`"), error.to_string())
+        }
         other => MuxError::command(format!("herdr-core `{method}`"), other.to_string()),
     }
 }
@@ -2190,9 +2233,11 @@ mod tests {
         .unwrap();
         let mut live = State {
             seq: 4,
+            synced: true,
             ..State::default()
         };
-        live.terminals.insert("t1".into(), terminal);
+        live.terminals
+            .insert("t1".into(), std::sync::Arc::new(terminal));
         let mut seen = Seen::default();
         let _ = diff_seen(&mut seen, &live);
         // The fold after `Fold::reset`: empty, sequence 0, documents pending.
@@ -2207,6 +2252,7 @@ mod tests {
         // Once the core answers again without the terminal, it is gone.
         let after = State {
             seq: 5,
+            synced: true,
             ..State::default()
         };
         let events = diff_seen(&mut seen, &after);
@@ -2448,5 +2494,28 @@ mod tests {
             agent_label(&own, ROLE_LABEL).map(String::as_str),
             Some("coordinator")
         );
+    }
+
+    /// NA21: a call the core did not answer, or a link buried under it, is a
+    /// typed timeout, whatever words its text uses.
+    #[test]
+    fn an_unanswered_call_is_a_typed_timeout() {
+        use crate::Error;
+        use crate::host::core_error;
+        let late = core_error(
+            "terminal.run",
+            Error::Timeout {
+                method: "terminal.run".into(),
+                after: std::time::Duration::from_secs(15),
+            },
+        );
+        assert!(late.may_have_taken_effect(), "{late:?}");
+        let buried = core_error(
+            "terminal.run",
+            Error::Unreachable("stopped answering".into()),
+        );
+        assert!(buried.may_have_taken_effect(), "{buried:?}");
+        let refused = core_error("terminal.run", Error::Output("no".into()));
+        assert!(!refused.may_have_taken_effect(), "{refused:?}");
     }
 }

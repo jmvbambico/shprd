@@ -411,6 +411,50 @@ export function lineWrites(document, roleId, lines) {
   return writes;
 }
 
+/**
+ * The writes that switch the coordinator to `program` from the tab menu, which has
+ * no "Applies to" control: they go to the layer that answers the program now (the
+ * repo's own entry, else the person's), and nothing is written when the settings
+ * could not be read (`unread`), since the layer and the old model are then unknown
+ * (ND11).
+ *
+ * @returns {{ writes: object[], blocked: string|null, forRepo: boolean, unread: boolean }}
+ */
+export function coordinatorSwitch(settings, program, roster = null) {
+  if (!settings) return { writes: [], blocked: null, forRepo: false, unread: true };
+  const rows = settings.values ?? [];
+  const value = (key) => rows.find((item) => item?.key === key)?.value ?? null;
+  const before = {
+    agent: value("roles.coordinator.agent"),
+    model: value("roles.coordinator.model"),
+    effort: value("roles.coordinator.effort"),
+    fast: value("roles.coordinator.fast") === true,
+    perm: value("roles.coordinator.perm"),
+  };
+  const after = { agent: program, model: null, effort: null, fast: false, perm: null };
+  const forRepo = rows.find((item) => item?.key === "roles.coordinator.agent")?.source === "repo_entry";
+  const plan = planRoleWrites(settings, "coordinator", before, after, forRepo ? "repo" : "you", roster);
+  return { ...plan, forRepo, unread: false };
+}
+
+/**
+ * [`lineWrites`] for a scope: the first line goes through [`planRoleWrites`], the
+ * one planner every caller shares, so Settings, the tab menu and the chat give the
+ * same writes for the same switch (MD15).
+ *
+ * @returns {{ writes: object[], blocked: string|null }}
+ */
+export function lineWritesIn(document, roleId, lines, repo, roster = null) {
+  const all = lineWrites(document, roleId, lines);
+  const own = new Set(["agent", "model", "effort", "fast", "perm"].map((field) => `roles.${roleId}.${field}`));
+  const head = all.filter((write) => own.has(write.key));
+  const rest = all.filter((write) => !own.has(write.key));
+  const before = roleSelection(document, roleId);
+  const after = lines[0] ?? before;
+  const plan = planRoleWrites(document, roleId, before, after, repo ? "repo" : "you", roster);
+  return { writes: [...(head.length > 0 ? plan.writes : []), ...rest], blocked: null };
+}
+
 /** The program a "+" adds a line for: the first detected program no line has, or null. */
 export function nextLineProgram(document, roster, roleId = "worker") {
   const lines = workerLines(document, roleId);
@@ -583,13 +627,28 @@ export function withRole(document, id) {
  */
 export function removeRoleWrites(document, id) {
   const writes = [];
+  const set = (value) => value !== null && value !== undefined;
   for (const row of document?.values ?? []) {
     const found = roleOf(row.key);
     if (!found || found.id !== id) continue;
-    if (row.source === "you") writes.push({ key: row.key, value: null, for_repo: false });
-    else if (row.source === "repo_entry") writes.push({ key: row.key, value: null, for_repo: true });
+    // A key set in both layers shows the repo's value and keeps the person's
+    // under it (`yours`): both go, or the role comes back from the one left (D30).
+    if (row.source === "repo_entry") {
+      writes.push({ key: row.key, value: null, for_repo: true });
+      if (set(row.yours)) writes.push({ key: row.key, value: null, for_repo: false });
+    } else if (row.source === "you") writes.push({ key: row.key, value: null, for_repo: false });
   }
-  writes.push({ key: "roles.order", value: withoutRole(document, id) });
+  const order = (document?.values ?? []).find((row) => row.key === "roles.order");
+  const without = withoutRole(document, id);
+  if (order?.source === "repo_entry") {
+    writes.push({ key: "roles.order", value: without, for_repo: true });
+    // The person's own list under it loses the role too.
+    if (set(order.yours)) {
+      const yours = (Array.isArray(order.yours) ? order.yours : []).filter((role) => role !== id);
+      writes.push({ key: "roles.order", value: yours, for_repo: false });
+    }
+  } else if (order?.source === "you") writes.push({ key: "roles.order", value: without, for_repo: false });
+  else writes.push({ key: "roles.order", value: without });
   return writes;
 }
 
@@ -705,7 +764,64 @@ export const PAGES = [
   { id: "tasks", title: "Tasks", icon: "list-checks", repo: true },
   { id: "prompts", title: "Prompts", icon: "file-text" },
   { id: "remote", title: "Remote", icon: "globe" },
+  { id: "look", title: "Look", icon: "monitor" },
 ];
+
+/** The line under the Look options: where else the same four are. */
+export const LOOK_NOTE = "The same options are in Herdr's Settings › Look.";
+
+/**
+ * The layout's Look options as rows, in the order the layout declares them.
+ * `declared` is `layout().options`, `values` is `layoutOptions()`: a row shows
+ * the value the app answers, or the declared default when it answers none.
+ * Each row is `{ key, title, about, control: "choice" | "switch", choices, value }`.
+ */
+export function lookRows(declared, values) {
+  const rows = [];
+  for (const [key, option] of Object.entries(declared ?? {})) {
+    if (!option || (option.kind !== "choice" && option.kind !== "switch")) continue;
+    const have = values?.[key];
+    const base = { key, title: option.label, about: option.description ?? null, value: have ?? option.default };
+    if (option.kind === "switch") rows.push({ ...base, control: "switch", choices: [], value: base.value === true });
+    else {
+      const choices = (option.choices ?? []).map((choice) => [choice.value, choice.label]);
+      rows.push({ ...base, control: "choice", choices, value: String(base.value) });
+    }
+  }
+  return rows;
+}
+
+/**
+ * settings.json with one layout option set: `layouts.<layout>.<key>` is where
+ * Herdr's own Settings › Look keeps it. Every other key is kept as it was.
+ * Returns the new text, or throws when the file is not a JSON object.
+ */
+export function withLayoutOption(text, layout, key, value) {
+  const doc = text === null || text.trim() === "" ? {} : JSON.parse(text);
+  if (doc === null || typeof doc !== "object" || Array.isArray(doc)) throw new Error("settings.json is not an object");
+  const layouts = doc.layouts && typeof doc.layouts === "object" && !Array.isArray(doc.layouts) ? doc.layouts : {};
+  const mine = layouts[layout] && typeof layouts[layout] === "object" && !Array.isArray(layouts[layout]) ? layouts[layout] : {};
+  doc.layouts = { ...layouts, [layout]: { ...mine, [key]: value } };
+  return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
+/**
+ * Writes one layout option through Herdr's `writeTextFile` (compare-and-swap on
+ * the text just read, so a change made meanwhile is refused, never overwritten).
+ * `io` is `{ read, write, path }`; a stale snapshot is read again once.
+ */
+export async function setLayoutOption(io, layout, key, value) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const before = await io.read(io.path);
+    const next = withLayoutOption(before, layout, key, value);
+    try {
+      await io.write(io.path, next, before);
+      return;
+    } catch (err) {
+      if (attempt === 1) throw err;
+    }
+  }
+}
 
 /** The window's title, over the pages (Shepherdr's `TITLE`). */
 export const TITLE = "Settings";
@@ -1141,7 +1257,12 @@ export function tunnelView(status, picked = null) {
  * (`current`). The password goes in the request body to the
  * service and nowhere else. `path` is the route it goes to.
  */
-export function passwordRequest({ set, mode, current = "", next = "", again = "" }) {
+export function passwordRequest({ set, mode, current = "", next = "", again = "", unreadable = false }) {
+  // An unreadable password file is neither set nor unset: the service refuses every
+  // change until it is fixed or removed, so say so and send nothing (ND16).
+  if (unreadable) {
+    return { error: "The password file could not be read: fix or remove it, then try again." };
+  }
   if (mode === "unlock") {
     if (!set) return { error: "Set a password first." };
     if (current === "") return { error: "Type the login password." };
@@ -1154,6 +1275,7 @@ export function passwordRequest({ set, mode, current = "", next = "", again = ""
   }
   if (next.trim() === "") return { error: "Type the new password." };
   if (next !== again) return { error: "The two new passwords are not the same." };
+  if ([...next].length < 12) return { error: "The new password needs at least 12 characters." };
   if (set && current === "") return { error: "Type the current password to change it." };
   return { path: "/api/password", body: set ? { password: next, current } : { password: next } };
 }
@@ -1416,41 +1538,63 @@ export function selectionWrites(roleId, before, after) {
   return writes;
 }
 
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
 /**
- * The role writes for one choice in one scope, and the reason they cannot all
- * take effect there.
- *
- * In "This repo" scope a cleared model, level, speed or access mode only removes
- * the repo's own override: a value inherited from the person's own layer stays
- * (whether it answers the row now or sits under the repo's value, `yours`), and the
- * service would refuse the pair (or store a mismatch) with the new program. When
- * the program changes and such an inherited value would survive, nothing is sent
- * and `blocked` says which, so the row can say it instead of storing half a switch.
- *
- * @returns {{ writes: object[], blocked: string|null }}
+ * The repository-layer writes that make what a role INHERITS from Everywhere fit
+ * the program it was just switched to. A model, level, speed or access mode the
+ * new program does not offer would be refused by the service, so the repository
+ * gets its own fitting value: the program's first listed model (its default one
+ * where it names one), the nearest level, no speed, and its default access mode.
+ * Nothing is written for a value the repository sets itself in `after`, nor when
+ * the roster does not list the program (nothing to fit against).
  */
-export function roleWrites(document, roleId, before, after, repo) {
-  const writes = selectionWrites(roleId, before, after);
-  if (!repo || (after.agent ?? null) === (before.agent ?? null)) return { writes, blocked: null };
+export function fittingWrites(document, roleId, after, roster) {
+  const program = programOf(roster, after.agent);
+  if (!program) return [];
   const rows = document?.values ?? [];
-  const inherited = [];
-  for (const field of ["model", "effort", "fast", "perm"]) {
-    const clears = writes.some((w) => w.key === `roles.${roleId}.${field}` && (w.value === null || w.value === false));
-    const kept = writes.some(
-      (w) => w.key === `roles.${roleId}.${field}` && w.value !== null && w.value !== false,
-    );
+  const inherited = (field) => {
     const row = rows.find((entry) => entry.key === `roles.${roleId}.${field}`);
-    const set = (value) => value !== null && value !== undefined && value !== false;
-    // What clearing leaves: the person's own value, whether it answers the row
-    // now or sits under the repo's own one (the service's `yours`).
-    const left = row?.source === "you" ? row.value : row?.source === "repo_entry" ? row.yours : null;
-    if (clears && !kept && set(left)) inherited.push(field);
-  }
-  if (inherited.length === 0) return { writes, blocked: null };
-  return {
-    writes: [],
-    blocked: `${scopeOf("repo").word} would keep the ${inherited.join(", ")} it inherits from ${scopeOf("you").word}, which the new program may not accept. Switch “${LEVEL.label}” to “${scopeOf("you").word}” to change the program.`,
+    if (!row) return null;
+    const value = row.source === "repo_entry" ? (row.yours ?? null) : (row.value ?? null);
+    return value === undefined ? null : value;
   };
+  const writes = [];
+  const listed = program.models ?? [];
+  let model = after.model ?? null;
+  const baseModel = inherited("model");
+  if (!model && baseModel && listed.length > 0 && !listed.some((entry) => entry.id === baseModel)) {
+    model = defaultModel(roster, after.agent) ?? listed[0].id;
+    writes.push({ key: `roles.${roleId}.model`, value: model, prior: null });
+  } else if (!model && baseModel) {
+    model = baseModel;
+  }
+  const levels = effortLevels(program, model);
+  const baseEffort = inherited("effort");
+  if (!after.effort && baseEffort && levels.length > 0 && !levels.includes(baseEffort)) {
+    const at = EFFORT_ORDER.indexOf(baseEffort);
+    let pick = levels[0];
+    if (at >= 0) {
+      const rank = (level) => {
+        const i = EFFORT_ORDER.indexOf(level);
+        return i < 0 ? Infinity : Math.abs(i - at);
+      };
+      pick = levels.reduce((best, level) => (rank(level) < rank(best) ? level : best), levels[0]);
+    }
+    writes.push({ key: `roles.${roleId}.effort`, value: pick, prior: null });
+  }
+  const found = listed.find((entry) => entry.id === model);
+  const fastOk = found ? found.fast === true : program.fast === true;
+  if (!after.fast && inherited("fast") === true && !fastOk) {
+    writes.push({ key: `roles.${roleId}.fast`, value: false, prior: null });
+  }
+  const perms = program.permissions ?? [];
+  const basePerm = inherited("perm");
+  if (!after.perm && basePerm && perms.length > 0 && !perms.some((entry) => entry.id === basePerm)) {
+    const pick = perms.find((entry) => entry.id === program.default_permission) ?? perms[0];
+    writes.push({ key: `roles.${roleId}.perm`, value: pick.id, prior: null });
+  }
+  return writes;
 }
 
 /**
@@ -1462,7 +1606,81 @@ export function roleWrites(document, roleId, before, after, repo) {
 export function priorInScope(document, key, forRepo) {
   const row = (document?.values ?? []).find((entry) => entry.key === key);
   const mine = forRepo ? "repo_entry" : "you";
-  return row && row.source === mine ? (row.value ?? null) : null;
+  if (row && row.source === mine) return row.value ?? null;
+  // The person's own value under the repo's one (the service's `yours`).
+  if (!forRepo && row?.source === "repo_entry") return row.yours ?? null;
+  return null;
+}
+
+/**
+ * The one planner of a role's writes for the tab menu, the chat's model button
+ * and any caller that has no "Applies to" control. Every write carries the layer
+ * it goes to (`repo`: true for this repository's entry, false for the person's
+ * own). The program and the new values go to `layer` ("repo" or "you").
+ * A switch for ONE repository (`layer` "repo") writes that repository's entry only
+ * and never clears the person's Everywhere values; an Everywhere switch ("you")
+ * also clears the model, level, speed and access mode this repository's entry holds,
+ * so the new program is not left under a value the old one chose there. Nothing is
+ * ever answered with an instruction for a control the caller does not draw.
+ *
+ * @returns {{ writes: object[], blocked: null }}
+ */
+export function planRoleWrites(document, roleId, before, after, layer, roster = null) {
+  const repo = layer === "repo";
+  const own = selectionWrites(roleId, before, after).map((write) => ({ ...write, repo }));
+  if ((after.agent ?? null) === (before.agent ?? null)) return { writes: own, blocked: null };
+  if (repo) {
+    // Everywhere stays as decided, so what this repository inherits must fit the
+    // new program: the repository's own fitting values go in the same batch.
+    const fit = fittingWrites(document, roleId, after, roster).map((write) => ({ ...write, repo: true }));
+    return { writes: [...own, ...fit], blocked: null };
+  }
+  const rows = document?.values ?? [];
+  const other = [];
+  for (const field of ["model", "effort", "fast", "perm"]) {
+    const key = `roles.${roleId}.${field}`;
+    const row = rows.find((entry) => entry.key === key);
+    const held = row?.source === "repo_entry" ? row.value : null;
+    const set = held !== null && held !== undefined && held !== false;
+    if (set) other.push({ key, value: field === "fast" ? false : null, prior: held, repo: true });
+  }
+  return { writes: [...other, ...own], blocked: null };
+}
+
+/**
+ * Folds the leading repository-layer writes of a program switch into ONE write:
+ * the service judges the program and the values it takes together, since each
+ * alone does not fit the other (codex under the Everywhere access mode, then that
+ * mode under claude). The first write carries the rest as `also` (`key`, `value`,
+ * `prior`). Anything else, and a list without a repository program write, is
+ * returned as it came.
+ */
+export function foldRepoSwitch(writes) {
+  let end = 0;
+  while (end < writes.length && writes[end].repo === true) end += 1;
+  const head = writes.slice(0, end);
+  if (head.length < 2 || !head.some((write) => write.key.endsWith(".agent"))) return writes;
+  const [first, ...rest] = head;
+  const also = rest.map(({ key, value, prior }) => ({ key, value, prior: prior ?? null }));
+  return [{ ...first, also }, ...writes.slice(end)];
+}
+
+/**
+ * Puts back what a switch wrote, as the service wants it: `done` lists the keys
+ * written (`key`, `prior`, `repo`) oldest first. Newest first, each is returned
+ * as a write of its prior value; the repository-layer ones are folded into ONE
+ * write (the program first, the rest as `also`), because the service judges a
+ * program and its values together and refuses each alone (codex under opus).
+ */
+export function foldUndo(done) {
+  const back = [...done].reverse().map((entry) => ({ key: entry.key, value: entry.prior ?? null, prior: null, repo: entry.repo }));
+  let end = 0;
+  while (end < back.length && back[end].repo === true) end += 1;
+  const head = back.slice(0, end);
+  if (head.length < 2) return back;
+  head.sort((a, b) => Number(b.key.endsWith(".agent")) - Number(a.key.endsWith(".agent")));
+  const [first, ...rest] = head;
+  return [{ ...first, also: rest.map(({ key, value }) => ({ key, value })) }, ...back.slice(end)];
 }
 
 /**
@@ -1480,24 +1698,27 @@ export function priorInScope(document, key, forRepo) {
  */
 export async function sendWrites(put, document, writes, forRepo) {
   const sent = [];
-  for (const write of writes) {
+  for (const write of foldRepoSwitch(writes)) {
+    const where = write.repo ?? forRepo;
     try {
-      await put(write.key, write.value, forRepo);
-      sent.push(write);
+      await put(write.key, write.value, where, write.also ?? null);
+      sent.push({ key: write.key, repo: where }, ...(write.also ?? []).map((more) => ({ key: more.key, repo: where })));
     } catch (error) {
       if (error?.code === "no-answer") return { error, noAnswer: true, stuck: [] };
       const stuck = [];
       let dead = false;
-      for (const done of sent.reverse()) {
+      const back = sent.map((done) => ({ key: done.key, prior: priorInScope(document, done.key, done.repo ?? forRepo), repo: done.repo ?? forRepo }));
+      for (const undo of foldUndo(back)) {
+        const keys = [undo.key, ...(undo.also ?? []).map((more) => more.key)];
         if (dead) {
-          stuck.push(done.key);
+          stuck.push(...keys);
           continue;
         }
         try {
-          await put(done.key, priorInScope(document, done.key, forRepo), forRepo);
-        } catch (undo) {
-          stuck.push(done.key);
-          dead = undo?.code === "no-answer";
+          await put(undo.key, undo.value, undo.repo, undo.also ?? null);
+        } catch (failed) {
+          stuck.push(...keys);
+          dead = failed?.code === "no-answer";
         }
       }
       return { error, noAnswer: false, stuck };

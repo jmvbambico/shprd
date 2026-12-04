@@ -60,6 +60,16 @@ export const REVIEW_MS = 60_000;
  */
 export const STALE_MS = 10_000;
 /**
+ * The verbs whose POST answers only once the spawn is done (worktree, program started, prompt
+ * shown, brief taken: up to a minute, ND1). Their write waits [`SPAWN_WRITE_MS`] and their op is
+ * pending that long before it is stale.
+ */
+export const SPAWN_KINDS = new Set(["task.start", "task.retry", "task.review_again", "task.resend_brief"]);
+/** How long a spawn verb's write may take before its outcome is called unknown, ms. */
+export const SPAWN_WRITE_MS = 70_000;
+/** How long a spawn verb's op stays pending, ms: past the write's own wait. */
+export const SPAWN_PENDING_MS = 80_000;
+/**
  * How much newer than an Accept's confirm a pass must be before the board's "still
  * Ready" counts as that pass's answer: a pass that began before the approval was
  * recorded and ended just after it never saw it, ms.
@@ -179,7 +189,8 @@ export function read(get = shared) {
 function lifeOf(op) {
   if (op.phase === "failed") return FAILED_MS;
   if (op.phase === "confirmed") return op.kind === "task.accept" ? ACCEPT_MS : CONFIRMED_MS;
-  return op.kind === "review" ? REVIEW_MS : PENDING_MS;
+  if (op.kind === "review") return REVIEW_MS;
+  return SPAWN_KINDS.has(op.kind) ? SPAWN_PENDING_MS : PENDING_MS;
 }
 
 /** Whether an op still counts at `now`. */
@@ -241,10 +252,48 @@ export function begin({ kind, tasks, board, folder, extra = {}, now = Date.now()
   const ids = [...new Set(tasks)];
   let made = null;
   update((ops) => {
+    // A retry after a foreign read-back: if the other writer's list already holds
+    // this press's op, it is in; running `admit` again would find it, answer null
+    // and drop the click (ND6).
+    if (made !== null && ops.some((op) => op.id === made.id)) return null;
     made = admit(ops, { kind, ids, key, board, extra, now });
     return made === null ? null : [...ops.filter((op) => alive(op, now) && !supersedesOp(op, kind, key, ids)), made];
   }, put, get);
+  // Remembered so the next beat can put it back if another runtime's write overwrote it: the
+  // shared list is last-writer-wins across runtimes, not a compare-and-set (ND6).
+  if (made !== null) OWN.set(made.id, made);
   return made;
+}
+
+/** The ops this runtime pressed that are still pending, by id (see [`reassert`]). */
+const OWN = new Map();
+/** How long after a press its op is put back when it is missing from the list, ms. */
+const REASSERT_MS = 3_000;
+
+/**
+ * Puts back this runtime's own pending ops that the list lost to a concurrent writer inside
+ * [`REASSERT_MS`] of the press. Run by [`sweep`] on every pane's beat. Answers how many it put back.
+ */
+export function reassert(now = Date.now(), io = {}) {
+  const get = io.get ?? shared;
+  let count = 0;
+  for (const [id, op] of OWN) {
+    if (op.phase !== "pending" || now - (op.at ?? 0) >= REASSERT_MS) OWN.delete(id);
+  }
+  if (OWN.size === 0) return 0;
+  const have = new Set(read(get).ops.map((op) => op.id));
+  const missing = [...OWN.values()].filter((op) => !have.has(op.id));
+  if (missing.length === 0) return 0;
+  update(
+    (ops) => {
+      const lost = missing.filter((op) => !ops.some((entry) => entry.id === op.id));
+      count = lost.length;
+      return count === 0 ? null : [...ops, ...lost];
+    },
+    io.put ?? setShared,
+    get,
+  );
+  return count;
 }
 
 /** Whether a new `kind` op on `ids` ends `op` (a Review's card is where the verb was pressed). */
@@ -280,10 +329,14 @@ function admit(ops, { kind, ids, key, board, extra, now }) {
     phase: "pending",
     at: now,
     since: now,
+    // The log position of the board the press was made on: a later board with a larger
+    // `seq` has the approval in it, whatever time a pass left on it (ND5).
+    fromSeq: Number.isFinite(Number(board?.seq)) ? Number(board.seq) : null,
   };
 }
 
 function change(id, edit, { get = shared, put = setShared } = {}) {
+  OWN.delete(id);
   update((ops) => (ops.some((op) => op.id === id) ? ops.map((op) => (op.id === id ? edit(op) : op)) : null), put, get);
 }
 
@@ -299,7 +352,13 @@ export function fail(id, text, now = Date.now(), io = {}) {
 
 /** Ends an op with no outcome to show (a Review whose card closed). */
 export function finish(id, io = {}) {
+  OWN.delete(id);
   update((ops) => (ops.some((op) => op.id === id) ? ops.filter((op) => op.id !== id) : null), io.put ?? setShared, io.get ?? shared);
+}
+
+/** How long `op` may stay pending before any pane calls it unanswered, ms. */
+function staleAfter(op) {
+  return SPAWN_KINDS.has(op.kind) ? SPAWN_WRITE_MS + 2_000 : STALE_MS;
 }
 
 /**
@@ -311,7 +370,8 @@ export function finish(id, io = {}) {
  */
 export function sweep(now = Date.now(), io = {}) {
   const get = io.get ?? shared;
-  const stale = (op) => op.phase === "pending" && op.kind !== "review" && now - (op.at ?? 0) >= STALE_MS && alive(op, now);
+  reassert(now, io);
+  const stale = (op) => op.phase === "pending" && op.kind !== "review" && now - (op.at ?? 0) >= staleAfter(op) && alive(op, now);
   if (!read(get).ops.some(stale)) return 0;
   let count = 0;
   update(
@@ -382,6 +442,24 @@ export function resolved(op, board) {
     const was = self?.from?.word;
     if (raw && was !== "needs_you" && (raw.status === "failed" || word(raw) === "needs_you") && raw.status !== self?.from?.status) {
       return "failed";
+    }
+  }
+  // The board the service sent after the approval was recorded (its log position moved past
+  // the press) already reads the task as the land step does: an approved task the engine
+  // lands reads Merging there. One that still reads as at the press is held by something
+  // else (the branch moved under the approval), and no pass time is needed to say so: a
+  // quiet board answers 304 and keeps an old pass time for ever (ND5).
+  if (op.kind === "task.accept" && op.phase === "confirmed" && op.fromSeq !== null && op.fromSeq !== undefined) {
+    const self = op.items?.[0];
+    const raw = find(board, op.tasks[0]);
+    if (
+      raw &&
+      self &&
+      Number(board?.seq) > op.fromSeq &&
+      raw.status === self.from?.status &&
+      word(raw) === self.from?.word
+    ) {
+      return "stalled";
     }
   }
   const tried = board?.last_tick;

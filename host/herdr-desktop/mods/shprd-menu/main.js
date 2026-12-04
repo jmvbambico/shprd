@@ -49,7 +49,7 @@ import {
 } from "./lib/menu.js";
 import { menuRow, openAddTask, openNewSpace, openSettings } from "./lib/panel.js";
 import { parseTabName } from "./lib/tabstrip.js";
-import { roleWrites, sendWrites, switchFailure } from "./lib/settings.js";
+import { coordinatorSwitch, sendWrites, switchFailure } from "./lib/settings.js";
 import { RADIUS, TEXT } from "./lib/tokens.js";
 
 /**
@@ -263,6 +263,10 @@ export default class Menu extends View {
    * implying it already has.
    */
   async switchTo(program) {
+    // A second press while the first is on its way would send the writes twice
+    // and its refusal would overwrite the first one's words (ND13).
+    if (this.busy) return;
+    this.busy = true;
     try {
       const next = await attach(this.client, { wait: (ms) => this.cx?.sleep?.(ms) });
       if (!next.client) {
@@ -274,28 +278,20 @@ export default class Menu extends View {
       // One builder for every role write: a new program is never left with the
       // old one's model, effort or access mode (`selectionWrites`).
       const settings = await this.client.settings().catch(() => null);
-      const value = (key) => (settings?.values ?? []).find((item) => item?.key === key)?.value ?? null;
-      const before = {
-        agent: value("roles.coordinator.agent"),
-        model: value("roles.coordinator.model"),
-        effort: value("roles.coordinator.effort"),
-        fast: value("roles.coordinator.fast") === true,
-        perm: value("roles.coordinator.perm"),
-      };
-      const after = { agent: program, model: null, effort: null, fast: false, perm: null };
-      const plan = roleWrites(settings, "coordinator", before, after, true);
-      if (plan.blocked) {
-        this.failure = plan.blocked;
+      const plan = coordinatorSwitch(settings, program, this.roster);
+      if (plan.unread || plan.blocked) {
+        this.failure = plan.unread ? "Could not read the settings, so the agent was not changed. Try again." : plan.blocked;
         this.cx?.notify?.();
         return;
       }
+      const forRepo = plan.forRepo;
       // A refused write puts back what the switch had already written; no answer
       // undoes nothing against a service that is not there.
       const sent = await sendWrites(
-        (key, value, forRepo) => this.client.putSetting(key, value, forRepo),
+        (key, value, forRepo, also) => this.client.putSetting(key, value, forRepo, also),
         settings,
         plan.writes,
-        true,
+        forRepo,
       );
       if (sent.error) {
         this.failure = switchFailure(sent, reason(sent.error));
@@ -307,6 +303,8 @@ export default class Menu extends View {
       this.notice = "Saved. The coordinator runs it the next time it starts.";
     } catch (err) {
       this.failure = reason(err);
+    } finally {
+      this.busy = false;
     }
     this.cx?.notify?.();
   }
@@ -319,6 +317,8 @@ export default class Menu extends View {
    * click that did nothing has to say why.
    */
   async restart(task) {
+    if (this.busy) return;
+    this.busy = true;
     try {
       const next = await attach(this.client, { wait: (ms) => this.cx?.sleep?.(ms) });
       if (!next.client) {
@@ -335,6 +335,8 @@ export default class Menu extends View {
       return;
     } catch (err) {
       this.failure = reason(err);
+    } finally {
+      this.busy = false;
     }
     this.cx?.notify?.();
   }

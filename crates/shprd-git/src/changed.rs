@@ -66,6 +66,100 @@ pub fn only_base_merged_since(
     Ok(own(reviewed)? == own(head)?)
 }
 
+/// What a redo of an accepted attempt changed beyond merging the base.
+///
+/// `accepted` is the head a person decided on and `head` is the redo's head,
+/// which has the latest `base` merged in. The base it merged is the newest base
+/// commit `head` contains; merging that into `accepted` is what the redo had to
+/// do mechanically, so the redo's own change is `head` against that merge. A
+/// file the merge could not do alone is a conflict the worker had to write a
+/// resolution for, and that resolution is the worker's own change: it is kept
+/// in the patch (against the merge's conflict-marked file), never left out, so
+/// a person's decision is never carried over what nobody has seen. The patch is
+/// empty only when the worker did nothing but a clean merge.
+///
+/// `None` when it cannot be told (`accepted` is not an ancestor of `head`), and
+/// the redo is then reviewed whole.
+///
+/// # Errors
+///
+/// Fails when git cannot read a commit or run the trial merge, or the merge
+/// outlasts the local-call bound.
+pub fn beyond_conflict_resolution(
+    repo: &Path,
+    base: &str,
+    accepted: &str,
+    head: &str,
+) -> Result<Option<String>, GitError> {
+    let git = Git::new(repo);
+    if git
+        .run(&["merge-base", "--is-ancestor", accepted, head])
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let tip = crate::sync::freshest_base(&git, base);
+    let merged_base = git.run(&["merge-base", head, &tip])?;
+    let mut command = std::process::Command::new("git");
+    command
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            accepted,
+            merged_base.trim(),
+        ])
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null());
+    let output = shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT)
+        .map_err(|source| GitError::Spawn { source })?;
+    // Exit 1 is a merge with conflicts: its stdout still names the tree.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(GitError::Failed {
+            args: vec![String::from("merge-tree")],
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let tree = stdout.lines().next().unwrap_or_default().trim().to_string();
+    if tree.is_empty() {
+        return Ok(None);
+    }
+    let mut patch = git.run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        &tree,
+        head,
+        "--",
+        ".",
+    ])?;
+    // A conflicted file whose resolution equals the marker text would diff to
+    // nothing; the files themselves still make the change non-empty. The
+    // reviewer gets those files' full diff against the accepted commit, so the
+    // resolution is shown, not only named.
+    if output.status.code() == Some(1) && patch.trim().is_empty() {
+        let files: Vec<String> = stdout
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut args = vec!["diff", "--no-ext-diff", "--no-color", accepted, head, "--"];
+        args.extend(files.iter().map(String::as_str));
+        let full = git.run(&args)?;
+        patch = format!(
+            "conflicted in the merge, resolved by the worker:\n{}\n{full}",
+            files.join("\n")
+        );
+    }
+    Ok(Some(patch))
+}
+
 /// A patch with its blob ids and hunk line numbers removed, so two patches of
 /// the same change at different places compare equal.
 fn normalize_patch(diff: &str) -> String {
@@ -401,6 +495,61 @@ pub fn looks_secret(path: &str) -> bool {
         || lower.ends_with(".jks")
         || lower.contains("service-account")
         || lower.contains("service_account")
+}
+
+/// Whether a file's own text holds a credential, whatever it is called: a PEM
+/// private key block or a well-known token prefix (AWS access key id, GitHub,
+/// Anthropic, OpenAI and Slack tokens). It reads the first 256 KiB of a file as
+/// text, and a binary file is not judged. A match is a reason to keep the file
+/// out of a commit made without asking, not a promise that nothing else leaks.
+pub fn holds_secret(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(256 * 1024)];
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    const PREFIXES: [(&str, usize); 8] = [
+        ("AKIA", 16),
+        ("ghp_", 30),
+        ("github_pat_", 30),
+        ("sk-ant-", 20),
+        ("sk-proj-", 20),
+        ("xoxb-", 20),
+        ("xoxp-", 20),
+        ("glpat-", 18),
+    ];
+    PREFIXES.iter().any(|(prefix, need)| {
+        text.match_indices(prefix).any(|(at, _)| {
+            text[at + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .count()
+                >= *need
+        })
+    })
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::holds_secret;
+
+    #[test]
+    fn a_private_key_or_a_token_in_a_file_is_a_secret_and_ordinary_text_is_not() {
+        assert!(holds_secret(
+            b"x\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+        ));
+        assert!(holds_secret(b"aws = AKIAIOSFODNN7EXAMPLE"));
+        assert!(holds_secret(
+            b"token: ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        ));
+        assert!(!holds_secret(
+            b"AKIA is a prefix, and ghp_ alone is nothing"
+        ));
+        assert!(!holds_secret(b"fn main() { println!(\"hello\"); }"));
+        assert!(!holds_secret(&[0xff, 0xfe, 0x00]));
+    }
 }
 
 #[cfg(test)]

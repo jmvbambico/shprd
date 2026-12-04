@@ -304,7 +304,11 @@ fn stage_but_secrets(git: &Git) -> Result<(), shprd_git::git::GitError> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if shprd_git::changed::looks_secret(path) {
+        // By name, and by what the file holds (S37).
+        let holds = std::fs::read(git.dir().join(path))
+            .map(|bytes| shprd_git::changed::holds_secret(&bytes))
+            .unwrap_or(false);
+        if shprd_git::changed::looks_secret(path) || holds {
             git.run(&["rm", "--cached", "--quiet", "--ignore-unmatch", path])?;
         }
     }
@@ -399,7 +403,7 @@ pub fn handoff(
     req: &HandoffRequest,
 ) -> Result<HandoffReport, CliError> {
     let started = Instant::now();
-    let (state, events) = env.ctx.load()?;
+    let (state, events) = env.ctx.load_owned()?;
     let task = spawn::task_of(&state, &req.task)?;
     let attempt = working_attempt(task)?;
     let from = attempt.agent.clone();
@@ -623,6 +627,7 @@ pub fn handoff(
             brief_path: &brief_path,
             worktree: &continuing,
             tab_record: None,
+            start_lock: None,
         },
     );
     let (tab_id, title, ready) = match opened {

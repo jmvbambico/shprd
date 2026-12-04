@@ -10,7 +10,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react
 
 import type { ApiClient } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
-import type { SnapshotDto, TaskDto } from "../gen";
+import type { AskListDto, SnapshotDto, TaskDto } from "../gen";
 import { cards, forCoordinator } from "../tasks/asks";
 import { COORDINATOR } from "./chatModel";
 import { roleTitle } from "../roles";
@@ -57,12 +57,16 @@ export interface AgentScreenProps {
    * it instead of a second read of the same board on every notice (D44).
    */
   board?: SnapshotDto | null;
+  /** The shell's open asks: a run-wide card that an ask quotes is drawn once, as the ask. */
+  asks?: AskListDto | null;
   /** Reads the shell's board again (after an answer). */
   onReload?: () => Promise<void>;
+  /** A card's Review: opens the task's Accept card. */
+  onReview?: (task: string) => void;
 }
 
 /** The Chat or Terminal screen. */
-export function AgentScreen({ client, view, onView, space, onSpace, screenFactory, board, onReload }: AgentScreenProps) {
+export function AgentScreen({ client, view, onView, space, onSpace, screenFactory, board, onReload, onReview, asks = null }: AgentScreenProps) {
   const shared = board !== undefined;
   const [own, setOwn] = useState<SnapshotDto | null>(null);
 
@@ -137,8 +141,9 @@ export function AgentScreen({ client, view, onView, space, onSpace, screenFactor
           client={client}
           space={space}
           coordinatorName={coordinatorName}
-          cards={space === COORDINATOR ? forCoordinator(cards(snapshot, null)) : []}
+          cards={space === COORDINATOR ? forCoordinator(cards(snapshot, shared ? asks : null)) : []}
           onAnswered={loadTasks}
+          onReview={onReview}
         />
       ) : (
         <Suspense fallback={<p className="terminal-wait" role="status">Opening the terminal…</p>}>

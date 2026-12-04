@@ -88,3 +88,38 @@ describe("AgentScreen", () => {
     await screen.findByText("coordinator words");
   });
 });
+
+describe("AgentScreen: the shell's asks (MD14)", () => {
+  const need = { seq: 1, task: null, body: "Allow the edit `q1`?", default_action: "", kind: "decision", actions: [], key: "k", for_you: true };
+  const ask = { task: "T1", id: "q1", kind: "question", text: "Allow?", options: [], created_at_ms: 1, expires_at_ms: null };
+  const routes = {
+    "GET /api/chat": json(200, { space: "coordinator", program: null, session: null, messages: [], cursor: "", more: false, note: null }),
+    "GET /api/changes": QUIET,
+  };
+  const draw = (asks: unknown) => {
+    const { api } = scripted(routes);
+    render(
+      <AgentScreen
+        client={api}
+        view="chat"
+        onView={() => undefined}
+        space="coordinator"
+        onSpace={() => undefined}
+        screenFactory={fakeScreen}
+        board={{ tasks: [], needs: [need] } as never}
+        asks={asks as never}
+      />,
+    );
+  };
+
+  it("draws a run-wide card once: the ask that quotes it stands in for it", async () => {
+    draw({ asks: [ask] });
+    await screen.findByRole("combobox");
+    expect(screen.queryByText(/Allow the edit/)).toBeNull();
+  });
+
+  it("draws the run-wide card when no ask quotes it", async () => {
+    draw({ asks: [] });
+    await screen.findByText(/Allow the edit/);
+  });
+});

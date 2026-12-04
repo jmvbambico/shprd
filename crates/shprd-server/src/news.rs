@@ -205,13 +205,16 @@ fn lock_memory(path: &Path) -> Result<std::fs::File, String> {
 /// half an hour and is not stalled. Shepherdr's `activity()` counts the agent's
 /// own status timestamp and its session log's mtime for the same reason
 /// (`news.py:41-53`); the tick has the host's word, which is that the agent is
-/// still there.
+/// still there. A worker the host cannot report says nothing of the kind: its
+/// session record's last write (`written`) is its activity instead, so one whose
+/// record has not moved is quiet like any other.
 pub fn readings(
     state: &RunState,
     repo: &Path,
     rows: &BTreeMap<String, (Derived, TaskSignal)>,
-    events: &[Event],
+    events: &[impl std::borrow::Borrow<Event>],
     live: &BTreeSet<String>,
+    written: &BTreeMap<String, u64>,
     now_ms: u64,
 ) -> Snapshot {
     let space = space_of(state, repo);
@@ -223,7 +226,7 @@ pub fn readings(
         };
         let mut last = activity.get(id).copied().unwrap_or(0);
         if live.contains(id) {
-            last = last.max(now_ms);
+            last = last.max(written.get(id).copied().unwrap_or(now_ms));
         }
         let mut one = reading(&space, task, row, signal, last);
         one.live = live.contains(id);
@@ -239,9 +242,10 @@ use shprd_watch::machine::EXIT_REASON;
 /// exit: a stop the watch saw, not one the news only inferred from a terminal
 /// the host did not list. Anything the task did after (a status line, a
 /// hand-in, a new spawn) means it was not the end.
-fn exit_recorded(events: &[Event], task: &str) -> bool {
+fn exit_recorded(events: &[impl std::borrow::Borrow<Event>], task: &str) -> bool {
     events
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .rev()
         .find(|event| event.kind.task() == Some(task))
         .is_some_and(|event| {
@@ -299,9 +303,9 @@ fn space_of(state: &RunState, repo: &Path) -> String {
 /// was started a moment ago is at work even before the host has noticed its
 /// terminal, which is what keeps a task that just started from being told as
 /// one whose agent stopped.
-pub fn started_at(events: &[Event]) -> BTreeMap<String, u64> {
+pub fn started_at(events: &[impl std::borrow::Borrow<Event>]) -> BTreeMap<String, u64> {
     let mut at: BTreeMap<String, u64> = BTreeMap::new();
-    for event in events {
+    for event in events.iter().map(std::borrow::Borrow::borrow) {
         if let shprd_core::event::EventKind::Spawned { task, .. } = &event.kind {
             let seen = at.entry(task.clone()).or_insert(event.at_ms);
             *seen = (*seen).max(event.at_ms);
@@ -317,9 +321,9 @@ pub fn started_at(events: &[Event]) -> BTreeMap<String, u64> {
 /// transcripts), so the newest event that names the task is the log's half of
 /// "something happened". [`readings`] adds the other half the pass already
 /// knows: an agent the host reports running is at work now.
-pub fn activity(events: &[Event]) -> BTreeMap<String, u64> {
+pub fn activity(events: &[impl std::borrow::Borrow<Event>]) -> BTreeMap<String, u64> {
     let mut at: BTreeMap<String, u64> = BTreeMap::new();
-    for event in events {
+    for event in events.iter().map(std::borrow::Borrow::borrow) {
         let Some(task) = event.kind.task().filter(|task| !task.is_empty()) else {
             continue;
         };
@@ -736,6 +740,45 @@ mod tests {
     }
 
     #[test]
+    fn an_unreported_worker_is_judged_by_its_records_last_write() {
+        let kinds = {
+            let mut kinds = run();
+            kinds.extend([added(), spawned(1)]);
+            kinds
+        };
+        let events = kinds_events(kinds);
+        let state = RunState::fold(&events).expect("the fixture log folds");
+        let rows = BTreeMap::from([(
+            String::from("A"),
+            (
+                Derived {
+                    status: shprd_views::derived::DerivedStatus::Working,
+                    needs: None,
+                    reason: None,
+                },
+                TaskSignal::from_state(&state, "A").expect("task A's signal"),
+            ),
+        )]);
+        let now = NOW + QUIET_MS + 600_000;
+        let space = Path::new("/repo/shprd");
+        let live = BTreeSet::from([String::from("A")]);
+
+        // Its record has not moved for 20 minutes: quiet, though "live".
+        let stale = BTreeMap::from([(String::from("A"), now - QUIET_MS)]);
+        let snapshot = readings(&state, space, &rows, &events, &live, &stale, now);
+        assert!(snapshot["A"].live);
+        assert!(
+            shprd_views::news::stall_of(&snapshot["A"], now).is_some(),
+            "an unreported worker whose record has not moved has stalled"
+        );
+
+        // A record written a minute ago is a worker at work.
+        let fresh = BTreeMap::from([(String::from("A"), now - 60_000)]);
+        let snapshot = readings(&state, space, &rows, &events, &live, &fresh, now);
+        assert_eq!(shprd_views::news::stall_of(&snapshot["A"], now), None);
+    }
+
+    #[test]
     fn an_agent_at_work_is_something_happening() {
         let kinds = {
             let mut kinds = run();
@@ -762,7 +805,7 @@ mod tests {
 
         // The host reports its agent running, so nothing is quiet.
         let live = BTreeSet::from([String::from("A")]);
-        let snapshot = readings(&state, space, &rows, &events, &live, now);
+        let snapshot = readings(&state, space, &rows, &events, &live, &BTreeMap::new(), now);
         assert_eq!(snapshot["A"].last_activity_ms, now);
         assert!(snapshot["A"].live);
         assert_eq!(shprd_views::news::stall_of(&snapshot["A"], now), None);
@@ -770,7 +813,15 @@ mod tests {
         assert_eq!(task.title, "task A");
 
         // With no agent on it, the quiet rule still applies.
-        let snapshot = readings(&state, space, &rows, &events, &BTreeSet::new(), now);
+        let snapshot = readings(
+            &state,
+            space,
+            &rows,
+            &events,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            now,
+        );
         assert_eq!(snapshot["A"].last_activity_ms, NOW + 2_000);
         assert!(!snapshot["A"].live);
         assert!(

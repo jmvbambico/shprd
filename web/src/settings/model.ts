@@ -19,6 +19,7 @@
 import type {
   ProgramDto,
   PromptListDto,
+  PromptStateDto,
   RosterDto,
   SettingsDto,
   SettingsOutcomeDto,
@@ -38,6 +39,7 @@ export const LAYER: Record<SettingsSourceDto, string> = {
   legacy: "your old config file",
   repo_file: "the repo's file",
   built_in: "built in",
+  unknown: "a newer layer",
 };
 
 /** The word a value with no layer gets: nothing sets it. */
@@ -80,6 +82,7 @@ export const OUTCOME: Record<SettingsOutcomeDto, string> = {
   equal_to_inherited: "That is what it inherits anyway, so the override here was removed",
   removed: "Removed: it inherits again",
   was_unset: "It was already unset",
+  unknown: "Done (the service reported a result this page does not know)",
 };
 
 /** The role id and field a `roles.<id>.<field>` key names, or null for another key. */
@@ -402,7 +405,7 @@ export function promptRows(list: PromptListDto | null): PromptRow[] {
 }
 
 /** What the editor's header says about the file. */
-export function promptLine(state: "default" | "edited"): string {
+export function promptLine(state: PromptStateDto): string {
   return state === "edited"
     ? "Your words: an edit is never replaced by an upgrade."
     : "The default words: saving your own stores them over this file.";

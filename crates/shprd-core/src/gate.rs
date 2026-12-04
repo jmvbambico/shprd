@@ -158,8 +158,48 @@ pub fn provenance(task: &Task, attempt: u32, bytes: &[u8]) -> Option<ReviewSourc
 pub const ROUNDS_SPENT_OPTIONS: [&str; 3] =
     ["retry with another round", "take it as it is", "drop it"];
 
+/// The choices a spent landing allowance offers when the newest failure is a
+/// clash with work that landed after the task: a clash cannot be taken as it
+/// is, because the branch does not merge.
+pub const CLASH_SPENT_OPTIONS: [&str; 2] = ["retry with another round", "drop it"];
+
+/// Whether the newest failed gate of `task`'s newest attempt is a clash.
+pub fn newest_failure_is_clash(task: &Task) -> bool {
+    task.latest_attempt()
+        .and_then(|attempt| attempt.gates.iter().rev().find(|gate| !gate.passed))
+        .is_some_and(|gate| gate.gate == crate::rules::LANDING_CONFLICT_GATE)
+}
+
+/// The choices the card of `task`'s spent allowance offers.
+pub fn spent_options(task: &Task) -> Vec<String> {
+    let all: &[&str] = if newest_failure_is_clash(task) {
+        &CLASH_SPENT_OPTIONS
+    } else {
+        &ROUNDS_SPENT_OPTIONS
+    };
+    all.iter().map(|choice| (*choice).to_string()).collect()
+}
+
 /// What every ask id of a dropped-dependency card begins with.
 pub const DEP_DROPPED_ASK_PREFIX: &str = "dep-dropped-";
+
+/// Every ask-id prefix the engine reads as its own card; an agent may not raise
+/// a card that begins with one.
+pub const ENGINE_ASK_PREFIXES: [&str; 4] = [
+    DEP_DROPPED_ASK_PREFIX,
+    CHECKS_STUCK_ASK_PREFIX,
+    ROUNDS_SPENT_ASK_PREFIX,
+    crate::review::STUCK_ASK_PREFIX,
+];
+
+/// Whether answering `ask` with `answer` releases a gate (`land anyway` on a
+/// stuck-checks card, `start anyway` on a dropped-dependency card): only a
+/// person may say it.
+pub fn answer_releases_gate(ask: &str, answer: &str) -> bool {
+    let word = answer.trim().to_ascii_lowercase();
+    (ask.starts_with(CHECKS_STUCK_ASK_PREFIX) && word.starts_with("land"))
+        || (ask.starts_with(DEP_DROPPED_ASK_PREFIX) && word.starts_with("start"))
+}
 
 /// The choices a dropped-dependency card offers.
 pub const DEP_DROPPED_OPTIONS: [&str; 2] = ["start anyway", "drop it"];
@@ -192,6 +232,132 @@ pub fn dep_start_anyway(state: &RunState, task: &str, dep: &str) -> bool {
         .is_some_and(|answer| answer.text.trim().to_ascii_lowercase().starts_with("start"))
 }
 
+/// What every ask id of a stuck-checks card begins with.
+pub const CHECKS_STUCK_ASK_PREFIX: &str = "checks-stuck-";
+
+/// The choices a stuck-checks card offers.
+pub const CHECKS_STUCK_OPTIONS: [&str; 3] = ["land anyway", "keep waiting", "drop it"];
+
+/// How long a pull request's checks may stay unfinished before a person is
+/// asked (45 minutes, in milliseconds).
+pub const CHECKS_WAIT_MS: u64 = 45 * 60 * 1000;
+
+/// How long a pull request may show no checks at all before a person is asked.
+///
+/// A workflow takes a moment to register after a push, so "no checks yet" is
+/// not a finding at once; five minutes is long enough that a repository with
+/// no CI, or a workflow no path filter matches, is not waited on for ever.
+pub const NO_CHECKS_GRACE_MS: u64 = 5 * 60 * 1000;
+
+/// The id of a stuck-checks card for `task` at `head`, numbered `n` (a person's
+/// `keep waiting` asks for a later card after another wait).
+pub fn checks_stuck_ask(head: &str, n: usize) -> String {
+    let head: String = head.chars().take(12).collect();
+    format!("{CHECKS_STUCK_ASK_PREFIX}{head}-{n}")
+}
+
+/// The words of the card raised when a pull request's checks never settle.
+pub fn checks_stuck_body(task: &str, why: &str) -> String {
+    format!(
+        "{task}: {why}; answer the card: land anyway, keep waiting, or drop it. Neither the forge nor shprd can say when they will settle"
+    )
+}
+
+/// The stuck-checks asks of `task` for `head`, oldest first.
+fn checks_stuck_asks<'a>(
+    state: &'a RunState,
+    task: &str,
+    head: &str,
+) -> Vec<&'a crate::state::AskRecord> {
+    let head: String = head.chars().take(12).collect();
+    let prefix = format!("{CHECKS_STUCK_ASK_PREFIX}{head}-");
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task && ask.id.starts_with(&prefix))
+        .collect()
+}
+
+/// The number the next stuck-checks card for `task` at `head` carries.
+pub fn next_checks_stuck_number(state: &RunState, task: &str, head: &str) -> usize {
+    checks_stuck_asks(state, task, head).len() + 1
+}
+
+/// Whether a stuck-checks card for `task` at `head` is open, unanswered.
+pub fn checks_card_open(state: &RunState, task: &str, head: &str) -> bool {
+    checks_stuck_asks(state, task, head)
+        .iter()
+        .any(|ask| ask.answer.is_none())
+}
+
+/// How many `keep waiting` answers `task` has at `head`: each one restarts the
+/// wait, so the service re-arms its clock when this number grows.
+pub fn checks_kept_waiting(state: &RunState, task: &str, head: &str) -> usize {
+    checks_stuck_asks(state, task, head)
+        .iter()
+        .filter(|ask| {
+            ask.answer
+                .as_ref()
+                .is_some_and(|answer| answer.text.trim().to_ascii_lowercase().starts_with("keep"))
+        })
+        .count()
+}
+
+/// Whether the person answered `land anyway` on a stuck-checks card for
+/// `task`'s reviewed commit: the checks then no longer hold the merge, exactly
+/// as an accepted red check does not.
+///
+/// The card names the commit it was raised for, so an answer about an older
+/// commit releases nothing; a task with no reviewed commit reads any answer.
+pub fn checks_land_anyway(state: &RunState, task: &Task) -> bool {
+    let reviewed = crate::rules::reviewed_head(task);
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task.id)
+        .filter_map(|ask| {
+            let rest = ask.id.strip_prefix(CHECKS_STUCK_ASK_PREFIX)?;
+            let answer = ask.answer.as_ref()?;
+            Some((rest, answer))
+        })
+        .any(|(rest, answer)| {
+            answer.text.trim().to_ascii_lowercase().starts_with("land")
+                && reviewed.is_none_or(|head| {
+                    // The id ends in `-<seq>`; what is before it is the head.
+                    let named = rest.rsplit_once('-').map_or(rest, |(head, _)| head);
+                    !named.is_empty() && head.starts_with(named)
+                })
+        })
+}
+
+/// Whether the stuck-checks card `ask` names the commit `task` is reviewed at
+/// (a task with no reviewed commit reads every card as current).
+pub fn checks_card_names_head(task: &Task, ask: &str) -> bool {
+    let Some(rest) = ask.strip_prefix(CHECKS_STUCK_ASK_PREFIX) else {
+        return false;
+    };
+    crate::rules::reviewed_head(task).is_none_or(|head| {
+        // The id ends in `-<seq>`; what is before it is the head.
+        let named = rest.rsplit_once('-').map_or(rest, |(head, _)| head);
+        !named.is_empty() && head.starts_with(named)
+    })
+}
+
+/// The words of a stuck-checks card raised because no checks were reported;
+/// a card that says them is stale once checks exist.
+pub const NO_CHECKS_PHRASE: &str = "has no checks";
+
+/// The open stuck-checks card of `task` about "no checks", if any.
+pub fn open_no_checks_card<'a>(state: &'a RunState, task: &str) -> Option<&'a str> {
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task && ask.answer.is_none())
+        .filter(|ask| ask.id.starts_with(CHECKS_STUCK_ASK_PREFIX))
+        .find(|ask| ask.text.contains(NO_CHECKS_PHRASE))
+        .map(|ask| ask.id.as_str())
+}
+
 /// The choice that spends one more review round.
 pub const RETRY_CHOICE: &str = ROUNDS_SPENT_OPTIONS[0];
 
@@ -204,6 +370,43 @@ pub const ROUNDS_SPENT_ASK_PREFIX: &str = "review-out-";
 /// is a new one.
 pub fn rounds_spent_ask(attempt: u32) -> String {
     format!("{ROUNDS_SPENT_ASK_PREFIX}{attempt}")
+}
+
+/// The id of the ask that offers a spent landing allowance's choices.
+///
+/// It begins with the review card's prefix, so every reader of that card's
+/// choices reads this one too, but it is its own id: an attempt that already
+/// has a `review-out-<n>` card (the person took the failed review as it is)
+/// and then fails to land still gets a card for the landing. `rounds` is the
+/// count of failed landings, so a later failure is a new card.
+pub fn landing_spent_ask(attempt: u32, rounds: u32) -> String {
+    format!("{ROUNDS_SPENT_ASK_PREFIX}{attempt}-landing-{rounds}")
+}
+
+/// The words every escalation about a landing that spent its rounds begins with.
+///
+/// Its own marker, so the card of a review that failed on the same attempt is
+/// not mistaken for it.
+pub fn landing_spent_prefix(task: &str, attempt: u32, rounds: u32) -> String {
+    format!(
+        "{task}: its landing of {} failed {rounds} time(s) and no round is left",
+        crate::event::attempt_label(task, attempt)
+    )
+}
+
+/// The card a landing that spent its rounds puts in front of a person.
+pub fn landing_spent_body(task: &Task, attempt: u32, rounds: u32) -> String {
+    let found = findings_line(task);
+    let choices = if newest_failure_is_clash(task) {
+        "retry with another round, or drop it"
+    } else {
+        "retry with another round, take it as it is, or drop it"
+    };
+    format!(
+        "{}: {found}; answer the card `{}`: {choices}",
+        landing_spent_prefix(&task.id, attempt, rounds),
+        landing_spent_ask(attempt, rounds),
+    )
 }
 
 /// The words every escalation about a review that spent its rounds begins with.
@@ -237,7 +440,8 @@ pub fn card_attempt(task: &str, body: &str) -> Option<u32> {
     if !body.starts_with(task) {
         return None;
     }
-    named(&format!("{task}: its review of "), "failed ")
+    named(&format!("{task}: its landing of "), "failed ")
+        .or_else(|| named(&format!("{task}: its review of "), "failed "))
         .or_else(|| named(&format!("{task}: its review of attempt "), "failed "))
         .or_else(|| named(&format!("{task}: sending "), "back did not start: "))
         .or_else(|| named(&format!("{task}: sending attempt "), "back did not start: "))
@@ -366,26 +570,46 @@ pub fn protected_line(paths: &[String]) -> Option<String> {
 /// A small glob: `*` matches within a segment, `**` across segments, and a
 /// pattern ending in `/` matches everything under it.
 fn glob_matches(glob: &str, path: &str) -> bool {
-    fn go(pattern: &[u8], text: &[u8]) -> bool {
-        match pattern.split_first() {
-            None => text.is_empty(),
-            Some((b'*', rest)) if rest.first() == Some(&b'*') => {
-                let rest = &rest[1..];
-                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-                (0..=text.len()).any(|at| go(rest, &text[at..]))
-            }
-            Some((b'*', rest)) => {
-                let end = text.iter().position(|c| *c == b'/').unwrap_or(text.len());
-                (0..=end).any(|at| go(rest, &text[at..]))
-            }
-            Some((c, rest)) => text.first() == Some(c) && go(rest, &text[1..]),
+    // Memoised on (pattern offset, text offset): a failed state is never
+    // explored twice, so several `**` cost O(pattern * text), not exponential.
+    fn go(
+        pattern: &[u8],
+        text: &[u8],
+        at: (usize, usize),
+        dead: &mut std::collections::HashSet<(usize, usize)>,
+    ) -> bool {
+        let (pi, ti) = at;
+        if dead.contains(&at) {
+            return false;
         }
+        let (pat, txt) = (&pattern[pi..], &text[ti..]);
+        let hit = match pat.split_first() {
+            None => txt.is_empty(),
+            Some((b'*', rest)) if rest.first() == Some(&b'*') => {
+                let after = if rest.get(1) == Some(&b'/') { 2 } else { 1 };
+                (0..=txt.len()).any(|k| go(pattern, text, (pi + 1 + after, ti + k), dead))
+            }
+            Some((b'*', _)) => {
+                let end = txt.iter().position(|c| *c == b'/').unwrap_or(txt.len());
+                (0..=end).any(|k| go(pattern, text, (pi + 1, ti + k), dead))
+            }
+            Some((c, _)) => txt.first() == Some(c) && go(pattern, text, (pi + 1, ti + 1), dead),
+        };
+        if !hit {
+            dead.insert(at);
+        }
+        hit
     }
     let glob = glob.trim().trim_start_matches("./");
     if let Some(dir) = glob.strip_suffix('/') {
         return path.starts_with(&format!("{dir}/"));
     }
-    go(glob.as_bytes(), path.as_bytes())
+    go(
+        glob.as_bytes(),
+        path.as_bytes(),
+        (0, 0),
+        &mut std::collections::HashSet::new(),
+    )
 }
 
 /// The `high_risk_paths` globs of an `.agents/orchestration.yaml` text.
@@ -439,6 +663,26 @@ pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<Eve
                 ),
             });
     }
+    // A stuck-checks card: `drop it` drops the task; `land anyway` and
+    // `keep waiting` are read by the planner and the land step from the answer.
+    // A card that names a head the task is no longer reviewed at is about work
+    // that is being redone: its `drop it` drops nothing.
+    if ask.starts_with(CHECKS_STUCK_ASK_PREFIX) {
+        if !checks_card_names_head(task, ask) {
+            return None;
+        }
+        return answer
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("drop")
+            .then(|| EventKind::TaskDropped {
+                task: task.id.clone(),
+                reason: format!(
+                    "the person answered `{}` on the card `{ask}`",
+                    answer.trim()
+                ),
+            });
+    }
     let stuck = ask.starts_with(crate::review::STUCK_ASK_PREFIX);
     if !ask.starts_with(ROUNDS_SPENT_ASK_PREFIX) && !stuck {
         return None;
@@ -446,10 +690,16 @@ pub fn rounds_spent_followup(task: &Task, ask: &str, answer: &str) -> Option<Eve
     let choice = answer.trim();
     let lower = choice.to_ascii_lowercase();
     if lower.starts_with("take") && !stuck {
+        // A clash cannot be taken as it is: the card does not offer it, and a
+        // typed answer decides nothing (the branch would still not merge).
+        if newest_failure_is_clash(task) {
+            return None;
+        }
         // The card names the attempt it was raised for: the answer accepts that
         // attempt's failed gate, and no later attempt's.
         let attempt = ask
             .strip_prefix(ROUNDS_SPENT_ASK_PREFIX)
+            .map(|rest| rest.split('-').next().unwrap_or(rest))
             .and_then(|n| n.parse::<u32>().ok());
         let gate = attempt.and_then(|n| {
             task.attempts
@@ -727,8 +977,8 @@ mod tests {
     use super::{
         ESCALATION_ACTION, Next, REVIEW_GATE, ROUNDS_SPENT_OPTIONS, after_failure,
         answer_leaves_a_verb, answered_rounds_body, card_attempt, decide, failed_review_rounds,
-        high_risk_globs_from_yaml, latest_failed_review, protected_line, protected_undeclared,
-        provenance, rounds_spent_answer, rounds_spent_ask, rounds_spent_body,
+        glob_matches, high_risk_globs_from_yaml, latest_failed_review, protected_line,
+        protected_undeclared, provenance, rounds_spent_answer, rounds_spent_ask, rounds_spent_body,
         rounds_spent_followup, rounds_spent_prefix, rounds_spent_verb_ran,
         send_back_failure_prefix, verdict,
     };
@@ -736,6 +986,18 @@ mod tests {
     use crate::event::{EventKind, Finding, ReviewSource, Severity};
     use crate::rules::INTEGRATE_AFTER_FAILED_GATE;
     use crate::state::{Attempt, GateResult, RunState, Task, TaskStatus};
+
+    #[test]
+    fn several_double_stars_do_not_backtrack_exponentially() {
+        let glob = "**/**/**/**/**/**/**/**/**/**/**/**/z.rs";
+        let path = "a/".repeat(40) + "y.rs";
+        let started = std::time::Instant::now();
+        assert!(!glob_matches(glob, &path));
+        assert!(glob_matches(glob, &("a/".repeat(40) + "z.rs")));
+        assert!(glob_matches("src/**/*.rs", "src/a/b/c.rs"));
+        assert!(glob_matches("**/x", "x"));
+        assert!(started.elapsed().as_secs() < 2);
+    }
 
     /// A finding of a given severity with placeholder text.
     fn finding(severity: Severity) -> Finding {
@@ -787,6 +1049,7 @@ mod tests {
             status: TaskStatus::Failed,
             attempts,
             overrides: Vec::new(),
+            carried_over: Vec::new(),
             dropped_reason: None,
             pr: None,
             approved_head: None,
@@ -898,6 +1161,7 @@ mod tests {
             note: None,
             head: None,
             seq: 7,
+            at_ms: 0,
         });
         let mut reviewed = task(vec![attempt]);
         reviewed.status = TaskStatus::Reported;
@@ -1105,7 +1369,7 @@ mod tests {
     /// A run whose ask `id` of `task` was answered with `answer`.
     fn answered_state(task: &str, id: &str, answer: Option<&str>) -> RunState {
         let mut state = RunState::default();
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             (task.to_string(), id.to_string()),
             crate::state::AskRecord {
                 id: id.to_string(),
@@ -1274,7 +1538,7 @@ mod tests {
 
     fn state_of(escalations: Vec<super::Escalation>) -> super::RunState {
         super::RunState {
-            escalations,
+            escalations: escalations.into(),
             ..Default::default()
         }
     }

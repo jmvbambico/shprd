@@ -21,6 +21,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a running probe is asked whether it has exited.
+#[cfg(test)]
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How long to wait before each retry of a spawn the kernel refused with
@@ -260,48 +261,42 @@ pub fn run_with_timeout(
     })?;
     // The pipes are drained while the probe runs: a listing larger than the
     // pipe's buffer (codex's model catalog is a quarter of a megabyte) would
-    // otherwise block the child on its own write and read as a timeout.
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            let _ = sender.send(bytes);
-        });
-        receiver
-    };
-    let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-    let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    // otherwise block the child on its own write and read as a timeout. The
+    // readers fill shared buffers, so a descendant that outlives the probe and
+    // holds a pipe costs nothing already written (NA29).
+    let out = shprd_core::spawn::Capture::start(child.stdout.take());
+    let err = shprd_core::spawn::Capture::start(child.stderr.take());
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(source) => {
-                kill(&mut child);
-                return Err(DetectError::Wait {
-                    program: program.to_owned(),
-                    source,
-                });
-            }
-        }
-        if Instant::now() >= deadline {
+    let status = match shprd_core::spawn::wait_until(&mut child, deadline) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
             kill(&mut child);
             return Err(DetectError::Timeout {
                 program: program.to_owned(),
                 timeout,
             });
         }
-        thread::sleep(POLL_INTERVAL);
+        Err(source) => {
+            kill(&mut child);
+            return Err(DetectError::Wait {
+                program: program.to_owned(),
+                source,
+            });
+        }
     };
+    // A descendant may still hold a pipe: wait a short while for the close,
+    // then take what was written and go on without waiting for EOF. The group
+    // is killed so the descendant (and its reader thread) does not linger.
+    let grace = Instant::now() + DRAIN_GRACE;
+    let closed = out.wait_closed(grace) & err.wait_closed(grace);
+    if !closed {
+        #[cfg(unix)]
+        let _group_signalled = kill_group(child.id());
+    }
     Ok(Output {
         status,
-        // A descendant that outlived the probe may still hold the pipe: wait a
-        // short while for what was written, then go on without waiting for EOF.
-        stdout: out.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
-        stderr: err.recv_timeout(DRAIN_GRACE).unwrap_or_default(),
+        stdout: out.take(),
+        stderr: err.take(),
     })
 }
 
@@ -416,33 +411,65 @@ fn exit_word(status: &std::process::ExitStatus) -> String {
 /// The version probe's budget, for callers outside this module.
 pub const PREFLIGHT_TIMEOUT: Duration = VERSION_TIMEOUT;
 
+/// The vision table, `data/models/vision.toml`, compiled in.
+#[derive(Debug, serde::Deserialize)]
+struct VisionTable {
+    #[serde(default)]
+    vision_words: Vec<String>,
+    #[serde(default)]
+    sees: Vec<String>,
+    #[serde(default)]
+    blind: Vec<String>,
+}
+
+/// The parsed table; an unreadable one is empty (every model unknown).
+fn vision_table() -> &'static VisionTable {
+    static TABLE: std::sync::OnceLock<VisionTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        toml::from_str(include_str!("../../../data/models/vision.toml")).unwrap_or(VisionTable {
+            vision_words: Vec::new(),
+            sees: Vec::new(),
+            blind: Vec::new(),
+        })
+    })
+}
+
 /// Whether a model can read images: `Some(true)`, `Some(false)`, or [`None`]
 /// when nothing here knows.
 ///
-/// A name-based table, because no catalog column carries it. It is deliberately
-/// short: an unlisted model is unknown, never guessed.
+/// A name-based table (`data/models/vision.toml`), for a model no catalog
+/// column answers for ([`crate::models::CatalogModel::images`] is read first by
+/// a caller that has the catalog). It is deliberately short: an unlisted model
+/// is unknown, never guessed.
 pub fn model_reads_images(model: &str) -> Option<bool> {
+    let table = vision_table();
     let name = model.to_ascii_lowercase();
-    // A vision variant of a text family (`kimi-k2-vl`) breaks the family's
-    // rule: say nothing rather than guess.
     let words: Vec<&str> = name
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    if ["vl", "vision", "omni"].iter().any(|w| words.contains(w)) {
+    // A vision variant of a text family (`kimi-k2-vl`, `glm-4.6v`) breaks the
+    // family's rule: say nothing rather than guess.
+    let digit_v = |w: &&str| {
+        w.len() > 1 && w.ends_with('v') && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
+    };
+    if words.iter().any(digit_v)
+        || table
+            .vision_words
+            .iter()
+            .any(|w| words.contains(&w.as_str()))
+    {
         return None;
     }
-    const SEES: [&str; 5] = ["claude", "gpt-5", "gpt-4o", "gemini", "codex"];
-    const BLIND: [&str; 5] = ["deepseek", "glm", "minimax", "qwen3-coder", "kimi-k2"];
     // A family name matches whole words only: `gpt-5` is the words `gpt`, `5`,
     // so it never matches inside a longer, unrelated word.
-    let has = |family: &str| {
+    let has = |family: &String| {
         let parts: Vec<&str> = family.split('-').collect();
         words.windows(parts.len()).any(|w| w == parts.as_slice())
     };
-    if SEES.iter().any(|word| has(word)) {
+    if table.sees.iter().any(has) {
         Some(true)
-    } else if BLIND.iter().any(|word| has(word)) {
+    } else if table.blind.iter().any(has) {
         Some(false)
     } else {
         None
@@ -571,7 +598,23 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
     let stdout = String::from_utf8_lossy(&output.stdout);
     match how {
         SigninOutput::ExitCode if output.status.success() => SignIn::SignedIn,
-        SigninOutput::ExitCode => SignIn::SignedOut,
+        SigninOutput::ExitCode => {
+            // A non-zero exit is "signed out" only when the CLI says so: a
+            // usage error (2), a missing command (127), a crash or a config
+            // problem exits non-zero too, and says nothing about the account.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.code() == Some(1) && says_signed_out(&format!("{stdout}\n{stderr}")) {
+                SignIn::SignedOut
+            } else {
+                SignIn::Unknown(format!(
+                    "the probe exited with {} without saying the account is signed out",
+                    output
+                        .status
+                        .code()
+                        .map_or_else(|| String::from("no status"), |code| code.to_string())
+                ))
+            }
+        }
         SigninOutput::PiJson => pi_signin(&stdout),
         SigninOutput::ProviderList => {
             // The box is drawn on stdout by 1.x; stderr is read too, so a build
@@ -580,6 +623,24 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
             provider_list_signin(&format!("{stdout}\n{stderr}"))
         }
     }
+}
+
+/// Whether a probe's words say the account is signed out: `claude auth status`
+/// prints `"loggedIn": false`, `codex login status` prints "Not logged in".
+fn says_signed_out(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    let squeezed: String = lowered.split_whitespace().collect();
+    squeezed.contains("\"loggedin\":false")
+        || [
+            "not logged in",
+            "not signed in",
+            "logged out",
+            "not authenticated",
+            "no credentials",
+            "login required",
+        ]
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
 }
 
 /// `pi auth check --json`: `{"status":"ready"|"not_ready"|"invalid", ...}`
@@ -861,6 +922,10 @@ mod tests {
         assert_eq!(model_reads_images("DeepSeek-V4"), Some(false));
         assert_eq!(model_reads_images("mystery-1"), None);
         assert_eq!(model_reads_images("kimi-k2-vl"), None);
+        // NA24: a vision model inside a blind family is not withheld from.
+        assert_eq!(model_reads_images("glm-4.6v"), None);
+        assert_eq!(model_reads_images("kimi-k2.5"), Some(true));
+        assert_eq!(model_reads_images("kimi-k2-instruct"), Some(false));
         assert_eq!(model_reads_images("gpt-5.2-codex"), Some(true));
         assert_eq!(model_reads_images("glm-5"), Some(false));
         // Whole words only: a name that merely contains a family is unknown.
@@ -974,12 +1039,36 @@ project_dirs = []
         write_script(
             dir.path(),
             "fake",
-            "case \"$1\" in\n  auth) exit 1 ;;\nesac",
+            "case \"$1\" in\n  auth) echo '{\"loggedIn\": false}'; exit 1 ;;\nesac",
         );
         let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
         let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
         assert_eq!(found.version, None);
         assert_eq!(found.signin, SignIn::SignedOut);
+    }
+
+    /// A53: a bare non-zero exit, or one that is a usage error, is not proof of
+    /// a signed-out account.
+    #[test]
+    fn a_failing_probe_that_does_not_say_signed_out_is_unknown() {
+        for body in [
+            "exit 1",
+            "echo 'error: unrecognized subcommand' >&2; exit 2",
+            "exit 127",
+        ] {
+            let dir = match TempDir::new() {
+                Ok(dir) => dir,
+                Err(error) => panic!("tempdir failed: {error}"),
+            };
+            write_script(dir.path(), "fake", body);
+            let spec = spec("fake", r#"["--version"]"#, r#"["auth", "status"]"#);
+            let found = detect_with(&spec, &path_of(dir.path()), &[], None, patient());
+            assert!(
+                matches!(found.signin, SignIn::Unknown(_)),
+                "{body}: {:?}",
+                found.signin
+            );
+        }
     }
 
     #[test]
@@ -1262,6 +1351,32 @@ project_dirs = []
             matches!(out, Err(DetectError::Timeout { .. })),
             "expected a timeout, got {out:?}"
         );
+        let pid = script_child_pid(&pidfile);
+        assert_grandchild_dead(&pid);
+    }
+
+    /// NA29: a probe that exits cleanly while a background child holds its
+    /// pipe keeps what it printed, and the child is killed with the group.
+    #[test]
+    fn a_clean_exit_with_a_pipe_held_open_keeps_the_output_and_kills_the_holder() {
+        let dir = match TempDir::new() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let pidfile = dir.path().join("holder.pid");
+        write_script(
+            dir.path(),
+            "holder",
+            &format!(
+                "echo hello\nsleep 30 & echo $! > {}\nexit 0",
+                pidfile.display()
+            ),
+        );
+        let out = match run_with_timeout(&dir.path().join("holder"), &[], &[], PROBE_TIMEOUT) {
+            Ok(out) => out,
+            Err(error) => panic!("expected output, got {error}"),
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
         let pid = script_child_pid(&pidfile);
         assert_grandchild_dead(&pid);
     }

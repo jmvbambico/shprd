@@ -165,7 +165,7 @@ fn spawn_cmd(ctx: &Ctx, args: &SpawnArgs, home: Option<&Path>) -> Result<(), Cli
         agent: args.agent.clone(),
         effort: args.effort.clone(),
     };
-    let report = spawn::spawn_locked(&mux, &env, &request)?;
+    let report = spawn::spawn_locked(&mux, &env, &request, &_lock)?;
     print_report(ctx, &report);
     sync_dagr(ctx);
     Ok(())
@@ -386,7 +386,7 @@ pub(crate) fn start_for_tick(
     ctx: &Ctx,
     home: &Path,
     task: &str,
-    _held: &crate::cmd::run_lock::RunLock,
+    held: &crate::cmd::run_lock::StartLock,
 ) -> Result<String, String> {
     if record_only_for_tick() {
         return record_attempt_only(ctx, home, task);
@@ -402,7 +402,10 @@ pub(crate) fn start_for_tick(
         agent: None,
         effort: None,
     };
-    let report = spawn::spawn_locked(&mux, &env, &request).map_err(|err| err.to_string())?;
+    let report = match spawn::spawn_locked(&mux, &env, &request, held) {
+        Ok(report) => report,
+        Err(err) => return tick_outcome(err),
+    };
     let warnings = match report.warnings.is_empty() {
         true => String::new(),
         false => format!(" ({})", report.warnings.join("; ")),
@@ -414,6 +417,23 @@ pub(crate) fn start_for_tick(
         report.worktree.display(),
         report.tab
     ))
+}
+
+/// Maps a refused start to the tick's answer.
+///
+/// A start another start already holds is no failure: it answers as a line, so
+/// the pass plans the same step again and no "send-back failed" card is raised
+/// for it (NS30). Every other error stays one.
+pub(crate) fn tick_outcome(err: crate::ctx::CliError) -> Result<String, String> {
+    if let crate::ctx::CliError::Invalid(inner) = &err
+        && let Some(held) = inner.downcast_ref::<spawn::AlreadyStarting>()
+    {
+        return Ok(format!(
+            "{} is already being started; the next pass tries again",
+            held.task
+        ));
+    }
+    Err(err.to_string())
 }
 
 /// Environment variable that makes a tick's start record the attempt only.
@@ -462,7 +482,14 @@ fn record_attempt_only(ctx: &Ctx, home: &Path, task: &str) -> Result<String, Str
             .branch_exists(&previous.branch)
             .unwrap_or(false)
         {
-            let _ = shprd_git::archive::archive_to(&ctx.root, &previous.branch, &archive);
+            let archived =
+                shprd_git::archive::free_attempt_ref(&ctx.root, &previous.branch, &archive)
+                    .and_then(|free| {
+                        shprd_git::archive::archive_attempt(&ctx.root, &previous.branch, &free)
+                    });
+            if let Err(err) = archived {
+                return Err(format!("the previous attempt could not be archived: {err}"));
+            }
         }
         let _ = shprd_git::worktree::remove_worktree_only(&ctx.root, &layout, &path, true);
         let _ = shprd_git::worktree::delete_branch(&ctx.root, &layout, &previous.branch);
@@ -674,8 +701,8 @@ fn refuse_forbidden_commits(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError
     Ok(())
 }
 
-/// Refuses a completed hand-in whose worktree still holds a tracked change that
-/// was never committed.
+/// Refuses a completed hand-in whose worktree still holds a tracked change or a
+/// new (not ignored) file that was never committed.
 ///
 /// Uncommitted work exists nowhere else: it would be reviewed as an empty diff
 /// and settle as "nothing to merge", and the cleanup that follows would delete
@@ -695,18 +722,35 @@ fn refuse_uncommitted_hand_in(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliErr
         return Ok(());
     };
     let tree = Path::new(&attempt.worktree);
-    if tree.is_dir()
-        && let Ok(dirty) =
-            shprd_git::git::Git::new(tree).run(&["status", "--porcelain", "--untracked-files=no"])
-        && !dirty.trim().is_empty()
-    {
-        return Err(CliError::Invalid(anyhow!(
-            "task {} is not handed in: its worktree has uncommitted changes to tracked \
-             files. Commit them, then report again",
-            args.task
-        )));
+    if tree.is_dir() {
+        match has_unrecorded_work(tree) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(CliError::Invalid(anyhow!(
+                    "task {} is not handed in: its worktree has uncommitted changes or new \
+                     files that were never committed. Commit them, then report again",
+                    args.task
+                )));
+            }
+            // Git failing is not "nothing uncommitted": refuse, never fail open.
+            Err(err) => {
+                return Err(CliError::Invalid(anyhow!(
+                    "task {} is not handed in: git could not say whether its worktree has \
+                     uncommitted work ({err}). Fix that, then report again",
+                    args.task
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+/// True when the worktree holds a tracked change or a new file that git does
+/// not ignore (`.shprd/` and build output are ignored, so they never count).
+fn has_unrecorded_work(tree: &Path) -> Result<bool, shprd_git::git::GitError> {
+    shprd_git::git::Git::new(tree)
+        .run(&["status", "--porcelain", "--untracked-files=normal"])
+        .map(|dirty| !dirty.trim().is_empty())
 }
 
 /// The proofs a hand-in records, refused when one is outside the worktree.
@@ -765,6 +809,20 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
                  name the artifact with one of those extensions, and never hand in a credential"
             )));
         }
+        // The review packet copies only these; a proof it would drop is refused
+        // here, where the worker can still rename it (NS20).
+        let relative = resolve(&absolute)
+            .strip_prefix(resolve(&root))
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if !shprd_core::event::is_packet_proof(&relative) {
+            return Err(CliError::Invalid(anyhow!(
+                "refusing to record the proof {proof:?}: the review is given only an image \
+                 (png, jpg, gif, webp) or a note (md, txt) under `.shprd/proof/` in the \
+                 worktree, and would drop this one\n\
+                 save it there with one of those extensions (a log or a diff as a .txt) and pass that path"
+            )));
+        }
         if meta.len() > shprd_core::event::PROOF_MAX_BYTES {
             return Err(CliError::Invalid(anyhow!(
                 "refusing to record the proof {proof:?}: it weighs {} and a proof may weigh at \
@@ -782,17 +840,17 @@ fn proof_paths(ctx: &Ctx, args: &ReportArgs) -> Result<Vec<String>, CliError> {
 /// Whether git tracks `path` in the worktree at `root`. A directory that is not
 /// a git checkout tracks nothing; a git that cannot be run counts as tracked.
 fn is_tracked(root: &Path, path: &Path) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        // git itself could not run: fail closed rather than accept a tracked proof.
-        .unwrap_or(true)
+    shprd_core::spawn::output_timeout(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--error-unmatch", "--"])
+            .arg(path),
+        std::time::Duration::from_secs(30),
+    )
+    .map(|out| out.status.success())
+    // git itself could not run: fail closed rather than accept a tracked proof.
+    .unwrap_or(true)
 }
 
 /// The worktree the hand-in's proofs are read from.
@@ -979,7 +1037,48 @@ fn override_rule(ctx: &Ctx, args: &OverrideArgs) -> Result<(), CliError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{NoteSend, deliver_notes_with, overlap_warning, parse_check, scope_warnings};
+    use super::{
+        NoteSend, deliver_notes_with, has_unrecorded_work, overlap_warning, parse_check,
+        scope_warnings,
+    };
+
+    #[test]
+    fn an_untracked_new_file_counts_as_unrecorded_work_but_an_ignored_one_does_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), ".shprd/\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        assert!(!has_unrecorded_work(dir.path()).unwrap());
+        std::fs::create_dir_all(dir.path().join(".shprd/proof")).unwrap();
+        std::fs::write(dir.path().join(".shprd/proof/a.png"), "x").unwrap();
+        assert!(!has_unrecorded_work(dir.path()).unwrap(), "ignored proof");
+        std::fs::write(dir.path().join("new.rs"), "fn main() {}").unwrap();
+        assert!(has_unrecorded_work(dir.path()).unwrap(), "never-added file");
+        // git failing is an error, never "clean"
+        let bare = tempfile::tempdir().expect("temp dir");
+        assert!(
+            has_unrecorded_work(bare.path()).is_err(),
+            "a git failure is not clean"
+        );
+    }
 
     #[test]
     fn overlapping_paths_without_a_dependency_warn_once() {

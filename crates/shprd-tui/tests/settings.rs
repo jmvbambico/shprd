@@ -232,6 +232,10 @@ fn an_edit_round_trips_through_the_service() {
 
     // Remove it again: the key inherits, after a second press confirms.
     press(&mut state, &worker, KeyCode::Char('d'));
+    // A repeat inside 300 ms is not the second press.
+    press(&mut state, &worker, KeyCode::Char('d'));
+    assert!(state.notice.as_deref().is_some_and(|n| n.contains("again")));
+    std::thread::sleep(std::time::Duration::from_millis(350));
     press(&mut state, &worker, KeyCode::Char('d'));
     wait(&mut state, &worker, |s| {
         s.notice.as_deref() == Some("tasks.max_running: removed, it inherits again")

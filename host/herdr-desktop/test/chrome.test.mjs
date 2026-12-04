@@ -388,6 +388,13 @@ test("while a self-update is replacing the service the footer starts nothing", a
   assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "a stale mark is ignored");
 });
 
+test("ND24: a restart mark older than a minute no longer holds the footer's start back", async () => {
+  const view = await missedLook({ alive: false });
+  herdr.putFile(`${STATE}/restarting`, String(Math.floor(Date.now() / 1000) - 90));
+  herdr.setExec(async (command, args) => (command === "kill" ? { code: 1, stdout: "", stderr: "" } : shell()(command, args)));
+  await view.inspect(view.cx);
+  assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "a new service that never came up does not hold it for 150 s");
+});
 
 // -- the bottom bar's service chip -------------------------------------------
 
@@ -444,4 +451,60 @@ test("gitBranch reads HEAD in a folder, a parent, a worktree's .git file, and a 
   assert.equal(await gitBranch("/w", read), "shprd/x");
   assert.equal(await gitBranch("/d", read), "0123456");
   assert.equal(await gitBranch("/none", read), null);
+});
+
+test("the tab bar's paint sweeps no tab and puts back no panel: its own beat does (D19)", async () => {
+  const { default: Tabs } = await import("../mods/shprd-tabs/main.js");
+  herdr.reset();
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/repo/demo", tabs: [{ id: "t1", name: "zsh", active: true, panes: 1 }] }]);
+  const bar = new Tabs();
+  bar.cx = context().cx;
+  bar.state = null;
+  bar.settings = null;
+  bar.icons = {};
+  const calls = [];
+  bar.syncPanel = () => calls.push("syncPanel");
+  const before = herdr.HC_CALLS.length;
+  bar.render();
+  bar.render();
+  assert.deepEqual(calls, [], "render does not sync the panel");
+  assert.equal(herdr.HC_CALLS.length, before, "render runs no command");
+  bar.look();
+  assert.deepEqual(calls, ["syncPanel"], "the beat's look does");
+});
+
+test("the tab bar follows a switch of space: it draws the shown repository's board and keys its feed on it (ND19)", async () => {
+  const { default: Tabs } = await import("../mods/shprd-tabs/main.js");
+  const { feedBeat } = await import("../mods/lib/feed.js");
+  herdr.reset();
+  const space = (id, folder, active) => ({ id, active, folder, tabs: [{ id: `${id}t`, name: "zsh", active: true, panes: 1 }] });
+  herdr.setSpaces([space("a", "/repo/a", true), space("b", "/repo/b", false)]);
+  const bar = new Tabs();
+  const ctx = context();
+  bar.init({}, ctx.cx);
+  const boardA = { version: "a1", tasks: [{ id: "A1", status: "needs_you" }] };
+  const boardB = { version: "b1", tasks: [{ id: "B1", status: "working" }] };
+  bar.cache.set("/repo/a", boardA);
+  bar.cache.set("/repo/b", boardB);
+  bar.render();
+  assert.equal(bar.state, boardA, "A is shown");
+  herdr.setSpaces([space("a", "/repo/a", false), space("b", "/repo/b", true)]);
+  bar.refresh = () => {};
+  for (const timer of ctx.every) timer.fn(ctx.cx);
+  assert.equal(bar.state, boardB, "one beat after the switch the bar draws B, not A's board for up to 30 s");
+  const seen = [];
+  feedBeat(bar, ctx.cx, { get: () => ({ sid: "s", boards: { "/repo/b": { v: "b2" } } }), now: 1_000, sweep: false });
+  assert.equal(bar.feedSeen.split("|")[1], "/repo/b", "the feed token is read for B");
+  void seen;
+});
+
+test("ND24: a look hung past its deadline does not hold the footer for good", async () => {
+  const view = await missedLook({ alive: false });
+  view.looking = true;
+  view.lookAt = Date.now() - 60_000;
+  herdr.putFile(`${STATE}/restarting`, String(Math.floor(Date.now() / 1000) - 3600));
+  herdr.setExec(async (command, args) => (command === "kill" ? { code: 1, stdout: "", stderr: "" } : shell()(command, args)));
+  await view.inspect(view.cx);
+  assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "a new look ran");
+  assert.equal(view.looking, false);
 });

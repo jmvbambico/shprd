@@ -42,6 +42,16 @@ pub enum ModelError {
         /// The agent string as written.
         agent: String,
     },
+    /// The model looks like command-line flags or holds stray whitespace, so
+    /// the launch would pass the CLI a model that cannot exist (`opus --effort
+    /// high` is the model `opus --effort high`, not a model and an effort).
+    #[error(
+        "`{model}` is not a model name: it looks like flags or holds a space; set the effort and the mode in their own fields"
+    )]
+    LooksLikeFlags {
+        /// The model as written.
+        model: String,
+    },
     /// The harness needs the provider in the model name and none was given.
     #[error("`{program}` needs a provider: write `{hint}`")]
     NeedsProvider {
@@ -99,6 +109,29 @@ pub enum ModelError {
 
 /// The effort levels a roster accepts, lowest to highest.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Refuse a model that looks like command-line flags (a leading `-`, a ` -`
+/// inside) or holds whitespace in a program that is not provider-qualified.
+///
+/// A pi provider name may hold a space (`Command Code/...`); nothing else may.
+pub fn check_model_shape(model: &str, provider_qualified: bool) -> Result<(), ModelError> {
+    // A provider-qualified model (`Command Code/deepseek/x`) may hold spaces in
+    // its provider name only; the part after the first `/` never does.
+    let checked = if provider_qualified {
+        model.split_once('/').map_or(model, |(_, rest)| rest)
+    } else {
+        model
+    };
+    if model.trim_start().starts_with('-')
+        || model.contains(" -")
+        || checked.contains(char::is_whitespace)
+    {
+        return Err(ModelError::LooksLikeFlags {
+            model: model.to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// A harness plus the model it should run, parsed from an agent string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +192,10 @@ impl AgentRef {
                 });
             }
         }
+        // A flag-shaped model is refused where it is typed (NA5). A space is
+        // valid only in a provider-qualified program's provider name
+        // (pi's `Command Code/...`).
+        check_model_shape(model, spec.models.provider_qualified)?;
         Ok(AgentRef {
             program: program.to_owned(),
             model: Some(model.to_owned()),
@@ -254,6 +291,9 @@ pub struct CatalogModel {
     pub default_effort: Option<String>,
     /// Whether the model has a speed tier of its own, so a role may ask for fast.
     pub fast: bool,
+    /// Whether the catalog says the model reads images (pi's `images` column);
+    /// `None` when the catalog has no such column.
+    pub images: Option<bool>,
 }
 
 /// A program's models and effort levels, as its catalog describes them.
@@ -286,6 +326,14 @@ pub enum EffortFit {
 }
 
 impl Catalog {
+    /// Whether the model `id` reads images: the catalog's own column first, the
+    /// name table ([`crate::detect::model_reads_images`]) when it has none.
+    pub fn reads_images(&self, id: &str) -> Option<bool> {
+        self.model(id)
+            .and_then(|model| model.images)
+            .or_else(|| crate::detect::model_reads_images(id))
+    }
+
     /// The model called `id`, if the catalog names one.
     pub fn model(&self, id: &str) -> Option<&CatalogModel> {
         self.models.iter().find(|model| model.id == id)
@@ -370,6 +418,7 @@ impl Catalog {
                 },
                 default_effort: model.default_effort.clone(),
                 fast: model.fast,
+                images: None,
             })
             .collect();
         Catalog {
@@ -438,6 +487,7 @@ fn first_token_models(text: &str, levels: &[String]) -> Vec<CatalogModel> {
             efforts: levels.to_vec(),
             default_effort: None,
             fast: false,
+            images: None,
             id,
         })
         .collect()
@@ -511,6 +561,7 @@ fn pi_table_models(spec: &HarnessSpec, text: &str) -> Result<Vec<CatalogModel>, 
         let provider = PiColumns::slice(line, columns.provider, columns.model);
         let model = PiColumns::slice(line, columns.model, columns.context);
         let thinking = PiColumns::slice(line, columns.thinking, columns.images);
+        let images = PiColumns::slice(line, columns.images, line.len());
         if provider.is_empty() || model.is_empty() {
             continue;
         }
@@ -527,6 +578,11 @@ fn pi_table_models(spec: &HarnessSpec, text: &str) -> Result<Vec<CatalogModel>, 
             },
             default_effort: None,
             fast: false,
+            images: match images.to_ascii_lowercase().as_str() {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            },
             id,
         });
     }
@@ -591,6 +647,7 @@ fn codex_catalog_models(spec: &HarnessSpec, text: &str) -> Result<Vec<CatalogMod
                 },
                 default_effort: model.default_reasoning_level,
                 fast: !model.service_tiers.is_empty(),
+                images: None,
                 id: model.slug,
             }
         })
@@ -698,6 +755,15 @@ fn model_names(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn a_space_in_the_model_part_is_refused_for_every_program() {
+        assert!(check_model_shape("Command Code/deepseek/x y", true).is_err());
+        assert!(check_model_shape("Command Code/deepseek/x", true).is_ok());
+        assert!(check_model_shape("opus --effort high", false).is_err());
+        assert!(check_model_shape("opus high", false).is_err());
+        assert!(check_model_shape("pi/x y", true).is_err());
+    }
 
     use tempfile::TempDir;
 
@@ -892,6 +958,13 @@ levels = ["off", "low", "high"]"#,
             ["off", "low", "high"]
         );
         assert!(catalog.efforts_for("local/tiny").is_empty());
+        // NA24: the images column is the catalog's own word, read before any name.
+        assert_eq!(catalog.reads_images("local/tiny"), Some(false));
+        assert_eq!(
+            catalog.reads_images("anthropic/claude-opus-4-8"),
+            Some(true)
+        );
+        assert_eq!(catalog.reads_images("not/listed-1"), None);
     }
 
     #[test]
@@ -1045,6 +1118,30 @@ parser = "codex_catalog""#,
     /// A script interactive shell can run, standing in for a real agent CLI.
     fn write_script(dir: &Path, name: &str, body: &str) {
         crate::scripted::write_executable(&dir.join(name), &format!("#!/bin/sh\n{body}\n"));
+    }
+
+    #[test]
+    fn a_model_that_looks_like_flags_is_refused() {
+        // `claude/opus --effort high` launched four times in the audit log.
+        for bad in [
+            "claude/opus --effort high",
+            "claude/--effort",
+            "claude/ -x",
+            "claude/opus high",
+            "opencode/a b",
+            "pi/Command Code/x --y",
+        ] {
+            assert!(
+                matches!(
+                    AgentRef::parse(bad, &specs()),
+                    Err(ModelError::LooksLikeFlags { .. })
+                ),
+                "{bad}"
+            );
+        }
+        // A provider name with a space stays valid.
+        assert!(AgentRef::parse("pi/Command Code/deepseek/v4", &specs()).is_ok());
+        assert!(AgentRef::parse("claude/opus", &specs()).is_ok());
     }
 
     #[test]

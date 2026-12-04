@@ -126,12 +126,27 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
         Action::TaskReviewAgain { task } => review_again(ctx, &task),
         Action::NeedDismiss { seq } => commit(ctx, EventKind::NeedDismissed { need: seq }),
         Action::TaskOverride { task, reason } => {
+            // Name the attempt and the failed gate the override accepts (S42),
+            // so it cannot be read as covering a later attempt's failure.
+            let (attempt, gate) = ledger::load(ctx.repo)
+                .ok()
+                .and_then(|(state, _)| {
+                    let found = state.tasks.get(&task)?;
+                    let latest = found.latest_attempt()?;
+                    let gate = latest
+                        .gates
+                        .iter()
+                        .rfind(|gate| !gate.passed)
+                        .map(|gate| gate.gate.clone());
+                    Some((Some(latest.n), gate))
+                })
+                .unwrap_or((None, None));
             let kind = EventKind::Override {
                 task,
                 rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
                 reason,
-                attempt: None,
-                gate: None,
+                attempt,
+                gate,
             };
             commit(ctx, kind)
         }
@@ -479,19 +494,16 @@ fn head_of(repo: &Path, task: &Task) -> Result<String, ApiReject> {
             task.id
         ))
     })?;
+    // The branch's tip, as the planner, the board and the land step read it
+    // (`shprd_git::land::task_tip`): never the worktree's `HEAD`.
     let mut tried = Vec::new();
-    for place in [Some(Path::new(&attempt.worktree)), Some(repo)] {
-        let Some(dir) = place else { continue };
+    let worktree = Path::new(&attempt.worktree);
+    for dir in [worktree, repo] {
         if !dir.is_dir() {
             tried.push(format!("{} (missing)", dir.display()));
             continue;
         }
-        let head = if dir == repo {
-            Git::new(dir).rev_parse(&attempt.branch)
-        } else {
-            Git::new(dir).head_sha()
-        };
-        match head {
+        match shprd_git::land::tip_of_branch(dir, &attempt.branch) {
             Ok(head) if !head.trim().is_empty() => return Ok(head.trim().to_string()),
             Ok(_) => tried.push(format!("{} (no commit)", dir.display())),
             Err(err) => tried.push(format!("{} ({err})", dir.display())),
@@ -512,6 +524,55 @@ pub(crate) fn list_asks(repo: &Path, now_ms: u64) -> Result<AskListDto, ApiRejec
         asks: snapshot::open_asks(&state, now_ms),
     })
 }
+
+/// Whether answering `ask` with `answer` also records something only a person
+/// may decide: an override, a drop, a reopen, a readmit, a sync or a run close.
+///
+/// The answer route asks this before it accepts a bare token (NS1).
+pub(crate) fn answer_confirms(repo: &Path, task: &str, ask: &str, answer: &str) -> bool {
+    let Ok((state, _)) = ledger::load(repo) else {
+        // Unreadable: treat it as the stricter case.
+        return true;
+    };
+    let followup = state
+        .tasks
+        .get(task)
+        .and_then(|found| shprd_core::gate::rounds_spent_followup(found, ask, answer));
+    followup.is_some()
+        || shprd_core::gate::answer_releases_gate(ask, answer)
+        || !matches!(proposal_of(&state, task, ask, answer), Ok(None))
+}
+
+/// What a failed commit of a claimed answer leaves, and what the caller is told.
+///
+/// The log could not be read or written (a lock timeout, say): the claimed file
+/// may already have been read by a waiting hook, so it is kept and the service's
+/// reconcile records it (NS25). Deleting it would leave a hook acting on an
+/// answer the log never holds. A rule's refusal wrote nothing, so the file is
+/// removed and the card can be tried again.
+fn commit_failed(
+    queue: &shprd_core::ask::AskQueue,
+    task: &str,
+    ask: &str,
+    err: CommitError,
+) -> ApiReject {
+    if matches!(err, CommitError::Read(_) | CommitError::Log(_)) {
+        return with_prefix(
+            commit_error(err),
+            "your answer was saved but not yet recorded; if the card is still open after a moment, press your answer again: ",
+        );
+    }
+    if let Ok(path) = queue.answer_path(task, ask) {
+        let _ = std::fs::remove_file(path);
+    }
+    with_prefix(
+        commit_error(err),
+        "your answer was not recorded and the card is still open: ",
+    )
+}
+
+/// Serializes the claim-and-commit of every answer this service takes.
+static ANSWER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Answers one ask, exactly once, and records it in the log.
 ///
@@ -567,8 +628,14 @@ pub(crate) fn answer_ask(
     };
     let queue = shprd_core::ask::AskQueue::for_repo(ctx.repo);
     let now_ms = SystemClock.now_ms();
-    let answered: shprd_core::ask::Ask =
-        queue.answer(task, ask, answer, now_ms).map_err(ask_error)?;
+    // Claim and commit are one step per service: without the lock a second
+    // answer in other words could replace the claimed file between the first
+    // answer's claim and its commit, leaving the log with one answer and the
+    // hook with the other. The first answer wins in both.
+    let answer_guard = ANSWER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let answered = claim_answer(ctx.repo, &queue, task, ask, answer, now_ms)?;
     // The answer and what it confirms are one decision: the card's answer is
     // the person's confirmation, so what it chose (the override `take it as it
     // is` means, a drop, the verb a proposal names) is recorded as theirs in
@@ -611,17 +678,9 @@ pub(crate) fn answer_ask(
                 })?
             }
         }
-        Err(err) => {
-            // Nothing was written: free the ask for another attempt.
-            if let Ok(path) = queue.answer_path(task, ask) {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(with_prefix(
-                commit_error(err),
-                "your answer was not recorded and the card is still open: ",
-            ));
-        }
+        Err(err) => return Err(commit_failed(&queue, task, ask, err)),
     };
+    drop(answer_guard);
     for written in &events {
         ctx.hub.publish(written.seq);
     }
@@ -671,6 +730,45 @@ pub(crate) fn answer_ask(
     Ok(AskReply {
         ok: true,
         ask: asked,
+    })
+}
+
+/// Claims the ask's answer file for `answer`.
+///
+/// An answer file the log never recorded is what a reconcile left open for the
+/// person (NS12), or one a hook was handed by hand: it is no decision of the
+/// person's. Their own answer takes it over: the very same words reuse it, and
+/// different words replace it, so a leftover never pins a card to one answer
+/// (MS11). A file for an ask the log shows answered is never touched.
+fn claim_answer(
+    repo: &Path,
+    queue: &shprd_core::ask::AskQueue,
+    task: &str,
+    ask: &str,
+    answer: &str,
+    now_ms: u64,
+) -> Result<shprd_core::ask::Ask, ApiReject> {
+    let leftover = queue.answer_of(task, ask).ok().flatten();
+    if let Some(file) = leftover
+        && ask_open_in_log(repo, task, ask)
+    {
+        if file.text == answer {
+            return queue.read(task, ask).map_err(ask_error);
+        }
+        if let Ok(path) = queue.answer_path(task, ask) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    queue.answer(task, ask, answer, now_ms).map_err(ask_error)
+}
+
+/// Whether the log shows the ask raised and still unanswered.
+fn ask_open_in_log(repo: &Path, task: &str, ask: &str) -> bool {
+    ledger::load(repo).is_ok_and(|(state, _)| {
+        state
+            .asks
+            .get(&(task.to_string(), ask.to_string()))
+            .is_some_and(|record| record.answer.is_none())
     })
 }
 
@@ -830,7 +928,8 @@ pub(crate) fn answer_remark(
 ) -> Result<AskReply, ApiReject> {
     use shprd_core::review::{self, RemarkAnswer};
     let remark = request.remark();
-    let answer: RemarkAnswer = request.answer.into();
+    let answer: RemarkAnswer =
+        RemarkAnswer::try_from(request.answer).map_err(ApiReject::refused)?;
     let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
     if !state.tasks.contains_key(task) {
         return Err(ApiReject::unknown_task(task));
@@ -1045,31 +1144,47 @@ fn read_error(err: ReadError) -> ApiReject {
 /// log still shows open gets its event. Returns how many were recorded.
 pub(crate) fn reconcile_answers(repo: &std::path::Path) -> usize {
     let queue = shprd_core::ask::AskQueue::for_repo(repo);
-    let Ok(asks) = queue.all() else {
+    // One fold, and only the asks it shows open are looked at: an answered ask
+    // costs no file read (NS29).
+    let Ok((state, _)) = ledger::load(repo) else {
         return 0;
     };
+    let open: Vec<(String, String, u64)> = state
+        .asks
+        .values()
+        .filter(|record| record.answer.is_none())
+        .map(|record| (record.task.clone(), record.id.clone(), record.created_at_ms))
+        .collect();
     let mut recorded = 0;
-    for ask in asks {
-        let Ok(Some(answer)) = queue.answer_of(&ask.task, &ask.id) else {
+    for (task, id, created_at_ms) in open {
+        let Ok(Some(answer)) = queue.answer_of(&task, &id) else {
             continue;
         };
-        let Ok((state, _)) = ledger::load(repo) else {
-            return recorded;
-        };
-        let logged = state
-            .asks
-            .get(&(ask.task.clone(), ask.id.clone()))
-            .is_none_or(|record| record.answer.is_some());
-        if logged {
+        // An answer older than its ask is a file of an earlier run that reused
+        // the id, not the person's answer to this card (NS11).
+        if answer.at_ms < created_at_ms {
+            tracing::debug!(%task, ask = %id, "ignoring an answer file older than its ask");
+            continue;
+        }
+        // An answer that also records what only a person may decide (an
+        // override, a drop, a proposal's verb) is left open: the file may be
+        // one an agent wrote by hand, and logging it as the person's would
+        // forge their decision. The card's own route takes the same answer
+        // again, behind the person check, and records it with what it confirms
+        // (NS12).
+        if answer_confirms(repo, &task, &id, &answer.text) {
+            tracing::warn!(task = %task, ask = %id, "an answer file whose card confirms a decision is left open until the person answers it");
             continue;
         }
         let kind = EventKind::AskAnswered {
-            task: ask.task.clone(),
-            ask: ask.id.clone(),
+            task: task.clone(),
+            ask: id.clone(),
             answer: answer.text,
         };
-        if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Human, kind) {
-            tracing::info!(task = %ask.task, ask = %ask.id, seq = event.seq, "recorded an answer the log was missing");
+        // Recorded by the engine, never as the person: the file's writer is
+        // not known.
+        if let Ok(event) = ledger::commit(repo, &shprd_core::event::Actor::Engine, kind) {
+            tracing::info!(task = %task, ask = %id, seq = event.seq, "recorded an answer the log was missing");
             recorded += 1;
         }
     }
@@ -1085,6 +1200,47 @@ mod tests {
     use shprd_core::state::RunState;
 
     use super::*;
+
+    /// NS25: a commit that fails on the log keeps the claimed answer file; a rule's
+    /// refusal removes it.
+    #[test]
+    fn a_log_failure_keeps_the_claimed_answer_file_and_a_refusal_removes_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let queue = shprd_core::ask::AskQueue::for_repo(tmp.path());
+        queue
+            .raise(&shprd_core::ask::Ask::new(
+                "A1",
+                "T1",
+                AskKind::Question,
+                "which",
+                1,
+            ))
+            .unwrap();
+        queue.answer("T1", "A1", "yes", 2).unwrap();
+        let path = queue.answer_path("T1", "A1").unwrap();
+        let down = CommitError::Log(shprd_core::log::LogError::Io {
+            path: tmp.path().to_path_buf(),
+            source: std::io::Error::other("lock timeout"),
+        });
+        let told = commit_failed(&queue, "T1", "A1", down);
+        assert!(path.is_file(), "the file a hook may have read stays");
+        assert!(
+            told.body.message.contains("saved but not yet recorded"),
+            "{}",
+            told.body.message
+        );
+        let refused = CommitError::Refused(shprd_core::rules::RuleError::AskAlreadyAnswered {
+            task: "T1".to_string(),
+            ask: "A1".to_string(),
+        });
+        let told = commit_failed(&queue, "T1", "A1", refused);
+        assert!(!path.exists(), "nothing was written, so the ask is freed");
+        assert!(
+            told.body.message.contains("card is still open"),
+            "{}",
+            told.body.message
+        );
+    }
 
     #[test]
     fn an_answer_file_with_no_event_is_recorded_once() {
@@ -1130,15 +1286,194 @@ mod tests {
             ))
             .unwrap();
         // The answer file is there; the event is not (a kill between the two).
-        queue.answer("T1", "A1", "yes", 2).unwrap();
+        // NS11: a file from an earlier run that reused the id is not the answer.
+        queue.answer("T1", "A1", "old", 2).unwrap();
+        assert_eq!(reconcile_answers(repo), 0);
+        std::fs::remove_file(queue.answer_path("T1", "A1").unwrap()).unwrap();
+        queue
+            .answer("T1", "A1", "yes", SystemClock.now_ms() + 1)
+            .unwrap();
         assert_eq!(reconcile_answers(repo), 1);
         let (state, _) = ledger::load(repo).unwrap();
         let record = &state.asks[&("T1".to_string(), "A1".to_string())];
         assert_eq!(record.answer.as_ref().map(|a| a.text.as_str()), Some("yes"));
+        // NS12: a file of unknown origin is never logged as the person.
+        let log = shprd_core::log::EventLog::read_all(&repo.join(".shprd").join("events.jsonl"))
+            .unwrap()
+            .events;
+        let logged = log
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::AskAnswered { .. }))
+            .unwrap();
+        assert_eq!(logged.actor, Actor::Engine);
         assert_eq!(reconcile_answers(repo), 0);
         // What `answer_ask` asks when reconcile logged its claimed answer first.
         assert!(answer_is_logged(repo, "T1", "A1", "yes"));
         assert!(!answer_is_logged(repo, "T1", "A1", "no"));
+    }
+
+    /// NS12: an answer file whose card confirms a person-only decision is never
+    /// logged by reconcile; the card stays open for the person.
+    #[test]
+    fn reconcile_leaves_a_confirming_answer_file_open() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let text = "T1: run `drop`?\nreason: stuck";
+        let options = vec!["confirm drop".to_string(), "leave it".to_string()];
+        let start = [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "propose-drop-1".to_string(),
+                ask_kind: AskKind::Question,
+                text: text.to_string(),
+                options: options.clone(),
+                created_at_ms: shprd_core::log::Clock::now_ms(&SystemClock),
+                expires_at_ms: None,
+            },
+        ];
+        for kind in start {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(
+                &shprd_core::ask::Ask::new("propose-drop-1", "T1", AskKind::Question, text, 1)
+                    .with_options(options),
+            )
+            .unwrap();
+        // A hand-written answer that confirms the drop.
+        queue
+            .answer(
+                "T1",
+                "propose-drop-1",
+                "confirm drop",
+                SystemClock.now_ms() + 1,
+            )
+            .unwrap();
+        assert_eq!(reconcile_answers(repo), 0);
+        let (state, _) = ledger::load(repo).unwrap();
+        let record = &state.asks[&("T1".to_string(), "propose-drop-1".to_string())];
+        assert!(record.answer.is_none(), "the card stays open");
+    }
+
+    /// MS11: an answer file the log never recorded does not pin the card: the
+    /// person's different answer replaces it, and an answered ask is untouched.
+    #[test]
+    fn a_different_answer_replaces_an_unlogged_answer_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let options = vec!["confirm drop".to_string(), "leave it".to_string()];
+        for kind in [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                ask_kind: AskKind::Question,
+                text: "drop?".to_string(),
+                options: options.clone(),
+                created_at_ms: 1,
+                expires_at_ms: None,
+            },
+        ] {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(
+                &shprd_core::ask::Ask::new("A1", "T1", AskKind::Question, "drop?", 1)
+                    .with_options(options),
+            )
+            .unwrap();
+        queue.answer("T1", "A1", "leave it", 2).unwrap();
+        let took = claim_answer(repo, &queue, "T1", "A1", "confirm drop", 3).unwrap();
+        assert_eq!(took.answer.map(|a| a.text).as_deref(), Some("confirm drop"));
+        // The same words reuse the file.
+        let same = claim_answer(repo, &queue, "T1", "A1", "confirm drop", 4).unwrap();
+        assert_eq!(same.answer.map(|a| a.text).as_deref(), Some("confirm drop"));
+        // Once the log holds an answer, a different one is refused and the file stays.
+        ledger::commit(
+            repo,
+            &Actor::Engine,
+            EventKind::AskAnswered {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                answer: "confirm drop".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(claim_answer(repo, &queue, "T1", "A1", "leave it", 5).is_err());
+        let kept = queue.answer_of("T1", "A1").unwrap().unwrap();
+        assert_eq!(kept.text, "confirm drop");
+    }
+
+    /// MS1: `land anyway` on a stuck-checks card and `start anyway` on a
+    /// dropped-dependency card release a gate, so the bare token is not enough.
+    #[test]
+    fn answer_confirms_a_gate_releasing_answer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let kinds = vec![
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+        ];
+        for kind in kinds {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        assert!(answer_confirms(
+            repo,
+            "T1",
+            "checks-stuck-abc123-1",
+            "land anyway"
+        ));
+        assert!(answer_confirms(repo, "T1", "dep-dropped-A", "start anyway"));
+        assert!(!answer_confirms(
+            repo,
+            "T1",
+            "checks-stuck-abc123-1",
+            "keep waiting"
+        ));
     }
 
     /// A run with task `T1` and one proposal card on it.
@@ -1284,5 +1619,113 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Two different answers to one card sent together: the first stands in
+    /// both the log and the answer file the hook reads.
+    #[test]
+    fn two_concurrent_answers_leave_the_log_and_the_hook_agreeing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        for kind in [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                ask_kind: AskKind::Question,
+                text: "which?".to_string(),
+                options: Vec::new(),
+                created_at_ms: 1,
+                expires_at_ms: None,
+            },
+        ] {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(&shprd_core::ask::Ask::new(
+                "A1",
+                "T1",
+                AskKind::Question,
+                "which?",
+                1,
+            ))
+            .unwrap();
+        let hub = Hub::new();
+        let actor = Actor::Engine;
+        // Deterministic part: while another answer holds the claim-and-commit
+        // lock, a second one claims nothing, so it cannot replace a file whose
+        // commit is still pending.
+        {
+            let held = ANSWER_LOCK.lock().unwrap();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let ctx = Context {
+                        repo,
+                        actor: &actor,
+                        hub: &hub,
+                        after_write: None,
+                        engine: None,
+                        merge: None,
+                        id_prefix: String::new(),
+                    };
+                    answer_ask(&ctx, "T1", "A1", "waiting").map(|_| ())
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(
+                    queue.answer_of("T1", "A1").unwrap().is_none(),
+                    "an answer behind the lock has claimed nothing yet"
+                );
+                drop(held);
+                waiter.join().unwrap().unwrap();
+            });
+            assert_eq!(
+                queue.answer_of("T1", "A1").unwrap().unwrap().text,
+                "waiting"
+            );
+        }
+        {
+            std::thread::scope(|scope| {
+                for word in ["alpha", "beta", "gamma", "delta"] {
+                    let (hub, actor) = (&hub, &actor);
+                    scope.spawn(move || {
+                        let ctx = Context {
+                            repo,
+                            actor,
+                            hub,
+                            after_write: None,
+                            engine: None,
+                            merge: None,
+                            id_prefix: String::new(),
+                        };
+                        let _ = answer_ask(&ctx, "T1", "A1", word);
+                    });
+                }
+            });
+        }
+        let (state, _) = ledger::load(repo).unwrap();
+        let logged = state
+            .asks
+            .get(&("T1".to_string(), "A1".to_string()))
+            .and_then(|r| r.answer.as_ref())
+            .map(|a| a.text.clone())
+            .unwrap();
+        let hook = queue.answer_of("T1", "A1").unwrap().unwrap().text;
+        assert_eq!(logged, hook, "the log and the hook agree");
+        assert_eq!(logged, "waiting", "the first answer stands");
     }
 }

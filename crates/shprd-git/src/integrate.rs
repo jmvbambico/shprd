@@ -310,6 +310,20 @@ pub struct RunLock {
     _file: File,
 }
 
+impl Drop for RunLock {
+    /// Unlocks explicitly rather than only closing the file.
+    ///
+    /// `flock` belongs to the open file description, not the descriptor. A
+    /// thread in this process that forks to spawn a child (git, gh) between
+    /// this file's open and the child's `exec` hands the child a copy of the
+    /// descriptor, and closing ours would then leave the lock held until that
+    /// child execs, so a `try_` lock right after a drop could see it still
+    /// held. `unlock` releases the description itself, for every holder.
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl RunLock {
     /// A lock on a file this caller has already locked itself.
     ///
@@ -320,17 +334,6 @@ impl RunLock {
     pub fn from_locked(file: File) -> Self {
         Self { _file: file }
     }
-}
-
-/// The file the lock of `run` in `repo_name` sits on.
-///
-/// The repository name and the run id are in the name, so two repositories, or
-/// two runs of one repository, never wait on each other.
-#[must_use]
-pub fn lock_path(home: &Path, repo_name: &str, run: &str) -> PathBuf {
-    home.join(".shprd")
-        .join("locks")
-        .join(format!("{repo_name}-{run}-int.lock"))
 }
 
 /// The folder a repository's locks live in, keyed on the repository's real path.
@@ -352,13 +355,15 @@ pub fn locks_dir(layout: &crate::worktree::Layout) -> PathBuf {
     }
 }
 
-/// [`lock_path`] for a layout whose repository is known.
+/// The file the lock of `run` in `repo_name` sits on, in the repository's own
+/// folder of locks: the one path the CLI and the service both take.
 #[must_use]
 pub fn lock_path_for(layout: &crate::worktree::Layout, repo_name: &str, run: &str) -> PathBuf {
     locks_dir(layout).join(format!("{repo_name}-{run}-int.lock"))
 }
 
-/// [`land_lock_path`] for a layout whose repository is known.
+/// The file the land lock of `task` in `repo_name` sits on, per repository and
+/// task, not per run.
 #[must_use]
 pub fn land_lock_path_for(
     layout: &crate::worktree::Layout,
@@ -374,8 +379,12 @@ pub fn land_lock_path_for(
 ///
 /// Fails when the lock file cannot be opened or locked, or when the lock is
 /// still held after the wait ([`std::io::ErrorKind::TimedOut`]).
-pub fn lock_run(home: &Path, repo_name: &str, run: &str) -> std::io::Result<RunLock> {
-    let file = open_lock(lock_path(home, repo_name, run))?;
+pub fn lock_run_in(
+    layout: &crate::worktree::Layout,
+    repo_name: &str,
+    run: &str,
+) -> std::io::Result<RunLock> {
+    let file = open_lock(lock_path_for(layout, repo_name, run))?;
     lock_within(&file, LOCK_WAIT)?;
     Ok(RunLock { _file: file })
 }
@@ -391,8 +400,17 @@ pub fn lock_run(home: &Path, repo_name: &str, run: &str) -> std::io::Result<RunL
 ///
 /// Fails when the lock file cannot be opened, or for any locking error other
 /// than the lock being held.
-pub fn try_lock_run(home: &Path, repo_name: &str, run: &str) -> std::io::Result<Option<RunLock>> {
-    let file = open_lock(lock_path(home, repo_name, run))?;
+pub fn try_lock_run_in(
+    layout: &crate::worktree::Layout,
+    repo_name: &str,
+    run: &str,
+) -> std::io::Result<Option<RunLock>> {
+    try_lock_file(lock_path_for(layout, repo_name, run))
+}
+
+/// Opens `path` and takes its lock without waiting; `None` when it is held.
+fn try_lock_file(path: PathBuf) -> std::io::Result<Option<RunLock>> {
+    let file = open_lock(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(RunLock { _file: file })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -400,37 +418,16 @@ pub fn try_lock_run(home: &Path, repo_name: &str, run: &str) -> std::io::Result<
     }
 }
 
-/// The file the land lock of `task` in `repo_name` sits on.
-///
-/// Per repository and task, not per run: the service's own tick and a hand-run
-/// `shprd tick` or `shprd land` may be on different runs' state but one task's
-/// branch and one pull request.
-#[must_use]
-pub fn land_lock_path(home: &Path, repo_name: &str, task: &str) -> PathBuf {
-    home.join(".shprd")
-        .join("locks")
-        .join(format!("{repo_name}-{task}-land.lock"))
-}
-
 /// Takes the task's land lock, waiting up to [`LOCK_WAIT`] for it.
 ///
 /// Whoever holds it is the only one pushing the task's branch, opening or
-/// merging its pull request and recording the landing. A second lander waits,
-/// then re-reads the log and finds the task landed, so it neither opens a
-/// second pull request nor records a failure.
+/// merging its pull request and recording the landing. The lock's folder
+/// carries the repository key, so two repositories never wait on one another.
 ///
 /// # Errors
 ///
 /// Fails when the lock file cannot be opened or locked, or when it is still
 /// held after the wait ([`std::io::ErrorKind::TimedOut`]).
-pub fn lock_land(home: &Path, repo_name: &str, task: &str) -> std::io::Result<RunLock> {
-    let file = open_lock(land_lock_path(home, repo_name, task))?;
-    lock_within(&file, LOCK_WAIT)?;
-    Ok(RunLock { _file: file })
-}
-
-/// [`lock_land`] for a layout whose repository is known: the lock's folder
-/// carries the repository key, so two repositories never wait on one another.
 pub fn lock_land_in(
     layout: &crate::worktree::Layout,
     repo_name: &str,
@@ -439,6 +436,21 @@ pub fn lock_land_in(
     let file = open_lock(land_lock_path_for(layout, repo_name, task))?;
     lock_within(&file, LOCK_WAIT)?;
     Ok(RunLock { _file: file })
+}
+
+/// [`lock_land_in`] without the wait: `None` when another lander holds it. The
+/// service's pass thread uses this so one hung lander cannot freeze the pass.
+///
+/// # Errors
+///
+/// Fails when the lock file cannot be opened or for any locking error other
+/// than the lock being held.
+pub fn try_lock_land_in(
+    layout: &crate::worktree::Layout,
+    repo_name: &str,
+    task: &str,
+) -> std::io::Result<Option<RunLock>> {
+    try_lock_file(land_lock_path_for(layout, repo_name, task))
 }
 
 /// How long a verb waits for a lock another process holds before it gives up.
@@ -492,7 +504,7 @@ fn open_lock(path: PathBuf) -> std::io::Result<File> {
 /// when the path is not a worktree, is already detached, or has uncommitted
 /// work (a command may be mid-merge there). Returns true when it detached.
 ///
-/// The caller must hold the run's integration lock ([`try_lock_run`]) across
+/// The caller must hold the run's integration lock ([`try_lock_run_in`]) across
 /// this call: a clean worktree on the branch is also what a landing that has not
 /// merged yet looks like, and detaching `HEAD` under it would land the merge on
 /// a detached head while the branch never moves.
@@ -766,14 +778,15 @@ mod land_lock_tests {
     fn the_land_lock_is_held_by_one_lander_at_a_time_and_per_task() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let home = temp.path();
-        let first = lock_land(home, "repo", "T1").expect("the first lock");
+        let layout = crate::worktree::Layout::default_for_home(home);
+        let first = lock_land_in(&layout, "repo", "T1").expect("the first lock");
         // The same task's lock is taken; another task's is free.
-        let held = open_lock(land_lock_path(home, "repo", "T1")).expect("open");
+        let held = open_lock(land_lock_path_for(&layout, "repo", "T1")).expect("open");
         assert!(matches!(
             held.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
-        let other = open_lock(land_lock_path(home, "repo", "T2")).expect("open");
+        let other = open_lock(land_lock_path_for(&layout, "repo", "T2")).expect("open");
         assert!(other.try_lock().is_ok());
 
         // A second lander cannot take the lock while the first holds it, and
@@ -786,13 +799,13 @@ mod land_lock_tests {
         let (held_seen, seen) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let lander = scope.spawn(|| {
-                let probe = open_lock(land_lock_path(home, "repo", "T1")).expect("open");
+                let probe = open_lock(land_lock_path_for(&layout, "repo", "T1")).expect("open");
                 assert!(matches!(
                     probe.try_lock(),
                     Err(std::fs::TryLockError::WouldBlock)
                 ));
                 held_seen.send(()).expect("signal");
-                lock_land(home, "repo", "T1").expect("the second lock")
+                lock_land_in(&layout, "repo", "T1").expect("the second lock")
             });
             seen.recv().expect("the lander saw the lock held");
             drop(first);
@@ -809,5 +822,19 @@ mod land_lock_tests {
         // execs, so the release can lag a few milliseconds: poll, as a real
         // lander does, rather than assert on one instant.
         lock_within(&held, std::time::Duration::from_secs(10)).expect("the lock is free again");
+    }
+
+    /// A descriptor copy (what a forked child holds before it execs) must not
+    /// keep the lock after the guard drops: the release is immediate.
+    #[test]
+    fn dropping_the_lock_frees_it_even_while_a_descriptor_copy_lives() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let layout = crate::worktree::Layout::default_for_home(temp.path());
+        let held = lock_run_in(&layout, "repo", "r1").expect("the lock");
+        let copy = held._file.try_clone().expect("a descriptor copy");
+        drop(held);
+        let again = try_lock_run_in(&layout, "repo", "r1").expect("try lock");
+        assert!(again.is_some(), "a live descriptor copy kept the lock held");
+        drop(copy);
     }
 }

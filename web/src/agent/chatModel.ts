@@ -46,13 +46,15 @@ export interface Chat {
   /** Earlier pages were loaded by hand: the list is no longer trimmed from the front. */
   extended?: boolean;
   note: string | null;
+  /** A message that failed delivery after it was accepted; kept until the next send. */
+  delivery: string | null;
   /** The question the agent's terminal waits on, when it has one. */
   question: ChatQuestionDto | null;
 }
 
 /** An empty chat, before the first page arrives. */
 export function empty(space: string = COORDINATOR): Chat {
-  return { space, program: null, session: null, messages: [], cursor: "", more: false, older: null, note: null, question: null };
+  return { space, program: null, session: null, messages: [], cursor: "", more: false, older: null, note: null, delivery: null, question: null };
 }
 
 /**
@@ -79,6 +81,7 @@ export function fold(chat: Chat | null, answer: ChatDto): Chat {
     extended: restarted ? false : held.extended,
     older: held.session === null || restarted || held.cursor === "" ? answer.older : held.older,
     note: answer.note,
+    delivery: restarted ? (answer.failure ?? null) : (answer.failure ?? held.delivery),
     question: answer.question ?? null,
   };
 }

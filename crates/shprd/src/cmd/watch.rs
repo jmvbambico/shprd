@@ -72,6 +72,36 @@ const PERMISSION_PROMPT_MARKERS: [&str; 6] = [
     "waiting for your input",
 ];
 
+/// How many non-blank lines may follow the last prompt marker for a prompt to
+/// still be waiting.
+///
+/// A live dialog ends at or just under its last marker ("esc to cancel", the
+/// choices, a footer). An answered prompt has the agent's own output below it,
+/// which is far longer.
+const PROMPT_TAIL_LINES: usize = 8;
+
+/// Whether `screen` shows a permission prompt that is still waiting.
+///
+/// Only the lines below the last prompt-like marker count: a marker with a
+/// screenful of output under it is an answered prompt left in the scrollback,
+/// and a card must not stay open for it.
+fn screen_shows_prompt(screen: &str) -> bool {
+    let screen = screen.to_lowercase();
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(last) = lines.iter().rposition(|line| {
+        PERMISSION_PROMPT_MARKERS
+            .iter()
+            .any(|marker| line.contains(marker))
+    }) else {
+        return false;
+    };
+    lines[last + 1..]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        <= PROMPT_TAIL_LINES
+}
+
 /// Whether the pane of `task` is readable and shows no permission prompt.
 ///
 /// `false` whenever the answer is uncertain: no pane, a host that will not
@@ -92,10 +122,7 @@ fn prompt_is_gone(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
     let Ok(screen) = mux.read(&pane, PROMPT_SCREEN_LINES) else {
         return false;
     };
-    let screen = screen.to_lowercase();
-    !PERMISSION_PROMPT_MARKERS
-        .iter()
-        .any(|marker| screen.contains(marker))
+    !screen_shows_prompt(&screen)
 }
 
 /// Closes every open permission card whose prompt is gone.
@@ -104,10 +131,11 @@ fn prompt_is_gone(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
 /// behind by an agent that moved on leaves nobody to read the card's answer,
 /// yet its hook may sit blocked for the rest of the card's life. The prompt is
 /// gone when the hook that raised the card has exited, or when the worker's
-/// pane (after a short draw grace) no longer shows a permission prompt. The
-/// card is answered with its refusing choice and leaves For you. A card with no
-/// owner and no readable pane, or one already answered, is left alone.
-fn close_stale_asks(
+/// pane no longer shows one, for a card with no owner only (after a short draw
+/// grace). The card is closed with the reason "prompt gone", never a choice, and
+/// leaves For you. A card whose owner is alive, one with no owner and no readable
+/// pane, or one already answered, is left alone.
+pub(crate) fn close_stale_asks(
     mux: &dyn Host,
     env: &SpawnEnv<'_>,
     state: &RunState,
@@ -116,41 +144,37 @@ fn close_stale_asks(
 ) {
     let queue = shprd_core::ask::AskQueue::for_repo(&env.ctx.root);
     let engine = env.ctx.as_actor(Actor::Engine);
-    for ((task, ask), record) in &state.asks {
+    for ((task, ask), record) in state.asks.iter() {
         if record.answer.is_some() || record.expires_at_ms.is_some_and(|until| until <= now_ms) {
             continue;
         }
         if matches!(queue.answer_of(task, ask), Ok(Some(_))) {
             continue;
         }
-        let hook_gone = queue
-            .owner_of(task, ask)
-            .is_some_and(|pid| !process_alive(pid));
-        let pane_gone = record.kind == shprd_core::ask::AskKind::Permission
-            && now_ms.saturating_sub(record.created_at_ms) >= PROMPT_DRAW_GRACE_MS
-            && state
-                .tasks
-                .get(task)
-                .is_some_and(|task| prompt_is_gone(mux, env, task));
-        if !hook_gone && !pane_gone {
+        // A card with an owner closes only when that process has gone: a live
+        // hook may still read its answer, whatever the pane shows. The pane
+        // speaks only for a permission card nobody owns.
+        let gone = match queue.owner_of(task, ask) {
+            Some(pid) => !process_alive(pid),
+            None => {
+                record.kind == shprd_core::ask::AskKind::Permission
+                    && now_ms.saturating_sub(record.created_at_ms) >= PROMPT_DRAW_GRACE_MS
+                    && state
+                        .tasks
+                        .get(task)
+                        .is_some_and(|task| prompt_is_gone(mux, env, task))
+            }
+        };
+        if !gone {
             continue;
         }
-        // Only a refusal (or a free-text ask) is recorded for the person: a card
-        // with choices and no refusal among them is left to expire, because
-        // picking one of its choices would log a decision nobody made.
-        let answer = if record.options.is_empty() {
-            String::from("no longer waiting")
-        } else if let Some(refusal) = record.options.iter().find(|option| {
-            matches!(
-                option.trim().to_ascii_lowercase().as_str(),
-                "deny" | "reject" | "no"
-            )
-        }) {
-            refusal.clone()
-        } else {
+        // The card closes with its own reason, never a refusal or choice nobody
+        // made; nothing is committed when the queue write fails.
+        let answer = shprd_core::state::CLOSED_PROMPT_GONE.to_string();
+        if let Err(err) = queue.close(task, ask, &answer, now_ms) {
+            eprintln!("warning: could not close the card {ask} of {task}: {err}");
             continue;
-        };
-        let _ = queue.answer(task, ask, &answer, now_ms);
+        }
         match engine.commit(EventKind::AskAnswered {
             task: task.clone(),
             ask: ask.clone(),
@@ -318,13 +342,55 @@ fn no_canary(_: &str, _: &Path, _: u64) -> Option<shprd_agents::quota::QuotaStat
     None
 }
 
+/// How many due canaries in a row may find a program's quota probe unable to
+/// answer (no credentials, a bad response, no network) before the cooldown alone
+/// is taken as the word: each is one more backoff kept dry instead of a
+/// re-admission nobody checked (A29).
+const MAX_UNANSWERED: u32 = 2;
+
+/// What the cooldown-only re-admission says after the probe could not answer.
+const CANARY_UNANSWERED_REASON: &str = "cooldown elapsed, its quota probe could not answer";
+
+/// Per agent, the due canaries in a row whose probe could not answer.
+fn unanswered_counts() -> &'static std::sync::Mutex<BTreeMap<String, u32>> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
 /// What a canary's answer means for a dry program.
-fn canary_word(answer: Option<shprd_agents::quota::QuotaState>) -> CanaryWord {
+///
+/// A program with no probe (`pi`, `opencode`: neither has a usage endpoint to
+/// ask) is re-admitted by its cooldown, and the record says it was unprobed. A
+/// program whose probe exists but could not answer is held for up to
+/// [`MAX_UNANSWERED`] more backoffs first.
+fn canary_word(agent: &str, answer: Option<shprd_agents::quota::QuotaState>) -> CanaryWord {
+    use shprd_agents::quota::QuotaState;
+    let mut counts = match unanswered_counts().lock() {
+        Ok(counts) => counts,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     match answer {
-        Some(shprd_agents::quota::QuotaState::Ok) => CanaryWord::Recovered(CANARY_PROBED_REASON),
-        Some(shprd_agents::quota::QuotaState::Dry) => CanaryWord::Spent,
-        // No probe, or one that could not answer: the cooldown is the word.
-        _ => CanaryWord::Recovered(CANARY_REASON),
+        Some(QuotaState::Ok) => {
+            counts.remove(agent);
+            CanaryWord::Recovered(CANARY_PROBED_REASON)
+        }
+        Some(QuotaState::Dry) => {
+            counts.remove(agent);
+            CanaryWord::Spent
+        }
+        Some(QuotaState::Unknown) => {
+            let seen = counts.entry(agent.to_string()).or_insert(0);
+            *seen += 1;
+            if *seen <= MAX_UNANSWERED {
+                CanaryWord::Spent
+            } else {
+                counts.remove(agent);
+                CanaryWord::Recovered(CANARY_UNANSWERED_REASON)
+            }
+        }
+        // No probe at all: the cooldown is the word.
+        None => CanaryWord::Recovered(CANARY_REASON),
     }
 }
 
@@ -419,10 +485,14 @@ impl Watcher {
         env: &SpawnEnv<'_>,
         now_ms: u64,
     ) -> Result<Vec<String>, CliError> {
-        let (state, events) = env.ctx.load()?;
+        let (state, events) = env.ctx.load_owned()?;
         let mut lines = Vec::new();
-        self.tick_cooldowns(env, &state, now_ms, &mut lines)?;
-        self.tick_reviews(mux, env, &state, &mut lines)?;
+        // One part going wrong is a line, never the end of the pass: every task
+        // after it is still watched.
+        if let Err(err) = self.tick_cooldowns(env, &state, now_ms, &mut lines) {
+            lines.push(format!("warning: the cooldown check failed: {err}"));
+        }
+        self.tick_reviews(mux, env, &state, true, &mut lines);
         close_stale_asks(mux, env, &state, now_ms, &mut lines);
         for task in state.tasks.values() {
             // Only work in flight is watched: a task that reported has nothing
@@ -430,7 +500,10 @@ impl Watcher {
             if task.status != TaskStatus::Working {
                 continue;
             }
-            tick_task(self, mux, env, (&state, &events), task, now_ms, &mut lines)?;
+            if let Err(err) = tick_task(self, mux, env, (&state, &events), task, now_ms, &mut lines)
+            {
+                lines.push(format!("warning: could not watch {}: {err}", task.id));
+            }
         }
         let working = |task: &String, n: &u32, agent: &String| {
             state
@@ -443,8 +516,29 @@ impl Watcher {
             .retain(|key, _| working(&key.0, &key.1, &key.2));
         // Last, and from the state this pass left behind: a verdict it just
         // recorded is the freshest thing the orchestrator needs to hear.
-        self.notify(mux, env, now_ms, &mut lines)?;
+        if let Err(err) = self.notify(mux, env, now_ms, &mut lines) {
+            lines.push(format!("warning: the orchestrator notice failed: {err}"));
+        }
         Ok(lines)
+    }
+
+    /// The part of the watchdog the service's own pass runs: the cards whose
+    /// prompt is gone, and the reviewers that ended without a verdict.
+    ///
+    /// The service does not run [`Watcher::tick`] (its drive guard refuses a
+    /// second driver), so without this the stale-card closer, the reviewer
+    /// rewrite request and the "reviewer never started" card would never run in
+    /// a service-driven run. Verdicts are not decided here: the pass's own
+    /// review step records them. One failing task never stops the rest.
+    pub fn sweep(&mut self, mux: &dyn Host, env: &SpawnEnv<'_>, now_ms: u64) -> Vec<String> {
+        let mut lines = Vec::new();
+        let state = match env.ctx.load() {
+            Ok((state, _)) => state,
+            Err(err) => return vec![format!("warning: the sweep could not read the log: {err}")],
+        };
+        self.tick_reviews(mux, env, &state, false, &mut lines);
+        close_stale_asks(mux, env, &state, now_ms, &mut lines);
+        lines
     }
 
     /// Records the verdict of every review that has finished writing.
@@ -457,10 +551,11 @@ impl Watcher {
         mux: &dyn Host,
         env: &SpawnEnv<'_>,
         state: &RunState,
+        decide: bool,
         lines: &mut Vec<String>,
-    ) -> Result<(), CliError> {
+    ) {
         let Some(reviews) = reviews_dir(env) else {
-            return Ok(());
+            return;
         };
         // A verdict is the engine's to record, whoever started the watch: the
         // reviewer writes findings and nothing else, so the actor that folds
@@ -471,12 +566,24 @@ impl Watcher {
                 continue;
             };
             let path = review::findings_path(&reviews, &env.run, &task.id, attempt);
-            let Some(modified) = settled_mtime(&path) else {
+            let requested_at = task
+                .latest_attempt()
+                .and_then(|found| found.reviews.last())
+                .map_or(0, |request| request.at_ms);
+            let Some(modified) = shprd_core::review::settled_since(&path, requested_at) else {
                 // No findings file at all: the reviewer is still working, or it
-                // ended without writing any. A file that exists but is not
-                // settled is mid-write, and is never a crash.
-                if !path.exists() {
-                    self.watch_reviewer(mux, env, state, (&task.id, attempt), lines)?;
+                // ended without writing any. A file older than the request is
+                // another review's or a plant, so it is no verdict either. A
+                // file that exists but is not settled is mid-write, and is
+                // never a crash.
+                if (!path.exists() || settled_mtime(&path).is_some())
+                    && let Err(err) =
+                        self.watch_reviewer(mux, env, state, (&task.id, attempt), lines)
+                {
+                    lines.push(format!(
+                        "warning: could not watch {}'s reviewer: {err}",
+                        task.id
+                    ));
                 }
                 continue;
             };
@@ -519,12 +626,20 @@ impl Watcher {
                     }
                 }
                 self.rejected.insert(path, modified);
-                env.ctx.commit(EventKind::Escalated {
+                match env.ctx.commit(EventKind::Escalated {
                     task: Some(task.id.clone()),
                     body: format!("{marker}{err}"),
                     default_action: String::from(shprd_core::review::INVALID_FINDINGS_ACTION),
-                })?;
-                lines.push(format!("escalated {}: invalid findings.json", task.id));
+                }) {
+                    Ok(_) => lines.push(format!("escalated {}: invalid findings.json", task.id)),
+                    Err(err) => lines.push(format!(
+                        "warning: could not escalate {}'s findings.json: {err}",
+                        task.id
+                    )),
+                }
+                continue;
+            }
+            if !decide {
                 continue;
             }
             // One review that cannot be decided is that task's trouble: say so
@@ -549,7 +664,6 @@ impl Watcher {
             };
             lines.push(format!("\u{25c7} {} review {word}", task.id));
         }
-        Ok(())
     }
 
     /// Samples a reviewer that has not written findings yet, and raises a card
@@ -669,8 +783,10 @@ impl Watcher {
             // The program's quota probe is asked (A29). A program it cannot
             // answer for is re-admitted because the cooldown is over, and the
             // recorded reason says exactly that.
-            let reason = match canary_word((self.canary)(agent, &env.transcript_roots.home, now_ms))
-            {
+            let reason = match canary_word(
+                agent,
+                (self.canary)(agent, &env.transcript_roots.home, now_ms),
+            ) {
                 CanaryWord::Recovered(reason) => reason,
                 CanaryWord::Spent => {
                     watch.canary_result(false, now_ms, &policy);
@@ -726,7 +842,7 @@ impl Watcher {
         now_ms: u64,
         lines: &mut Vec<String>,
     ) -> Result<(), CliError> {
-        let (state, events) = env.ctx.load()?;
+        let (state, events) = env.ctx.load_owned()?;
         let merge = env.settings.resolve(None).tasks().merge;
         let wanted = notices(&events, state.notified_up_to_seq, merge);
         if wanted.is_empty() {
@@ -1278,8 +1394,10 @@ fn tick_task(
                     Health::Dry { retry_at_ms, .. } if now_ms >= *retry_at_ms
                 );
                 if due {
-                    let word =
-                        canary_word((watcher.canary)(&agent, &env.transcript_roots.home, now_ms));
+                    let word = canary_word(
+                        &agent,
+                        (watcher.canary)(&agent, &env.transcript_roots.home, now_ms),
+                    );
                     canary_reason = match word {
                         CanaryWord::Recovered(reason) => reason,
                         CanaryWord::Spent => CANARY_REASON,
@@ -2077,6 +2195,8 @@ project_dirs = []
             .push(shprd_agents::spec::BlockingPrompt {
                 name: "folder trust".to_string(),
                 pattern: "Is this a project you created or one you trust".to_string(),
+                also: Vec::new(),
+                lines: None,
                 answer: None,
             });
         spec
@@ -2286,7 +2406,10 @@ project_dirs = []
 
     /// The events the run log holds now.
     fn events(ctx: &Ctx) -> Vec<Event> {
-        ctx.load().unwrap_or_else(|err| panic!("{err}")).1.to_vec()
+        ctx.load_owned()
+            .unwrap_or_else(|err| panic!("{err}"))
+            .1
+            .to_vec()
     }
 
     /// True when `fresh` holds an event matching `wanted`.
@@ -2349,7 +2472,14 @@ project_dirs = []
             .write(true)
             .open(&path)
             .unwrap_or_else(|err| panic!("{err}"));
-        file.set_modified(SystemTime::now() - age)
+        // A settled file was written after the review was requested: a
+        // future mtime reads as settled and is never before the request.
+        let written = if age >= shprd_core::review::FINDINGS_SETTLE {
+            SystemTime::now() + Duration::from_secs(60)
+        } else {
+            SystemTime::now() - age
+        };
+        file.set_modified(written)
             .unwrap_or_else(|err| panic!("{err}"));
         path
     }
@@ -3691,6 +3821,35 @@ project_dirs = []
 
     /// A29: a due canary that finds the quota still spent keeps the program
     /// dry instead of re-admitting it because the cooldown ended.
+    /// A29: a probe that cannot answer holds the program for two more backoffs
+    /// before the cooldown alone re-admits it, and a program with no probe is
+    /// re-admitted as unprobed.
+    #[test]
+    fn a_probe_that_cannot_answer_is_not_a_quiet_readmission() {
+        use shprd_agents::quota::QuotaState;
+        let agent = "claude/a29-test-only";
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Unknown)),
+            CanaryWord::Spent
+        );
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Unknown)),
+            CanaryWord::Spent
+        );
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Unknown)),
+            CanaryWord::Recovered(CANARY_UNANSWERED_REASON)
+        );
+        assert_eq!(
+            canary_word("pi/a29-test-only", None),
+            CanaryWord::Recovered(CANARY_REASON)
+        );
+        assert_eq!(
+            canary_word(agent, Some(QuotaState::Ok)),
+            CanaryWord::Recovered(CANARY_PROBED_REASON)
+        );
+    }
+
     #[test]
     fn a_spent_canary_keeps_the_program_dry() {
         fn spent(_: &str, _: &Path, _: u64) -> Option<shprd_agents::quota::QuotaState> {
@@ -3842,9 +4001,7 @@ project_dirs = []
 
         let mut watcher = Watcher::new(Policy::default());
         let mut lines = Vec::new();
-        watcher
-            .tick_reviews(&FakeMux::default(), &env, &planned, &mut lines)
-            .unwrap_or_else(|err| panic!("losing the race is not a failure: {err}"));
+        watcher.tick_reviews(&FakeMux::default(), &env, &planned, true, &mut lines);
 
         let fresh = &events(&ctx)[before..];
         assert!(
@@ -4835,8 +4992,82 @@ project_dirs = []
                 .as_ref()
                 .map(|a| a.text.clone())
         };
-        assert_eq!(answer_of("gone").as_deref(), Some("Deny"));
+        assert_eq!(
+            answer_of("gone").as_deref(),
+            Some(shprd_core::state::CLOSED_PROMPT_GONE)
+        );
         assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
+    }
+
+    /// NS3: the service has no `shprd watch`, so its pass runs `sweep`; a card
+    /// whose hook is gone closes there, and one whose hook waits stays.
+    #[test]
+    fn the_sweep_closes_a_card_whose_hook_is_gone() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        let queue = AskQueue::for_repo(&ctx.root);
+        let raise = |id: &str, pid: u32| {
+            let ask = Ask::new(id, "T1", AskKind::Permission, "Run: cargo test", 1_000)
+                .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+                .expires_at(4_102_444_800_000);
+            queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+            queue
+                .set_owner("T1", id, pid)
+                .unwrap_or_else(|err| panic!("{err}"));
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: id.to_string(),
+                ask_kind: AskKind::Permission,
+                text: "Run: cargo test".to_string(),
+                options: vec!["Allow".to_string(), "Deny".to_string()],
+                created_at_ms: 1_000,
+                expires_at_ms: ask.expires_at_ms,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        };
+        let mut gone = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|err| panic!("{err}"));
+        let dead = gone.id();
+        gone.wait().unwrap_or_else(|err| panic!("{err}"));
+        raise("gone", dead);
+        raise("waiting", std::process::id());
+
+        let mut watcher = Watcher::new(Policy::default());
+        let lines = watcher.sweep(&mux, &env, 1_700_000_000_000);
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let answer_of = |id: &str| {
+            state.asks[&("T1".to_string(), id.to_string())]
+                .answer
+                .as_ref()
+                .map(|a| a.text.clone())
+        };
+        assert_eq!(
+            answer_of("gone").as_deref(),
+            Some(shprd_core::state::CLOSED_PROMPT_GONE),
+            "{lines:?}"
+        );
+        assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
+    }
+
+    /// NS24: only the lines under the last marker count, so an answered prompt
+    /// in the scrollback does not keep a card open, and a live dialog does.
+    #[test]
+    fn an_answered_prompt_in_the_scrollback_is_not_a_waiting_prompt() {
+        let live = "output\nDo you want to proceed?\n 1. Yes\n 2. No\nEsc to cancel";
+        assert!(screen_shows_prompt(live));
+        let mut answered = String::from("Do you want to proceed?\n 1. Yes\nEsc to cancel\n");
+        for n in 0..30 {
+            answered.push_str(&format!("agent output line {n}\n"));
+        }
+        assert!(
+            !screen_shows_prompt(&answered),
+            "output below the last marker means it was answered"
+        );
+        assert!(!screen_shows_prompt("just a shell\n$ "));
     }
 
     /// SHP-30: a prompt answered in the pane while its hook still waits closes
@@ -4856,9 +5087,7 @@ project_dirs = []
             .with_options(vec!["Allow".to_string(), "Deny".to_string()])
             .expires_at(4_102_444_800_000);
         queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
-        queue
-            .set_owner("T1", "live", std::process::id())
-            .unwrap_or_else(|err| panic!("{err}"));
+        // No owner recorded: only then does the pane speak for the card.
         ctx.commit(EventKind::AskRaised {
             task: "T1".to_string(),
             ask: "live".to_string(),
@@ -4890,7 +5119,104 @@ project_dirs = []
         watcher
             .tick(&mux, &env, 1_700_000_005_000)
             .unwrap_or_else(|err| panic!("{err}"));
-        assert_eq!(answered().as_deref(), Some("Deny"));
+        assert_eq!(
+            answered().as_deref(),
+            Some(shprd_core::state::CLOSED_PROMPT_GONE)
+        );
+    }
+
+    /// MS10: a card whose hook pid is alive is never closed, whatever the pane
+    /// shows: the hook may still read its answer.
+    #[test]
+    fn a_card_with_a_live_hook_is_not_closed_whatever_the_pane_shows() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
+        let queue = AskQueue::for_repo(&ctx.root);
+        let ask = Ask::new("owned", "T1", AskKind::Permission, "Run: cargo test", 1_000)
+            .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "owned", std::process::id())
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "owned".to_string(),
+            ask_kind: AskKind::Permission,
+            text: "Run: cargo test".to_string(),
+            options: vec!["Allow".to_string(), "Deny".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: ask.expires_at_ms,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        mux.set_screen(&pane, "ran cargo test\nall green");
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            state.asks[&("T1".to_string(), "owned".to_string())]
+                .answer
+                .is_none()
+        );
+        assert!(matches!(queue.answer_of("T1", "owned"), Ok(None)));
+    }
+
+    /// MA15: a failed queue write commits nothing: a card already answered in
+    /// the queue (by a person) is not also closed in the ledger.
+    #[test]
+    fn a_failed_queue_write_commits_no_closing() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        let queue = AskQueue::for_repo(&ctx.root);
+        let ask = Ask::new("w", "T1", AskKind::Permission, "Run: cargo test", 1_000)
+            .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        let mut gone = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|err| panic!("{err}"));
+        let dead = gone.id();
+        gone.wait().unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "w", dead)
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "w".to_string(),
+            ask_kind: AskKind::Permission,
+            text: "Run: cargo test".to_string(),
+            options: vec!["Allow".to_string(), "Deny".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: ask.expires_at_ms,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        // Make the queue write fail: an answer file already stands in the way
+        // that the pre-check cannot see (a directory in its place).
+        let path = queue
+            .answer_path("T1", "w")
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::create_dir_all(&path).unwrap_or_else(|err| panic!("{err}"));
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            state.asks[&("T1".to_string(), "w".to_string())]
+                .answer
+                .is_none(),
+            "nothing is committed when the queue write fails"
+        );
     }
 
     #[test]

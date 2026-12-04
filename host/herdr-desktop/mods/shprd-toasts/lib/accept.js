@@ -38,6 +38,9 @@ export const WORDS = {
   title: "Accept",
   // Accept or Override refused for want of the user key (no login password set yet).
   locked: "A login password must be set in Settings first to accept or override tasks here.",
+  // The password is set but this machine has no key for it (set with the CLI, or the key file is gone).
+  lockedKey: "Enter your login password once in Settings to accept or override tasks here.",
+  underway: "Already under way: another action on this task is still running.",
   openSettings: "Open Settings",
   question: (ref) => `Accept ${ref}?`,
   reading: "Reading the task…",
@@ -68,6 +71,16 @@ export const WORDS = {
   reasonLabel: "Why drop it",
   reasonPlaceholder: "Why (optional). Shown on the pull request.",
 };
+
+/**
+ * The line over Open Settings when the user key is missing: it names what is
+ * missing, from `GET /api/password` (`set`, `key`), so the words and the page
+ * Settings opens agree (ND7).
+ */
+export function lockedWords(read) {
+  const data = read?.data ?? read;
+  return data?.set === true && data?.key !== true ? WORDS.lockedKey : WORDS.locked;
+}
 
 /** The reason a drop is sent with: what was typed, trimmed, or the default when blank. */
 export function dropReason(text) {
@@ -334,8 +347,10 @@ export function verbs(task, policy, changes = null) {
   // gate): Accept stays on the card but disabled, with the reason, because an
   // approval recorded here is one landing then refuses.
   const blocked = accept && typeof task?.accept_blocked === "string" ? task.accept_blocked : null;
-  const note = blocked
-    ? `Can't accept yet: ${blocked}`
+  // The reason is told in every merge mode: a task landing refuses does not land by itself.
+  const reason = blocked ?? (reviewed && typeof task?.accept_blocked === "string" ? task.accept_blocked : null);
+  const note = reason
+    ? `Can't accept yet: ${reason}`
     : reviewed && !waits
       ? `tasks.merge is ${policy}: ${task?.id ?? "it"} lands without an approval`
       : null;

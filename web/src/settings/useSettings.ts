@@ -10,9 +10,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import type { PromptListDto, RosterDto, SettingsDto, SnapshotDto } from "../gen";
+import type { PromptListDto, RosterDto, SettingsDto, SettingsPutDto, SnapshotDto } from "../gen";
 import { outcomeOf, type SettingValue } from "./model";
-import { coordinatorRunning, needsCoordinatorRestart, priorInScope, restartNotice, type Write } from "./menu";
+import { coordinatorRunning, foldSwitch, needsCoordinatorRestart, priorInScope, restartNotice, type Write } from "./menu";
 
 /**
  * How often the open dialog re-reads the settings and the prompt list, so
@@ -63,6 +63,18 @@ export function reason(error: unknown): string {
   return error instanceof Error ? error.message : "something went wrong";
 }
 
+/** What a refused program switch adds to the service's words: it was one write, so nothing changed. */
+export function switchRefusal(key: string): string {
+  const role = /^roles\.([^.]+)\./.exec(key)?.[1] ?? "the role";
+  return `Nothing was changed: ${role} keeps its program.`;
+}
+
+/** What a write can carry: keys sent with it as one write, and the sentence to add after the service's words if it is refused. */
+export interface WriteExtra {
+  also?: Array<{ key: string; value: SettingValue }>;
+  after?: string;
+}
+
 /** What the dialog reads and does. */
 export interface SettingsState {
   /** The resolved settings, or null before the first answer. */
@@ -86,7 +98,7 @@ export interface SettingsState {
    *
    * Resolves once the write has been answered, whether stored or refused.
    */
-  write: (key: string, value: SettingValue, forRepo: boolean, undo?: boolean) => Promise<boolean>;
+  write: (key: string, value: SettingValue, forRepo: boolean, undo?: boolean, extra?: WriteExtra) => Promise<boolean>;
   /**
    * Writes several keys as one choice (program, model, level…), stopping at the
    * first the service refuses, so a role is never left half switched.
@@ -128,7 +140,13 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   const running = useRef(false);
   const tail = useRef<Promise<unknown>>(Promise.resolve());
   const pending = useRef(0);
+  // Counts the writes started: a read sent before one and answered after it is old.
+  const epoch = useRef(0);
+  // Whether the last write failed on the wire: its outcome is unknown, not refused.
+  const unknown = useRef(false);
   const alive = useRef(true);
+  // Writes a stale password refused: sent once after the login, dropped if the prompt is dismissed.
+  const held = useRef(new Map<string, { value: SettingValue; forRepo: boolean; extra?: WriteExtra }>());
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Whether the shell hands in its board (a coordinator's running is read from it).
   const shared = useRef(board !== undefined);
@@ -159,6 +177,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   // The three reads are independent on purpose: the roster asks each program
   // for its models and can take seconds, and the settings must not wait for it.
   const refresh = useCallback(async () => {
+    const sent = epoch.current;
     const reads = [
       client.settings().then((next) => {
         if (!alive.current) {
@@ -166,7 +185,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
         }
         // A read that raced a write and finished after it carries the old words;
         // while a write is queued the write's own answer is the newer one.
-        if (pending.current === 0) {
+        if (pending.current === 0 && epoch.current === sent) {
           setSettings(next);
         }
         setFailure(null);
@@ -224,8 +243,9 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   }, [refresh]);
 
   const write = useCallback(
-    (key: string, value: SettingValue, forRepo: boolean, undo = false): Promise<boolean> => {
+    (key: string, value: SettingValue, forRepo: boolean, undo = false, extra?: WriteExtra): Promise<boolean> => {
       pending.current += 1;
+      epoch.current += 1;
       const run = async (): Promise<boolean> => {
         if (alive.current) {
           setWriting(key);
@@ -236,14 +256,17 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
           setSaved(null);
         }
         try {
-          const body: { key: string; value?: Exclude<SettingValue, null>; for_repo?: boolean } = {
-            key,
-          };
+          const body: SettingsPutDto = { key };
           if (value !== null) {
             body.value = value;
           }
           if (forRepo) {
             body.for_repo = true;
+          }
+          if (extra?.also && extra.also.length > 0) {
+            body.also = extra.also.map((more) =>
+              more.value === null ? { key: more.key } : { key: more.key, value: more.value },
+            );
           }
           const reply = await client.putSetting(body);
           if (alive.current) {
@@ -255,9 +278,13 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
           }
           return true;
         } catch (error) {
+          unknown.current = error instanceof ApiError && error.code === "network";
+          if (!undo && error instanceof ApiError && error.code === "reauth") {
+            held.current.set(key, { value, forRepo, extra });
+          }
           if (alive.current) {
             if (!undo) {
-              setRefusal({ key, text: reason(error) });
+              setRefusal({ key, text: extra?.after ? `${reason(error)} ${extra.after}` : reason(error) });
             } else {
               // Putting a write back was refused too: say so, so the person knows the
               // role is still half switched and which key to look at.
@@ -270,6 +297,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
           return false;
         } finally {
           pending.current -= 1;
+          epoch.current += 1;
           if (alive.current && pending.current === 0) {
             setWriting(null);
           }
@@ -282,26 +310,71 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
     [client, say, setSettings],
   );
 
+  // The login that follows a refusal for a stale password sends what it refused.
+  useEffect(() => {
+    const offIn = client.onLoggedIn(() => {
+      const sends = [...held.current];
+      held.current.clear();
+      for (const [key, next] of sends) {
+        void write(key, next.value, next.forRepo, false, next.extra);
+      }
+    });
+    const offOut = client.onReauthDismissed(() => held.current.clear());
+    return () => {
+      offIn();
+      offOut();
+    };
+  }, [client, write]);
+
   const writeAll = useCallback(
     async (writes: Write[], forRepo: boolean): Promise<boolean> => {
-      const done: Array<{ key: string; prior: string | boolean | string[] | null }> = [];
+      type Prior = string | boolean | string[] | null;
+      const done: Array<{ key: string; prior: Prior; also: Array<{ key: string; prior: Prior }> }> = [];
       let current = settingsRef.current;
-      for (const next of writes) {
+      // A program switch is ONE write of the program and its values: the service judges
+      // them together, since each alone does not fit the other.
+      for (const next of foldSwitch(writes)) {
         const prior = priorInScope(current, next.key, forRepo);
-        if (!(await write(next.key, next.value as SettingValue, forRepo))) {
+        const also = (next.also ?? []).map((more) => ({ key: more.key, prior: priorInScope(current, more.key, forRepo) }));
+        const agent = [next, ...(next.also ?? [])].find((entry) => entry.key.endsWith(".agent"));
+        const extra: WriteExtra | undefined =
+          next.also && next.also.length > 0
+            ? {
+                also: next.also.map((more) => ({ key: more.key, value: more.value as SettingValue })),
+                after: switchRefusal(agent?.key ?? next.key),
+              }
+            : undefined;
+        if (!(await write(next.key, next.value as SettingValue, forRepo, false, extra))) {
           // A later write of the choice was refused: put back what it already wrote,
-          // newest first, so the role is not left half switched.
+          // newest first, so the role is not left half switched. A write that never
+          // got an answer may have landed: re-read instead of guessing it back.
+          if (unknown.current) {
+            void refresh();
+            return false;
+          }
           for (const undo of done.reverse()) {
-            await write(undo.key, undo.prior as SettingValue, forRepo, true);
+            // Putting a switch back is one write too, the program first.
+            const group = [{ key: undo.key, prior: undo.prior }, ...undo.also];
+            group.sort((a, b) => Number(b.key.endsWith(".agent")) - Number(a.key.endsWith(".agent")));
+            const [head, ...tail] = group;
+            await write(
+              head!.key,
+              head!.prior as SettingValue,
+              forRepo,
+              true,
+              tail.length > 0
+                ? { also: tail.map((more) => ({ key: more.key, value: more.prior as SettingValue })) }
+                : undefined,
+            );
           }
           return false;
         }
-        done.push({ key: next.key, prior });
+        done.push({ key: next.key, prior, also });
         current = settingsRef.current;
       }
       return true;
     },
-    [write],
+    [write, refresh],
   );
 
   const reloadRoster = useCallback(async () => {

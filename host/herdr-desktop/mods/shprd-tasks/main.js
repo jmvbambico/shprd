@@ -26,7 +26,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
-import { RepoCache, activeFolder, attach, ensureClient, normalizeFolder, downNotice, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
 import {
   counts,
@@ -48,7 +48,7 @@ import {
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { needsUserKey } from "./lib/userkey.js";
-import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
+import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openCoordinatorChat, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
 import { followFeed } from "./lib/feed.js";
@@ -333,6 +333,10 @@ export default class Tasks extends View {
   open(task, view = "chat") {
     // The integration pull request is no task: it opens the pull request on the
     // forge, and with no URL known opens nothing (never an empty thread).
+    if (task?.synthetic === "run_wide") {
+      openCoordinatorChat(String(task.id ?? "").replace(/^NEED:/, "") || null);
+      return;
+    }
     if (task?.synthetic) {
       const url = integrationUrl(task);
       if (url !== null) this.cx.open_url(url);
@@ -770,11 +774,11 @@ export default class Tasks extends View {
       .py(6)
       .gap(2)
       .children([
-        ...(this.holding ? [note(t, this.holding)] : []),
+        ...(heldLine(this) ? [note(t, heldLine(this))] : []),
         ...(this.actionError ?? errorLine(this.state) ? [this.wrong(t, this.actionError ?? errorLine(this.state))] : []),
         ...(this.adding ? [this.form(t, colors)] : []),
         ...(this.clearing !== null ? [this.clearForm(t, colors)] : []),
-        ...(this.failure !== null
+        ...(this.failure !== null && !this.state
           ? [note(t, this.failure), note(t, "This fills in when the service answers.")]
           : pane !== "list"
             ? pane === "loading"
@@ -814,7 +818,7 @@ export default class Tasks extends View {
     const pane = this.pane();
     const rows = this.state ? graphRows(this.state, this.picked(), spaces()) : [];
     const body =
-      this.failure !== null
+      this.failure !== null && !this.state
         ? [note(t, this.failure)]
         : pane === "loading"
           ? [note(t, "Loading tasks…")]

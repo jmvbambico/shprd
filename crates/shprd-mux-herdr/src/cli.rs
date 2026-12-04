@@ -70,52 +70,19 @@ fn output_retrying_busy(
     command: &mut Command,
     timeout: Duration,
 ) -> io::Result<std::process::Output> {
-    use std::io::Read as _;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     let mut child = retry_busy(|| command.spawn())?;
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        let (send, receive) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buffer);
-            }
-            let _ = send.send(buffer);
-        });
-        receive
-    };
-    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<_>));
-    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<_>));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("timed out after {}s", timeout.as_secs()),
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let grace = Duration::from_millis(500);
-    Ok(std::process::Output {
-        status,
-        stdout: out.recv_timeout(grace).unwrap_or_default(),
-        stderr: err.recv_timeout(grace).unwrap_or_default(),
-    })
+    // Strict: a call whose pipes are still open at the deadline is a timeout,
+    // never a success with empty output.
+    shprd_core::spawn::collect(&mut child, Instant::now() + timeout, true)
 }
 
 /// How long one herdr call may run before it is killed.
@@ -170,10 +137,33 @@ impl Failure {
     /// True when this is what `pane wait-output` leaves when its timeout ran
     /// out with no match: a bare non-zero exit, or a code naming a timeout,
     /// and not a herdr that failed to run or answered with another error.
+    ///
+    /// The real answer of a `wait-output` that ran out is not recorded in any
+    /// fixture, so a code that is neither a timeout nor one of the failures
+    /// known to be a hard error (the binary would not start, the pane or
+    /// herdr refused or does not know it) is read as the wait running out: the
+    /// slices are short and the caller's own deadline ends the wait.
     pub(crate) fn is_wait_timeout(&self) -> bool {
         match self.code.as_deref() {
             None => true,
-            Some(code) => code.contains("timeout") || code.contains("timed_out"),
+            Some(code) => {
+                if code.contains("timeout") || code.contains("timed_out") {
+                    return true;
+                }
+                let hard = code == "could_not_start"
+                    || code.ends_with("not_found")
+                    || [
+                        "forbidden",
+                        "invalid",
+                        "unknown",
+                        "usage",
+                        "denied",
+                        "unsupported",
+                    ]
+                    .iter()
+                    .any(|word| code.contains(word));
+                !hard
+            }
         }
     }
 
@@ -351,7 +341,14 @@ impl HerdrMux {
     }
 
     /// Run `herdr` with `args` and capture both streams.
+    ///
+    /// The hot read verbs go over the kept socket connection first (A21); the
+    /// CLI runs for everything else and whenever the socket will not carry a
+    /// call.
     pub(crate) fn answer(&self, args: &[&str]) -> std::result::Result<Answer, Failure> {
+        if let Some(answer) = self.socket_answer(args) {
+            return Ok(answer);
+        }
         let mut command = self.command(args);
         let deadline = if args.contains(&"wait-output") {
             WAIT_TIMEOUT
@@ -488,6 +485,10 @@ impl HerdrMux {
 impl Failure {
     /// Turn this failure into the trait error, naming what shprd was doing.
     pub(crate) fn into_mux_error(self, context: &str) -> MuxError {
+        // A call that ran past its deadline may still have been carried out.
+        if self.code.as_deref() == Some("call_timed_out") {
+            return MuxError::timeout(context.to_string(), self.detail());
+        }
         MuxError::command(context.to_string(), self.detail())
     }
 
@@ -510,6 +511,48 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// NA12: a zero exit whose pipe a descendant keeps open is a timeout, not
+    /// an empty success.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_that_never_closes_is_a_timeout_not_empty_output() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo screen; (sleep 5 &) ; exit 0"]);
+        let error = output_retrying_busy(&mut command, Duration::from_millis(700))
+            .expect_err("an unclosed pipe must not read as a finished call");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    }
+
+    /// A call that finishes normally still returns its output.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_call_returns_its_output() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo screen"]);
+        let output = output_retrying_busy(&mut command, Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "screen\n");
+    }
+
+    #[test]
+    fn an_unknown_wait_failure_code_reads_as_the_wait_running_out() {
+        // NA22: the real shape of an exhausted `wait-output` is not recorded.
+        assert!(Failure::coded("wait_expired", "no match").is_wait_timeout());
+        assert!(Failure::coded("pane_wait_timeout", "x").is_wait_timeout());
+        assert!(Failure::new("exit 1").is_wait_timeout());
+        assert!(!Failure::coded("could_not_start", "x").is_wait_timeout());
+        assert!(!Failure::coded("pane_not_found", "x").is_wait_timeout());
+        assert!(!Failure::coded("forbidden", "x").is_wait_timeout());
+    }
+
+    #[test]
+    fn a_call_past_its_deadline_is_a_typed_timeout() {
+        let error =
+            Failure::coded("call_timed_out", "herdr did not answer").into_mux_error("spawn");
+        assert!(error.may_have_taken_effect(), "{error:?}");
+        let error = Failure::coded("could_not_start", "x").into_mux_error("spawn");
+        assert!(!error.may_have_taken_effect());
+    }
 
     #[test]
     fn a_screen_that_prints_an_error_object_is_still_a_screen() {

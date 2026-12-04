@@ -20,6 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import * as herdr from "herdr";
+import { record, walk } from "gpui-kit";
 
 import { Client, ServiceError, pendingDeadlines, reason } from "../mods/lib/client.js";
 import {
@@ -55,6 +56,10 @@ import {
   modelChoices,
   outcomeOf,
   pageOf,
+  LOOK_NOTE,
+  lookRows,
+  setLayoutOption,
+  withLayoutOption,
   programChoices,
   programOf,
   promptLine,
@@ -445,15 +450,15 @@ test("the layout no longer carries a settings block for the panel to show", () =
   assert.ok(panel.children.some((child) => child.id === panel.active), panel.active);
 });
 
-test("the pages are the four shprd has, in the window's order, each with an icon", () => {
+test("the pages are the five shprd has, in the window's order, each with an icon", () => {
   assert.deepEqual(
     PAGES.map((page) => page.title),
-    ["Agents", "Tasks", "Prompts", "Remote"],
+    ["Agents", "Tasks", "Prompts", "Remote", "Look"],
   );
   assert.equal(TITLE, "Settings");
   assert.deepEqual(
     PAGES.map((page) => page.icon),
-    ["bot", "list-checks", "file-text", "globe"],
+    ["bot", "list-checks", "file-text", "globe", "monitor"],
   );
   for (const page of PAGES) {
     assert.ok(!page.soon, `${page.id} is a page, not a place held`);
@@ -1176,6 +1181,10 @@ function remoteClient(answers) {
       if (answer instanceof Error) throw answer;
       return answer ?? null;
     },
+    // The real client's `startTunnel` is this call plus the user key header.
+    startTunnel(provider) {
+      return this.call("POST", "/api/tunnels/start", { body: { provider } });
+    },
   };
 }
 
@@ -1241,6 +1250,23 @@ test("every page, Remote included, draws without throwing", async () => {
     view.revealed = true;
     assert.ok(view.pageBody(t, colors).length > 0, `${page} with the link showing`);
   }
+});
+
+test("ND16: the password boxes are masked, and an unreadable file or a binding that cannot mask draws none", async () => {
+  const { view } = await settled({ page: "remote" });
+  assert.equal(view.canMask, true);
+  for (const name of ["unlock", "current", "next", "again"]) assert.equal(view.pwBox(name).masked, true, name);
+  const t = herdr.theme();
+  const colors = tone(t);
+  view.passwordRead = { data: { set: false, key: false, unreadable: true, path: "/x/web-auth.json" } };
+  assert.ok(view.passwordSection(t, colors), "an unreadable file still draws");
+  view.canMask = false;
+  view.client = {};
+  view.remoteBusy = null;
+  view.passwordRead = { data: { set: true, key: true } };
+  assert.ok(view.passwordSection(t, colors), "no masking draws the note");
+  await view.passwordCall("set");
+  assert.match(view.refusal.text, /cannot hide/);
 });
 
 // -- SHP-106: settings writes ---------------------------------------------------
@@ -1376,7 +1402,22 @@ test("D30: removing a role clears every key a layer holds for it, then the order
   assert.deepEqual(removeRoleWrites(doc, "docs"), [
     { key: "roles.docs.agent", value: null, for_repo: false },
     { key: "roles.docs.title", value: null, for_repo: true },
-    { key: "roles.order", value: ["worker"] },
+    { key: "roles.order", value: ["worker"], for_repo: false },
+  ]);
+});
+
+test("D30: a key set in both layers is cleared in both, and so is the order", () => {
+  const doc = {
+    values: [
+      { key: "roles.order", value: ["worker", "docs"], source: "repo_entry", yours: ["worker", "docs", "x"] },
+      { key: "roles.docs.agent", value: "claude", source: "repo_entry", yours: "pi" },
+    ],
+  };
+  assert.deepEqual(removeRoleWrites(doc, "docs"), [
+    { key: "roles.docs.agent", value: null, for_repo: true },
+    { key: "roles.docs.agent", value: null, for_repo: false },
+    { key: "roles.order", value: ["worker"], for_repo: true },
+    { key: "roles.order", value: ["worker", "x"], for_repo: false },
   ]);
 });
 
@@ -1416,4 +1457,252 @@ test("the window keeps a narrow pane usable: the page list shrinks, rows wrap by
   assert.ok(num("TEXT_MIN_W") >= 120, "a row's words keep a floor, so the control wraps under them instead");
   assert.ok(src.includes(".min_w(PAGE_MIN_W)") && src.includes(".min_w(NAV_MIN_W)"));
   assert.equal((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 2, true, "role rows and the generic row wrap");
+});
+
+// -- SHP-148: ND14 ND15 ND18 ----------------------------------------------------------
+
+test("ND14: a read dropped for a write waits for the write instead of looping", async () => {
+  const { view } = await settled();
+  let reads = 0;
+  view.refresh = async () => {
+    reads += 1;
+  };
+  view.writing = "tasks.max_running";
+  const cx = { sleep: (ms) => new Promise((resolve) => setTimeout(resolve, 1)) };
+  view.readAfterWrite(cx);
+  view.readAfterWrite(cx);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reads, 0, "no read while the write is out");
+  view.writing = null;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reads, 1, "one read once it ended");
+});
+
+test("ND15: a verb with no service says so, and a page already read stays under a Reconnecting line", async () => {
+  const { view } = await settled();
+  view.client = null;
+  view.failure = null;
+  await view.tunnelCall("start");
+  assert.notEqual(view.failure, null, "the press is answered with a word");
+  view.settings = SETTINGS;
+  view.failure = "No answer";
+  record(true);
+  const nodes = walk(view.render());
+  record(false);
+  assert.ok(nodes.some((node) => node.kids.some((kid) => typeof kid === "string" && /Reconnecting/.test(kid))), "the line is drawn");
+  assert.ok(nodes.length > 60, "the page is still drawn");
+});
+
+test("ND15: a read that finds no service keeps the page already read", async () => {
+  const { view, cx } = await settled();
+  view.client = null;
+  view.settings = SETTINGS;
+  await view.readOnce(cx);
+  assert.equal(view.settings, SETTINGS, "the page already read is not thrown away");
+  assert.notEqual(view.failure, null, "the line says why");
+});
+
+test("ND18: a renamed role with trailing spaces is not unsaved once its cleaned name is stored", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  const key = "roles.worker.title";
+  view.boxes.set(key, { state: { value: () => "Builder  " }, saved: "Builder", gen: 0 });
+  assert.equal(view.unsaved(), false);
+  view.boxes.get(key).state.value = () => "Other";
+  assert.equal(view.unsaved(), true);
+});
+
+test("ND18: words refused in This repo are sent again after a switch to Everywhere", async () => {
+  const { view } = await settled();
+  view.settings = SETTINGS;
+  const key = "tasks.branch_prefix";
+  const box = { state: { value: () => "x" }, saved: "y", gen: 0, refused: "repo:x" };
+  view.boxes.set(key, box);
+  view.client = client();
+  view.scope = "you";
+  await view.writeBox(key);
+  assert.ok(view.client.calls.length > 0 || view.queue.length > 0, "the words were sent");
+});
+
+// -- SHP-148: ND7 ND17 ---------------------------------------------------------------
+
+test("ND7: opening Settings while it is up moves the open window to the asked page, once", async () => {
+  const { openSettings, settingsWindowOpened, settingsWindowClosed, SETTINGS_GOTO } = await import("../mods/lib/panel.js");
+  const { view } = await settled();
+  settingsWindowOpened("win-1", "agents");
+  const id = openSettings({ page: "remote", focus: "password" });
+  assert.equal(id, "win-1", "the open window is returned, no second one opened");
+  assert.equal(herdr.shared(SETTINGS_GOTO)?.page, "remote");
+  view.openedAt = 0;
+  view.takeGoto();
+  assert.equal(view.page, "remote");
+  assert.equal(view.focusPassword, true);
+  view.page = "agents";
+  view.takeGoto();
+  assert.equal(view.page, "agents", "the same stamp is not honoured twice");
+  settingsWindowClosed("win-1");
+});
+
+test("ND7: the locked line says what is missing, from GET /api/password", async () => {
+  const { lockedWords, WORDS } = await import("../mods/lib/accept.js");
+  assert.equal(lockedWords({ data: { set: true, key: false } }), WORDS.lockedKey);
+  assert.equal(lockedWords({ set: false, key: false }), WORDS.locked);
+  assert.equal(lockedWords(null), WORDS.locked);
+});
+
+test("ND7: a press asked on open is taken after the first read, pressing nothing when the task is absent", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-accept/main.js", import.meta.url)), "utf8");
+  const at = src.indexOf("if (this.pressOnOpen && !this.headCopy)");
+  assert.ok(at > 0);
+  const block = src.slice(at, at + 260);
+  assert.ok(block.indexOf("this.pressOnOpen = null") < block.indexOf("if (this.selected())"), "consumed before it presses");
+  assert.ok(block.includes("if (this.selected()) void this.verb(action)"), "presses only when the task is on the board");
+});
+
+test("ND17: a narrow pane keeps role rows, the restart line, the prompt row and the failure page usable", () => {
+  const src = readFileSync(fileURLToPath(new URL("../mods/shprd-settings/main.js", import.meta.url)), "utf8");
+  const failure = src.indexOf("Reconnecting");
+  assert.ok(failure > 0);
+  const restart = src.slice(src.indexOf("restartLine("), src.indexOf("restartLine(") + 1800);
+  assert.ok(restart.includes(".flex_wrap()"), "the restart line wraps");
+  assert.ok(/prompt\.path/.test(src) && /truncate\(\)[^\n]*prompt\.path/.test(src), "the prompt path truncates");
+  assert.ok((src.match(/\.min_w\(PAGE_MIN_W\)/g) ?? []).length >= 2, "the failure branch keeps a floor too");
+  assert.ok((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 5, "role rows' right cluster, restart line and prompt row wrap");
+});
+
+// -- Look page ---------------------------------------------------------------
+
+import { readFileSync as readLayoutFile } from "node:fs";
+const shprdLayout = JSON.parse(readLayoutFile(new URL("../layouts/shprd.json", import.meta.url), "utf8"));
+
+test("Look lists the layout's four options with the value the app answers", () => {
+  const rows = lookRows(shprdLayout.options, { pane_gaps: "8", space_marks: "letters" });
+  assert.deepEqual(rows.map((r) => r.key), ["pane_gaps", "sidebar_button", "space_marks", "helpers"]);
+  const gaps = rows.find((r) => r.key === "pane_gaps");
+  assert.deepEqual(gaps.choices.map(([v]) => v), ["off", "4", "8", "12"]);
+  assert.equal(gaps.value, "8");
+  assert.equal(rows.find((r) => r.key === "space_marks").value, "letters");
+  // Nothing answered: the declared default shows.
+  assert.equal(rows.find((r) => r.key === "helpers").value, "show");
+  assert.equal(lookRows(undefined, {}).length, 0);
+  assert.match(LOOK_NOTE, /Herdr's Settings › Look/);
+});
+
+test("a Look write goes to layouts.<layout> in settings.json and keeps every other key", async () => {
+  const before = '{\n  "zoom": 1.0,\n  "layouts": { "shprd": { "helpers": "folded" }, "main": { "pane_gaps": "4" } }\n}\n';
+  const out = JSON.parse(withLayoutOption(before, "shprd", "pane_gaps", "8"));
+  assert.deepEqual(out.layouts.shprd, { helpers: "folded", pane_gaps: "8" });
+  assert.deepEqual(out.layouts.main, { pane_gaps: "4" });
+  assert.equal(out.zoom, 1);
+  assert.deepEqual(JSON.parse(withLayoutOption(null, "shprd", "pane_gaps", "off")), { layouts: { shprd: { pane_gaps: "off" } } });
+  assert.throws(() => withLayoutOption("[]", "shprd", "a", "b"));
+
+  herdr.reset();
+  const path = "/tmp/app/settings.json";
+  herdr.putFile(path, before);
+  await setLayoutOption({ path, read: herdr.readTextFile, write: herdr.writeTextFile }, "shprd", "pane_gaps", "12");
+  assert.equal(herdr.WRITTEN.length, 1);
+  assert.equal(herdr.WRITTEN[0].expected, before);
+  assert.equal(JSON.parse(herdr.FILES.get(path)).layouts.shprd.pane_gaps, "12");
+});
+
+test("a stale snapshot is read again once, and a second refusal is thrown", async () => {
+  herdr.reset();
+  const path = "/tmp/app/settings.json";
+  herdr.putFile(path, "{}");
+  let calls = 0;
+  const write = async (p, text, expected) => {
+    calls += 1;
+    if (calls === 1) throw new Error("stale");
+    return herdr.writeTextFile(p, text, expected);
+  };
+  await setLayoutOption({ path, read: herdr.readTextFile, write }, "shprd", "helpers", "folded");
+  assert.equal(calls, 2);
+  await assert.rejects(setLayoutOption({ path, read: herdr.readTextFile, write: async () => { throw new Error("no"); } }, "shprd", "helpers", "show"), /no/);
+});
+
+test("SHP-236: Settings sends a folded program switch as one request", async () => {
+  const { coordinatorSwitch, foldRepoSwitch } = await import("../mods/lib/settings.js");
+  const onCodex = {
+    values: [
+      { key: "roles.coordinator.agent", value: "codex", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "gpt-5.1-codex", source: "repo_entry" },
+    ],
+  };
+  const roster = { programs: [{ id: "claude", name: "Claude", installed: true, models: [{ id: "opus" }] }, { id: "codex", name: "Codex", installed: true, models: [{ id: "gpt-5.1-codex" }] }] };
+  const writes = coordinatorSwitch(onCodex, "claude", roster).writes;
+  const planned = foldRepoSwitch(writes);
+  assert.equal(planned.length, 1);
+  assert.ok(planned[0].also?.length >= 1);
+  const { view } = await settled();
+  view.settings = onCodex;
+  const bodies = [];
+  view.client = realClient(async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return answer({ outcome: "stored", settings: onCodex });
+  });
+  await view.applyBatch(writes, "repo");
+  assert.equal(bodies.length, 1, "one request");
+  assert.equal(bodies[0].key, planned[0].key);
+  assert.deepEqual((bodies[0].also ?? []).map((w) => w.key), planned[0].also.map((w) => w.key), "the values travel with the program");
+  await settleClock();
+});
+
+test("SHP-236: Settings puts back a folded switch as one request when a later write is refused", async () => {
+  const doc = {
+    values: [
+      { key: "roles.coordinator.agent", value: "codex", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "gpt-5.1-codex", source: "repo_entry" },
+      { key: "roles.worker.agent", value: "codex", source: "you" },
+    ],
+  };
+  const { view } = await settled();
+  view.settings = doc;
+  const bodies = [];
+  view.client = realClient(async (url, init) => {
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    if (body.key === "roles.worker.agent") return answer({ error: "no", code: "refused" }, 409);
+    return answer({ outcome: "stored", settings: doc });
+  });
+  await view.applyBatch([
+    { key: "roles.coordinator.agent", value: "claude", repo: true },
+    { key: "roles.coordinator.model", value: null, repo: true },
+    { key: "roles.worker.agent", value: "claude", repo: false },
+  ]);
+  assert.equal(bodies.length, 3, "fold, refused write, one undo");
+  const undo = bodies[2];
+  assert.equal(undo.key, "roles.coordinator.agent");
+  assert.equal(undo.value, "codex");
+  assert.deepEqual(undo.also.map((w) => [w.key, w.value]), [["roles.coordinator.model", "gpt-5.1-codex"]]);
+  await settleClock();
+});
+
+test("SHP-236: Settings' own program switch (applySelection) sends the same single write as the tab menu", async () => {
+  const { coordinatorSwitch, foldRepoSwitch, roleSelection } = await import("../mods/lib/settings.js");
+  const onCodex = {
+    values: [
+      { key: "roles.coordinator.agent", value: "codex", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "gpt-5.1-codex", source: "repo_entry" },
+    ],
+  };
+  const roster = { programs: [{ id: "claude", name: "Claude", installed: true, models: [{ id: "opus" }] }, { id: "codex", name: "Codex", installed: true, models: [{ id: "gpt-5.1-codex" }] }] };
+  const planned = foldRepoSwitch(coordinatorSwitch(onCodex, "claude", roster).writes);
+  const { view } = await settled();
+  view.settings = onCodex;
+  view.roster = roster;
+  view.scope = "repo";
+  const bodies = [];
+  view.client = realClient(async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return answer({ outcome: "stored", settings: onCodex });
+  });
+  const before = roleSelection(onCodex, "coordinator");
+  view.applySelection("coordinator", before, { ...before, agent: "claude", model: null, effort: null, fast: false, perm: null });
+  await view.pump();
+  assert.equal(bodies.length, 1, "one request");
+  assert.equal(bodies[0].key, planned[0].key);
+  assert.equal(bodies[0].value ?? null, planned[0].value ?? null);
+  assert.deepEqual((bodies[0].also ?? []).map((w) => w.key), planned[0].also.map((w) => w.key));
+  await settleClock();
 });

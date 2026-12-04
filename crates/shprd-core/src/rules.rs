@@ -871,6 +871,16 @@ fn check_with(
             Some(_) => Err(RuleError::RunAlreadyStarted),
         };
     }
+    if is_service_notice(kind) {
+        // A service-wide notice needs no run: a first password set before any
+        // run still reaches the board, and a finished run still shows it. Only
+        // the service's own notice shape (no task, no default action) gets
+        // this; an agent's escalation, which names a default, still needs a run.
+        return match provenance {
+            Provenance::Required => check_trusted_actor(actor, "a notice"),
+            Provenance::Historical => Ok(()),
+        };
+    }
     if state.run.is_none() {
         return Err(RuleError::NoRun);
     }
@@ -945,10 +955,32 @@ fn check_with(
             check_verdict(provenance, state, actor, task, *attempt, gate, source)
         }
         EventKind::ReviewRequested { task, attempt, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a review request")?;
+            }
             check_review_requested(state, task, *attempt, provenance)
         }
         EventKind::ReviewRepinned { task, attempt, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a review re-pin")?;
+            }
             check_review_repinned(state, task, *attempt, provenance)
+        }
+        EventKind::ReviewCarriedOver {
+            task,
+            attempt,
+            decision_seq,
+            ..
+        } => {
+            check_not_dropped(state, task, provenance)?;
+            if provenance == Provenance::Required && !matches!(actor, Actor::Engine) {
+                return Err(RuleError::NotEngine {
+                    actor: actor.clone(),
+                });
+            }
+            check_review_carried_over(state, task, *attempt, *decision_seq)
         }
         EventKind::Integrated { task, .. } => check_integrated(state, task, provenance),
         EventKind::TaskStatus {
@@ -962,10 +994,10 @@ fn check_with(
             text,
             created_at_ms,
             ..
-        } => check_ask_raised(state, task, ask, text, *created_at_ms, provenance),
+        } => check_ask_raised(state, actor, task, ask, text, *created_at_ms, provenance),
         EventKind::AskAnswered {
             task, ask, answer, ..
-        } => check_ask_answered(state, task, ask, answer, now_ms, provenance),
+        } => check_ask_answered(state, actor, task, ask, answer, now_ms, provenance),
         EventKind::TaskDropped { task, reason } => {
             check_task_dropped(state, actor, task, reason, provenance)
         }
@@ -1077,7 +1109,12 @@ fn check_with(
         }
         // Closing is a fact the forge already holds: it is recorded even for a
         // task a person has since dropped.
-        EventKind::TaskPrClosed { .. } => Ok(()),
+        EventKind::TaskPrClosed { .. } => {
+            if provenance == Provenance::Required {
+                check_trusted_actor(actor, "a task's pull request closing")?;
+            }
+            Ok(())
+        }
         EventKind::TaskApproved {
             task,
             number,
@@ -1093,6 +1130,12 @@ fn check_with(
                     .tasks
                     .get(task)
                     .is_some_and(|entry| entry.pr.as_ref().is_some_and(|pr| pr.merged))
+                    // A local landing, or an adoption with no pull request
+                    // number, leaves the task `Integrated` and nothing else.
+                    || state
+                        .tasks
+                        .get(task)
+                        .is_some_and(|entry| entry.status == TaskStatus::Integrated)
                     || state
                         .tasks
                         .get(task)
@@ -1117,11 +1160,15 @@ fn check_with(
     }
 }
 
-/// Refuses an id that could leave its folder or hide: only `[A-Za-z0-9._-]`,
-/// not empty, no leading dot.
+/// Refuses an id that could leave its folder, hide, or break a git ref: only
+/// `[A-Za-z0-9._-]`, not empty, no leading dot or dash, no `..`, no `.lock`
+/// ending (git refuses the last two as ref names).
 fn check_id(what: &'static str, id: &str) -> Result<(), RuleError> {
     let ok = !id.is_empty()
         && !id.starts_with('.')
+        && !id.starts_with('-')
+        && !id.contains("..")
+        && !id.ends_with(".lock")
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
@@ -1154,10 +1201,12 @@ fn check_landing_gate_once(state: &RunState, task: &str, attempt: u32) -> Result
         .get(task)
         .and_then(|found| found.attempts.iter().find(|current| current.n == attempt))
         .is_some_and(|current| {
+            // The attempt's newest gate: a clash recorded and then followed by
+            // another gate result is a new fact, not a repeat of the first.
             current
                 .gates
-                .iter()
-                .any(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
+                .last()
+                .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE && !gate.passed)
         });
     if ended_on_it {
         Err(RuleError::LandingGateAlreadyFailed {
@@ -1173,6 +1222,15 @@ fn check_landing_gate_once(state: &RunState, task: &str, attempt: u32) -> Result
 ///
 /// The janitor has to be able to remove a finished run's worktrees, but
 /// nothing may be created once the run is over.
+/// Whether `kind` is a service notice (a run-wide escalation whose default
+/// action is `none`, as `remote::notify` posts), which needs no run.
+fn is_service_notice(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Escalated { task: None, default_action, .. } if default_action == "none"
+    )
+}
+
 fn is_cleanup(kind: &EventKind) -> bool {
     matches!(
         kind,
@@ -1473,8 +1531,11 @@ fn check_resource(
             }
             Some(ResourceStatus::Removed) | None => Ok(()),
         },
+        // Archiving a branch again is a no-op: the janitor re-archives a kept
+        // branch before deleting it, so a commit made after the first archive
+        // is not lost with the branch.
         ResourceAction::Archived => match found {
-            Some(ResourceStatus::Live) => Ok(()),
+            Some(ResourceStatus::Live | ResourceStatus::Archived) => Ok(()),
             Some(found) => Err(RuleError::WrongResourceStatus {
                 kind,
                 name: name.to_string(),
@@ -1676,9 +1737,17 @@ fn check_reported(
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
     if found.status != TaskStatus::Working {
+        let expected = match found.status {
+            TaskStatus::Failed | TaskStatus::Passed => {
+                "Working. This attempt already has a verdict, so the engine starts the next \
+                 attempt itself: stop and wait for it, and do not hand in or redo the work \
+                 here. Report on the new attempt when it starts"
+            }
+            _ => "Working",
+        };
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
-            expected: "Working",
+            expected,
             found: found.status,
         });
     }
@@ -1796,6 +1865,7 @@ fn check_task_status(
 /// something.
 fn check_ask_raised(
     state: &RunState,
+    actor: &Actor,
     task: &str,
     ask: &str,
     text: &str,
@@ -1804,6 +1874,21 @@ fn check_ask_raised(
 ) -> Result<(), RuleError> {
     task_in(state, task)?;
     check_not_dropped(state, task, provenance)?;
+    // An id the engine reads as its own card (a stuck-checks card's
+    // `land anyway`, a dropped dependency's `start anyway`, a spent review's
+    // choices) is the engine's to raise: an agent that raised one could answer
+    // it and release a gate (MS1).
+    if provenance == Provenance::Required
+        && matches!(actor, Actor::Agent { .. })
+        && crate::gate::ENGINE_ASK_PREFIXES
+            .iter()
+            .any(|prefix| ask.starts_with(prefix))
+    {
+        return Err(RuleError::ActorNotAllowed {
+            actor: actor.clone(),
+            kind: "a card with an engine id",
+        });
+    }
     if text.trim().is_empty() {
         return Err(RuleError::EmptyAsk {
             task: task.to_string(),
@@ -1825,6 +1910,7 @@ fn check_ask_raised(
 /// not timed out, and the answer says something.
 fn check_ask_answered(
     state: &RunState,
+    actor: &Actor,
     task: &str,
     ask: &str,
     answer: &str,
@@ -1870,7 +1956,16 @@ fn check_ask_answered(
     // for asks without choices. This holds for every writer of the ledger, but
     // only for a new answer: one already recorded folds as it was written, so a
     // log made before the check still replays.
+    // The engine's own close of a stuck-checks card (its checks started) is not
+    // a pick of one of the card's choices: only the engine may write it, and
+    // only on that card. A person's or agent's answer still has to be a choice.
+    // Likewise the engine's close of a card whose prompt (and hook) is gone: a reason, not a choice.
+    let engine_close = matches!(actor, Actor::Engine)
+        && ((ask.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX)
+            && answer == crate::state::CLOSED_CHECKS_STARTED)
+            || answer == crate::state::CLOSED_PROMPT_GONE);
     if provenance == Provenance::Required
+        && !engine_close
         && !record.options.is_empty()
         && !record
             .options
@@ -2091,6 +2186,107 @@ fn check_review_repinned(
     Ok(())
 }
 
+/// Rules for carrying a person's decision to a redo: the redo is the newest
+/// attempt, handed in green with no review requested, and the decision named is
+/// the one [`carried_decision`] finds.
+fn check_review_carried_over(
+    state: &RunState,
+    task: &str,
+    attempt: u32,
+    decision_seq: u64,
+) -> Result<(), RuleError> {
+    let found = task_in(state, task)?;
+    expect_current_attempt(task, found, attempt)?;
+    if found.status != TaskStatus::Reported {
+        return Err(RuleError::WrongStatus {
+            task: task.to_string(),
+            expected: "Reported",
+            found: found.status,
+        });
+    }
+    let current = found.latest_attempt().ok_or_else(|| RuleError::NoAttempt {
+        task: task.to_string(),
+    })?;
+    let green = current.report.as_ref().is_some_and(|report| {
+        report.status == ReportStatus::Completed
+            && !report.checks.is_empty()
+            && report.checks.iter().all(|check| check.exit_code == Some(0))
+    });
+    if !green || !current.reviews.is_empty() {
+        return Err(RuleError::NotPassed {
+            task: task.to_string(),
+            found: found.status,
+        });
+    }
+    match carried_decision(found) {
+        Some(decision) if decision.seq == decision_seq => Ok(()),
+        _ => Err(RuleError::NotPassed {
+            task: task.to_string(),
+            found: found.status,
+        }),
+    }
+}
+
+/// A person's decision on an earlier attempt that a redo of it may inherit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedDecision {
+    /// The `seq` of the person's original answer.
+    pub seq: u64,
+    /// The head the person decided on.
+    pub head: String,
+}
+
+/// The decision of a person the newest attempt of `task` may inherit, if it
+/// is a redo made only because the attempt before it clashed.
+///
+/// The attempt before ended on a landing clash, and before that a person took
+/// its failure as it is (an `integrate_after_failed_gate` override on a gate
+/// that is not the clash). A redo of a redo keeps the same decision, so a second
+/// clash does not lose it. The head is the one the person decided on.
+pub fn carried_decision(task: &Task) -> Option<CarriedDecision> {
+    let [.., prev, current] = task.attempts.as_slice() else {
+        return None;
+    };
+    if current.n <= prev.n || !task.carried_over.iter().all(|c| c.attempt != current.n) {
+        return None;
+    }
+    let clashed = prev
+        .gates
+        .iter()
+        .rfind(|gate| !gate.passed)
+        .is_some_and(|gate| gate.gate == LANDING_CONFLICT_GATE);
+    if !clashed {
+        return None;
+    }
+    if let Some(carried) = task.carried_over.iter().rfind(|c| c.attempt == prev.n) {
+        return Some(CarriedDecision {
+            seq: carried.decision_seq,
+            head: carried.head.clone(),
+        });
+    }
+    let record = prev
+        .gates
+        .iter()
+        .filter(|gate| !gate.passed && gate.gate != LANDING_CONFLICT_GATE)
+        .find_map(|gate| {
+            task.overrides
+                .iter()
+                .find(|record| override_answers(record, prev.n, gate))
+        })?;
+    let hand_in = prev
+        .report
+        .as_ref()
+        .and_then(|report| report.commit.clone());
+    let head = match prev.reviews.last() {
+        Some(request) => request.head.clone().or(hand_in),
+        None => hand_in,
+    }?;
+    Some(CarriedDecision {
+        seq: record.seq,
+        head,
+    })
+}
+
 /// Whether a person accepted the newest failure of `task`.
 ///
 /// It is an `integrate_after_failed_gate` override recorded after the gate that
@@ -2109,6 +2305,18 @@ pub fn accepted_after_failure(task: &Task) -> bool {
         .any(|record| override_answers(record, attempt.n, failed))
 }
 
+/// Whether a person accepted a failed CI check on the newest attempt.
+///
+/// Such a landing merges at the reviewed head under `checks` without waiting
+/// for the checks to pass.
+pub fn accepted_failed_ci(task: &Task) -> bool {
+    accepted_after_failure(task)
+        && task
+            .latest_attempt()
+            .and_then(|attempt| attempt.gates.iter().rfind(|gate| !gate.passed))
+            .is_some_and(|gate| gate.gate == CI_FAILED_GATE)
+}
+
 /// Whether `record` accepts the failure of gate `failed` on attempt `attempt`.
 ///
 /// It is an `integrate_after_failed_gate` override recorded after that failure
@@ -2117,13 +2325,31 @@ pub fn accepted_after_failure(task: &Task) -> bool {
 /// answer does), those are this attempt and this gate: a card about an earlier
 /// attempt answered after a later attempt failed accepts nothing.
 fn override_answers(record: &OverrideRecord, attempt: u32, failed: &GateResult) -> bool {
-    record.rule == INTEGRATE_AFTER_FAILED_GATE
+    // A clash cannot be taken as it is: the branch does not merge, so an
+    // acceptance would only make the landing open and close a pull request
+    // every pass. The task goes back (or to a card) instead.
+    failed.gate != LANDING_CONFLICT_GATE
+        && record.rule == INTEGRATE_AFTER_FAILED_GATE
         && record.seq > failed.seq
         && record.attempt.is_none_or(|n| n == attempt)
         && record
             .gate
             .as_deref()
             .is_none_or(|gate| gate == failed.gate)
+}
+
+/// Whether a person released the degraded review `request_seq` of attempt
+/// `attempt`: an `integrate_after_failed_gate` override recorded after the
+/// review was requested that is not about another attempt.
+///
+/// Only a human can append an override (`OverrideNotHuman`), so an agent
+/// cannot release its own same-vendor review.
+fn released_degraded_review(task: &Task, attempt: u32, request_seq: u64) -> bool {
+    task.overrides.iter().any(|record| {
+        record.rule == INTEGRATE_AFTER_FAILED_GATE
+            && record.seq > request_seq
+            && record.attempt.is_none_or(|n| n == attempt)
+    })
 }
 
 /// Rules for integrating a passed task: a failed gate needs a later override.
@@ -2231,6 +2457,11 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
     if accepted {
         return Ok(());
     }
+    // A person's decision on the attempt this one redid stands for it: the redo
+    // changed nothing of its own beyond resolving the clash.
+    if task.carried_over.iter().any(|c| c.attempt == attempt.n) {
+        return Ok(());
+    }
     let request = attempt
         .reviews
         .last()
@@ -2238,7 +2469,7 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
             task: task.id.clone(),
             attempt: attempt.n,
         })?;
-    if request.degraded {
+    if request.degraded && !released_degraded_review(task, attempt.n, request.seq) {
         return Err(RuleError::ReviewNotIndependent {
             task: task.id.clone(),
             attempt: attempt.n,
@@ -2275,6 +2506,9 @@ pub fn ready_to_land(task: &Task) -> Result<(), RuleError> {
 /// the commit the hand-in named, since its checks are what passed it.
 pub fn reviewed_head(task: &Task) -> Option<&str> {
     let attempt = task.latest_attempt()?;
+    if let Some(carried) = task.carried_over.iter().rfind(|c| c.attempt == attempt.n) {
+        return Some(carried.head.as_str());
+    }
     match attempt.reviews.last() {
         Some(request) => request.head.as_deref(),
         None => attempt
@@ -3054,7 +3288,9 @@ mod tests {
 
     #[test]
     fn a_new_task_id_must_be_a_safe_path_component() {
-        for bad in ["../../x", "M1/6", ".hidden", "", "a b"] {
+        for bad in [
+            "../../x", "M1/6", ".hidden", "", "a b", "-rf", "a..b", "x.lock",
+        ] {
             let err = refused_append(&[started(1), added(2, bad, &["src"], &[])]);
             assert!(matches!(err, RuleError::BadId { .. }), "{bad:?}: {err:?}");
         }
@@ -3135,6 +3371,32 @@ mod tests {
             RuleError::NoRun
         ));
         assert!(matches!(refused(&[finished(1)]), RuleError::NoRun));
+    }
+
+    #[test]
+    fn a_run_wide_notice_needs_no_run_or_a_running_one() {
+        let notice = |task: Option<&str>| EventKind::Escalated {
+            task: task.map(String::from),
+            body: "n".into(),
+            default_action: "none".into(),
+        };
+        let empty = RunState::default();
+        assert!(empty.check_as(&Actor::Engine, &notice(None), 1).is_ok());
+        // An escalation with a real default action still needs a run.
+        let escalation = EventKind::Escalated {
+            task: None,
+            body: "b".into(),
+            default_action: "d".into(),
+        };
+        assert!(matches!(
+            empty.check_as(&Actor::Human, &escalation, 1),
+            Err(RuleError::NoRun)
+        ));
+        // A notice naming a task still needs the run.
+        assert!(matches!(
+            empty.check_as(&Actor::Engine, &notice(Some("a")), 1),
+            Err(RuleError::NoRun)
+        ));
     }
 
     #[test]
@@ -4238,6 +4500,26 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_in_on_a_failed_task_says_what_the_worker_can_do() {
+        let log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            spawned(3, "a", 1, "agent-1"),
+            reported_with(4, "a", 1, ReportStatus::Failed),
+            reported(5, "a", 1, &["src/a"]),
+        ];
+        match refused_append(&log) {
+            RuleError::WrongStatus {
+                expected, found, ..
+            } => {
+                assert_eq!(found, TaskStatus::Failed);
+                assert!(expected.contains("wait for it"), "{expected}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn finish_while_working_is_refused() {
         let log = vec![
             started(1),
@@ -4509,7 +4791,30 @@ mod tests {
             ResourceKind::Branch,
             "shprd/r1/a",
         );
-        let log = [head, vec![archived, again]].concat();
+        // Archiving again is a no-op (the janitor re-archives before deleting);
+        // a removed branch still cannot be archived.
+        let log = [head.clone(), vec![archived.clone(), again]].concat();
+        let state = folded(&log);
+        assert_eq!(
+            state
+                .resources
+                .get(&(ResourceKind::Branch, "shprd/r1/a".to_string()))
+                .map(|record| record.status),
+            Some(ResourceStatus::Archived)
+        );
+        let removed = res(
+            5,
+            ResourceAction::Removed,
+            ResourceKind::Branch,
+            "shprd/r1/a",
+        );
+        let late = res(
+            6,
+            ResourceAction::Archived,
+            ResourceKind::Branch,
+            "shprd/r1/a",
+        );
+        let log = [head, vec![archived, removed, late]].concat();
         assert!(matches!(
             refused(&log),
             RuleError::WrongResourceStatus { .. }
@@ -5223,6 +5528,59 @@ mod tests {
     }
 
     #[test]
+    fn a_person_override_releases_a_degraded_review() {
+        let mut log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            spawned(3, "a", 1, "agent-1"),
+            reported(4, "a", 1, &["src/a/x.rs"]),
+            review_requested(5, "a", 1, "agent-1", true),
+        ];
+        log.push(ev(6, review_gate(true, Some(provenance_for("agent-1", 5)))));
+        // An override from before the review does not count.
+        let early = [
+            vec![
+                started(1),
+                added(2, "a", &["src/a"], &[]),
+                overrode(3, "a", INTEGRATE_AFTER_FAILED_GATE),
+                spawned(4, "a", 1, "agent-1"),
+                reported(5, "a", 1, &["src/a/x.rs"]),
+                review_requested(6, "a", 1, "agent-1", true),
+            ],
+            vec![ev(7, review_gate(true, Some(provenance_for("agent-1", 6))))],
+        ]
+        .concat();
+        assert!(ready_to_land(&folded(&early).tasks["a"]).is_err());
+        let state = folded(&log);
+        assert!(ready_to_land(&state.tasks["a"]).is_err());
+        log.push(overrode(7, "a", INTEGRATE_AFTER_FAILED_GATE));
+        let state = folded(&log);
+        ready_to_land(&state.tasks["a"]).unwrap_or_else(|e| panic!("released: {e}"));
+    }
+
+    #[test]
+    fn an_agent_cannot_record_the_override_that_releases_a_degraded_review() {
+        let mut log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            spawned(3, "a", 1, "agent-1"),
+            reported(4, "a", 1, &["src/a/x.rs"]),
+            review_requested(5, "a", 1, "agent-1", true),
+        ];
+        log.push(ev(6, review_gate(true, Some(provenance_for("agent-1", 5)))));
+        let state = folded(&log);
+        let kind = override_kind("a", INTEGRATE_AFTER_FAILED_GATE);
+        let agent = Actor::Agent {
+            id: "agent-1".to_string(),
+        };
+        assert!(matches!(
+            check_as(&state, &agent, &kind, 6_000),
+            Err(RuleError::OverrideNotHuman { .. })
+        ));
+        assert!(check_as(&state, &Actor::Human, &kind, 6_000).is_ok());
+    }
+
+    #[test]
     fn a_task_that_was_never_reviewed_is_not_ready_to_land() {
         let state = folded(&[
             started(1),
@@ -5303,6 +5661,66 @@ mod tests {
             ready_to_land(task),
             Err(RuleError::NotPassed { .. })
         ));
+    }
+
+    #[test]
+    fn a_clash_cannot_be_taken_as_it_is() {
+        // NC2: an override after a failed `integrate` gate accepts nothing, so
+        // the landing never opens and closes a pull request for it.
+        let mut log = reviewable();
+        log.push(ev(
+            6,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: LANDING_CONFLICT_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        log.push(by(
+            7,
+            Actor::Human,
+            EventKind::Override {
+                task: "a".to_string(),
+                rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "take it".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        ));
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert!(!accepted_after_failure(task));
+        assert!(!accepted_failed_ci(task));
+    }
+
+    #[test]
+    fn an_accepted_ci_failure_is_recognised() {
+        let mut log = reviewable();
+        log.push(ev(
+            6,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: CI_FAILED_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        log.push(by(
+            7,
+            Actor::Human,
+            EventKind::Override {
+                task: "a".to_string(),
+                rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "flaky".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        ));
+        let state = folded(&log);
+        assert!(accepted_failed_ci(state.tasks.get("a").expect("task a")));
     }
 
     #[test]
@@ -5584,6 +6002,49 @@ mod tests {
         assert_eq!(status(&folded(&log), "a"), TaskStatus::Passed);
     }
 
+    /// SHP-133 (NC11): an agent cannot record a re-pin, a review request or a
+    /// pull request closing; the engine can.
+    #[test]
+    fn an_agent_cannot_record_a_repin_a_review_request_or_a_pr_closing() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        let agent = Actor::Agent {
+            id: "w".to_string(),
+        };
+        let kinds = [
+            EventKind::ReviewRepinned {
+                task: "a".to_string(),
+                attempt: 1,
+                from: "old".to_string(),
+                head: "mine".to_string(),
+            },
+            EventKind::TaskPrClosed {
+                task: "a".to_string(),
+                number: 3,
+            },
+        ];
+        for kind in &kinds {
+            assert!(
+                state.check_as(&agent, kind, 9_000).is_err(),
+                "an agent was allowed {kind:?}"
+            );
+            assert!(
+                state.check_as(&Actor::Engine, kind, 9_000).is_ok(),
+                "the engine was refused {kind:?}"
+            );
+            assert!(
+                state.check_as(&Actor::Human, kind, 9_000).is_ok(),
+                "a person was refused {kind:?}"
+            );
+        }
+        let request = review_requested(9, "a", 1, "codex/m1", false).kind;
+        let reported = folded(&reviewable());
+        assert!(reported.check_as(&agent, &request, 9_000).is_err());
+        assert!(reported.check_as(&Actor::Engine, &request, 9_000).is_ok());
+        assert!(reported.check_as(&Actor::Human, &request, 9_000).is_ok());
+    }
+
     /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed
     /// task has a review to move.
     #[test]
@@ -5680,6 +6141,33 @@ mod tests {
             working.check_as(&Actor::Human, &kind, 9_000),
             Err(RuleError::WrongStatus { .. })
         ));
+    }
+
+    /// MS1: an agent cannot raise a card whose id the engine reads as its own.
+    #[test]
+    fn an_agent_cannot_raise_a_card_with_an_engine_id() {
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[])]);
+        let agent = Actor::Agent {
+            id: "w".to_string(),
+        };
+        for id in [
+            "checks-stuck-abc123-9",
+            "dep-dropped-b",
+            "review-out-1-1",
+            "review-stuck-1",
+        ] {
+            let kind = ask_raised(3, "a", id).kind;
+            assert!(
+                matches!(
+                    state.check_as(&agent, &kind, 9_000),
+                    Err(RuleError::ActorNotAllowed { .. })
+                ),
+                "{id}"
+            );
+            assert!(state.check_as(&Actor::Engine, &kind, 9_000).is_ok(), "{id}");
+        }
+        let plain = ask_raised(3, "a", "q-1").kind;
+        assert!(state.check_as(&agent, &plain, 9_000).is_ok());
     }
 
     fn ask_raised(seq: u64, id: &str, ask: &str) -> Event {
@@ -5859,6 +6347,66 @@ mod tests {
             ),
             Err(RuleError::UnknownAsk { .. })
         ));
+    }
+
+    /// MS10: the engine closes a card whose prompt is gone with a reason that is
+    /// not one of the card's choices; nobody else may write it.
+    #[test]
+    fn only_the_engine_closes_a_card_as_prompt_gone() {
+        let mut raised = ask_raised(3, "a", "p1");
+        if let EventKind::AskRaised { options, .. } = &mut raised.kind {
+            *options = vec!["Allow".to_string(), "Deny".to_string()];
+        }
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[]), raised]);
+        let closing = EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: "p1".to_string(),
+            answer: crate::state::CLOSED_PROMPT_GONE.to_string(),
+        };
+        assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
+        assert!(matches!(
+            state.check_as(&Actor::Human, &closing, 2_000),
+            Err(RuleError::AskNotAChoice { .. })
+        ));
+    }
+
+    #[test]
+    fn only_the_engine_closes_a_stuck_checks_card_when_checks_start() {
+        let ask = format!("{}x", crate::gate::CHECKS_STUCK_ASK_PREFIX);
+        let mut raised = ask_raised(3, "a", &ask);
+        if let EventKind::AskRaised { options, .. } = &mut raised.kind {
+            *options = crate::gate::CHECKS_STUCK_OPTIONS
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect();
+        }
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[]), raised]);
+        let close = |text: &str| EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: ask.clone(),
+            answer: text.to_string(),
+        };
+        let closing = close(crate::state::CLOSED_CHECKS_STARTED);
+        assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
+        for actor in [
+            Actor::Human,
+            Actor::Agent {
+                id: "claude".to_string(),
+            },
+        ] {
+            assert!(matches!(
+                state.check_as(&actor, &closing, 2_000),
+                Err(RuleError::AskNotAChoice { .. })
+            ));
+        }
+        // The engine's close is not a license for other free text.
+        assert!(matches!(
+            state.check_as(&Actor::Engine, &close("whatever"), 2_000),
+            Err(RuleError::AskNotAChoice { .. })
+        ));
+        // A person's real choice is still accepted.
+        let choice = close(crate::gate::CHECKS_STUCK_OPTIONS[0]);
+        assert!(state.check_as(&Actor::Human, &choice, 2_000).is_ok());
     }
 
     #[test]

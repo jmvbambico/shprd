@@ -216,7 +216,7 @@ mod tests {
     /// The fixture with one open ask on `task`.
     fn asked(task: &str) -> RunState {
         let mut state = fixture::state();
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             (task.to_string(), "ask-1".to_string()),
             AskRecord {
                 id: "ask-1".to_string(),
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn a_dropped_task_has_its_own_symbol_and_word() {
         let mut state = fixture::state();
-        match state.tasks.get_mut("M1.3") {
+        match state.task_mut("M1.3") {
             Some(task) => {
                 task.status = TaskStatus::Dropped;
                 task.dropped_reason = Some("not needed".to_string());
@@ -314,7 +314,7 @@ mod tests {
         // reader — which has no terminals — says what Shepherdr says for a task
         // with no agent left (M7a §5, `agents.py:170`).
         let mut state = fixture::state();
-        match state.tasks.get_mut("M1.2") {
+        match state.task_mut("M1.2") {
             Some(task) => {
                 task.status = TaskStatus::Failed;
                 if let Some(attempt) = task.attempts.last_mut() {

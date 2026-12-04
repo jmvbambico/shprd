@@ -140,6 +140,12 @@ function needBody(state, taskId) {
   return "It waits for you.";
 }
 
+/** How many attempts the snapshot holds for a task (0 when the task or its attempts are unknown). */
+function attemptsOf(state, taskId) {
+  const task = (state?.tasks ?? []).find((entry) => entry?.id === taskId);
+  return (task?.attempts ?? []).length;
+}
+
 /**
  * The failed review or check a `gate_failed` event named, read from the task in
  * the snapshot: which gate, and the first finding's title.
@@ -204,6 +210,9 @@ export function newsItems(changes, state) {
     // which one and what it found; without the snapshot's join it says the
     // least it truthfully can.
     const failed = failedGate(state, task);
+    // A cursor kept across a switch replays old events: a gate that has since passed (the task is
+    // in the snapshot with attempts and none of them failed) is not news any more (ND24).
+    if (!failed && attemptsOf(state, task) > 0) continue;
     // The reviewer's own name, when the person gave it one: "QA failed it".
     const qa = roleRename(state, "reviewer");
     const review = qa ? `${qa} failed it` : "Review failed";

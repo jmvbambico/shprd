@@ -229,7 +229,7 @@ fn reviewed_task(ctx: &Ctx, id: &str) -> Result<shprd_core::state::Task, CliErro
     state
         .tasks
         .get(id)
-        .cloned()
+        .map(|task| (**task).clone())
         .ok_or_else(|| CliError::Invalid(anyhow!("no such task: {id}")))
 }
 
@@ -284,11 +284,32 @@ fn is_image(name: &str) -> bool {
 /// it cannot (an unknown model is never guessed blind). Otherwise every line
 /// is listed: the packet cannot say which line a picture was proof for, and a
 /// line left off the list would read as judged.
-pub fn unjudged_lines(acceptance: &[String], images: &[String], reviewer: &str) -> Vec<String> {
-    if images.is_empty() || shprd_agents::detect::model_reads_images(reviewer) != Some(false) {
+pub fn unjudged_lines(
+    acceptance: &[String],
+    images: &[String],
+    reads_images: Option<bool>,
+) -> Vec<String> {
+    if images.is_empty() || reads_images != Some(false) {
         return Vec::new();
     }
     acceptance.to_vec()
+}
+
+/// Whether the reviewer (`program:model`, or a bare model) reads images: the
+/// program's catalog column first, the name table after (NA24), the same rule
+/// the review used to decide what to withhold.
+fn reviewer_reads_images(reviewer: &str) -> Option<bool> {
+    let (program, model) = reviewer.split_once(':').unwrap_or(("", reviewer));
+    let data = crate::ctx::resolve_data_dir();
+    let catalog = data
+        .harness_specs()
+        .ok()
+        .and_then(|specs| specs.into_iter().find(|spec| spec.id == program))
+        .and_then(|spec| {
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            data.catalog(&spec, &path_env, std::time::Duration::from_secs(5))
+        });
+    review::reviewer_reads_images(catalog.as_ref(), model)
 }
 
 /// Records, as a card on the task, that the review was degraded by image proof
@@ -308,7 +329,13 @@ fn note_unjudged_images(
         .map(|layout| layout.reviews_root())
         .unwrap_or_else(|_| home.join(".shprd").join("reviews"));
     let packet = review::packet_dir(&reviews, &run, id, attempt);
-    let lines = unjudged_lines(&task.acceptance, &image_proofs(&packet), reviewer);
+    let images = image_proofs(&packet);
+    let reads = if images.is_empty() {
+        None
+    } else {
+        reviewer_reads_images(reviewer)
+    };
+    let lines = unjudged_lines(&task.acceptance, &images, reads);
     if lines.is_empty() {
         return;
     }
@@ -367,7 +394,7 @@ mod tests {
 
     #[test]
     fn blind_reviewer_with_image_proof_leaves_lines_unjudged() {
-        let got = unjudged_lines(&acc(), &["a.png".into()], "pi:glm-5");
+        let got = unjudged_lines(&acc(), &["a.png".into()], Some(false));
         assert_eq!(
             got,
             acc(),
@@ -377,9 +404,9 @@ mod tests {
 
     #[test]
     fn no_image_or_sighted_or_unknown_reviewer_judges_everything() {
-        assert!(unjudged_lines(&acc(), &[], "pi:glm-5").is_empty());
-        assert!(unjudged_lines(&acc(), &["a.png".into()], "claude:sonnet").is_empty());
-        assert!(unjudged_lines(&acc(), &["a.png".into()], "mystery").is_empty());
+        assert!(unjudged_lines(&acc(), &[], Some(false)).is_empty());
+        assert!(unjudged_lines(&acc(), &["a.png".into()], Some(true)).is_empty());
+        assert!(unjudged_lines(&acc(), &["a.png".into()], None).is_empty());
     }
 
     #[test]

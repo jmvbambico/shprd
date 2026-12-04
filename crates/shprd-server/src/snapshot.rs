@@ -74,6 +74,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
             })
             .collect(),
         asks: open_asks(state, now_ms),
+        needs_you: None,
         finished: state.finished,
         integration_pr: integration_pr(state),
         spaces: Vec::new(),
@@ -335,6 +336,9 @@ pub(crate) struct LandWaits {
     /// ([`shprd_core::tick::approval_matches`]): what the task card's
     /// `approved` flag says.
     pub approved: std::collections::BTreeSet<String>,
+    /// What an engine-landed task is waiting for, when it waits on its pull
+    /// request's checks: the words its Merging row shows in place of "Landing".
+    pub reasons: BTreeMap<String, String>,
 }
 
 /// Sorts the tasks at the land gate into the engine's and the person's.
@@ -377,7 +381,7 @@ pub(crate) fn land_waits(
             })
             .map(|task| task.id.clone())
             .collect();
-        let tips = crate::tick::read_tips(state);
+        let tips = crate::tick::read_tips(repo, state);
         shprd_core::tick::Facts {
             local,
             protected,
@@ -415,6 +419,9 @@ pub(crate) fn land_waits(
             waits.person.insert(task.id.clone());
         } else {
             waits.engine.insert(task.id.clone());
+            if let Some(reason) = shprd_core::tick::land_wait_reason(&config, state, &facts, task) {
+                waits.reasons.insert(task.id.clone(), reason);
+            }
         }
     }
     waits
@@ -437,6 +444,18 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
         {
             pr.approved = waits.approved.contains(&task.id);
         }
+        // A held task's "branch moved" card reads the row Needs you (shprd found
+        // it), which is not the person's by the status alone: the person must
+        // send it back or drop it, so the row is theirs and has a place in the
+        // needs list.
+        if task.derived.status == DerivedStatusDto::NeedsYou
+            && let Some(reason) = waits.held.get(&task.id)
+        {
+            task.derived.for_you = true;
+            task.awaits_accept = false;
+            task.accept_blocked = Some(reason.clone());
+            continue;
+        }
         if task.derived.status != DerivedStatusDto::Ready {
             continue;
         }
@@ -451,13 +470,112 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
         if waits.engine.contains(&task.id) {
             task.derived.status = DerivedStatusDto::Merging;
             task.derived.need = None;
-            task.derived.reason = Some(shprd_views::derived::LANDING.to_string());
+            task.derived.reason = Some(
+                waits
+                    .reasons
+                    .get(&task.id)
+                    .cloned()
+                    .unwrap_or_else(|| shprd_views::derived::LANDING.to_string()),
+            );
             task.derived.for_you = false;
         } else if waits.person.contains(&task.id) {
             task.derived.for_you = true;
             task.awaits_accept = true;
         }
     }
+}
+
+/// Builds the one needs list and its count, from the board as the passes above
+/// left it. Run after them, with [`apply_row_action`].
+///
+/// A task counts when it reads Needs you and is the person's; a Ready task is
+/// listed. The pull request is the person's. A run-wide card is the person's
+/// unless it is a notice or the coordinator settles it; cards with one key are
+/// one row, and a card an open ask quotes is that ask's, so it has no row.
+pub(crate) fn apply_needs_you(snapshot: &mut SnapshotDto) {
+    use crate::dto::{CardKindDto, NeedsYouDto, NeedsYouItemDto, NeedsYouKindDto};
+    let live = |task: &&TaskDto| task.status != crate::dto::TaskStatusDto::Dropped;
+    let mut items = Vec::new();
+    if let Some(pr) = &snapshot.integration_pr {
+        items.push(NeedsYouItemDto {
+            kind: NeedsYouKindDto::IntegrationPr,
+            task: None,
+            key: String::new(),
+            text: format!("Review the pull request into {}", pr.base),
+        });
+    }
+    for task in snapshot.tasks.iter().filter(live) {
+        let kind = match task.derived.status {
+            DerivedStatusDto::NeedsYou if task.derived.for_you => NeedsYouKindDto::Task,
+            // A held Ready task is the person's to act on, so it is counted.
+            DerivedStatusDto::Ready if task.derived.for_you && task.accept_blocked.is_some() => {
+                NeedsYouKindDto::Task
+            }
+            DerivedStatusDto::Ready => NeedsYouKindDto::Ready,
+            _ => continue,
+        };
+        items.push(NeedsYouItemDto {
+            kind,
+            task: Some(task.id.clone()),
+            key: String::new(),
+            text: task
+                .derived
+                .reason
+                .clone()
+                .unwrap_or_else(|| task.title.clone()),
+        });
+    }
+    // A task's card follows its task's row: it is for the person exactly when
+    // the list has a row for that task, so an agent's operational card is not.
+    let rows: std::collections::HashSet<String> =
+        items.iter().filter_map(|item| item.task.clone()).collect();
+    for need in &mut snapshot.needs {
+        if let Some(task) = &need.task {
+            need.for_you = rows.contains(task);
+        }
+    }
+    let open: std::collections::HashSet<&str> =
+        snapshot.asks.iter().map(|ask| ask.id.as_str()).collect();
+    let mut keys = std::collections::HashSet::new();
+    for need in &snapshot.needs {
+        if need.task.is_some() || !need.for_you || need.kind == CardKindDto::Notice {
+            continue;
+        }
+        if quoted(&need.body)
+            .iter()
+            .any(|part| open.contains(part.as_str()))
+        {
+            continue;
+        }
+        let key = if need.key.is_empty() {
+            format!("need:{}", need.seq)
+        } else {
+            need.key.clone()
+        };
+        if !keys.insert(key.clone()) {
+            continue;
+        }
+        items.push(NeedsYouItemDto {
+            kind: NeedsYouKindDto::RunWide,
+            task: None,
+            key,
+            text: need.body.lines().next().unwrap_or_default().to_string(),
+        });
+    }
+    let count = items
+        .iter()
+        .filter(|item| item.kind != NeedsYouKindDto::Ready)
+        .count() as u32;
+    snapshot.needs_you = Some(NeedsYouDto { count, items });
+}
+
+/// Every backticked word in a piece of text, trimmed.
+fn quoted(text: &str) -> Vec<String> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|part| part.trim().to_string())
+        .collect()
 }
 
 /// Sets each task's `row_action` from its derived status, `for_you` and
@@ -630,6 +748,7 @@ fn task_of_indexed(
             .filter(|word| !word.is_empty()),
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
+        override_releases: override_releases(task),
         awaits_accept: false,
         row_action: RowActionDto::Review,
         added_at_ms: task.added_at_ms,
@@ -646,6 +765,20 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
     shprd_core::rules::ready_to_land(task)
         .err()
         .map(|err| err.to_string())
+}
+
+/// Whether a person's override would release `task`: landing refuses it only
+/// because its review shares the worker's vendor. Read from the rule's own
+/// error, never from its sentence.
+fn override_releases(task: &shprd_core::state::Task) -> bool {
+    use shprd_core::state::TaskStatus;
+    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) {
+        return false;
+    }
+    matches!(
+        shprd_core::rules::ready_to_land(task),
+        Err(shprd_core::rules::RuleError::ReviewNotIndependent { .. })
+    )
 }
 
 /// The facts the last tick pass planned from, by repository and run.
@@ -967,6 +1100,100 @@ mod tests {
         assert!(shprd_core::rules::accepted_after_failure(task));
     }
 
+    /// `T1` handed in and review-passed by a reviewer that is `degraded` or
+    /// not; `checks` is whether its hand-in carries a passing check.
+    fn passed_events(degraded: bool, checks: bool) -> Vec<Event> {
+        let mut events = task_events();
+        let ev = |seq, kind| Event {
+            seq,
+            at_ms: NOW,
+            actor: Actor::Engine,
+            kind,
+        };
+        events.push(ev(
+            3,
+            EventKind::Spawned {
+                task: "T1".to_string(),
+                attempt: 1,
+                agent: "claude".to_string(),
+                model: None,
+                worktree: "/wt".to_string(),
+                branch: "b".to_string(),
+            },
+        ));
+        events.push(ev(
+            4,
+            EventKind::Reported {
+                task: "T1".to_string(),
+                attempt: 1,
+                status: shprd_core::event::ReportStatus::Completed,
+                summary: "done".to_string(),
+                tests: Vec::new(),
+                checks: if checks {
+                    vec![shprd_core::event::CheckReport::passed(
+                        "lint",
+                        "npm run lint",
+                    )]
+                } else {
+                    Vec::new()
+                },
+                changed_paths: Vec::new(),
+                commit: None,
+                skills_used: Vec::new(),
+                proofs: Vec::new(),
+            },
+        ));
+        events.push(ev(
+            5,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "claude/m1".to_string(),
+                degraded,
+                note: None,
+                head: None,
+            },
+        ));
+        events.push(ev(
+            6,
+            EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: "review".to_string(),
+                findings: Vec::new(),
+                source: Some(shprd_core::event::ReviewSource {
+                    reviewer: "claude/m1".to_string(),
+                    findings_sha256: "ba7816bf8f01cfea".to_string(),
+                    request_seq: 5,
+                }),
+            },
+        ));
+        events
+    }
+
+    /// QD3: a passed task held only by a same-vendor review says an override
+    /// releases it; a task held for another reason does not.
+    #[test]
+    fn override_releases_is_set_for_a_same_vendor_hold_only() {
+        let run = RunState::fold(&passed_events(true, true)).expect("folds");
+        let board = snapshot(&run, NOW);
+        assert!(board.tasks[0].accept_blocked.is_some());
+        assert!(board.tasks[0].override_releases);
+
+        let run = RunState::fold(&passed_events(true, false)).expect("folds");
+        let board = snapshot(&run, NOW);
+        assert!(board.tasks[0].accept_blocked.is_some());
+        assert!(
+            !board.tasks[0].override_releases,
+            "no hand-in check is another hold"
+        );
+
+        let run = RunState::fold(&passed_events(false, true)).expect("folds");
+        let board = snapshot(&run, NOW);
+        assert!(board.tasks[0].accept_blocked.is_none());
+        assert!(!board.tasks[0].override_releases);
+    }
+
     #[test]
     fn accept_is_blocked_with_the_reason_when_landing_would_refuse() {
         // The T1 shape of jmanager run r1795398983: a hand-in no reviewer has
@@ -1034,11 +1261,10 @@ mod tests {
         ] {
             let mut state = run_with_a_task();
             let record = record("q-1", None, None);
-            state
-                .asks
+            std::sync::Arc::make_mut(&mut state.asks)
                 .insert(("T1".to_string(), record.id.clone()), record);
             assert_eq!(snapshot(&state, NOW).asks.len(), 1, "open while queued");
-            state.tasks.get_mut("T1").expect("task").status = status;
+            state.task_mut("T1").expect("task").status = status;
             let open = snapshot(&state, NOW);
             assert!(open.asks.is_empty(), "{status:?} has no open ask");
             assert!(open.needs.is_empty(), "{status:?} has no needs-you card");
@@ -1058,7 +1284,7 @@ mod tests {
             approved_head: None,
             merged: false,
         };
-        state.tasks.get_mut("T1").expect("the fixture's task").pr = Some(pr);
+        state.task_mut("T1").expect("the fixture's task").pr = Some(pr);
         let open = snapshot(&state, NOW);
         let task = &open.tasks[0];
         let carried = task.pr.as_ref().expect("the pull request is carried");
@@ -1068,8 +1294,7 @@ mod tests {
         assert!(!carried.approved, "nothing approved it yet");
 
         let merged = state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .pr
             .as_mut()
@@ -1082,7 +1307,7 @@ mod tests {
         assert!(carried.approved);
 
         // A local landing opens no pull request at all.
-        state.tasks.get_mut("T1").expect("the fixture's task").pr = None;
+        state.task_mut("T1").expect("the fixture's task").pr = None;
         let local = snapshot(&state, NOW);
         assert!(local.tasks[0].pr.is_none());
     }
@@ -1127,8 +1352,7 @@ mod tests {
             });
         }
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .and_then(|task| task.attempts.last_mut())
             .and_then(|attempt| attempt.report.as_mut())
             .expect("a report")
@@ -1141,8 +1365,8 @@ mod tests {
             state.apply(event).expect("the review folds");
         }
         state.run.as_mut().expect("run").run_id = run_id.to_string();
-        state.tasks.get_mut("T1").expect("task").approved_head = Some("abc1234".to_string());
-        state.tasks.get_mut("T1").expect("task").pr = Some(shprd_core::state::PrInfo {
+        state.task_mut("T1").expect("task").approved_head = Some("abc1234".to_string());
+        state.task_mut("T1").expect("task").pr = Some(shprd_core::state::PrInfo {
             number: 12,
             url: "https://example.invalid/pr/12".to_string(),
             head: "shprd/r1/T1".to_string(),
@@ -1184,12 +1408,88 @@ mod tests {
     }
 
     #[test]
+    fn needs_you_is_one_list_with_its_count() {
+        use crate::dto::{CardKindDto, NeedDto, NeedsYouKindDto};
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let need =
+            |seq: u64, key: &str, for_you: bool, kind: CardKindDto, task: Option<&str>| NeedDto {
+                task: task.map(str::to_string),
+                body: format!("run-wide {seq}"),
+                default_action: String::new(),
+                seq,
+                kind,
+                actions: vec![],
+                key: key.to_string(),
+                for_you,
+            };
+        snap.needs = vec![
+            need(1, "k", true, CardKindDto::Decision, None),
+            // The same key: one row.
+            need(2, "k", true, CardKindDto::Decision, None),
+            // Not the person's, a notice, a task's: no run-wide row.
+            need(3, "o", false, CardKindDto::Decision, None),
+            need(4, "n", true, CardKindDto::Notice, None),
+            need(5, "t", true, CardKindDto::Decision, Some("T1")),
+        ];
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.clone().expect("a list");
+        // The count is the rows the person has to act on: the badge cannot say 1
+        // beside an empty list, and an empty list says 0.
+        assert_eq!(list.count as usize, list.items.len());
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].kind, NeedsYouKindDto::RunWide);
+
+        snap.needs.clear();
+        crate::snapshot::apply_needs_you(&mut snap);
+        assert_eq!(snap.needs_you.expect("a list").count, 0);
+    }
+
+    #[test]
+    fn a_task_card_is_for_you_exactly_when_the_list_has_its_row() {
+        use crate::dto::{CardKindDto, NeedDto};
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        let id = snap.tasks[0].id.clone();
+        snap.tasks[0].derived.status = DerivedStatusDto::Working;
+        snap.tasks[0].derived.for_you = false;
+        let need = |seq: u64, task: Option<&str>| NeedDto {
+            task: task.map(str::to_string),
+            body: format!("card {seq}"),
+            default_action: String::new(),
+            seq,
+            kind: CardKindDto::Decision,
+            actions: vec![],
+            key: format!("k{seq}"),
+            // The builder marks every task card for you.
+            for_you: true,
+        };
+        snap.needs = vec![need(1, Some(&id)), need(2, None)];
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.clone().expect("a list");
+        // An operational task card has no row, so it is not for you.
+        assert!(!snap.needs[0].for_you);
+        let for_you = snap.needs.iter().filter(|n| n.for_you).count();
+        assert_eq!(for_you, list.items.len());
+        assert_eq!(for_you as u32, list.count);
+
+        // A task that reads Needs you for the person has a row, and its card follows.
+        snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
+        snap.tasks[0].derived.for_you = true;
+        snap.needs[0].for_you = true;
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.clone().expect("a list");
+        assert!(snap.needs[0].for_you);
+        let for_you = snap.needs.iter().filter(|n| n.for_you).count();
+        assert_eq!(for_you, list.items.len());
+        assert_eq!(for_you as u32, list.count);
+    }
+
+    #[test]
     fn a_landed_task_keeps_no_needs_you_card() {
         // The M9 gate found `/api/state` still listing the escalation that held a
         // task back after the task had landed: a board reading `needs` would ask
         // a person to approve work that is already in.
         let mut state = run_with_a_task();
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: "T1 is ready to land: run `shprd approve T1`".to_string(),
             default_action: "wait for a human to approve T1".to_string(),
@@ -1201,11 +1501,8 @@ mod tests {
         assert_eq!(open.needs.len(), 1, "the task still waits on a person");
 
         // Landing the task resolves it: nothing is left to decide.
-        state
-            .tasks
-            .get_mut("T1")
-            .expect("the fixture's task")
-            .status = shprd_core::state::TaskStatus::Integrated;
+        state.task_mut("T1").expect("the fixture's task").status =
+            shprd_core::state::TaskStatus::Integrated;
         let landed = snapshot(&state, NOW);
         assert!(
             landed.needs.is_empty(),
@@ -1214,7 +1511,7 @@ mod tests {
         );
 
         // A run-wide escalation is not a task's, so it stays.
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: None,
             body: "the orchestrator is waiting on its own prompt".to_string(),
             default_action: "answer it in its tab".to_string(),
@@ -1230,7 +1527,7 @@ mod tests {
     #[test]
     fn a_failed_task_with_a_queued_retry_reads_queued() {
         let mut state = run_with_a_task();
-        state.tasks.get_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
+        state.task_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
         let mut snap = snapshot(&state, NOW);
         assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
         super::apply_start_queue(&mut snap, &[String::from("T1")]);
@@ -1249,8 +1546,7 @@ mod tests {
         // failure it named has been answered, so both its lists drop it.
         let mut state = run_with_a_task();
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1270,7 +1566,7 @@ mod tests {
             1,
             2,
         );
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: body.clone(),
             default_action: String::from("retry, take it, or drop it"),
@@ -1278,7 +1574,7 @@ mod tests {
             by_agent: false,
             at_ms: 0,
         });
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
             AskRecord {
                 id: shprd_core::gate::rounds_spent_ask(1),
@@ -1302,8 +1598,7 @@ mod tests {
         // A newer attempt answers both: the card is about attempt 1, and the
         // task is on attempt 2.
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1333,8 +1628,7 @@ mod tests {
         // has answered it.
         let mut state = run_with_a_task();
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1349,7 +1643,7 @@ mod tests {
                 gates: Vec::new(),
                 reviews: Vec::new(),
             });
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: format!(
                 "{}no workspace",
@@ -1364,8 +1658,7 @@ mod tests {
         assert_eq!(waiting.needs.len(), 1, "{:?}", waiting.needs);
 
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1393,8 +1686,7 @@ mod tests {
         // is in the log.
         let mut state = run_with_a_task();
         state
-            .tasks
-            .get_mut("T1")
+            .task_mut("T1")
             .expect("the fixture's task")
             .attempts
             .push(shprd_core::state::Attempt {
@@ -1425,7 +1717,7 @@ mod tests {
             1,
             1,
         );
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: body.clone(),
             default_action: String::from(shprd_core::gate::ESCALATION_ACTION),
@@ -1433,7 +1725,7 @@ mod tests {
             by_agent: false,
             at_ms: 0,
         });
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), shprd_core::gate::rounds_spent_ask(1)),
             AskRecord {
                 id: shprd_core::gate::rounds_spent_ask(1),
@@ -1472,11 +1764,8 @@ mod tests {
 
         // Dropping it is the verb the card named: once it is in the log there
         // is nothing left to ask.
-        state
-            .tasks
-            .get_mut("T1")
-            .expect("the fixture's task")
-            .status = shprd_core::state::TaskStatus::Dropped;
+        state.task_mut("T1").expect("the fixture's task").status =
+            shprd_core::state::TaskStatus::Dropped;
         let dropped = snapshot(&state, NOW);
         assert!(dropped.needs.is_empty(), "{:?}", dropped.needs);
     }
@@ -1486,7 +1775,7 @@ mod tests {
         // Bug 4 of gate run #4: the row said Working while the card sat in
         // `needs`. The derived word and the card now come from one place.
         let mut state = run_with_a_task();
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
             body: String::from("T1: the engine's review did not start: no workspace yet"),
             default_action: String::from("create the workspace"),
@@ -1517,15 +1806,15 @@ mod tests {
         // `GET /api/asks` — otherwise a card would offer an ask that answers
         // with `Expired`.
         let mut state = RunState::default();
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "open".to_string()),
             record("open", None, None),
         );
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "expired".to_string()),
             record("expired", Some(5_000), None),
         );
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "answered".to_string()),
             record("answered", None, Some("allow")),
         );
@@ -1548,7 +1837,7 @@ mod tests {
             "the stored state stays its own field"
         );
 
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "ask-1".to_string()),
             record("ask-1", None, None),
         );
@@ -1561,7 +1850,7 @@ mod tests {
         );
 
         // The answer takes it back out.
-        state.asks.insert(
+        std::sync::Arc::make_mut(&mut state.asks).insert(
             ("T1".to_string(), "ask-1".to_string()),
             record("ask-1", None, Some("allow")),
         );
@@ -1736,6 +2025,7 @@ mod tests {
                 checks_passed: self.checks,
                 merged: false,
                 head_sha: "feed123".into(),
+                checks_detail: Default::default(),
             })
         }
         fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {
@@ -1898,6 +2188,7 @@ mod tests {
                 checks_passed: Some(true),
                 merged: false,
                 head_sha: self.0.borrow().clone(),
+                checks_detail: Default::default(),
             })
         }
         fn merge(&self, _: u64, _: &str) -> Result<(), shprd_git::forge::ForgeError> {
@@ -2289,7 +2580,7 @@ mod tests {
         assert_eq!(snapshot(&run_with_a_task(), NOW).integration_pr, None);
         // Landed: the card names where it merges and how many landed.
         let mut landed = run_with_a_task();
-        landed.tasks.get_mut("T1").expect("T1").status = shprd_core::state::TaskStatus::Integrated;
+        landed.task_mut("T1").expect("T1").status = shprd_core::state::TaskStatus::Integrated;
         let pr = snapshot(&landed, NOW).integration_pr.expect("shown");
         assert_eq!(
             (pr.base.as_str(), pr.branch.as_str(), pr.landed),
@@ -2328,6 +2619,36 @@ mod tests {
             Some(shprd_views::derived::LANDING)
         );
         assert!(!snap.tasks[0].derived.for_you);
+    }
+
+    #[test]
+    fn a_held_branch_moved_card_has_a_counted_row_and_is_for_you() {
+        use crate::dto::{CardKindDto, NeedDto, NeedsYouKindDto};
+        for status in [DerivedStatusDto::NeedsYou, DerivedStatusDto::Ready] {
+            let mut snap = snapshot(&run_with_a_task(), NOW);
+            let id = snap.tasks[0].id.clone();
+            snap.tasks[0].derived.status = status;
+            snap.tasks[0].derived.for_you = false;
+            snap.needs = vec![NeedDto {
+                task: Some(id.clone()),
+                body: shprd_core::tick::needs_you_body_moved(&id),
+                default_action: String::new(),
+                seq: 1,
+                kind: CardKindDto::Decision,
+                actions: vec![],
+                key: "moved".into(),
+                for_you: true,
+            }];
+            let mut waits = LandWaits::default();
+            waits.held.insert(id.clone(), "moved".to_string());
+            crate::snapshot::apply_landing(&mut snap, &waits);
+            crate::snapshot::apply_needs_you(&mut snap);
+            assert!(snap.tasks[0].derived.for_you, "{status:?}");
+            assert!(snap.needs[0].for_you, "{status:?}");
+            let list = snap.needs_you.expect("a list");
+            assert_eq!(list.count, 1, "{status:?}");
+            assert_eq!(list.items[0].kind, NeedsYouKindDto::Task);
+        }
     }
 
     #[test]
@@ -2373,7 +2694,7 @@ mod tests {
             snap.tasks[0].derived
         );
         // An operational card: not the person's (an agent's ask is, see the views test).
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             seq: 90,
             task: Some("T1".to_string()),
             body: "review brief not delivered".to_string(),
@@ -2415,12 +2736,11 @@ mod tests {
             ("T6", S::Passed),
             ("T7", S::Working),
         ] {
-            state.tasks.get_mut(id).expect(id).status = status;
+            state.task_mut(id).expect(id).status = status;
         }
         let mut ask = record("ask-1", None, None);
         ask.task = "T7".to_string();
-        state
-            .asks
+        std::sync::Arc::make_mut(&mut state.asks)
             .insert(("T7".to_string(), "ask-1".to_string()), ask);
         let mut snap = snapshot(&state, NOW);
         let mut landing = LandWaits::default();
@@ -2449,7 +2769,7 @@ mod tests {
         // The release / integration PR card is the person's too: it shows once
         // every task has landed or been dropped.
         for id in ["T1", "T2", "T5", "T6", "T7"] {
-            state.tasks.get_mut(id).expect(id).status = S::Integrated;
+            state.task_mut(id).expect(id).status = S::Integrated;
         }
         assert!(snapshot(&state, NOW).integration_pr.is_some());
     }
@@ -2465,7 +2785,7 @@ mod tests {
             worktree: "/wt".to_string(),
             branch: "b".to_string(),
         }]);
-        state.escalations.push(shprd_core::state::Escalation {
+        std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             seq: 90,
             task: Some("T1".to_string()),
             body: "review brief not delivered".to_string(),
@@ -2489,8 +2809,8 @@ mod tests {
             by_agent,
             at_ms: 0,
         };
-        state.escalations.push(escalation(90, false));
-        state.escalations.push(escalation(91, true));
+        std::sync::Arc::make_mut(&mut state.escalations).push(escalation(90, false));
+        std::sync::Arc::make_mut(&mut state.escalations).push(escalation(91, true));
         let needs = snapshot(&state, NOW).needs;
         let for_you = |seq| {
             needs

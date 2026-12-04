@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use anyhow::anyhow;
 use shprd_core::config::{self, Config, MergePolicy};
 use shprd_core::event::{Event, EventKind, ResourceAction, ResourceKind};
-use shprd_core::gate::REVIEW_GATE;
 use shprd_core::rules;
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_git::forge::{FakeForge, Forge, GhForge};
@@ -66,7 +65,7 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
         return land_task(ctx, args, home, task);
     }
     let config = load_config(ctx, home)?;
-    let (state, events) = ctx.load()?;
+    let (state, events) = ctx.load_owned()?;
     let run = state.run.as_ref().ok_or_else(|| {
         CliError::Invalid(anyhow!(
             "no run yet: start one with `shprd run start` before landing"
@@ -141,7 +140,7 @@ fn land_task(
         shprd_git::integrate::lock_land_in(&layout, &repo_name, task_id)
             .map_err(|err| CliError::other(anyhow!(err).context("taking the land lock")))?
     };
-    let (state, events) = ctx.load()?;
+    let (state, events) = ctx.load_owned()?;
     let run = state.run.as_ref().ok_or_else(|| {
         CliError::Invalid(anyhow!(
             "no run yet: start one with `shprd run start` before landing"
@@ -245,9 +244,11 @@ fn land_task(
         task: task_id,
         branch: &branch,
         base: &base,
+        tip: &head,
         title: &title,
         body: &body_file,
         has_work,
+        checks_accepted: rules::accepted_failed_ci(task),
     };
     let forge = forge(&worktree, &gh_user(&home, &ctx.root))?;
     let policy = config.land.policy_for(&base);
@@ -256,6 +257,9 @@ fn land_task(
         // A branch that clashes with what landed after it is closed out and
         // sent back for a fresh attempt: the planner does the sending.
         Err(err @ land::LandError::Conflict { pr, .. }) => {
+            // Recorded first: a record the rules refuse must not leave the pull
+            // request closed with nothing changed.
+            record_conflict(ctx, task, task_id, &base, &err)?;
             if let Some(number) = pr {
                 // Best effort: a pull request that cannot be closed is left for
                 // a human, and the new attempt opens its own.
@@ -268,7 +272,6 @@ fn land_task(
                     });
                 }
             }
-            record_conflict(ctx, task, task_id, &base, &err)?;
             return Err(CliError::Invalid(anyhow!(conflict_message(task_id, &err))));
         }
         // These three leave the pull request where a human can look at it, and
@@ -518,6 +521,22 @@ fn record_landing(
     base: &str,
     landed: &land::Landed,
 ) -> Result<(), CliError> {
+    // A pull request record that fails to commit must not stop the landing
+    // from being recorded: the merge already happened on the forge, and
+    // without `TaskLanded` the task would never read as landed. The first
+    // error is returned after both were tried.
+    let pr_recorded = record_task_pr(ctx, events, task_id, landed);
+    record_task_landed(ctx, events, task_id, base, landed)?;
+    pr_recorded
+}
+
+/// Records the task's pull request, once per number and head.
+fn record_task_pr(
+    ctx: &Ctx,
+    events: &[Event],
+    task_id: &str,
+    landed: &land::Landed,
+) -> Result<(), CliError> {
     if let Some(pr) = landed.pr() {
         let known = events.iter().any(|event| {
             matches!(
@@ -527,6 +546,26 @@ fn record_landing(
             )
         });
         if !known {
+            // The pull request exists because the task branch was pushed:
+            // record that remote branch so the janitor can delete it once the
+            // pull request merges (it was never recorded, and piled up).
+            let live = RunState::fold(events).ok().is_some_and(|state| {
+                matches!(
+                    state
+                        .resources
+                        .get(&(ResourceKind::RemoteBranch, pr.head.clone()))
+                        .map(|record| record.status),
+                    Some(shprd_core::state::ResourceStatus::Live)
+                )
+            });
+            if !live {
+                ctx.commit(EventKind::Resource {
+                    action: ResourceAction::Created,
+                    kind: ResourceKind::RemoteBranch,
+                    name: pr.head.clone(),
+                    task: Some(task_id.to_string()),
+                })?;
+            }
             let event = ctx.commit(EventKind::TaskPrOpened {
                 task: task_id.to_string(),
                 number: pr.number,
@@ -536,6 +575,17 @@ fn record_landing(
             crate::cmd::emit(ctx, &event)?;
         }
     }
+    Ok(())
+}
+
+/// Records the task's landing outcome, once per head and outcome.
+fn record_task_landed(
+    ctx: &Ctx,
+    events: &[Event],
+    task_id: &str,
+    base: &str,
+    landed: &land::Landed,
+) -> Result<(), CliError> {
     let Some(outcome) = landed.outcome() else {
         return Ok(());
     };
@@ -626,6 +676,7 @@ fn integrated_tasks(state: &RunState) -> Vec<&Task> {
     state
         .tasks
         .values()
+        .map(|task| &**task)
         .filter(|task| task.status == TaskStatus::Integrated)
         .collect()
 }
@@ -808,67 +859,10 @@ fn review_marker(state: &RunState) -> String {
 /// One line per integrated task whose latest attempt lacks an independent,
 /// passing review.
 fn review_gaps(state: &RunState) -> Vec<String> {
-    let mut gaps = Vec::new();
-    for task in integrated_tasks(state) {
-        let Some(attempt) = task.latest_attempt() else {
-            gaps.push(format!("{}: no attempt to review", task.id));
-            continue;
-        };
-        if attempt.reviews.is_empty() {
-            gaps.push(format!(
-                "{}: no review was requested for attempt {}",
-                task.id, attempt.n
-            ));
-            continue;
-        }
-        if !attempt.reviews.iter().any(|review| !review.degraded) {
-            let reviewers: Vec<&str> = attempt
-                .reviews
-                .iter()
-                .map(|review| review.reviewer.as_str())
-                .collect();
-            gaps.push(format!(
-                "{}: every review requested for attempt {} was degraded ({})",
-                task.id,
-                attempt.n,
-                reviewers.join(", ")
-            ));
-            continue;
-        }
-        // A human who overrode the review gate took the decision themselves:
-        // that is not a cross-vendor review, and the body has to say so.
-        if let Some(override_record) = task
-            .overrides
-            .iter()
-            .rev()
-            .find(|record| record.rule == REVIEW_GATE)
-        {
-            gaps.push(format!(
-                "{}: the review gate was overridden ({})",
-                task.id, override_record.reason
-            ));
-            continue;
-        }
-        let verdict = attempt
-            .gates
-            .iter()
-            .rev()
-            .find(|gate| gate.gate == REVIEW_GATE);
-        match verdict {
-            // A pass with no provenance proves only that something recorded a
-            // pass: no reviewer wrote the findings it names.
-            Some(gate) if gate.passed && gate.source.is_none() => gaps.push(format!(
-                "{}: review verdict has no reviewer provenance",
-                task.id
-            )),
-            Some(gate) if gate.passed => {}
-            _ => gaps.push(format!(
-                "{}: attempt {} has no passed review gate",
-                task.id, attempt.n
-            )),
-        }
-    }
-    gaps
+    integrated_tasks(state)
+        .into_iter()
+        .filter_map(shprd_views::pr::review_gap)
+        .collect()
 }
 
 /// The short form of a sha, for the human line.
@@ -1047,8 +1041,10 @@ pub(crate) fn load_config(ctx: &Ctx, home: Option<&Path>) -> Result<Config, CliE
     let home = resolve_home(home)?;
     let global = home.join(".config").join("shprd").join("config.toml");
     let repo = ctx.root.join(".shprd").join("config.toml");
-    config::load(Some(&global), Some(&repo))
-        .map_err(|err| CliError::other(anyhow!(err).context("loading the config")))
+    let base = config::load(Some(&global), Some(&repo))
+        .map_err(|err| CliError::other(anyhow!(err).context("loading the config")))?;
+    // The mode comes from the settings, as the pass and the Settings page read it.
+    Ok(shprd_server::tick::pass_config(&home, &ctx.root, &base).0)
 }
 
 /// The name of the repository directory, which keeps repos apart on disk.
@@ -1063,6 +1059,7 @@ pub(crate) fn repo_name(ctx: &Ctx) -> Result<String, CliError> {
 mod tests {
     use super::*;
     use shprd_core::event::{Actor, Finding, ReportStatus, ReviewSource, Severity};
+    use shprd_core::gate::REVIEW_GATE;
     use shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE;
 
     /// A landing in a repository whose remote is at GitHub goes through the
@@ -1266,7 +1263,7 @@ mod tests {
         assert!(marker.starts_with(REVIEW_DEGRADED), "{marker}");
         assert!(!marker.contains(REVIEW_PASSED), "{marker}");
         assert!(marker.contains("T1"), "{marker}");
-        assert!(marker.contains("every review requested"), "{marker}");
+        assert!(marker.contains("review that passed attempt"), "{marker}");
         assert!(marker.contains("w2"), "{marker}");
     }
 

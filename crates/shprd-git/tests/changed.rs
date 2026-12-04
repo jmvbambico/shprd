@@ -2,7 +2,10 @@
 
 mod support;
 
-use shprd_git::changed::{changed_paths, only_base_merged_since, protected_touches, task_changes};
+use shprd_git::changed::{
+    beyond_conflict_resolution, changed_paths, only_base_merged_since, protected_touches,
+    task_changes,
+};
 
 use support::Repo;
 
@@ -326,4 +329,112 @@ fn a_merge_that_comes_with_an_edit_of_the_tasks_own_is_a_change() {
     let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
         .unwrap_or_else(|err| panic!("{err}"));
     assert!(!only, "the task's own diff changed");
+}
+
+/// A task branch `t1` that rewrote `shared.txt`, and `main` moved on to rewrite
+/// the same line, so merging `main` into `t1` clashes.
+fn clashing_task(repo: &Repo) -> String {
+    repo.commit("shared.txt", "base\n", "shared");
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("shared.txt", "mine\n", "t1 own");
+    repo.commit("own.txt", "own work\n", "t1 own file");
+    let accepted = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("shared.txt", "theirs\n", "main moves");
+    repo.commit("other.txt", "unrelated\n", "main moves too");
+    repo.git(&["checkout", "t1"]);
+    accepted
+}
+
+fn merge_resolving(repo: &Repo) {
+    // The merge stops on the clash; the worker writes the resolution.
+    let _ = std::process::Command::new("git")
+        .args(["merge", "--no-edit", "main"])
+        .current_dir(&repo.path)
+        .output();
+    repo.write("shared.txt", "mine and theirs\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "--no-edit"]);
+}
+
+#[test]
+fn a_redo_that_only_merged_cleanly_has_nothing_beyond_the_merge() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("own.txt", "own work\n", "t1 own file");
+    let accepted = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("other.txt", "unrelated\n", "main moves");
+    repo.git(&["checkout", "t1"]);
+    repo.git(&["merge", "--no-edit", "main"]);
+    let head = repo.head_sha();
+    let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(delta, Some(String::new()), "{delta:?}");
+}
+
+#[test]
+fn a_resolution_the_worker_wrote_in_a_conflicted_file_is_part_of_the_delta() {
+    let repo = Repo::new();
+    let accepted = clashing_task(&repo);
+    merge_resolving(&repo);
+    let head = repo.head_sha();
+    let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .unwrap_or_else(|| panic!("a delta was expected"));
+    assert!(delta.contains("shared.txt"), "{delta}");
+    assert!(delta.contains("+mine and theirs"), "{delta}");
+}
+
+#[test]
+fn a_redo_that_also_changed_other_code_shows_that_change() {
+    let repo = Repo::new();
+    let accepted = clashing_task(&repo);
+    merge_resolving(&repo);
+    repo.commit("own.txt", "own work, reworked\n", "also reworked");
+    let head = repo.head_sha();
+    let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .unwrap_or_else(|| panic!("a delta was expected"));
+    assert!(delta.contains("+own work, reworked"), "{delta}");
+    assert!(
+        !delta.contains("other.txt"),
+        "main's own work is not the delta: {delta}"
+    );
+}
+
+#[test]
+fn a_redo_that_does_not_contain_the_accepted_head_cannot_be_judged() {
+    let repo = Repo::new();
+    let accepted = clashing_task(&repo);
+    repo.git(&["checkout", "-b", "t2", "main"]);
+    repo.commit("own.txt", "redone from scratch\n", "redo");
+    let head = repo.head_sha();
+    let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(delta, None);
+}
+
+#[test]
+fn a_conflict_committed_as_its_markers_gives_the_files_full_diff_not_a_sentence() {
+    let repo = Repo::new();
+    let accepted = clashing_task(&repo);
+    // The worker commits the conflicted file exactly as the merge wrote it, so
+    // the resolution diffs to nothing against the merge's own tree.
+    let _ = std::process::Command::new("git")
+        .args(["merge", "--no-edit", "main"])
+        .current_dir(&repo.path)
+        .output();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "--no-edit"]);
+    let head = repo.head_sha();
+    let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .unwrap_or_else(|| panic!("a delta was expected"));
+    assert!(delta.contains("shared.txt"), "{delta}");
+    assert!(
+        delta.contains("diff --git"),
+        "the reviewer gets the conflicted file's diff against the accepted commit: {delta}"
+    );
+    assert!(delta.contains("theirs"), "{delta}");
 }

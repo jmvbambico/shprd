@@ -112,7 +112,68 @@ impl Fixture {
 
     /// `PUT /api/settings` with one body.
     async fn put(&self, body: Value) -> (StatusCode, Value) {
-        self.send(Method::PUT, "/api/settings", Some(body)).await
+        self.put_as(body, true).await
+    }
+
+    /// `PUT /api/settings`, as the desktop sends it: with the person's user key
+    /// when `with_key`, which the merge mode and a role's permission need (NS2).
+    async fn put_as(&self, body: Value, with_key: bool) -> (StatusCode, Value) {
+        let key_file = shprd_remote::user_key_file(self.home.path());
+        // Only the writes the person alone may make carry the key, so only they
+        // pay for the password's hash.
+        let also = body["also"].as_array().cloned().unwrap_or_default();
+        let needs = std::iter::once(&body["key"])
+            .chain(also.iter().map(|more| &more["key"]))
+            .any(|name| {
+                shprd_core::settings::Key::parse(name.as_str().unwrap_or_default())
+                    .is_ok_and(|key| key.needs_person())
+            });
+        if with_key && needs && !key_file.exists() {
+            let (status, reply) = self
+                .send(
+                    Method::POST,
+                    "/api/password",
+                    Some(json!({"password": "a long enough password"})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "the fixture's password: {reply}");
+        }
+        let mut request = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("x-shprd", "1")
+            .header(header::CONTENT_TYPE, "application/json");
+        if with_key
+            && needs
+            && let Ok(key) = fs::read_to_string(&key_file)
+        {
+            request = request.header("x-shprd-user-key", key.trim());
+        }
+        let response = self
+            .app
+            .router()
+            .oneshot(
+                request
+                    .body(Body::from(body.to_string()))
+                    .expect("the request"),
+            )
+            .await
+            .expect("an answer");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("the body is JSON")
+        };
+        (status, body)
     }
 
     /// The person's settings file.
@@ -654,4 +715,160 @@ async fn every_harness_is_accepted_in_every_slot() {
         "harness x role x position: {accepted} writes accepted, {cross_vendor} refused as cross-vendor"
     );
     assert!(accepted > 40, "{accepted}");
+}
+
+/// NS2: over the token door the merge mode and a role's permission need the
+/// person's proof, so an agent holding only the token cannot skip Accept.
+#[tokio::test]
+async fn the_merge_mode_and_a_role_permission_need_the_user_key() {
+    let fixture = Fixture::new();
+    for body in [
+        json!({"key": "tasks.merge", "value": "auto"}),
+        json!({"key": "roles.worker.perm", "value": "auto"}),
+    ] {
+        let (status, reply) = fixture.put_as(body.clone(), false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {reply}");
+    }
+    assert!(!fixture.settings_file().exists(), "nothing was written");
+    // A setting that is not the person's own decision still goes through.
+    let (status, reply) = fixture
+        .put_as(
+            json!({"key": "roles.worker.title", "value": "Builder"}),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // With the key the merge mode is written.
+    let (status, reply) = fixture
+        .put(json!({"key": "tasks.merge", "value": "auto"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+/// MS2: the check reads the parsed key, so the old name `land.merge`, padding
+/// around the key and a role id in another case go round nothing.
+#[tokio::test]
+async fn an_alias_or_padded_merge_key_needs_the_user_key_too() {
+    let fixture = Fixture::new();
+    for key in [
+        "land.merge",
+        " tasks.merge",
+        "tasks.merge  ",
+        "\tland.merge\n",
+        "roles.Worker.perm ",
+    ] {
+        let (status, reply) = fixture
+            .put_as(json!({"key": key, "value": "auto"}), false)
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "`{key}` with no key: {reply}"
+        );
+    }
+    assert!(!fixture.settings_file().exists(), "nothing was written");
+    let (status, reply) = fixture
+        .put(json!({"key": "land.merge", "value": "auto"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "the alias with the key: {reply}");
+}
+
+/// ND16: a password file that cannot be read is refused in words that name it,
+/// not with a demand for a "current" password the page has no box for.
+#[tokio::test]
+async fn an_unreadable_password_file_is_refused_in_words_that_name_it() {
+    let fixture = Fixture::new();
+    let file = fixture._state.path().join("web-auth.json");
+    fs::write(&file, "{ not json").expect("a broken password file");
+    let (status, reply) = fixture
+        .send(
+            Method::POST,
+            "/api/password",
+            Some(json!({"password": "a long enough password"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    let message = reply["message"].as_str().unwrap_or_default();
+    assert!(message.contains("could not be read"), "{message}");
+    assert!(message.contains("web-auth.json"), "{message}");
+    assert!(!message.contains("current password"), "{message}");
+}
+
+/// NS9: the "current password" check on `POST /api/password` goes through the
+/// rate-limited check, so a process with only the token cannot guess at speed.
+#[tokio::test]
+async fn guessing_the_current_password_with_the_token_is_rate_limited() {
+    let fixture = Fixture::new();
+    let (status, reply) = fixture
+        .send(
+            Method::POST,
+            "/api/password",
+            Some(json!({"password": "a long enough password"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut limited = false;
+    for _ in 0..12 {
+        let (status, _) = fixture
+            .send(
+                Method::POST,
+                "/api/password",
+                Some(json!({"password": "another long password", "current": "wrong guess"})),
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    assert!(limited, "twelve wrong guesses must hit the limit");
+}
+
+/// SHP-235: a repository's program switch is judged with the values it takes as
+/// one write: the program alone is refused under an Everywhere access mode it
+/// lacks, and that mode alone is refused under the old program.
+#[tokio::test]
+async fn a_repo_program_switch_goes_through_with_values_that_fit_it() {
+    let fixture = Fixture::new();
+    for (key, value) in [
+        ("roles.worker.agent", "claude"),
+        ("roles.worker.perm", "bypassPermissions"),
+    ] {
+        let (status, reply) = fixture.put(json!({"key": key, "value": value})).await;
+        assert_eq!(status, StatusCode::OK, "{key}: {reply}");
+    }
+    let (status, reply) = fixture
+        .put(json!({"key": "roles.worker.agent", "value": "codex", "for_repo": true}))
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the program alone does not fit: {reply}"
+    );
+    let (status, reply) = fixture
+        .put(json!({"key": "roles.worker.perm", "value": "read-only", "for_repo": true}))
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the mode alone does not fit claude: {reply}"
+    );
+    let (status, reply) = fixture
+        .put(json!({
+            "key": "roles.worker.agent", "value": "codex", "for_repo": true,
+            "also": [{"key": "roles.worker.perm", "value": "read-only"}],
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "together they fit: {reply}");
+    let document = fixture.settings().await;
+    assert_eq!(row(&document, "roles.worker.agent")["value"], "codex");
+    assert_eq!(row(&document, "roles.worker.perm")["value"], "read-only");
+    assert_eq!(row(&document, "roles.worker.perm")["source"], "repo_entry");
+    // Everywhere is not touched.
+    assert_eq!(
+        row(&document, "roles.worker.perm")["yours"],
+        "bypassPermissions"
+    );
+    assert!(fixture.settings_text().contains("bypassPermissions"));
 }

@@ -29,7 +29,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, spaces, theme } from "herdr";
 
-import { UNCHANGED, activeFolder, attach, alive, singleFlight, POLL_WAIT } from "./lib/client.js";
+import { UNCHANGED, activeFolder, attach, alive, singleFlight } from "./lib/client.js";
 import { canReview } from "./lib/accept.js";
 import { icon, openAccept, openTaskChat } from "./lib/panel.js";
 import { herdrSpaceOf } from "./lib/tree.js";
@@ -55,6 +55,12 @@ const LINE = 18;
 const EXPIRE_MS = 1000;
 /** How long to wait before looking for a service that is not there, ms. */
 const RETRY_MS = 5000;
+/**
+ * The long poll's wait in seconds. It is only a slow backstop now: the reader's token
+ * (`look`) wakes the toasts the moment a board moves, so an idle window asks once per
+ * this wait instead of every five seconds (MD6).
+ */
+const TOAST_POLL_WAIT = 20;
 
 /** How many dismissed toast ids the copy remembers. */
 const DISMISSED_KEPT = 200;
@@ -74,7 +80,9 @@ export default class Toasts extends View {
     // still told (the ledger's sequence is continuous across a restart).
     this.cursors = new Map();
     // The id of the standing pass failure already told (see `absorb`).
-    this.passTold = null;
+    // One per repository (by its directory), so two repositories with standing failures do not
+    // re-toast on every switch (ND24).
+    this.passTold = new Map();
     this.dir = null;
     this.checked = null;
     this.shown = "";
@@ -131,7 +139,8 @@ export default class Toasts extends View {
             this.absorb([], this.state);
             cx.notify();
           }
-          const change = await this.client.changes(this.since, POLL_WAIT);
+          // A shorter wait than the board panes': a switch of repository is noticed between polls.
+          const change = await this.client.changes(this.since, TOAST_POLL_WAIT);
           if (change) {
             const ahead = Number.isInteger(change.seq) ? change.seq : this.since;
             this.since = Math.max(this.since, ahead);
@@ -211,7 +220,18 @@ export default class Toasts extends View {
           const answer = await this.client.state(this.state?.version ?? null);
           if (answer === UNCHANGED) return;
           this.state = answer;
-          this.absorb([], this.state);
+          // The events since the cursor, read at once (the token says the board moved),
+          // so the long poll is not what tells the news.
+          let events = [];
+          if (this.since !== null) {
+            const change = await this.client.changes(this.since, 0);
+            if (change) {
+              const ahead = Number.isInteger(change.seq) ? change.seq : this.since;
+              this.since = Math.max(this.since, ahead);
+              events = change.events ?? [];
+            }
+          }
+          this.absorb(events, this.state);
           cx.notify();
         } catch {
           this.client = null;
@@ -228,11 +248,17 @@ export default class Toasts extends View {
     // KEEP_MS or behind newer news, and the next board read would otherwise add
     // it again as new; only a different failure, or the same one after a pass
     // that failed nothing, is told again.
+    // Every failed step is part of the key, not only the first one.
+    const dir = this.dir ?? "";
+    this.passTold ??= new Map();
     if (!pass) {
-      if (state?.last_tick) this.passTold = null;
-    } else if (pass.id !== this.passTold) {
-      this.passTold = pass.id;
-      items.push(pass);
+      if (state?.last_tick) this.passTold.delete(dir);
+    } else {
+      const key = `${pass.id}|${(state?.last_tick?.failed ?? []).map((f) => `${f?.step}:${f?.task ?? ""}`).join(",")}`;
+      if (key !== this.passTold.get(dir)) {
+        this.passTold.set(dir, key);
+        items.push(pass);
+      }
     }
     if (items.length === 0) return;
     this.items = mergeNews(this.items, items);

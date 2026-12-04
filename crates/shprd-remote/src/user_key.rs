@@ -64,9 +64,16 @@ impl UserKey {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|err| RemoteError::io(parent, err))?;
         }
-        let temporary = self.path.with_extension("key.tmp");
+        // A name of its own per call: two renewals at once must not share one
+        // temporary file (NS32).
+        let temporary = self
+            .path
+            .with_extension(format!("key.{}.tmp", random_hex(8)?));
         write_private(&temporary, key.as_bytes())?;
-        fs::rename(&temporary, &self.path).map_err(|err| RemoteError::io(&self.path, err))
+        fs::rename(&temporary, &self.path).map_err(|err| {
+            let _ = fs::remove_file(&temporary);
+            RemoteError::io(&self.path, err)
+        })
     }
 
     /// Writes a key only when there is none.

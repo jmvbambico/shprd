@@ -45,6 +45,7 @@ import {
   parseChange,
   readChange,
   sameChange,
+  settingsStamp,
 } from "../mods/lib/watch.js";
 
 /** A fake `fetch`: `routes` maps a URL path to `{status, body}` or a function. */
@@ -482,6 +483,9 @@ test("a refusal body without words still says something", () => {
 
 test("the change file is parsed, and a partial one is not a change", () => {
   assert.deepEqual(parseChange('{"seq": 4, "at_ms": 100}'), { seq: 4, at: 100 });
+  assert.deepEqual(parseChange('{"seq": 4, "at_ms": 100, "stamp": 90, "chat": 2}'), { seq: 4, at: 100, stamp: 90, chat: 2 });
+  assert.equal(settingsStamp({ seq: 4, at: 100, stamp: 90, chat: 2 }), settingsStamp({ seq: 4, at: 250, stamp: 90, chat: 3 }), "a transcript poke is no new stamp");
+  assert.notEqual(settingsStamp({ seq: 4, at: 100 }), settingsStamp({ seq: 4, at: 250 }), "an older service stamps by its write time");
   assert.deepEqual(parseChange('{"seq": 4}'), { seq: 4, at: null });
   assert.deepEqual(parseChange('{"at_ms": 100}'), { seq: null, at: 100 });
   assert.equal(parseChange(""), null);
@@ -874,16 +878,19 @@ test("a prefixed task id (SHP-12) reads as it is, and an attempt label keeps its
 
 test("the login password rows ask for what each change needs, and the user key is read from the person's shprd config", async () => {
   const { passwordRequest, passwordWord } = await import("../mods/lib/settings.js");
-  const { userKeyFile, readUserKey, userKeyHeader, needsUserKey } = await import("../mods/lib/userkey.js");
-  assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a", again: "a" }).body, { password: "a" });
+  const { userKeyFile, readUserKey, userKeyHeader, needsUserKey, settingNeedsUserKey } = await import("../mods/lib/userkey.js");
+  assert.deepEqual(passwordRequest({ set: false, mode: "set", next: "a long enough password", again: "a long enough password" }).body, { password: "a long enough password" });
   assert.match(passwordRequest({ set: false, mode: "set", next: "  ", again: "  " }).error, /new password/);
   assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "b" }).error, /not the same/);
-  assert.match(passwordRequest({ set: true, mode: "set", next: "a", again: "a" }).error, /current/);
-  assert.deepEqual(passwordRequest({ set: true, mode: "set", current: "c", next: "a", again: "a" }).body, { password: "a", current: "c" });
+  assert.match(passwordRequest({ set: false, mode: "set", next: "short", again: "short" }).error, /12 characters/);
+  assert.match(passwordRequest({ set: true, mode: "set", next: "a long enough password", again: "a long enough password" }).error, /current/);
+  assert.deepEqual(passwordRequest({ set: true, mode: "set", current: "c", next: "a long enough password", again: "a long enough password" }).body, { password: "a long enough password", current: "c" });
   assert.match(passwordRequest({ set: true, mode: "clear" }).error, /current/);
   assert.deepEqual(passwordRequest({ set: true, mode: "clear", current: "c" }).body, { clear: true, current: "c" });
   assert.deepEqual(passwordRequest({ set: true, mode: "unlock", current: "c" }), { path: "/api/password/unlock", body: { password: "c" } });
   assert.match(passwordRequest({ set: true, mode: "unlock" }).error, /login password/);
+  // An unreadable file sends nothing, whatever the mode (ND16).
+  assert.match(passwordRequest({ set: false, mode: "set", next: "a", again: "a", unreadable: true }).error, /could not be read/);
   assert.match(passwordRequest({ set: false, mode: "unlock", current: "c" }).error, /Set a password/);
   assert.equal(passwordWord({ data: { set: false } }), "Not set");
   assert.equal(passwordWord({ data: { set: true, key: true } }), "Set");
@@ -905,4 +912,50 @@ test("the login password rows ask for what each change needs, and the user key i
   assert.equal(await readUserKey(), null, "an unreadable file is no key");
   assert.ok(needsUserKey("task.accept") && needsUserKey("task.override"));
   assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
+  // The merge mode and a role's permission are the person's own decision too (NS2).
+  assert.ok(settingNeedsUserKey("tasks.merge") && settingNeedsUserKey("roles.worker.perm"));
+  assert.ok(!settingNeedsUserKey("web.tunnel") && !settingNeedsUserKey("roles.worker.title") && !settingNeedsUserKey(undefined));
+});
+
+test("putSetting with no user key says where to set the password, not 'enter it again'", async () => {
+  const doFetch = oneService({
+    "/api/settings": (_url, init) =>
+      init.headers?.["x-shprd-user-key"]
+        ? { body: { settings: [] } }
+        : { status: 401, body: { code: "reauth", message: "enter your password again to do this" } },
+  });
+  forgetRegistered();
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const { userKeyFile } = await import("../mods/lib/userkey.js");
+  const { NO_USER_KEY } = await import("../mods/lib/client.js");
+  herdr.FILES.delete(userKeyFile());
+  await assert.rejects(client.putSetting("tasks.merge", "checks"), (err) => {
+    assert.equal(err.code, "no-user-key");
+    assert.equal(err.message, NO_USER_KEY);
+    return true;
+  });
+});
+
+test("answerAsk carries the user key, and says where to set the password without one", async () => {
+  const doFetch = oneService({
+    "/api/asks/answer": (_url, init) =>
+      init.headers["x-shprd-user-key"]
+        ? { body: { ok: true } }
+        : { status: 401, body: { code: "reauth", message: "enter your password again to do this" } },
+  });
+  forgetRegistered();
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const { userKeyFile } = await import("../mods/lib/userkey.js");
+  const { NO_USER_KEY } = await import("../mods/lib/client.js");
+  herdr.FILES.delete(userKeyFile());
+  await assert.rejects(client.answerAsk("T1", "review-out-6", "take it as it is"), (err) => {
+    assert.equal(err.code, "no-user-key");
+    assert.equal(err.message, NO_USER_KEY);
+    assert.doesNotMatch(err.message, /again/);
+    return true;
+  });
+  herdr.putFile(userKeyFile(), "key-2099\n");
+  assert.deepEqual(await client.answerAsk("T1", "review-out-6", "take it as it is"), { ok: true });
+  const sent = doFetch.calls.filter((c) => c.url.includes("/api/asks/answer")).pop();
+  assert.equal(sent.init.headers["x-shprd-user-key"], "key-2099");
 });

@@ -145,24 +145,25 @@ export function grouped(list, { layout = "", about = new Map(), mac = false } = 
   const shown = `layout:${layout ?? ""}`;
   const all = (list ?? []).filter(
     (k) =>
+      k &&
       k.action &&
       k.action !== "terminal" &&
-      !(k.section.startsWith("layout:") && k.section !== shown),
+      !(String(k.section ?? "").startsWith("layout:") && k.section !== shown),
   );
   // Strokes are compared as the keys they are, not as the strings they were
   // written in: `ctrl-shift-k` and `shift-ctrl-k` are one stroke.
-  const mine = new Set(all.filter((k) => k.section === shown).map((k) => keyText(k.keys)));
-  const live = all.filter((k) => !(k.section === "global" && mine.has(keyText(k.keys))));
+  const mine = new Set(all.filter((k) => k.section === shown).map((k) => keyText(k.keys ?? "")));
+  const live = all.filter((k) => !(k.section === "global" && mine.has(keyText(k.keys ?? ""))));
   const groups = new Map();
   for (const k of live) {
     const group = groupOf(k.section, k.action);
     const series = /^(tab|space)\.select:([1-9])$/.exec(k.action);
-    const lead = /^(.*-)?([1-9])$/.exec(k.keys.trim());
+    const lead = /^(.*-)?([1-9])$/.exec(String(k.keys ?? "").trim());
     const name = series && lead ? `Show ${series[1]} 1–9` : nameOf(k.action, about);
     if (!groups.has(group)) groups.set(group, new Map());
     const rows = groups.get(group);
     if (!rows.has(name)) rows.set(name, []);
-    const text = series && lead ? `${keyText(`${lead[1] ?? ""}1`, mac)}–9` : keyText(k.keys, mac);
+    const text = series && lead ? `${keyText(`${lead[1] ?? ""}1`, mac)}–9` : keyText(k.keys ?? "", mac);
     if (!rows.get(name).includes(text)) rows.get(name).push(text);
   }
   const rank = (g) => (ORDER.includes(g) ? ORDER.indexOf(g) : ORDER.length - 1.5);

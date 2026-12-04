@@ -61,6 +61,10 @@ impl Fixture {
         PasswordStore::new(&self.state())
             .set_with_cost("a long enough password", 8, 1, 1)
             .unwrap();
+        // The person's user key, which `shprd web up` sends with a public tunnel.
+        shprd_remote::UserKey::new(shprd_remote::user_key_file(self.home.path()))
+            .renew()
+            .unwrap();
     }
 
     /// Starts a service over the fixture's state directory.
@@ -70,6 +74,8 @@ impl Fixture {
         std::fs::create_dir_all(&repo).unwrap();
         let mut config = Config::new(repo, self.state());
         config.path_env = Some(self.bin.path().display().to_string());
+        // The person's home, where the service finds the user key a start carries.
+        config.home = Some(self.home.path().to_path_buf());
         let service = Service::start(config).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -85,6 +91,13 @@ impl Fixture {
     /// Runs `shprd web <args>` on a blocking thread, so the service keeps
     /// answering while the binary waits for it.
     async fn web(&self, args: &[&str]) -> Output {
+        self.web_as(args, None, "").await
+    }
+
+    /// Like `web`, as the named actor (`SHPRD_ACTOR`) with `stdin` as its input.
+    async fn web_as(&self, args: &[&str], actor: Option<&str>, stdin: &str) -> Output {
+        let actor = actor.map(str::to_owned);
+        let stdin = stdin.to_owned();
         let home = self.home.path().to_path_buf();
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         tokio::task::spawn_blocking(move || {
@@ -100,10 +113,20 @@ impl Fixture {
                 .env("SHPRD_REPO", &home)
                 .env_remove("XDG_STATE_HOME")
                 .env_remove("XDG_CONFIG_HOME")
-                .stdin(Stdio::null())
+                .env_remove("SHPRD_ACTOR")
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            command.output().expect("the binary runs")
+            if let Some(actor) = &actor {
+                command.env("SHPRD_ACTOR", actor);
+            }
+            let mut child = command.spawn().expect("the binary runs");
+            {
+                use std::io::Write;
+                let mut input = child.stdin.take().expect("a piped stdin");
+                let _ = input.write_all(stdin.as_bytes());
+            }
+            child.wait_with_output().expect("the binary answers")
         })
         .await
         .unwrap()
@@ -303,4 +326,33 @@ async fn an_unknown_provider_is_refused_by_the_parser() {
     let output = fixture.web(&["up", "--tunnel", "carrier-pigeon"]).await;
     assert_ne!(output.status.code(), Some(0));
     assert!(err(&output).contains("carrier-pigeon"), "{}", err(&output));
+}
+
+/// MS3: an agent must type the current password to start a tunnel; the person's
+/// key is not handed to whoever runs the verb.
+#[tokio::test]
+async fn up_as_an_agent_needs_the_current_password() {
+    let fixture = Fixture::new();
+    fixture.set_password();
+    let stop = fixture.service().await;
+    let none = fixture
+        .web_as(&["up", "--tunnel", "cloudflared"], Some("worker"), "")
+        .await;
+    assert_eq!(none.status.code(), Some(2), "{}", err(&none));
+    assert!(err(&none).contains("current password"), "{}", err(&none));
+    let wrong = fixture
+        .web_as(&["up", "--tunnel", "cloudflared"], Some("worker"), "nope\n")
+        .await;
+    assert_eq!(wrong.status.code(), Some(2), "{}", err(&wrong));
+    assert!(!fixture.bin.path().join("pid").exists(), "nothing spawned");
+    let right = fixture
+        .web_as(
+            &["up", "--tunnel", "cloudflared"],
+            Some("worker"),
+            "a long enough password\n",
+        )
+        .await;
+    assert!(right.status.success(), "{}", err(&right));
+    let _ = fixture.web(&["down"]).await;
+    let _ = stop.send(());
 }

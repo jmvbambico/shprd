@@ -107,7 +107,7 @@ impl Fixture {
         mkdir(&dir);
         write(
             &dir.join("config.toml"),
-            "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n\n[land]\nmerge = \"ask\"\n",
+            "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n",
         );
     }
 

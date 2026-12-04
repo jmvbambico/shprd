@@ -136,33 +136,99 @@ pub fn check_with(
 }
 
 /// What a service writes in a repository when it takes its run on.
-#[derive(serde::Serialize, serde::Deserialize)]
+///
+/// Information for the refusal message only: the claim itself is the advisory
+/// lock on `<root>/.shprd/engine.lock`, which the OS drops when the process
+/// ends, however it ends. A pid in a file outlived a crash and, once reused,
+/// blocked the service for ever.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Claim {
     pid: u32,
     home: String,
 }
 
-/// Records that this process serves the run at `root` (`<root>/.shprd/engine.json`).
+/// The claim locks this process holds, by repository root. Kept for the life of
+/// the process: closing a file releases its lock.
+fn held_claims() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>> {
+    static HELD: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>>,
+    > = std::sync::OnceLock::new();
+    HELD.get_or_init(Default::default)
+}
+
+/// Records that this process serves the run at `root`: takes the advisory lock
+/// `<root>/.shprd/engine.lock` and writes who holds it to `engine.json`.
 ///
-/// A failure to write is not the service's failure: the claim is a guard for
-/// other engines, and the state directory's lock still holds.
+/// A failure to take or write is not the service's failure: the claim is a guard
+/// for other engines, and the state directory's lock still holds.
 pub fn write_claim(root: &Path, home: &Path) {
+    let root = canon(root);
+    let Ok(mut held) = held_claims().lock() else {
+        return;
+    };
+    if held.contains_key(&root) {
+        return;
+    }
+    let dir = root.join(".shprd");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("engine.lock"))
+    else {
+        return;
+    };
+    if file.try_lock().is_err() {
+        return;
+    }
     let claim = Claim {
         pid: std::process::id(),
         home: home.display().to_string(),
     };
-    let dir = root.join(".shprd");
-    if std::fs::create_dir_all(&dir).is_ok()
-        && let Ok(text) = serde_json::to_string(&claim)
-    {
+    if let Ok(text) = serde_json::to_string(&claim) {
         let _ = std::fs::write(dir.join("engine.json"), text);
     }
+    held.insert(root, file);
 }
 
+/// Gives up this process's claim on `root` (a test's stand-in for a service
+/// that stopped; a real one's lock goes with its process).
+#[cfg(test)]
+fn release_claim(root: &Path) {
+    let root = canon(root);
+    if let Ok(mut held) = held_claims().lock() {
+        held.remove(&root);
+    }
+    let _ = std::fs::remove_file(root.join(".shprd").join("engine.json"));
+}
+
+/// The claim another process holds on `root`: its lock is taken. A claim file
+/// whose lock is free is a crashed service's and counts for nothing.
 fn live_claim(root: &Path, own_pid: u32) -> Option<Claim> {
-    let text = std::fs::read_to_string(root.join(".shprd").join("engine.json")).ok()?;
-    let claim: Claim = serde_json::from_str(&text).ok()?;
-    (claim.pid != own_pid && alive(claim.pid)).then_some(claim)
+    // A claim this very process holds is its own, not a rival's.
+    if own_pid == std::process::id()
+        && held_claims()
+            .lock()
+            .is_ok_and(|held| held.contains_key(root))
+    {
+        return None;
+    }
+    let dir = root.join(".shprd");
+    let file = std::fs::File::open(dir.join("engine.lock")).ok()?;
+    match file.try_lock() {
+        Ok(()) => None,
+        Err(std::fs::TryLockError::WouldBlock) => Some(
+            std::fs::read_to_string(dir.join("engine.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+        ),
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
 }
 
 /// The `service.json` in `dir`, when it names a live process other than this one.
@@ -301,9 +367,23 @@ mod tests {
             )
             .is_ok()
         );
-        std::fs::remove_file(repo.join(".shprd").join("engine.json"))
-            .unwrap_or_else(|e| panic!("{e}"));
+        release_claim(&repo);
         record(&state, 999_999_999, &repo);
         assert!(check_with(&repo, None, own, Some(own), &state, None, "tick", 0).is_ok());
+    }
+
+    /// A claim file left by a crashed service names a pid that may since belong
+    /// to an unrelated process; with nothing holding the lock it blocks nobody.
+    #[test]
+    fn a_stale_claim_with_a_reused_pid_does_not_block() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let repo = tmp.path().join("repo");
+        let dir = repo.join(".shprd");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        // pid 1 is always alive: the old `kill -0` test called it a holder.
+        std::fs::write(dir.join("engine.json"), r#"{"pid":1,"home":"/h"}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("engine.lock"), "").unwrap_or_else(|e| panic!("{e}"));
+        assert!(live_claim(&canon(&repo), 0).is_none());
     }
 }

@@ -613,6 +613,59 @@ async fn a_destructive_action_needs_the_password_again_after_five_minutes() {
     assert_ne!(after.status, StatusCode::UNAUTHORIZED, "{:?}", after.body);
 }
 
+/// SHP-232 (older medium beside MS5): the rest of the actions that change a
+/// task or an agent need a fresh password through a session too; the token door
+/// does not.
+#[tokio::test]
+async fn a_stale_session_cannot_stop_retry_resend_review_again_reopen_readmit_add_or_sync() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let bodies = [
+        json!({"kind": "task.stop", "task": "T1"}),
+        json!({"kind": "task.retry", "task": "T1"}),
+        json!({"kind": "task.resend_brief", "task": "T1"}),
+        json!({"kind": "task.review_again", "task": "T1"}),
+        json!({"kind": "task.reopen", "task": "T1"}),
+        json!({"kind": "agent.readmit", "agent": "shprd-test", "reason": "no"}),
+        json!({"kind": "task.add", "title": "shprd test"}),
+        json!({"kind": "run.sync"}),
+    ];
+    fixture.clock.advance(5 * 60 + 1);
+    for body in bodies {
+        let kind = body["kind"].clone();
+        let stale = fixture
+            .send(
+                Call::post("/api/action", body.clone())
+                    .with_cookie(&cookie)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.json()["code"], json!("reauth"), "{kind}");
+        let token = fixture
+            .send(
+                Call::post("/api/action", body)
+                    .with_token(&fixture.token)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_ne!(
+            token.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            token.body
+        );
+    }
+}
+
 #[tokio::test]
 async fn accepting_a_task_needs_the_password_again_like_dropping_does() {
     let fixture = Fixture::new().with_password();
@@ -880,4 +933,131 @@ async fn an_unreadable_password_file_reads_the_same_in_settings_and_at_accept() 
         )
         .await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
+}
+
+/// NS32: the password file's path is shown to the token door (the desktop), never
+/// to a browser session.
+#[tokio::test]
+async fn the_password_file_path_is_not_told_to_a_browser_session() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    // Now the file becomes unreadable (a directory in its place).
+    let file = PasswordStore::new(fixture.state.path())
+        .path()
+        .to_path_buf();
+    std::fs::remove_file(&file).expect("the file goes");
+    std::fs::create_dir(&file).expect("a directory in the file's place");
+
+    let token = fixture
+        .send(Call::get("/api/password").with_token(&fixture.token))
+        .await;
+    assert_eq!(token.json()["unreadable"], json!(true), "{:?}", token.body);
+    assert!(token.json().get("path").is_some(), "{:?}", token.body);
+
+    let session = fixture
+        .send(Call::get("/api/password").with_cookie(&Fixture::cookie(&id)))
+        .await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    assert_eq!(session.json()["unreadable"], json!(true));
+    assert!(
+        session.json().get("path").is_none(),
+        "a browser is not told the path: {:?}",
+        session.body
+    );
+}
+
+/// NS10 (rest of S32): a stale session may not chat, answer an ask or add a
+/// task; entering the password again lets it.
+#[tokio::test]
+async fn a_stale_session_cannot_chat_answer_or_add_a_task() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let calls = || {
+        [
+            ("/api/chat", json!({"text": "hello"})),
+            (
+                "/api/asks/answer",
+                json!({"task": "T1", "ask": "A1", "answer": "yes"}),
+            ),
+            ("/api/tasks", json!({"title": "shprd test"})),
+        ]
+    };
+    fixture.clock.advance(5 * 60 + 1);
+    for (uri, body) in calls() {
+        let stale = fixture
+            .send(
+                Call::post(uri, body)
+                    .with_cookie(&cookie)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.json()["code"], json!("reauth"), "{uri}");
+    }
+}
+
+/// MS5 (rest of S32, NS10): a stale session may not answer a review remark,
+/// upload to a chat, answer or stop an agent's dialog, or attach to a
+/// terminal; the token door is not refused for staleness.
+#[tokio::test]
+async fn a_stale_session_cannot_answer_upload_stop_or_attach() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let calls = || {
+        [
+            ("/api/tasks/T1/remarks/answer", json!({})),
+            ("/api/chat/upload?name=shprd-test.txt", json!({})),
+            ("/api/chat/answer", json!({})),
+            ("/api/chat/stop", json!({})),
+            ("/api/agents/A1/attach", json!({})),
+        ]
+    };
+    fixture.clock.advance(5 * 60 + 1);
+    for (uri, body) in calls() {
+        let stale = fixture
+            .send(
+                Call::post(uri, body)
+                    .with_cookie(&cookie)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.json()["code"], json!("reauth"), "{uri}");
+        let token = fixture
+            .send(
+                Call::post(uri, json!({}))
+                    .with_token(&fixture.token)
+                    .with_write_header(),
+            )
+            .await;
+        assert_ne!(
+            token.json().get("code"),
+            Some(&json!("reauth")),
+            "{uri}: the token door is not stale: {:?}",
+            token.body
+        );
+        if uri.starts_with("/api/chat/upload") {
+            // The token door still answers: the upload is staged.
+            assert_eq!(token.status, StatusCode::OK, "{uri}: {:?}", token.body);
+            assert!(
+                token.json().get("upload").is_some(),
+                "{uri}: {:?}",
+                token.body
+            );
+        }
+    }
 }

@@ -215,7 +215,7 @@ export default class Status extends View {
     const t = theme();
     const colors = tone(t);
     const live = this.service !== null;
-    const failure = this.failure ?? lastFailure(this.state);
+    const failure = this.failure ?? this.holding ?? lastFailure(this.state);
     const need = counts(this.state).needs;
     const branch = spaces().find((space) => space.active)?.branch || this.branch;
     // Shepherdr's bar (`mods/workspace-status-chat/main.js:37-44`): the machine,

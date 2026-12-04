@@ -294,7 +294,16 @@ function findNode(node, id) {
 export function menuItems(row) {
   const space = row?.space?.id ?? row?.space ?? null;
   // A space Herdr made: take the window there, or close it by its own id.
-  if (row?.plain) return [{ id: "switch", label: "Open space" }, { sep: true }, { id: "close", label: "Close…" }];
+  // A served space's own row: only what makes sense for it, Remove space….
+  if (row?.served) return [{ id: "remove", label: "Remove space…" }];
+  if (row?.plain) {
+    return [
+      { id: "switch", label: "Open space" },
+      { sep: true },
+      { id: "close", label: "Close…" },
+      { id: "remove", label: "Remove space…" },
+    ];
+  }
   const items = [{ id: "open", label: "Open task" }];
   if (space) items.push({ sep: true }, { id: "close", label: "Close…" });
   return items;
@@ -323,6 +332,29 @@ export function closeWords(p) {
 }
 
 /**
+ * What removing a space asks, in the words closing does: the question, a line saying
+ * it leaves shprd and the sidebar and that no file, branch or worktree is deleted,
+ * and the verb on the button.
+ */
+export function removeWords(p) {
+  const named = String(p?.title ?? p?.task ?? "").trim();
+  return {
+    title: `Remove “${named || "this space"}”?`,
+    detail:
+      "It is removed from shprd and the sidebar, and its tabs and programs close. No files, branches or worktrees are deleted.",
+    verb: "Remove space",
+  };
+}
+
+/**
+ * Whether a refusal from the service is one the person can read as it is (the space is
+ * busy), as against a failure to reach it.
+ */
+export function removeRefusal(err) {
+  return err?.code === "refused" ? String(err.message ?? "") : null;
+}
+
+/**
  * Whether a space shows its tasks. `overrides` maps a space id to what the person
  * last chose with its chevron or name (true: open, false: shut); with no choice
  * the picked space is open (every one under "All spaces"). Plain rows never open.
@@ -346,4 +378,25 @@ export function toggleOpen(overrides, space, picked) {
 export function pickOpen(overrides, space, picked) {
   if (picked === space.id) toggleOpen(overrides, space, picked);
   else overrides.set(space.id, true);
+}
+
+/** The marks a space can wear, one per hue: the same eight everywhere. */
+const MARK_HUES = ["#c678dd", "#e5c07b", "#5aa7ff", "#3fbf7f", "#e06c75", "#56b6c2", "#d19a66", "#98c379"];
+
+/**
+ * The mark in front of a space's name for the layout's "Space marks" option:
+ * `dots` (a color dot), `letters` (a colored square with the name's first letter
+ * or leading emoji) or `none` (shprd's own: nothing is drawn). The hue comes from
+ * the name, so a space keeps its color; anything else reads as dots.
+ */
+export function spaceMark(name, mode) {
+  if (mode === "none") return null;
+  const text = String(name ?? "").trim();
+  let hash = 0;
+  for (const ch of text) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  const color = MARK_HUES[hash % MARK_HUES.length];
+  if (mode !== "letters") return { kind: "dot", color, text: "" };
+  // The first user-visible character: an emoji stays whole.
+  const first = [...text.replace(/^shprd\s*·\s*/i, "")][0] ?? "?";
+  return { kind: "letter", color, text: first.toUpperCase() };
 }

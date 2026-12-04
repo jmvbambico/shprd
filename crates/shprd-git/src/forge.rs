@@ -52,6 +52,29 @@ pub struct PrStatus {
     pub merged: bool,
     /// The commit the pull request's head branch points at.
     pub head_sha: String,
+    /// Why `checks_passed` is `None`, when it is.
+    pub checks_detail: ChecksDetail,
+}
+
+/// Why a pull request has no checks verdict.
+///
+/// `checks_passed: None` hides three different situations: no check exists at
+/// all (a repository with no CI, or a workflow that does not match the pull
+/// request), checks that are still running, and checks that only ever had
+/// cancelled runs. The first two wait on nothing the engine can see, so the
+/// land step times them out and asks a person.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChecksDetail {
+    /// The forge reported no checks at all for the pull request.
+    pub none_reported: bool,
+    /// The checks that have not finished: running, queued, or cancelled with
+    /// no other run to decide them. Sorted and de-duplicated.
+    pub unfinished: Vec<String>,
+    /// The forge says the pull request conflicts with its base (`CONFLICTING`,
+    /// or a `DIRTY` merge state). A forge runs no pull request workflow for such
+    /// a pull request, so it has no checks: the cause is the clash, not the CI.
+    /// `UNKNOWN` (not computed yet) is `false`: the wait goes on.
+    pub conflicting: bool,
 }
 
 /// How long one `gh` call may run before it is killed.
@@ -259,7 +282,13 @@ impl std::fmt::Debug for Token {
 
 /// What `gh pr view` answers: approved, merged, head, and the checks verdict
 /// when the reply carried the rollup.
-type PrView = (bool, bool, String, Option<Option<bool>>);
+type PrView = (
+    bool,
+    bool,
+    String,
+    bool,
+    Option<(Option<bool>, ChecksDetail)>,
+);
 
 impl GhForge {
     /// A forge that runs `gh` in `dir`.
@@ -388,34 +417,53 @@ impl GhForge {
             "view".to_string(),
             number.to_string(),
             "--json".to_string(),
-            "reviewDecision,state,headRefOid,statusCheckRollup".to_string(),
+            "reviewDecision,state,headRefOid,statusCheckRollup,mergeable,mergeStateStatus"
+                .to_string(),
         ];
         let text = self.run(&args)?;
         let value: Value = self.parse(&text, "pr view")?;
         let approved = matches!(value.get("reviewDecision"), Some(Value::String(decision)) if decision == "APPROVED");
         let merged = matches!(value.get("state"), Some(Value::String(state)) if state == "MERGED");
         let head_sha = self.text(&value, "headRefOid")?;
+        // The same call says whether the pull request conflicts with its base.
+        let conflicting = value.get("mergeable").and_then(Value::as_str) == Some("CONFLICTING")
+            || value.get("mergeStateStatus").and_then(Value::as_str) == Some("DIRTY");
         // One call answers the checks too; a reply without the rollup (an old
         // `gh`) leaves them to `gh pr checks`.
         let verdict = value
             .get("statusCheckRollup")
             .and_then(Value::as_array)
-            .map(|rows| Self::rollup_verdict(rows));
-        Ok((approved, merged, head_sha, verdict))
+            .map(|rows| {
+                let (verdict, _, unfinished) = Self::rollup_full(rows);
+                let detail = ChecksDetail {
+                    none_reported: rows.is_empty(),
+                    unfinished,
+                    conflicting,
+                };
+                (verdict, detail)
+            });
+        Ok((approved, merged, head_sha, conflicting, verdict))
     }
 
-    /// The verdict of a `statusCheckRollup`, as `gh pr checks` would give it:
-    /// red only once every check has finished, `None` while any runs or when
-    /// there are none.
+    /// The verdict of a rollup together with the names of its failed checks,
+    /// sorted and de-duplicated: the verdict and the names come from the same
+    /// rows, so a red verdict always has the names it is red for.
+    fn rollup_summary(rows: &[Value]) -> (Option<bool>, Vec<String>) {
+        let (verdict, names, _) = Self::rollup_full(rows);
+        (verdict, names)
+    }
+
+    /// [`Self::rollup_summary`] plus the names of the checks that have not
+    /// finished (running, queued, or cancelled with no other run), which is
+    /// what a card names when a check never settles.
     ///
-    /// A cancelled run is not a result (GitHub cancels duplicate runs of one
-    /// commit, and a coordinator cancels hung ones): a check run counts by its
-    /// latest completed non-cancelled run, is pending while a run is queued or
-    /// running or when it only ever has cancelled runs, and is red only on a
-    /// real failure.
-    fn rollup_verdict(rows: &[Value]) -> Option<bool> {
+    /// A verdict is `None` while any check is unfinished or when there are no
+    /// rows; the third element says which checks hold it.
+    fn rollup_full(rows: &[Value]) -> (Option<bool>, Vec<String>, Vec<String>) {
+        let mut unfinished: Vec<String> = Vec::new();
         let mut failed = false;
         let mut pending = false;
+        let mut names: Vec<String> = Vec::new();
         // Per check: whether a run is unfinished, and the newest real result.
         type Newest = Option<(String, bool)>;
         let mut runs: Vec<(String, bool, Newest)> = Vec::new();
@@ -425,8 +473,20 @@ impl GhForge {
             let state = text("state");
             if !state.is_empty() {
                 match state {
-                    "FAILURE" | "ERROR" => failed = true,
-                    "PENDING" | "EXPECTED" => pending = true,
+                    "FAILURE" | "ERROR" => {
+                        failed = true;
+                        let name = [text("context"), text("name")]
+                            .into_iter()
+                            .find(|name| !name.is_empty());
+                        names.extend(name.map(str::to_string));
+                    }
+                    "PENDING" | "EXPECTED" => {
+                        pending = true;
+                        let name = [text("context"), text("name")]
+                            .into_iter()
+                            .find(|name| !name.is_empty());
+                        unfinished.extend(name.map(str::to_string));
+                    }
                     _ => {}
                 }
                 continue;
@@ -444,7 +504,8 @@ impl GhForge {
                 continue;
             }
             let conclusion = text("conclusion");
-            if conclusion == "CANCELLED" {
+            // A stale run is not a result either: `gh` reads it as pending.
+            if conclusion == "CANCELLED" || conclusion == "STALE" {
                 continue;
             }
             let bad = matches!(
@@ -460,19 +521,36 @@ impl GhForge {
                 runs[at].2 = Some((when, bad));
             }
         }
-        for (_, running, result) in &runs {
+        for (key, running, result) in &runs {
+            let name = key.split('\u{0}').nth(1).unwrap_or(key);
             match result {
-                _ if *running => pending = true,
-                None => pending = true,
-                Some((_, true)) => failed = true,
+                _ if *running => {
+                    pending = true;
+                    unfinished.push(name.to_string());
+                }
+                None => {
+                    pending = true;
+                    unfinished.push(name.to_string());
+                }
+                Some((_, true)) => {
+                    failed = true;
+                    if let Some(name) = key.split('\u{0}').nth(1) {
+                        names.push(name.to_string());
+                    }
+                }
                 Some((_, false)) => {}
             }
         }
-        if rows.is_empty() || pending {
+        names.sort();
+        names.dedup();
+        unfinished.sort();
+        unfinished.dedup();
+        let verdict = if rows.is_empty() || pending {
             None
         } else {
             Some(!failed)
-        }
+        };
+        (verdict, names, unfinished)
     }
 
     /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
@@ -481,7 +559,7 @@ impl GhForge {
     /// still prints one tab-separated row per check on stdout, so the rows are
     /// kept and read whatever the exit code. A failed row is a failure even
     /// when others are still pending.
-    fn checks(&self, number: u64) -> Result<(Option<bool>, Vec<String>), ForgeError> {
+    fn checks(&self, number: u64) -> Result<(Option<bool>, Vec<String>, ChecksDetail), ForgeError> {
         let args = vec!["pr".to_string(), "checks".to_string(), number.to_string()];
         let output = self.exec(&args)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -499,6 +577,30 @@ impl GhForge {
         // A cancelled row is not a result: it leaves its check pending unless
         // another run of the same check passed.
         let pending = Self::has_pending_rows(&stdout) || Self::has_unanswered_cancel(&stdout);
+        let none_reported = output.status.code() == Some(1)
+            && stderr.to_ascii_lowercase().contains("no checks reported");
+        let mut unfinished: Vec<String> =
+            Self::rows_in_state(&stdout, &["pending", "queued", "in_progress", "waiting"])
+                .map(str::to_string)
+                .collect();
+        unfinished.extend(
+            Self::rows_in_state(&stdout, &["cancel", "cancelled"])
+                .filter(|name| {
+                    !Self::rows_in_state(
+                        &stdout,
+                        &["pass", "success", "fail", "failure", "error", "timed_out"],
+                    )
+                    .any(|other| other == *name)
+                })
+                .map(str::to_string),
+        );
+        unfinished.sort();
+        unfinished.dedup();
+        let detail = ChecksDetail {
+            none_reported,
+            unfinished,
+            conflicting: false,
+        };
         let verdict = match output.status.code() {
             Some(0) => Some(true),
             // A failed row is red only once the run has finished: reading it
@@ -526,7 +628,7 @@ impl GhForge {
                 });
             }
         };
-        Ok((verdict, failed))
+        Ok((verdict, failed, detail))
     }
 
     /// Whether any row of `gh pr checks` output is still pending or running.
@@ -590,7 +692,7 @@ impl GhForge {
 
     /// The names in the rows of `gh pr checks` output whose state is a failure.
     fn failed_rows(stdout: &str) -> Vec<String> {
-        stdout
+        let mut names: Vec<String> = stdout
             .lines()
             .filter_map(|line| {
                 let mut cells = line.split('\t');
@@ -602,7 +704,11 @@ impl GhForge {
                         .any(|bad| state.eq_ignore_ascii_case(bad)))
                 .then(|| name.to_string())
             })
-            .collect()
+            .collect();
+        // One check with two runs is one failure, not two.
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Parses one JSON answer, naming what it was for.
@@ -730,15 +836,21 @@ impl Forge for GhForge {
     }
 
     fn status(&self, number: u64) -> Result<PrStatus, ForgeError> {
-        let (approved, merged, head_sha, rollup) = self.view(number)?;
+        let (approved, merged, head_sha, conflicting, rollup) = self.view(number)?;
+        let (checks_passed, mut checks_detail) = match rollup {
+            Some(read) => read,
+            None => {
+                let (verdict, _, detail) = self.checks(number)?;
+                (verdict, detail)
+            }
+        };
+        checks_detail.conflicting = conflicting;
         Ok(PrStatus {
             approved,
-            checks_passed: match rollup {
-                Some(verdict) => verdict,
-                None => self.checks(number)?.0,
-            },
+            checks_passed,
             merged,
             head_sha,
+            checks_detail,
         })
     }
 
@@ -775,6 +887,23 @@ impl Forge for GhForge {
     }
 
     fn failing_checks(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        // The names come from the same rollup the verdict was read from, so a
+        // red verdict is not left with "none was named"; `gh pr checks` is the
+        // fallback for a reply without a rollup.
+        let text = self.run(&[
+            "pr".to_string(),
+            "view".to_string(),
+            number.to_string(),
+            "--json".to_string(),
+            "statusCheckRollup".to_string(),
+        ])?;
+        let value: Value = self.parse(&text, "pr view")?;
+        if let Some(rows) = value.get("statusCheckRollup").and_then(Value::as_array) {
+            let names = Self::rollup_summary(rows).1;
+            if !names.is_empty() {
+                return Ok(names);
+            }
+        }
         Ok(self.checks(number)?.1)
     }
 
@@ -989,6 +1118,7 @@ impl FakeForge {
             checks_passed: row.get("checks_passed").and_then(Value::as_bool),
             merged: row.get("merged").and_then(Value::as_bool).unwrap_or(false),
             head_sha: Self::text_from(row, "head_sha")?,
+            checks_detail: Default::default(),
         })
     }
 
@@ -1154,6 +1284,7 @@ impl Forge for FakeForge {
                 checks_passed: None,
                 merged: false,
                 head_sha: String::new(),
+                checks_detail: Default::default(),
             }))
     }
 
@@ -1481,8 +1612,62 @@ mod tests {
                 checks_passed: Some(true),
                 merged: false,
                 head_sha: "abc1234".to_string(),
+                checks_detail: Default::default()
             }
         );
+    }
+
+    #[test]
+    fn a_rollup_names_the_checks_that_never_finished() {
+        // NC5: a cancel-only check, a running one and a pending commit status
+        // are all "unfinished"; an empty rollup has none to name (the caller
+        // reads that as "no checks reported").
+        let run = |name: &str, status: &str, conclusion: &str| {
+            serde_json::json!({
+                "workflowName": "ci", "name": name, "status": status,
+                "conclusion": conclusion, "completedAt": "2099-01-01T00:00:00Z",
+            })
+        };
+        let (verdict, failed, unfinished) = GhForge::rollup_full(&[
+            run("lint", "COMPLETED", "CANCELLED"),
+            run("build", "IN_PROGRESS", ""),
+            run("test", "COMPLETED", "SUCCESS"),
+            serde_json::json!({"context": "deploy", "state": "PENDING"}),
+        ]);
+        assert_eq!(verdict, None);
+        assert!(failed.is_empty());
+        assert_eq!(unfinished, ["build", "deploy", "lint"]);
+        let (verdict, _, unfinished) = GhForge::rollup_full(&[]);
+        assert_eq!(verdict, None);
+        assert!(unfinished.is_empty());
+    }
+
+    #[test]
+    fn a_check_with_two_failed_runs_is_named_once_and_stale_is_pending() {
+        let row = |name: &str, conclusion: &str, at: &str| {
+            serde_json::json!({
+                "workflowName": "ci", "name": name, "status": "COMPLETED",
+                "conclusion": conclusion, "completedAt": at,
+            })
+        };
+        // Two runs of the same check: only the newest counts, and the name is
+        // listed once; the verdict and the names come from the same rows.
+        let (verdict, names) = GhForge::rollup_summary(&[
+            row("lint", "FAILURE", "2099-01-01T00:00:00Z"),
+            row("lint", "FAILURE", "2099-01-01T00:05:00Z"),
+            row("test", "SUCCESS", "2099-01-01T00:01:00Z"),
+        ]);
+        assert_eq!(verdict, Some(false));
+        assert_eq!(names, vec!["lint".to_string()]);
+        // A newer pass clears the older failure.
+        let (verdict, names) = GhForge::rollup_summary(&[
+            row("lint", "FAILURE", "2099-01-01T00:00:00Z"),
+            row("lint", "SUCCESS", "2099-01-01T00:05:00Z"),
+        ]);
+        assert_eq!((verdict, names), (Some(true), Vec::new()));
+        // A stale run is no result: it is pending, as `gh` reads it.
+        let (verdict, _) = GhForge::rollup_summary(&[row("lint", "STALE", "2099-01-01T00:00:00Z")]);
+        assert_eq!(verdict, None);
     }
 
     #[test]
@@ -1524,6 +1709,32 @@ mod tests {
         format!(
             "{{\"name\":\"test\",\"workflowName\":\"ci\",\"status\":\"{status}\",\"conclusion\":\"{conclusion}\",\"completedAt\":\"{at}\"}}"
         )
+    }
+
+    #[test]
+    fn status_reads_conflicting_from_the_same_view_call() {
+        let cases = [
+            ("CONFLICTING", "DIRTY", true),
+            ("UNKNOWN", "DIRTY", true),
+            ("UNKNOWN", "UNKNOWN", false),
+            ("MERGEABLE", "CLEAN", false),
+        ];
+        for (mergeable, state, want) in cases {
+            let script = Script::new("0");
+            script.write(
+                "view.json",
+                &format!(
+                    "{{\"reviewDecision\":\"APPROVED\",\"state\":\"OPEN\",\"headRefOid\":\"abc1234\",\"statusCheckRollup\":[],\"mergeable\":\"{mergeable}\",\"mergeStateStatus\":\"{state}\"}}"
+                ),
+            );
+            let status = status_of(&script);
+            assert_eq!(
+                status.checks_detail.conflicting, want,
+                "{mergeable}/{state}"
+            );
+            assert!(status.checks_detail.none_reported);
+            assert!(script.calls().contains("mergeable,mergeStateStatus"));
+        }
     }
 
     #[test]
@@ -1715,6 +1926,7 @@ mod tests {
             checks_passed: Some(true),
             merged: false,
             head_sha: head.to_string(),
+            checks_detail: Default::default(),
         }
     }
 

@@ -45,6 +45,7 @@ impl Forge for Scripted {
             checks_passed: self.checks,
             merged: false,
             head_sha: "abc".into(),
+            checks_detail: Default::default(),
         })
     }
     fn merge(&self, _: u64, _: &str) -> Result<(), ForgeError> {
@@ -254,6 +255,7 @@ impl World {
             close_reviewer: None,
             switch_reviewers: None,
             close_worker: None,
+            sweep_asks: None,
             actor: Actor::Engine,
             after_write: None,
             hub: Hub::new(),

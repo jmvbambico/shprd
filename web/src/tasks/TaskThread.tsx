@@ -51,7 +51,13 @@ export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThre
   // A different task opens on its chat.
   useEffect(() => setView("chat"), [taskId]);
 
-  const live = task?.status === "working";
+  // An agent is up when the task is working, or when the host lists one that has not
+  // ended for it (a reviewer runs on a task that is already reported).
+  const live =
+    task?.status === "working" ||
+    (board.state?.live_agents ?? []).some(
+      (agent) => agent.task === taskId && agent.ended_ms === undefined && agent.state !== "done",
+    );
   const segs = threadViews(task, live, view);
   const shape = look(task);
   const said = reportLine(task);
@@ -110,6 +116,7 @@ export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThre
             space={task.id}
             cards={forTask(cards(board.state, board.asks), task.id)}
             onAnswered={board.reload}
+            onReview={onReview}
           />
         ) : view === "term" ? (
           <div className="note" data-view="terminal">
