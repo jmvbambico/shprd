@@ -132,7 +132,23 @@ describe("Shell: run-wide needs (MD14)", () => {
   const base = {
     seq: 3,
     run: { id: "r1", repo: "/r", base_branch: "main", integration_branch: "integration/m11" },
-    tasks: [],
+    tasks: [
+      {
+        id: "T1",
+        title: "Add the board",
+        status: "passed",
+        derived: { status: "ready" },
+        scope: [],
+        acceptance: [],
+        tags: [],
+        skills: [],
+        deps: [],
+        attempts: [],
+        added_at_ms: 0,
+        touched_at_ms: 0,
+        accepted_failure: false,
+      },
+    ],
     agents: [],
     needs: [],
     asks: [],
@@ -151,15 +167,27 @@ describe("Shell: run-wide needs (MD14)", () => {
   const chat = json(200, { space: "coordinator", program: null, session: null, messages: [], cursor: "", more: false, note: null });
 
   it("draws two run-wide needs as two rows on a phone, and a click opens the coordinator's chat", async () => {
+    const before = globalThis.innerWidth;
     Object.defineProperty(globalThis, "innerWidth", { value: 390, configurable: true, writable: true });
-    const { api } = scripted(reads({ "GET /api/state": json(200, base), "GET /api/chat": chat }));
-    render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
-    const row = await screen.findByRole("button", { name: "the self-update failed" });
-    expect(screen.getByRole("button", { name: "pick a model" })).toBeDefined();
-    expect(document.querySelectorAll('[data-row="run-wide"]')).toHaveLength(2);
-    fireEvent.click(row);
-    await screen.findByRole("heading", { name: "Chat" });
-    const picker = document.querySelector(".agent-pick select") as HTMLSelectElement;
-    expect(picker.value).toBe("coordinator");
+    try {
+      const { api } = scripted(reads({ "GET /api/state": json(200, base), "GET /api/chat": chat }));
+      render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
+      const row = await screen.findByRole("button", { name: "the self-update failed" });
+      expect(screen.getByRole("button", { name: "pick a model" })).toBeDefined();
+      expect(document.querySelectorAll('[data-row="run-wide"]')).toHaveLength(2);
+      // Leave the coordinator: open Chat and pick the task's space.
+      fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+      const picker = (await screen.findByLabelText("Space")) as HTMLSelectElement;
+      fireEvent.change(picker, { target: { value: "T1" } });
+      expect(picker.value).toBe("T1");
+      fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
+      fireEvent.click(await screen.findByRole("button", { name: "the self-update failed" }));
+      await screen.findByRole("heading", { name: "Chat" });
+      const after = document.querySelector(".agent-pick select") as HTMLSelectElement;
+      expect(after.value).toBe("coordinator");
+      void row;
+    } finally {
+      Object.defineProperty(globalThis, "innerWidth", { value: before, configurable: true, writable: true });
+    }
   });
 });
