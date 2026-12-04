@@ -151,7 +151,7 @@ pub fn beyond_conflict_resolution(
             .collect();
         let mut args = vec!["diff", "--no-ext-diff", "--no-color", accepted, head, "--"];
         args.extend(files.iter().map(String::as_str));
-        let full = git.run(&args).unwrap_or_default();
+        let full = git.run(&args)?;
         patch = format!(
             "conflicted in the merge, resolved by the worker:\n{}\n{full}",
             files.join("\n")

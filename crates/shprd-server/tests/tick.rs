@@ -5275,6 +5275,33 @@ fn a_taken_as_is_redo_that_wrote_a_conflict_resolution_is_reviewed() {
 }
 
 #[test]
+fn a_tag_named_like_the_tasks_branch_does_not_stand_in_for_its_tip() {
+    let (fixture, _accepted, redo) = taken_as_is_then_redone(Redo::Clean);
+    // A tag of the same name on another commit would win a bare branch name.
+    git_in(&fixture.repo, &["tag", "shprd/r1/A", "main"]);
+    let (review, calls) = reviewer_calls();
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.review = Some(review);
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    let carried_head = fixture.events().iter().find_map(|event| match &event.kind {
+        EventKind::ReviewCarriedOver { head, .. } => Some(head.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        carried_head,
+        Some(redo),
+        "the carry-over is judged at the branch's own tip"
+    );
+    assert!(calls.lock().expect("calls").is_empty());
+}
+
+#[test]
 fn a_taken_as_is_redo_that_also_changed_other_code_is_reviewed() {
     let (fixture, _, _) = taken_as_is_then_redone(Redo::Extra);
     let (review, calls) = reviewer_calls();
