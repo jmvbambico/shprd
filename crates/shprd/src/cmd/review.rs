@@ -2329,8 +2329,18 @@ fn last_reviewer_text(
     dir: &Path,
     task: &str,
     attempt: u32,
+    settled_host: bool,
 ) -> Option<String> {
     use shprd_agents::transcript::{Role, Transcript};
+    // `settled_host`: the host says the reviewer stopped, so a non-empty
+    // verdict followed by words is its final word (MA6).
+    let extract = |text: &str| {
+        if settled_host {
+            shprd_core::review::extract_settled_verdict_json(text)
+        } else {
+            shprd_core::review::extract_verdict_json(text)
+        }
+    };
     // Only a session begun after this review was requested is its own. The
     // request time is the one `ReviewRequested` records, taken before the
     // reviewer is spawned: a CLI that makes its session file at start-up, while the host is
@@ -2385,9 +2395,7 @@ fn last_reviewer_text(
         }) else {
             continue;
         };
-        if last.role == Role::Assistant
-            && shprd_core::review::extract_verdict_json(&last.text).is_some()
-        {
+        if last.role == Role::Assistant && extract(&last.text).is_some() {
             return Some(last.text.clone());
         }
         // The newest session said no verdict: it is the answer unless an older
@@ -2408,8 +2416,19 @@ fn last_reviewer_text(
 /// Kilo reviewers write `findings.json` themselves (checked live in SHP-122),
 /// and this is their fallback when one only says its verdict: their session
 /// record is their program's database, read the same way.
-fn collect_verdict(env: &ReviewEnv<'_>, task: &str, attempt: u32, text: &str) -> bool {
-    let Some(json) = shprd_core::review::extract_verdict_json(text) else {
+fn collect_verdict(
+    env: &ReviewEnv<'_>,
+    task: &str,
+    attempt: u32,
+    text: &str,
+    settled_host: bool,
+) -> bool {
+    let json = if settled_host {
+        shprd_core::review::extract_settled_verdict_json(text)
+    } else {
+        shprd_core::review::extract_verdict_json(text)
+    };
+    let Some(json) = json else {
         return false;
     };
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
@@ -2448,9 +2467,9 @@ fn reviewer_ended(
         .find(|program| program.spec.id == reviewer)?;
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, task, attempt);
     let mut cut_off = false;
-    match last_reviewer_text(env, &program.spec, &dir, task, attempt) {
+    match last_reviewer_text(env, &program.spec, &dir, task, attempt, true) {
         Some(text) => {
-            if collect_verdict(env, task, attempt, &text) {
+            if collect_verdict(env, task, attempt, &text, true) {
                 return None;
             }
             cut_off = shprd_core::review::verdict_cut_off(&text);
@@ -2553,8 +2572,9 @@ fn switch_exhausted_in(
                 Err(_) => true,
             };
             if stopped
-                && let Some(text) = last_reviewer_text(env, &program.spec, &dir, &task, attempt)
-                && collect_verdict(env, &task, attempt, &text)
+                && let Some(text) =
+                    last_reviewer_text(env, &program.spec, &dir, &task, attempt, false)
+                && collect_verdict(env, &task, attempt, &text, false)
             {
                 continue;
             }
@@ -2600,7 +2620,13 @@ fn switch_exhausted_in(
         let program = shprd_watch::fallback::program_of(&reviewer);
         let packet = packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt);
         let roots = &env.spawn.transcript_roots;
-        let cut = shprd_watch::records::locate::cut(program, roots, &packet);
+        // Only a session begun after the request is this reviewer's (MA7).
+        let cut = shprd_watch::records::locate::cut_since(
+            program,
+            roots,
+            &real_dir(&packet),
+            request_time_ms(env, &task, attempt),
+        );
         // The record decides first: Claude's own words ("You've hit your 5-hour
         // limit · resets 1:30am (Asia/Saigon)") match no pane phrase, and the
         // record has the reset (NA6). The pane is read only when the record
@@ -5689,6 +5715,98 @@ project_dirs = []
         let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
         let findings = shprd_core::review::read_findings(&packet.join("findings.json")).unwrap();
         assert_eq!(findings[0].title, "raw");
+    }
+
+    /// MA6: an idle, settled reviewer's non-empty verdict followed by a line of
+    /// prose is collected; the same words after an empty verdict are not.
+    #[test]
+    fn an_idle_reviewers_findings_followed_by_prose_are_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        let verdict = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"location\":\"a.rs:1\",\"detail\":\"d\"}]\n```";
+        pi_record_for(
+            &scratch,
+            &mut env,
+            &format!("{verdict}\nLet me know if you want more."),
+        );
+        assert!(reviewer_ended(&env, "T1", 1, "pi", false).is_none());
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        let findings = shprd_core::review::read_findings(&packet.join("findings.json"))
+            .expect("findings.json is written");
+        assert_eq!(findings[0].title, "t");
+        // An empty verdict then more words stays no verdict.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(
+            &scratch,
+            &mut env,
+            "```json\n[]\n```\nNow checking the diff.",
+        );
+        let _ = reviewer_ended(&env, "T1", 1, "pi", false);
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(!packet.join("findings.json").exists());
+    }
+
+    /// MA7: a cut left in the packet folder by a session from before the
+    /// request is not the fresh reviewer's, so it is not marked dry.
+    #[test]
+    fn an_old_sessions_limit_cut_does_not_make_the_fresh_reviewer_dry() {
+        use shprd_agents::transcript::{Roots, cwd_slug};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        // The request stands now; the cut below is stamped 2026-10-27.
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "claude".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap();
+        let mut env = program_env(&scratch, &ctx, "claude");
+        env.spawn.transcript_roots = Roots::at(scratch.home.path());
+        let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
+        std::fs::create_dir_all(&packet).unwrap();
+        let slug = cwd_slug(shprd_agents::spec::TranscriptFormat::ClaudeJsonl, &packet);
+        let dir = scratch.home.path().join(".claude/projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"timestamp":"2026-10-27T06:30:00Z","type":"assistant","isApiErrorMessage":true,"error":"rate_limit","message":{"role":"assistant","content":[{"type":"text","text":"Rate limit reached"}]}}"#;
+        std::fs::write(dir.join("old.jsonl"), line).unwrap();
+        let mux = shprd_mux::fake::FakeMux::default()
+            .with_ready_agent()
+            .with_starter_tab();
+        let space = mux
+            .create_space(
+                &spawn::repo_space_name(&scratch.repo_name()),
+                scratch.root(),
+            )
+            .unwrap();
+        let tab = mux.list_tabs(&space.id).unwrap().remove(0);
+        let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, tab.id.as_str()).unwrap();
+        let state = ctx.state().unwrap();
+        let out = switch_exhausted_in(
+            &mux,
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            vec![("T1".to_string(), 1, "claude".to_string())],
+            shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+        );
+        assert!(
+            !ctx.state()
+                .unwrap()
+                .agents
+                .get("claude")
+                .is_some_and(|info| info.dry),
+            "claude was marked dry from an old session's cut: {out:?}"
+        );
     }
 
     #[test]
