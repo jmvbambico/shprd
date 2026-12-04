@@ -871,6 +871,16 @@ fn check_with(
             Some(_) => Err(RuleError::RunAlreadyStarted),
         };
     }
+    if is_service_notice(kind) {
+        // A service-wide notice needs no run: a first password set before any
+        // run still reaches the board, and a finished run still shows it. Only
+        // the service's own notice shape (no task, no default action) gets
+        // this; an agent's escalation, which names a default, still needs a run.
+        return match provenance {
+            Provenance::Required => check_trusted_actor(actor, "a notice"),
+            Provenance::Historical => Ok(()),
+        };
+    }
     if state.run.is_none() {
         return Err(RuleError::NoRun);
     }
@@ -1212,6 +1222,15 @@ fn check_landing_gate_once(state: &RunState, task: &str, attempt: u32) -> Result
 ///
 /// The janitor has to be able to remove a finished run's worktrees, but
 /// nothing may be created once the run is over.
+/// Whether `kind` is a service notice (a run-wide escalation whose default
+/// action is `none`, as `remote::notify` posts), which needs no run.
+fn is_service_notice(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Escalated { task: None, default_action, .. } if default_action == "none"
+    )
+}
+
 fn is_cleanup(kind: &EventKind) -> bool {
     matches!(
         kind,
@@ -3352,6 +3371,32 @@ mod tests {
             RuleError::NoRun
         ));
         assert!(matches!(refused(&[finished(1)]), RuleError::NoRun));
+    }
+
+    #[test]
+    fn a_run_wide_notice_needs_no_run_or_a_running_one() {
+        let notice = |task: Option<&str>| EventKind::Escalated {
+            task: task.map(String::from),
+            body: "n".into(),
+            default_action: "none".into(),
+        };
+        let empty = RunState::default();
+        assert!(empty.check_as(&Actor::Engine, &notice(None), 1).is_ok());
+        // An escalation with a real default action still needs a run.
+        let escalation = EventKind::Escalated {
+            task: None,
+            body: "b".into(),
+            default_action: "d".into(),
+        };
+        assert!(matches!(
+            empty.check_as(&Actor::Human, &escalation, 1),
+            Err(RuleError::NoRun)
+        ));
+        // A notice naming a task still needs the run.
+        assert!(matches!(
+            empty.check_as(&Actor::Engine, &notice(Some("a")), 1),
+            Err(RuleError::NoRun)
+        ));
     }
 
     #[test]
