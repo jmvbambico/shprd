@@ -97,7 +97,19 @@ const PASS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// directory. A marker holds its service's pid, and counts while that process is
 /// alive; one left by a service that died says nothing.
 fn pass_in_flight(state_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(state_dir) else {
+    // A registered repository's service keeps its markers in its own folder
+    // under `repos/` (the pass marker and the API work marker both), so those
+    // folders are read as well as the shared one (MS8).
+    let mut dirs = vec![state_dir.to_path_buf()];
+    if let Ok(repos) = fs::read_dir(state_dir.join("repos")) {
+        dirs.extend(repos.flatten().map(|entry| entry.path()));
+    }
+    dirs.iter().any(|dir| marker_alive_in(dir))
+}
+
+/// Whether `dir` holds a marker file whose service is still alive.
+fn marker_alive_in(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     entries.flatten().any(|entry| {
@@ -1161,6 +1173,19 @@ mod pass_marker_tests {
         assert!(!pass_in_flight(dir.path()));
         fs::write(&marker, std::process::id().to_string()).unwrap();
         fs::remove_file(&marker).unwrap();
+        assert!(!pass_in_flight(dir.path()));
+    }
+
+    #[test]
+    fn a_marker_in_a_repositorys_folder_is_a_pass_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = shprd_server::repo_dir_in(dir.path(), Path::new("/some/repo"));
+        fs::create_dir_all(&repo_dir).unwrap();
+        assert!(!pass_in_flight(dir.path()));
+        let marker = repo_dir.join(format!("{}api-1-0", shprd_server::tick::PASS_MARKER_PREFIX));
+        fs::write(&marker, std::process::id().to_string()).unwrap();
+        assert!(pass_in_flight(dir.path()));
+        fs::write(&marker, "0").unwrap();
         assert!(!pass_in_flight(dir.path()));
     }
 }
