@@ -239,7 +239,7 @@ changes shape (see [Decisions](decisions.md#2026-11-14)):
 
 ```
 M7 study + spikes ─► M8 clean-up + service ─► M9 agents ─► M10 Herdr desktop ─┬─► M11 web + remote ─┐
-                                                                              └─► M12 herdr TUI ────┴─► M13 audit hardening ─► M13.5 re-audit hardening ─► M14 release ─► (later) rex ─► (last) tuios
+                                                                              └─► M12 herdr TUI ────┴─► M13 audit hardening ─► M13.5 re-audit hardening ─► M14 v0.1.0 desktop plugin ─► herdr TUI release ─► cross-machine spikes ─► rex ─► (last) tuios
 ```
 
 ### Workspace changes
@@ -645,8 +645,19 @@ change a DTO, so they regenerate `web/src/gen`.
 
 ## M14 · v0.1.0
 
-Release binaries with the web app embedded, Homebrew tap, install docs per
-host, a clean-machine run on each host, `THIRD_PARTY_NOTICES.md` audit.
+**v0.1.0 = the Herdr desktop plugin** (the person's decision, 2026-12-04; see
+[decisions.md](decisions.md)). It ships:
+
+- release binaries for macOS arm64 and x86_64 with the web app embedded;
+- a Homebrew tap;
+- `shprd install herdr-desktop`;
+- install docs for the Herdr desktop;
+- a clean-machine run on the desktop;
+- the `THIRD_PARTY_NOTICES.md` audit.
+
+After it, in this order: the herdr TUI release (v0.2, with Linux binaries), the
+cross-machine spikes below, Rex, and tuios last. The other hosts are not part of
+v0.1.0.
 
 ### After M14: cross-machine spikes
 
