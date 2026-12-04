@@ -444,6 +444,18 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
         {
             pr.approved = waits.approved.contains(&task.id);
         }
+        // A held task's "branch moved" card reads the row Needs you (shprd found
+        // it), which is not the person's by the status alone: the person must
+        // send it back or drop it, so the row is theirs and has a place in the
+        // needs list.
+        if task.derived.status == DerivedStatusDto::NeedsYou
+            && let Some(reason) = waits.held.get(&task.id)
+        {
+            task.derived.for_you = true;
+            task.awaits_accept = false;
+            task.accept_blocked = Some(reason.clone());
+            continue;
+        }
         if task.derived.status != DerivedStatusDto::Ready {
             continue;
         }
@@ -495,6 +507,10 @@ pub(crate) fn apply_needs_you(snapshot: &mut SnapshotDto) {
     for task in snapshot.tasks.iter().filter(live) {
         let kind = match task.derived.status {
             DerivedStatusDto::NeedsYou if task.derived.for_you => NeedsYouKindDto::Task,
+            // A held Ready task is the person's to act on, so it is counted.
+            DerivedStatusDto::Ready if task.derived.for_you && task.accept_blocked.is_some() => {
+                NeedsYouKindDto::Task
+            }
             DerivedStatusDto::Ready => NeedsYouKindDto::Ready,
             _ => continue,
         };
@@ -2603,6 +2619,36 @@ mod tests {
             Some(shprd_views::derived::LANDING)
         );
         assert!(!snap.tasks[0].derived.for_you);
+    }
+
+    #[test]
+    fn a_held_branch_moved_card_has_a_counted_row_and_is_for_you() {
+        use crate::dto::{CardKindDto, NeedDto, NeedsYouKindDto};
+        for status in [DerivedStatusDto::NeedsYou, DerivedStatusDto::Ready] {
+            let mut snap = snapshot(&run_with_a_task(), NOW);
+            let id = snap.tasks[0].id.clone();
+            snap.tasks[0].derived.status = status;
+            snap.tasks[0].derived.for_you = false;
+            snap.needs = vec![NeedDto {
+                task: Some(id.clone()),
+                body: shprd_core::tick::needs_you_body_moved(&id),
+                default_action: String::new(),
+                seq: 1,
+                kind: CardKindDto::Decision,
+                actions: vec![],
+                key: "moved".into(),
+                for_you: true,
+            }];
+            let mut waits = LandWaits::default();
+            waits.held.insert(id.clone(), "moved".to_string());
+            crate::snapshot::apply_landing(&mut snap, &waits);
+            crate::snapshot::apply_needs_you(&mut snap);
+            assert!(snap.tasks[0].derived.for_you, "{status:?}");
+            assert!(snap.needs[0].for_you, "{status:?}");
+            let list = snap.needs_you.expect("a list");
+            assert_eq!(list.count, 1, "{status:?}");
+            assert_eq!(list.items[0].kind, NeedsYouKindDto::Task);
+        }
     }
 
     #[test]
