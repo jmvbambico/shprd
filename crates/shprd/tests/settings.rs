@@ -459,6 +459,38 @@ fn a_same_vendor_review_is_refused_and_nothing_is_written() {
 }
 
 #[test]
+fn a_same_vendor_review_is_accepted_when_cross_vendor_is_off_in_either_layer() {
+    // Everywhere: the switch off, then a same-vendor reviewer.
+    let fixture = Fixture::new();
+    fixture.ok(&["set", "roles.worker.agent", "claude"]);
+    fixture.ok(&["set", "review.cross_vendor", "false"]);
+    let printed = fixture.ok(&["set", "roles.reviewer.agent", "claude"]);
+    assert!(
+        printed.contains("ok roles.reviewer.agent stored"),
+        "{printed}"
+    );
+    // Turning it back on over a same-vendor pair is itself refused.
+    let refused = fixture.refused(&["set", "review.cross_vendor", "true"]);
+    assert!(refused.contains("are both anthropic"), "{refused}");
+
+    // This repository: the switch off for the repo, the reviewer for the repo.
+    let fixture = Fixture::new();
+    fixture.ok(&["set", "roles.worker.agent", "claude"]);
+    fixture.ok(&["set", "review.cross_vendor", "false", "--for-repo"]);
+    let printed = fixture.ok(&["set", "roles.reviewer.agent", "claude", "--for-repo"]);
+    assert!(
+        printed.contains("ok roles.reviewer.agent stored"),
+        "{printed}"
+    );
+
+    // Switch on in both layers: refused as before.
+    let fixture = Fixture::new();
+    fixture.ok(&["set", "roles.worker.agent", "claude"]);
+    let refused = fixture.refused(&["set", "roles.reviewer.agent", "claude", "--for-repo"]);
+    assert!(refused.contains("are both anthropic"), "{refused}");
+}
+
+#[test]
 fn only_a_review_role_may_review() {
     let fixture = Fixture::new();
     // The built-in reviewer reviews because it only reads; taking both away

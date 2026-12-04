@@ -202,6 +202,22 @@ describe("a reviewer's list and a refusal in plain words", () => {
     expect(reviewBlocks(doc, roster, "worker", 0)).toEqual({});
   });
 
+  it("offers a same-vendor reviewer when cross-vendor review is off, and rules it out when on", () => {
+    for (const source of ["you", "repo_entry"] as const) {
+      const off = settings([
+        row("roles.worker.agent", "claude", "you"),
+        row("review.cross_vendor", false, source),
+      ]);
+      expect(reviewBlocks(off, roster, "reviewer", 0)).toEqual({});
+      expect(reviewBlocks(off, roster, "reviewer", 1)).toEqual({});
+      const on = settings([
+        row("roles.worker.agent", "claude", "you"),
+        row("review.cross_vendor", true, source),
+      ]);
+      expect(Object.keys(reviewBlocks(on, roster, "reviewer", 0))).toEqual(["claude"]);
+    }
+  });
+
   it("holds the later lines to every worker line", () => {
     const two = settings([
       row("roles.worker.agent", "claude", "you"),

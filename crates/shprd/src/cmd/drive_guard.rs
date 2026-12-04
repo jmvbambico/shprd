@@ -204,6 +204,25 @@ fn release_claim(root: &Path) {
         held.remove(&root);
     }
     let _ = std::fs::remove_file(root.join(".shprd").join("engine.json"));
+    // Dropping the file closes this process's descriptor, but a flock lives as
+    // long as any copy of the open file does. Another test thread that forks
+    // (`kill -0`, git, ...) holds a copy of every open descriptor until its child
+    // execs, so the lock can outlive the drop by a moment. Wait until it is
+    // really free, so what the test checks next is not that race.
+    let lock = root.join(".shprd").join("engine.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let free = std::fs::File::open(&lock).map(|file| file.try_lock().is_ok());
+        if free.unwrap_or(true) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the claim lock on {} was not released",
+            root.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// The claim another process holds on `root`: its lock is taken. A claim file
