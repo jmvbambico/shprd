@@ -475,6 +475,16 @@ export function lineVendor(roster, line) {
   return program.models.find((model) => model.id === line.model)?.vendor ?? null;
 }
 
+/**
+ * Whether a reviewer must be another vendor: the layer-resolved `review.cross_vendor`
+ * row of the document (this repository's entry over the person's own), the same
+ * value the service judges a write with. On unless a layer turned it off.
+ */
+export function crossVendorOn(document) {
+  const row = (document?.values ?? []).find((entry) => entry.key === "review.cross_vendor");
+  return row?.value !== false;
+}
+
 /** What a program the reviewer cannot use says on its row. */
 export const SAME_VENDOR = "same vendor as a Worker (s) line";
 
@@ -487,7 +497,7 @@ export const SAME_VENDOR = "same vendor as a Worker (s) line";
  * another vendor. Only the `reviewer` role is held to the rule.
  */
 export function reviewBlocks(document, roster, roleId, at) {
-  if (roleId !== "reviewer") return {};
+  if (roleId !== "reviewer" || !crossVendorOn(document)) return {};
   const vendors = workerLines(document, "worker")
     .map((line) => lineVendor(roster, line))
     .filter(Boolean);
@@ -506,7 +516,7 @@ export function reviewBlocks(document, roster, roleId, at) {
  * as `{ "<program>/<model id>": reason }`: the ones of the worker's vendor.
  */
 export function reviewModelBlocks(document, roster, roleId, at) {
-  if (roleId !== "reviewer") return {};
+  if (roleId !== "reviewer" || !crossVendorOn(document)) return {};
   const vendors = workerLines(document, "worker")
     .map((line) => lineVendor(roster, line))
     .filter(Boolean);
@@ -560,9 +570,11 @@ export function newLine(document, roster, roleId = "worker") {
   const agent = nextLineProgram(document, roster, roleId);
   if (agent === null) return null;
   const other = roleId === "reviewer" ? "worker" : "reviewer";
-  const avoid = workerLines(document, other)
-    .map((line) => lineVendor(roster, line))
-    .filter(Boolean);
+  const avoid = crossVendorOn(document)
+    ? workerLines(document, other)
+        .map((line) => lineVendor(roster, line))
+        .filter(Boolean)
+    : [];
   return { agent, model: defaultModel(roster, agent, avoid), effort: null, fast: false, perm: null };
 }
 

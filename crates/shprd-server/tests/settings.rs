@@ -370,6 +370,42 @@ async fn a_same_vendor_review_is_refused_and_nothing_is_written() {
 }
 
 #[tokio::test]
+async fn a_same_vendor_review_is_accepted_when_cross_vendor_is_off() {
+    for for_repo in [false, true] {
+        let fixture = Fixture::new();
+        let (status, reply) = fixture
+            .put(json!({"key": "roles.worker.agent", "value": "claude"}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        // Switch on: refused, in the layer the write is judged in.
+        let (status, reply) = fixture
+            .put(json!({"key": "roles.reviewer.agent", "value": "claude", "for_repo": for_repo}))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        // Switch off in the same layer, then the reviewer.
+        let (status, reply) = fixture
+            .put(json!({"key": "review.cross_vendor", "value": false, "for_repo": for_repo}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let (status, reply) = fixture
+            .put(json!({"key": "roles.reviewer.agent", "value": "claude", "for_repo": for_repo}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "for_repo {for_repo}: {reply}");
+    }
+    // Both in one write (turning it off and choosing in the same session).
+    let fixture = Fixture::new();
+    let (status, reply) = fixture
+        .put(json!({"key": "roles.worker.agent", "value": "claude"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = fixture
+        .put(json!({"key": "roles.reviewer.agent", "value": "claude",
+                    "also": [{"key": "review.cross_vendor", "value": false}]}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
 async fn a_key_the_schema_does_not_have_is_a_bad_request() {
     let fixture = Fixture::new();
     let (status, reply) = fixture

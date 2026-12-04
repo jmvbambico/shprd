@@ -529,6 +529,15 @@ export function lineVendor(roster: RosterDto | null, line: Selection): string | 
   return program.models.find((model) => model.id === line.model)?.vendor ?? null;
 }
 
+/**
+ * Whether a reviewer must be another vendor: the layer-resolved `review.cross_vendor`
+ * row of the document, the same value the service judges a write with.
+ */
+export function crossVendorOn(document: SettingsDto | null): boolean {
+  const row = (document?.values ?? []).find((entry) => entry.key === "review.cross_vendor");
+  return row?.value !== false;
+}
+
 /** What a program the reviewer cannot use says on its row. */
 export const SAME_VENDOR = "same vendor as a Worker (s) line";
 
@@ -546,7 +555,7 @@ export function reviewBlocks(
   roleId: string,
   at: number,
 ): Record<string, string> {
-  if (roleId !== "reviewer") {
+  if (roleId !== "reviewer" || !crossVendorOn(document)) {
     return {};
   }
   const vendors = workerLines(document, "worker")
@@ -578,7 +587,7 @@ export function reviewModelBlocks(
   roleId: string,
   at: number,
 ): Record<string, string> {
-  if (roleId !== "reviewer") {
+  if (roleId !== "reviewer" || !crossVendorOn(document)) {
     return {};
   }
   const vendors = workerLines(document, "worker")
@@ -641,9 +650,11 @@ export function newLine(document: SettingsDto | null, roster: RosterDto | null, 
     return null;
   }
   const other = roleId === "reviewer" ? "worker" : "reviewer";
-  const avoid = workerLines(document, other)
-    .map((line) => lineVendor(roster, line))
-    .filter((vendor): vendor is string => vendor !== null);
+  const avoid = crossVendorOn(document)
+    ? workerLines(document, other)
+        .map((line) => lineVendor(roster, line))
+        .filter((vendor): vendor is string => vendor !== null)
+    : [];
   return { agent, model: defaultModel(roster, agent, avoid), effort: null, fast: false, perm: null };
 }
 
