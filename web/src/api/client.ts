@@ -443,8 +443,8 @@ export class ApiClient {
   }
 
   /** `POST /api/chat/answer`: answer the question a space's terminal waits on (the service presses the keys). */
-  answerChat(body: ChatAnswerDto): Promise<ChatAnswerReply> {
-    return this.#write<ChatAnswerReply>("/api/chat/answer", body);
+  answerChat(body: ChatAnswerDto, options: { inlineReauth?: boolean } = {}): Promise<ChatAnswerReply> {
+    return this.#write<ChatAnswerReply>("/api/chat/answer", body, options.inlineReauth);
   }
 
   /** `POST /api/chat`: type one turn into a space's agent. */

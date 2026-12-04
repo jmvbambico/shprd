@@ -253,6 +253,11 @@ pub fn hook(args: &AskHookArgs, repo: Option<&Path>) -> Result<(), CliError> {
     let Some(answer) = wait_for_answer(&queue, &task, &id, timeout_secs) else {
         return Ok(());
     };
+    // The engine closed the card because its prompt is gone: that is no choice,
+    // so the hook says nothing and lets the program ask.
+    if answer.text == shprd_core::state::CLOSED_PROMPT_GONE {
+        return Ok(());
+    }
     let value = decision(
         made.kind,
         made.question.as_deref(),

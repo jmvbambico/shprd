@@ -65,6 +65,29 @@ describe("ChatView: the terminal's question", () => {
     }
   });
 
+  it("holds a dialog answer refused for a stale password and sends it once after the login (MS5)", async () => {
+    let tries = 0;
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": () =>
+        ++tries === 1 ? refusal(401, "reauth", "enter your password again") : json(200, { space: "coordinator", answered: true }),
+      "POST /api/login": json(200, { ok: true }),
+    });
+    const fullPage = vi.fn();
+    api.onReauth(fullPage);
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Second" }));
+    const field = await screen.findByLabelText("Your password");
+    expect(fullPage).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    const posts = calls.filter((c) => c.method === "POST" && c.url === "/api/chat/answer");
+    expect(posts.length).toBe(2);
+    expect(posts[1]?.body).toEqual({ space: "coordinator", id: "q1", option: 2 });
+  });
+
   it("answers with the option pressed, through the service, and says it was sent (D50)", async () => {
     const { api, calls } = scripted({
       "GET /api/chat": json(200, chatPage({ question })),
