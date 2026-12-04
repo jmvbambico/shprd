@@ -139,6 +139,57 @@ pub fn cut_since(
     }
 }
 
+/// The cut of the session a terminal that started at `started_ms` runs, not of
+/// whichever record in the folder is newest.
+///
+/// A second session opened in the same folder after the terminal started writes
+/// a newer record, but it began later: the terminal's own session is the
+/// earliest one that began at or after the terminal's start. Where a program
+/// keeps one file per session (claude) that is the record read; any other
+/// program, or no start time, reads the newest record as [`cut`] does.
+pub fn cut_of_session(
+    program: &str,
+    at: &(impl Where + ?Sized),
+    cwd: &Path,
+    started_ms: Option<u64>,
+) -> Option<Cut> {
+    let Some(started) = started_ms.filter(|_| program == "claude") else {
+        return cut_since(program, at, cwd, started_ms);
+    };
+    let roots = at.roots();
+    let slug =
+        shprd_agents::transcript::cwd_slug(shprd_agents::spec::TranscriptFormat::ClaudeJsonl, cwd);
+    let dir = roots.claude_dir().join("projects").join(slug);
+    let mut own: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(began) = session_began_ms(&path) else {
+            continue;
+        };
+        if began >= started && own.as_ref().is_none_or(|(kept, _)| began < *kept) {
+            own = Some((began, path));
+        }
+    }
+    let (_, record) = own?;
+    cut_claude(&record).ok().flatten()
+}
+
+/// When a claude record's session began: its first stamped line.
+fn session_began_ms(path: &Path) -> Option<u64> {
+    let file = std::fs::File::open(path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .take(50)
+        .find_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+            super::parse_rfc3339_ms(value.get("timestamp")?.as_str()?)
+        })
+}
+
 /// The cut the newest record ends on, whenever it happened.
 fn cut_any(program: &str, at: &(impl Where + ?Sized), cwd: &Path) -> Option<Cut> {
     let record = newest_record(program, at, cwd)?;
