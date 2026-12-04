@@ -4558,7 +4558,7 @@ pub(crate) fn write_tab_checked(path: &Path, tab: &shprd_mux::TabId) -> Result<(
 /// safe direction for the tick: a task it cannot see is a task it will not start
 /// a second attempt on.
 pub fn live_tasks(mux: &dyn Host, home: &Path, state: &RunState) -> BTreeSet<String> {
-    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(live, _, _)| live)
+    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(live, ..)| live)
 }
 
 /// [`live_tasks`], but `None` when the host could not be asked at all, so a
@@ -4568,7 +4568,7 @@ pub fn live_tasks_checked(
     home: &Path,
     state: &RunState,
 ) -> Option<BTreeSet<String>> {
-    agent_states(mux, home, state).map(|(live, _, _)| live)
+    agent_states(mux, home, state).map(|(live, ..)| live)
 }
 
 /// One checked reading of the host for a whole pass: the live tasks, the idle
@@ -4581,7 +4581,7 @@ pub fn host_reading(mux: &dyn Host, home: &Path, state: &RunState) -> Option<Age
 /// The tasks whose agent is there but idle: its process is up and it is not at
 /// work. A task whose agent ended its turn without handing in is one of these.
 pub fn idle_tasks(mux: &dyn Host, home: &Path, state: &RunState) -> BTreeSet<String> {
-    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(_, idle, _)| idle)
+    agent_states(mux, home, state).map_or_else(BTreeSet::new, |(_, idle, ..)| idle)
 }
 
 /// The live tasks whose host state is neither plain working nor idle, as the
@@ -4595,15 +4595,17 @@ pub fn odd_states(
     home: &Path,
     state: &RunState,
 ) -> BTreeMap<String, Option<shprd_views::derived::Activity>> {
-    agent_states(mux, home, state).map_or_else(BTreeMap::new, |(_, _, odd)| odd)
+    agent_states(mux, home, state).map_or_else(BTreeMap::new, |(_, _, odd, _)| odd)
 }
 
 /// What one reading of the host says: the live tasks, the idle ones among them,
-/// and the ones whose state is blocked or unreported ([`odd_states`]).
+/// the ones whose state is blocked or unreported ([`odd_states`]), and, for an
+/// unreported one, when its session record was last written (ms since the epoch).
 type AgentStates = (
     BTreeSet<String>,
     BTreeSet<String>,
     BTreeMap<String, Option<shprd_views::derived::Activity>>,
+    BTreeMap<String, u64>,
 );
 
 /// The live tasks and, among them, the idle ones, from one reading of the host.
@@ -4614,8 +4616,9 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
     let mut live = BTreeSet::new();
     let mut idle = BTreeSet::new();
     let mut odd = BTreeMap::new();
+    let mut written = BTreeMap::new();
     let Some(run) = state.run.as_ref() else {
-        return Some((live, idle, odd));
+        return Some((live, idle, odd, written));
     };
     // With no task that could have an agent at work there is nothing to ask the
     // host: the answer is a known empty set, and a host that is not there does
@@ -4626,7 +4629,7 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
             TaskStatus::Working | TaskStatus::Reported | TaskStatus::Passed
         )
     }) {
-        return Some((live, idle, odd));
+        return Some((live, idle, odd, written));
     }
     let tabs = all_handles(mux).ok()?;
     // The host's own listing carries each agent's state, and a host that keeps a
@@ -4694,6 +4697,11 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
             Ok(AgentState::Unknown) if unreadable_by_host(&briefs, &run.run_id, id) => {
                 live.insert(id.clone());
                 odd.insert(id.clone(), None);
+                // The host cannot say whether it is at work, so its record's
+                // last write is the only sign of life there is.
+                if let Some(at) = record_written_ms(home, &record, task) {
+                    written.insert(id.clone(), at);
+                }
             }
             Ok(AgentState::Done | AgentState::Unknown) => {}
             // The pane is gone: no agent is at work in it.
@@ -4705,7 +4713,31 @@ fn agent_states(mux: &dyn Host, home: &Path, state: &RunState) -> Option<AgentSt
             Err(_) => return None,
         }
     }
-    Some((live, idle, odd))
+    Some((live, idle, odd, written))
+}
+
+/// When the session record of `task`'s newest attempt was last written (ms since
+/// the epoch), for a program the host cannot report.
+///
+/// `tab_record` is the attempt's tab record, whose own time is when the agent
+/// started: only a session begun then or later is its own. `None` when the
+/// record cannot be found or read, which leaves the task as at work.
+fn record_written_ms(home: &Path, tab_record: &Path, task: &Task) -> Option<u64> {
+    let attempt = task.latest_attempt()?;
+    let specs = DataDir::resolve(Some(home), None).harness_specs().ok()?;
+    let spec = specs.into_iter().find(|spec| spec.id == attempt.agent)?;
+    let since = std::fs::metadata(tab_record)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok());
+    let roots = crate::cmd::tick::agent_roots(home);
+    let cwd = std::path::PathBuf::from(&attempt.worktree);
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    shprd_agents::transcript::Transcript::locate_since(&spec.transcript, &roots, &cwd, since)?
+        .last_written_ms()
 }
 
 /// Whether this task's newest attempt is a program the host cannot report.
@@ -5389,14 +5421,14 @@ project_dirs = []
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
         // A per-pane failure is never reached while the listing answers.
         mux.failing_state_of(&tab.root_pane, "terminal.get timed out");
-        let Some((live, _, _)) = host_reading(&mux, scratch.home.path(), &state) else {
+        let Some((live, ..)) = host_reading(&mux, scratch.home.path(), &state) else {
             panic!("the listing answered, so the reading is known");
         };
         assert!(live.contains("T1"), "{live:?}");
         // Finished, with a state that still says Working: liveness wins.
         mux.set_state(&tab.root_pane, AgentState::Working);
         mux.set_live(&tab.id, false);
-        let Some((live, _, _)) = host_reading(&mux, scratch.home.path(), &state) else {
+        let Some((live, ..)) = host_reading(&mux, scratch.home.path(), &state) else {
             panic!("known");
         };
         assert!(live.is_empty(), "{live:?}");

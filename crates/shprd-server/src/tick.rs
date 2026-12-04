@@ -138,7 +138,12 @@ pub trait FactsSource: Send + Sync {
         } else {
             self.odd_states(state)
         };
-        Some(HostReading { live, idle, odd })
+        Some(HostReading {
+            live,
+            idle,
+            odd,
+            written: BTreeMap::new(),
+        })
     }
 }
 
@@ -153,6 +158,11 @@ pub struct HostReading {
     /// The live tasks whose host state is blocked (`Some`) or unreported
     /// (`None`).
     pub odd: BTreeMap<String, Option<Activity>>,
+    /// For a live task the host cannot report, when its session record was last
+    /// written (ms since the epoch). The record is the only sign of life such a
+    /// worker gives, so it stands in for the host's word on whether it is at
+    /// work.
+    pub written: BTreeMap<String, u64>,
 }
 
 /// One checked reading of the host for the run: the live tasks, the idle ones
@@ -165,6 +175,7 @@ pub type ReadingFn = Arc<
             BTreeSet<String>,
             BTreeSet<String>,
             BTreeMap<String, Option<Activity>>,
+            BTreeMap<String, u64>,
         )> + Send
         + Sync,
 >;
@@ -455,15 +466,21 @@ impl FactsSource for LiveFacts {
             } else {
                 self.odd_states(state)
             };
-            return Some(HostReading { live, idle, odd });
+            return Some(HostReading {
+                live,
+                idle,
+                odd,
+                written: BTreeMap::new(),
+            });
         };
         // A host that could not be asked leaves the idle clocks as they were: an
         // error is no sighting, so it neither starts nor restarts a grace.
-        let (live, idle, odd) = reading(state)?;
+        let (live, idle, odd, written) = reading(state)?;
         Some(HostReading {
             live,
             idle: self.track_idle(idle, now_ms),
             odd,
+            written,
         })
     }
 }
@@ -886,13 +903,31 @@ fn realign_due(repo: &Path, reset: bool) -> bool {
 /// evidence of anything: it stays at work, as it did before the host's word was
 /// read, rather than reading "Waits for your reply" once its start grace ends.
 /// An agent seen idle reads idle, and every other live agent is at work.
-fn overlay_activity(host: Option<&Option<Activity>>, quiet: Option<u64>) -> Option<Activity> {
+///
+/// A program the host cannot report is judged by its record instead:
+/// `written` is when its session record was last written, and one that has not
+/// moved for [`shprd_views::news::QUIET_MS`] is an agent that wedged or ended
+/// its turn, so it reads idle (quiet since that write) rather than at work for
+/// ever. A record that cannot be found leaves it at work.
+fn overlay_activity(
+    host: Option<&Option<Activity>>,
+    quiet: Option<u64>,
+    written: Option<u64>,
+    now_ms: u64,
+) -> Option<Activity> {
     match host {
         Some(Some(state)) => Some(*state),
+        Some(None) if unreported_quiet(written, now_ms).is_some() => Some(Activity::Idle),
         Some(None) => Some(Activity::Working),
         None if quiet.is_some() => Some(Activity::Idle),
         None => Some(Activity::Working),
     }
+}
+
+/// Since when an unreported worker's record has been still, when for long
+/// enough to be quiet.
+fn unreported_quiet(written: Option<u64>, now_ms: u64) -> Option<u64> {
+    written.filter(|at| now_ms.saturating_sub(*at) >= shprd_views::news::QUIET_MS)
 }
 
 impl Worker {
@@ -2229,7 +2264,15 @@ impl Worker {
             Some(&news::started_at(&events)),
             now_ms,
         );
-        let snapshot = news::readings(&state, &self.repo, &rows, &events, &live, now_ms);
+        let snapshot = news::readings(
+            &state,
+            &self.repo,
+            &rows,
+            &events,
+            &live,
+            &reading.written,
+            now_ms,
+        );
         // The settle window is read afresh, so a change saved in the settings is
         // the next pass's window and not the next service start's.
         let desk = NewsDesk {
@@ -2373,6 +2416,7 @@ impl Worker {
         now_ms: u64,
     ) -> BTreeMap<String, (Derived, TaskSignal)> {
         let (live, idle, odd) = (&reading.live, &reading.idle, &reading.odd);
+        let written = &reading.written;
         let index = shprd_views::cards::EscalationIndex::new(state);
         state
             .tasks
@@ -2391,12 +2435,24 @@ impl Worker {
                     // An agent seen idle is quiet since it was first seen so: the
                     // status rules give it their grace and then read the task as
                     // waiting for a person, which frees its slot.
-                    let quiet = idle.get(id).copied();
+                    let mut quiet = idle.get(id).copied();
+                    // An unreported worker whose record has been still is quiet
+                    // since its last write, not since it was first seen.
+                    if matches!(odd.get(id), Some(None))
+                        && let Some(since) = unreported_quiet(written.get(id).copied(), now_ms)
+                    {
+                        quiet = Some(since);
+                    }
                     LiveAgents::new(vec![LiveAgent {
                         address: id.clone(),
                         // The host's state goes through unchanged: a blocked
                         // agent reads "Needs you · asks" even with no hook ask.
-                        activity: overlay_activity(odd.get(id), quiet),
+                        activity: overlay_activity(
+                            odd.get(id),
+                            quiet,
+                            written.get(id).copied(),
+                            now_ms,
+                        ),
                         since_ms: quiet,
                         ..LiveAgent::default()
                     }])
@@ -5073,16 +5129,38 @@ mod pass_marker_tests {
     #[test]
     fn a_program_the_host_cannot_report_stays_working() {
         assert_eq!(
-            overlay_activity(Some(&None), None),
+            overlay_activity(Some(&None), None, None, 0),
             Some(Activity::Working),
             "an unreported program is at work, not waiting for a reply"
         );
         assert_eq!(
-            overlay_activity(Some(&Some(Activity::Blocked)), None),
+            overlay_activity(Some(&Some(Activity::Blocked)), None, None, 0),
             Some(Activity::Blocked)
         );
-        assert_eq!(overlay_activity(None, Some(5)), Some(Activity::Idle));
-        assert_eq!(overlay_activity(None, None), Some(Activity::Working));
+        assert_eq!(
+            overlay_activity(None, Some(5), None, 0),
+            Some(Activity::Idle)
+        );
+        assert_eq!(
+            overlay_activity(None, None, None, 0),
+            Some(Activity::Working)
+        );
+    }
+
+    #[test]
+    fn an_unreported_worker_whose_record_is_still_reads_idle() {
+        let quiet = shprd_views::news::QUIET_MS;
+        let now = 10 * quiet;
+        assert_eq!(
+            overlay_activity(Some(&None), None, Some(now - quiet), now),
+            Some(Activity::Idle),
+            "a record still for the quiet time is a wedged or finished worker"
+        );
+        assert_eq!(
+            overlay_activity(Some(&None), None, Some(now - 1_000), now),
+            Some(Activity::Working),
+            "a record written a second ago is a worker at work"
+        );
     }
 }
 
