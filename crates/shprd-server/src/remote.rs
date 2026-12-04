@@ -396,7 +396,13 @@ pub(crate) async fn password_write(
     if !clear && password.trim().is_empty() {
         return Err(ApiReject::bad_request("the password cannot be empty"));
     }
-    // The key goes first: a step that fails after this leaves no key, which is
+    // A password the rules refuse is turned away before the key is touched, so a
+    // refused change leaves the person's key where it was (MD13).
+    if !clear {
+        shprd_remote::PasswordStore::check_rules(&password, None)
+            .map_err(|refusal| ApiReject::bad_request(refusal.to_string()))?;
+    }
+    // The key goes next: a step that fails after this leaves no key, which is
     // recoverable ("enter it once"), and never a key from before the change that
     // still passes (NS23).
     let key = user_key(&state)

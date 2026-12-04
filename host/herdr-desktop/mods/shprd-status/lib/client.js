@@ -1239,8 +1239,18 @@ export class Client {
     if (forRepo) body.for_repo = forRepo;
     // The merge mode and a role's permission are the person's own decision: over
     // the token the service also wants the user key (`userkey.js`).
-    const headers = settingNeedsUserKey(key) ? await this.userKeyHeader() : null;
-    return this.call("PUT", "/api/settings", { body, headers });
+    const needs = settingNeedsUserKey(key);
+    const headers = needs ? await this.userKeyHeader() : null;
+    try {
+      return await this.call("PUT", "/api/settings", { body, headers });
+    } catch (err) {
+      // With no user key the service answers "enter your password again": say where
+      // to set the password instead (as `answerAsk` does).
+      if (needs && headers === null && err?.code === "reauth") {
+        throw new ServiceError(NO_USER_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
   }
 
   /** The user key as a header, read fresh, or null with none. */
