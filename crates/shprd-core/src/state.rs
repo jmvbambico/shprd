@@ -170,6 +170,22 @@ pub struct RunInfo {
     pub integration_branch: String,
 }
 
+impl RunInfo {
+    /// The branch a clash redo is compared with: the one its landing targets,
+    /// the integration branch for a local landing and the run's base branch for
+    /// a pull request.
+    ///
+    /// The service's carry-over decision and the review packet's delta both
+    /// call this, so they read the same base.
+    pub fn review_base(&self, local: bool) -> &str {
+        if local {
+            &self.integration_branch
+        } else {
+            &self.base_branch
+        }
+    }
+}
+
 /// One ask as the log records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskRecord {
@@ -2745,5 +2761,23 @@ mod tests {
             state.check(&kind, 3_000),
             Err(RuleError::UnknownTask { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod review_base_tests {
+    use super::RunInfo;
+
+    #[test]
+    fn the_review_base_is_the_landings_target() {
+        let run = RunInfo {
+            run_id: String::from("r1"),
+            repo: String::from("/repo"),
+            base_branch: String::from("main"),
+            integration_branch: String::from("integration/m8"),
+        };
+        assert_eq!(run.review_base(true), "integration/m8");
+        // A pull request lands on the run's base branch.
+        assert_eq!(run.review_base(false), "main");
     }
 }

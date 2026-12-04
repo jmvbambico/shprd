@@ -737,6 +737,12 @@ fn write_packet(
     // read it leaves nothing behind.
     let (mut diff, head) =
         diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
+    // The clash redo's delta reads the base the service decided it on.
+    let local = crate::cmd::land::local_landing(&shprd_git::git::Git::new(&env.spawn.ctx.root));
+    let review_base = env.spawn.ctx.state()?.run.as_ref().map_or_else(
+        || env.spawn.base_branch.clone(),
+        |run| run.review_base(local).to_string(),
+    );
     // A redo of an attempt a person decided on, made only because it clashed,
     // is judged on what it changed beyond resolving the clash: the person's
     // decision stands for the rest. A delta git cannot compute is a full review.
@@ -745,7 +751,7 @@ fn write_packet(
     if let Some(decision) = &decided
         && let Ok(Some(delta)) = shprd_git::changed::beyond_conflict_resolution(
             &env.spawn.ctx.root,
-            &env.spawn.base_branch,
+            &review_base,
             &decision.head,
             &head,
         )
@@ -3660,6 +3666,143 @@ project_dirs = []
                 .all(|call| !matches!(call, Call::Spawn(..))),
             "no tab may be opened"
         );
+    }
+
+    /// The packet's delta for a clash redo reads the run's integration branch,
+    /// the base the service judged it on, not the run's base branch.
+    #[test]
+    fn a_clash_redo_packet_holds_the_delta_against_the_integration_branch() {
+        let scratch = Scratch::new();
+        let root = scratch.root();
+        // Work lands on the integration branch that clashes with the task.
+        git(root, &["checkout", "-q", "integration/m4"]);
+        std::fs::write(root.join("README.md"), "scratch\ntheirs\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "integration moves"]);
+        let accepted = {
+            git(root, &["checkout", "-q", "feature/t1"]);
+            let out = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .unwrap_or_else(|err| panic!("{err}"));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // The redo merges the integration branch and writes the resolution.
+        let merged = Command::new("git")
+            .args(["merge", "--no-edit", "integration/m4"])
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(!merged.status.success(), "the merge must clash");
+        std::fs::write(root.join("README.md"), "scratch\nresolved\n").unwrap();
+        git(root, &["commit", "-q", "-a", "-m", "resolve the clash"]);
+        git(root, &["checkout", "-q", "main"]);
+
+        let human = scratch.ctx();
+        let engine = Ctx::new(root.to_path_buf(), Actor::Engine, false, true);
+        let spawned = |attempt| EventKind::Spawned {
+            task: "T1".to_string(),
+            attempt,
+            agent: "sh".to_string(),
+            model: None,
+            worktree: "/tmp/wt/T1".to_string(),
+            branch: "feature/t1".to_string(),
+        };
+        let reported = |attempt, commit: Option<String>| EventKind::Reported {
+            task: "T1".to_string(),
+            attempt,
+            status: ReportStatus::Completed,
+            summary: "made it real".to_string(),
+            tests: vec!["cargo test".to_string()],
+            checks: vec![shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            )],
+            changed_paths: vec!["README.md".to_string()],
+            commit,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        };
+        let commit = |ctx: &Ctx, kind| {
+            ctx.commit(kind).unwrap_or_else(|err| panic!("{err}"));
+        };
+        commit(&engine, spawned(1));
+        commit(&engine, reported(1, Some(accepted.clone())));
+        commit(
+            &engine,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "codex".to_string(),
+                degraded: false,
+                note: None,
+                head: Some(accepted.clone()),
+            },
+        );
+        commit(
+            &engine,
+            EventKind::GateFailed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: "review".to_string(),
+                findings: vec![shprd_core::event::Finding {
+                    severity: shprd_core::event::Severity::Major,
+                    title: "a finding".to_string(),
+                    location: None,
+                    detail: String::new(),
+                }],
+                source: Some(shprd_core::event::ReviewSource {
+                    reviewer: "codex".to_string(),
+                    findings_sha256:
+                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                            .to_string(),
+                    request_seq: 5,
+                }),
+            },
+        );
+        commit(
+            &human,
+            EventKind::Override {
+                task: "T1".to_string(),
+                rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "take it as it is".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        );
+        commit(
+            &engine,
+            EventKind::GateFailed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        );
+        commit(&engine, spawned(2));
+        commit(&engine, reported(2, None));
+
+        let mut env = scratch.review_env(&human, Some("codex/m1"));
+        // The run's base differs from its integration branch.
+        env.spawn.base_branch = "main".to_string();
+        let report =
+            review(&scratch.mux(), &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        let patch = std::fs::read_to_string(report.dir.join("diff.patch"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // Against the integration branch the delta is the resolution of the
+        // clash; against the run's base it would be the integration's own work.
+        assert!(
+            patch.contains("resolved") && patch.contains("<<<<<<<"),
+            "the packet holds the resolution delta: {patch}"
+        );
+        let contract = std::fs::read_to_string(report.dir.join("contract.md"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(contract.contains("Only the change since"), "{contract}");
     }
 
     #[test]

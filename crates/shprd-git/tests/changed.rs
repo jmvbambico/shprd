@@ -414,3 +414,27 @@ fn a_redo_that_does_not_contain_the_accepted_head_cannot_be_judged() {
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(delta, None);
 }
+
+#[test]
+fn a_conflict_committed_as_its_markers_gives_the_files_full_diff_not_a_sentence() {
+    let repo = Repo::new();
+    let accepted = clashing_task(&repo);
+    // The worker commits the conflicted file exactly as the merge wrote it, so
+    // the resolution diffs to nothing against the merge's own tree.
+    let _ = std::process::Command::new("git")
+        .args(["merge", "--no-edit", "main"])
+        .current_dir(&repo.path)
+        .output();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "--no-edit"]);
+    let head = repo.head_sha();
+    let delta = beyond_conflict_resolution(&repo.path, "main", &accepted, &head)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .unwrap_or_else(|| panic!("a delta was expected"));
+    assert!(delta.contains("shared.txt"), "{delta}");
+    assert!(
+        delta.contains("diff --git"),
+        "the reviewer gets the conflicted file's diff against the accepted commit: {delta}"
+    );
+    assert!(delta.contains("theirs"), "{delta}");
+}

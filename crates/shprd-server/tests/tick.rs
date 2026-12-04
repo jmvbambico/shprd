@@ -5034,6 +5034,8 @@ enum Redo {
     Resolved,
     /// A resolution and other code besides.
     Extra,
+    /// No new commit at all: the redo is the accepted head again.
+    Nothing,
 }
 
 fn taken_as_is_then_redone(redo_kind: Redo) -> (Fixture, String, String) {
@@ -5058,7 +5060,7 @@ fn taken_as_is_then_redone(redo_kind: Redo) -> (Fixture, String, String) {
             "main",
         ],
     );
-    if redo_kind != Redo::Clean {
+    if !matches!(redo_kind, Redo::Clean | Redo::Nothing) {
         std::fs::write(tree.join("shared.txt"), "mine\n").expect("work");
     }
     std::fs::write(tree.join("own.txt"), "own work\n").expect("work");
@@ -5124,15 +5126,17 @@ fn taken_as_is_then_redone(redo_kind: Redo) -> (Fixture, String, String) {
         append(&fixture, actor, kind);
     }
     // The redo: merge the latest base and resolve the clash.
-    let _ = std::process::Command::new("git")
-        .args(["merge", "--no-edit", "main"])
-        .current_dir(&tree)
-        .env("GIT_AUTHOR_NAME", "shprd tests")
-        .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
-        .env("GIT_COMMITTER_NAME", "shprd tests")
-        .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
-        .output();
-    if redo_kind != Redo::Clean {
+    if redo_kind != Redo::Nothing {
+        let _ = std::process::Command::new("git")
+            .args(["merge", "--no-edit", "main"])
+            .current_dir(&tree)
+            .env("GIT_AUTHOR_NAME", "shprd tests")
+            .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
+            .env("GIT_COMMITTER_NAME", "shprd tests")
+            .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
+            .output();
+    }
+    if !matches!(redo_kind, Redo::Clean | Redo::Nothing) {
         std::fs::write(tree.join("shared.txt"), "mine and theirs\n").expect("resolve");
         git_in(&tree, &["add", "."]);
         git_in(&tree, &["commit", "-m", "Merge main, resolve the clash"]);
@@ -5224,6 +5228,30 @@ fn a_taken_as_is_redo_that_only_merged_cleanly_keeps_the_persons_decision() {
 }
 
 #[test]
+fn a_taken_as_is_redo_with_no_new_commit_is_not_carried_over() {
+    let (fixture, accepted, redo) = taken_as_is_then_redone(Redo::Nothing);
+    assert_eq!(accepted, redo, "the redo made no commit");
+    let (review, calls) = reviewer_calls();
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.review = Some(review);
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewCarriedOver { .. })),
+        "a redo that did nothing about the clash carries nothing over"
+    );
+    assert_eq!(*calls.lock().expect("calls"), vec![String::from("A")]);
+}
+
+#[test]
 fn a_taken_as_is_redo_that_wrote_a_conflict_resolution_is_reviewed() {
     let (fixture, _, _) = taken_as_is_then_redone(Redo::Resolved);
     let (review, calls) = reviewer_calls();
@@ -5244,6 +5272,33 @@ fn a_taken_as_is_redo_that_wrote_a_conflict_resolution_is_reviewed() {
             .any(|event| matches!(event.kind, EventKind::ReviewCarriedOver { .. })),
         "the worker's resolution of a conflicted file is never carried over unreviewed"
     );
+}
+
+#[test]
+fn a_tag_named_like_the_tasks_branch_does_not_stand_in_for_its_tip() {
+    let (fixture, _accepted, redo) = taken_as_is_then_redone(Redo::Clean);
+    // A tag of the same name on another commit would win a bare branch name.
+    git_in(&fixture.repo, &["tag", "shprd/r1/A", "main"]);
+    let (review, calls) = reviewer_calls();
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.review = Some(review);
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    let carried_head = fixture.events().iter().find_map(|event| match &event.kind {
+        EventKind::ReviewCarriedOver { head, .. } => Some(head.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        carried_head,
+        Some(redo),
+        "the carry-over is judged at the branch's own tip"
+    );
+    assert!(calls.lock().expect("calls").is_empty());
 }
 
 #[test]
