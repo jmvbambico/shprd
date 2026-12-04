@@ -38,6 +38,22 @@ export function AskCard({
   const again = useRef<(() => void) | null>(null);
   useEffect(() => () => again.current?.(), []);
 
+  /** Holds a refused send until the login; dismissing the prompt drops it. */
+  function holdForLogin(send: () => void) {
+    again.current?.();
+    const offLogin = client.onLoggedIn(() => {
+      off();
+      send();
+    });
+    const offDismiss = client.onReauthDismissed(() => off());
+    const off = () => {
+      offLogin();
+      offDismiss();
+      again.current = null;
+    };
+    again.current = off;
+  }
+
   async function answer(text: string) {
     const body = answerBody(card, text);
     if (body === null || busy) {
@@ -51,19 +67,7 @@ export function AskCard({
     } catch (error) {
       if (error instanceof ApiError && error.code === "reauth") {
         // The app's password dialog is up; the answer goes again once it is accepted.
-        again.current?.();
-        const offLogin = client.onLoggedIn(() => {
-          off();
-          void answer(text);
-        });
-        // Dismissing the prompt drops the answer: a later login must not send it.
-        const offDismiss = client.onReauthDismissed(() => off());
-        const off = () => {
-          offLogin();
-          offDismiss();
-          again.current = null;
-        };
-        again.current = off;
+        holdForLogin(() => void answer(text));
         setBusy(false);
         return;
       }
@@ -110,6 +114,12 @@ export function AskCard({
       await client.action(button.payload);
       await onAnswered();
     } catch (error) {
+      if (error instanceof ApiError && error.code === "reauth") {
+        // The app's password dialog is up; the action goes again once it is accepted.
+        holdForLogin(() => void act({ ...button, confirm: false }));
+        setBusy(false);
+        return;
+      }
       setRefusal(reason(error));
       // A refused action (already decided, the task moved) leaves a card the service
       // may have retired: read again, as a refused answer does (ND10).
