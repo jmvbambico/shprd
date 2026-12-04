@@ -524,12 +524,18 @@ export function taskTabOf(taskId) {
 }
 
 /**
- * Shows the coordinator's chat tab, where a run-wide card is drawn. Returns the
- * tab id, or null when no coordinator tab is open (nothing is made here).
+ * Shows the coordinator's chat tab of the SHOWN space, where a run-wide card is drawn, and asks
+ * the chat to scroll to the card (`shprd.chat.focus`, with the row's `key`). Another space's
+ * coordinator tab is never taken. Returns the tab id, or null when the shown space has no
+ * coordinator tab open (nothing is made here).
  */
-export function openCoordinatorChat() {
-  const tab = allTabs().find(isCoordinatorTab);
+export function openCoordinatorChat(key = null) {
+  const space = (spaces() ?? []).find((entry) => entry?.active);
+  const tab = (space?.tabs ?? []).find(isCoordinatorTab);
   if (!tab) return null;
+  // A stack shows one child at a time: the Tasks list is selected first (the `openThread` pattern).
+  run("layout.select", { stack: "panel-body", child: "tasks" });
+  setShared(FOCUS_KEY, { space: "coordinator", key, at: Date.now() });
   run("tab.select", { id: tab.id });
   return tab.id;
 }
