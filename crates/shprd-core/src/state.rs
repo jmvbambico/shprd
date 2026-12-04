@@ -171,13 +171,18 @@ pub struct RunInfo {
 }
 
 impl RunInfo {
-    /// The branch a task's work is compared with when it is reviewed or when a
-    /// clash redo is judged: the integration branch every task lands on.
+    /// The branch a clash redo is compared with: the one its landing targets,
+    /// the integration branch for a local landing and the run's base branch for
+    /// a pull request.
     ///
     /// The service's carry-over decision and the review packet's delta both
     /// call this, so they read the same base.
-    pub fn review_base(&self) -> &str {
-        &self.integration_branch
+    pub fn review_base(&self, local: bool) -> &str {
+        if local {
+            &self.integration_branch
+        } else {
+            &self.base_branch
+        }
     }
 }
 
@@ -2764,13 +2769,15 @@ mod review_base_tests {
     use super::RunInfo;
 
     #[test]
-    fn the_review_base_is_the_integration_branch_not_the_run_base() {
+    fn the_review_base_is_the_landings_target() {
         let run = RunInfo {
             run_id: String::from("r1"),
             repo: String::from("/repo"),
             base_branch: String::from("main"),
             integration_branch: String::from("integration/m8"),
         };
-        assert_eq!(run.review_base(), "integration/m8");
+        assert_eq!(run.review_base(true), "integration/m8");
+        // A pull request lands on the run's base branch.
+        assert_eq!(run.review_base(false), "main");
     }
 }

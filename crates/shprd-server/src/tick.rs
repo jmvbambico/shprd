@@ -3268,7 +3268,7 @@ impl Worker {
             return Ok(None);
         }
         // The same base the review packet's delta reads.
-        let base = run.review_base();
+        let base = run.review_base(self.local);
         let delta =
             shprd_git::changed::beyond_conflict_resolution(&self.repo, base, &decision.head, &head);
         if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {

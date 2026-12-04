@@ -738,9 +738,10 @@ fn write_packet(
     let (mut diff, head) =
         diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
     // The clash redo's delta reads the base the service decided it on.
+    let local = crate::cmd::land::local_landing(&shprd_git::git::Git::new(&env.spawn.ctx.root));
     let review_base = env.spawn.ctx.state()?.run.as_ref().map_or_else(
         || env.spawn.base_branch.clone(),
-        |run| run.review_base().to_string(),
+        |run| run.review_base(local).to_string(),
     );
     // A redo of an attempt a person decided on, made only because it clashed,
     // is judged on what it changed beyond resolving the clash: the person's
