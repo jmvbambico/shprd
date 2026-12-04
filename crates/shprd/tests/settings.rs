@@ -861,3 +861,17 @@ fn the_merge_mode_needs_the_person_and_their_key_through_the_binary() {
     assert!(person.status.success(), "{person:?}");
     assert!(fixture.settings().exists());
 }
+
+/// N1: with no login password there is no accept key file; the refusal says to
+/// set a password first rather than point at a file that does not exist.
+#[test]
+fn with_no_accept_key_the_refusal_says_to_set_a_login_password_first() {
+    let fixture = Fixture::new();
+    let output = fixture.run_with(&["set", "land.merge", "auto"], None, None);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("set a login password first"), "{stderr}");
+    assert!(stderr.contains("shprd web password set"), "{stderr}");
+    assert!(!stderr.contains("user.key"), "{stderr}");
+    assert!(!fixture.settings().exists(), "nothing was written");
+}
