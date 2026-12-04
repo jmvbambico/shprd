@@ -1475,12 +1475,14 @@ impl Action {
     /// minutes ([`crate::remote`]); the loopback token door is exempt because the
     /// token is already local. Dropping a task, accepting one (which merges
     /// its work), starting, stopping, retrying, reopening, re-sending a brief,
-    /// asking for a new review and readmitting an agent all count; "stop everything" joins them when its action
+    /// asking for a new review, readmitting an agent, adding a task (the pass starts it by itself) and syncing the run all count; "stop everything" joins them when its action
     /// exists. It is one place so the rule cannot drift.
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,
-            Self::TaskDrop { .. }
+            Self::TaskAdd { .. }
+                | Self::RunSync { .. }
+                | Self::TaskDrop { .. }
                 | Self::TaskDropMany { .. }
                 | Self::TaskAccept { .. }
                 | Self::TaskOverride { .. }
@@ -2608,6 +2610,20 @@ mod tests {
         }))
         .expect("a resend");
         assert_eq!(resend.kind(), "task.resend_brief");
+    }
+
+    #[test]
+    fn adding_a_task_and_syncing_the_run_are_destructive_but_a_status_is_not() {
+        let add = Action::from_value(serde_json::json!({"kind": "task.add", "title": "t"}))
+            .expect("an add");
+        assert!(add.is_destructive(), "the pass starts an added task");
+        let sync = Action::from_value(serde_json::json!({"kind": "run.sync"})).expect("a sync");
+        assert!(sync.is_destructive());
+        let status = Action::from_value(serde_json::json!({
+            "kind": "task.status", "task": "T1", "msg": "x",
+        }))
+        .expect("a status");
+        assert!(!status.is_destructive());
     }
 
     #[test]
