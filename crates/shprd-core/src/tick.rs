@@ -139,6 +139,13 @@ pub struct Facts {
     pub prs: BTreeMap<String, PrFacts>,
     /// The tasks that have an agent running now.
     pub live: BTreeSet<String>,
+    /// True when the host could not be asked this pass, so [`Facts::live`] is
+    /// unknown rather than empty.
+    ///
+    /// A step that reads liveness (a start, a send-back, the card for a moved
+    /// branch whose worker has exited) is not planned; every other step is.
+    #[serde(default)]
+    pub live_unknown: bool,
     /// True when the repository has no remote or no forge, so a landing goes to
     /// the run's integration branch locally rather than through a pull request.
     ///
@@ -600,7 +607,12 @@ fn step_for(
     // so it does not sit on the board with nobody told. A task a person accepted
     // after a failed gate is held the same way: the acceptance was of the commit
     // the review saw, not of what was written after it.
-    if !landed && held && !facts.is_live(&task.id) && rules::ready_to_land(task).is_ok() {
+    if !landed
+        && held
+        && !facts.live_unknown
+        && !facts.is_live(&task.id)
+        && rules::ready_to_land(task).is_ok()
+    {
         if already_told_moved(state, task) {
             return None;
         }
@@ -720,6 +732,11 @@ fn step_for(
     if !deps_landed(state, task) {
         return None;
     }
+    // A start spawns a worker and reads how many are alive: with the host
+    // unreadable it is not planned, and the next pass tries again.
+    if facts.live_unknown {
+        return None;
+    }
     // Declared paths are a hint, not a lock: two tasks that name the same file
     // run together, and a real clash is caught when the second one lands. Order
     // between tasks comes from their declared dependencies.
@@ -797,6 +814,10 @@ fn after_failed_review(
         // Only a task that is mid-step (Working or Merging) waits.
         Next::SendBack => {
             if matches!(phase, Phase::Working | Phase::Merging) {
+                return None;
+            }
+            // A send-back is a spawn: not while the host cannot be asked.
+            if input.facts.live_unknown {
                 return None;
             }
             // A send-back that did not start is a person's to start: one card
@@ -3101,6 +3122,27 @@ mod tests {
         log.push(review_requested(9, id, 2));
         log.push(review_failed(10, id, 2, 9));
         log
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_asked_holds_the_send_back_and_the_start() {
+        // A send-back and a start spawn a worker and read liveness: with the
+        // host unknown neither is planned, and both come back once it answers.
+        let facts = Facts {
+            live_unknown: true,
+            ..Facts::default()
+        };
+        let state = folded(&review_failed_log("A"));
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
+        let queued = folded(&[started(1), added(2, "B", &[])]);
+        let steps = plan_for(&queued, &facts, &config(MergePolicy::Auto, 4));
+        assert!(steps.is_empty(), "{steps:?}");
+        let steps = plan_for(&queued, &Facts::default(), &config(MergePolicy::Auto, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::Start { .. }]),
+            "{steps:?}"
+        );
     }
 
     #[test]

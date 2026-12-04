@@ -1952,6 +1952,7 @@ dependencies = [
  "shprd-api",
  "shprd-core",
  "shprd-git",
+ "shprd-mux",
  "shprd-remote",
  "shprd-views",
  "shprd-watch",

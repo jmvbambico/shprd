@@ -358,6 +358,84 @@ fn a_landed_task_with_a_reviewer_window_has_it_closed() {
     );
 }
 
+/// A facts source whose host is the scripted fake multiplexer: the windows are
+/// real agents there, and a scripted `list_agents` failure is a host nobody
+/// could ask.
+struct MuxWindows(Arc<shprd_mux::fake::FakeMux>);
+
+impl FactsSource for MuxWindows {
+    fn pr(&self, _task: &Task, _state: &RunState) -> Option<PrFacts> {
+        None
+    }
+    fn live(&self, state: &RunState) -> BTreeSet<String> {
+        self.live_checked(state).unwrap_or_default()
+    }
+    fn live_checked(&self, _state: &RunState) -> Option<BTreeSet<String>> {
+        use shprd_mux::Host;
+        let agents = self.0.list_agents().ok()?;
+        Some(
+            agents
+                .into_iter()
+                .filter(|agent| agent.live)
+                .filter_map(|agent| agent.task)
+                .collect(),
+        )
+    }
+}
+
+#[test]
+fn a_host_that_cannot_be_asked_holds_the_clean_until_it_answers_and_the_windows_close() {
+    use shprd_mux::Host;
+    let fixture = Fixture::new();
+    let (path, branch) = fixture.task("T1");
+    fixture.land("T1");
+    let mux = Arc::new(shprd_mux::fake::FakeMux::default());
+    let space = mux.add_space("shprd test", Path::new("/tmp"));
+    let window = mux
+        .spawn_agent(&shprd_mux::AgentLaunch {
+            space: &space,
+            title: "worker",
+            argv: &["sh".to_string()],
+            env: &[],
+            cwd: Path::new("/tmp"),
+            role: shprd_mux::AgentRole::Worker,
+            task: Some("T1"),
+            program: "sh",
+            parent: None,
+        })
+        .expect("the fake host starts a worker");
+    let mut worker = fixture.worker();
+    worker.facts = Arc::new(MuxWindows(Arc::clone(&mux)));
+
+    // The host cannot be asked and the window is open: an unknown host read as
+    // "nothing running" would remove the worktree under it.
+    mux.failing_call("list_agents", None, "the host does not answer");
+    for _ in 0..3 {
+        worker.tick().expect("the pass runs");
+    }
+    assert!(path.exists(), "nothing is removed on a host nobody asked");
+    assert!(fixture.branch_exists(&branch));
+    assert_eq!(fixture.closed.load(Ordering::SeqCst), 0, "no window closed");
+
+    // The host answers and sees the window: it is closed, the files stay.
+    mux.failing_call("list_agents", Some(0), "answers again");
+    worker.tick().expect("the pass after the host answers");
+    assert_eq!(fixture.closed.load(Ordering::SeqCst), 1);
+    assert!(path.exists(), "nothing is removed under an open window");
+
+    // The window is gone: the second pass after it cleans the task.
+    mux.close_tab(&window.id).expect("the window closes");
+    for _ in 0..200 {
+        worker.tick().expect("the pass runs");
+        if !path.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!path.exists(), "the worktree is cleaned");
+    assert!(!fixture.branch_exists(&branch));
+}
+
 #[test]
 fn a_landed_task_is_cleaned_once_its_windows_have_closed() {
     let fixture = Fixture::new();

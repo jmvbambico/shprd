@@ -583,9 +583,63 @@ impl FactsSource for UnreadableHost {
     }
 }
 
+/// A facts source whose host is the scripted fake multiplexer: the liveness
+/// reading is a real `list_agents` call, so a scripted failure of that call is
+/// a host that cannot be asked.
+struct MuxFacts {
+    /// The fake host.
+    mux: Arc<shprd_mux::fake::FakeMux>,
+    /// What the forge says, by task.
+    prs: BTreeMap<String, PrFacts>,
+}
+
+impl FactsSource for MuxFacts {
+    fn pr(&self, task: &shprd_core::state::Task, _state: &RunState) -> Option<PrFacts> {
+        Some(self.prs.get(&task.id).cloned().unwrap_or_default())
+    }
+
+    fn live(&self, state: &RunState) -> BTreeSet<String> {
+        self.live_checked(state).unwrap_or_default()
+    }
+
+    fn live_checked(&self, _state: &RunState) -> Option<BTreeSet<String>> {
+        use shprd_mux::Host;
+        let agents = self.mux.list_agents().ok()?;
+        Some(
+            agents
+                .into_iter()
+                .filter(|agent| agent.live)
+                .filter_map(|agent| agent.task)
+                .collect(),
+        )
+    }
+}
+
+/// A fake host with a live worker agent on `task`.
+fn host_with_worker(task: &str) -> Arc<shprd_mux::fake::FakeMux> {
+    use shprd_mux::Host;
+    let mux = Arc::new(shprd_mux::fake::FakeMux::default());
+    let space = mux.add_space("shprd test", Path::new("/tmp"));
+    mux.spawn_agent(&shprd_mux::AgentLaunch {
+        space: &space,
+        title: "worker",
+        argv: &["sh".to_string()],
+        env: &[],
+        cwd: Path::new("/tmp"),
+        role: shprd_mux::AgentRole::Worker,
+        task: Some(task),
+        program: "sh",
+        parent: None,
+    })
+    .expect("the fake host starts a worker");
+    mux
+}
+
 #[test]
 fn a_host_that_cannot_be_asked_is_unknown_so_the_pass_takes_no_step_on_it() {
-    let log = vec![started()];
+    // A queued task is not started on a host nobody could ask; the pass says
+    // so rather than going quiet.
+    let log = vec![started(), added(2, "C2")];
     let fixture = Fixture::new(log);
     let started_calls = Arc::new(Mutex::new(Vec::new()));
     let worker = fixture.worker(
@@ -595,8 +649,127 @@ fn a_host_that_cannot_be_asked_is_unknown_so_the_pass_takes_no_step_on_it() {
         recording_start(Arc::clone(&started_calls)),
     );
     let report = worker.tick().expect("the pass ran");
-    assert!(report.steps.is_empty(), "{:?}", report.steps);
+    assert!(
+        report.steps.iter().all(|step| step.action == "host"),
+        "{:?}",
+        report.steps
+    );
     assert!(started_calls.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn a_host_that_cannot_be_asked_skips_only_the_steps_that_need_it() {
+    // MS7 / MA4: one unanswerable host call used to skip the whole pass. A
+    // reviewer's finished verdict is still collected, a timed-out ask is still
+    // swept, and the pass is recorded naming the host. No start is planned.
+    let mut log = vec![started(), added(2, "A")];
+    log.extend(handed_in(3));
+    log.push(ev(
+        5,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 1,
+            reviewer: String::from("codex"),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    ));
+    log.push(added(6, "B"));
+    let fixture = Fixture::new(log);
+    write_findings(&fixture, "A", "[]");
+    let started_calls = Arc::new(Mutex::new(Vec::new()));
+    let swept = Arc::new(Mutex::new(0_u32));
+    let counter = Arc::clone(&swept);
+    let mut worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    let mux = host_with_worker("B");
+    mux.failing_call("list_agents", None, "the host does not answer");
+    worker.facts = Arc::new(MuxFacts {
+        mux: Arc::clone(&mux),
+        prs: BTreeMap::new(),
+    });
+    worker.start = recording_start(Arc::clone(&started_calls));
+    worker.sweep_asks = Some(Arc::new(move |_repo: &Path| {
+        *counter.lock().expect("lock") += 1;
+        Vec::new()
+    }));
+
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report
+            .steps
+            .iter()
+            .any(|step| step.action == "verdict" && step.ok),
+        "the verdict is collected: {:?}",
+        report.steps
+    );
+    assert!(
+        report
+            .steps
+            .iter()
+            .all(|step| !matches!(step.action.as_str(), "start" | "send_back" | "clean")),
+        "{:?}",
+        report.steps
+    );
+    assert!(started_calls.lock().expect("lock").is_empty());
+    assert_eq!(*swept.lock().expect("lock"), 1, "the ask sweep still runs");
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Passed)
+    );
+
+    let dir = shprd_server::state_dir(&shprd_server::state_home(&fixture.home, None));
+    let last = shprd_server::LastPass::read(&dir, &fixture.repo).expect("the pass is recorded");
+    let host = last
+        .failed
+        .iter()
+        .find(|step| step.step == "host")
+        .expect("the host is named");
+    assert!(host.error.contains("host"), "{}", host.error);
+}
+
+#[test]
+fn a_host_that_stays_unreadable_three_passes_raises_one_card_and_closes_it_when_it_answers() {
+    let fixture = Fixture::new(vec![started()]);
+    let mux = host_with_worker("B");
+    mux.failing_call("list_agents", None, "the host does not answer");
+    let worker = fixture.worker(
+        Arc::new(MuxFacts {
+            mux: Arc::clone(&mux),
+            prs: BTreeMap::new(),
+        }),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let open_cards = |fixture: &Fixture| {
+        let board = shprd_server::snapshot::snapshot(&fixture.state(), SystemClock.now_ms());
+        board.needs.len()
+    };
+    for pass in 1..=2 {
+        worker.tick().expect("the pass ran");
+        assert_eq!(open_cards(&fixture), 0, "pass {pass} is not yet a card");
+    }
+    worker.tick().expect("the third pass");
+    assert_eq!(open_cards(&fixture), 1, "{:?}", fixture.state().escalations);
+    let card = &fixture.state().escalations[0];
+    assert_eq!(card.task, None);
+    assert!(card.body.contains("host"), "{}", card.body);
+
+    worker.tick().expect("the fourth pass");
+    assert_eq!(
+        fixture.state().escalations.len(),
+        1,
+        "one card, not one per pass"
+    );
+
+    mux.failing_call("list_agents", Some(0), "answers again");
+    worker.tick().expect("the pass after the host answers");
+    assert_eq!(open_cards(&fixture), 0, "the card closes");
 }
 
 #[test]
