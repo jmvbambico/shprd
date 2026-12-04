@@ -23,6 +23,7 @@ import {
 import { AskCard } from "../tasks/AskCard";
 import type { Card } from "../tasks/asks";
 import { renderMarkdown } from "./markdown";
+import { InlinePassword } from "../screens/InlinePassword";
 import { useChat } from "./useChat";
 
 /** How long "Sent" stands before a question the record still shows waiting gets its buttons back (the window's grace). */
@@ -50,7 +51,10 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 
 /** One space's chat. */
 export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator", onReview }: ChatViewProps) {
-  const { loading, chat, failure, refusal, sending, send, retry, loadOlder, loadingOlder } = useChat(client, space);
+  const { loading, chat, failure, refusal, sending, send, needsPassword, sendHeld, dropHeld, retry, loadOlder, loadingOlder } =
+    useChat(client, space);
+  // The words a held line was made from, so the composer empties only if they were not edited since.
+  const heldDraft = useRef("");
   const [draft, setDraft] = useState("");
   // The terminal question just answered (its id), until the record moves on; and why a press failed.
   const [answered, setAnswered] = useState<string | null>(null);
@@ -128,8 +132,16 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     if (draft.trim() === "" || sending) {
       return;
     }
+    heldDraft.current = draft;
     if (await send(draft)) {
       setDraft("");
+      pinned.current = true;
+    }
+  }
+
+  async function sendAfterLogin() {
+    if (await sendHeld()) {
+      setDraft((now) => (now === heldDraft.current ? "" : now));
       pinned.current = true;
     }
   }
@@ -246,6 +258,8 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
           ) : null}
         </p>
       ) : null}
+
+      {needsPassword ? <InlinePassword client={client} onAccepted={() => void sendAfterLogin()} onCancel={dropHeld} /> : null}
 
       <form className="chat-composer" onSubmit={(event) => void submit(event)}>
         <textarea

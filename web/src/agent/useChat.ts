@@ -33,6 +33,12 @@ export interface ChatState {
   sending: boolean;
   /** Types `text` into the agent; resolves true when it went. */
   send: (text: string) => Promise<boolean>;
+  /** Whether the last send was refused for a stale password and is held until one is entered. */
+  needsPassword: boolean;
+  /** Sends the held line once, after the password was accepted; resolves true when it went. */
+  sendHeld: () => Promise<boolean>;
+  /** Drops the held line (the prompt was dismissed); the words stay in the composer. */
+  dropHeld: () => void;
   /** Reads again now. */
   retry: () => void;
   /** Loads the page of messages before the first one drawn. */
@@ -55,6 +61,9 @@ export function useChat(client: ApiClient, space: string): ChatState {
   const [failure, setFailure] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [needsPassword, setNeedsPassword] = useState(false);
+  // The one line a stale password refused: sent once after the login that asked for it.
+  const heldLine = useRef<ReturnType<typeof outgoing>>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const held = useRef<Chat>(chat);
   const current = useRef(space);
@@ -112,6 +121,8 @@ export function useChat(client: ApiClient, space: string): ChatState {
     setLoading(true);
     setFailure(null);
     setRefusal(null);
+    heldLine.current = null;
+    setNeedsPassword(false);
     generation.current += 1;
     void refresh();
   }, [space, refresh]);
@@ -145,28 +156,57 @@ export function useChat(client: ApiClient, space: string): ChatState {
     },
   });
 
-  const send = useCallback(
-    async (text: string) => {
-      const body = outgoing(current.current, text);
-      if (body === null) {
-        return false;
-      }
+  const post = useCallback(
+    async (body: NonNullable<ReturnType<typeof outgoing>>) => {
       setSending(true);
       setRefusal(null);
       try {
-        await client.sendChat(body);
+        await client.sendChat(body, { inlineReauth: true });
+        heldLine.current = null;
+        setNeedsPassword(false);
         setSending(false);
         void refresh();
         return true;
       } catch (err) {
-        // The words stay in the composer: a refused line is retyped, not lost.
-        setRefusal(wording(err));
+        if (err instanceof ApiError && err.code === "reauth") {
+          // Held, not lost: the password is asked beside the composer and the line goes after it.
+          heldLine.current = body;
+          setNeedsPassword(true);
+        } else {
+          // The words stay in the composer: a refused line is retyped, not lost.
+          setRefusal(wording(err));
+        }
         setSending(false);
         return false;
       }
     },
     [client, refresh],
   );
+
+  const send = useCallback(
+    async (text: string) => {
+      const body = outgoing(current.current, text);
+      if (body === null) {
+        return false;
+      }
+      heldLine.current = null;
+      setNeedsPassword(false);
+      return post(body);
+    },
+    [post],
+  );
+
+  const sendHeld = useCallback(async () => {
+    const body = heldLine.current;
+    heldLine.current = null;
+    setNeedsPassword(false);
+    return body === null ? false : post(body);
+  }, [post]);
+
+  const dropHeld = useCallback(() => {
+    heldLine.current = null;
+    setNeedsPassword(false);
+  }, []);
 
   const loadOlder = useCallback(async () => {
     const asked = current.current;
@@ -191,5 +231,5 @@ export function useChat(client: ApiClient, space: string): ChatState {
     }
   }, [client]);
 
-  return { loading, chat, failure, refusal, sending, send, retry: () => void refresh(), loadOlder, loadingOlder };
+  return { loading, chat, failure, refusal, sending, send, needsPassword, sendHeld, dropHeld, retry: () => void refresh(), loadOlder, loadingOlder };
 }
