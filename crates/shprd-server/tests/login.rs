@@ -997,5 +997,14 @@ async fn a_stale_session_cannot_answer_upload_stop_or_attach() {
             "{uri}: the token door is not stale: {:?}",
             token.body
         );
+        if uri.starts_with("/api/chat/upload") {
+            // The token door still answers: the upload is staged.
+            assert_eq!(token.status, StatusCode::OK, "{uri}: {:?}", token.body);
+            assert!(
+                token.json().get("upload").is_some(),
+                "{uri}: {:?}",
+                token.body
+            );
+        }
     }
 }
