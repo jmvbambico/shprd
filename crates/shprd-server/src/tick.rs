@@ -2296,7 +2296,21 @@ impl Worker {
         // Nothing was cut off, so the ladder has nothing to do. The sign-in
         // probe behind `installed`/`signed_in` launches every CLI, so it is
         // only paid for when a backup could actually be chosen.
-        if !agents.iter().any(|agent| agent.cut.is_some()) {
+        // A cut older than the stale window is left to the person by the
+        // ladder (unless it was already nudged), so it does not turn the
+        // probes on either (MA16).
+        let now = SystemClock.now_ms();
+        let known = ladder_state(state);
+        if !agents.iter().any(|agent| {
+            agent.cut.as_ref().is_some_and(|cut| {
+                now.saturating_sub(cut.at_ms) <= fallback::STALE_CUT_MS
+                    || known
+                        .tasks
+                        .get(&agent.task)
+                        .and_then(|task| task.agents.get(&agent.agent))
+                        .is_some_and(|seen| seen.nudged.contains(&cut.id))
+            })
+        }) {
             return LadderPass::default();
         }
         let (worker_list, worker_lines) = self.worker_fallbacks();

@@ -43,10 +43,11 @@ fn now_ms() -> u64 {
 pub(crate) fn held_by_limit(
     roots: &shprd_agents::transcript::Roots,
     repo: &Path,
+    who: Option<&crate::cmd::spawn::FoundCoordinator>,
     now_ms: u64,
 ) -> Option<String> {
     use shprd_watch::records::ErrorKind;
-    let (_, cut) = crate::cmd::live_fallback::coordinator_cut_in(roots, repo)?;
+    let (_, cut) = crate::cmd::live_fallback::coordinator_cut_in(roots, repo, who)?;
     let limited = matches!(
         cut.kind,
         ErrorKind::Quota | ErrorKind::RateLimit | ErrorKind::Auth
@@ -124,7 +125,12 @@ impl Coordinator for LiveNews {
         // A coordinator whose record ends on its limit would take a line as a
         // new turn and fail it again: the news waits (it is kept and told on a
         // later pass), and the ladder nudges or raises a card (NA16).
-        if let Some(why) = held_by_limit(&self.roots, &self.repo, now_ms()) {
+        let who = crate::cmd::live_fallback::running_coordinator(
+            self.mux.as_ref(),
+            &self.home,
+            &self.repo,
+        );
+        if let Some(why) = held_by_limit(&self.roots, &self.repo, who.as_ref(), now_ms()) {
             return Err(why);
         }
         // Marked as shprd's own, so the agent's record does not read it as a
