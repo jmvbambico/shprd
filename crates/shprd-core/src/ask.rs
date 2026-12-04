@@ -300,6 +300,26 @@ impl AskQueue {
     /// second answer — from another card, another request, or a retry — is
     /// refused rather than overwriting the first.
     pub fn answer(&self, task: &str, ask: &str, text: &str, now_ms: u64) -> Result<Ask, AskError> {
+        self.write_answer(task, ask, text, now_ms, true)
+    }
+
+    /// Closes one ask with the engine's own closing reason, exactly once.
+    ///
+    /// The reason is not one of the card's choices (it says the prompt is gone,
+    /// never that anyone picked something), so the choice check is skipped; the
+    /// once-only and expiry rules still hold.
+    pub fn close(&self, task: &str, ask: &str, reason: &str, now_ms: u64) -> Result<Ask, AskError> {
+        self.write_answer(task, ask, reason, now_ms, false)
+    }
+
+    fn write_answer(
+        &self,
+        task: &str,
+        ask: &str,
+        text: &str,
+        now_ms: u64,
+        check_choice: bool,
+    ) -> Result<Ask, AskError> {
         let mut raised = self.read(task, ask)?;
         if let Some(until) = raised.expires_at_ms
             && until <= now_ms
@@ -312,7 +332,8 @@ impl AskQueue {
         }
         // An ask with choices takes one of them (trimmed, any case); a
         // free-text ask takes anything.
-        if !raised.options.is_empty()
+        if check_choice
+            && !raised.options.is_empty()
             && !raised
                 .options
                 .iter()
