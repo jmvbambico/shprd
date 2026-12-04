@@ -57,6 +57,7 @@ export function reset() {
   SPACES = [];
   RUNS.length = 0;
   KNOWN = [];
+  AGENTS = [];
   OVERLAYS.length = 0;
   CLOSED.length = 0;
   SHARED.clear();
@@ -280,4 +281,13 @@ export function settings() {
 /** `window()`: the window's facts; the platform is not macOS here. */
 export function window() {
   return { platform: "linux", fullscreen: false };
+}
+
+/** What `agents()` answers (Herdr's live agent state); a test sets it. */
+export let AGENTS = [];
+export function setAgents(next) {
+  AGENTS = next;
+}
+export function agents() {
+  return AGENTS;
 }

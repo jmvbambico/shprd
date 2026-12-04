@@ -304,6 +304,11 @@ pub struct TaskDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub accept_blocked: Option<String>,
+    /// True when `accept_blocked` is a same-vendor review
+    /// (`RuleError::ReviewNotIndependent`): a person's override releases the
+    /// task, so a board offers the Override button for it.
+    #[serde(default)]
+    pub override_releases: bool,
     /// True when the engine's land step waits for this task's Accept (the merge
     /// policy asks, or its diff touches a protected path it did not declare):
     /// exactly the tasks a board shows under For you, each with a working
@@ -2071,6 +2076,10 @@ pub struct ChatDto {
     /// The question the agent's terminal is waiting on, when it is: the chat
     /// shows it as a card and answers it with `POST /api/chat/answer`.
     pub question: Option<ChatQuestionDto>,
+    /// A message that failed delivery after the send had already been accepted,
+    /// in words, said once on the next page. It is its own field, not the
+    /// `note`, because a chat that has messages never shows the note.
+    pub failure: Option<String>,
 }
 
 /// One choice of a waiting question.

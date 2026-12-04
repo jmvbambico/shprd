@@ -76,6 +76,7 @@ import {
   outgoing,
   safeLink,
   settleEchoes,
+  failLatest,
   spaceOf,
   status,
   taskOfTab,
@@ -576,6 +577,17 @@ export default class Chat extends View {
     const others = (this.echoes ?? []).filter((echo) => echo.slot !== slot);
     this.echoes = [...others, ...settleEchoes(here, answer?.messages ?? [])];
     if (this.chat.session !== was && was !== null) this.echoes = (this.echoes ?? []).filter((echo) => echo.slot !== slot);
+    // The service accepted the message and then could not type it: say so in
+    // any chat, mark the echo failed and give the words back to the composer.
+    if (typeof answer?.failure === "string" && answer.failure !== "") {
+      const lost = failLatest(this.echoes, slot);
+      this.echoes = lost.echoes;
+      if (lost.words !== null) {
+        const now = this.input.value();
+        this.input.set_value(now.trim() === "" ? lost.words : `${lost.words}\n${now}`);
+      }
+      this.refusal = answer.failure;
+    }
     return true;
   }
 
@@ -1057,7 +1069,7 @@ export default class Chat extends View {
     }
     const taken = this.files ?? [];
     const typed = this.input.value();
-    const echo = { ...echoOf(body), slot };
+    const echo = { ...echoOf(body), slot, typed };
     this.echoes = [...(this.echoes ?? []), echo];
     this.inflight = (this.inflight ?? 0) + 1;
     this.sending = true;

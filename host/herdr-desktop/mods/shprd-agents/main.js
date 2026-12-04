@@ -16,8 +16,9 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { knownAgents, nextCommand, run, setShared, spaces, theme } from "herdr";
+import { agents, knownAgents, nextCommand, run, setShared, spaces, theme } from "herdr";
 
+import { agentsMoved } from "./lib/agentwatch.js";
 import { UNCHANGED, attach, downNotice, forgetAll, heldLine, onNoService, onReadError, singleFlight } from "./lib/client.js";
 import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, TEXT, tone } from "./lib/tokens.js";
@@ -25,8 +26,11 @@ import { agentRows, herdrSpaceOf, mergeViews } from "./lib/tree.js";
 import { writePick } from "./lib/picks.js";
 
 
-/** How often the pane asks the service for every space's agents, ms (a `304` while nothing moved). */
-export const BEAT_MS = 5000;
+/**
+ * The floor under the pane's reads, ms: the service's own board has no Herdr signal, so
+ * one slow read stays (a `304` while nothing moved). Herdr's agent state moving reads at once.
+ */
+export const BEAT_MS = 30_000;
 
 export default class Agents extends View {
   init(_props, cx) {
@@ -157,6 +161,9 @@ export default class Agents extends View {
   }
 
   render() {
+    // Herdr's agents are live: reading them here repaints this pane when one changes, and a
+    // change reads the board once, so a state change shows without waiting for the floor.
+    if (agentsMoved(this, agents())) this.cx.spawn(() => this.refresh());
     const t = theme();
     const colors = tone(t);
     const rows = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;

@@ -732,6 +732,7 @@ fn task_of_indexed(
             .filter(|word| !word.is_empty()),
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
+        override_releases: override_releases(task),
         awaits_accept: false,
         row_action: RowActionDto::Review,
         added_at_ms: task.added_at_ms,
@@ -748,6 +749,20 @@ fn accept_blocked(task: &shprd_core::state::Task) -> Option<String> {
     shprd_core::rules::ready_to_land(task)
         .err()
         .map(|err| err.to_string())
+}
+
+/// Whether a person's override would release `task`: landing refuses it only
+/// because its review shares the worker's vendor. Read from the rule's own
+/// error, never from its sentence.
+fn override_releases(task: &shprd_core::state::Task) -> bool {
+    use shprd_core::state::TaskStatus;
+    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) {
+        return false;
+    }
+    matches!(
+        shprd_core::rules::ready_to_land(task),
+        Err(shprd_core::rules::RuleError::ReviewNotIndependent { .. })
+    )
 }
 
 /// The facts the last tick pass planned from, by repository and run.
@@ -1067,6 +1082,100 @@ mod tests {
         assert!(after.tasks[0].accepted_failure);
         let task = run.tasks.get("T1").expect("T1");
         assert!(shprd_core::rules::accepted_after_failure(task));
+    }
+
+    /// `T1` handed in and review-passed by a reviewer that is `degraded` or
+    /// not; `checks` is whether its hand-in carries a passing check.
+    fn passed_events(degraded: bool, checks: bool) -> Vec<Event> {
+        let mut events = task_events();
+        let ev = |seq, kind| Event {
+            seq,
+            at_ms: NOW,
+            actor: Actor::Engine,
+            kind,
+        };
+        events.push(ev(
+            3,
+            EventKind::Spawned {
+                task: "T1".to_string(),
+                attempt: 1,
+                agent: "claude".to_string(),
+                model: None,
+                worktree: "/wt".to_string(),
+                branch: "b".to_string(),
+            },
+        ));
+        events.push(ev(
+            4,
+            EventKind::Reported {
+                task: "T1".to_string(),
+                attempt: 1,
+                status: shprd_core::event::ReportStatus::Completed,
+                summary: "done".to_string(),
+                tests: Vec::new(),
+                checks: if checks {
+                    vec![shprd_core::event::CheckReport::passed(
+                        "lint",
+                        "npm run lint",
+                    )]
+                } else {
+                    Vec::new()
+                },
+                changed_paths: Vec::new(),
+                commit: None,
+                skills_used: Vec::new(),
+                proofs: Vec::new(),
+            },
+        ));
+        events.push(ev(
+            5,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "claude/m1".to_string(),
+                degraded,
+                note: None,
+                head: None,
+            },
+        ));
+        events.push(ev(
+            6,
+            EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: "review".to_string(),
+                findings: Vec::new(),
+                source: Some(shprd_core::event::ReviewSource {
+                    reviewer: "claude/m1".to_string(),
+                    findings_sha256: "ba7816bf8f01cfea".to_string(),
+                    request_seq: 5,
+                }),
+            },
+        ));
+        events
+    }
+
+    /// QD3: a passed task held only by a same-vendor review says an override
+    /// releases it; a task held for another reason does not.
+    #[test]
+    fn override_releases_is_set_for_a_same_vendor_hold_only() {
+        let run = RunState::fold(&passed_events(true, true)).expect("folds");
+        let board = snapshot(&run, NOW);
+        assert!(board.tasks[0].accept_blocked.is_some());
+        assert!(board.tasks[0].override_releases);
+
+        let run = RunState::fold(&passed_events(true, false)).expect("folds");
+        let board = snapshot(&run, NOW);
+        assert!(board.tasks[0].accept_blocked.is_some());
+        assert!(
+            !board.tasks[0].override_releases,
+            "no hand-in check is another hold"
+        );
+
+        let run = RunState::fold(&passed_events(false, true)).expect("folds");
+        let board = snapshot(&run, NOW);
+        assert!(board.tasks[0].accept_blocked.is_none());
+        assert!(!board.tasks[0].override_releases);
     }
 
     #[test]

@@ -133,6 +133,8 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   // Whether the last write failed on the wire: its outcome is unknown, not refused.
   const unknown = useRef(false);
   const alive = useRef(true);
+  // Writes a stale password refused: sent once after the login, dropped if the prompt is dismissed.
+  const held = useRef(new Map<string, { value: SettingValue; forRepo: boolean }>());
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Whether the shell hands in its board (a coordinator's running is read from it).
   const shared = useRef(board !== undefined);
@@ -262,6 +264,9 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
           return true;
         } catch (error) {
           unknown.current = error instanceof ApiError && error.code === "network";
+          if (!undo && error instanceof ApiError && error.code === "reauth") {
+            held.current.set(key, { value, forRepo });
+          }
           if (alive.current) {
             if (!undo) {
               setRefusal({ key, text: reason(error) });
@@ -289,6 +294,22 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
     },
     [client, say, setSettings],
   );
+
+  // The login that follows a refusal for a stale password sends what it refused.
+  useEffect(() => {
+    const offIn = client.onLoggedIn(() => {
+      const sends = [...held.current];
+      held.current.clear();
+      for (const [key, next] of sends) {
+        void write(key, next.value, next.forRepo);
+      }
+    });
+    const offOut = client.onReauthDismissed(() => held.current.clear());
+    return () => {
+      offIn();
+      offOut();
+    };
+  }, [client, write]);
 
   const writeAll = useCallback(
     async (writes: Write[], forRepo: boolean): Promise<boolean> => {

@@ -53,4 +53,10 @@ note: string | null,
  * The question the agent's terminal is waiting on, when it is: the chat
  * shows it as a card and answers it with `POST /api/chat/answer`.
  */
-question: ChatQuestionDto | null, };
+question: ChatQuestionDto | null, 
+/**
+ * A message that failed delivery after the send had already been accepted,
+ * in words, said once on the next page. It is its own field, not the
+ * `note`, because a chat that has messages never shows the note.
+ */
+failure: string | null, };

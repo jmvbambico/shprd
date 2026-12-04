@@ -34,6 +34,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import {
+  agents,
   knownAgents,
   layout,
   nextCommand,
@@ -49,6 +50,7 @@ import {
 } from "herdr";
 
 import { adoptCache, attach, downNotice, forgetAll, heldLine, isMiss, onNoService, onReadError, readBoard, reason, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { agentsMoved } from "./lib/agentwatch.js";
 import { followFeed } from "./lib/feed.js";
 import {
   MENU,
@@ -67,8 +69,12 @@ import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 
 /** How often the bar keeps a shprd space on its coordinator's tab, ms (Herdr's own data, no request). */
 const KEEP_MS = 1000;
-/** How often the bar looks at the shown tab and panel for what a draw used to do, ms. */
-const LOOK_MS = 300;
+/**
+ * The floor under the bar's look at the shown tab and panel, ms. Herdr's agent state and the
+ * shown tab repaint the bar and ask for a look at once; the timer stays only for the layout's
+ * shown panel, which Herdr gives no change signal for.
+ */
+const LOOK_MS = 2000;
 
 /**
  * How wide the bar has to be for a panel button to keep its word.
@@ -482,6 +488,9 @@ export default class Tabs extends View {
     const colors = tone(t);
     const space = this.space();
     const rows = tabRows(space, panes(), this.state, coordinatorProgram(this.settings, this.icons), this.icons);
+    // Herdr's agent state or the shown tab moved: look now, from a task, never from `render` (D19).
+    const moved = agentsMoved(this, agents());
+    if (moved || (rows.find((row) => row.active)?.id ?? null) !== this.sweptActive) this.cx?.spawn?.(async () => this.look());
     const pills = rows.map((row) => this.pill(t, colors, row));
     // The buttons are data until they are drawn: the same list is what says which
     // stacks the panel has, and each becomes one element below.

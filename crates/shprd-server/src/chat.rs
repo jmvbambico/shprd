@@ -247,6 +247,7 @@ pub(crate) fn page(
         older: None,
         note: place.note.clone(),
         question: None,
+        failure: None,
     };
     let Some(program) = place.program.as_deref() else {
         return Ok(answer);
@@ -436,7 +437,7 @@ pub(crate) fn page_with_failure(
         .ok()
         .and_then(|mut held| held.remove(space.name()));
     if let Some(reason) = failed {
-        answer.note = Some(format!(
+        answer.failure = Some(format!(
             "Your last message was not delivered: {reason}. Nothing was sent"
         ));
     }

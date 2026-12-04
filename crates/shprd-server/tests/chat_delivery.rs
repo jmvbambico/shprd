@@ -202,20 +202,46 @@ async fn a_delivery_that_fails_late_reaches_the_person_on_the_next_read() {
     let (_, page) = fixture
         .call(false, "/api/chat?space=coordinator&since=", None)
         .await;
-    let note = page["note"].as_str().unwrap_or_default();
+    let failure = page["failure"].as_str().unwrap_or_default();
     assert!(
-        note.contains("not delivered") && note.contains("the pane is gone"),
+        failure.contains("not delivered") && failure.contains("the pane is gone"),
         "{page}"
     );
     // Said once.
     let (_, again) = fixture
         .call(false, "/api/chat?space=coordinator&since=", None)
         .await;
+    assert!(again["failure"].is_null(), "{again}");
+}
+
+#[tokio::test]
+async fn a_late_failure_arrives_in_its_own_field_on_a_chat_that_has_messages() {
+    let fixture = Fixture::new(400, true);
+    std::fs::write(fixture.record(), line("user", "earlier")).unwrap();
+    let (status, _) = fixture
+        .call(
+            true,
+            "/api/chat",
+            Some(json!({"space": "coordinator", "text": "hi"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (_, page) = fixture
+        .call(false, "/api/chat?space=coordinator&since=", None)
+        .await;
     assert!(
-        !again["note"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("not delivered")
+        !page["messages"].as_array().unwrap().is_empty(),
+        "the chat has messages: {page}"
+    );
+    let failure = page["failure"].as_str().unwrap_or_default();
+    assert!(
+        failure.contains("not delivered") && failure.contains("the pane is gone"),
+        "{page}"
+    );
+    assert!(
+        page["note"].is_null(),
+        "the note is not the carrier: {page}"
     );
 }
 

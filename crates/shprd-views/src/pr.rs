@@ -136,6 +136,27 @@ pub fn review_gap(task: &Task) -> Option<String> {
             task.id, attempt.n
         ));
     }
+    // The request the passing verdict answers decides: an earlier undegraded
+    // request that ran out proves nothing about a verdict a same-vendor
+    // reviewer wrote (a person released it, which is not independence).
+    let answered = attempt
+        .gates
+        .iter()
+        .rev()
+        .find(|gate| gate.gate == REVIEW_GATE)
+        .and_then(|gate| gate.source.as_ref())
+        .and_then(|source| {
+            attempt
+                .reviews
+                .iter()
+                .find(|review| review.seq == source.request_seq)
+        });
+    if let Some(review) = answered.filter(|review| review.degraded) {
+        return Some(format!(
+            "{}: the review that passed attempt {} was degraded ({})",
+            task.id, attempt.n, review.reviewer
+        ));
+    }
     if !attempt.reviews.iter().any(|review| !review.degraded) {
         let reviewers: Vec<&str> = attempt
             .reviews
@@ -927,6 +948,58 @@ mod tests {
         };
         let task = &state.tasks["T1"];
         let body = task_pr_body_marked(task);
+        assert!(body.contains("degraded-review"), "{body}");
+        assert!(!body.contains(REVIEW_PASSED), "{body}");
+    }
+
+    /// QA2: an undegraded request that ran out does not make a verdict a
+    /// same-vendor reviewer wrote, released by a person, independent.
+    #[test]
+    fn a_released_degraded_verdict_is_degraded_review_beside_an_earlier_undegraded_request() {
+        let mut events = retried_events();
+        events.truncate(4); // run, task, spawn, report of attempt 1
+        let n = events.len() as u64;
+        events.push(ev(
+            n + 1,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "claude/m1".to_string(),
+                degraded: false,
+                note: None,
+                head: None,
+            },
+        ));
+        events.push(ev(
+            n + 2,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "codex/m1".to_string(),
+                degraded: true,
+                note: None,
+                head: None,
+            },
+        ));
+        events.push(ev(
+            n + 3,
+            EventKind::GatePassed {
+                task: "T1".to_string(),
+                attempt: 1,
+                gate: "review".to_string(),
+                findings: vec![],
+                source: Some(ReviewSource {
+                    reviewer: "codex/m1".to_string(),
+                    findings_sha256: "ba7816bf8f01cfea".to_string(),
+                    request_seq: n + 2,
+                }),
+            },
+        ));
+        let state = match RunState::fold(&events) {
+            Ok(state) => state,
+            Err(err) => panic!("the log must fold: {err}"),
+        };
+        let body = task_pr_body_marked(&state.tasks["T1"]);
         assert!(body.contains("degraded-review"), "{body}");
         assert!(!body.contains(REVIEW_PASSED), "{body}");
     }
