@@ -34,6 +34,18 @@ export async function readTextFile(path) {
   return entry ?? MISSING;
 }
 
+/** What `writeTextFile` was given, in order: `{ path, text, expected }`. */
+export const WRITTEN = [];
+
+/** Stands in for `writeTextFile`: compare-and-swap against [`FILES`], as Herdr does. */
+export async function writeTextFile(path, text, expected) {
+  const now = FILES.get(path) ?? null;
+  if (now !== expected) throw new Error("settings.json changed since it was read");
+  WRITTEN.push({ path, text, expected });
+  FILES.set(path, text);
+  return null;
+}
+
 /** Sets the home the next `home()` call answers. */
 export function setHome(dir) {
   HOME = dir;
@@ -48,6 +60,7 @@ export function putFile(path, text) {
 export function reset() {
   HOME = "/tmp/shprd-test-home";
   FILES.clear();
+  WRITTEN.length = 0;
   READS.length = 0;
   MISSING = null;
   WATCH = async () => [];

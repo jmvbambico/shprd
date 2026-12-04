@@ -766,7 +766,64 @@ export const PAGES = [
   { id: "tasks", title: "Tasks", icon: "list-checks", repo: true },
   { id: "prompts", title: "Prompts", icon: "file-text" },
   { id: "remote", title: "Remote", icon: "globe" },
+  { id: "look", title: "Look", icon: "monitor" },
 ];
+
+/** The line under the Look options: where else the same four are. */
+export const LOOK_NOTE = "The same options are in Herdr's Settings › Look.";
+
+/**
+ * The layout's Look options as rows, in the order the layout declares them.
+ * `declared` is `layout().options`, `values` is `layoutOptions()`: a row shows
+ * the value the app answers, or the declared default when it answers none.
+ * Each row is `{ key, title, about, control: "choice" | "switch", choices, value }`.
+ */
+export function lookRows(declared, values) {
+  const rows = [];
+  for (const [key, option] of Object.entries(declared ?? {})) {
+    if (!option || (option.kind !== "choice" && option.kind !== "switch")) continue;
+    const have = values?.[key];
+    const base = { key, title: option.label, about: option.description ?? null, value: have ?? option.default };
+    if (option.kind === "switch") rows.push({ ...base, control: "switch", choices: [], value: base.value === true });
+    else {
+      const choices = (option.choices ?? []).map((choice) => [choice.value, choice.label]);
+      rows.push({ ...base, control: "choice", choices, value: String(base.value) });
+    }
+  }
+  return rows;
+}
+
+/**
+ * settings.json with one layout option set: `layouts.<layout>.<key>` is where
+ * Herdr's own Settings › Look keeps it. Every other key is kept as it was.
+ * Returns the new text, or throws when the file is not a JSON object.
+ */
+export function withLayoutOption(text, layout, key, value) {
+  const doc = text === null || text.trim() === "" ? {} : JSON.parse(text);
+  if (doc === null || typeof doc !== "object" || Array.isArray(doc)) throw new Error("settings.json is not an object");
+  const layouts = doc.layouts && typeof doc.layouts === "object" && !Array.isArray(doc.layouts) ? doc.layouts : {};
+  const mine = layouts[layout] && typeof layouts[layout] === "object" && !Array.isArray(layouts[layout]) ? layouts[layout] : {};
+  doc.layouts = { ...layouts, [layout]: { ...mine, [key]: value } };
+  return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
+/**
+ * Writes one layout option through Herdr's `writeTextFile` (compare-and-swap on
+ * the text just read, so a change made meanwhile is refused, never overwritten).
+ * `io` is `{ read, write, path }`; a stale snapshot is read again once.
+ */
+export async function setLayoutOption(io, layout, key, value) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const before = await io.read(io.path);
+    const next = withLayoutOption(before, layout, key, value);
+    try {
+      await io.write(io.path, next, before);
+      return;
+    } catch (err) {
+      if (attempt === 1) throw err;
+    }
+  }
+}
 
 /** The window's title, over the pages (Shepherdr's `TITLE`). */
 export const TITLE = "Settings";

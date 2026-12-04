@@ -56,6 +56,10 @@ import {
   modelChoices,
   outcomeOf,
   pageOf,
+  LOOK_NOTE,
+  lookRows,
+  setLayoutOption,
+  withLayoutOption,
   programChoices,
   programOf,
   promptLine,
@@ -446,15 +450,15 @@ test("the layout no longer carries a settings block for the panel to show", () =
   assert.ok(panel.children.some((child) => child.id === panel.active), panel.active);
 });
 
-test("the pages are the four shprd has, in the window's order, each with an icon", () => {
+test("the pages are the five shprd has, in the window's order, each with an icon", () => {
   assert.deepEqual(
     PAGES.map((page) => page.title),
-    ["Agents", "Tasks", "Prompts", "Remote"],
+    ["Agents", "Tasks", "Prompts", "Remote", "Look"],
   );
   assert.equal(TITLE, "Settings");
   assert.deepEqual(
     PAGES.map((page) => page.icon),
-    ["bot", "list-checks", "file-text", "globe"],
+    ["bot", "list-checks", "file-text", "globe", "monitor"],
   );
   for (const page of PAGES) {
     assert.ok(!page.soon, `${page.id} is a page, not a place held`);
@@ -1564,4 +1568,55 @@ test("ND17: a narrow pane keeps role rows, the restart line, the prompt row and 
   assert.ok(/prompt\.path/.test(src) && /truncate\(\)[^\n]*prompt\.path/.test(src), "the prompt path truncates");
   assert.ok((src.match(/\.min_w\(PAGE_MIN_W\)/g) ?? []).length >= 2, "the failure branch keeps a floor too");
   assert.ok((src.match(/\.flex_wrap\(\)/g) ?? []).length >= 5, "role rows' right cluster, restart line and prompt row wrap");
+});
+
+// -- Look page ---------------------------------------------------------------
+
+import { readFileSync as readLayoutFile } from "node:fs";
+const shprdLayout = JSON.parse(readLayoutFile(new URL("../layouts/shprd.json", import.meta.url), "utf8"));
+
+test("Look lists the layout's four options with the value the app answers", () => {
+  const rows = lookRows(shprdLayout.options, { pane_gaps: "8", space_marks: "letters" });
+  assert.deepEqual(rows.map((r) => r.key), ["pane_gaps", "sidebar_button", "space_marks", "helpers"]);
+  const gaps = rows.find((r) => r.key === "pane_gaps");
+  assert.deepEqual(gaps.choices.map(([v]) => v), ["off", "4", "8", "12"]);
+  assert.equal(gaps.value, "8");
+  assert.equal(rows.find((r) => r.key === "space_marks").value, "letters");
+  // Nothing answered: the declared default shows.
+  assert.equal(rows.find((r) => r.key === "helpers").value, "show");
+  assert.equal(lookRows(undefined, {}).length, 0);
+  assert.match(LOOK_NOTE, /Herdr's Settings › Look/);
+});
+
+test("a Look write goes to layouts.<layout> in settings.json and keeps every other key", async () => {
+  const before = '{\n  "zoom": 1.0,\n  "layouts": { "shprd": { "helpers": "folded" }, "main": { "pane_gaps": "4" } }\n}\n';
+  const out = JSON.parse(withLayoutOption(before, "shprd", "pane_gaps", "8"));
+  assert.deepEqual(out.layouts.shprd, { helpers: "folded", pane_gaps: "8" });
+  assert.deepEqual(out.layouts.main, { pane_gaps: "4" });
+  assert.equal(out.zoom, 1);
+  assert.deepEqual(JSON.parse(withLayoutOption(null, "shprd", "pane_gaps", "off")), { layouts: { shprd: { pane_gaps: "off" } } });
+  assert.throws(() => withLayoutOption("[]", "shprd", "a", "b"));
+
+  herdr.reset();
+  const path = "/tmp/app/settings.json";
+  herdr.putFile(path, before);
+  await setLayoutOption({ path, read: herdr.readTextFile, write: herdr.writeTextFile }, "shprd", "pane_gaps", "12");
+  assert.equal(herdr.WRITTEN.length, 1);
+  assert.equal(herdr.WRITTEN[0].expected, before);
+  assert.equal(JSON.parse(herdr.FILES.get(path)).layouts.shprd.pane_gaps, "12");
+});
+
+test("a stale snapshot is read again once, and a second refusal is thrown", async () => {
+  herdr.reset();
+  const path = "/tmp/app/settings.json";
+  herdr.putFile(path, "{}");
+  let calls = 0;
+  const write = async (p, text, expected) => {
+    calls += 1;
+    if (calls === 1) throw new Error("stale");
+    return herdr.writeTextFile(p, text, expected);
+  };
+  await setLayoutOption({ path, read: herdr.readTextFile, write }, "shprd", "helpers", "folded");
+  assert.equal(calls, 2);
+  await assert.rejects(setLayoutOption({ path, read: herdr.readTextFile, write: async () => { throw new Error("no"); } }, "shprd", "helpers", "show"), /no/);
 });
