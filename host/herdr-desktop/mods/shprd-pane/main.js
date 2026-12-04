@@ -78,7 +78,7 @@ export default class Pane extends View {
     this.gitBranchName = branch;
     this.branchFolder = folder;
     // Redraw whenever what was read differs from what was last drawn.
-    if (this.drawnBranch !== branch) (own ?? this.cx)?.notify?.();
+    if (branch && this.usedBranch !== branch) (own ?? this.cx)?.notify?.();
   }
 
   /** Switches this pane to Terminal when its chat asked for it. */
@@ -260,7 +260,7 @@ export default class Pane extends View {
       this.readBranch(null);
     }
     const branchName = this.branchFolder === folderPath && this.gitBranchName ? this.gitBranchName : pane?.branch || self?.branch || "";
-    this.drawnBranch = this.branchFolder === folderPath ? this.gitBranchName : this.drawnBranch;
+    this.usedBranch = branchName;
     const stateWord = status === "working" ? "Working…" : status === "blocked" ? "Needs you" : "";
     const fit = fitHeader({
       width: this.width ?? Infinity,
