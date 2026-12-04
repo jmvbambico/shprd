@@ -111,6 +111,7 @@ def main():
         time.sleep(10)
         data = sc.ls(e)
         json.dump(data, open(f"{out}/ls-before-open.json", "w"), indent=1)
+        time.sleep(25)
         sc.shot(e, out, "1-after-spawn")
         # Open the task the way the Tasks list does.
         state = sc.api(e, "GET", "/api/state", folder)
@@ -118,7 +119,7 @@ def main():
         sc.say("tasks: " + json.dumps([(t["id"], t.get("derived", {}).get("status")) for t in state.get("tasks", [])]))
         made = sc.app_do(e, "tab.new", space=space, name="T1", mod="shprd-chat", props=json.dumps({"space": "T1"}), focus="true")
         sc.say(f"tab.new -> {made}")
-        time.sleep(8)
+        time.sleep(30)
         json.dump(sc.ls(e), open(f"{out}/ls-after-open.json", "w"), indent=1)
         sc.shot(e, out, "2-task-tab")
         # Narrow: split the task's chat pane twice so its header is a quarter wide.
