@@ -22,23 +22,24 @@ import scenario as sc  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-ASK = {
-    "questions": [
-        {
-            "header": "Rounding",
-            "question": "Should temperature results be rounded, and to how many places?",
-            "options": [{"label": "One place", "description": "21.5 C"}, {"label": "Two places", "description": "21.55 C"}],
-            "multiSelect": False,
-        }
-    ]
-}
-
+# id, title, deps, acceptance, what the seeded board makes of it
 TASKS = [
-    ("SHP-1", "Length units: mm, cm, m, km, in, ft, mi", [], "convert() handles every length unit"),
-    ("SHP-2", "Temperature: C, F and K", [], "convert() handles temperature"),
-    ("SHP-3", "Command line: tcalc convert 5 km mi", [], "a bad unit prints one line and exits 1"),
-    ("SHP-4", "Write docs/units.md", ["SHP-3"], "one example per unit group"),
-    ("SHP-5", "Tidy the test fixtures", [], "fixtures live in tests/data"),
+    ("SHP-1", "Length units: mm, cm, m, km, in, ft, mi", [], "convert() handles every length unit", "done"),
+    ("SHP-2", "Temperature: C, F and K", [], "convert() handles temperature", "working:60:Converting C, F and K"),
+    ("SHP-3", "Command line: tcalc convert 5 km mi", [], "a bad unit prints one line and exits 1", "working:30:Wiring up tcalc convert"),
+    ("SHP-4", "Write docs/units.md", ["SHP-3"], "one example per unit group", "queued"),
+    ("SHP-5", "Tidy the test fixtures", [], "fixtures live in tests/data", "ready"),
+    ("SHP-6", "Package metadata in pyproject.toml", [], "pip install -e . works", "done"),
+]
+
+# The coordinator's chat, replacing whatever the stand-in agent wrote (user turns and the engine's notices
+# included): the person asks, the coordinator plans and asks one thing.
+CHAT = [
+    ("user", "Add unit conversion to tcalc: lengths, temperature, a command line and a docs page."),
+    ("assistant", "I split that into six tasks: lengths, temperature, the command line, the docs page, a tidy-up of the test fixtures and the package metadata. Lengths and the metadata are already merged, and the docs page starts once the command line is done."),
+    ("assistant", "One question before temperature goes further: should converted values be rounded, and to how many places?"),
+    ("user", "Two places is fine."),
+    ("assistant", "Two places it is. I told the temperature worker."),
 ]
 
 
@@ -94,7 +95,7 @@ def main():
         os.makedirs(cfg, exist_ok=True)
         open(f"{cfg}/settings.toml", "w").write(
             'version = 1\n\n[roles.worker]\nagent = "claude"\nmodel = "sonnet"\neffort = "low"\n\n'
-            '[roles.coordinator]\nagent = "claude"\nmodel = "sonnet"\n'
+            '[roles.coordinator]\nagent = "claude"\nmodel = "sonnet"\n\n[tasks]\ntick_secs = 3600\n'
         )
         open(f"{cfg}/config.toml", "w").write('[roster]\nworkers = ["claude/sonnet"]\n')
         # The service Herdr's core starts does not get SHPRD_HOME: it reads the private HOME's own config.
@@ -115,6 +116,9 @@ def main():
                 s.pop(k, None)
             json.dump(s, open(settings_path, "w"))
         e = env.env(binary_dir)
+        # The calmer stand-in agent (see fake_claude.py).
+        open(f"{env.home}/.fake-polished", "w").close()
+        open(f"{env.home}/.fake-working", "w").write("SHP-2\nSHP-3\n")
         r = sc.run([binary, "install", "herdr-desktop", "--from", mods, "--app-home", env.app], e, timeout=60)
         sc.say("install: " + (r.stdout.strip() or r.stderr.strip())[-200:])
         folder = f"{base}/proj/tcalc"
@@ -141,38 +145,53 @@ def main():
             return r
 
         cli("run", "start", "--run-id", "r1", "--base", "main", "--integration", "integration/m1")
-        for tid, title, deps, acc in TASKS:
+        for tid, title, deps, acc, _how in TASKS:
             extra = [x for d in deps for x in ("--dep", d)]
             cli("agent", "task", "add", "--id", tid, "--title", title, "--acceptance", acc, *extra)
-        for tid in ("SHP-1", "SHP-2"):
-            cli("agent", "spawn", "--task", tid, "--agent", "claude/sonnet")
-        time.sleep(15)
-        cli("task", "status", "SHP-1", "--msg", "Writing convert() and its tests", "--progress", "60", who="agent:SHP-1")
-        wt = [p for p in (f"{env.shprd_home}/.shprd/wt/tcalc/r1/SHP-2",) if os.path.isdir(p)]
-        sc.say(f"SHP-2 worktree: {wt}")
-        if wt and os.environ.get("SHP240_ASK"):
-            json.dump(ASK, open(f"{wt[0]}/.fake-ask", "w"))
-        # The coordinator's chat: a few lines.
-        for text in (
-            "Add unit conversion to tcalc: lengths, then temperature, then a command line and docs.",
-            "Ask me before you round temperatures.",
-        ):
-            sc.wait_for(lambda: sc.api(e, "POST", "/api/chat", folder, {"space": "coordinator", "text": text}) or {"ok": True}, "chat send", 40, 4.0)
-            time.sleep(3)
-        time.sleep(15)
-        # The fake agent never answers, so the coordinator's replies go into its transcript by hand.
+        ledger = f"{folder}/.shprd/events.jsonl"
+
+        def add_event(actor, kind, **fields):
+            """Appends one event to the run's ledger the way the engine writes it (seq, time, actor, kind)."""
+            last = 0
+            for line in open(ledger):
+                if line.strip():
+                    last = json.loads(line)["seq"]
+            event = {"seq": last + 1, "at_ms": int(time.time() * 1000), "actor": actor, "kind": kind, **fields}
+            with open(ledger, "a") as f:
+                f.write(json.dumps(event, separators=(",", ":")) + "\n")
+            return last + 1
+
+        # Two real (stand-in) workers for the Working rows.
+        for tid, _title, _deps, _acc, how in TASKS:
+            if how.startswith("working"):
+                cli("agent", "spawn", "--task", tid, "--agent", "claude/sonnet")
+                _w, pct, line = how.split(":")
+                cli("task", "status", tid, "--msg", line, "--progress", pct, who=f"agent:{tid}")
+        # The Done and Ready rows: the hand-in, the review's pass and (for Done) the landing, as the engine records them.
+        for tid, _title, _deps, _acc, how in TASKS:
+            if how not in ("done", "ready"):
+                continue
+            engine, agent = {"type": "engine"}, {"type": "agent", "id": f"{tid}\u00b7a1"}
+            add_event(engine, "spawned", task=tid, attempt=1, agent="claude", model="sonnet", worktree=f"{env.shprd_home}/.shprd/wt/tcalc/r1/{tid}", branch=f"shprd/r1/{tid}")
+            add_event(agent, "reported", task=tid, attempt=1, status="completed", summary=f"{tid} is done and its tests pass.", tests=["python -m pytest|0"], changed_paths=["tcalc/__init__.py"], commit="a1b2c3d", skills_used=[])
+            asked = add_event(engine, "review_requested", task=tid, attempt=1, reviewer="codex/gpt-5", degraded=False)
+            add_event(engine, "gate_passed", task=tid, attempt=1, gate="review", findings=[], source={"reviewer": "codex/gpt-5", "findings_sha256": "ab" * 32, "request_seq": asked})
+            if how == "done":
+                add_event(engine, "integrated", task=tid, commits=["a1b2c3d"])
+        # The coordinator's chat: replace the stand-in's transcript with the curated one.
         slug = folder.replace("/", "-").replace("_", "-").replace(".", "-")
         transcript = f"{env.home}/.claude/projects/{slug}/fake-session.jsonl"
-        with open(transcript, "a") as f:
-            for text in (
-                "On it. I split that into four tasks: lengths, temperature, the command line, and the docs. The docs wait for the command line.",
-                "Before temperatures: should results be rounded, and to how many places?",
-            ):
-                line = {"type": "assistant", "isSidechain": False, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-                        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
-                f.write(json.dumps(line) + "\n")
-        # The window's panels and the first chat tab started before the service was ready: bounce the layout, and make
-        # the chat tab again now the coordinator is up (what a person gets by opening the window later).
+        sc.wait_for(lambda: os.path.exists(transcript) or None, "coordinator transcript", 120, 3.0)
+        time.sleep(5)
+        now = time.time()
+        with open(transcript, "w") as f:
+            for n, (role, text) in enumerate(CHAT):
+                at = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - 60 * (len(CHAT) - n)))
+                content = text if role == "user" else [{"type": "text", "text": text}]
+                f.write(json.dumps({"type": role, "isSidechain": False, "timestamp": at, "message": {"role": role, "content": content}}) + "\n")
+        time.sleep(10)
+        # The window's panels and the first chat tab started before the service was ready: bounce the layout, and
+        # make the chat tab again now the coordinator is up (what a person gets by opening the window later).
         sc.app_do(e, "layout.switch", name="main")
         time.sleep(4)
         sc.app_do(e, "layout.switch", name="shprd")
@@ -181,7 +200,10 @@ def main():
         for tab in old:
             sc.app_do(e, "tab.close", id=tab, confirmed="true")
         sc.app_do(e, "space.select", id=space)
-        time.sleep(4)
+        time.sleep(6)
+        for n in range(3):
+            time.sleep(8)
+            sc.shot(e, out, f"preview-raw-{n}")
         json.dump(sc.ls(e), open(f"{out}/ls.json", "w"), indent=1)
         for n in range(4):
             time.sleep(20)
