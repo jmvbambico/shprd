@@ -465,18 +465,23 @@ fn a_same_vendor_review_is_accepted_when_cross_vendor_is_off_in_either_layer() {
     fixture.ok(&["set", "roles.worker.agent", "claude"]);
     fixture.ok(&["set", "review.cross_vendor", "false"]);
     let printed = fixture.ok(&["set", "roles.reviewer.agent", "claude"]);
-    assert!(printed.contains("ok roles.reviewer.agent stored"), "{printed}");
-    // Turned back on, the stored same-vendor pair is a problem again.
-    fixture.ok(&["set", "review.cross_vendor", "true"]);
-    let document = json(&fixture.ok(&["show", "--json"]));
-    assert_ne!(document["problems"], serde_json::json!([]));
+    assert!(
+        printed.contains("ok roles.reviewer.agent stored"),
+        "{printed}"
+    );
+    // Turning it back on over a same-vendor pair is itself refused.
+    let refused = fixture.refused(&["set", "review.cross_vendor", "true"]);
+    assert!(refused.contains("are both anthropic"), "{refused}");
 
     // This repository: the switch off for the repo, the reviewer for the repo.
     let fixture = Fixture::new();
     fixture.ok(&["set", "roles.worker.agent", "claude"]);
     fixture.ok(&["set", "review.cross_vendor", "false", "--for-repo"]);
     let printed = fixture.ok(&["set", "roles.reviewer.agent", "claude", "--for-repo"]);
-    assert!(printed.contains("ok roles.reviewer.agent stored"), "{printed}");
+    assert!(
+        printed.contains("ok roles.reviewer.agent stored"),
+        "{printed}"
+    );
 
     // Switch on in both layers: refused as before.
     let fixture = Fixture::new();
