@@ -42,6 +42,10 @@ export const WORDS = {
   sendingBack: "Sending back…",
   override: "Override",
   overriding: "Overriding…",
+  reopen: "Reopen",
+  reopening: "Reopening…",
+  sync: "Sync",
+  syncing: "Syncing…",
   drop: "Drop task",
   dropping: "Dropping…",
   cancel: "Cancel",
@@ -244,6 +248,10 @@ export interface Verbs {
   acceptBlocked: string | null;
   /** Override is offered: the only thing refusing the landing is a review the person may release. */
   override: boolean;
+  /** Reopen is offered: the task was handed in and can go back to Working. */
+  reopen: boolean;
+  /** Sync is offered: the task is behind its base branch. */
+  sync: boolean;
   sendBack: boolean;
   drop: boolean;
   note: string | null;
@@ -257,7 +265,7 @@ export function verbs(task: TaskDto | null, policy: string | null, changes: Task
   const status = task?.status;
   const live = status !== "integrated" && status !== "dropped";
   if (!task || !live) {
-    return { accept: false, acceptBlocked: null, override: false, sendBack: false, drop: false, note: null };
+    return { accept: false, acceptBlocked: null, override: false, reopen: false, sync: false, sendBack: false, drop: false, note: null };
   }
   // Accept is for work that waits on the person: Ready, or passed and asking about it.
   // A task the engine is landing (merging) or still gating is not waiting for it.
@@ -274,6 +282,8 @@ export function verbs(task: TaskDto | null, policy: string | null, changes: Task
     accept,
     acceptBlocked,
     override: reviewed && task.override_releases === true && !task.accepted_failure,
+    reopen: status === "reported" || status === "passed",
+    sync: /behind|out of date|sync/i.test(String(task.derived.reason ?? "")),
     sendBack: status === "failed",
     drop: live,
     note: blockedReason

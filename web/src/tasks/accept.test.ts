@@ -133,9 +133,18 @@ describe("verbs", () => {
     expect(verbs(ready, "auto").override).toBe(false);
   });
 
+  it("offers Reopen for a handed-in task and Sync for one behind its base", () => {
+    expect(verbs({ ...ready, status: "reported" }, "ask").reopen).toBe(true);
+    expect(verbs({ ...ready, status: "passed" }, "ask").reopen).toBe(true);
+    expect(verbs(task("F", "queued", { status: "failed" }), "ask").reopen).toBe(false);
+    const behind = { ...ready, derived: { ...ready.derived, reason: "behind its base" } };
+    expect(verbs(behind, "ask").sync).toBe(true);
+    expect(verbs(ready, "ask").sync).toBe(false);
+  });
+
   it("offers Send back only for a failed attempt, and nothing for a settled task", () => {
     expect(verbs(task("F", "queued", { status: "failed" }), "ask").sendBack).toBe(true);
-    expect(verbs(task("D", "done"), "ask")).toEqual({ accept: false, override: false, sendBack: false, drop: false, note: null, acceptBlocked: null });
+    expect(verbs(task("D", "done"), "ask")).toEqual({ accept: false, override: false, reopen: false, sync: false, sendBack: false, drop: false, note: null, acceptBlocked: null });
     expect(whereNow(task("D", "done"))).toBe("Landed: its work is in the base branch.");
     expect(whereNow(null)).toBe("This task is no longer on the board.");
   });
