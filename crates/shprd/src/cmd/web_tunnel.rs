@@ -41,6 +41,17 @@ struct Service {
 /// `shprd web up`.
 pub(super) fn up(args: &UpArgs, dir: &Path, home: &Path, json: bool) -> Result<(), CliError> {
     let mut service = connect(dir)?;
+    // The person's key is theirs: a process that is not the person (an agent,
+    // `SHPRD_ACTOR`) must type the current password for it, as the person's
+    // terminal would (MS3).
+    let actor = super::confirm::named_actor();
+    let person = actor.trim().is_empty() || actor.trim() == "human";
+    if !person {
+        let store = shprd_remote::PasswordStore::new(dir);
+        if store.is_set_closed() {
+            super::web::require_current_password(&store, "start a tunnel as an agent")?;
+        }
+    }
     service.user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home)).read();
     let mut body = serde_json::Map::new();
     if let Some(provider) = &args.tunnel {

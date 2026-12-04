@@ -326,6 +326,14 @@ fn require_person_for(
         "ask the person to run it in their own terminal with their accept key",
     )?;
     let user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home));
+    if !user_key.exists() {
+        return Err(invalid(anyhow!(
+            "`{name}` decides what runs or lands with no one watching, so only the person may \
+             write it, and there is no accept key yet because no login password is set: \
+             set a login password first (`shprd web password set`, or in Settings), then pass \
+             the key it creates (`--user-key` or SHPRD_USER_KEY). Nothing was written"
+        )));
+    }
     let env = std::env::var("SHPRD_USER_KEY").ok();
     match given.or(env.as_deref()) {
         Some(given) if user_key.matches(given) => Ok(()),
