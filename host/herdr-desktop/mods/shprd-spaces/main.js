@@ -89,6 +89,9 @@ function rowBadge(t, counts, colors, line) {
   return shape.child(part(only, need ? colors.amber : colors.green).min_w(16).px(only > 9 ? 4 : 0).rounded(8));
 }
 
+/** Said under the remove dialog when no service answered: the space is left as it is. */
+const NOT_ANSWERING = "shprd is not answering; the space was not removed";
+
 export default class Spaces extends View {
   init(p, cx) {
     this.cx = cx;
@@ -351,7 +354,12 @@ export default class Spaces extends View {
     setShared("spaces.removal", { busy: true, refusal: null });
     try {
       const client = await ensureClient(this);
-      if (client && p.folder) {
+      if (!client) {
+        // Nothing answered, so nothing checked that the space is idle: it stays open.
+        setShared("spaces.removal", { busy: false, refusal: NOT_ANSWERING });
+        return;
+      }
+      if (p.folder) {
         try {
           await client.removeRepo(p.folder);
         } catch (err) {
@@ -366,7 +374,15 @@ export default class Spaces extends View {
     }
     setShared("spaces.removal", null);
     closeOverlay(p.overlay);
-    if (p.space) run("space.close", { id: p.space, confirmed: true });
+    // By id, and by folder too: a window that re-added the folder holds another id for it.
+    const ids = new Set(p.space ? [p.space] : []);
+    const want = p.folder ? String(p.folder).replace(/\/+$/, "") : "";
+    if (want) {
+      for (const entry of spaces() ?? []) {
+        if (entry?.id && String(entry.folder ?? "").replace(/\/+$/, "") === want) ids.add(entry.id);
+      }
+    }
+    for (const id of ids) run("space.close", { id, confirmed: true });
   }
 
   /** The confirm's verb: close the space and every program in it, as asked. */
