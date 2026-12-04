@@ -852,3 +852,29 @@ async fn setting_the_first_password_puts_the_notice_on_every_repositorys_board()
         );
     }
 }
+
+#[tokio::test]
+async fn first_password_with_no_run_reaches_the_board() {
+    let state = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let fx = with_home(state.path(), home.path()).await;
+    let (_a, shop) = folder("shop");
+    let (status, body) = fx
+        .call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // No run was ever started in this repository.
+    person_key(&fx, home.path()).await;
+    let path = Path::new(&shop).join(".shprd").join("events.jsonl");
+    let read = shprd_core::log::EventLog::read_all(&path).unwrap();
+    let state = shprd_core::state::RunState::fold(&read.events).expect("a notice-only log folds");
+    assert!(state.run.is_none());
+    let snap = shprd_server::snapshot::snapshot(&state, 0);
+    assert!(
+        snap.needs
+            .iter()
+            .any(|n| n.task.is_none() && n.body.contains("The login password was set")),
+        "the board draws no notice: {:?}",
+        snap.needs.iter().map(|n| &n.body).collect::<Vec<_>>()
+    );
+}
