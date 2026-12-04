@@ -64,10 +64,13 @@ def say(msg):
 class Env:
     """The private environment: every variable written out, none inherited from a pane."""
 
-    def __init__(self, base, private_home=False):
+    def __init__(self, base, private_home=True, link_claude=True):
         self.base = base
-        # The terminals' shells read rc files from ZDOTDIR, never the person's own. HOME stays the person's
-        # unless `private_home` (real agent CLIs need its credentials; stand-in scenarios pass True).
+        # The terminals' shells must never read the person's shell files. Herdr's core does not pass ZDOTDIR on
+        # to its terminals, so HOME is private by default (the same minimal .zshrc sits in both). `link_claude`
+        # links the person's Claude login (~/.claude, ~/.claude.json) into the private HOME for entry points
+        # that run the real claude; nothing else of theirs is reachable.
+        self.link_claude = link_claude
         self.zdotdir = f"{base}/shellrc"
         self.home = f"{base}/home"
         self.private_home = private_home
@@ -80,10 +83,17 @@ class Env:
 
     def write_zshrc(self, binary_dir):
         """A minimal .zshrc: the pinned toolchain and the build under test on PATH, nothing else."""
-        os.makedirs(self.zdotdir, exist_ok=True)
         tc = f"{HOME}/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin"
-        with open(f"{self.zdotdir}/.zshrc", "w") as f:
-            f.write(f'export PATH="{binary_dir}:{tc}:$PATH"\nPROMPT=\'%# \'\n')
+        rc = f'export PATH="{binary_dir}:{tc}:$PATH"\nPROMPT=\'%# \'\n'
+        for d in (self.zdotdir, self.home) if self.private_home else (self.zdotdir,):
+            os.makedirs(d, exist_ok=True)
+            with open(f"{d}/.zshrc", "w") as f:
+                f.write(rc)
+        if self.private_home and self.link_claude:
+            for name in (".claude", ".claude.json"):
+                dst = f"{self.home}/{name}"
+                if os.path.exists(f"{HOME}/{name}") and not os.path.lexists(dst):
+                    os.symlink(f"{HOME}/{name}", dst)
 
     def env(self, binary_dir):
         self.write_zshrc(binary_dir)
