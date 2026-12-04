@@ -78,7 +78,7 @@ export default class Pane extends View {
     if (branch !== this.gitBranchName || folder !== this.branchFolder) {
       this.gitBranchName = branch;
       this.branchFolder = folder;
-      own?.notify?.();
+      (own ?? this.cx)?.notify?.();
     }
   }
 
@@ -246,14 +246,16 @@ export default class Pane extends View {
     // shprd's own agent (a task's, the coordinator) says whose it is, as Shepherdr
     // labels its Assistant, not the program's name.
     const name =
-      isAgent && view.space !== null
+      (isAgent || view.chatMode) && view.space !== null
         ? agentLabel(program?.name)
         : view.chatMode
           ? (agent?.program?.name ?? "Chat")
           : (pane?.title ?? pane?.program?.name ?? "Terminal");
     const asking = isAgent && this.ending === true;
     const id = wired?.pane;
-    const folderPath = pane?.cwd ?? self?.cwd ?? null;
+    // The coordinator's chat has no agent pane of its own: it wears its space's folder.
+    const spaceFolder = (spaces() ?? []).find((entry) => entry.active)?.folder ?? null;
+    const folderPath = pane?.cwd ?? self?.cwd ?? (view.chatMode ? spaceFolder : null);
     if (folderPath !== this.folder) {
       this.folder = folderPath;
       this.readBranch(null);
