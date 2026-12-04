@@ -75,11 +75,10 @@ export default class Pane extends View {
     const folder = this.folder;
     if (!folder) return;
     const branch = await gitBranch(folder).catch(() => null);
-    if (branch !== this.gitBranchName || folder !== this.branchFolder) {
-      this.gitBranchName = branch;
-      this.branchFolder = folder;
-      (own ?? this.cx)?.notify?.();
-    }
+    this.gitBranchName = branch;
+    this.branchFolder = folder;
+    // Redraw whenever what was read differs from what was last drawn.
+    if (this.drawnBranch !== branch) (own ?? this.cx)?.notify?.();
   }
 
   /** Switches this pane to Terminal when its chat asked for it. */
@@ -261,6 +260,7 @@ export default class Pane extends View {
       this.readBranch(null);
     }
     const branchName = this.branchFolder === folderPath && this.gitBranchName ? this.gitBranchName : pane?.branch || self?.branch || "";
+    this.drawnBranch = this.branchFolder === folderPath ? this.gitBranchName : this.drawnBranch;
     const stateWord = status === "working" ? "Working…" : status === "blocked" ? "Needs you" : "";
     const fit = fitHeader({
       width: this.width ?? Infinity,
@@ -268,7 +268,7 @@ export default class Pane extends View {
       folder: this.short(folderPath),
       branch: branchName,
       state: stateWord,
-      switchWidth: view.canSwitch ? 104 : 0,
+      switchWidth: view.canSwitch ? 150 : 0,
     });
     const compact = fit.stateIconOnly;
     return h_flex()
