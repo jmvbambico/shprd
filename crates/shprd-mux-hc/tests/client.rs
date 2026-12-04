@@ -225,6 +225,9 @@ async fn a_core_that_sends_nothing_and_answers_nothing_is_buried() {
     let fake = Fake::new("quiet");
     let client = open(&fake).await;
     let generation = client.generation();
+    // Let the connect-time bytes land first: a call that overlaps them is
+    // heard, not silent, and would not count toward burying.
+    tokio::time::sleep(Duration::from_millis(400)).await;
     for _ in 0..3 {
         let _ = client.call_with("terminal.list", json!({}), QUICK).await;
     }
