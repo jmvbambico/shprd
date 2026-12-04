@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "link_handlers": [
+    { "kind": "url", "pattern": "/pull/[0-9]+" },
+    { "kind": "file", "pattern": "[A-Z][A-Z0-9]*-[0-9]+" }
+  ]
+}
