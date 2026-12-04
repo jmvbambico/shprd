@@ -12,7 +12,7 @@ import { json, prompt, reads, refusal, scripted, settings } from "./testkit";
 afterEach(cleanup);
 
 const STORED = json(200, { outcome: "stored", settings: settings() });
-const puts = (calls: Array<{ method: string }>) => calls.filter((c) => c.method === "PUT");
+const puts = (calls: Array<{ method: string; body?: unknown }>) => calls.filter((c) => c.method === "PUT");
 
 /** Answers the first PUT with `first`, later ones with a stored reply. */
 function once(first: () => Response, path = "PUT /api/settings") {
