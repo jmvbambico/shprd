@@ -691,10 +691,18 @@ fn showing_prompt<'p>(
         return None;
     }
     let screen = mux.read(pane, BLOCKING_PROMPT_LINES).ok()?;
-    let screen = screen.to_lowercase();
-    patterns
-        .iter()
-        .find(|pattern| screen.contains(&pattern.pattern.to_lowercase()))
+    patterns.iter().find(|prompt| {
+        // A prompt with its own window reads only the last lines of what the
+        // host handed over, so a quote higher up in scrollback is not the dialog.
+        let rows: Vec<&str> = screen.lines().collect();
+        let shown = prompt
+            .lines
+            .map_or(&rows[..], |n| &rows[rows.len().saturating_sub(n)..]);
+        let text = shown.join("\n").to_lowercase();
+        std::iter::once(&prompt.pattern)
+            .chain(prompt.also.iter())
+            .all(|needle| text.contains(&needle.to_lowercase()))
+    })
 }
 
 #[cfg(test)]
@@ -846,6 +854,8 @@ mod tests {
         vec![BlockingPrompt {
             name: "folder trust".to_string(),
             pattern: "Is this a project you created or one you trust".to_string(),
+            also: Vec::new(),
+            lines: None,
             answer: None,
         }]
     }
@@ -1032,6 +1042,8 @@ mod tests {
         let patterns = vec![BlockingPrompt {
             name: "autocompact".to_string(),
             pattern: "autocompact".to_string(),
+            also: Vec::new(),
+            lines: None,
             answer: Some("key:Esc".to_string()),
         }];
         let readiness = Readiness {
@@ -1082,21 +1094,59 @@ mod tests {
         assert!(keys_sent(&mux).contains(&Key::Enter));
     }
 
+    /// The autocompact entry as `data/harness/claude.toml` ships it.
+    fn autocompact_patterns() -> Vec<BlockingPrompt> {
+        let text = include_str!("../../../../data/harness/claude.toml");
+        let spec: shprd_agents::spec::HarnessSpec = toml::from_str(text).expect("claude.toml");
+        spec.blocking_prompts
+            .into_iter()
+            .filter(|p| p.name == "autocompact")
+            .collect()
+    }
+
+    #[test]
+    fn a_transcript_quoting_esc_to_close_is_not_answered() {
+        let (mux, pane) = fixture();
+        mux.set_screen(
+            &pane,
+            "the footer reads Enter to confirm · Esc to close\nclaude ready\n> ",
+        );
+        mux.set_state(&pane, AgentState::Idle);
+        let patterns = autocompact_patterns();
+        assert_eq!(patterns.len(), 1);
+        assert!(showing_prompt(&mux, &pane, &patterns).is_none());
+        // Heading far above the footer (outside the 12-line window) is a quote too.
+        let mut far = String::from("Autocompact now defaults to 400k tokens\n");
+        far.push_str(&"filler\n".repeat(20));
+        far.push_str("Enter to confirm · Esc to close\n");
+        mux.set_screen(&pane, &far);
+        assert!(showing_prompt(&mux, &pane, &patterns).is_none());
+    }
+
+    #[test]
+    fn the_real_autocompact_dialog_is_answered_once() {
+        let real = include_str!("../../tests/fixtures/claude-autocompact.txt");
+        let (mux, pane) = fixture();
+        mux.set_screen(&pane, real);
+        let patterns = autocompact_patterns();
+        assert!(showing_prompt(&mux, &pane, &patterns).is_some());
+        // Esc closes it: the heading is gone, so nothing is answered again.
+        mux.set_screen(&pane, "claude ready\n> Enter to confirm · Esc to close");
+        assert!(showing_prompt(&mux, &pane, &patterns).is_none());
+    }
+
     #[test]
     fn the_real_autocompact_screen_is_closed_with_esc() {
         // The dialog as captured from a live Claude Code (hc read).
         let real = include_str!("../../tests/fixtures/claude-autocompact.txt");
         let text = include_str!("../../../../data/harness/claude.toml");
         assert!(text.contains("pattern = \"Esc to close\""));
+        assert!(text.contains("Autocompact now defaults to"));
         let (mux, pane) = fixture();
         mux.set_screen_after(&pane, 1, real);
         mux.set_screen(&pane, "claude ready\n> ");
         mux.set_state(&pane, AgentState::Idle);
-        let patterns = vec![BlockingPrompt {
-            name: "autocompact".to_string(),
-            pattern: "Esc to close".to_string(),
-            answer: Some("key:Esc".to_string()),
-        }];
+        let patterns = autocompact_patterns();
         let readiness = Readiness {
             lines: &[],
             prompts: &patterns,
