@@ -15,15 +15,15 @@ import { herdrSpaceOf } from "./tree.js";
 /** A task id as the board writes it: `SHP-188`. */
 export const ID_PATTERN = /(?<![A-Za-z0-9-])[A-Z][A-Z0-9]*-\d+(?![A-Za-z0-9-])/g;
 
-/** The pull-request URL's number: `https://github.com/o/r/pull/12` (a trailing path or query is fine). */
-const PR_PATTERN = /^https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/(\d+)(?:[/?#].*)?$/;
+/** A pull-request URL: `https://github.com/o/r/pull/12` (a trailing path or query is fine). */
+const PR_PATTERN = /^https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+(?:[/?#].*)?$/;
 
 const trimUrl = (url) => String(url ?? "").replace(/\/+$/, "");
 
 /**
  * The task a clicked link names, or null. A task id in the link's text counts only when
  * it is one of the board's tasks (`tasks`); a pull-request URL counts only when it is the
- * `pr.url` (or the `pr.number` on the same repository path) of a task.
+ * `pr.url` of a task (compared after dropping a trailing slash, query and fragment).
  */
 export function taskForLink(link, tasks) {
   const list = Array.isArray(tasks) ? tasks : [];
