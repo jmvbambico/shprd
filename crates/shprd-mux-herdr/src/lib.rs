@@ -90,6 +90,8 @@ pub struct HerdrMux {
     probed: std::sync::Mutex<Option<(Probe, std::time::Instant)>>,
     /// The kept connection to the host's socket for the hot read calls (A21).
     link: std::sync::Mutex<socket::Link>,
+    /// Whether the resolved socket path has been logged yet.
+    socket_logged: std::sync::atomic::AtomicBool,
 }
 
 /// Which verbs a host has refused, so the capability flags can say so.
@@ -132,6 +134,7 @@ impl HerdrMux {
             refused: std::sync::Mutex::new(Refused::default()),
             probed: std::sync::Mutex::new(None),
             link: std::sync::Mutex::default(),
+            socket_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
