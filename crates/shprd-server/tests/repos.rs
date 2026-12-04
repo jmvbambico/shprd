@@ -807,9 +807,13 @@ async fn showing_a_removed_root_needs_the_restore_flag() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     // A pane looking at the folder again does not undo the removal.
-    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+    let (status, _) = fx
+        .call("POST", "/api/repos", Some(json!({"folder": shop})))
         .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a plain show is refused");
     let registry = fx.service.registry();
+    // Before any sync: nothing registered, so no coordinator started.
+    assert!(registry.list().is_empty(), "a plain show registers nothing");
     registry.sync(&[shop.clone().into()]);
     assert!(
         registry.list().is_empty(),

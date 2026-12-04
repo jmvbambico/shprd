@@ -502,9 +502,21 @@ impl Registry {
     ///
     /// As [`Registry::register_folder`].
     pub fn show(&self, folder: &Path, restore: bool) -> Result<RepoInfo, String> {
+        // A pane looking at a removed folder again does not undo the removal,
+        // and does not register it or start its coordinator: only an explicit
+        // add (New space, `restore`) brings it back.
+        let removed = self.removed_roots();
+        if let Some(root) = removed.iter().find(|root| folder.starts_with(root)) {
+            if restore {
+                self.forget_removal(root);
+            } else {
+                return Err(format!(
+                    "{} was removed: add it with New space to serve it again",
+                    root.display()
+                ));
+            }
+        }
         let found = self.register_folder(folder, false)?;
-        // A pane looking at a removed folder again does not undo the removal:
-        // only an explicit add (New space, `restore`) brings it back.
         if restore {
             self.forget_removal(Path::new(&found.root));
         }
