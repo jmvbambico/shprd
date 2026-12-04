@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import type { PromptDto } from "../gen";
 import { promptLine, promptName, promptRows } from "./model";
 import { SAVED_MS, type SettingsState } from "./useSettings";
@@ -120,6 +120,7 @@ function PromptEditor({
   const [failed, setFailed] = useState(false);
   const [resetting, setResetting] = useState(false);
   const resettingRef = useRef(false);
+  const heldForLogin = useRef(false);
   const alive = useRef(true);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -175,6 +176,8 @@ function PromptEditor({
       } catch (error) {
         // A refusal keeps the words in the box, unsaved, with the service's reason.
         stateRef.current.refuse(`prompts.${prompt.id}`, error);
+        // A stale password: the words go once after the login (or are dropped if it is dismissed).
+        heldForLogin.current = error instanceof ApiError && error.code === "reauth";
         if (alive.current) {
           setFailed(true);
         }
@@ -189,6 +192,22 @@ function PromptEditor({
     flight.current = run();
     return flight.current;
   }, [client, prompt.id]);
+
+  useEffect(() => {
+    const offIn = client.onLoggedIn(() => {
+      if (heldForLogin.current) {
+        heldForLogin.current = false;
+        void save();
+      }
+    });
+    const offOut = client.onReauthDismissed(() => {
+      heldForLogin.current = false;
+    });
+    return () => {
+      offIn();
+      offOut();
+    };
+  }, [client, save]);
 
   // Leaving the page (or closing the dialog) stores the last words.
   useEffect(

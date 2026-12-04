@@ -26,7 +26,7 @@ export function TasksPage({ state, scope }: { state: SettingsState; scope: Scope
           scope={scope}
           busy={busy}
           saving={state.writing === row.key}
-          write={(value) => void state.write(row.key, value, forRepo(scope))}
+          write={(value) => state.write(row.key, value, forRepo(scope))}
         />
       ))}
     </div>
@@ -44,7 +44,7 @@ function WorkflowRowView({
   scope: ScopeId;
   busy: boolean;
   saving: boolean;
-  write: (value: string | number | boolean | null) => void;
+  write: (value: string | number | boolean | null) => Promise<boolean> | void;
 }) {
   let control: React.ReactNode = null;
   let below: React.ReactNode = null;
@@ -142,7 +142,7 @@ export function TextBox({
   value: string;
   rows: number;
   debounce: boolean;
-  onCommit: (text: string) => void;
+  onCommit: (text: string) => Promise<boolean> | void;
 }) {
   const [draft, setDraft] = useState(value);
   const focused = useRef(false);
@@ -173,8 +173,18 @@ export function TextBox({
       timer.current = null;
     }
     if (text !== saved.current) {
-      saved.current = text;
-      latest.current(text);
+      // Stored only once the write answered: a refused one leaves the box
+      // unsaved, so leaving it or pressing Enter sends the words again.
+      const before = saved.current;
+      saved.current = text; // while it is in flight, so a blur and Enter do not send twice
+      const sent = latest.current(text);
+      if (sent !== undefined) {
+        void sent.then((stored) => {
+          if (!stored && saved.current === text) {
+            saved.current = before;
+          }
+        });
+      }
     }
   }
 
