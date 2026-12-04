@@ -84,16 +84,16 @@ const served = { run: null, tasks: [], spaces: [{ id: "sp-jmanager", name: "jman
 
 test("the served space is Herdr's real one, and only it is left out of the plain rows", () => {
   const tree = spaceTree(served, REAL, NOW);
-  assert.deepEqual(tree.map((space) => space.name), ["jmanager", "shprd", "shprd · jmanager"], "the window's own order, served row in its place");
-  const [mine, other, own] = tree;
+  assert.deepEqual(tree.map((space) => space.name), ["shprd", "shprd · jmanager"], "one folder is one row (SHP-222): the person's own space in the served folder is not a second row");
+  const [other, own] = tree;
   assert.deepEqual([own.plain, own.herdr, own.branch, own.id], [false, "w3", "main", "sp-jmanager"]);
-  assert.deepEqual([mine.plain, mine.herdr, other.plain, other.herdr], [true, "w1", true, "w2"], "the person's own space in the same folder still shows");
+  assert.deepEqual([other.plain, other.herdr], [true, "w2"]);
 });
 
 test("plainSpaces hides exactly the served space's id", () => {
-  assert.deepEqual(plainSpaces(served.spaces, REAL).map((space) => space.herdr), ["w1", "w2"]);
+  assert.deepEqual(plainSpaces(served.spaces, REAL).map((space) => space.herdr), ["w2"]);
   const noId = [{ id: "sp-jmanager", name: "jmanager", folder: JMANAGER, branch: "" }];
-  assert.deepEqual(plainSpaces(noId, REAL).map((space) => space.herdr), ["w1", "w2"], "without an id the `shprd · repo` name stands in");
+  assert.deepEqual(plainSpaces(noId, REAL).map((space) => space.herdr), ["w2"], "without an id the `shprd · repo` name stands in");
 });
 
 test("the Tasks list's scope keeps one space's tasks, and all when none is picked", () => {
@@ -314,4 +314,19 @@ test("a stale repository's rows stay and say so", () => {
   assert.equal(merged.stale, 2);
   const rows = agentRows(merged, { now: NOW });
   assert.deepEqual(rows.map((row) => [row.id, row.stale]).sort(), [["a1", true], ["b1", false]]);
+});
+
+test("SHP-222: a folder in the service's list and twice in Herdr's is one row", () => {
+  // The shape seen twice: the served row (`shprd · repo`) and a second Herdr space for the same
+  // folder (made when the folder was added again), listed as a plain row with the same name and folder.
+  const F = "/private/tmp/claude-501/SHP-112/live/repo";
+  const svc = { run: null, tasks: [], spaces: [{ id: "sp-repo", name: "repo", folder: F, branch: "main", herdr_id: "h1", herdr_name: "shprd · repo" }] };
+  const herdr = [
+    { id: "h1", name: "shprd · repo", folder: F },
+    { id: "h2", name: "shprd · repo", folder: F + "/" },
+  ];
+  assert.deepEqual(spaceTree(svc, herdr, NOW).map((row) => row.herdr), ["h1"]);
+  // Two plain spaces in one folder (no service): one row, the window's active one.
+  const plain = [{ id: "a", name: "shop", folder: "/p/shop" }, { id: "b", name: "shop", folder: "/p/shop", active: true }];
+  assert.deepEqual(plainSpaces([], plain).map((row) => row.herdr), ["b"]);
 });

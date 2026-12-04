@@ -345,8 +345,24 @@ export function subtitle(space) {
 export function plainSpaces(served, herdrSpaces = []) {
   const ids = new Set(served.map((space) => space.herdr_id).filter(Boolean));
   const names = new Set(served.filter((space) => !space.herdr_id).map((space) => `shprd · ${space.name}`));
-  return (herdrSpaces ?? [])
-    .filter((space) => space?.id && !ids.has(space.id) && !names.has(space.name))
+  // One folder is one space (SHP-222): a Herdr space in a served row's folder, or a second
+  // one in a folder another plain row already has, is the same space listed twice (a folder
+  // added again, or its `shprd · <repo>` coordinator space made twice), not another row.
+  const folders = new Set(served.map((space) => trimFolder(space.folder)).filter(Boolean));
+  const open = (herdrSpaces ?? []).filter((space) => space?.id && !ids.has(space.id) && !names.has(space.name));
+  const chosen = new Map();
+  for (const space of open) {
+    const folder = trimFolder(space.folder);
+    if (folder === "" || folders.has(folder)) continue;
+    const kept = chosen.get(folder);
+    if (!kept || (space.active && !kept.active)) chosen.set(folder, space);
+  }
+  const keep = (space) => {
+    const folder = trimFolder(space.folder);
+    return folder === "" || (!folders.has(folder) && chosen.get(folder) === space);
+  };
+  return open
+    .filter(keep)
     .map((space) => ({
       id: `herdr:${space.id}`,
       herdr: space.id,
