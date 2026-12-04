@@ -1041,8 +1041,10 @@ pub(crate) fn load_config(ctx: &Ctx, home: Option<&Path>) -> Result<Config, CliE
     let home = resolve_home(home)?;
     let global = home.join(".config").join("shprd").join("config.toml");
     let repo = ctx.root.join(".shprd").join("config.toml");
-    config::load(Some(&global), Some(&repo))
-        .map_err(|err| CliError::other(anyhow!(err).context("loading the config")))
+    let base = config::load(Some(&global), Some(&repo))
+        .map_err(|err| CliError::other(anyhow!(err).context("loading the config")))?;
+    // The mode comes from the settings, as the pass and the Settings page read it.
+    Ok(shprd_server::tick::pass_config(&home, &ctx.root, &base).0)
 }
 
 /// The name of the repository directory, which keeps repos apart on disk.

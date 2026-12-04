@@ -224,9 +224,18 @@ fn the_m10_flow_runs_on_herdr_and_shows_in_the_tui_panels() {
     std::fs::create_dir_all(rig.repo.join(".shprd")).unwrap();
     std::fs::write(
         rig.repo.join(".shprd/config.toml"),
-        "[gates]\nworker = [\"true\"]\n\n[land]\nmerge = \"auto\"\nprotected = []\n",
+        "[gates]\nworker = [\"true\"]\n\n[land]\nprotected = []\n",
     )
     .unwrap();
+    {
+        let dir = rig.home.join(".config").join("shprd");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.toml"),
+            "version = 1\n\n[tasks]\nmerge = \"auto\"\n",
+        )
+        .unwrap();
+    }
     git(&rig.repo, &["add", "--", "a.txt"]);
     git(&rig.repo, &["commit", "-q", "-m", "seed"]);
     git(&rig.repo, &["branch", "integration/m12"]);
