@@ -419,9 +419,10 @@ pub(crate) fn running_coordinator(
 /// one.
 ///
 /// `who` is the running coordinator. Its program names the record to read, and
-/// the start of its terminal is a floor: a cut older than that ended an earlier
-/// session, and a newer record in the same folder (another Claude session the
-/// person opened there) is not read as the coordinator's. With no coordinator
+/// the start of its terminal ties the record to its own session: the earliest
+/// one that began after the terminal did. A cut that ended an earlier session,
+/// and a later record in the same folder (another Claude session the person
+/// opened there), are not read as the coordinator's. With no coordinator
 /// found there is no record to read: nothing is nudged or held for one.
 pub(crate) fn coordinator_cut_in(
     roots: &Roots,
@@ -448,7 +449,7 @@ pub(crate) fn coordinator_cut_in(
     } else {
         who.program.clone()
     };
-    let cut = records::locate::cut_since(&program, roots, repo, who.started_ms)?;
+    let cut = records::locate::cut_of_session(&program, roots, repo, who.started_ms)?;
     Some((program, cut))
 }
 
@@ -703,6 +704,46 @@ mod tests {
         );
         // No coordinator found: no record is read at all.
         assert!(coordinator_cut_in(&roots, &cwd, None).is_none());
+    }
+
+    /// MA10: a later, unrelated session in the same folder is not read as the
+    /// coordinator's, even though its record is the newest and carries a cut.
+    #[test]
+    fn a_later_session_in_the_folder_is_not_the_coordinators() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(repo.path()).unwrap();
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::ClaudeJsonl,
+            &cwd,
+        );
+        let dir = home.path().join(".claude").join("projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hello = |at: &str| {
+            format!(
+                r#"{{"timestamp":"{at}","type":"user","uuid":"h","message":{{"content":"hi"}}}}"#
+            )
+        };
+        let cut = |at: &str| {
+            format!(
+                r#"{{"timestamp":"{at}","type":"assistant","uuid":"c","isApiErrorMessage":true,"error":"rate_limit","message":{{"content":[{{"type":"text","text":"You've hit your 5-hour limit \u00b7 resets 1:30am (Asia/Saigon)"}}]}}}}"#
+            )
+        };
+        // The coordinator's session: began 06:00, healthy.
+        std::fs::write(dir.join("mine.jsonl"), hello("2026-12-02T06:00:05Z") + "\n").unwrap();
+        // A later session the person opened at 07:00, written last, cut.
+        std::fs::write(
+            dir.join("later.jsonl"),
+            hello("2026-12-02T07:00:00Z") + "\n" + &cut("2026-12-02T07:05:00Z"),
+        )
+        .unwrap();
+        let roots = Roots::at(home.path());
+        let started_ms = 1_796_191_200_000; // 2026-12-02T06:00:00Z
+        let who = coordinator("claude", Some(started_ms));
+        assert!(coordinator_cut_in(&roots, &cwd, Some(&who)).is_none());
+        // Without a start time the newest record is all there is to go on.
+        let blind = coordinator("claude", None);
+        assert!(coordinator_cut_in(&roots, &cwd, Some(&blind)).is_some());
     }
 
     /// NA16: the coordinator's record is read from the repository's own
