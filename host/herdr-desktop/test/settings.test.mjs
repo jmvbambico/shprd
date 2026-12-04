@@ -317,6 +317,25 @@ test("a reviewer's list rules out the worker's vendor, so the refusal cannot be 
   assert.deepEqual(reviewBlocks(document, ROSTER, "reviewer", 0), {});
 });
 
+test("with cross-vendor review off, a same-vendor reviewer is offered; on, it stays ruled out", () => {
+  const document = fixture("settings.json");
+  document.values.find((entry) => entry.key === "roles.worker.agent").value = "claude";
+  const switchRow = () => document.values.find((entry) => entry.key === "review.cross_vendor");
+  // Turned off in the layer-resolved row (this repository's entry or Everywhere alike).
+  for (const source of ["you", "repo_entry"]) {
+    Object.assign(switchRow(), { value: false, source });
+    assert.deepEqual(reviewBlocks(document, ROSTER, "reviewer", 0), {});
+    assert.deepEqual(reviewBlocks(document, ROSTER, "reviewer", 1), {});
+  }
+  const roster = structuredClone(ROSTER);
+  roster.programs.find((program) => program.id === "pi").models = [{ id: "a", name: "A", vendor: "anthropic" }];
+  assert.deepEqual(reviewModelBlocks(document, roster, "reviewer", 0), {});
+  // The reply of the switch's own write is the document the next pick is judged with.
+  switchRow().value = true;
+  assert.deepEqual(Object.keys(reviewBlocks(document, ROSTER, "reviewer", 0)), ["claude"]);
+  assert.deepEqual(Object.keys(reviewModelBlocks(document, roster, "reviewer", 0)), ["pi/a"]);
+});
+
 test("a reviewer cannot pick a Pi model of the worker's vendor", () => {
   const document = fixture("settings.json");
   document.values.find((entry) => entry.key === "roles.worker.agent").value = "claude";
