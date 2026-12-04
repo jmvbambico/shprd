@@ -318,3 +318,28 @@ describe("ChatView", () => {
     expect(asked[0]?.url).not.toContain("since=");
   });
 });
+
+describe("ChatView: a late delivery failure (QD4)", () => {
+  it("shows the failure in a chat that has messages and puts the sent words back", async () => {
+    let page = chatPage({ messages: [{ role: "assistant", text: "hello there", tools: [], at_ms: 1 }] });
+    const { api } = scripted({
+      "GET /api/chat": () => json(200, page),
+      "GET /api/changes": QUIET,
+      "POST /api/chat": () => json(200, { space: "coordinator", sent: true }),
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("hello there");
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "my words" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(box.value).toBe(""));
+    page = chatPage({
+      messages: [{ role: "assistant", text: "hello there", tools: [], at_ms: 1 }],
+      failure: "The agent never got your message.",
+    });
+    fireEvent.focus(window);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(await screen.findByText(/The agent never got your message/)).toBeTruthy();
+    await waitFor(() => expect(box.value).toBe("my words"));
+  });
+});

@@ -51,7 +51,7 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 
 /** One space's chat. */
 export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator", onReview }: ChatViewProps) {
-  const { loading, chat, failure, refusal, sending, send, needsPassword, sendHeld, dropHeld, retry, loadOlder, loadingOlder } =
+  const { loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry, loadOlder, loadingOlder } =
     useChat(client, space);
   // The words a held line was made from, so the composer empties only if they were not edited since.
   const heldDraft = useRef("");
@@ -161,7 +161,16 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     }
   }
 
-  const said = refusal ?? failure ?? (chat.messages.length === 0 && !loading ? chat.note : null);
+  // A line that failed delivery after it was accepted: say so in any chat and
+  // put the words back when the composer is empty.
+  const delivery = chat.delivery;
+  useEffect(() => {
+    if (delivery !== null && lastSent !== "") {
+      setDraft((now) => (now === "" ? lastSent : now));
+    }
+  }, [delivery, lastSent]);
+
+  const said = refusal ?? failure ?? delivery ?? (chat.messages.length === 0 && !loading ? chat.note : null);
 
   return (
     <section className="chat" aria-label={`Chat with ${space === COORDINATOR ? coordinatorName : space}`}>
@@ -256,7 +265,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       ) : null}
 
       {said !== null ? (
-        <p className="chat-said" role="status" data-kind={refusal !== null || failure !== null ? "problem" : "note"}>
+        <p className="chat-said" role="status" data-kind={refusal !== null || failure !== null || delivery !== null ? "problem" : "note"}>
           {said}
           {failure !== null && refusal === null ? (
             <button type="button" className="quiet chat-retry" onClick={retry}>
