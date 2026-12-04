@@ -1252,15 +1252,17 @@ mod tests {
 
     #[test]
     fn the_repository_file_never_sets_the_merge_mode() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("temp dir: {e}"));
         let global = dir.path().join("global.toml");
         let repo = dir.path().join("repo.toml");
-        std::fs::write(&global, "[land]\nmerge = \"checks\"\n").expect("global");
-        std::fs::write(&repo, "[land]\nmerge = \"auto\"\nprotected = [\"x\"]\n").expect("repo");
-        let config = load(Some(&global), Some(&repo)).expect("load");
+        std::fs::write(&global, "[land]\nmerge = \"checks\"\n")
+            .unwrap_or_else(|e| panic!("global: {e}"));
+        std::fs::write(&repo, "[land]\nmerge = \"auto\"\nprotected = [\"x\"]\n")
+            .unwrap_or_else(|e| panic!("repo: {e}"));
+        let config = load(Some(&global), Some(&repo)).unwrap_or_else(|e| panic!("load: {e}"));
         assert_eq!(config.land.merge, MergePolicy::Checks);
         assert_eq!(config.land.protected, vec!["x".to_string()]);
-        let config = load(None, Some(&repo)).expect("load");
+        let config = load(None, Some(&repo)).unwrap_or_else(|e| panic!("load: {e}"));
         assert_eq!(config.land.merge, MergePolicy::Ask);
     }
 

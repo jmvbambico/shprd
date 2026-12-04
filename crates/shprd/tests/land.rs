@@ -129,12 +129,17 @@ impl Fixture {
         write(&dir.join("config.toml"), &body);
         {
             let dir = self.home.join(".config").join("shprd");
-            std::fs::create_dir_all(&dir).expect("mkdir the settings dir");
-            std::fs::write(
-                dir.join("settings.toml"),
-                format!("version = 1\n\n[tasks]\nmerge = \"{merge}\"\n"),
-            )
-            .expect("write the settings");
+            mkdir(&dir);
+            write(
+                &dir.join("settings.toml"),
+                &format!(
+                    "version = 1
+
+[tasks]
+merge = \"{merge}\"
+"
+                ),
+            );
         }
     }
 
@@ -556,12 +561,17 @@ impl Fixture {
         );
         {
             let dir = self.home.join(".config").join("shprd");
-            std::fs::create_dir_all(&dir).expect("mkdir the settings dir");
-            std::fs::write(
-                dir.join("settings.toml"),
-                format!("version = 1\n\n[tasks]\nmerge = \"{merge}\"\n"),
-            )
-            .expect("write the settings");
+            mkdir(&dir);
+            write(
+                &dir.join("settings.toml"),
+                &format!(
+                    "version = 1
+
+[tasks]
+merge = \"{merge}\"
+"
+                ),
+            );
         }
     }
 
@@ -1472,7 +1482,7 @@ fn a_second_landing_of_a_merged_task_records_nothing() {
 fn a_repository_config_merge_auto_with_no_settings_lands_as_ask() {
     let (fixture, head) = landing_task_fixture("ask");
     // No settings: only the repository file, which now says `auto`.
-    std::fs::remove_file(fixture.home.join(".config/shprd/settings.toml")).expect("no settings");
+    let _ = std::fs::remove_file(fixture.home.join(".config/shprd/settings.toml"));
     write(
         &fixture.root.join(".shprd/config.toml"),
         "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n\n[land]\nmerge = \"auto\"\nprotected = []\n",

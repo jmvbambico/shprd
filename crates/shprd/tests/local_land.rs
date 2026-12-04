@@ -91,7 +91,7 @@ impl Fixture {
     fn write_config(&self, merge: &str) {
         let dir = self.root.join(".shprd");
         std::fs::create_dir_all(&dir).expect("mkdir .shprd");
-        let body = format!("[gates]\nworker = [\"true\"]\n\n[land]\nprotected = []\n");
+        let body = "[gates]\nworker = [\"true\"]\n\n[land]\nprotected = []\n";
         std::fs::write(dir.join("config.toml"), body).expect("write the config");
         self.write_settings(merge);
     }
