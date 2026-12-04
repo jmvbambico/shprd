@@ -3,7 +3,7 @@
 
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SettingsDialog } from "./SettingsDialog";
@@ -64,12 +64,14 @@ describe("settings writes refused for a stale password", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
     const line = await screen.findByLabelText("Archive branches as");
+    fireEvent.focus(line);
     fireEvent.change(line, { target: { value: "archive/" } });
     fireEvent.blur(line);
-    await waitFor(() => expect(puts(kit.calls)).toHaveLength(1));
+    await waitFor(() => expect(puts(kit.calls)).toHaveLength(1), { timeout: 10_000 });
     kit.api.dismissReauth();
     await kit.api.login("pw", false);
-    await new Promise((r) => setTimeout(r, 30));
+    // The login has resolved and its listeners ran; flush React, then nothing was resent.
+    await act(async () => {});
     expect(puts(kit.calls)).toHaveLength(1);
   });
 

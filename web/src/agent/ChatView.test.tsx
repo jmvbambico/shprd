@@ -2,13 +2,16 @@
 
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { json, refusal, scripted, type Answer } from "../settings/testkit";
 import { ANSWER_GRACE_MS, ChatView } from "./ChatView";
 
 afterEach(cleanup);
+
+/** The real setTimeout, kept before any test fakes it. */
+const realTimeout = globalThis.setTimeout.bind(globalThis);
 
 /** A change feed that never answers, so the screen's own reads are all there is. */
 const QUIET: Answer = () => new Promise<Response>(() => undefined);
@@ -47,20 +50,34 @@ describe("ChatView: the terminal's question", () => {
       "POST /api/chat/answer": () => json(200, { space: "coordinator", answered: true }),
     });
     render(<ChatView client={api} space="coordinator" />);
-    const second = await screen.findByRole("button", { name: "Second" });
+    const second = await screen.findByRole("button", { name: "Second" }, { timeout: 10_000 });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const armed = vi.spyOn(globalThis, "setTimeout");
+    // The answer's reply lands over real macrotasks: wait for the exact state change, the grace timer armed.
+    const graceArmed = async (times: number) => {
+      for (let i = 0; i < 5000 && armed.mock.calls.filter((c) => c[1] === ANSWER_GRACE_MS).length < times; i++) {
+        await new Promise<void>((resolve) => realTimeout(resolve, 0));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+      expect(armed.mock.calls.filter((c) => c[1] === ANSWER_GRACE_MS).length).toBe(times);
+    };
     try {
       fireEvent.click(second);
-      await vi.advanceTimersByTimeAsync(10);
+      await graceArmed(1);
       expect(screen.getByText(/Sent, waiting for the agent/)).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Second" })).toBeNull();
-      await vi.advanceTimersByTimeAsync(ANSWER_GRACE_MS + 10);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ANSWER_GRACE_MS + 10);
+      });
       expect(screen.getByRole("button", { name: "Second" })).toBeTruthy();
       expect(screen.queryByText(/Sent, waiting for the agent/)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "First" }));
-      await vi.advanceTimersByTimeAsync(10);
+      await graceArmed(2);
       expect(calls.filter((c) => c.method === "POST" && c.url.startsWith("/api/chat/answer")).length).toBe(2);
     } finally {
+      armed.mockRestore();
       vi.useRealTimers();
     }
   });

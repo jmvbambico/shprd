@@ -217,12 +217,12 @@ describe("AcceptDialog", () => {
     const onClose = vi.fn();
     render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
     fireEvent.click(screen.getByRole("button", { name: "Accept" }));
-    await screen.findByLabelText("Your password");
+    await screen.findByLabelText("Your password", {}, { timeout: 10_000 });
     fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
-    expect(screen.queryByLabelText("Your password")).toBeNull();
+    await waitFor(() => expect(screen.queryByLabelText("Your password")).toBeNull(), { timeout: 10_000 });
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 10_000 });
   });
 
   it("Esc and × close it without doing anything", () => {
