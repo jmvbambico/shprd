@@ -15,6 +15,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { verbs as acceptVerbs } from "../mods/lib/accept.js";
 
 import {
   HEADING,
@@ -406,7 +407,6 @@ test("each run-wide For you row has its own id, so selecting one is not selectin
   assert.deepEqual(rows.map((row) => row.id), ["NEED:a", "NEED:b"]);
 });
 
-import { verbs as acceptVerbs } from "../mods/lib/accept.js";
 test("a task held by a same-vendor review shows its block reason in every merge mode", () => {
   const held = { id: "T6", status: "passed", accept_blocked: "review is not independent", override_releases: true, derived: { status: "ready" } };
   for (const mode of ["ask", "checks", "auto"]) {
