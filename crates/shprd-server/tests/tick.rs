@@ -4484,7 +4484,7 @@ fn a_stalled_gap_restarts_the_idle_clock_and_a_host_error_is_unknown_not_empty()
     let facts = shprd_server::LiveFacts::new(shared, Arc::new(|_state| BTreeSet::new()))
         .with_reading(Arc::new(move |_state| {
             let idle = reading_answer.lock().expect("lock").clone()?;
-            Some((idle.clone(), idle, BTreeMap::new()))
+            Some((idle.clone(), idle, BTreeMap::new(), BTreeMap::new()))
         }));
     let state = fixture.state();
     let first = facts.reading(&state, 1_000).expect("read");
