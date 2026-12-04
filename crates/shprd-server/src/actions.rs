@@ -559,7 +559,7 @@ fn commit_failed(
     if matches!(err, CommitError::Read(_) | CommitError::Log(_)) {
         return with_prefix(
             commit_error(err),
-            "your answer was saved but not yet recorded; it will be recorded shortly: ",
+            "your answer was saved but not yet recorded; if the card is still open after a moment, press your answer again: ",
         );
     }
     if let Ok(path) = queue.answer_path(task, ask) {
@@ -625,19 +625,7 @@ pub(crate) fn answer_ask(
     };
     let queue = shprd_core::ask::AskQueue::for_repo(ctx.repo);
     let now_ms = SystemClock.now_ms();
-    // An answer file the log never recorded, with these very words, is what a
-    // reconcile left open for the person (NS12): this answer takes it over.
-    let reclaimed = queue
-        .answer_of(task, ask)
-        .ok()
-        .flatten()
-        .is_some_and(|file| file.text == answer)
-        && !answer_is_logged(ctx.repo, task, ask, answer);
-    let answered: shprd_core::ask::Ask = if reclaimed {
-        queue.read(task, ask).map_err(ask_error)?
-    } else {
-        queue.answer(task, ask, answer, now_ms).map_err(ask_error)?
-    };
+    let answered = claim_answer(ctx.repo, &queue, task, ask, answer, now_ms)?;
     // The answer and what it confirms are one decision: the card's answer is
     // the person's confirmation, so what it chose (the override `take it as it
     // is` means, a drop, the verb a proposal names) is recorded as theirs in
@@ -731,6 +719,45 @@ pub(crate) fn answer_ask(
     Ok(AskReply {
         ok: true,
         ask: asked,
+    })
+}
+
+/// Claims the ask's answer file for `answer`.
+///
+/// An answer file the log never recorded is what a reconcile left open for the
+/// person (NS12), or one a hook was handed by hand: it is no decision of the
+/// person's. Their own answer takes it over: the very same words reuse it, and
+/// different words replace it, so a leftover never pins a card to one answer
+/// (MS11). A file for an ask the log shows answered is never touched.
+fn claim_answer(
+    repo: &Path,
+    queue: &shprd_core::ask::AskQueue,
+    task: &str,
+    ask: &str,
+    answer: &str,
+    now_ms: u64,
+) -> Result<shprd_core::ask::Ask, ApiReject> {
+    let leftover = queue.answer_of(task, ask).ok().flatten();
+    if let Some(file) = leftover
+        && ask_open_in_log(repo, task, ask)
+    {
+        if file.text == answer {
+            return queue.read(task, ask).map_err(ask_error);
+        }
+        if let Ok(path) = queue.answer_path(task, ask) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    queue.answer(task, ask, answer, now_ms).map_err(ask_error)
+}
+
+/// Whether the log shows the ask raised and still unanswered.
+fn ask_open_in_log(repo: &Path, task: &str, ask: &str) -> bool {
+    ledger::load(repo).is_ok_and(|(state, _)| {
+        state
+            .asks
+            .get(&(task.to_string(), ask.to_string()))
+            .is_some_and(|record| record.answer.is_none())
     })
 }
 
@@ -1331,6 +1358,70 @@ mod tests {
         let (state, _) = ledger::load(repo).unwrap();
         let record = &state.asks[&("T1".to_string(), "propose-drop-1".to_string())];
         assert!(record.answer.is_none(), "the card stays open");
+    }
+
+    /// MS11: an answer file the log never recorded does not pin the card: the
+    /// person's different answer replaces it, and an answered ask is untouched.
+    #[test]
+    fn a_different_answer_replaces_an_unlogged_answer_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let options = vec!["confirm drop".to_string(), "leave it".to_string()];
+        for kind in [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                ask_kind: AskKind::Question,
+                text: "drop?".to_string(),
+                options: options.clone(),
+                created_at_ms: 1,
+                expires_at_ms: None,
+            },
+        ] {
+            ledger::commit(repo, &Actor::Engine, kind).unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(
+                &shprd_core::ask::Ask::new("A1", "T1", AskKind::Question, "drop?", 1)
+                    .with_options(options),
+            )
+            .unwrap();
+        queue.answer("T1", "A1", "leave it", 2).unwrap();
+        let took = claim_answer(repo, &queue, "T1", "A1", "confirm drop", 3).unwrap();
+        assert_eq!(took.answer.map(|a| a.text).as_deref(), Some("confirm drop"));
+        // The same words reuse the file.
+        let same = claim_answer(repo, &queue, "T1", "A1", "confirm drop", 4).unwrap();
+        assert_eq!(same.answer.map(|a| a.text).as_deref(), Some("confirm drop"));
+        // Once the log holds an answer, a different one is refused and the file stays.
+        ledger::commit(
+            repo,
+            &Actor::Engine,
+            EventKind::AskAnswered {
+                task: "T1".to_string(),
+                ask: "A1".to_string(),
+                answer: "confirm drop".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(claim_answer(repo, &queue, "T1", "A1", "leave it", 5).is_err());
+        let kept = queue.answer_of("T1", "A1").unwrap().unwrap();
+        assert_eq!(kept.text, "confirm drop");
     }
 
     /// MS1: `land anyway` on a stuck-checks card and `start anyway` on a

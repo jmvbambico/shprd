@@ -285,10 +285,9 @@ pub(crate) fn spawn_locked(
     // start lock is let go across the readiness wait (NS30): another start
     // sees this one counted, and a second start of the same task is refused.
     let Some(reservation) = lock.reserve(&req.task)? else {
-        return Err(CliError::Invalid(anyhow!(
-            "{} is already being started by another start",
-            req.task
-        )));
+        return Err(CliError::Invalid(anyhow::Error::new(AlreadyStarting {
+            task: req.task.clone(),
+        })));
     };
     let role = env.settings.resolve(None).role(BRIEF_ROLE);
     // The worker role's choice comes first, then the configured workers: a
@@ -7659,6 +7658,23 @@ project_dirs = []
                 .unwrap_or_else(|err| panic!("{err}"))
                 .is_none()
         );
+        // A start refused for it is typed, so a tick can tell it from a failure.
+        let refused = spawn_locked(
+            &real_mux(),
+            &env,
+            &SpawnRequest {
+                task: "T1".to_string(),
+                agent: None,
+                effort: None,
+            },
+            &lock,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("a second start of T1 is refused"));
+        assert!(
+            matches!(&refused, CliError::Invalid(err) if err.downcast_ref::<AlreadyStarting>().is_some())
+        );
+        assert!(super::super::agent::tick_outcome(refused).is_ok());
         // The start's own count does not include itself.
         assert!(queued_for_slot(&env, &state, "T1").is_none());
         // While it waits, the lock is free for another start...
@@ -9415,6 +9431,22 @@ project_dirs = []
         assert!(report.worktree.join("crates/shprd/new.txt").exists());
     }
 }
+
+/// A start refused because another start of the same task holds its
+/// reservation (NS30). It is no failure of the task: the other start decides.
+#[derive(Debug)]
+pub(crate) struct AlreadyStarting {
+    /// The task that is already being started.
+    pub task: String,
+}
+
+impl std::fmt::Display for AlreadyStarting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is already being started by another start", self.task)
+    }
+}
+
+impl std::error::Error for AlreadyStarting {}
 
 #[cfg(test)]
 mod tests {
