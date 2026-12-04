@@ -1940,9 +1940,11 @@ fn check_ask_answered(
     // The engine's own close of a stuck-checks card (its checks started) is not
     // a pick of one of the card's choices: only the engine may write it, and
     // only on that card. A person's or agent's answer still has to be a choice.
+    // Likewise the engine's close of a card whose prompt (and hook) is gone: a reason, not a choice.
     let engine_close = matches!(actor, Actor::Engine)
-        && ask.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX)
-        && answer == crate::state::CLOSED_CHECKS_STARTED;
+        && ((ask.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX)
+            && answer == crate::state::CLOSED_CHECKS_STARTED)
+            || answer == crate::state::CLOSED_PROMPT_GONE);
     if provenance == Provenance::Required
         && !engine_close
         && !record.options.is_empty()
@@ -6299,6 +6301,27 @@ mod tests {
                 2_000
             ),
             Err(RuleError::UnknownAsk { .. })
+        ));
+    }
+
+    /// MS10: the engine closes a card whose prompt is gone with a reason that is
+    /// not one of the card's choices; nobody else may write it.
+    #[test]
+    fn only_the_engine_closes_a_card_as_prompt_gone() {
+        let mut raised = ask_raised(3, "a", "p1");
+        if let EventKind::AskRaised { options, .. } = &mut raised.kind {
+            *options = vec!["Allow".to_string(), "Deny".to_string()];
+        }
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[]), raised]);
+        let closing = EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: "p1".to_string(),
+            answer: crate::state::CLOSED_PROMPT_GONE.to_string(),
+        };
+        assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
+        assert!(matches!(
+            state.check_as(&Actor::Human, &closing, 2_000),
+            Err(RuleError::AskNotAChoice { .. })
         ));
     }
 

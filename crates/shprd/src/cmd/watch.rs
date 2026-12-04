@@ -131,9 +131,10 @@ fn prompt_is_gone(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
 /// behind by an agent that moved on leaves nobody to read the card's answer,
 /// yet its hook may sit blocked for the rest of the card's life. The prompt is
 /// gone when the hook that raised the card has exited, or when the worker's
-/// pane (after a short draw grace) no longer shows a permission prompt. The
-/// card is answered with its refusing choice and leaves For you. A card with no
-/// owner and no readable pane, or one already answered, is left alone.
+/// pane no longer shows one, for a card with no owner only (after a short draw
+/// grace). The card is closed with the reason "prompt gone", never a choice, and
+/// leaves For you. A card whose owner is alive, one with no owner and no readable
+/// pane, or one already answered, is left alone.
 pub(crate) fn close_stale_asks(
     mux: &dyn Host,
     env: &SpawnEnv<'_>,
@@ -150,34 +151,30 @@ pub(crate) fn close_stale_asks(
         if matches!(queue.answer_of(task, ask), Ok(Some(_))) {
             continue;
         }
-        let hook_gone = queue
-            .owner_of(task, ask)
-            .is_some_and(|pid| !process_alive(pid));
-        let pane_gone = record.kind == shprd_core::ask::AskKind::Permission
-            && now_ms.saturating_sub(record.created_at_ms) >= PROMPT_DRAW_GRACE_MS
-            && state
-                .tasks
-                .get(task)
-                .is_some_and(|task| prompt_is_gone(mux, env, task));
-        if !hook_gone && !pane_gone {
+        // A card with an owner closes only when that process has gone: a live
+        // hook may still read its answer, whatever the pane shows. The pane
+        // speaks only for a permission card nobody owns.
+        let gone = match queue.owner_of(task, ask) {
+            Some(pid) => !process_alive(pid),
+            None => {
+                record.kind == shprd_core::ask::AskKind::Permission
+                    && now_ms.saturating_sub(record.created_at_ms) >= PROMPT_DRAW_GRACE_MS
+                    && state
+                        .tasks
+                        .get(task)
+                        .is_some_and(|task| prompt_is_gone(mux, env, task))
+            }
+        };
+        if !gone {
             continue;
         }
-        // Only a refusal (or a free-text ask) is recorded for the person: a card
-        // with choices and no refusal among them is left to expire, because
-        // picking one of its choices would log a decision nobody made.
-        let answer = if record.options.is_empty() {
-            String::from("no longer waiting")
-        } else if let Some(refusal) = record.options.iter().find(|option| {
-            matches!(
-                option.trim().to_ascii_lowercase().as_str(),
-                "deny" | "reject" | "no"
-            )
-        }) {
-            refusal.clone()
-        } else {
+        // The card closes with its own reason, never a refusal or choice nobody
+        // made; nothing is committed when the queue write fails.
+        let answer = shprd_core::state::CLOSED_PROMPT_GONE.to_string();
+        if let Err(err) = queue.close(task, ask, &answer, now_ms) {
+            eprintln!("warning: could not close the card {ask} of {task}: {err}");
             continue;
-        };
-        let _ = queue.answer(task, ask, &answer, now_ms);
+        }
         match engine.commit(EventKind::AskAnswered {
             task: task.clone(),
             ask: ask.clone(),
@@ -4993,7 +4990,10 @@ project_dirs = []
                 .as_ref()
                 .map(|a| a.text.clone())
         };
-        assert_eq!(answer_of("gone").as_deref(), Some("Deny"));
+        assert_eq!(
+            answer_of("gone").as_deref(),
+            Some(shprd_core::state::CLOSED_PROMPT_GONE)
+        );
         assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
     }
 
@@ -5043,7 +5043,11 @@ project_dirs = []
                 .as_ref()
                 .map(|a| a.text.clone())
         };
-        assert_eq!(answer_of("gone").as_deref(), Some("Deny"), "{lines:?}");
+        assert_eq!(
+            answer_of("gone").as_deref(),
+            Some(shprd_core::state::CLOSED_PROMPT_GONE),
+            "{lines:?}"
+        );
         assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
     }
 
@@ -5081,9 +5085,7 @@ project_dirs = []
             .with_options(vec!["Allow".to_string(), "Deny".to_string()])
             .expires_at(4_102_444_800_000);
         queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
-        queue
-            .set_owner("T1", "live", std::process::id())
-            .unwrap_or_else(|err| panic!("{err}"));
+        // No owner recorded: only then does the pane speak for the card.
         ctx.commit(EventKind::AskRaised {
             task: "T1".to_string(),
             ask: "live".to_string(),
@@ -5115,7 +5117,104 @@ project_dirs = []
         watcher
             .tick(&mux, &env, 1_700_000_005_000)
             .unwrap_or_else(|err| panic!("{err}"));
-        assert_eq!(answered().as_deref(), Some("Deny"));
+        assert_eq!(
+            answered().as_deref(),
+            Some(shprd_core::state::CLOSED_PROMPT_GONE)
+        );
+    }
+
+    /// MS10: a card whose hook pid is alive is never closed, whatever the pane
+    /// shows: the hook may still read its answer.
+    #[test]
+    fn a_card_with_a_live_hook_is_not_closed_whatever_the_pane_shows() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let pane = pane_of_tab(&mux, &scratch, &tab_id(&env));
+        let queue = AskQueue::for_repo(&ctx.root);
+        let ask = Ask::new("owned", "T1", AskKind::Permission, "Run: cargo test", 1_000)
+            .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "owned", std::process::id())
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "owned".to_string(),
+            ask_kind: AskKind::Permission,
+            text: "Run: cargo test".to_string(),
+            options: vec!["Allow".to_string(), "Deny".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: ask.expires_at_ms,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        mux.set_screen(&pane, "ran cargo test\nall green");
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            state.asks[&("T1".to_string(), "owned".to_string())]
+                .answer
+                .is_none()
+        );
+        assert!(matches!(queue.answer_of("T1", "owned"), Ok(None)));
+    }
+
+    /// MA15: a failed queue write commits nothing: a card already answered in
+    /// the queue (by a person) is not also closed in the ledger.
+    #[test]
+    fn a_failed_queue_write_commits_no_closing() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        let queue = AskQueue::for_repo(&ctx.root);
+        let ask = Ask::new("w", "T1", AskKind::Permission, "Run: cargo test", 1_000)
+            .with_options(vec!["Allow".to_string(), "Deny".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        let mut gone = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|err| panic!("{err}"));
+        let dead = gone.id();
+        gone.wait().unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "w", dead)
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "w".to_string(),
+            ask_kind: AskKind::Permission,
+            text: "Run: cargo test".to_string(),
+            options: vec!["Allow".to_string(), "Deny".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: ask.expires_at_ms,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        // Make the queue write fail: an answer file already stands in the way
+        // that the pre-check cannot see (a directory in its place).
+        let path = queue
+            .answer_path("T1", "w")
+            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::create_dir_all(&path).unwrap_or_else(|err| panic!("{err}"));
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, 1_700_000_000_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            state.asks[&("T1".to_string(), "w".to_string())]
+                .answer
+                .is_none(),
+            "nothing is committed when the queue write fails"
+        );
     }
 
     #[test]

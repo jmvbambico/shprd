@@ -204,6 +204,9 @@ pub const CLOSED_RETRIED: &str = "retried";
 /// The reason recorded when a stuck-checks card's pull request, head or attempt
 /// is gone.
 pub const CLOSED_CHECKS_GONE: &str = "its pull request, commit or attempt is gone";
+/// The reason recorded when a permission card's prompt is gone. It is not a
+/// choice of the card and no hook reads it as one.
+pub const CLOSED_PROMPT_GONE: &str = "prompt gone";
 /// The reason recorded when a stuck-checks card's checks started.
 pub const CLOSED_CHECKS_STARTED: &str = "its checks started";
 
