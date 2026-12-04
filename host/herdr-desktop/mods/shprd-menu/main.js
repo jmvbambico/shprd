@@ -288,7 +288,7 @@ export default class Menu extends View {
       // A refused write puts back what the switch had already written; no answer
       // undoes nothing against a service that is not there.
       const sent = await sendWrites(
-        (key, value, forRepo) => this.client.putSetting(key, value, forRepo),
+        (key, value, forRepo, also) => this.client.putSetting(key, value, forRepo, also),
         settings,
         plan.writes,
         forRepo,

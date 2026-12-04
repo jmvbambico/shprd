@@ -49,6 +49,7 @@ import {
   roleSelection,
   planRoleWrites,
   foldRepoSwitch,
+  foldUndo,
 } from "./lib/settings.js";
 import { answeredAsks, errorLine, noticeLine, overlay, probe, read as readOps } from "./lib/optimistic.js";
 import { answerBody, cards as cardsOf, footer, forSpace, questionCard } from "./lib/asks.js";
@@ -932,9 +933,9 @@ export default class Chat extends View {
     } catch (err) {
       this.refusal = reason(err);
       this.refusalNeedsPassword = err?.code === "no-user-key";
-      for (const write of done.reverse()) {
+      for (const write of foldUndo(done)) {
         try {
-          await this.client.putSetting(write.key, write.prior, write.repo);
+          await this.client.putSetting(write.key, write.value, write.repo, write.also ?? null);
         } catch {
           // Leave it: the Settings window shows what is stored.
         }

@@ -412,3 +412,104 @@ test("MD15: a switch sends each write to its own layer and puts each back in its
   assert.ok(sent.error);
   assert.deepEqual(calls.at(-1), ["roles.coordinator.model", "opus", true], "the repo's model goes back to the repo");
 });
+
+// -- SHP-236: the tab menu, the chat button and Settings send ONE write -----------
+
+import { foldRepoSwitch, foldUndo } from "../mods/lib/settings.js";
+
+/** codex with its own model, both in this repository's entry. */
+const ON_CODEX = {
+  values: [
+    { key: "roles.coordinator.agent", value: "codex", source: "repo_entry" },
+    { key: "roles.coordinator.model", value: "gpt-5.1-codex", source: "repo_entry" },
+  ],
+};
+
+/** A client that records every `putSetting` and is the one `attach` keeps. */
+function fakeClient(dir, refuse) {
+  const calls = [];
+  return {
+    calls,
+    serviceDir: dir,
+    folder: null,
+    id: () => "svc",
+    settings: async () => ON_CODEX,
+    roster: async () => ROSTER,
+    putSetting: async (key, value, forRepo = null, also = null) => {
+      calls.push({ key, value, forRepo, also });
+      if (refuse?.(key, value, also)) throw Object.assign(new Error("refused"), { code: "refused" });
+      return {};
+    },
+  };
+}
+
+test("SHP-236 H1: Menu.switchTo sends the program and its values as one write, and undoes as one", async () => {
+  const herdr = await import("herdr");
+  herdr.reset();
+  const dir = "/shp236";
+  try {
+    herdr.putFile(`${dir}/service.json`, JSON.stringify({ port: 1, id: "svc" }));
+    herdr.setProps({ overlay: "ov-menu", tab: "tab", target: { id: "tb1" } });
+    const { default: Menu } = await import("../mods/shprd-menu/main.js");
+    const cx = { sleep: async () => {}, notify: () => {}, focus_handle: () => ({ focus: () => {} }), timer: { after: () => ({ cancel: () => {} }), every: () => ({ cancel: () => {} }) } };
+    // The same switch planned for the other two callers.
+    const planned = foldRepoSwitch(coordinatorSwitch(ON_CODEX, "claude", ROSTER).writes);
+    assert.equal(planned.length, 1, "one folded write");
+    assert.ok(planned[0].also.length >= 1);
+
+    const menu = new Menu();
+    menu.init({}, cx);
+    menu.roster = ROSTER;
+    menu.client = fakeClient(dir);
+    await menu.switchTo("claude");
+    assert.equal(menu.failure ?? null, null);
+    const calls = menu.client.calls;
+    assert.equal(calls.length, 1, "one request");
+    assert.equal(calls[0].key, planned[0].key);
+    assert.deepEqual(calls[0].also.map((w) => w.key), planned[0].also.map((w) => w.key), "the values travel with the program");
+    assert.equal(calls[0].forRepo, true);
+    assert.ok(!calls.some((c) => c.forRepo === false), "Everywhere is never written");
+
+    // A refused fold writes nothing, so nothing is put back (undo as one is proven by foldUndo below and the Settings test).
+    const undone = new Menu();
+    undone.init({}, cx);
+    undone.roster = ROSTER;
+    undone.client = fakeClient(dir, (key, value, also) => value === "claude");
+    await undone.switchTo("claude");
+    assert.equal(undone.client.calls.length, 1, "a refused fold is one request and nothing is put back");
+  } finally {
+    herdr.reset();
+  }
+});
+
+test("SHP-236: putting back a folded switch is ONE write, program first", () => {
+  const back = foldUndo([
+    { key: "roles.coordinator.model", prior: "opus", repo: true },
+    { key: "roles.coordinator.agent", prior: "claude", repo: true },
+    { key: "roles.coordinator.effort", prior: null, repo: true },
+  ]);
+  assert.equal(back.length, 1);
+  assert.equal(back[0].key, "roles.coordinator.agent");
+  assert.equal(back[0].value, "claude");
+  assert.deepEqual(back[0].also.map((w) => [w.key, w.value]), [["roles.coordinator.effort", null], ["roles.coordinator.model", "opus"]]);
+  // Everywhere writes are never folded.
+  assert.equal(foldUndo([{ key: "a.agent", prior: "x", repo: false }, { key: "b.model", prior: null, repo: false }]).length, 2);
+});
+
+test("SHP-236: the chat button sends the same single write", async () => {
+  const { default: Chat } = await import("../mods/shprd-chat/main.js");
+  const herdr = await import("herdr");
+  herdr.reset();
+  const chat = new Chat();
+  chat.init({}, { sleep: async () => {}, notify: () => {}, timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) }, spawn: () => ({ cancel() {} }) });
+  chat.doc = ON_CODEX;
+  chat.roster = ROSTER;
+  chat.refresh = () => {};
+  const planned = foldRepoSwitch(coordinatorSwitch(ON_CODEX, "claude", ROSTER).writes);
+  chat.picked = { value: { agent: "claude", model: null, effort: null, fast: false, perm: null } };
+  chat.client = fakeClient("/nowhere");
+  chat.client.restartCoordinator = async () => {};
+  await chat.applyPick();
+  assert.equal(chat.client.calls.length, 1, "one request");
+  assert.deepEqual(chat.client.calls[0].also.map((w) => w.key), planned[0].also.map((w) => w.key));
+});

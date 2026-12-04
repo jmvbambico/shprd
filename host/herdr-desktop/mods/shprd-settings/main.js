@@ -634,10 +634,9 @@ export default class Settings extends View {
         if (!next.undo) {
           const done = this.batchDone[next.batch] ?? [];
           for (const write of done) {
-            this.queue.unshift({ key: write.key, value: write.prior ?? null, for_repo: write.for_repo, batch: next.batch, undo: true });
-            for (const more of write.also ?? []) {
-              this.queue.unshift({ key: more.key, value: more.prior ?? null, for_repo: write.for_repo, batch: next.batch, undo: true });
-            }
+            // A folded write goes back as one write too (the program with its values as `also`).
+            const back = (write.also ?? []).map((more) => ({ key: more.key, value: more.prior ?? null }));
+            this.queue.unshift({ key: write.key, value: write.prior ?? null, for_repo: write.for_repo, batch: next.batch, undo: true, also: back });
           }
         }
         delete this.batchDone[next.batch];

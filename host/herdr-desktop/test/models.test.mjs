@@ -708,8 +708,8 @@ test("a switch whose later write is refused puts back what it wrote, newest firs
     { key: "roles.coordinator.agent", value: "pi" },
   ];
   const calls = [];
-  const refusing = async (key, value, forRepo) => {
-    calls.push([key, value, forRepo]);
+  const refusing = async (key, value, forRepo, also) => {
+    calls.push([key, value, forRepo, ...(also ? [also.map((w) => [w.key, w.value])] : [])]);
     if (key === "roles.coordinator.agent" && value === "pi") {
       throw Object.assign(new Error("they are both anthropic"), { code: "refused" });
     }
@@ -724,8 +724,8 @@ test("a switch whose later write is refused puts back what it wrote, newest firs
     ["roles.coordinator.agent", "pi", true],
     // Undone newest first, each to what this repo's layer held: the effort was
     // the person's own, so the repo's layer held nothing for it.
-    ["roles.coordinator.effort", null, true],
-    ["roles.coordinator.model", "opus", true],
+    // ... as ONE write: the service judges them together.
+    ["roles.coordinator.effort", null, true, [["roles.coordinator.model", "opus"]]],
   ]);
   assert.equal(switchFailure(sent, "they are both anthropic"), "they are both anthropic");
 });
