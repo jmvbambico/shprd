@@ -436,6 +436,38 @@ export function agentRows(state, { grouped = false, now = Date.now(), icons = {}
 }
 
 /**
+ * The Agents list with the layout's "Helpers" option applied.
+ *
+ * A helper is a task's worker or reviewer (a row with a `task`); the space's
+ * coordinator is the agent they help. With `mode` "folded" a space's helpers
+ * start folded under one "N helpers" row; the person's own fold per space
+ * (`overrides[space]`: true is folded, false is shown) wins over the option and is
+ * kept across restarts. A helper that needs the person always shows. With "show"
+ * and no override of the person's, the rows come back untouched.
+ */
+export function foldHelpers(rows, { mode = "show", overrides = {} } = {}) {
+  const folded = (space) => (typeof overrides[space] === "boolean" ? overrides[space] : mode === "folded");
+  const managed = (space) => mode === "folded" || typeof overrides[space] === "boolean";
+  const counts = new Map();
+  for (const row of rows) if (row.kind === "agent" && row.task) counts.set(row.space, (counts.get(row.space) ?? 0) + 1);
+  const out = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (row.kind !== "agent" || !row.task || !managed(row.space)) {
+      out.push(row);
+      continue;
+    }
+    if (!seen.has(row.space)) {
+      seen.add(row.space);
+      const n = counts.get(row.space);
+      out.push({ kind: "fold", id: `fold-${row.space}`, space: row.space, folded: folded(row.space), count: n, name: `${n} ${n === 1 ? "helper" : "helpers"}` });
+    }
+    if (!folded(row.space) || row.state === "needs_you") out.push(row);
+  }
+  return out;
+}
+
+/**
  * The Graph view's rows: the live tasks grouped by `phase`, each phase's tasks a
  * layered tree (a task hangs under its last dependency inside the same phase),
  * and a right-aligned word per task: `done`, `working`, `needs you`, `ready`, or
