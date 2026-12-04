@@ -1666,6 +1666,24 @@ export function foldRepoSwitch(writes) {
 }
 
 /**
+ * Puts back what a switch wrote, as the service wants it: `done` lists the keys
+ * written (`key`, `prior`, `repo`) oldest first. Newest first, each is returned
+ * as a write of its prior value; the repository-layer ones are folded into ONE
+ * write (the program first, the rest as `also`), because the service judges a
+ * program and its values together and refuses each alone (codex under opus).
+ */
+export function foldUndo(done) {
+  const back = [...done].reverse().map((entry) => ({ key: entry.key, value: entry.prior ?? null, prior: null, repo: entry.repo }));
+  let end = 0;
+  while (end < back.length && back[end].repo === true) end += 1;
+  const head = back.slice(0, end);
+  if (head.length < 2) return back;
+  head.sort((a, b) => Number(b.key.endsWith(".agent")) - Number(a.key.endsWith(".agent")));
+  const [first, ...rest] = head;
+  return [{ ...first, also: rest.map(({ key, value }) => ({ key, value })) }, ...back.slice(end)];
+}
+
+/**
  * Sends one choice's writes in order through `put(key, value, forRepo)`, and puts
  * back what was already written when a later write is refused, newest first, so
  * a role is never left half switched (a program changed under its old model).
@@ -1684,22 +1702,23 @@ export async function sendWrites(put, document, writes, forRepo) {
     const where = write.repo ?? forRepo;
     try {
       await put(write.key, write.value, where, write.also ?? null);
-      sent.push(write, ...(write.also ?? []).map((more) => ({ ...more, repo: where })));
+      sent.push({ key: write.key, repo: where }, ...(write.also ?? []).map((more) => ({ key: more.key, repo: where })));
     } catch (error) {
       if (error?.code === "no-answer") return { error, noAnswer: true, stuck: [] };
       const stuck = [];
       let dead = false;
-      for (const done of sent.reverse()) {
+      const back = sent.map((done) => ({ key: done.key, prior: priorInScope(document, done.key, done.repo ?? forRepo), repo: done.repo ?? forRepo }));
+      for (const undo of foldUndo(back)) {
+        const keys = [undo.key, ...(undo.also ?? []).map((more) => more.key)];
         if (dead) {
-          stuck.push(done.key);
+          stuck.push(...keys);
           continue;
         }
         try {
-          const at = done.repo ?? forRepo;
-          await put(done.key, priorInScope(document, done.key, at), at);
-        } catch (undo) {
-          stuck.push(done.key);
-          dead = undo?.code === "no-answer";
+          await put(undo.key, undo.value, undo.repo, undo.also ?? null);
+        } catch (failed) {
+          stuck.push(...keys);
+          dead = failed?.code === "no-answer";
         }
       }
       return { error, noAnswer: false, stuck };
