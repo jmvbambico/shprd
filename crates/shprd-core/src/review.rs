@@ -833,9 +833,9 @@ mod tests {
 
     use super::{
         CUT_OFF_PHRASE, ENDED_PHRASE, FINDINGS_SETTLE, REVIEW_AGAIN_CHOICE, RemarkAnswer,
-        RemarkRef, STUCK_DROP_CHOICE, ended_body, ended_options, extract_verdict_json,
-        findings_path, packet_dir, parse_remark_ask, parse_report, read_findings, remark_ask,
-        remark_title, report_schema, settled_mtime, verdict_cut_off,
+        RemarkRef, STUCK_DROP_CHOICE, ended_body, ended_options, extract_settled_verdict_json,
+        extract_verdict_json, findings_path, packet_dir, parse_remark_ask, parse_report,
+        read_findings, remark_ask, remark_title, report_schema, settled_mtime, verdict_cut_off,
     };
 
     #[test]
