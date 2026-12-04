@@ -1042,6 +1042,42 @@ fn an_upgrade_puts_back_a_layout_herdr_pruned_from_the_build_before() {
 }
 
 #[test]
+fn an_install_upgrades_a_desktop_from_before_herdr_0_1_20_s_look() {
+    // SHP-217: the layout became one rounded sheet with Look options. A desktop
+    // from the layout before it (also one Herdr pruned a terminal block out of)
+    // gets the new layout by running the install again.
+    let fixture = Fixture::new();
+    install_tree(&fixture, &tree_with_layout("shprd-m13-link.json"));
+    let said = ok(&fixture.run(&[]));
+    assert!(said.contains("layouts/shprd.json"), "{said}");
+    assert_upgraded(&fixture);
+    let layout: Value = serde_json::from_slice(
+        &fs::read(fixture.app_path("layouts/shprd.json")).expect("the layout"),
+    )
+    .expect("JSON");
+    assert_eq!(layout["cloned_from"]["version"], "0.1.20");
+    let mut options: Vec<&str> = layout["options"]
+        .as_object()
+        .expect("the layout declares Look options")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    options.sort_unstable();
+    assert_eq!(
+        options,
+        vec!["helpers", "pane_gaps", "sidebar_button", "space_marks"]
+    );
+
+    let fixture = Fixture::new();
+    install_tree(&fixture, &tree_with_layout("shprd-m13-link.json"));
+    let installed = fixture.app_path("layouts/shprd.json");
+    let older = fs::read(&installed).expect("the older layout");
+    fs::write(&installed, prune_terminal_blocks(&older)).expect("the pruned layout");
+    ok(&fixture.run(&[]));
+    assert_upgraded(&fixture);
+}
+
+#[test]
 fn an_upgrade_takes_back_a_mod_this_build_no_longer_ships() {
     // M11 U4 removed the Asks panel's and the sidebar coordinator's mods, and
     // SHPR-29 the graph mod (the Graph is a view of the Tasks panel). A desktop

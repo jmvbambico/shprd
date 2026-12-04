@@ -41,10 +41,10 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { closeOverlay, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
+import { closeOverlay, layoutOptions, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
 import { heldLine, adoptCache, attach, ensureClient, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
-import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, toggleOpen } from "./lib/spaces.js";
+import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, spaceMark, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openSettings, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
@@ -464,6 +464,8 @@ export default class Spaces extends View {
   spaceRow(t, colors, space) {
     const open = this.isOpen(space);
     const picked = this.selected === space.id;
+    // The layout's Space marks option, read live.
+    const mark = spaceMark(space.name, layoutOptions()?.space_marks ?? "dots");
     return h_flex()
       .id(`space-${space.id}`)
       .h(44)
@@ -484,6 +486,25 @@ export default class Spaces extends View {
           this.menu({ id: space.id, title: space.name, served: true, herdr: space.herdr, folder: space.folder, space: null });
         }
       })
+      .when(Boolean(mark), (el) =>
+        el.child(
+          mark.kind === "dot"
+            ? div().w(8).h(8).flex_none().rounded(4).bg(mark.color)
+            : div()
+                .w(18)
+                .h(18)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .bg(mark.color)
+                .text_size(TEXT.id)
+                .font_semibold()
+                .text_color("#111111")
+                .child(mark.text),
+        ),
+      )
       .child(
         v_flex()
           .flex_1()

@@ -63,6 +63,7 @@ export function reset() {
   SHARED.clear();
   PROPS = {};
   LAYOUT = null;
+  LAYOUT_OPTIONS = {};
   OVERLAYS.length = 0;
   CLOSED.length = 0;
 }
@@ -163,6 +164,18 @@ export function setLayout(next) {
 
 export function layout() {
   return LAYOUT;
+}
+
+/** The layout's Look options, as `layoutOptions()` answers; a test sets it. */
+export let LAYOUT_OPTIONS = {};
+
+/** Sets what `layoutOptions()` answers. */
+export function setLayoutOptions(next) {
+  LAYOUT_OPTIONS = next;
+}
+
+export function layoutOptions() {
+  return LAYOUT_OPTIONS;
 }
 
 /** Every overlay a mod opened, in order: what `openOverlay` was given. */

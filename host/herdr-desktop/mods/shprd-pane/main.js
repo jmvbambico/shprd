@@ -34,7 +34,7 @@ import { exec, hc, home, openOverlay, panes, props, run, shared, spaces, termina
 import { CHAT_MOD, PARK_LABEL, TERMINAL_KEY, agentLabel, chatLabel, endAgent, paneChat } from "./lib/chat.js";
 import { menuHeight, MENU, paneMenu } from "./lib/menu.js";
 import { button, iconFile, openNeeds, segmented } from "./lib/panel.js";
-import { RADIUS, TEXT } from "./lib/tokens.js";
+import { RADIUS, TEXT, surfaceInk } from "./lib/tokens.js";
 
 /**
  * Runs an app command and answers what it returned (`herdr-app do`): `run` gives
@@ -214,9 +214,13 @@ export default class Pane extends View {
   }
 
   render(cx) {
-    const t = theme();
     const wired = props();
     const self = panes().find((p) => p.pane === wired?.pane);
+    // One surface: the header takes the program's own color (Herdr gives it under
+    // an opted-in header) and reads in ink that stays legible on it; with none, the
+    // sheet's background.
+    const surface = self?.program_background ?? null;
+    const t = surface ? surfaceInk(theme(), surface) : theme();
     const view = paneChat({ pane: self, terminals: terminals(), spaces: spaces() });
     // A chat pane wears its agent's header: the same name, folder and state.
     const agent = view.chatMode ? terminals().find((term) => term?.address === view.agent) : null;
@@ -242,9 +246,7 @@ export default class Pane extends View {
       .px(10)
       .gap(8)
       .items_center()
-      .bg(t.background)
-      .border_b(1)
-      .border_color(t.border)
+      .when(!surface, (el) => el.bg(t.background))
       .text_size(TEXT.label)
       .text_color(t.muted)
       .on_hover((hovered, own) => {
@@ -264,7 +266,14 @@ export default class Pane extends View {
       })
       .child(div().flex_none().max_w(260).min_w(0).truncate().font_medium().text_color(t.foreground).child(name))
       // The folder gives way first; the gap after it pushes the rest right.
-      .child(div().flex_shrink_1().min_w(0).truncate().text_color(t.dim).child(this.short(pane?.cwd)))
+      .child(
+        div()
+          .flex_shrink_1()
+          .min_w(0)
+          .truncate()
+          .text_color(t.dim)
+          .child(pane?.branch || self?.branch ? `${this.short(pane?.cwd)} · ⎇ ${pane?.branch || self?.branch}` : this.short(pane?.cwd)),
+      )
       .child(div().flex_1())
       // The state in words, at the right with the controls: "Working…" and its
       // spinner, "Needs you" as a pill, nothing at rest.

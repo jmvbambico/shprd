@@ -65,7 +65,7 @@ import {
 } from "./lib/menu.js";
 import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpace, sweepTaskTabs } from "./lib/panel.js";
 import { panelButtons, pillRelease, rememberPanel, seenWith, shownPanel, strayTab, tabRows, coordinatorProgram } from "./lib/tabstrip.js";
-import { RADIUS, TEXT, tone } from "./lib/tokens.js";
+import { RADIUS, TEXT, surfaceInk, tone } from "./lib/tokens.js";
 
 /** How often the bar keeps a shprd space on its coordinator's tab, ms (Herdr's own data, no request). */
 const KEEP_MS = 1000;
@@ -491,7 +491,12 @@ export default class Tabs extends View {
     // Herdr's agent state or the shown tab moved: look now, from a task, never from `render` (D19).
     const moved = agentsMoved(this, agents());
     if (moved || (rows.find((row) => row.active)?.id ?? null) !== this.sweptActive) this.cx?.spawn?.(async () => this.look());
-    const pills = rows.map((row) => this.pill(t, colors, row));
+    // The shown tab joins the sheet: it takes the program's color under it when the
+    // tab holds one program (or a zoomed one), else the sheet's background.
+    const shown = rows.find((row) => row.active);
+    const onSheet = shown ? panes().filter((p) => p.tab === shown.id) : [];
+    const surface = (onSheet.find((p) => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
+    const pills = rows.map((row) => this.pill(t, colors, row, surface));
     // The buttons are data until they are drawn: the same list is what says which
     // stacks the panel has, and each becomes one element below.
     const buttons = panelButtons(this.state, shownPanel(layout()));
@@ -508,8 +513,6 @@ export default class Tabs extends View {
       .gap(3)
       .items_center()
       .bg(t.chrome)
-      .border_b(1)
-      .border_color(t.border)
       .text_size(TEXT.label)
       .on_size_change((size, cx) => {
         this.width = size?.width ?? 0;
@@ -646,24 +649,25 @@ export default class Tabs extends View {
    * drawn, because Shepherdr's pill has neither and the badge and the spinner say
    * what matters.
    */
-  pill(t, colors, row) {
+  pill(base, colors, row, surface = null) {
+    // The shown tab is the sheet's top edge: its program's surface, its ink.
+    const t = row.active && surface ? surfaceInk(base, surface) : base;
     const fill = row.tone === "dim" ? t.dim : (colors[row.color ?? row.tone] ?? t.dim);
-    const line = row.active ? t.raised : t.chrome;
+    const sheet = row.active ? surface ?? t.background : t.chrome;
+    const line = sheet;
     return h_flex()
       .id(`tab-${row.id}`)
-      .h(24)
+      .h(row.active ? 36 : 24)
+      .when(row.active, (el) => el.self_end().px(14).rounded_t(10))
+      .when(!row.active, (el) => el.px(8).rounded(RADIUS.control))
       .flex_none()
-      .px(8)
       .gap(6)
       .items_center()
-      .rounded(RADIUS.control)
-      .border_1()
-      .border_color(row.active ? t.border : t.chrome)
-      .bg(row.active ? t.raised : t.chrome)
+      .bg(sheet)
       .text_size(TEXT.body)
       .text_color(row.active ? t.foreground : t.muted)
       .cursor_pointer()
-      .hover((style) => style.bg(t.hover))
+      .when(!row.active, (el) => el.hover((style) => style.bg(t.hover)))
       .on_mouse_down("left", (event, cx) => {
         cx?.stop_propagation?.();
         this.pressed = row;
