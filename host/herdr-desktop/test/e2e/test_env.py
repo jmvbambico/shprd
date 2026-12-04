@@ -20,10 +20,15 @@ class EnvIsolation(unittest.TestCase):
         rc = open(f"{e['ZDOTDIR']}/.zshrc").read()
         self.assertIn("/x/bin", rc)
         self.assertNotIn(sc.HOME + "/.zshrc", rc)
-        self.assertEqual(sc.isolation_problems(e, self.base), [])
+        self.assertEqual(sc.isolation_problems(e, self.base, True), [])
+
+    def test_private_home_has_the_same_rc_and_no_real_rc(self):
+        e = sc.Env(self.base).env("/x/bin")
+        self.assertTrue(os.path.isfile(f"{e['HOME']}/.zshrc"))
+        self.assertNotEqual(e["HOME"], sc.HOME)
 
     def test_private_home_is_under_the_root(self):
-        e = sc.Env(self.base, private_home=True).env("/x/bin")
+        e = sc.Env(self.base).env("/x/bin")
         self.assertTrue(e["HOME"].startswith(self.base + "/"))
         self.assertEqual(sc.isolation_problems(e, self.base, True), [])
 
