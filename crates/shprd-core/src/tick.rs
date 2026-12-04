@@ -532,7 +532,13 @@ fn step_for(
     // The worker hands in; the engine reviews (decisions.md, 2026-11-14). A
     // hand-in that passed its own checks and has no request yet gets one, and
     // that recorded request is what stops the next pass asking again.
+    // A review start opens a reviewer tab on the host: with the host unknown it
+    // is held (not planned, and not passed as if review were off), and the
+    // first pass the host answers plans it.
     if input.review && awaiting_review(task) {
+        if facts.live_unknown {
+            return None;
+        }
         return Some(Step::Review {
             task: task.id.clone(),
         });
@@ -3142,6 +3148,36 @@ mod tests {
         assert!(
             matches!(steps.as_slice(), [Step::Start { .. }]),
             "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_asked_holds_the_review_start_until_it_answers() {
+        // MA4: a handed-in task is not given a review start while the host
+        // cannot be asked (and review on is not read as review off); the first
+        // pass the host answers plans it.
+        let state = folded(&[
+            started(1),
+            added(2, "A", &[]),
+            spawned(3, "A", 1),
+            reported(4, "A", 1),
+        ]);
+        let unknown = Facts {
+            live_unknown: true,
+            ..Facts::default()
+        };
+        let cfg = config(MergePolicy::Auto, 4);
+        let held = plan_with(&state, &unknown, &cfg, true);
+        assert!(
+            !held.iter().any(|s| matches!(s, Step::Review { .. })),
+            "{held:?}"
+        );
+        let answered = plan_with(&state, &Facts::default(), &cfg, true);
+        assert!(
+            answered
+                .iter()
+                .any(|s| matches!(s, Step::Review { task } if task == "A")),
+            "{answered:?}"
         );
     }
 

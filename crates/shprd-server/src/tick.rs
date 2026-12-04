@@ -1052,7 +1052,7 @@ impl Worker {
         }
         // Starts the cap held back (a retry, a start action, an agent spawn)
         // go next, once a slot is free, so a wait is never a refusal.
-        self.start_queued(&config, &planned, &mut report);
+        self.start_queued(&config, &planned, host_known, &mut report);
         // With no land pending, the `_int` worktree must not hold the integration
         // branch: a base sync takes it back and nothing else lets it go.
         if landing {
@@ -1154,7 +1154,29 @@ impl Worker {
     /// (it is working, handed in, landed or gone); one the cap still holds
     /// back stays for the next pass. A task the pass planned a step for is left
     /// to that step.
-    fn start_queued(&self, config: &Config, planned: &BTreeSet<String>, report: &mut TickReport) {
+    ///
+    /// With the host unknown every queued start is held, not tried: a start
+    /// spawns a worker and counts the live ones, and a failed try would drop
+    /// the queued start. Each is recorded as skipped and kept in the queue for
+    /// the first pass the host answers.
+    fn start_queued(
+        &self,
+        config: &Config,
+        planned: &BTreeSet<String>,
+        host_known: bool,
+        report: &mut TickReport,
+    ) {
+        if !host_known {
+            for task in start_queue::waiting(&self.state_dir) {
+                report.steps.push(StepReport::ok(
+                    "start",
+                    &task,
+                    "skipped: the host could not be asked; the start stays queued",
+                    None,
+                ));
+            }
+            return;
+        }
         for task in start_queue::waiting(&self.state_dir) {
             let Ok((state, _)) = ledger::load(&self.repo) else {
                 return;

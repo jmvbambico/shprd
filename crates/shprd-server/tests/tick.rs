@@ -4118,6 +4118,57 @@ fn a_start_the_cap_held_back_waits_queued_and_starts_on_a_later_pass() {
     assert!(shprd_server::start_queue::waiting(&state_dir).is_empty());
 }
 
+#[test]
+fn a_host_that_cannot_be_asked_holds_a_queued_start_and_starts_it_once_it_answers() {
+    // MS7: a queued start is not tried (and dropped) on an unreadable host: it
+    // is recorded as skipped, stays queued, and starts on the first pass the
+    // host answers.
+    let fixture = Fixture::new(vec![
+        started(),
+        added(2, "T2"),
+        spawned_ev(3, "T2"),
+        ev(
+            4,
+            EventKind::TaskStopped {
+                task: String::from("T2"),
+                attempt: 1,
+            },
+        ),
+    ]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let state_dir = shprd_server::state_dir(&shprd_server::state_home(&fixture.home, None));
+    shprd_server::start_queue::enqueue(&state_dir, "T2").expect("the wait is saved");
+    let down = fixture.worker(
+        Arc::new(UnreadableHost),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::clone(&calls)),
+    );
+    let report = down.tick().expect("the pass ran");
+    assert!(
+        calls.lock().expect("calls").is_empty(),
+        "no start on an unknown host"
+    );
+    assert!(
+        report.steps.iter().any(|step| step.action == "start"
+            && step.task == "T2"
+            && step.detail.contains("skipped")),
+        "{:?}",
+        report.steps
+    );
+    assert_eq!(shprd_server::start_queue::waiting(&state_dir), ["T2"]);
+
+    let up = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::clone(&calls)),
+    );
+    let next = up.tick().expect("the next pass ran");
+    assert_eq!(*calls.lock().expect("calls"), ["T2"], "{:?}", next.steps);
+    assert!(shprd_server::start_queue::waiting(&state_dir).is_empty());
+}
+
 /// A task ready to land at a real tip that has a bare remote to push to, with
 /// the fake forge's pull request for it open at `checks`.
 fn checks_fixture(
