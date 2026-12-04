@@ -122,9 +122,20 @@ describe("verbs", () => {
     expect(v.note).toBe("tasks.merge is auto: T1 lands without an approval");
   });
 
+  it("offers Override and the block reason for a same-vendor review, in every merge mode", () => {
+    const held = { ...ready, accept_blocked: "review is not independent", override_releases: true };
+    for (const mode of ["ask", "checks", "auto"]) {
+      const v = verbs(held, mode);
+      expect(v.override).toBe(true);
+      expect(v.note).toBe("Can't accept yet: review is not independent");
+    }
+    expect(verbs({ ...held, accepted_failure: true }, "auto").override).toBe(false);
+    expect(verbs(ready, "auto").override).toBe(false);
+  });
+
   it("offers Send back only for a failed attempt, and nothing for a settled task", () => {
     expect(verbs(task("F", "queued", { status: "failed" }), "ask").sendBack).toBe(true);
-    expect(verbs(task("D", "done"), "ask")).toEqual({ accept: false, sendBack: false, drop: false, note: null, acceptBlocked: null });
+    expect(verbs(task("D", "done"), "ask")).toEqual({ accept: false, override: false, sendBack: false, drop: false, note: null, acceptBlocked: null });
     expect(whereNow(task("D", "done"))).toBe("Landed: its work is in the base branch.");
     expect(whereNow(null)).toBe("This task is no longer on the board.");
   });

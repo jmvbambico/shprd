@@ -40,6 +40,8 @@ export const WORDS = {
   accepting: "Accepting…",
   sendBack: "Send back",
   sendingBack: "Sending back…",
+  override: "Override",
+  overriding: "Overriding…",
   drop: "Drop task",
   dropping: "Dropping…",
   cancel: "Cancel",
@@ -240,6 +242,8 @@ export interface Verbs {
   accept: boolean;
   /** Why landing would refuse the task now; Accept is then shown disabled. */
   acceptBlocked: string | null;
+  /** Override is offered: the only thing refusing the landing is a review the person may release. */
+  override: boolean;
   sendBack: boolean;
   drop: boolean;
   note: string | null;
@@ -253,7 +257,7 @@ export function verbs(task: TaskDto | null, policy: string | null, changes: Task
   const status = task?.status;
   const live = status !== "integrated" && status !== "dropped";
   if (!task || !live) {
-    return { accept: false, acceptBlocked: null, sendBack: false, drop: false, note: null };
+    return { accept: false, acceptBlocked: null, override: false, sendBack: false, drop: false, note: null };
   }
   // Accept is for work that waits on the person: Ready, or passed and asking about it.
   // A task the engine is landing (merging) or still gating is not waiting for it.
@@ -264,13 +268,16 @@ export function verbs(task: TaskDto | null, policy: string | null, changes: Task
   const waits = task.awaits_accept === true || asksFirst(policy) || protectedLine(changes) !== null;
   const accept = reviewed && waits;
   const acceptBlocked = accept ? (task.accept_blocked ?? null) : null;
+  // The block reason is told in every merge mode: a task landing refuses does not land by itself.
+  const blockedReason = reviewed ? (task.accept_blocked ?? null) : null;
   return {
     accept,
     acceptBlocked,
+    override: reviewed && task.override_releases === true && !task.accepted_failure,
     sendBack: status === "failed",
     drop: live,
-    note: acceptBlocked
-      ? `Can't accept yet: ${acceptBlocked}`
+    note: blockedReason
+      ? `Can't accept yet: ${blockedReason}`
       : reviewed && !waits
         ? `tasks.merge is ${policy}: ${task.id} lands without an approval`
         : null,

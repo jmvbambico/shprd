@@ -336,6 +336,9 @@ test("the board offers Reopen, Override and Sync only where they apply", () => {
   const gated = { id: "T2", status: "failed", accept_blocked: "gate lint failed", derived: { status: "needs_you" } };
   assert.ok(extraActions(gated).some((a) => a.id === "override" && a.action === "task.override"));
   assert.ok(!extraActions({ ...gated, accepted_failure: true }).some((a) => a.id === "override"));
+  const held = { id: "T6", status: "passed", accept_blocked: "review is not independent", override_releases: true, derived: { status: "ready" } };
+  assert.ok(extraActions(held).some((a) => a.id === "override"));
+  assert.ok(!extraActions({ ...held, accepted_failure: true }).some((a) => a.id === "override"));
   assert.deepEqual(extraActions({ id: "T3", status: "working", derived: { status: "working" } }), []);
   assert.ok(extraActions({ id: "T4", status: "queued", derived: { reason: "behind main: sync" } }).some((a) => a.action === "run.sync"));
 });
@@ -401,4 +404,12 @@ test("each run-wide For you row has its own id, so selecting one is not selectin
     needs_you: { count: 2, items: [{ kind: "run_wide", key: "a", text: "one" }, { kind: "run_wide", key: "b", text: "two" }] },
   });
   assert.deepEqual(rows.map((row) => row.id), ["NEED:a", "NEED:b"]);
+});
+
+import { verbs as acceptVerbs } from "../mods/lib/accept.js";
+test("a task held by a same-vendor review shows its block reason in every merge mode", () => {
+  const held = { id: "T6", status: "passed", accept_blocked: "review is not independent", override_releases: true, derived: { status: "ready" } };
+  for (const mode of ["ask", "checks", "auto"]) {
+    assert.equal(acceptVerbs(held, mode).note, "Can't accept yet: review is not independent");
+  }
 });

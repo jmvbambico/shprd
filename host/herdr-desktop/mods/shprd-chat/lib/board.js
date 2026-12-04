@@ -718,7 +718,7 @@ export function extraActions(task, state = null) {
   const status = task?.status;
   if (status === "reported" || status === "passed") extra.push({ ...CARD_ACTS.reopen });
   const blocked = String(task?.accept_blocked ?? "");
-  if (!task?.accepted_failure && /gate/i.test(blocked)) extra.push({ ...CARD_ACTS.override });
+  if (!task?.accepted_failure && (task?.override_releases === true || /gate/i.test(blocked))) extra.push({ ...CARD_ACTS.override });
   if (/behind|out of date|sync/i.test(String(task?.derived?.reason ?? ""))) extra.push({ ...CARD_ACTS.sync });
   // Readmit: one per agent of this task's attempts that the run marks dry.
   const dry = drySet(state);
