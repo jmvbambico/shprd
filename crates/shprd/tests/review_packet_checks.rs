@@ -72,10 +72,17 @@ impl Fixture {
     fn write_config(&self, merge: &str) {
         let dir = self.root.join(".shprd");
         std::fs::create_dir_all(&dir).expect("mkdir .shprd");
-        let body = format!(
-            "[gates]\nworker = [\"true\"]\n\n[land]\nmerge = \"{merge}\"\nprotected = []\n"
-        );
+        let body = format!("[gates]\nworker = [\"true\"]\n\n[land]\nprotected = []\n");
         std::fs::write(dir.join("config.toml"), body).expect("write the config");
+        {
+            let dir = self.home.join(".config").join("shprd");
+            std::fs::create_dir_all(&dir).expect("mkdir the settings dir");
+            std::fs::write(
+                dir.join("settings.toml"),
+                format!("version = 1\n\n[tasks]\nmerge = \"{merge}\"\n"),
+            )
+            .expect("write the settings");
+        }
     }
 
     /// Runs git in the repository, asserting success.

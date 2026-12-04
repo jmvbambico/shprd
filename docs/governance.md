@@ -57,11 +57,14 @@ What each style really guarantees, shown on the screen next to the choice:
   through `shprd land`, merge only after you approve). Nothing outside shprd
   enforces it unless `main` requires an approving review from someone other than
   the PR's author.
-- **Fully autonomous:** as above, plus `[land] merge = "allow"`; protected
-  branches still need your approval.
+- **Fully autonomous:** as above, plus the merge mode `auto`; protected
+  branches still need your approval. The mode (`tasks.merge`) is yours: set it
+  in your settings or your own `~/.config/shprd/config.toml`. A repository's
+  `.shprd/config.toml` is ignored for it (with one warning line), because a
+  task's branch can edit that file; `[land] protected` still reads from it.
 
 Switches behind the styles: `roster.orchestrator_auto_approve`,
-`roster.worker_auto_approve` (default on), and `land.merge`. Reviewers never
+`roster.worker_auto_approve` (default on), and the merge mode `tasks.merge`. Reviewers never
 auto-approve in any style. `shprd doctor` prints a `!` line whenever the
 orchestrator runs with auto-approve.
 

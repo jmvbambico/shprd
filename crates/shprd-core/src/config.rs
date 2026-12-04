@@ -636,7 +636,18 @@ pub fn from_layers(layers: &[ConfigLayer]) -> Config {
 pub fn load(global: Option<&Path>, repo: Option<&Path>) -> Result<Config, ConfigError> {
     let mut layers = Vec::new();
     for path in [global, repo].into_iter().flatten() {
-        if let Some(layer) = read_layer(path)? {
+        if let Some(mut layer) = read_layer(path)? {
+            // The merge mode is the person's: a file committed in the
+            // repository (which an agent's branch can edit) never sets it.
+            if Some(path) == repo
+                && let Some(land) = layer.land.as_mut()
+                && land.merge.take().is_some()
+            {
+                eprintln!(
+                    "shprd: ignoring `[land] merge` in {}: the merge mode is set in your settings, not in the repository",
+                    path.display()
+                );
+            }
             layers.push(layer);
         }
     }
@@ -1237,6 +1248,20 @@ mod tests {
                 .mode,
             WorkspaceMode::PerTask
         );
+    }
+
+    #[test]
+    fn the_repository_file_never_sets_the_merge_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let global = dir.path().join("global.toml");
+        let repo = dir.path().join("repo.toml");
+        std::fs::write(&global, "[land]\nmerge = \"checks\"\n").expect("global");
+        std::fs::write(&repo, "[land]\nmerge = \"auto\"\nprotected = [\"x\"]\n").expect("repo");
+        let config = load(Some(&global), Some(&repo)).expect("load");
+        assert_eq!(config.land.merge, MergePolicy::Checks);
+        assert_eq!(config.land.protected, vec!["x".to_string()]);
+        let config = load(None, Some(&repo)).expect("load");
+        assert_eq!(config.land.merge, MergePolicy::Ask);
     }
 
     #[test]

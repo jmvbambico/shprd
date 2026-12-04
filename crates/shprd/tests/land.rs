@@ -125,10 +125,17 @@ impl Fixture {
         let dir = self.root.join(".shprd");
         mkdir(&dir);
         let gate = integration.unwrap_or("true");
-        let body = format!(
-            "[gates]\nworker = [\"true\"]\nintegration = [\"{gate}\"]\n\n[land]\nmerge = \"{merge}\"\n"
-        );
+        let body = format!("[gates]\nworker = [\"true\"]\nintegration = [\"{gate}\"]");
         write(&dir.join("config.toml"), &body);
+        {
+            let dir = self.home.join(".config").join("shprd");
+            std::fs::create_dir_all(&dir).expect("mkdir the settings dir");
+            std::fs::write(
+                dir.join("settings.toml"),
+                format!("version = 1\n\n[tasks]\nmerge = \"{merge}\"\n"),
+            )
+            .expect("write the settings");
+        }
     }
 
     /// The scripted forge's file.
@@ -545,10 +552,17 @@ impl Fixture {
             .join(", ");
         write(
             &dir.join("config.toml"),
-            &format!(
-                "[gates]\nworker = [\"true\"]\n\n[land]\nmerge = \"{merge}\"\nprotected = [{list}]\n"
-            ),
+            &format!("[gates]\nworker = [\"true\"]\n\n[land]\nprotected = [{list}]\n"),
         );
+        {
+            let dir = self.home.join(".config").join("shprd");
+            std::fs::create_dir_all(&dir).expect("mkdir the settings dir");
+            std::fs::write(
+                dir.join("settings.toml"),
+                format!("version = 1\n\n[tasks]\nmerge = \"{merge}\"\n"),
+            )
+            .expect("write the settings");
+        }
     }
 
     /// A real worktree for `task` on `branch`, cut from `main`.
@@ -1452,6 +1466,24 @@ fn a_second_landing_of_a_merged_task_records_nothing() {
         before,
         "a landing that already finished writes no second record"
     );
+}
+
+#[test]
+fn a_repository_config_merge_auto_with_no_settings_lands_as_ask() {
+    let (fixture, head) = landing_task_fixture("ask");
+    // No settings: only the repository file, which now says `auto`.
+    std::fs::remove_file(fixture.home.join(".config/shprd/settings.toml")).expect("no settings");
+    write(
+        &fixture.root.join(".shprd/config.toml"),
+        "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n\n[land]\nmerge = \"auto\"\nprotected = []\n",
+    );
+    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
+    let printed = fixture.ok(&["land", "T1"]);
+    assert!(
+        printed.contains("waiting for your approval"),
+        "the repository file cannot turn on auto: {printed}"
+    );
+    assert!(calls_with(&fixture.forge_calls(), "merge").is_empty());
 }
 
 #[test]
