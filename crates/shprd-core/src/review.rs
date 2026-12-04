@@ -196,6 +196,43 @@ pub fn extract_verdict_json(text: &str) -> Option<String> {
     readable(text).or_else(|| last_raw_json(text, readable))
 }
 
+/// [`extract_verdict_json`], for a reviewer the host says has stopped and whose
+/// record has settled: a last fenced block that reads as NON-EMPTY findings is
+/// the verdict even when words follow it ("Let me know if you want more").
+///
+/// Nothing more is coming, so the trailing words are a sign-off, not more work.
+/// The strict rule still holds for an empty verdict (`[]` followed by "now
+/// checking" is a cut-off pass) and wherever the reviewer may still be working.
+pub fn extract_settled_verdict_json(text: &str) -> Option<String> {
+    if let Some(json) = extract_verdict_json(text) {
+        return Some(json);
+    }
+    let mut last: Option<String> = None;
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        match open.as_mut() {
+            Some(block) if fence => {
+                let block = std::mem::take(block);
+                let candidate = block.trim();
+                if parse_findings(candidate.as_bytes(), Path::new(""))
+                    .is_ok_and(|found| !found.is_empty())
+                {
+                    last = Some(candidate.to_owned());
+                }
+                open = None;
+            }
+            Some(block) => {
+                block.push_str(line);
+                block.push('\n');
+            }
+            None if fence => open = Some(String::new()),
+            None => {}
+        }
+    }
+    last
+}
+
 /// The last top-level JSON value in unfenced text that reads as findings and
 /// ends the text: an object or a non-empty array, tried from each `[` or `{`. A
 /// bare `[]` in prose is not a verdict.
@@ -1032,6 +1069,18 @@ mod tests {
         // The same raw object ending the message is.
         let ends = "My verdict: [{\"severity\":\"major\",\"title\":\"t\",\"detail\":\"d\"}]\n";
         assert!(extract_verdict_json(ends).is_some());
+    }
+
+    /// MA6: an idle, settled reviewer's non-empty verdict followed by a line of prose.
+    #[test]
+    fn a_non_empty_verdict_followed_by_prose_is_a_verdict_once_settled() {
+        let text = "```json\n[{\"severity\":\"major\",\"title\":\"t\",\"detail\":\"d\"}]\n```\nLet me know if you want more.";
+        assert!(extract_verdict_json(text).is_none(), "strict rule stays");
+        let json = extract_settled_verdict_json(text).expect("a settled verdict");
+        assert!(json.contains("\"t\""), "{json}");
+        // An empty verdict followed by words is still no verdict.
+        let interim = "Findings so far:\n```json\n[]\n```\nNow checking the diff.";
+        assert!(extract_settled_verdict_json(interim).is_none());
     }
 
     #[test]
