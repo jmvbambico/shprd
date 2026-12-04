@@ -400,6 +400,16 @@ impl Fold {
     /// remembered by version, because what a document means is its owner's
     /// business.
     pub fn set_document(&mut self, name: &str, value: &Value, version: u64) {
+        if self
+            .state
+            .doc_versions
+            .get(name)
+            .is_some_and(|known| *known > version)
+        {
+            // A reply taken before a newer `doc` event: the event's version and
+            // its pending read stand, and this older value is not applied (MA19).
+            return;
+        }
         self.state.doc_versions.insert(name.to_string(), version);
         self.state.pending.remove(name);
         if name == LAYOUT_DOCUMENT {
@@ -540,6 +550,24 @@ mod tests {
         // Only the `doc` event asks for a document.
         assert_eq!(documents, vec![LAYOUT_DOCUMENT.to_string()]);
         assert_eq!(fold.state().seq, 334);
+    }
+
+    #[test]
+    fn a_reply_older_than_a_doc_event_keeps_the_newer_version_and_pending() {
+        let mut fold = Fold::new();
+        fold.apply(snapshot(10, &["t1"]));
+        fold.apply(Notice::Event(Change {
+            seq: 11,
+            terminal: None,
+            machine: None,
+            kind: ChangeKind::Doc,
+            data: json!({"name": LAYOUT_DOCUMENT, "version": 4}),
+        }));
+        fold.set_document(LAYOUT_DOCUMENT, &json!({"spaces": []}), 3);
+        assert_eq!(fold.state().doc_versions[LAYOUT_DOCUMENT], 4);
+        assert!(fold.state().pending.contains(LAYOUT_DOCUMENT));
+        fold.set_document(LAYOUT_DOCUMENT, &json!({"spaces": []}), 4);
+        assert!(!fold.state().pending.contains(LAYOUT_DOCUMENT));
     }
 
     #[test]

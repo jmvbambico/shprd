@@ -31,6 +31,11 @@ Modes:
               a subscriber that fell behind receives (M7ef §2.4)
     doc       answer normally, then send a `doc` event naming `herdr-app`, which
               carries a version and no value
+    doc-other answer normally, then send a `doc` event naming a document that is
+              not the layout
+    doc-race  answer normally, but the first `doc.get` of `herdr-app` is
+              preceded by a newer `doc` event, so its reply is older than the
+              event (the late-reply case)
     status-later
               answer normally; after a `terminal.get` for t20, report it `blocked`
               through the event stream, so a test sees a change arrive after the
@@ -288,6 +293,10 @@ class Fake:
             self.write_event("event", {
                 "seq": 302, "type": "doc",
                 "data": {"name": "herdr-app", "version": self.doc_version}})
+        if self.mode == "doc-other":
+            self.write_event("event", {
+                "seq": 302, "type": "doc",
+                "data": {"name": "other-doc", "version": 1}})
         if self.mode == "die-mid":
             sys.exit(0)
 
@@ -443,6 +452,16 @@ class Fake:
         if method == "doc.get":
             name = params.get("name")
             if name == "herdr-app":
+                if self.mode == "doc-race" and not getattr(self, "raced", False):
+                    self.raced = True
+                    self.write_event("event", {
+                        "seq": 303, "type": "doc",
+                        "data": {"name": "herdr-app",
+                                 "version": self.doc_version + 1}})
+                    stale = self.doc_version
+                    self.doc_version += 1
+                    return self.write_rpc({"jsonrpc": "2.0", "id": message["id"], "result": {
+                        "value": LAYOUT, "version": stale}})
                 return self.write_rpc({"jsonrpc": "2.0", "id": message["id"], "result": {
                     "value": LAYOUT, "version": self.doc_version}})
             return self.write_rpc({"jsonrpc": "2.0", "id": message["id"], "result": {
