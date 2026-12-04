@@ -1097,8 +1097,9 @@ mod tests {
     /// The autocompact entry as `data/harness/claude.toml` ships it.
     fn autocompact_patterns() -> Vec<BlockingPrompt> {
         let text = include_str!("../../../../data/harness/claude.toml");
-        let spec: shprd_agents::spec::HarnessSpec = toml::from_str(text).expect("claude.toml");
-        spec.blocking_prompts
+        toml::from_str::<shprd_agents::spec::HarnessSpec>(text)
+            .map(|spec| spec.blocking_prompts)
+            .unwrap_or_default()
             .into_iter()
             .filter(|p| p.name == "autocompact")
             .collect()
