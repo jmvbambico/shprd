@@ -221,6 +221,11 @@ answer = "Yes, I trust this folder"
 [[blocking_prompts]]
 name = "autocompact"
 pattern = "Esc to close"
+# Both lines of the dialog, within its last 12 lines: the footer alone is a generic
+# phrase a transcript can quote, and the heading is gone once the dialog closes, so
+# answering stops with it.
+also = ["Autocompact now defaults to"]
+lines = 12
 # Claude Code's start-up "Autocompact now defaults to ..." dialog (Apply / Keep 1M,
 # footer "Enter to confirm · Esc to close"); the real screen is the fixture
 # crates/shprd/tests/fixtures/claude-autocompact.txt. Matched on the footer, not
