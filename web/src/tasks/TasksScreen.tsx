@@ -17,7 +17,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 
 import { ApiError, type ApiClient } from "../api/client";
 import type { NewTaskDto, TaskDto } from "../gen";
-import { counts, filterChips, isLive, listView, look, newTask, progressOf, ref, rowActions, secondLine } from "./board";
+import { counts, filterChips, isLive, listView, look, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
 import { reason, type Board } from "./useBoard";
@@ -271,7 +271,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
               Try again
             </button>
           </div>
-        ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 ? (
+        ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 && !searching ? (
           <div className="note">
             <p>No tasks yet.</p>
             <p className="dim">Add one with + above; the engine starts it when it may.</p>
@@ -321,13 +321,22 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
                       ))}
                       {(group.runWide ?? []).map((need) => (
                         <li key={`run-wide:${need.key}`} className="task-row" data-status="needs_you" data-row="run-wide">
-                          <span className="task-row-main">
-                            <span className="task-row-text">
-                              <button type="button" className="task-row-title" onClick={onCoordinator}>
-                                {need.text}
-                              </button>
+                          <button type="button" className="task-row-main" onClick={onCoordinator}>
+                            <span className="task-row-glyph">
+                              <Glyph shape={STATUS.needs_you.glyph} tone={STATUS.needs_you.tone} label="Needs you" />
                             </span>
-                          </span>
+                            <span className="task-row-text">
+                              <span className="task-row-title">{need.text}</span>
+                              {need.sub ? (
+                                <span className="task-row-line">
+                                  <span className="task-row-says">{need.sub}</span>
+                                </span>
+                              ) : null}
+                            </span>
+                          </button>
+                          <button type="button" className="pill" aria-label={`Open the chat for ${need.text}`} onClick={onCoordinator}>
+                            Open chat
+                          </button>
                         </li>
                       ))}
                       {group.integration ? (
@@ -356,7 +365,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
                       ) : null}
                     </ul>
                   )}
-                  {!group.shut && isDone && group.more && !searching ? (
+                  {!group.shut && isDone && group.more ? (
                     <button
                       type="button"
                       className="tasks-done-more"
