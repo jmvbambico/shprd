@@ -296,7 +296,7 @@ impl ChatState {
                 }
                 self.in_flight = false;
                 self.revision = self.revision.wrapping_add(1);
-                self.error = None;
+                self.error = page.failure.clone();
                 self.program = page.program.clone().or(self.program.take());
                 self.note = page.note.clone();
                 self.question = page.question.clone();
@@ -866,6 +866,7 @@ mod tests {
             older: None,
             note: None,
             question: None,
+            failure: None,
         }
     }
 
