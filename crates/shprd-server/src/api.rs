@@ -225,6 +225,11 @@ pub(crate) struct AppState {
     /// How a tunnel is built, kept so the manager can be rebuilt when the `PATH`
     /// it looks for programs on is replaced.
     pub(crate) tunnel_factory: Arc<dyn shprd_remote::tunnel::TunnelFactory>,
+    /// The registry of the repositories this service serves, once there is one.
+    ///
+    /// Service-wide notices (a first password, a tunnel started) are posted on
+    /// every registered repository's board through it ([`crate::remote::notify`]).
+    pub(crate) boards: crate::repos::Boards,
 }
 
 /// The directories the binary resolved for the service.
@@ -337,6 +342,7 @@ impl Shared {
             web: crate::web::Source::Embedded,
             tunnels,
             tunnel_factory,
+            boards: crate::repos::Boards::default(),
         };
         Ok((files, state))
     }
