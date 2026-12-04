@@ -133,6 +133,12 @@ describe("verbs", () => {
     expect(verbs(ready, "auto").override).toBe(false);
   });
 
+  it("offers Override for a gate-held task without the flag, and tolerates a missing derived", () => {
+    const gated = { ...ready, accept_blocked: "gate: review pending" };
+    expect(verbs(gated, "auto").override).toBe(true);
+    expect(verbs({ ...ready, derived: undefined } as never, "ask").sync).toBe(false);
+  });
+
   it("offers Reopen for a handed-in task and Sync for one behind its base", () => {
     expect(verbs({ ...ready, status: "reported" }, "ask").reopen).toBe(true);
     expect(verbs({ ...ready, status: "passed" }, "ask").reopen).toBe(true);

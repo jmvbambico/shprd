@@ -281,9 +281,10 @@ export function verbs(task: TaskDto | null, policy: string | null, changes: Task
   return {
     accept,
     acceptBlocked,
-    override: reviewed && task.override_releases === true && !task.accepted_failure,
+    override:
+      reviewed && !task.accepted_failure && (task.override_releases === true || /gate/i.test(task.accept_blocked ?? "")),
     reopen: status === "reported" || status === "passed",
-    sync: /behind|out of date|sync/i.test(String(task.derived.reason ?? "")),
+    sync: /behind|out of date|sync/i.test(String(task.derived?.reason ?? "")),
     sendBack: status === "failed",
     drop: live,
     note: blockedReason
