@@ -43,7 +43,14 @@ fn live_paths(real_home: &str, vars: &[(String, String)]) -> Vec<String> {
         if (key == "SHPRD_HOME" || key == "SHPRD_DATA_DIR" || key == "HERDR_APP_HOME")
             && !value.is_empty()
         {
-            paths.push(value.trim_end_matches('/').to_string());
+            let value = value.trim_end_matches('/');
+            // A worker's SHPRD_HOME is the person's home by default: that
+            // folder holds the whole session (PATH, PWD), so only the state
+            // folders under it (listed above) are live, not the bare home.
+            if home == value || (!value.is_empty() && home.starts_with(&format!("{value}/"))) {
+                continue;
+            }
+            paths.push(value.to_string());
         }
     }
     paths
@@ -198,6 +205,38 @@ mod tests {
             ("PWD", "/Users/x/.shprd/wt/repo/m1/T-1"),
         ]);
         assert!(private_env(&vars, Path::new("/private/tmp/p")).is_ok());
+    }
+
+    #[test]
+    fn a_worker_env_with_shprd_home_set_to_the_home_runs() {
+        let vars = v(&[
+            ("HOME", "/Users/x"),
+            ("SHPRD_HOME", "/Users/x"),
+            ("PATH", "/Users/x/.cargo/bin:/usr/bin"),
+            ("PWD", "/Users/x/.shprd/wt/repo/m1/T-1"),
+            ("SHPRD_REPO", "/Users/x/projects/repo"),
+        ]);
+        assert!(private_env(&vars, Path::new("/private/tmp/p")).is_ok());
+        // The live state folders and the live Herdr are still refused.
+        let live = v(&[
+            ("HOME", "/Users/x"),
+            ("SHPRD_HOME", "/Users/x"),
+            ("OTHER", "/Users/x/.local/state/shprd/run"),
+        ]);
+        assert!(private_env(&live, Path::new("/private/tmp/p")).is_err());
+        let herdr = v(&[
+            ("HOME", "/Users/x"),
+            ("SHPRD_HOME", "/Users/x"),
+            ("SOCK", "/Users/x/.config/herdr-app/s"),
+        ]);
+        assert!(private_env(&herdr, Path::new("/private/tmp/p")).is_err());
+        let hc = v(&[
+            ("HOME", "/Users/x"),
+            ("SHPRD_HOME", "/Users/x"),
+            ("HERDR_APP_HOME", "/srv/herdr"),
+            ("X", "/srv/herdr/s"),
+        ]);
+        assert!(private_env(&hc, Path::new("/private/tmp/p")).is_err());
     }
 
     #[test]
