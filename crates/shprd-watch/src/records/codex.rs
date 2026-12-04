@@ -14,6 +14,7 @@ use std::path::Path;
 use super::{
     Cut, NUDGE_MARK, ReadError, RecordError, SHPRD_MARK, Scan, Usage, classify, classify_coded,
     cut_incremental, each_json_line, parse_rfc3339_ms, secs_to_ms, status_of, truncate,
+    value_words,
 };
 
 /// Scan one Codex rollout for errors and usage.
@@ -98,8 +99,9 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                 if !(stream && cut.is_some()) {
                     *tries = tries.saturating_add(1);
                 }
+                let prefix = if stream { STREAM_CUT } else { EVENT_CUT };
                 *cut = Some(Cut {
-                    id: format!("{EVENT_CUT}{at}"),
+                    id: format!("{prefix}{at}"),
                     kind: classify_coded(&code, status_of(Some(payload)), message),
                     message: truncate(message),
                     at_ms: at,
@@ -145,8 +147,18 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                 });
             }
             (Some("response_item"), _) => {
-                if payload.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                let role = payload.get("role").and_then(|v| v.as_str());
+                // A retry notice that recovered is not a cut: any later item
+                // means the turn carried on (MA17). A real error stays until an
+                // assistant message or a person's line.
+                if role == Some("assistant") || cut.as_ref().is_some_and(is_stream_cut) {
                     *cut = None;
+                }
+                // Real rollouts record a person's line as a `response_item`
+                // with `role: user` (MA9).
+                if role == Some("user") {
+                    let words = payload.get("content").map(value_words).unwrap_or_default();
+                    person_line(&words, cut, tries);
                 }
             }
             (Some("event_msg"), "user_message") => {
@@ -154,13 +166,7 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                if words.contains(SHPRD_MARK) {
-                    return;
-                }
-                *cut = None;
-                if !words.contains(NUDGE_MARK) {
-                    *tries = 0;
-                }
+                person_line(words, cut, tries);
             }
             _ => {}
         }
@@ -169,6 +175,26 @@ pub fn cut_codex(path: &Path) -> Result<Option<Cut>, ReadError> {
 
 /// The id prefix of a cut read from an `error` or `stream_error` event.
 const EVENT_CUT: &str = "codex-event-";
+
+/// The id prefix of a cut read from a `stream_error` event (it starts with
+/// [`EVENT_CUT`], so the end of a turn keeps it).
+const STREAM_CUT: &str = "codex-event-stream-";
+
+/// Whether `cut` came from a `stream_error` retry notice.
+fn is_stream_cut(cut: &Cut) -> bool {
+    cut.id.starts_with(STREAM_CUT)
+}
+
+/// Fold a person's (or shprd's own) message into the cut and the tries.
+fn person_line(words: &str, cut: &mut Option<Cut>, tries: &mut u32) {
+    if words.contains(SHPRD_MARK) {
+        return;
+    }
+    *cut = None;
+    if !words.contains(NUDGE_MARK) {
+        *tries = 0;
+    }
+}
 
 /// The name of a `codex_error_info`: the string itself, or the single key of an
 /// object (`{"http_connection_failed": {...}}`).
@@ -395,5 +421,29 @@ mod tests {
         assert_eq!(cut.kind, ErrorKind::Overloaded);
         let (_dir, path) = fixture("rollout.jsonl", &[stream, NEW_TURN]);
         assert!(cut_codex(&path).unwrap().is_none());
+    }
+
+    /// A person's line as a real rollout records it: a `response_item` with
+    /// `role: user` and `input_text` parts.
+    const REAL_USER: &str = r#"{"timestamp":"2026-12-02T06:35:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"try again"}]}}"#;
+    const REAL_CALL: &str = r#"{"timestamp":"2026-12-02T06:30:05Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}","call_id":"c1"}}"#;
+    const STREAM: &str = r#"{"timestamp":"2026-12-02T06:30:00Z","type":"event_msg","payload":{"type":"stream_error","message":"Reconnecting... 2/5","codex_error_info":{"response_stream_connection_failed":{"http_status_code":null}}}}"#;
+    const OVERLOAD_ERROR: &str = r#"{"timestamp":"2026-12-02T06:36:00Z","type":"event_msg","payload":{"type":"error","message":"server overloaded","codex_error_info":"server_overloaded"}}"#;
+
+    #[test]
+    fn a_real_shaped_person_line_restarts_the_tries() {
+        let (_dir, path) = fixture(
+            "rollout.jsonl",
+            &[OVERLOAD_ERROR, NEW_TURN, REAL_USER, OVERLOAD_ERROR],
+        );
+        assert_eq!(cut_codex(&path).unwrap().unwrap().tries, 1);
+    }
+
+    #[test]
+    fn a_stream_error_followed_by_a_tool_call_is_not_a_cut() {
+        let (_dir, path) = fixture("rollout.jsonl", &[STREAM, REAL_CALL]);
+        assert!(cut_codex(&path).unwrap().is_none());
+        let (_dir, path) = fixture("rollout.jsonl", &[STREAM]);
+        assert!(cut_codex(&path).unwrap().is_some());
     }
 }
