@@ -227,3 +227,17 @@ test("the Tasks pane draws an old review-out task and its Needs you badge counts
   assert.ok(!words.some((w) => w.includes("task OLD")), "the unasked old task stays folded away");
   herdr.SHARED.clear();
 });
+
+test("a run-wide row's click asks the shown space's coordinator chat for the row's own key (NEED: stripped)", () => {
+  herdr.setSpaces([
+    { id: "sp1", folder: "/work/shop", active: false, tabs: [{ id: "shprd-coordinator-sp1", name: "2", active: false }] },
+    { id: "sp2", folder: "/work/api", active: true, tabs: [{ id: "tb-chat", name: "Assistant", active: true }, { id: "shprd-coordinator-sp2", name: "2", active: false }] },
+  ]);
+  herdr.RUNS.length = 0;
+  const view = pane();
+  view.open({ id: "NEED:self-update", synthetic: "run_wide", title: "The update did not finish" });
+  assert.deepEqual(herdr.RUNS.filter((r) => r.name === "tab.select").map((r) => r.args.id), ["shprd-coordinator-sp2"]);
+  const want = herdr.shared("shprd.chat.focus");
+  assert.equal(want.space, "coordinator");
+  assert.equal(want.key, "self-update", "the row's key, not `NEED:self-update`");
+});
