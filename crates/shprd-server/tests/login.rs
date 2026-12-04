@@ -617,7 +617,7 @@ async fn a_destructive_action_needs_the_password_again_after_five_minutes() {
 /// task or an agent need a fresh password through a session too; the token door
 /// does not.
 #[tokio::test]
-async fn a_stale_session_cannot_stop_retry_resend_review_again_reopen_or_readmit() {
+async fn a_stale_session_cannot_stop_retry_resend_review_again_reopen_readmit_add_or_sync() {
     let fixture = Fixture::new().with_password();
     let id = fixture.login(PASSWORD).await;
     let cookie = Fixture::cookie(&id);
@@ -628,6 +628,8 @@ async fn a_stale_session_cannot_stop_retry_resend_review_again_reopen_or_readmit
         json!({"kind": "task.review_again", "task": "T1"}),
         json!({"kind": "task.reopen", "task": "T1"}),
         json!({"kind": "agent.readmit", "agent": "shprd-test", "reason": "no"}),
+        json!({"kind": "task.add", "title": "shprd test"}),
+        json!({"kind": "run.sync"}),
     ];
     fixture.clock.advance(5 * 60 + 1);
     for body in bodies {
