@@ -347,8 +347,10 @@ export function verbs(task, policy, changes = null) {
   // gate): Accept stays on the card but disabled, with the reason, because an
   // approval recorded here is one landing then refuses.
   const blocked = accept && typeof task?.accept_blocked === "string" ? task.accept_blocked : null;
-  const note = blocked
-    ? `Can't accept yet: ${blocked}`
+  // The reason is told in every merge mode: a task landing refuses does not land by itself.
+  const reason = blocked ?? (reviewed && typeof task?.accept_blocked === "string" ? task.accept_blocked : null);
+  const note = reason
+    ? `Can't accept yet: ${reason}`
     : reviewed && !waits
       ? `tasks.merge is ${policy}: ${task?.id ?? "it"} lands without an approval`
       : null;

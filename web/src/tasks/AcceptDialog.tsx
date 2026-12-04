@@ -40,7 +40,7 @@ import { taskById } from "./board";
 import { reason, type Board } from "./useBoard";
 
 /** The engine's verbs this card posts. */
-type Verb = "task.accept" | "task.retry" | "task.drop";
+type Verb = "task.accept" | "task.retry" | "task.drop" | "task.override";
 
 /** What the card needs. */
 export interface AcceptDialogProps {
@@ -185,6 +185,8 @@ export function AcceptDialog({
       try {
         if (verb === "task.drop") {
           await client.action({ kind: "task.drop", task: taskId, reason: extra.reason ?? "" });
+        } else if (verb === "task.override") {
+          await client.action({ kind: "task.override", task: taskId, reason: "overridden from its card" });
         } else {
           await client.action({ kind: verb, task: taskId });
         }
@@ -473,6 +475,16 @@ export function AcceptDialog({
                     onClick={() => void send("task.retry")}
                   >
                     {busy === "task.retry" ? WORDS.sendingBack : WORDS.sendBack}
+                  </button>
+                ) : null}
+                {wired.override ? (
+                  <button
+                    type="button"
+                    className="plain-button"
+                    disabled={busy !== null}
+                    onClick={() => void send("task.override")}
+                  >
+                    {busy === "task.override" ? WORDS.overriding : WORDS.override}
                   </button>
                 ) : null}
                 {wired.accept ? (
