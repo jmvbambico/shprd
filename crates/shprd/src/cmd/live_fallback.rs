@@ -737,6 +737,20 @@ mod tests {
             hello("2026-12-02T07:00:00Z") + "\n" + &cut("2026-12-02T07:05:00Z"),
         )
         .unwrap();
+        // Modified times set outright: write order and the file system's clock
+        // resolution decide nothing, so "newest" is the later session on any host.
+        let set_mtime = |name: &str, secs: u64| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + secs),
+                )
+                .unwrap();
+        };
+        set_mtime("mine.jsonl", 0);
+        set_mtime("later.jsonl", 100);
         let roots = Roots::at(home.path());
         let started_ms = 1_796_191_200_000; // 2026-12-02T06:00:00Z
         let who = coordinator("claude", Some(started_ms));
