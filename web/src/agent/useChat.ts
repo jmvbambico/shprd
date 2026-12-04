@@ -31,6 +31,8 @@ export interface ChatState {
   /** Why the last send was refused; the words stay in the composer. */
   refusal: string | null;
   sending: boolean;
+  /** The words of the last line sent, to put back when it fails delivery. */
+  lastSent: string;
   /** Types `text` into the agent; resolves true when it went. */
   send: (text: string) => Promise<boolean>;
   /** Whether the last send was refused for a stale password and is held until one is entered. */
@@ -61,6 +63,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
   const [failure, setFailure] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [lastSent, setLastSent] = useState("");
   const [needsPassword, setNeedsPassword] = useState(false);
   // The one line a stale password refused: sent once after the login that asked for it.
   const heldLine = useRef<ReturnType<typeof outgoing>>(null);
@@ -162,6 +165,10 @@ export function useChat(client: ApiClient, space: string): ChatState {
       setRefusal(null);
       try {
         await client.sendChat(body, { inlineReauth: true });
+        if (held.current.delivery !== null) {
+          held.current = { ...held.current, delivery: null };
+          setChat(held.current);
+        }
         heldLine.current = null;
         setNeedsPassword(false);
         setSending(false);
@@ -191,6 +198,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
       }
       heldLine.current = null;
       setNeedsPassword(false);
+      setLastSent(text);
       return post(body);
     },
     [post],
@@ -231,5 +239,5 @@ export function useChat(client: ApiClient, space: string): ChatState {
     }
   }, [client]);
 
-  return { loading, chat, failure, refusal, sending, send, needsPassword, sendHeld, dropHeld, retry: () => void refresh(), loadOlder, loadingOlder };
+  return { loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry: () => void refresh(), loadOlder, loadingOlder };
 }
