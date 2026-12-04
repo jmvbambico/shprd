@@ -23,6 +23,10 @@ app=1
 echo "== shared modules"
 ./bin/sync-shared --check
 
+echo "== e2e harness"
+python3 -I -m unittest discover -s test/e2e -p "test_env.py" >/dev/null
+echo "ok: e2e windows use a private ZDOTDIR"
+
 echo "== gate-env"
 # The gate's private app home: the first-run keys are written there and never
 # into a person's own window, which is the rule the script itself refuses to

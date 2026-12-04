@@ -64,8 +64,16 @@ def say(msg):
 class Env:
     """The private environment: every variable written out, none inherited from a pane."""
 
-    def __init__(self, base):
+    def __init__(self, base, private_home=True, link_claude=True):
         self.base = base
+        # The terminals' shells must never read the person's shell files. Herdr's core does not pass ZDOTDIR on
+        # to its terminals, so HOME is private by default (the same minimal .zshrc sits in both). `link_claude`
+        # links the person's Claude login (~/.claude, ~/.claude.json) into the private HOME for entry points
+        # that run the real claude; nothing else of theirs is reachable.
+        self.link_claude = link_claude
+        self.zdotdir = f"{base}/shellrc"
+        self.home = f"{base}/home"
+        self.private_home = private_home
         self.app = f"{base}/app"
         self.shprd_home = f"{base}/shprdhome"
         self.dirs = {k: f"{base}/{k}" for k in ("cfg", "state", "data", "run", "cache", "tmp")}
@@ -73,7 +81,22 @@ class Env:
         self.window = None
         self.log = open(f"{base}/window.log", "ab")
 
+    def write_zshrc(self, binary_dir):
+        """A minimal .zshrc: the pinned toolchain and the build under test on PATH, nothing else."""
+        tc = f"{HOME}/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin"
+        rc = f'export PATH="{binary_dir}:{tc}:$PATH"\nPROMPT=\'%# \'\n'
+        for d in (self.zdotdir, self.home) if self.private_home else (self.zdotdir,):
+            os.makedirs(d, exist_ok=True)
+            with open(f"{d}/.zshrc", "w") as f:
+                f.write(rc)
+        if self.private_home and self.link_claude:
+            for name in (".claude", ".claude.json"):
+                dst = f"{self.home}/{name}"
+                if os.path.exists(f"{HOME}/{name}") and not os.path.lexists(dst):
+                    os.symlink(f"{HOME}/{name}", dst)
+
     def env(self, binary_dir):
+        self.write_zshrc(binary_dir)
         keep = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM") if k in os.environ}
         e = dict(keep)
         e.update(
@@ -88,13 +111,35 @@ class Env:
             TMPDIR=self.dirs["tmp"],
             SHPRD_HOME=self.shprd_home,
             HERDR_SOCKET_PATH="/nonexistent/herdr.sock",
+            ZDOTDIR=self.zdotdir,
         )
+        if self.private_home:
+            os.makedirs(self.home, exist_ok=True)
+            e["HOME"] = self.home
+        problems = isolation_problems(e, self.base, self.private_home)
+        assert not problems, problems
         # Fail closed: a missing or shared value never reaches a command.
         assert e["HERDR_APP_HOME"] != f"{HOME}/.config/herdr-app", "refusing the person's app home"
         assert e["SHPRD_HOME"] != HOME and e["XDG_STATE_HOME"] != f"{HOME}/.local/state"
         for k in e:
             assert not (k.startswith("HC_") and k != "HC_SESSION"), k
         return e
+
+
+def tmp_root():
+    """/private/tmp where it exists (macOS: keeps SHPRD_HOME free of the /tmp symlink), else the system temp dir."""
+    return "/private/tmp" if os.path.isdir("/private/tmp") else tempfile.gettempdir()
+
+
+def isolation_problems(e, base, private_home=False):
+    """What in a window's env would let its terminals read the person's shell files (empty when clean)."""
+    out = []
+    z = e.get("ZDOTDIR", "")
+    if not z.startswith(base + "/"):
+        out.append(f"ZDOTDIR {z!r} is not under {base}")
+    if private_home and not e.get("HOME", "").startswith(base + "/"):
+        out.append(f"HOME {e.get('HOME')!r} is not under {base}")
+    return out
 
 
 def run(cmd, env, timeout=60, check=False, cwd=None):
