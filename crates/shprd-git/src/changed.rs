@@ -139,16 +139,22 @@ pub fn beyond_conflict_resolution(
         ".",
     ])?;
     // A conflicted file whose resolution equals the marker text would diff to
-    // nothing; the files themselves still make the change non-empty.
+    // nothing; the files themselves still make the change non-empty. The
+    // reviewer gets those files' full diff against the accepted commit, so the
+    // resolution is shown, not only named.
     if output.status.code() == Some(1) && patch.trim().is_empty() {
+        let files: Vec<String> = stdout
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut args = vec!["diff", "--no-ext-diff", "--no-color", accepted, head, "--"];
+        args.extend(files.iter().map(String::as_str));
+        let full = git.run(&args).unwrap_or_default();
         patch = format!(
-            "conflicted in the merge, resolved by the worker:\n{}\n",
-            stdout
-                .lines()
-                .skip(1)
-                .take_while(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
+            "conflicted in the merge, resolved by the worker:\n{}\n{full}",
+            files.join("\n")
         );
     }
     Ok(Some(patch))

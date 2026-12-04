@@ -3255,18 +3255,20 @@ impl Worker {
         ) else {
             return Ok(None);
         };
-        let Ok(head) = Git::new(&self.repo).rev_parse(&format!("{}^{{commit}}", attempt.branch))
+        // The tip is the task's own branch ref, never a bare name a tag or a
+        // remote branch could shadow.
+        let Ok(head) =
+            Git::new(&self.repo).rev_parse(&format!("refs/heads/{}^{{commit}}", attempt.branch))
         else {
             return Ok(None);
         };
-        // The base the redo had to clash with is the one its landing targets:
-        // the integration branch for a local landing, the run's base for a
-        // pull request.
-        let base = if self.local {
-            &run.integration_branch
-        } else {
-            &run.base_branch
-        };
+        // A redo that made no commit of its own is the accepted work again, and
+        // it clashed again: nothing was done about the clash, so nothing carries.
+        if head == decision.head {
+            return Ok(None);
+        }
+        // The same base the review packet's delta reads.
+        let base = run.review_base();
         let delta =
             shprd_git::changed::beyond_conflict_resolution(&self.repo, base, &decision.head, &head);
         if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {

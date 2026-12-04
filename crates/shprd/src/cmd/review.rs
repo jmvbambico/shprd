@@ -735,8 +735,12 @@ fn write_packet(
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
     // read it leaves nothing behind.
+    let review_base = env.spawn.ctx.state()?.run.as_ref().map_or_else(
+        || env.spawn.base_branch.clone(),
+        |run| run.review_base().to_string(),
+    );
     let (mut diff, head) =
-        diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
+        diff_against_merge_base(&env.spawn.ctx.root, &review_base, &attempt.branch)?;
     // A redo of an attempt a person decided on, made only because it clashed,
     // is judged on what it changed beyond resolving the clash: the person's
     // decision stands for the rest. A delta git cannot compute is a full review.
@@ -745,7 +749,7 @@ fn write_packet(
     if let Some(decision) = &decided
         && let Ok(Some(delta)) = shprd_git::changed::beyond_conflict_resolution(
             &env.spawn.ctx.root,
-            &env.spawn.base_branch,
+            &review_base,
             &decision.head,
             &head,
         )
