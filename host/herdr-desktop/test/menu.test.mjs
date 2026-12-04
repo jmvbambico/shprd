@@ -388,18 +388,16 @@ test("MD15: agent under Everywhere and model under This repo: the switch clears 
   assert.ok(plan.writes.indexOf(clear) < plan.writes.indexOf(agent), "cleared before the program changes");
 });
 
-test("MD15: agent under This repo and model under Everywhere: written, never 'Switch Applies to'", () => {
+test("MD15: agent under This repo and model under Everywhere: the Everywhere model is kept", () => {
   const plan = coordinatorSwitch(mixed("repo_entry", "you"), "pi");
   assert.equal(plan.blocked, null);
-  const clear = plan.writes.find((w) => w.key === "roles.coordinator.model");
-  assert.equal(clear.value, null);
-  assert.equal(clear.repo, false);
+  assert.ok(!plan.writes.some((w) => w.repo === false), "nothing is written to Everywhere");
   assert.equal(plan.writes.find((w) => w.key === "roles.coordinator.agent").repo, true);
-  // The person's own value under a repo's one is cleared as well.
+  // The person's own value under a repo's one is kept as well.
   const stacked = planRoleWrites(mixed("repo_entry", "repo_entry", "sonnet"), "coordinator",
     { agent: "claude", model: "opus" }, { agent: "pi" }, "repo");
   assert.deepEqual(stacked.writes.filter((w) => w.key.endsWith(".model")).map((w) => [w.repo, w.value, w.prior]),
-    [[false, null, "sonnet"], [true, null, "opus"]]);
+    [[true, null, "opus"]]);
 });
 
 test("MD15: a switch sends each write to its own layer and puts each back in its own", async () => {
