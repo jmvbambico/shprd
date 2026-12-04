@@ -15,15 +15,12 @@ import { herdrSpaceOf } from "./tree.js";
 /** A task id as the board writes it: `SHP-188`. */
 export const ID_PATTERN = /(?<![A-Za-z0-9-])[A-Z][A-Z0-9]*-\d+(?![A-Za-z0-9-])/g;
 
-/** A pull-request URL: `https://github.com/o/r/pull/12` (a trailing path or query is fine). */
-const PR_PATTERN = /^https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+(?:[/?#].*)?$/;
-
 const trimUrl = (url) => String(url ?? "").replace(/\/+$/, "");
 
 /**
  * The task a clicked link names, or null. A task id in the link's text counts only when
  * it is one of the board's tasks (`tasks`); a pull-request URL counts only when it is the
- * `pr.url` of a task (compared after dropping a trailing slash, query and fragment).
+ * `pr.url` of a task, on any forge (compared after dropping a trailing slash, query and fragment).
  */
 export function taskForLink(link, tasks) {
   const list = Array.isArray(tasks) ? tasks : [];
@@ -31,10 +28,13 @@ export function taskForLink(link, tasks) {
   const byId = new Map(list.map((task) => [String(task?.id), task]));
   if (link.kind === "url") {
     const url = String(link.url ?? link.raw ?? "");
-    const pr = PR_PATTERN.exec(url);
-    if (!pr) return null;
-    const bare = trimUrl(url.replace(/[?#].*$/, "")).replace(/\/pull\/(\d+)\/.*$/, "/pull/$1");
-    const hit = list.find((task) => task?.pr?.url && trimUrl(task.pr.url) === bare);
+    // Forge-neutral: GitHub /pull/N, GitLab /-/merge_requests/N, Bitbucket /pull-requests/N all
+    // match by being the task's own `pr.url`, or a page under it (`/files`, a query, a fragment).
+    const bare = trimUrl(url.replace(/[?#].*$/, ""));
+    const hit = list.find((task) => {
+      const own = trimUrl(task?.pr?.url);
+      return own && (bare === own || bare.startsWith(own + "/"));
+    });
     return hit ? String(hit.id) : null;
   }
   const text = String(link.raw ?? link.path ?? "");

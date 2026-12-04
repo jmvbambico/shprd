@@ -58,3 +58,13 @@ test("a board that cannot be read passes", async () => {
   const answer = await handleClick(click({ kind: "file", raw: "SHP-188" }), { board: async () => { throw new Error("down"); } });
   assert.equal(answer, "pass");
 });
+
+test("a GitLab or Bitbucket pull request URL of a task opens it too", () => {
+  const tasks = [
+    { id: "SHP-3", pr: { url: "https://gitlab.com/g/p/-/merge_requests/5" } },
+    { id: "SHP-4", pr: { url: "https://bitbucket.org/w/r/pull-requests/8" } },
+  ];
+  assert.equal(taskForLink({ kind: "url", url: "https://gitlab.com/g/p/-/merge_requests/5/diffs" }, tasks), "SHP-3");
+  assert.equal(taskForLink({ kind: "url", url: "https://bitbucket.org/w/r/pull-requests/8" }, tasks), "SHP-4");
+  assert.equal(taskForLink({ kind: "url", url: "https://gitlab.com/g/p/-/merge_requests/55" }, tasks), null);
+});

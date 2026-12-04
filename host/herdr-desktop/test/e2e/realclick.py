@@ -52,9 +52,10 @@ for w in l where !toPidMode {
   }
 }
 let p = CGPoint(x: x, y: y)
+let withCmd = ProcessInfo.processInfo.environment["RC_CMD"] == "1"
 let toPid = a.count >= 5 && a[4] == "--topid"
 let saved = CGEvent(source: nil)?.location ?? p
-func post(_ t: CGEventType) { let e = CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)!; if toPid { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }; usleep(80000) }
+func post(_ t: CGEventType) { let e = CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)!; if withCmd { e.flags = .maskCommand }; if toPid { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }; usleep(80000) }
 post(.mouseMoved); post(.leftMouseDown); post(.leftMouseUp)
 if !toPid { CGWarpMouseCursorPosition(saved) }
 print("clicked \(x),\(y)")
@@ -169,7 +170,7 @@ def find(shot_path, text, row_of=None, nth=0, region=None):
     return (w[0] + w[2] / 2, w[1] + w[3] / 2)
 
 
-def click_px(pids, px, size, log=print, mode="--topid", waits=6):
+def click_px(pids, px, size, log=print, mode="--topid", waits=6, cmd=False):
     """Clicks at a shot's pixel (px) in the window owned by one of `pids` (retrying while the window is not on screen)."""
     last = ""
     for attempt in range(waits):
@@ -187,7 +188,7 @@ def click_px(pids, px, size, log=print, mode="--topid", waits=6):
             # A window of a background app takes its first click as "focus me": bring it forward first.
             subprocess.run([_tools["click"], str(pid), "--activate"], capture_output=True, text=True)
             time.sleep(0.4)
-            r = subprocess.run([_tools["click"], str(pid), f"{px[0] * sx:.1f}", f"{px[1] * sy:.1f}", mode], capture_output=True, text=True)
+            r = subprocess.run([_tools["click"], str(pid), f"{px[0] * sx:.1f}", f"{px[1] * sy:.1f}", mode], capture_output=True, text=True, env={**os.environ, "RC_CMD": "1" if cmd else "0"})
             last = (r.stdout + r.stderr).strip()
             log(f"  click pid {pid} px {px[0]:.0f},{px[1]:.0f} -> {last}")
             if r.returncode == 0:
