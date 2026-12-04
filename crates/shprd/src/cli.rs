@@ -138,6 +138,13 @@ pub enum Command {
     },
     /// Check this machine's setup and print what to fix.
     Doctor(DoctorArgs),
+    /// Run a command away from the live Herdr and the live shprd home.
+    ///
+    /// `shprd exec --private -- <cmd>` removes every `HERDR_*`, `HC_*` and
+    /// `TUIOS_*` variable plus `SHPRD_HOME`, `SHPRD_DATA_DIR` and
+    /// `XDG_*_HOME`, points `HOME` at a fresh folder under `/private/tmp`, and
+    /// refuses to run when the environment that is left still names a live path.
+    Exec(ExecArgs),
     /// Watch every working agent and hand work over when one goes dry.
     Watch(WatchArgs),
     /// Run the integration branch's gate commands once, in its worktree.
@@ -742,6 +749,17 @@ pub struct PromptIdArgs {
     /// `worker`, `reviewer`, `backup`, or the id of a prompt of your own.
     #[arg(value_name = "ID")]
     pub id: String,
+}
+
+/// Arguments for `exec`.
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    /// Run the command in a private environment (required).
+    #[arg(long)]
+    pub private: bool,
+    /// The command and its arguments, after `--`.
+    #[arg(last = true, required = true, num_args = 1..)]
+    pub command: Vec<String>,
 }
 
 /// Arguments for `doctor`.
