@@ -470,13 +470,13 @@ test("SHP-236 H1: Menu.switchTo sends the program and its values as one write, a
     assert.equal(calls[0].forRepo, true);
     assert.ok(!calls.some((c) => c.forRepo === false), "Everywhere is never written");
 
-    // A refused fold writes nothing, so nothing is put back; a later refusal puts back as one.
+    // A refused fold writes nothing, so nothing is put back (undo as one is proven by foldUndo below and the Settings test).
     const undone = new Menu();
     undone.init({}, cx);
     undone.roster = ROSTER;
-    undone.client = fakeClient(dir, (key, value, also) => value === "claude" && !also);
+    undone.client = fakeClient(dir, (key, value, also) => value === "claude");
     await undone.switchTo("claude");
-    assert.equal(undone.client.calls.length, 1);
+    assert.equal(undone.client.calls.length, 1, "a refused fold is one request and nothing is put back");
   } finally {
     herdr.reset();
   }
@@ -496,7 +496,7 @@ test("SHP-236: putting back a folded switch is ONE write, program first", () => 
   assert.equal(foldUndo([{ key: "a.agent", prior: "x", repo: false }, { key: "b.model", prior: null, repo: false }]).length, 2);
 });
 
-test("SHP-236: the chat button sends the same single write, and puts it back as one", async () => {
+test("SHP-236: the chat button sends the same single write", async () => {
   const { default: Chat } = await import("../mods/shprd-chat/main.js");
   const herdr = await import("herdr");
   herdr.reset();

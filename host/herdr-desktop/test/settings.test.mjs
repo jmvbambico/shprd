@@ -1620,3 +1620,89 @@ test("a stale snapshot is read again once, and a second refusal is thrown", asyn
   assert.equal(calls, 2);
   await assert.rejects(setLayoutOption({ path, read: herdr.readTextFile, write: async () => { throw new Error("no"); } }, "shprd", "helpers", "show"), /no/);
 });
+
+test("SHP-236: Settings sends a folded program switch as one request", async () => {
+  const { coordinatorSwitch, foldRepoSwitch } = await import("../mods/lib/settings.js");
+  const onCodex = {
+    values: [
+      { key: "roles.coordinator.agent", value: "codex", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "gpt-5.1-codex", source: "repo_entry" },
+    ],
+  };
+  const roster = { programs: [{ id: "claude", name: "Claude", installed: true, models: [{ id: "opus" }] }, { id: "codex", name: "Codex", installed: true, models: [{ id: "gpt-5.1-codex" }] }] };
+  const writes = coordinatorSwitch(onCodex, "claude", roster).writes;
+  const planned = foldRepoSwitch(writes);
+  assert.equal(planned.length, 1);
+  assert.ok(planned[0].also?.length >= 1);
+  const { view } = await settled();
+  view.settings = onCodex;
+  const bodies = [];
+  view.client = realClient(async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return answer({ outcome: "stored", settings: onCodex });
+  });
+  await view.applyBatch(writes, "repo");
+  assert.equal(bodies.length, 1, "one request");
+  assert.equal(bodies[0].key, planned[0].key);
+  assert.deepEqual((bodies[0].also ?? []).map((w) => w.key), planned[0].also.map((w) => w.key), "the values travel with the program");
+  await settleClock();
+});
+
+test("SHP-236: Settings puts back a folded switch as one request when a later write is refused", async () => {
+  const doc = {
+    values: [
+      { key: "roles.coordinator.agent", value: "codex", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "gpt-5.1-codex", source: "repo_entry" },
+      { key: "roles.worker.agent", value: "codex", source: "you" },
+    ],
+  };
+  const { view } = await settled();
+  view.settings = doc;
+  const bodies = [];
+  view.client = realClient(async (url, init) => {
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    if (body.key === "roles.worker.agent") return answer({ error: "no", code: "refused" }, 409);
+    return answer({ outcome: "stored", settings: doc });
+  });
+  await view.applyBatch([
+    { key: "roles.coordinator.agent", value: "claude", repo: true },
+    { key: "roles.coordinator.model", value: null, repo: true },
+    { key: "roles.worker.agent", value: "claude", repo: false },
+  ]);
+  assert.equal(bodies.length, 3, "fold, refused write, one undo");
+  const undo = bodies[2];
+  assert.equal(undo.key, "roles.coordinator.agent");
+  assert.equal(undo.value, "codex");
+  assert.deepEqual(undo.also.map((w) => [w.key, w.value]), [["roles.coordinator.model", "gpt-5.1-codex"]]);
+  await settleClock();
+});
+
+test("SHP-236: Settings' own program switch (applySelection) sends the same single write as the tab menu", async () => {
+  const { coordinatorSwitch, foldRepoSwitch, roleSelection } = await import("../mods/lib/settings.js");
+  const onCodex = {
+    values: [
+      { key: "roles.coordinator.agent", value: "codex", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "gpt-5.1-codex", source: "repo_entry" },
+    ],
+  };
+  const roster = { programs: [{ id: "claude", name: "Claude", installed: true, models: [{ id: "opus" }] }, { id: "codex", name: "Codex", installed: true, models: [{ id: "gpt-5.1-codex" }] }] };
+  const planned = foldRepoSwitch(coordinatorSwitch(onCodex, "claude", roster).writes);
+  const { view } = await settled();
+  view.settings = onCodex;
+  view.roster = roster;
+  view.scope = "repo";
+  const bodies = [];
+  view.client = realClient(async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return answer({ outcome: "stored", settings: onCodex });
+  });
+  const before = roleSelection(onCodex, "coordinator");
+  view.applySelection("coordinator", before, { ...before, agent: "claude", model: null, effort: null, fast: false, perm: null });
+  await view.pump();
+  assert.equal(bodies.length, 1, "one request");
+  assert.equal(bodies[0].key, planned[0].key);
+  assert.equal(bodies[0].value ?? null, planned[0].value ?? null);
+  assert.deepEqual((bodies[0].also ?? []).map((w) => w.key), planned[0].also.map((w) => w.key));
+  await settleClock();
+});
