@@ -222,7 +222,7 @@ must_fix = "major"   # findings this severe or worse fail the review
 rounds = 2           # failed reviews before shprd escalates to you
 
 [land]
-merge = "ask"        # "ask": merge only after your approval (GitHub or `shprd approve`); "checks": also once the checks pass; "auto": also without waiting, never into a protected branch
+merge = "ask"        # your own global file only; a repository's .shprd/config.toml is ignored for it. "ask": merge only after your approval (GitHub or `shprd approve`); "checks": also once the checks pass; "auto": also without waiting, never into a protected branch
 protected = ["main", "master"]
 ```
 

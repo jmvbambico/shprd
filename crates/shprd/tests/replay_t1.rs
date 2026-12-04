@@ -70,7 +70,7 @@ impl Rig {
         );
         write(
             &rig.root.join(".shprd/config.toml"),
-            "[gates]\nworker = [\"true\"]\n\n[land]\nmerge = \"ask\"\n",
+            "[gates]\nworker = [\"true\"]\n",
         );
         rig
     }

@@ -80,7 +80,9 @@ def seed(binary, folder, home, env):
     git(folder, "add", "-A")
     git(folder, "commit", "-q", "-m", "seed")
     os.makedirs(f"{folder}/.shprd", exist_ok=True)
-    open(f"{folder}/.shprd/config.toml", "w").write('[gates]\nworker = ["true"]\nintegration = ["true"]\n\n[land]\nmerge = "auto"\n')
+    open(f"{folder}/.shprd/config.toml", "w").write('[gates]\nworker = ["true"]\nintegration = ["true"]\n')
+    os.makedirs(f"{home}/.config/shprd", exist_ok=True)
+    open(f"{home}/.config/shprd/settings.toml", "w").write('version = 1\n\n[tasks]\nmerge = "auto"\n')
     shprd("run", "start", "--run-id", "r1", "--base", "main", "--integration", "shprd/r1/int")
     for tid, path in (("T1", ".github/workflows/deploy.yml"), ("T2", "AGENTS.md")):
         branch = f"feature/{tid.lower()}"

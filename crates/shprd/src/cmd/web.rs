@@ -62,16 +62,7 @@ fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Resul
             // Replacing a password asks for the one in place first: a process that
             // can run this verb (an agent) must not be able to swap the second
             // factor for one it chose (NS2). The first set asks for none.
-            if store.is_set_closed() {
-                let current = ask_hidden("Current password: ")?;
-                let right =
-                    !current.is_empty() && store.verify_blocking(&current).map_err(failed)?;
-                if !right {
-                    return Err(CliError::Invalid(anyhow!(
-                        "the current password is needed to change it, and that one is not right; nothing was changed"
-                    )));
-                }
-            }
+            require_current_password(&store, "change it")?;
             let first = ask_hidden("New password: ")?;
             let again = ask_hidden("Again: ")?;
             if first != again {
@@ -101,6 +92,9 @@ fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Resul
             Ok(())
         }
         PasswordCommand::Clear => {
+            // Clearing opens the web to whoever holds the loopback token, so it
+            // asks for the password in place, as a change does (MS3).
+            require_current_password(&store, "clear it")?;
             user_key.remove().map_err(failed)?;
             store.clear().map_err(failed)?;
             let revoked = sessions_store(dir).revoke_all().map_err(failed)?;
@@ -116,6 +110,23 @@ fn password(cmd: &PasswordCommand, dir: &Path, home: &Path, json: bool) -> Resul
             Ok(())
         }
     }
+}
+
+/// Ask for the current password when one is set, and refuse unless it is right.
+/// `what` completes "the current password is needed to ...". Nothing is printed
+/// of the password.
+pub(super) fn require_current_password(store: &PasswordStore, what: &str) -> Result<(), CliError> {
+    if !store.is_set_closed() {
+        return Ok(());
+    }
+    let current = ask_hidden("Current password: ")?;
+    let right = !current.is_empty() && store.verify_blocking(&current).map_err(failed)?;
+    if right {
+        return Ok(());
+    }
+    Err(CliError::Invalid(anyhow!(
+        "the current password is needed to {what}, and that one is not right; nothing was changed"
+    )))
 }
 
 /// `shprd web token rotate`.

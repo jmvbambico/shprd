@@ -385,8 +385,9 @@ fn record_only() -> bool {
 pub(crate) fn load_config(ctx: &Ctx, home: &Path) -> Result<config::Config, CliError> {
     let global = home.join(".config").join("shprd").join("config.toml");
     let repo = ctx.root.join(".shprd").join("config.toml");
-    config::load(Some(&global), Some(&repo))
-        .map_err(|err| CliError::other(anyhow!(err).context("loading the shprd config")))
+    let base = config::load(Some(&global), Some(&repo))
+        .map_err(|err| CliError::other(anyhow!(err).context("loading the shprd config")))?;
+    Ok(shprd_server::tick::pass_config(home, &ctx.root, &base).0)
 }
 
 /// The forge one pass drives: `gh`, or the script a debug build is pointed at.
