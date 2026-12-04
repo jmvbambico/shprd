@@ -288,3 +288,25 @@ fn a_killed_program_ends_while_its_pane_stays() {
     assert!(ended, "the program in the pane never ended");
     let _ = mux.close_space(&space.id);
 }
+
+/// MA3: two hot-read calls in a row start no `herdr` process (both are served
+/// over the socket, though herdr hangs up after each reply).
+#[test]
+#[ignore = "starts a real herdr server; run by hand"]
+fn two_read_calls_start_no_process() {
+    let Some(server) = LiveServer::start() else {
+        return;
+    };
+    let mux = HerdrMux::new().with_environment(server.socket(), server.home());
+    // Lines of `pgrep -x herdr`: the processes named herdr right now.
+    let count = || {
+        std::process::Command::new("pgrep")
+            .args(["-x", "herdr"])
+            .output()
+            .map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().count())
+    };
+    let before = count();
+    mux.list_spaces().unwrap();
+    mux.list_spaces().unwrap();
+    assert_eq!(count(), before, "no herdr process was started by the reads");
+}
