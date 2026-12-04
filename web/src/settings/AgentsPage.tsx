@@ -112,7 +112,7 @@ function RoleName({
   onCommit,
 }: {
   role: Role;
-  onCommit: (text: string) => void;
+  onCommit: (text: string) => Promise<boolean>;
 }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
@@ -125,7 +125,14 @@ function RoleName({
   }
   function finish() {
     if (!cancelled.current && text !== role.title) {
-      onCommit(text);
+      // The field stays open until the write answered: a refused name is still
+      // there to send again (or to cancel with Esc), not lost.
+      void onCommit(text).then((stored) => {
+        if (stored) {
+          setEditing(false);
+        }
+      });
+      return;
     }
     setEditing(false);
   }
@@ -216,7 +223,7 @@ function RoleRow({
           <div className="role-line">
             <RoleName
               role={role}
-              onCommit={(text) => void state.write(role.name.key, cleanTitle(text) === "" ? null : cleanTitle(text), repo)}
+              onCommit={(text) => state.write(role.name.key, cleanTitle(text) === "" ? null : cleanTitle(text), repo)}
             />
             {role.readonly ? <span className="role-kind">reads only</span> : null}
             {role.custom ? <span className="badge">custom</span> : null}
