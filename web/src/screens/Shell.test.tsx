@@ -127,3 +127,66 @@ describe("Shell: tasks", () => {
     expect(await screen.findByText("No messages yet")).toBeDefined();
   });
 });
+
+describe("Shell: run-wide needs (MD14)", () => {
+  const base = {
+    seq: 3,
+    run: { id: "r1", repo: "/r", base_branch: "main", integration_branch: "integration/m11" },
+    tasks: [
+      {
+        id: "T1",
+        title: "Add the board",
+        status: "passed",
+        derived: { status: "ready" },
+        scope: [],
+        acceptance: [],
+        tags: [],
+        skills: [],
+        deps: [],
+        attempts: [],
+        added_at_ms: 0,
+        touched_at_ms: 0,
+        accepted_failure: false,
+      },
+    ],
+    agents: [],
+    needs: [],
+    asks: [],
+    finished: false,
+    spaces: [],
+    live_agents: [],
+    role_titles: {},
+    needs_you: {
+      count: 2,
+      items: [
+        { kind: "run_wide", key: "a", text: "the self-update failed" },
+        { kind: "run_wide", key: "b", text: "pick a model" },
+      ],
+    },
+  };
+  const chat = json(200, { space: "coordinator", program: null, session: null, messages: [], cursor: "", more: false, note: null });
+
+  it("draws two run-wide needs as two rows on a phone, and a click opens the coordinator's chat", async () => {
+    const before = globalThis.innerWidth;
+    Object.defineProperty(globalThis, "innerWidth", { value: 390, configurable: true, writable: true });
+    try {
+      const { api } = scripted(reads({ "GET /api/state": json(200, base), "GET /api/chat": chat }));
+      render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
+      await screen.findAllByRole("button", { name: /the self-update failed/ });
+      expect(screen.getAllByRole("button", { name: /pick a model/ })).toBeDefined();
+      expect(document.querySelectorAll('[data-row="run-wide"]')).toHaveLength(2);
+      // Leave the coordinator: open Chat and pick the task's space.
+      fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+      const picker = (await screen.findByLabelText("Space")) as HTMLSelectElement;
+      fireEvent.change(picker, { target: { value: "T1" } });
+      expect(picker.value).toBe("T1");
+      fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
+      fireEvent.click((await screen.findAllByRole("button", { name: /the self-update failed/ }))[0]!);
+      await screen.findByRole("heading", { name: "Chat" });
+      const after = document.querySelector(".agent-pick select") as HTMLSelectElement;
+      expect(after.value).toBe("coordinator");
+    } finally {
+      Object.defineProperty(globalThis, "innerWidth", { value: before, configurable: true, writable: true });
+    }
+  });
+});
