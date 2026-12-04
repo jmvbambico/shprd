@@ -126,6 +126,11 @@ class Env:
         return e
 
 
+def tmp_root():
+    """/private/tmp where it exists (macOS: keeps SHPRD_HOME free of the /tmp symlink), else the system temp dir."""
+    return "/private/tmp" if os.path.isdir("/private/tmp") else tempfile.gettempdir()
+
+
 def isolation_problems(e, base, private_home=False):
     """What in a window's env would let its terminals read the person's shell files (empty when clean)."""
     out = []

@@ -11,7 +11,7 @@ import scenario as sc  # noqa: E402
 
 class EnvIsolation(unittest.TestCase):
     def setUp(self):
-        self.base = tempfile.mkdtemp(prefix="shpe2e-test-", dir="/private/tmp")
+        self.base = tempfile.mkdtemp(prefix="shpe2e-test-", dir=sc.tmp_root())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.base]))
 
     def test_zdotdir_is_private_with_minimal_zshrc(self):
