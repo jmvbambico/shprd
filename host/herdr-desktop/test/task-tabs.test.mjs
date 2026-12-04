@@ -9,7 +9,7 @@ import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 import * as herdr from "herdr";
-import { activeTaskId, editTaskTabs, openTaskChat, openNeeds, openThread, sweepTaskTabs, taskTabOf } from "../mods/lib/panel.js";
+import { activeTaskId, editTaskTabs, openCoordinatorChat, openTaskChat, openNeeds, openThread, sweepTaskTabs, taskTabOf } from "../mods/lib/panel.js";
 import { herdrSpaceOf } from "../mods/lib/tree.js";
 import { tabRows } from "../mods/lib/tabstrip.js";
 
@@ -248,4 +248,27 @@ test("two panes adding a task tab in one beat both keep their entry (D24)", () =
   editTaskTabs((t) => ({ ...t }), () => (writes += 1), get);
   editTaskTabs(() => null, () => (writes += 1), get);
   assert.equal(writes, 0);
+});
+
+test("a run-wide row opens the shown space's coordinator tab and asks for its card, never another space's", () => {
+  herdr.setSpaces([
+    { id: "sp1", folder: "/work/shop", active: false, tabs: [{ id: "sp1/shprd-coordinator-1", name: "Coordinator", active: false }] },
+    { id: "sp2", folder: "/work/api", active: true, tabs: [{ id: "tab-x", name: "Assistant", active: true }, { id: "sp2/shprd-coordinator-2", name: "Coordinator", active: false }] },
+  ]);
+  const tab = openCoordinatorChat("need-key");
+  assert.equal(tab, "sp2/shprd-coordinator-2");
+  const selects = herdr.RUNS.filter((r) => r.name === "tab.select");
+  assert.deepEqual(selects.map((r) => r.args.id), ["sp2/shprd-coordinator-2"]);
+  assert.ok(herdr.RUNS.some((r) => r.name === "layout.select" && r.args.stack === "panel-body"), "the stack is selected first");
+  const want = herdr.shared("shprd.chat.focus");
+  assert.equal(want.space, "coordinator");
+  assert.equal(want.key, "need-key");
+  // Shown space without a coordinator tab: nothing opens (not the other space's).
+  herdr.RUNS.length = 0;
+  herdr.setSpaces([
+    { id: "sp1", folder: "/work/shop", active: false, tabs: [{ id: "sp1/shprd-coordinator-1", name: "C", active: false }] },
+    { id: "sp2", folder: "/work/api", active: true, tabs: [{ id: "tab-x", name: "Assistant", active: true }] },
+  ]);
+  assert.equal(openCoordinatorChat("k"), null);
+  assert.equal(herdr.RUNS.filter((r) => r.name === "tab.select").length, 0);
 });

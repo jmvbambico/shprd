@@ -334,7 +334,7 @@ export default class Tasks extends View {
     // The integration pull request is no task: it opens the pull request on the
     // forge, and with no URL known opens nothing (never an empty thread).
     if (task?.synthetic === "run_wide") {
-      openCoordinatorChat();
+      openCoordinatorChat(String(task.id ?? "").replace(/^NEED:/, "") || null);
       return;
     }
     if (task?.synthetic) {
