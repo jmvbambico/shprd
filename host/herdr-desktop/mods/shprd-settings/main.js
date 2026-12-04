@@ -32,7 +32,19 @@
 
 import { View, div } from "gpui-kit";
 import { Input, InputState, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
-import { closeOverlay, knownAgents, openOverlay, props, shared, theme } from "herdr";
+import {
+  appHome,
+  closeOverlay,
+  knownAgents,
+  layout as layoutTree,
+  layoutOptions,
+  openOverlay,
+  props,
+  readTextFile,
+  shared,
+  theme,
+  writeTextFile,
+} from "herdr";
 
 import { ServiceError, UNCHANGED, attach, downNotice, ensureClient, reason, singleFlight } from "./lib/client.js";
 import {
@@ -90,6 +102,9 @@ import {
   withoutRole,
   removeRoleWrites,
   workflowRows,
+  LOOK_NOTE,
+  lookRows,
+  setLayoutOption,
 } from "./lib/settings.js";
 import {
   badge,
@@ -191,6 +206,8 @@ export default class Settings extends View {
     this.batchDone = {};
     /** The key a write is in flight for. */
     this.writing = null;
+    /** Why the last Look write failed, or null. */
+    this.lookFailure = null;
     /**
      * Writes waiting their turn: `{ key, value, for_repo }`, oldest first.
      *
@@ -1611,6 +1628,7 @@ export default class Settings extends View {
 
   /** The page on the right: the level switch, what went wrong, the page itself. */
   body(t, colors) {
+    if (this.page === "look") return this.lookBody(t);
     const blocks = [];
     // A page already read stays: a slow read or a restart is one line over it
     // ("Reconnecting…"), never the whole window swapped for an error (ND15).
@@ -2137,6 +2155,64 @@ export default class Settings extends View {
           false,
         ),
       );
+  }
+
+  // -- drawing: Look ---------------------------------------------------------
+
+  /**
+   * Look: the layout's own options (Pane gaps, Space marks, Sidebar button,
+   * Helpers), the same four Herdr's Settings › Look shows. It needs no service:
+   * the values are `layoutOptions()` and a pick writes the same settings.json
+   * entry Herdr's page writes, so both agree and the window changes at once.
+   */
+  lookBody(t) {
+    const rows = lookRows(layoutTree()?.options, layoutOptions());
+    return v_flex()
+      .flex_1()
+      .min_w(PAGE_MIN_W)
+      .min_h(0)
+      .overflow_y_scrollbar()
+      .child(
+        div()
+          .px(28)
+          .py(22)
+          .child(this.title(t, "Look"))
+          .children(rows.map((row) => this.lookRow(t, row)))
+          .child(
+            div()
+              .id("look-note")
+              .pt(12)
+              .text_size(TEXT.label)
+              .line_height("17px")
+              .text_color(t.dim)
+              .child(LOOK_NOTE),
+          )
+          .when(this.lookFailure !== null, (el) =>
+            el.child(div().pt(8).text_size(TEXT.label).text_color(t.dim).child(this.lookFailure)),
+          ),
+      );
+  }
+
+  /** One Look option: a segmented control over its choices (a yes or no is On and Off). */
+  lookRow(t, row) {
+    const choices = row.control === "switch" ? [[true, "On"], [false, "Off"]] : row.choices;
+    return this.row(t, {
+      title: row.title,
+      about: row.about,
+      control: segmented(t, `look-${row.key}`, choices, row.value, (choice) => this.setLook(row.key, choice)),
+    });
+  }
+
+  /** Writes one option; the window re-reads `layoutOptions()` as it redraws. */
+  setLook(key, value) {
+    const name = typeof shared("layout") === "string" ? shared("layout") : "main";
+    const io = { path: `${appHome()}/settings.json`, read: readTextFile, write: writeTextFile };
+    this.lookFailure = null;
+    setLayoutOption(io, name, key, value)
+      .catch((err) => {
+        this.lookFailure = `Could not save: ${err?.message ?? err}`;
+      })
+      .finally(() => this.cx.notify());
   }
 
   // -- drawing: Tasks --------------------------------------------------------
