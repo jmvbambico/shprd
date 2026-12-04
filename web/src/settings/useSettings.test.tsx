@@ -74,4 +74,43 @@ describe("useSettings", () => {
     // Two writes were sent, and no third one that puts the first back.
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(2);
   });
+
+  it("puts back a refused choice's earlier program switch as one write, the program first", async () => {
+    const puts: unknown[] = [];
+    const { api } = scripted(
+      reads({
+        "GET /api/settings": json(
+          200,
+          settings([
+            row("roles.worker.agent", "claude", "you"),
+            row("roles.worker.model", "sonnet", "you"),
+          ]),
+        ),
+        "PUT /api/settings": (call) => {
+          puts.push(call.body);
+          const body = call.body as { key: string };
+          return body.key === "roles.worker.agents"
+            ? json(409, { code: "refused", message: "no" })
+            : json(200, { outcome: "stored", settings: settings() });
+        },
+      }),
+    );
+    const { result } = renderHook(() => useSettings(api));
+    await waitFor(() => expect(result.current.settings).not.toBeNull());
+    await act(async () => {
+      await result.current.writeAll(
+        [
+          { key: "roles.worker.model", value: null },
+          { key: "roles.worker.agent", value: "codex" },
+          { key: "roles.worker.agents", value: ["claude||||"] },
+        ],
+        false,
+      );
+    });
+    expect(puts).toEqual([
+      { key: "roles.worker.model", also: [{ key: "roles.worker.agent", value: "codex" }] },
+      { key: "roles.worker.agents", value: ["claude||||"] },
+      { key: "roles.worker.agent", value: "claude", also: [{ key: "roles.worker.model", value: "sonnet" }] },
+    ]);
+  });
 });

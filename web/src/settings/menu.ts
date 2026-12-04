@@ -15,7 +15,7 @@
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
 import type { RosterDto, SettingsDto, SnapshotDto } from "../gen";
-import { programOf } from "./model";
+import { effortLevels, programOf } from "./model";
 
 /** The words for an effort level, as Shepherdr's menu spells them. */
 export const LEVEL_WORDS: Record<string, string> = {
@@ -256,6 +256,113 @@ export function selectionWrites(roleId: string, before: Selection, after: Select
   return writes;
 }
 
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+/**
+ * The repository-layer writes that make what a role INHERITS from Everywhere fit
+ * the program it was just switched to (the desktop planner's rule): the program's
+ * first listed model, the nearest level, no speed, its default access mode. Nothing
+ * is written for a value `after` sets itself, nor when the roster does not list the
+ * program.
+ */
+export function fittingWrites(document: SettingsDto | null, roleId: string, after: Selection, roster: RosterDto | null): Write[] {
+  const program = programOf(roster, after.agent);
+  if (!program) {
+    return [];
+  }
+  const inherited = (field: string): string | boolean | null => {
+    const row = document?.values.find((entry) => entry.key === `roles.${roleId}.${field}`);
+    if (!row) {
+      return null;
+    }
+    const value = row.source === "repo_entry" ? row.yours : row.value;
+    return typeof value === "string" || typeof value === "boolean" ? value : null;
+  };
+  const writes: Write[] = [];
+  const key = (field: string) => `roles.${roleId}.${field}`;
+  let model = after.model ?? null;
+  const baseModel = inherited("model");
+  if (!model && typeof baseModel === "string" && program.models.length > 0 && !program.models.some((entry) => entry.id === baseModel)) {
+    model = program.models[0]!.id;
+    writes.push({ key: key("model"), value: model, prior: null });
+  } else if (!model && typeof baseModel === "string") {
+    model = baseModel;
+  }
+  const levels = effortLevels(program, model);
+  const baseEffort = inherited("effort");
+  if (!after.effort && typeof baseEffort === "string" && levels.length > 0 && !levels.includes(baseEffort)) {
+    const at = EFFORT_ORDER.indexOf(baseEffort);
+    const rank = (level: string) => {
+      const i = EFFORT_ORDER.indexOf(level);
+      return i < 0 ? Infinity : Math.abs(i - at);
+    };
+    const pick = at >= 0 ? levels.reduce((best, level) => (rank(level) < rank(best) ? level : best), levels[0]!) : levels[0]!;
+    writes.push({ key: key("effort"), value: pick, prior: null });
+  }
+  const found = program.models.find((entry) => entry.id === model);
+  const fastOk = found ? found.fast === true : program.fast === true;
+  if (!after.fast && inherited("fast") === true && !fastOk) {
+    writes.push({ key: key("fast"), value: false, prior: null });
+  }
+  const perms = program.permissions;
+  const basePerm = inherited("perm");
+  if (!after.perm && typeof basePerm === "string" && perms.length > 0 && !perms.some((entry) => entry.id === basePerm)) {
+    const pick = perms.find((entry) => entry.id === program.default_permission) ?? perms[0]!;
+    writes.push({ key: key("perm"), value: pick.id, prior: null });
+  }
+  return writes;
+}
+
+/**
+ * A role's writes for a choice: `selectionWrites`, and for a program switch for ONE
+ * repository (`repo`) the repository's own fitting values too, because that switch
+ * never touches Everywhere and what the repository inherits must fit the new program.
+ */
+export function switchWrites(
+  document: SettingsDto | null,
+  roster: RosterDto | null,
+  roleId: string,
+  before: Selection,
+  after: Selection,
+  repo: boolean,
+): Write[] {
+  const own = selectionWrites(roleId, before, after);
+  if (!repo || (after.agent ?? null) === (before.agent ?? null)) {
+    return own;
+  }
+  return [...own, ...fittingWrites(document, roleId, after, roster)];
+}
+
+/** A write that carries the ones sent with it, so the service judges them together. */
+export interface FoldedWrite extends Write {
+  also?: Write[];
+}
+
+const ROLE_FIELD = /^roles\.[^.]+\.(agent|model|effort|fast|perm)$/;
+
+/**
+ * Folds the run of a role's program, model, level, speed and access writes into ONE
+ * write when it holds a program: the service judges the program and its values
+ * together, since each alone does not fit the other (codex under the old access
+ * mode, then that mode under claude). Anything else comes back as it was.
+ */
+export function foldSwitch(writes: Write[]): FoldedWrite[] {
+  const start = writes.findIndex((write) => ROLE_FIELD.test(write.key));
+  if (start < 0) {
+    return writes;
+  }
+  let end = start;
+  while (end < writes.length && ROLE_FIELD.test(writes[end]!.key)) {
+    end += 1;
+  }
+  const run = writes.slice(start, end);
+  if (run.length < 2 || !run.some((write) => write.key.endsWith(".agent"))) {
+    return writes;
+  }
+  const [first, ...rest] = run;
+  return [...writes.slice(0, start), { ...first!, also: rest }, ...foldSwitch(writes.slice(end))];
+}
+
 /**
  * What putting a key back would write to leave a scope's layer as it was: the value
  * that layer itself held, or `null` (take the key out) when it came from another
@@ -377,9 +484,15 @@ export function workerLines(document: SettingsDto | null, roleId = "worker"): Se
  * fields, the rest into `agents`; the old `fallback` list is emptied when it held
  * anything, because `agents` replaces it.
  */
-export function lineWrites(document: SettingsDto | null, roleId: string, lines: Selection[]): Write[] {
+export function lineWrites(
+  document: SettingsDto | null,
+  roleId: string,
+  lines: Selection[],
+  roster: RosterDto | null = null,
+  repo = false,
+): Write[] {
   const [first, ...rest] = lines;
-  const writes = first ? selectionWrites(roleId, roleSelection(document, roleId), first) : [];
+  const writes = first ? switchWrites(document, roster, roleId, roleSelection(document, roleId), first, repo) : [];
   const had = listOfKey(document, `roles.${roleId}.agents`);
   const next = rest.map(encodeLine);
   if (JSON.stringify(had) !== JSON.stringify(next)) {

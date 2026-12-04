@@ -184,21 +184,10 @@ describe("SettingsDialog: Agents", () => {
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
   });
 
-  it("puts back what a choice already wrote when a later write of it is refused", async () => {
-    let puts = 0;
+  it("sends a program switch and its values as ONE write, and a refusal says nothing was changed", async () => {
     const { calls } = open(
       reads({
-        "PUT /api/settings": (call) => {
-          puts += 1;
-          const body = call.body as { key: string; value?: unknown };
-          // the program goes through, the model after it is refused
-          return body.key === "roles.worker.model" && body.value === "bad-id"
-            ? refusal(409, "refused", "that model is not one codex has")
-            : json(200, {
-                outcome: "stored",
-                settings: settings([row("roles.worker.agent", "codex", "you")]),
-              });
-        },
+        "PUT /api/settings": refusal(409, "refused", "that model is not one codex has"),
       }),
     );
     const worker = await screen.findByRole("region", { name: "Worker (s)" });
@@ -207,43 +196,19 @@ describe("SettingsDialog: Agents", () => {
     fireEvent.click(screen.getByRole("option", { name: /Codex/ }));
     fireEvent.change(screen.getByLabelText("Search every agent’s models"), { target: { value: "bad-id" } });
     fireEvent.click(await screen.findByRole("option", { name: /Use bad-id/ }));
-    await waitFor(() => expect(calls.filter((call) => call.method === "PUT")).toHaveLength(5));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("that model is not one codex has");
+    expect(alert.textContent).toContain("Nothing was changed: worker keeps its program.");
+    // one write: the old model out, the program and its model in, together
     expect(calls.filter((call) => call.method === "PUT").map((call) => call.body)).toEqual([
-      // the old program's model goes out first, then the new program in, then its model
-      { key: "roles.worker.model" },
-      { key: "roles.worker.agent", value: "codex" },
-      { key: "roles.worker.model", value: "bad-id" },
-      // and the layer's own values go back (the stand-in service answers "codex" for the program)
-      { key: "roles.worker.agent", value: "codex" },
-      { key: "roles.worker.model", value: "sonnet" },
+      {
+        key: "roles.worker.model",
+        also: [
+          { key: "roles.worker.agent", value: "codex" },
+          { key: "roles.worker.model", value: "bad-id" },
+        ],
+      },
     ]);
-    expect((await screen.findByRole("alert")).textContent).toContain("that model is not one codex has");
-  });
-
-  it("says so when putting a write back is refused too", async () => {
-    let puts = 0;
-    open(
-      reads({
-        "PUT /api/settings": (call) => {
-          puts += 1;
-          const body = call.body as { key: string; value?: unknown };
-          if (body.key === "roles.worker.model" && body.value === "bad-id") {
-            return refusal(409, "refused", "that model is not one codex has");
-          }
-          return puts === 4
-            ? refusal(409, "refused", "the worker and the reviewer share a vendor")
-            : json(200, { outcome: "stored", settings: settings([row("roles.worker.agent", "codex", "you")]) });
-        },
-      }),
-    );
-    const worker = await screen.findByRole("region", { name: "Worker (s)" });
-    fireEvent.click(await within(worker).findByRole("button", { name: "Worker (s) program 1" }));
-    fireEvent.click(screen.getByRole("button", { name: "Program" }));
-    fireEvent.click(screen.getByRole("option", { name: /Codex/ }));
-    fireEvent.change(screen.getByLabelText("Search every agent’s models"), { target: { value: "bad-id" } });
-    fireEvent.click(await screen.findByRole("option", { name: /Use bad-id/ }));
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/back was refused too: the worker and the reviewer share a vendor/));
-    expect(screen.getByRole("alert").textContent).toContain("that model is not one codex has");
   });
 
   it("holds several worker programs: + adds a line, × removes one, a line picks its own program", async () => {
