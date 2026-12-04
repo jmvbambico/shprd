@@ -1278,9 +1278,11 @@ async fn task_decisions(
 /// task's review (accepted as is, fix it, follow-up task), as an event.
 async fn answer_remark(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Result<Json<AskReply>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let body: crate::dto::AnswerRemarkRequest = serde_json::from_slice(&body)
         .map_err(|err| ApiReject::bad_request(format!("the body is not an answer: {err}")))?;
     let repo = state.repo.clone();
@@ -1363,9 +1365,11 @@ struct UploadQuery {
 /// service never opens a path a session named.
 async fn chat_upload(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     Query(query): Query<UploadQuery>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let uploads = crate::attachments::uploads_dir(&state.state_dir);
     let name = query.name.unwrap_or_default();
     let id = blocking(move || crate::attachments::stage(&uploads, &name, &body)).await??;
@@ -1375,8 +1379,10 @@ async fn chat_upload(
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on.
 async fn chat_answer(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ChatAnswerReply>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || chat::answer(&state, &body)).await?;
     Ok(Json(answer?))
 }
@@ -1384,8 +1390,10 @@ async fn chat_answer(
 /// `POST /api/chat/stop`: press Escape in a space's agent, as the person.
 async fn chat_stop(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     body: Bytes,
 ) -> Result<Json<ChatStopReply>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let answer = blocking(move || chat::stop(&state, &body)).await?;
     Ok(Json(answer?))
 }
@@ -1662,8 +1670,10 @@ async fn agent_output(
 /// `POST /api/agents/{id}/attach`: what to bind a real terminal to.
 async fn agent_attach(
     State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<crate::dto::AgentAttachDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
     let live = state.live.clone();
     Ok(Json(blocking(move || live.attach(&id)).await??))
 }

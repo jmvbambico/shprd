@@ -949,3 +949,62 @@ async fn a_stale_session_cannot_chat_answer_or_add_a_task() {
         assert_eq!(stale.json()["code"], json!("reauth"), "{uri}");
     }
 }
+
+/// MS5 (rest of S32, NS10): a stale session may not answer a review remark,
+/// upload to a chat, answer or stop an agent's dialog, or attach to a
+/// terminal; the token door is not refused for staleness.
+#[tokio::test]
+async fn a_stale_session_cannot_answer_upload_stop_or_attach() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let calls = || {
+        [
+            ("/api/tasks/T1/remarks/answer", json!({})),
+            ("/api/chat/upload?name=shprd-test.txt", json!({})),
+            ("/api/chat/answer", json!({})),
+            ("/api/chat/stop", json!({})),
+            ("/api/agents/A1/attach", json!({})),
+        ]
+    };
+    fixture.clock.advance(5 * 60 + 1);
+    for (uri, body) in calls() {
+        let stale = fixture
+            .send(
+                Call::post(uri, body)
+                    .with_cookie(&cookie)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.json()["code"], json!("reauth"), "{uri}");
+        let token = fixture
+            .send(
+                Call::post(uri, json!({}))
+                    .with_token(&fixture.token)
+                    .with_write_header(),
+            )
+            .await;
+        assert_ne!(
+            token.json().get("code"),
+            Some(&json!("reauth")),
+            "{uri}: the token door is not stale: {:?}",
+            token.body
+        );
+        if uri.starts_with("/api/chat/upload") {
+            // The token door still answers: the upload is staged.
+            assert_eq!(token.status, StatusCode::OK, "{uri}: {:?}", token.body);
+            assert!(
+                token.json().get("upload").is_some(),
+                "{uri}: {:?}",
+                token.body
+            );
+        }
+    }
+}

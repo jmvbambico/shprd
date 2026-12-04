@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import type { ChatMessageDto } from "../gen";
 import {
   COORDINATOR,
@@ -59,6 +59,8 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
   // The terminal question just answered (its id), until the record moves on; and why a press failed.
   const [answered, setAnswered] = useState<string | null>(null);
   const [answerFailure, setAnswerFailure] = useState<string | null>(null);
+  // A dialog answer the service refused for a stale password: held, asked inline, sent once after the login.
+  const [heldAnswer, setHeldAnswer] = useState<{ id: string; option: number } | null>(null);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
@@ -80,8 +82,9 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     if (graceTimer.current !== null) {
       clearTimeout(graceTimer.current);
     }
+    setHeldAnswer(null);
     try {
-      await client.answerChat({ space, id, option });
+      await client.answerChat({ space, id, option }, { inlineReauth: true });
       retry();
       // The keys are pressed blind: a question the record still shows after the grace was not taken.
       graceTimer.current = setTimeout(() => {
@@ -89,6 +92,10 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       }, ANSWER_GRACE_MS);
     } catch (failure) {
       setAnswered(null);
+      if (failure instanceof ApiError && failure.code === "reauth") {
+        setHeldAnswer({ id, option });
+        return;
+      }
       setAnswerFailure(failure instanceof Error ? failure.message : "The answer did not go through.");
     }
   }
@@ -257,6 +264,18 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
             </button>
           ) : null}
         </p>
+      ) : null}
+
+      {heldAnswer !== null ? (
+        <InlinePassword
+          client={client}
+          onAccepted={() => {
+            const held = heldAnswer;
+            setHeldAnswer(null);
+            void answer(held.id, held.option);
+          }}
+          onCancel={() => setHeldAnswer(null)}
+        />
       ) : null}
 
       {needsPassword ? <InlinePassword client={client} onAccepted={() => void sendAfterLogin()} onCancel={dropHeld} /> : null}
