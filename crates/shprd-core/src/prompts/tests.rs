@@ -983,6 +983,11 @@ fn worker_and_coordinator_wordings_are_current_and_retired_ones_upgrade() {
             WORKER_M11_PRE_PROOF_UI_DIGEST,
         ),
         (
+            "worker",
+            WORKER_M13_PRE_PRIVATE_EXEC,
+            WORKER_M13_PRE_PRIVATE_EXEC_DIGEST,
+        ),
+        (
             "assistant",
             ASSISTANT_M11_PRE_BOARD_BUTTONS,
             ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST,
