@@ -168,6 +168,16 @@ const WORKER_M11_PRE_PROOF_UI: &str =
 const WORKER_M11_PRE_PROOF_UI_DIGEST: &str =
     "ab87d69308fd98f689bade382009f5a76a09d9bc864157359c08ef44b8c7caa5";
 
+/// The worker wording before it named `shprd exec --private` as the way to run
+/// anything away from the live Herdr and the live shprd home.
+#[cfg(test)]
+const WORKER_M13_PRE_PRIVATE_EXEC: &str =
+    include_str!("../../../data/templates/history/worker-m13-pre-private-exec.md");
+
+/// The SHA-256 of [`WORKER_M13_PRE_PRIVATE_EXEC`].
+const WORKER_M13_PRE_PRIVATE_EXEC_DIGEST: &str =
+    "1bd1a405fafd2eecc1dd5194316724a7ac0791d3751c473385495bb19e6cfe30";
+
 /// The worker's retired defaults.
 const WORKER_OLD: &[&str] = &[
     WORKER_FIRST_DIGEST,
@@ -180,6 +190,7 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M11_SCOPE_DIGEST,
     WORKER_M11_PRE_REAL_DATA_DIGEST,
     WORKER_M11_PRE_PROOF_UI_DIGEST,
+    WORKER_M13_PRE_PRIVATE_EXEC_DIGEST,
 ];
 
 /// The backup wording M9.5 shipped, retired for the same reason as the worker's:
