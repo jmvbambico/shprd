@@ -773,6 +773,44 @@ export function openAddTask() {
   run("layout.show", { id: "panel" });
 }
 
+/**
+ * The shared key the palette's "Accept task…" and "Open task…" write before they open
+ * Jump (`{mode: "accept" | "open", at}`): a palette entry can open a mod but cannot hand
+ * it props, so the mode travels in shared state and Jump takes it once, as it opens.
+ */
+export const PICK_KEY = "shprd.jump.mode";
+
+/**
+ * A palette entry heard by the always-shown tab bar (`shprd-tabs`): New task is the form
+ * Ctrl+Shift+N opens; Accept and Open open Jump's popup in that pick mode. Returns whether
+ * the command was one of the three.
+ */
+export function paletteCommand(command) {
+  if (command === "palette-new") {
+    openAddTask();
+    return true;
+  }
+  if (command === "palette-accept" || command === "palette-open") {
+    setShared(PICK_KEY, { mode: command.slice("palette-".length), at: Date.now() });
+    run("mod.open", { name: "shprd-jump" });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * What a palette pick does once a task row is chosen (the popup has closed): Accept opens
+ * the Accept dialog exactly as the Tasks pane's Accept does (`openAccept` with the
+ * `task.accept` press, so the user-key rules are the dialog's own, never skipped); Open
+ * opens the task's tab. `pick` is `pickTarget(...)`, `task` the board's task, `herdr` the
+ * task's Herdr space (or null).
+ */
+export function runPick(pick, task, herdr = null) {
+  if (!pick) return null;
+  if (pick.accept) return openAccept({ task: pick.accept, title: pick.title, snapshot: task ?? undefined, press: "task.accept" });
+  return openTaskChat({ task: pick.task, herdr });
+}
+
 /** The New space dialog: a folder, Browse… and Create (`shprd-newspace`). */
 export function openNewSpace() {
   return openOverlay({

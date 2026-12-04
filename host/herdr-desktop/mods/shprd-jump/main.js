@@ -27,11 +27,11 @@ import {
   v_flex,
   v_virtual_list,
 } from "gpui-base";
-import { closeOverlay, props, run, spaces, theme } from "herdr";
+import { closeOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
 import { attach } from "./lib/client.js";
-import { JUMP, JUMP_WORDS, jumpItems, jumpRows, jumpTarget, rowHeight } from "./lib/jump.js";
-import { openTaskChat, statusGlyph } from "./lib/panel.js";
+import { JUMP, JUMP_WORDS, PICK_WORDS, jumpItems, jumpRows, jumpTarget, pickMode, pickTarget, rowHeight } from "./lib/jump.js";
+import { PICK_KEY, openTaskChat, runPick, statusGlyph } from "./lib/panel.js";
 import { herdrSpaceOf } from "./lib/tree.js";
 import { RADIUS, TEXT, status as statusOf, tone } from "./lib/tokens.js";
 
@@ -52,7 +52,10 @@ export default class Jump extends View {
     this.down = false;
     this.more = new Set();
     this.sel = null;
-    this.input = InputState.new({ placeholder: JUMP_WORDS.placeholder });
+    // Opened from the command palette ("Accept task…", "Open task…"): the mode is taken once.
+    this.mode = pickMode(shared(PICK_KEY));
+    if (this.mode) setShared(PICK_KEY, { mode: null, at: Date.now() });
+    this.input = InputState.new({ placeholder: this.mode ? PICK_WORDS[this.mode].placeholder : JUMP_WORDS.placeholder });
     this.input.on("change", (_event, cx) => {
       this.sel = null;
       this.more.clear();
@@ -101,6 +104,14 @@ export default class Jump extends View {
 
   /** Runs a row's pick; the popup closes unless the pick only unfolds a group. */
   go(row, cx) {
+    if (this.mode) {
+      const pick = pickTarget(this.mode, row);
+      if (!pick) return;
+      closeOverlay(props()?.overlay);
+      const task = (this.state?.tasks ?? []).find((entry) => entry.id === (pick.accept ?? pick.task));
+      runPick(pick, task, herdrSpaceOf(this.state, task?.space ?? null, spaces() ?? []));
+      return;
+    }
     const target = jumpTarget(row);
     if (!target) return;
     if (target.more) {
@@ -223,7 +234,7 @@ export default class Jump extends View {
     const t = theme();
     const colors = tone(t);
     const query = this.input.value().trim();
-    const rows = jumpRows(jumpItems(this.state, spaces() ?? [], query), this.more);
+    const rows = jumpRows(jumpItems(this.state, spaces() ?? [], query, this.mode), this.more);
     const pickable = rows.filter((row) => row.kind !== "head");
     const at = Math.max(0, pickable.findIndex((row) => row.key === this.sel));
     const current = (this.current = pickable[at] ?? null);
@@ -248,7 +259,7 @@ export default class Jump extends View {
             .gap(4)
             .text_size(TEXT.body)
             .text_color(t.dim)
-            .child(this.loading ? JUMP_WORDS.loading : query ? JUMP_WORDS.none : JUMP_WORDS.empty)
+            .child(this.loading ? JUMP_WORDS.loading : query ? JUMP_WORDS.none : this.mode ? PICK_WORDS[this.mode].empty : JUMP_WORDS.empty)
         : null;
     const sizes = rows.map(rowHeight);
     const listHeight = Math.min(LIST_MAX, sizes.reduce((a, b) => a + b, 0));
@@ -307,7 +318,7 @@ export default class Jump extends View {
                 // Rows take no handlers: the list says which one was pressed.
                 .on_item_click((key, cx) =>
                   this.go(
-                    jumpRows(jumpItems(this.state, spaces() ?? [], this.input.value().trim()), this.more).find(
+                    jumpRows(jumpItems(this.state, spaces() ?? [], this.input.value().trim(), this.mode), this.more).find(
                       (row) => row.key === key && row.kind !== "head",
                     ),
                     cx,

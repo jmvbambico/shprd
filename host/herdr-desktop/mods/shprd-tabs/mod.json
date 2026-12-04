@@ -1,3 +1,8 @@
 {
-  "place": "none"
+  "place": "none",
+  "palette": [
+    { "title": "shprd: Accept task…", "command": "shprd-tabs.palette-accept", "words": "accept ready merge approve task shprd" },
+    { "title": "shprd: Open task…", "command": "shprd-tabs.palette-open", "words": "open go task tab chat shprd" },
+    { "title": "shprd: New task…", "command": "shprd-tabs.palette-new", "words": "new add create task shprd" }
+  ]
 }
