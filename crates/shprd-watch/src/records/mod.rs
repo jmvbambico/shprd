@@ -479,6 +479,12 @@ pub fn chat_tail(program: &str, at: &(impl locate::Where + ?Sized), cwd: &Path) 
                 if let Some((person, words)) = conversation_line(program, line)
                     && !words.trim().is_empty()
                 {
+                    if person {
+                        if tail.last_person.as_deref() == Some(words.as_str()) {
+                            return;
+                        }
+                        tail.last_person = Some(words.clone());
+                    }
                     if person && !tail.brief_seen {
                         tail.brief_seen = true;
                         return;
@@ -567,6 +573,11 @@ fn conversation_line(program: &str, line: &serde_json::Value) -> Option<(bool, S
                     if payload.get("role").and_then(|v| v.as_str()) == Some("assistant") =>
                 {
                     Some((false, value_words(payload.get("content")?)))
+                }
+                (Some("response_item"), _)
+                    if payload.get("role").and_then(|v| v.as_str()) == Some("user") =>
+                {
+                    Some((true, value_words(payload.get("content")?)))
                 }
                 (Some("event_msg"), Some("user_message")) => Some((
                     true,
@@ -768,6 +779,9 @@ fn scan_cache() -> &'static ProgressCache<Scan> {
 #[derive(Clone, Default)]
 struct TailProgress {
     brief_seen: bool,
+    /// The last person's words, so a Codex line recorded twice (as a
+    /// `response_item` and as an `event_msg`) is kept once.
+    last_person: Option<String>,
     said: std::collections::VecDeque<(bool, String)>,
 }
 
@@ -1075,6 +1089,18 @@ mod tests {
         assert!(!tail.contains("the brief"), "{tail}");
         assert!(tail.contains("agent: I am halfway"), "{tail}");
         assert!(tail.contains("person: carry on"), "{tail}");
+    }
+
+    #[test]
+    fn a_codex_response_item_user_line_is_a_person_in_the_chat_tail() {
+        let line: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"try again"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            conversation_line("codex", &line),
+            Some((true, "try again".to_string()))
+        );
     }
 
     #[test]
