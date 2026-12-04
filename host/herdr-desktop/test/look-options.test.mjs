@@ -70,3 +70,17 @@ test("ink on a program's surface is legible both ways", () => {
   assert.equal(surfaceInk({ x: 1 }, "#ffffff").foreground, "#000000");
   assert.equal(surfaceInk({ x: 1 }, "#101010").x, 1);
 });
+
+test("a panel is flush with pane gaps off and its own card with gaps on, read live", async () => {
+  const { setLayoutOptions } = await import("./stub-herdr.js");
+  const { flushPanel } = await import("../mods/lib/panel.js");
+  setLayoutOptions({});
+  assert.equal(flushPanel(), true);
+  setLayoutOptions({ pane_gaps: "off" });
+  assert.equal(flushPanel(), true);
+  for (const gap of ["4", "8", "12"]) {
+    setLayoutOptions({ pane_gaps: gap });
+    assert.equal(flushPanel(), false, gap);
+  }
+  setLayoutOptions({});
+});

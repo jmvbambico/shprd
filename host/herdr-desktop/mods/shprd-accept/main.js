@@ -58,7 +58,7 @@ import {
   whereNow,
   words,
 } from "./lib/accept.js";
-import { button as panelButton, openAccept, openSettings, segmented, statusGlyph } from "./lib/panel.js";
+import { button as panelButton, openAccept, openSettings, panelSurface, segmented, statusGlyph } from "./lib/panel.js";
 import { needsUserKey } from "./lib/userkey.js";
 import { finish } from "./lib/optimistic.js";
 import { taskLook } from "./lib/spaces.js";
@@ -531,16 +531,10 @@ export default class Accept extends View {
           .on_click(() => this.review(task))
           .child(rowVerb(task))
       : null;
-    return v_flex()
-      .size_full()
+    return panelSurface(t, v_flex())
       .pt(8)
       .pb(12)
       .gap(12)
-      .bg(t.background)
-      .border_1()
-      .border_color(t.border)
-      .rounded(RADIUS.panel)
-      .overflow_hidden()
       .child(
         v_flex()
           .flex_none()

@@ -17,24 +17,33 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { openOverlay, panes, run, setShared, shared, spaces } from "herdr";
+import { layoutOptions, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
 import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
 /**
- * A card: the panel's rounded, bordered background. Every panel in the layout is
- * one, and a pane frame uses the same 10/1 treatment so a panel and a pane read
- * as siblings (Shepherdr's rule).
+ * True when the layout's Pane gaps option is off (the default look): the panel
+ * sits flush in the sheet, so it draws no frame of its own. Read live, so
+ * switching the option redraws.
  */
+export function flushPanel() {
+  const gaps = layoutOptions()?.pane_gaps;
+  return gaps === undefined || gaps === null || gaps === "off";
+}
+
+/**
+ * Styles a panel's outer surface: with pane gaps on, its own rounded, bordered
+ * card (the same 10/1 treatment as a pane, so they read as siblings); with gaps
+ * off, flush: background only, the sheet's one divider is the only line.
+ */
+export function panelSurface(t, el) {
+  const flat = el.size_full().bg(t.background);
+  return flushPanel() ? flat : flat.border_1().border_color(t.border).rounded(RADIUS.panel).overflow_hidden();
+}
+
+/** A card: the panel's surface (see `panelSurface`) around its children. */
 export function card(t, children) {
-  return v_flex()
-    .size_full()
-    .bg(t.background)
-    .border_1()
-    .border_color(t.border)
-    .rounded(RADIUS.panel)
-    .overflow_hidden()
-    .children(children);
+  return panelSurface(t, v_flex()).children(children);
 }
 
 /** A panel's 42 px header row: its title, then whatever sits at the right. */
