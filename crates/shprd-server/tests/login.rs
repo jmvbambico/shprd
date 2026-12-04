@@ -613,6 +613,57 @@ async fn a_destructive_action_needs_the_password_again_after_five_minutes() {
     assert_ne!(after.status, StatusCode::UNAUTHORIZED, "{:?}", after.body);
 }
 
+/// SHP-232 (older medium beside MS5): the rest of the actions that change a
+/// task or an agent need a fresh password through a session too; the token door
+/// does not.
+#[tokio::test]
+async fn a_stale_session_cannot_stop_retry_resend_review_again_reopen_or_readmit() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let bodies = [
+        json!({"kind": "task.stop", "task": "T1"}),
+        json!({"kind": "task.retry", "task": "T1"}),
+        json!({"kind": "task.resend_brief", "task": "T1"}),
+        json!({"kind": "task.review_again", "task": "T1"}),
+        json!({"kind": "task.reopen", "task": "T1"}),
+        json!({"kind": "agent.readmit", "agent": "shprd-test", "reason": "no"}),
+    ];
+    fixture.clock.advance(5 * 60 + 1);
+    for body in bodies {
+        let kind = body["kind"].clone();
+        let stale = fixture
+            .send(
+                Call::post("/api/action", body.clone())
+                    .with_cookie(&cookie)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.json()["code"], json!("reauth"), "{kind}");
+        let token = fixture
+            .send(
+                Call::post("/api/action", body)
+                    .with_token(&fixture.token)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_ne!(
+            token.status,
+            StatusCode::UNAUTHORIZED,
+            "{kind}: {:?}",
+            token.body
+        );
+    }
+}
+
 #[tokio::test]
 async fn accepting_a_task_needs_the_password_again_like_dropping_does() {
     let fixture = Fixture::new().with_password();

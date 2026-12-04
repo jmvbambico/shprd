@@ -1473,8 +1473,9 @@ impl Action {
     ///
     /// Through the session door these need a password entered in the last five
     /// minutes ([`crate::remote`]); the loopback token door is exempt because the
-    /// token is already local. Dropping a task and accepting one (which merges
-    /// its work) are the two today; "stop everything" joins them when its action
+    /// token is already local. Dropping a task, accepting one (which merges
+    /// its work), starting, stopping, retrying, reopening, re-sending a brief,
+    /// asking for a new review and readmitting an agent all count; "stop everything" joins them when its action
     /// exists. It is one place so the rule cannot drift.
     pub fn is_destructive(&self) -> bool {
         matches!(
@@ -1484,6 +1485,12 @@ impl Action {
                 | Self::TaskAccept { .. }
                 | Self::TaskOverride { .. }
                 | Self::TaskStart { .. }
+                | Self::TaskStop { .. }
+                | Self::TaskRetry { .. }
+                | Self::TaskResendBrief { .. }
+                | Self::TaskReviewAgain { .. }
+                | Self::TaskReopen { .. }
+                | Self::AgentReadmit { .. }
         )
     }
 

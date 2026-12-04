@@ -107,6 +107,35 @@ describe("AskCard buttons", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("holds a refused card action and sends it after the login; a dismissed prompt drops it (SHP-232)", async () => {
+    let tries = 0;
+    const { api } = scripted({
+      "POST /api/action": () => (++tries === 1 ? refusal(401, "reauth", "enter your password again") : json(200, { ok: true })),
+      "POST /api/login": json(200, { ok: true }),
+    });
+    const resend: Card = {
+      ...need,
+      buttons: [
+        { id: "resend", label: "Resend brief", payload: { kind: "task.resend_brief", task: "T1" }, confirm: false, local: null },
+      ],
+    };
+    const onAnswered = vi.fn(async () => undefined);
+    render(<AskCard client={api} card={resend} onAnswered={onAnswered} />);
+    fireEvent.click(screen.getByRole("button", { name: "Resend brief" }));
+    await waitFor(() => expect(tries).toBe(1));
+    await api.login("pw", false);
+    await waitFor(() => expect(tries).toBe(2));
+    await waitFor(() => expect(onAnswered).toHaveBeenCalledTimes(1));
+
+    tries = 0;
+    fireEvent.click(screen.getByRole("button", { name: "Resend brief" }));
+    await waitFor(() => expect(tries).toBe(1));
+    api.dismissReauth();
+    await api.login("pw", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tries).toBe(1);
+  });
+
   it("reads again after a refused card action (ND10)", async () => {
     const { api } = scripted({ "POST /api/action": refusal(409, "conflict", "already decided") });
     const onAnswered = vi.fn(async () => undefined);
