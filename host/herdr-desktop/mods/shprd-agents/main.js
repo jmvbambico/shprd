@@ -18,6 +18,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, knownAgents, layoutOptions, nextCommand, run, setShared, spaces, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import { agentsMoved } from "./lib/agentwatch.js";
 import { UNCHANGED, attach, downNotice, forgetAll, heldLine, onNoService, onReadError, singleFlight } from "./lib/client.js";
 import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./lib/panel.js";
@@ -53,7 +54,7 @@ export default class Agents extends View {
     this.refresh();
     // Every space's agents come in one conditional read, so a space that is not shown
     // is as live as the shown one; nothing here follows the shown repository.
-    cx.timer.every(BEAT_MS, (cx) => this.refresh(cx));
+    everyVisible(cx, BEAT_MS, (cx) => this.refresh(cx));
     // Commands, for a key, the palette or a script: `grouped` flips the toggle and
     // `open:<agent id>` does what a click on that row does.
     cx.spawn(async () => {

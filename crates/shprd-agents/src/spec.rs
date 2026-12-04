@@ -131,6 +131,16 @@ pub struct BlockingPrompt {
     pub name: String,
     /// Case-insensitive screen substring that means the prompt is showing.
     pub pattern: String,
+    /// More case-insensitive substrings that must all be on screen with
+    /// `pattern` for the prompt to count as showing. A generic footer such as
+    /// `Esc to close` is not enough alone, so a dialog names its heading too.
+    #[serde(default)]
+    pub also: Vec<String>,
+    /// How many of the last screen lines are searched. Absent means the
+    /// caller's default; a short window keeps scrollback that only quotes the
+    /// dialog from matching.
+    #[serde(default)]
+    pub lines: Option<usize>,
     /// The text of the menu choice shprd may take for a person, e.g.
     /// `Yes, I trust this folder`: it moves the highlight to the line naming it
     /// and presses Enter. Absent means the prompt is only reported, never
