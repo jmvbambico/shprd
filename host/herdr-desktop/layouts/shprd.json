@@ -2,7 +2,213 @@
   "id": "root",
   "cloned_from": {
     "name": "main",
-    "version": "0.1.15"
+    "version": "0.1.20"
+  },
+  "options": {
+    "pane_gaps": {
+      "kind": "choice",
+      "label": "Pane gaps",
+      "description": "Space between split panes.",
+      "default": "off",
+      "choices": [
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "4",
+          "label": "4"
+        },
+        {
+          "value": "8",
+          "label": "8"
+        },
+        {
+          "value": "12",
+          "label": "12"
+        }
+      ],
+      "set": {
+        "4": {
+          "sheet": {
+            "background": "chrome",
+            "corners": null,
+            "gap": 4,
+            "divider": null
+          },
+          "main": {
+            "background": "chrome",
+            "content": {
+              "pane": {
+                "gap": 4,
+                "border": {
+                  "width": 1,
+                  "color": "border"
+                },
+                "corners": {
+                  "radii": [
+                    11,
+                    11,
+                    11,
+                    11
+                  ],
+                  "outside": "chrome"
+                }
+              }
+            }
+          },
+          "panel": {
+            "background": "background",
+            "corners": {
+              "radii": [
+                11,
+                11,
+                11,
+                11
+              ],
+              "outside": "chrome"
+            },
+            "padding": 0
+          }
+        },
+        "8": {
+          "sheet": {
+            "background": "chrome",
+            "corners": null,
+            "gap": 8,
+            "divider": null
+          },
+          "main": {
+            "background": "chrome",
+            "content": {
+              "pane": {
+                "gap": 8,
+                "border": {
+                  "width": 1,
+                  "color": "border"
+                },
+                "corners": {
+                  "radii": [
+                    11,
+                    11,
+                    11,
+                    11
+                  ],
+                  "outside": "chrome"
+                }
+              }
+            }
+          },
+          "panel": {
+            "background": "background",
+            "corners": {
+              "radii": [
+                11,
+                11,
+                11,
+                11
+              ],
+              "outside": "chrome"
+            },
+            "padding": 0
+          }
+        },
+        "12": {
+          "sheet": {
+            "background": "chrome",
+            "corners": null,
+            "gap": 12,
+            "divider": null
+          },
+          "main": {
+            "background": "chrome",
+            "content": {
+              "pane": {
+                "gap": 12,
+                "border": {
+                  "width": 1,
+                  "color": "border"
+                },
+                "corners": {
+                  "radii": [
+                    11,
+                    11,
+                    11,
+                    11
+                  ],
+                  "outside": "chrome"
+                }
+              }
+            }
+          },
+          "panel": {
+            "background": "background",
+            "corners": {
+              "radii": [
+                11,
+                11,
+                11,
+                11
+              ],
+              "outside": "chrome"
+            },
+            "padding": 0
+          }
+        }
+      }
+    },
+    "sidebar_button": {
+      "kind": "choice",
+      "label": "Sidebar button",
+      "description": "What clicking the sidebar button does.",
+      "default": "rail",
+      "choices": [
+        {
+          "value": "rail",
+          "label": "Fold to rail"
+        },
+        {
+          "value": "hide",
+          "label": "Hide"
+        }
+      ]
+    },
+    "space_marks": {
+      "kind": "choice",
+      "label": "Space marks",
+      "description": "How spaces are marked in the sidebar.",
+      "default": "dots",
+      "choices": [
+        {
+          "value": "dots",
+          "label": "Dots"
+        },
+        {
+          "value": "letters",
+          "label": "Letters"
+        },
+        {
+          "value": "none",
+          "label": "None"
+        }
+      ]
+    },
+    "helpers": {
+      "kind": "choice",
+      "label": "Helpers",
+      "description": "How an agent's helpers start in the agents list. Your own folds are kept.",
+      "default": "show",
+      "choices": [
+        {
+          "value": "show",
+          "label": "Show"
+        },
+        {
+          "value": "folded",
+          "label": "Folded"
+        }
+      ]
+    }
   },
   "type": "row",
   "children": [
@@ -83,7 +289,7 @@
             "mod": "shprd-tabs"
           },
           "size": {
-            "px": 42
+            "px": 46
           },
           "window_drag": true
         },
@@ -92,164 +298,195 @@
           "type": "row",
           "children": [
             {
-              "id": "main",
-              "type": "block",
-              "content": {
-                "tab": "active",
-                "pane": {
-                  "header": {
-                    "content": {
-                      "mod": "shprd-pane"
-                    },
-                    "reveal": "always",
-                    "height": 30,
-                    "position": "top"
-                  },
-                  "background": "background",
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  },
-                  "focus": {
-                    "width": 1,
-                    "color": "accent"
-                  },
-                  "radius": 10,
-                  "gap": 8,
-                  "lone": true
-                }
-              }
-            },
-            {
-              "id": "panel",
-              "type": "column",
+              "id": "sheet",
+              "type": "row",
+              "background": "background",
+              "corners": {
+                "radii": [
+                  11,
+                  11,
+                  11,
+                  11
+                ],
+                "outside": "chrome"
+              },
               "children": [
                 {
-                  "id": "panel-body",
-                  "type": "stack",
-                  "size": {
-                    "weight": 1
+                  "id": "main",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 1,
+                      "background": "background",
+                      "border": {
+                        "width": 1,
+                        "color": "background"
+                      },
+                      "focus": {
+                        "width": 1,
+                        "color": "accent"
+                      },
+                      "focus_lone": false,
+                      "veil": 0.15,
+                      "lone": true,
+                      "header": {
+                        "content": {
+                          "mod": "shprd-pane"
+                        },
+                        "program_background": true,
+                        "height": 30
+                      }
+                    }
                   },
+                  "background": "border"
+                },
+                {
+                  "id": "panel",
+                  "type": "column",
                   "children": [
                     {
-                      "id": "files",
-                      "type": "block",
-                      "content": {
-                        "mod": "files"
-                      }
-                    },
-                    {
-                      "id": "changes",
-                      "type": "block",
-                      "content": {
-                        "mod": "changes"
-                      }
-                    },
-                    {
-                      "id": "tasks",
+                      "id": "panel-body",
                       "type": "stack",
+                      "size": {
+                        "weight": 1
+                      },
                       "children": [
                         {
-                          "id": "tasks-list",
+                          "id": "files",
                           "type": "block",
                           "content": {
-                            "mod": "shprd-tasks"
+                            "mod": "files",
+                            "props": {
+                              "bare": true
+                            }
                           }
                         },
                         {
-                          "id": "tasks-thread",
-                          "type": "column",
+                          "id": "changes",
+                          "type": "block",
+                          "content": {
+                            "mod": "changes",
+                            "props": {
+                              "bare": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "tasks",
+                          "type": "stack",
                           "children": [
                             {
-                              "id": "tasks-thread-head",
+                              "id": "tasks-list",
                               "type": "block",
                               "content": {
-                                "mod": "shprd-accept",
-                                "props": {
-                                  "head": true
-                                }
-                              },
-                              "size": {
-                                "px": 127
+                                "mod": "shprd-tasks"
                               }
                             },
                             {
-                              "id": "tasks-thread-body",
-                              "type": "stack",
+                              "id": "tasks-thread",
+                              "type": "column",
                               "children": [
                                 {
-                                  "id": "tasks-thread-chat",
+                                  "id": "tasks-thread-head",
                                   "type": "block",
                                   "content": {
-                                    "mod": "shprd-chat",
+                                    "mod": "shprd-accept",
                                     "props": {
-                                      "thread": true
+                                      "head": true
                                     }
+                                  },
+                                  "size": {
+                                    "px": 127
                                   }
                                 },
                                 {
-                                  "id": "tasks-thread-term",
-                                  "type": "block",
-                                  "content": {
-                                    "agent": "focused"
-                                  }
-                                },
-                                {
-                                  "id": "tasks-thread-stream",
-                                  "type": "block",
-                                  "content": {
-                                    "mod": "shprd-task-view",
-                                    "props": {
-                                      "view": "stream"
+                                  "id": "tasks-thread-body",
+                                  "type": "stack",
+                                  "children": [
+                                    {
+                                      "id": "tasks-thread-chat",
+                                      "type": "block",
+                                      "content": {
+                                        "mod": "shprd-chat",
+                                        "props": {
+                                          "thread": true
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "id": "tasks-thread-term",
+                                      "type": "block",
+                                      "content": {
+                                        "agent": "focused"
+                                      }
+                                    },
+                                    {
+                                      "id": "tasks-thread-stream",
+                                      "type": "block",
+                                      "content": {
+                                        "mod": "shprd-task-view",
+                                        "props": {
+                                          "view": "stream"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "id": "tasks-thread-pr",
+                                      "type": "block",
+                                      "content": {
+                                        "mod": "shprd-task-pr"
+                                      }
+                                    },
+                                    {
+                                      "id": "tasks-thread-artifacts",
+                                      "type": "block",
+                                      "content": {
+                                        "mod": "shprd-task-view",
+                                        "props": {
+                                          "view": "artifacts"
+                                        }
+                                      }
                                     }
-                                  }
-                                },
-                                {
-                                  "id": "tasks-thread-pr",
-                                  "type": "block",
-                                  "content": {
-                                    "mod": "shprd-task-pr"
-                                  }
-                                },
-                                {
-                                  "id": "tasks-thread-artifacts",
-                                  "type": "block",
-                                  "content": {
-                                    "mod": "shprd-task-view",
-                                    "props": {
-                                      "view": "artifacts"
-                                    }
-                                  }
+                                  ],
+                                  "active": "tasks-thread-chat"
                                 }
                               ],
-                              "active": "tasks-thread-chat"
+                              "resizable": false
                             }
                           ],
-                          "background": "background",
-                          "border": {
-                            "width": 1,
-                            "color": "border"
-                          },
-                          "radius": 10,
-                          "resizable": false
+                          "active": "tasks-list"
                         }
                       ],
-                      "active": "tasks-list"
+                      "active": "tasks"
                     }
                   ],
-                  "active": "tasks"
+                  "resizable": false,
+                  "size": {
+                    "px": 510
+                  },
+                  "min": 280,
+                  "max": 900,
+                  "padding": [
+                    1,
+                    0
+                  ]
                 }
               ],
-              "resizable": false,
+              "divider": {
+                "width": 1,
+                "color": "border"
+              }
+            },
+            {
+              "id": "sheet-right-margin",
+              "type": "row",
               "size": {
-                "px": 510
+                "px": 8
               },
-              "min": 280,
-              "max": 900
+              "children": []
             }
           ],
-          "padding": 8,
-          "gap": 8,
           "floating": [
             {
               "id": "toasts",
@@ -259,7 +496,16 @@
               "edge": "bottom",
               "align": "end"
             }
-          ]
+          ],
+          "resizable": false
+        },
+        {
+          "id": "work-bottom",
+          "type": "row",
+          "size": {
+            "px": 8
+          },
+          "children": []
         },
         {
           "id": "status",
@@ -275,18 +521,16 @@
       "resizable": false
     }
   ],
-  "background": "canvas",
+  "background": "chrome",
   "terminal_padding": [
     14,
     12
   ],
-  "divider": {
-    "width": 1,
-    "color": "border"
-  },
   "titlebar": "none",
   "terminal_menu": "shprd-menu",
-  "link_handlers": ["shprd-link"],
+  "link_handlers": [
+    "shprd-link"
+  ],
   "traffic_lights": [
     12,
     16

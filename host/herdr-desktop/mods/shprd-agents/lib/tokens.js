@@ -257,3 +257,31 @@ export function desktopWords(body, taskId = "") {
   if (!/shprd approve|approve .*(on the forge|pull request)|waiting for your approval/i.test(text)) return text;
   return `${taskId ? `${taskId} is ready. ` : "It is ready. "}Accept it in the Tasks pane.`;
 }
+
+/**
+ * The theme read on a solid program colour (`#rrggbb`): the ink that stays legible
+ * on it, the way Herdr's own header reads. Pass the result where the theme goes.
+ */
+export function surfaceInk(theme, background) {
+  const rgb = [1, 3, 5].map((i) => parseInt(background.slice(i, i + 2), 16));
+  const linear = (channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  const light = 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+  const ink = (light + 0.05) / 0.05 >= 1.05 / (light + 0.05) ? 0 : 255;
+  const mix = (weight) =>
+    "#" + rgb.map((channel) => Math.round(channel + (ink - channel) * weight).toString(16).padStart(2, "0")).join("");
+  const foreground = mix(1);
+  return {
+    ...theme,
+    foreground,
+    muted: foreground,
+    dim: mix(0.78),
+    hover: mix(0.12),
+    accent: foreground,
+    working: foreground,
+    blocked: foreground,
+    done: foreground,
+  };
+}

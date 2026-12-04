@@ -379,3 +379,24 @@ export function pickOpen(overrides, space, picked) {
   if (picked === space.id) toggleOpen(overrides, space, picked);
   else overrides.set(space.id, true);
 }
+
+/** The marks a space can wear, one per hue: the same eight everywhere. */
+const MARK_HUES = ["#c678dd", "#e5c07b", "#5aa7ff", "#3fbf7f", "#e06c75", "#56b6c2", "#d19a66", "#98c379"];
+
+/**
+ * The mark in front of a space's name for the layout's "Space marks" option:
+ * `dots` (a color dot), `letters` (a colored square with the name's first letter
+ * or leading emoji) or `none` (shprd's own: nothing is drawn). The hue comes from
+ * the name, so a space keeps its color; anything else reads as dots.
+ */
+export function spaceMark(name, mode) {
+  if (mode === "none") return null;
+  const text = String(name ?? "").trim();
+  let hash = 0;
+  for (const ch of text) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  const color = MARK_HUES[hash % MARK_HUES.length];
+  if (mode !== "letters") return { kind: "dot", color, text: "" };
+  // The first user-visible character: an emoji stays whole.
+  const first = [...text.replace(/^shprd\s*·\s*/i, "")][0] ?? "?";
+  return { kind: "letter", color, text: first.toUpperCase() };
+}

@@ -16,13 +16,13 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, knownAgents, nextCommand, run, setShared, spaces, theme } from "herdr";
+import { agents, knownAgents, layoutOptions, nextCommand, run, setShared, spaces, theme } from "herdr";
 
 import { agentsMoved } from "./lib/agentwatch.js";
 import { UNCHANGED, attach, downNotice, forgetAll, heldLine, onNoService, onReadError, singleFlight } from "./lib/client.js";
 import { activeTaskId, harnessIcons, note, openTaskChat, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, TEXT, tone } from "./lib/tokens.js";
-import { agentRows, herdrSpaceOf, mergeViews } from "./lib/tree.js";
+import { agentRows, foldHelpers, herdrSpaceOf, mergeViews } from "./lib/tree.js";
 import { writePick } from "./lib/picks.js";
 
 
@@ -166,7 +166,10 @@ export default class Agents extends View {
     if (agentsMoved(this, agents())) this.cx.spawn(() => this.refresh());
     const t = theme();
     const colors = tone(t);
-    const rows = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;
+    // The layout's Helpers option, read live; the person's own folds sit over it.
+    const helpers = layoutOptions()?.helpers === "folded" ? "folded" : "show";
+    const all = this.state ? agentRows(this.state, { grouped: this.grouped, icons: this.icons }) : null;
+    const rows = all === null ? null : foldHelpers(all, { mode: helpers, overrides: this.load("helpers", {}) });
     const line = heldLine(this);
     const held = line ? [note(t, line)] : [];
     const body = [
@@ -175,14 +178,16 @@ export default class Agents extends View {
         ? [note(t, this.failure ?? (this.state === null ? "Loading…" : "No run yet."))]
         : rows.length === 0
           ? [note(t, "No agents running.")]
-          : rows.map((row) => (row.kind === "head" ? this.head(t, row) : this.row(t, colors, row)))),
+          : rows.map((row) =>
+              row.kind === "head" ? this.head(t, row) : row.kind === "fold" ? this.foldRow(t, row) : this.row(t, colors, row),
+            )),
     ];
     return v_flex()
       .size_full()
       .min_h(0)
       .bg(t.chrome)
       .text_size(TEXT.body)
-      .child(this.title(t, rows === null ? 0 : rows.filter((row) => row.kind === "agent").length))
+      .child(this.title(t, rows === null ? 0 : (all ?? []).filter((row) => row.kind === "agent").length))
       .child(v_flex().flex_1().min_h(0).px(8).pb(10).gap(1).overflow_y_scrollbar().mode("always").children(body));
   }
 
@@ -230,6 +235,28 @@ export default class Agents extends View {
       .bg(this.grouped ? t.accent : t.raised)
       .when(this.grouped, (el) => el.justify_end())
       .child(div().w(8).h(8).rounded(4).bg(this.grouped ? t.background : t.dim));
+  }
+
+  /** A space's "N helpers" row: ▸ folded, ▾ shown; the person's click is kept per space. */
+  foldRow(t, row) {
+    return h_flex()
+      .id(`agents-${row.id}`)
+      .h(22)
+      .flex_none()
+      .px(8)
+      .gap(6)
+      .items_center()
+      .rounded(RADIUS.control)
+      .text_size(TEXT.label)
+      .text_color(t.dim)
+      .cursor_pointer()
+      .hover((style) => style.bg(t.hover).text_color(t.foreground))
+      .on_click(() => {
+        this.save("helpers", { ...this.load("helpers", {}), [row.space]: !row.folded });
+        this.cx.notify();
+      })
+      .child(row.folded ? "▸" : "▾")
+      .child(row.name);
   }
 
   /** A group's heading: the space's name and how many agents are in it. */
