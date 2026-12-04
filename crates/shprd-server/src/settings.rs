@@ -174,8 +174,8 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
     let sent = std::iter::once((&request.key, &request.value))
         .chain(request.also.iter().map(|more| (&more.key, &more.value)));
     for (name, json) in sent {
-        let key = Key::parse(name)
-            .map_err(|err| ApiReject::bad_request(format!("`{name}`: {err}")))?;
+        let key =
+            Key::parse(name).map_err(|err| ApiReject::bad_request(format!("`{name}`: {err}")))?;
         let value = match json {
             Some(json) => Some(Value::from_json(json).ok_or_else(|| {
                 ApiReject::bad_request(format!(
@@ -217,10 +217,7 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
     // already in the file is not this write's to answer, so only the new ones
     // count.
     let before = check(&loaded.resolve(None), &checker);
-    let after = check(
-        &loaded.preview_all(&scope, &changes, None),
-        &checker,
-    );
+    let after = check(&loaded.preview_all(&scope, &changes, None), &checker);
     let introduced = after.introduced(&before);
     if !introduced.is_empty() {
         return Err(ApiReject::refused(format!(

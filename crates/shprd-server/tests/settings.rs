@@ -841,11 +841,19 @@ async fn a_repo_program_switch_goes_through_with_values_that_fit_it() {
     let (status, reply) = fixture
         .put(json!({"key": "roles.worker.agent", "value": "codex", "for_repo": true}))
         .await;
-    assert_ne!(status, StatusCode::OK, "the program alone does not fit: {reply}");
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the program alone does not fit: {reply}"
+    );
     let (status, reply) = fixture
         .put(json!({"key": "roles.worker.perm", "value": "read-only", "for_repo": true}))
         .await;
-    assert_ne!(status, StatusCode::OK, "the mode alone does not fit claude: {reply}");
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the mode alone does not fit claude: {reply}"
+    );
     let (status, reply) = fixture
         .put(json!({
             "key": "roles.worker.agent", "value": "codex", "for_repo": true,
@@ -858,6 +866,9 @@ async fn a_repo_program_switch_goes_through_with_values_that_fit_it() {
     assert_eq!(row(&document, "roles.worker.perm")["value"], "read-only");
     assert_eq!(row(&document, "roles.worker.perm")["source"], "repo_entry");
     // Everywhere is not touched.
-    assert_eq!(row(&document, "roles.worker.perm")["yours"], "bypassPermissions");
+    assert_eq!(
+        row(&document, "roles.worker.perm")["yours"],
+        "bypassPermissions"
+    );
     assert!(fixture.settings_text().contains("bypassPermissions"));
 }

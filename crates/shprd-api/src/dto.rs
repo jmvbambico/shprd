@@ -2421,6 +2421,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<SettingsValueDto>(cfg)?,
         one::<SettingsDto>(cfg)?,
         one::<SettingsPutDto>(cfg)?,
+        one::<SettingsAlsoDto>(cfg)?,
         one::<SettingsWriteDto>(cfg)?,
         one::<PromptDto>(cfg)?,
         one::<PromptStateDto>(cfg)?,
