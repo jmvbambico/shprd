@@ -37,6 +37,31 @@ export const JUMP_WORDS = {
   down: "This repository's service is not up yet: only this window's spaces are listed.",
 };
 
+/**
+ * shprd's entries in Herdr's command palette (`mod.json` "palette" of `shprd-tabs`,
+ * the always-shown mod that hears them). Kept here so a test holds `mod.json` to it.
+ */
+export const PALETTE = [
+  { title: "shprd: Accept task…", command: "shprd-tabs.palette-accept", words: "accept ready merge approve task shprd" },
+  { title: "shprd: Open task…", command: "shprd-tabs.palette-open", words: "open go task tab chat shprd" },
+  { title: "shprd: New task…", command: "shprd-tabs.palette-new", words: "new add create task shprd" },
+];
+
+/** The box's words for a palette pick. */
+export const PICK_WORDS = {
+  accept: { placeholder: "Accept which task? (Ready tasks)", empty: "No task is ready to accept." },
+  open: { placeholder: "Open which task?", empty: "No tasks yet." },
+};
+
+/** How long a palette request stays fresh. */
+const PICK_FRESH_MS = 5000;
+
+/** The mode a fresh palette request names, or null. */
+export function pickMode(req, now = Date.now()) {
+  if (!req || (req.mode !== "accept" && req.mode !== "open")) return null;
+  return now - Number(req.at ?? 0) < PICK_FRESH_MS ? req.mode : null;
+}
+
 /** The group headings, in the order they are drawn. */
 export const GROUPS = { space: "Spaces", task: "Tasks" };
 
@@ -54,12 +79,14 @@ function rank(task) {
  * A dropped task is history and is found only by typing something, as
  * Shepherdr's archived tasks are.
  */
-export function jumpItems(state, list = [], query = "") {
+export function jumpItems(state, list = [], query = "", mode = null) {
   const q = String(query ?? "").trim();
   const index = spaceIndex(list);
   const out = [];
+  // A palette pick lists tasks only (Accept: the Ready ones).
+  const picking = mode === "accept" || mode === "open";
 
-  const coordinator = index.coordinator ? coordinatorRow(state, index.coordinator) : null;
+  const coordinator = !picking && index.coordinator ? coordinatorRow(state, index.coordinator) : null;
   if (coordinator) {
     const space = index.coordinator;
     if (matches(q, coordinator.label, roleTitle(state, "coordinator"), "Coordinator", space.name, space.folder, coordinator.sub)) {
@@ -74,7 +101,7 @@ export function jumpItems(state, list = [], query = "") {
       });
     }
   }
-  for (const space of list ?? []) {
+  for (const space of picking ? [] : list ?? []) {
     if (splitSpaceName(space?.name).kind !== "other") continue;
     if (!matches(q, space.name, space.folder)) continue;
     out.push({
@@ -92,7 +119,8 @@ export function jumpItems(state, list = [], query = "") {
     (a, b) => rank(a) - rank(b) || String(a.id).localeCompare(String(b.id)),
   );
   for (const task of tasks) {
-    if (task?.status === "dropped" && q === "") continue;
+    if (task?.status === "dropped" && (q === "" || picking)) continue;
+    if (mode === "accept" && task?.derived?.status !== "ready") continue;
     const status = task?.derived?.status ?? "to_do";
     const word = (STATUS[status] ?? STATUS.to_do).word;
     const line = secondLine(task);
@@ -148,4 +176,14 @@ export function jumpTarget(row) {
   if (row.kind === "more") return { more: row.group };
   if (row.kind === "space") return { command: "space.select", args: { id: row.id } };
   return { task: row.id, title: row.label };
+}
+
+/**
+ * What a palette pick does with a task row: Accept opens the Accept dialog (the one
+ * the Tasks pane opens, with the press that goes through the user key), Open opens
+ * the task's tab.
+ */
+export function pickTarget(mode, row) {
+  if (!row || row.kind !== "task") return null;
+  return mode === "accept" ? { accept: row.id, title: row.label } : { task: row.id, title: row.label };
 }
