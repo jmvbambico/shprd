@@ -363,3 +363,54 @@ test("a Switch-agent list longer than the guess still fits the popup", () => {
   const big = tabMenuHeight(rows, { coordinator: true, installed: 11 });
   assert.ok(big >= guess + 5 * MENU.row, "five more programs add five rows");
 });
+
+// -- SHP-204: MD15 D31 -------------------------------------------------------------
+
+import { planRoleWrites, sendWrites } from "../mods/lib/settings.js";
+
+const mixed = (agentSource, modelSource, yours) => ({
+  values: [
+    { key: "roles.coordinator.agent", value: "claude", source: agentSource },
+    { key: "roles.coordinator.model", value: "opus", source: modelSource, ...(yours ? { yours } : {}) },
+  ],
+});
+
+test("MD15: agent under Everywhere and model under This repo: the switch clears the repo's model too", () => {
+  const plan = coordinatorSwitch(mixed("you", "repo_entry"), "pi");
+  assert.equal(plan.blocked, null);
+  const clear = plan.writes.find((w) => w.key === "roles.coordinator.model");
+  assert.ok(clear, "the model is cleared");
+  assert.equal(clear.value, null);
+  assert.equal(clear.repo, true, "in the repo's layer, where it lives");
+  const agent = plan.writes.find((w) => w.key === "roles.coordinator.agent");
+  assert.equal(agent.value, "pi");
+  assert.equal(agent.repo, false);
+  assert.ok(plan.writes.indexOf(clear) < plan.writes.indexOf(agent), "cleared before the program changes");
+});
+
+test("MD15: agent under This repo and model under Everywhere: written, never 'Switch Applies to'", () => {
+  const plan = coordinatorSwitch(mixed("repo_entry", "you"), "pi");
+  assert.equal(plan.blocked, null);
+  const clear = plan.writes.find((w) => w.key === "roles.coordinator.model");
+  assert.equal(clear.value, null);
+  assert.equal(clear.repo, false);
+  assert.equal(plan.writes.find((w) => w.key === "roles.coordinator.agent").repo, true);
+  // The person's own value under a repo's one is cleared as well.
+  const stacked = planRoleWrites(mixed("repo_entry", "repo_entry", "sonnet"), "coordinator",
+    { agent: "claude", model: "opus" }, { agent: "pi" }, "repo");
+  assert.deepEqual(stacked.writes.filter((w) => w.key.endsWith(".model")).map((w) => [w.repo, w.value, w.prior]),
+    [[false, null, "sonnet"], [true, null, "opus"]]);
+});
+
+test("MD15: a switch sends each write to its own layer and puts each back in its own", async () => {
+  const doc = mixed("you", "repo_entry");
+  const plan = coordinatorSwitch(doc, "pi");
+  const calls = [];
+  const put = async (key, value, repo) => {
+    calls.push([key, value, repo]);
+    if (key.endsWith(".agent") && value === "pi") throw Object.assign(new Error("no"), { code: "refused" });
+  };
+  const sent = await sendWrites(put, doc, plan.writes, plan.forRepo);
+  assert.ok(sent.error);
+  assert.deepEqual(calls.at(-1), ["roles.coordinator.model", "opus", true], "the repo's model goes back to the repo");
+});
