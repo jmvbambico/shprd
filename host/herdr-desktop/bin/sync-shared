@@ -23,6 +23,7 @@ check=0
 # module:space-separated mods that import it under `./lib/<module>`
 mods_for() {
   case "$1" in
+    panehead.js) echo "shprd-pane" ;;
     tokens.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view shprd-link" ;;
     status-table.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view shprd-link" ;;
     panel.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-task-view shprd-link" ;;

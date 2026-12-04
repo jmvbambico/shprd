@@ -32,6 +32,8 @@ import { h_flex } from "gpui-base";
 import { exec, hc, home, openOverlay, panes, props, run, shared, spaces, terminals, theme } from "herdr";
 
 import { CHAT_MOD, PARK_LABEL, TERMINAL_KEY, agentLabel, chatLabel, endAgent, paneChat } from "./lib/chat.js";
+import { gitBranch } from "./lib/client.js";
+import { fitHeader } from "./lib/panehead.js";
 import { menuHeight, MENU, paneMenu } from "./lib/menu.js";
 import { button, iconFile, openNeeds, segmented } from "./lib/panel.js";
 import { RADIUS, TEXT, surfaceInk } from "./lib/tokens.js";
@@ -56,9 +58,6 @@ async function app(name, args) {
   return out;
 }
 
-/** Under this width the header drops the word "Working…" and keeps its spinner. */
-const COMPACT_BELOW = 360;
-
 export default class Pane extends View {
   init(_props, cx) {
     this.cx = cx;
@@ -66,6 +65,21 @@ export default class Pane extends View {
     // The chat asks for its agent's terminal (`shprd.pane.terminal`, from its "Show
     // terminal" button); a header has no command of its own to be called, so it looks.
     cx.timer.every(500, (own) => this.takeTerminalRequest(own));
+    // The branch follows a checkout: HEAD is read again every 1.5 s, and the
+    // header redraws only when it changed.
+    cx.timer.every(1500, (own) => this.readBranch(own));
+  }
+
+  /** Reads the git branch of the folder the header shows (a checkout moves it). */
+  async readBranch(own) {
+    const folder = this.folder;
+    if (!folder) return;
+    const branch = await gitBranch(folder).catch(() => null);
+    if (branch !== this.gitBranchName || folder !== this.branchFolder) {
+      this.gitBranchName = branch;
+      this.branchFolder = folder;
+      own?.notify?.();
+    }
   }
 
   /** Switches this pane to Terminal when its chat asked for it. */
@@ -239,7 +253,22 @@ export default class Pane extends View {
           : (pane?.title ?? pane?.program?.name ?? "Terminal");
     const asking = isAgent && this.ending === true;
     const id = wired?.pane;
-    const compact = (this.width ?? Infinity) < COMPACT_BELOW;
+    const folderPath = pane?.cwd ?? self?.cwd ?? null;
+    if (folderPath !== this.folder) {
+      this.folder = folderPath;
+      this.readBranch(null);
+    }
+    const branchName = this.branchFolder === folderPath && this.gitBranchName ? this.gitBranchName : pane?.branch || self?.branch || "";
+    const stateWord = status === "working" ? "Working…" : status === "blocked" ? "Needs you" : "";
+    const fit = fitHeader({
+      width: this.width ?? Infinity,
+      name: String(name),
+      folder: this.short(folderPath),
+      branch: branchName,
+      state: stateWord,
+      switchWidth: view.canSwitch ? 104 : 0,
+    });
+    const compact = fit.stateIconOnly;
     return h_flex()
       .id(`pane-head-${id}`)
       .size_full()
@@ -264,16 +293,10 @@ export default class Pane extends View {
         own?.stop_propagation?.();
         this.menu(wired);
       })
-      .child(div().flex_none().max_w(260).min_w(0).truncate().font_medium().text_color(t.foreground).child(name))
-      // The folder gives way first; the gap after it pushes the rest right.
-      .child(
-        div()
-          .flex_shrink_1()
-          .min_w(0)
-          .truncate()
-          .text_color(t.dim)
-          .child(pane?.branch || self?.branch ? `${this.short(pane?.cwd)} · ⎇ ${pane?.branch || self?.branch}` : this.short(pane?.cwd)),
-      )
+      .child(div().flex_none().whitespace_nowrap().font_medium().text_color(t.foreground).child(name))
+      // The folder, then the branch; each is already cut to fit (lib/panehead.js).
+      .child(div().flex_none().whitespace_nowrap().text_color(t.dim).child(fit.folder))
+      .when(Boolean(fit.branch), (el) => el.child(div().flex_none().whitespace_nowrap().text_color(t.dim).child(fit.branch)))
       .child(div().flex_1())
       // The state in words, at the right with the controls: "Working…" and its
       // spinner, "Needs you" as a pill, nothing at rest.
@@ -308,7 +331,7 @@ export default class Pane extends View {
               this.toCard(view);
               own?.notify?.();
             })
-            .child("Needs you"),
+            .child(compact ? "!" : "Needs you"),
         ),
       )
       // Ending an agent asks first, in place of the hover buttons.
