@@ -46,6 +46,16 @@ describe("TasksScreen states", () => {
     render(<TasksScreen client={none()} board={board(snapshot([]))} onOpen={vi.fn()} onReview={vi.fn()} />);
     expect(screen.getByText("No tasks yet.")).toBeDefined();
   });
+
+  it("a search that hides every row says no match, not 'No tasks yet'", () => {
+    const need = { seq: 1, body: "the self-update failed", default_action: "", kind: "decision", actions: [], key: "k", for_you: true };
+    const state = { ...snapshot([]), needs: [need] } as never;
+    render(<TasksScreen client={none()} board={board(state)} onOpen={vi.fn()} onReview={vi.fn()} />);
+    expect(screen.getAllByText("the self-update failed").length).toBeGreaterThan(0);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "zzz" } });
+    expect(screen.queryByText("No tasks yet.")).toBeNull();
+    expect(screen.getByText(/No tasks match/)).toBeDefined();
+  });
 });
 
 describe("TasksScreen with data", () => {

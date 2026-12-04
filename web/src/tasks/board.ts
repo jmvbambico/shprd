@@ -328,6 +328,21 @@ export interface Group {
   flat?: boolean;
   /** The integration pull request, drawn as the last row of "For you". */
   integration?: IntegrationPrDto;
+  /** The run-wide needs (no task), drawn as rows of "For you": each opens the coordinator's chat. */
+  runWide?: { key: string; text: string; sub: string }[];
+}
+
+/**
+ * The words under a run-wide row: the need's own second line, else what the
+ * coordinator does by default. The key is `needsYou`'s (`need:<seq>` when none).
+ */
+function runWideSub(state: SnapshotDto | null, key: string): string {
+  const need = (state?.needs ?? []).find((n) => (n.key ? n.key : `need:${n.seq}`) === key);
+  if (!need) {
+    return "";
+  }
+  const rest = need.body.split("\n").slice(1).join(" ").trim();
+  return rest !== "" ? rest : need.default_action;
 }
 
 /** What the list takes besides the board. */
@@ -394,8 +409,16 @@ export function listView(
     ...rest.filter((t) => word(t) === "ready"),
   ]);
   const pr = state?.integration_pr && (!searching || prFound(state.integration_pr, query)) ? state.integration_pr : null;
-  if (you.length > 0 || pr) {
+  const runWide = needsYou(state)
+    .items.filter((item) => item.kind === "run_wide")
+    .filter((item) => !searching || item.text.toLowerCase().includes(query.trim().toLowerCase()))
+    .map((item) => ({ key: item.key, text: item.text, sub: runWideSub(state, item.key) }));
+  if (you.length > 0 || pr || runWide.length > 0) {
     const group = make("you", "For you", you);
+    if (runWide.length > 0) {
+      group.runWide = runWide;
+      group.count += runWide.length;
+    }
     if (pr) {
       group.integration = pr;
       group.count += 1;
