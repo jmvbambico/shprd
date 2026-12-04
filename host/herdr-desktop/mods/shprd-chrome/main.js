@@ -377,7 +377,7 @@ export default class Chrome extends View {
   actions(t) {
     return [
       { id: "settings", word: "Settings", icon: "settings", color: t.muted, onClick: () => run("app.settings") },
-      { id: "shprd", word: "shprd", icon: "crook", color: t.muted, onClick: () => openSettings() },
+      { id: "shprd", word: "shprd", icon: "shprd-mark", color: t.muted, onClick: () => openSettings() },
       { id: "machine", word: "Add machine", icon: "plus", color: t.dim, onClick: () => run("mod.open", { name: "machine-add" }) },
     ];
   }

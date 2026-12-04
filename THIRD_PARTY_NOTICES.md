@@ -109,7 +109,7 @@ SOFTWARE.
   status glyphs — the ring, tick, merging, queued, scheduled and dashed shapes
   and the 20 pie steps — from `mods/tasks/{circle,tick,merging,queued,scheduled,off}.svg`
   and `mods/tasks/pie/*.svg`, with the status bar's and the foot's `monitor`,
-  `branch`, `plus`, `search`, `chevron-down` and `crook` from
+  `branch`, `plus`, `search` and `chevron-down` from
   `mods/workspace-chrome-shepherdr/`, the pane header's `unzoom` from
   `mods/pane-chat/`, all into `host/herdr-desktop/mods/shprd-tabs/icons/`, and the
   status glyph's drawing, the pane header's hover buttons and "End <agent>?"

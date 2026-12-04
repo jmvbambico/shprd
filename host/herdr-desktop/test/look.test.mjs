@@ -22,7 +22,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 test("every icon the window draws is shipped", () => {
   const names = [
-    "settings", "crook", "plug", "monitor", "branch", "plus", "search", "chevron-down",
+    "settings", "shprd-mark", "plug", "monitor", "branch", "plus", "search", "chevron-down",
     "split-right", "split-down", "zoom", "unzoom", "x", "spinner", "circle", "queued",
     "scheduled", "off", "tick", "merging",
   ];
