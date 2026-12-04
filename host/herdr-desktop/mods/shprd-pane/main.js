@@ -31,6 +31,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, hc, home, openOverlay, panes, props, run, shared, spaces, terminals, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import { CHAT_MOD, PARK_LABEL, TERMINAL_KEY, agentLabel, chatLabel, endAgent, paneChat } from "./lib/chat.js";
 import { menuHeight, MENU, paneMenu } from "./lib/menu.js";
 import { button, iconFile, openNeeds, segmented } from "./lib/panel.js";
@@ -65,7 +66,7 @@ export default class Pane extends View {
     this.terminalSeen = shared(TERMINAL_KEY)?.at ?? null;
     // The chat asks for its agent's terminal (`shprd.pane.terminal`, from its "Show
     // terminal" button); a header has no command of its own to be called, so it looks.
-    cx.timer.every(500, (own) => this.takeTerminalRequest(own));
+    everyVisible(cx, 500, (own) => this.takeTerminalRequest(own));
   }
 
   /** Switches this pane to Terminal when its chat asked for it. */

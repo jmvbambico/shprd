@@ -42,6 +42,7 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, hc, home, readTextFile, run, setShared, shared, spaces, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import {
   Client,
   SERVICE_STATUS,
@@ -94,8 +95,8 @@ export default class Chrome extends View {
     // (`lib/feed.js`); the panes read only when that token names a board they lack.
     this.reader = new BoardReader();
     this.reader.start(cx);
-    cx.timer.every(FLOOR_MS, (cx) => this.look(cx));
-    cx.timer.every(WATCH_MS, (cx) => {
+    everyVisible(cx, FLOOR_MS, (cx) => this.look(cx));
+    everyVisible(cx, WATCH_MS, (cx) => {
       // A switch of space is a repaint of the footer's words and, when the
       // spaces themselves changed, a word to the service: never a start.
       const folder = activeFolder();

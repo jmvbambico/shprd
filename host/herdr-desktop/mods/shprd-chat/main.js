@@ -32,6 +32,7 @@ import { View, div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, panes, props, setShared, shared, spaces, terminals, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
@@ -278,8 +279,8 @@ export default class Chat extends View {
     // The conversation's own floor: an agent's transcript moves with no ledger write, so
     // the chat page is read on it. The board and its asks are not (D18): they are read
     // when the window's one reader says the board moved (`lib/feed.js`), on [`beat`].
-    cx.timer.every(FLOOR_MS, (cx) => this.refresh(cx, "floor"));
-    cx.timer.every(BEAT_MS, (cx) => this.beat(cx));
+    everyVisible(cx, FLOOR_MS, (cx) => this.refresh(cx, "floor"));
+    everyVisible(cx, BEAT_MS, (cx) => this.beat(cx));
     // The app's way into a focusable mod (`herdr-app do shprd-chat.<command>`, the palette, a
     // key): one command at a time. A live check has no pointer or keyboard for the window, so
     // these press the composer's own handlers by name; each is the function the key or the

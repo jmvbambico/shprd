@@ -60,6 +60,7 @@ import { exec, home, readTextFile, shared, spaces } from "herdr";
 
 import { needsUserKey, settingNeedsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
+import { everyVisible } from "./visible.js";
 
 /** The first look at a service gives up after this many ms. */
 export const HEALTH_WAIT = 6000;
@@ -481,7 +482,7 @@ export function forgetAll(owner) {
 
 /** Notices a switch of space on a 300 ms beat: draws the cached board and reads at once. */
 export function watchSwitch(owner, cx) {
-  cx.timer.every(300, (cx) => {
+  everyVisible(cx, 300, (cx) => {
     if (!owner.cache || owner.cache.key() === owner.shownKey) return;
     syncRepo(owner);
     cx.notify();

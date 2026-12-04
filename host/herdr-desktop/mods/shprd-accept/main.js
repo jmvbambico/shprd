@@ -30,6 +30,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { closeOverlay, focused, layout, nextCommand, props, run, setShared, shared, terminals, theme } from "herdr";
 
+import { everyVisible } from "./lib/visible.js";
 import { RepoCache, activeFolder, attach, downNotice, ensureClient, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { finishReview, startReview } from "./lib/optimistic.js";
 import { actionBody, extraActions as more, rowVerb } from "./lib/board.js";
@@ -147,7 +148,7 @@ export default class Accept extends View {
       //
       // And it repaints only when what the head draws moved (D19): the task, the shown
       // view and the task's agent, or every few seconds for the ages it shows.
-      cx.timer.every(500, (cx) => {
+      everyVisible(cx, 500, (cx) => {
         this.settle();
         const task = this.selected();
         const agent = task ? threadAgent(this.state, task.id) : null;
