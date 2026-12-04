@@ -117,53 +117,49 @@ impl HerdrMux {
             let id = format!("shprd:{}", held.next.fetch_add(1, Ordering::Relaxed));
             (held.stream.take(), id)
         };
-        let mut stream = match taken {
-            Some(stream) => stream,
-            None => {
-                let connected = UnixStream::connect(path).ok().and_then(|stream| {
-                    stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
-                    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
-                    Some(BufReader::new(stream))
-                });
-                let Some(stream) = connected else {
-                    self.link_failed();
-                    return None;
-                };
-                stream
-            }
-        };
         let line = format!(
             "{}\n",
             json!({"id": id, "method": request.method, "params": request.params})
         );
-        let outcome = (|| {
-            stream.get_mut().write_all(line.as_bytes()).ok()?;
-            for _ in 0..=MAX_SKIPPED {
-                let mut reply = String::new();
-                let read = stream.by_ref().take(MAX_REPLY).read_line(&mut reply).ok()?;
-                if read == 0 || !reply.ends_with('\n') {
+        // A kept connection may have been closed by the host since the last
+        // reply (herdr hangs up after each one). A hang-up on a reused
+        // connection is not a failure: reconnect once and resend, with no
+        // back-off. Only a fresh connection that fails starts the back-off.
+        if let Some(mut stream) = taken {
+            match exchange(&mut stream, &line, &id) {
+                Exchange::Done(value) => return Some(self.keep(stream, value)),
+                Exchange::Closed => {}
+                Exchange::Failed => {
+                    self.link_failed();
                     return None;
                 }
-                let value: Value = serde_json::from_str(reply.trim()).ok()?;
-                if value.get("id").and_then(Value::as_str) == Some(id.as_str()) {
-                    return Some(value);
-                }
             }
-            None
-        })();
-        match outcome {
-            Some(value) => {
-                let mut held = self.link.lock().unwrap_or_else(|e| e.into_inner());
-                if held.stream.is_none() {
-                    held.stream = Some(stream);
-                }
-                Some(value)
-            }
-            None => {
+        }
+        let connected = UnixStream::connect(path).ok().and_then(|stream| {
+            stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+            stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+            Some(BufReader::new(stream))
+        });
+        let Some(mut stream) = connected else {
+            self.link_failed();
+            return None;
+        };
+        match exchange(&mut stream, &line, &id) {
+            Exchange::Done(value) => Some(self.keep(stream, value)),
+            Exchange::Closed | Exchange::Failed => {
                 self.link_failed();
                 None
             }
         }
+    }
+
+    /// Put a working connection back for the next call.
+    fn keep(&self, stream: BufReader<UnixStream>, value: Value) -> Value {
+        let mut held = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        if held.stream.is_none() {
+            held.stream = Some(stream);
+        }
+        value
     }
 
     /// Drop the kept connection and leave the socket alone for a while.
@@ -172,6 +168,55 @@ impl HerdrMux {
         held.stream = None;
         held.retry_at = Some(std::time::Instant::now() + BACKOFF);
     }
+}
+
+/// How one request on one connection ended.
+enum Exchange {
+    Done(Value),
+    /// The host had hung up (a broken pipe, a reset, or end of file before any
+    /// reply byte): worth one reconnect.
+    Closed,
+    /// A timeout, a bad reply or an oversize line: no resend.
+    Failed,
+}
+
+/// Write `line` and read the reply whose id is `id`.
+fn exchange(stream: &mut BufReader<UnixStream>, line: &str, id: &str) -> Exchange {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    if let Err(error) = stream.get_mut().write_all(line.as_bytes()) {
+        return match error.kind() {
+            BrokenPipe | ConnectionReset | ConnectionAborted => Exchange::Closed,
+            _ => Exchange::Failed,
+        };
+    }
+    for skipped in 0..=MAX_SKIPPED {
+        let mut reply = String::new();
+        match stream.by_ref().take(MAX_REPLY).read_line(&mut reply) {
+            Ok(0) if skipped == 0 => return Exchange::Closed,
+            Ok(0) => return Exchange::Failed,
+            Ok(_) => {}
+            Err(error) => {
+                return match error.kind() {
+                    ConnectionReset | ConnectionAborted | UnexpectedEof | BrokenPipe
+                        if skipped == 0 =>
+                    {
+                        Exchange::Closed
+                    }
+                    _ => Exchange::Failed,
+                };
+            }
+        }
+        if !reply.ends_with('\n') {
+            return Exchange::Failed;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(reply.trim()) else {
+            return Exchange::Failed;
+        };
+        if value.get("id").and_then(Value::as_str) == Some(id) {
+            return Exchange::Done(value);
+        }
+    }
+    Exchange::Failed
 }
 
 /// What the CLI would have printed for `reply`.
@@ -351,22 +396,33 @@ mod tests {
         assert_eq!(answer_from(&read, &ok).unwrap().stdout, "hi");
     }
 
-    /// A host that hangs up costs one failed call; the CLI then carries the
-    /// calls for a while instead of reconnecting on every one.
+    /// MA3: herdr hangs up after each reply. Three calls in a row are all
+    /// served over the socket, no process is started, and no back-off starts.
+    /// Before: the second call met the dead kept stream and failed, then every
+    /// call for 10 s went to the CLI.
     #[test]
-    fn a_dropped_connection_backs_off_to_the_cli() {
+    fn a_host_that_hangs_up_after_each_reply_still_serves_every_call() {
         let dir = tempfile::tempdir().unwrap();
-        // The host hangs up after one reply.
         let (path, connections, requests) = host(dir.path(), 1, answers);
         let mux = mux(&path);
         let pane = shprd_mux::PaneId::new("w1:p1");
-        assert!(mux.state_of(&pane).is_ok());
-        // The second request meets the hang-up; this mux has no CLI to fall
-        // back to, so it is an error, and no later call touches the socket.
+        for _ in 0..3 {
+            assert_eq!(mux.state_of(&pane).unwrap(), shprd_mux::AgentState::Working);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        assert!(mux.link.lock().unwrap().retry_at.is_none(), "no back-off");
+    }
+
+    /// A host that is gone entirely costs one failed call; the CLI then
+    /// carries the calls for a while.
+    #[test]
+    fn a_dead_host_backs_off_to_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mux = mux(&dir.path().join("none.sock"));
+        let pane = shprd_mux::PaneId::new("w1:p1");
         assert!(mux.state_of(&pane).is_err());
-        assert!(mux.state_of(&pane).is_err());
-        assert_eq!(connections.load(Ordering::SeqCst), 1);
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(mux.link.lock().unwrap().retry_at.is_some());
     }
 
     /// A silent host holds one call for one timeout, not the link: while that

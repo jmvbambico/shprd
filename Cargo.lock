@@ -1916,6 +1916,7 @@ dependencies = [
  "shprd-mux",
  "tempfile",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

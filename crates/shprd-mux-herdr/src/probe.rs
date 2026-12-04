@@ -9,7 +9,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -140,12 +140,54 @@ pub(crate) fn build(version: String, protocol: u32, methods: &[String]) -> Probe
     }
 }
 
+/// The socket path the way the herdr CLI finds it, and where it came from.
+///
+/// In order: the adapter's own socket, `HERDR_SOCKET_PATH`,
+/// `$XDG_CONFIG_HOME/herdr/herdr.sock`, then `<home>/.config/herdr/herdr.sock`
+/// (`home` is the adapter's `HOME` override, else `$HOME`). The environment is
+/// passed in so the lookup is testable without `set_var`.
+pub(crate) fn resolve_socket(
+    explicit: Option<&Path>,
+    home: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<(PathBuf, &'static str)> {
+    let non_empty = |name: &str| env(name).filter(|v| !v.is_empty());
+    if let Some(path) = explicit {
+        return Some((path.to_path_buf(), "adapter"));
+    }
+    if let Some(path) = non_empty("HERDR_SOCKET_PATH") {
+        return Some((PathBuf::from(path), "HERDR_SOCKET_PATH"));
+    }
+    if let Some(dir) = non_empty("XDG_CONFIG_HOME") {
+        return Some((
+            PathBuf::from(dir).join("herdr").join("herdr.sock"),
+            "XDG_CONFIG_HOME default",
+        ));
+    }
+    let home = home
+        .map(Path::to_path_buf)
+        .or_else(|| non_empty("HOME").map(PathBuf::from))?;
+    Some((
+        home.join(".config").join("herdr").join("herdr.sock"),
+        "home default",
+    ))
+}
+
 impl HerdrMux {
+    /// The socket this adapter talks to: the one it was given, else
+    /// `HERDR_SOCKET_PATH`, else herdr's own default (see [`resolve_socket`]).
+    /// Which one is used is logged once.
     pub(crate) fn socket_path(&self) -> Result<PathBuf, ProbeError> {
-        self.socket
-            .clone()
-            .or_else(|| std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from))
-            .ok_or_else(|| ProbeError::Unreachable("no socket path is known".into()))
+        let env = |name: &str| std::env::var_os(name);
+        let (path, source) = resolve_socket(self.socket.as_deref(), self.home.as_deref(), &env)
+            .ok_or_else(|| ProbeError::Unreachable("no socket path is known".into()))?;
+        if !self
+            .socket_logged
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::info!(socket = %path.display(), source, "herdr socket path");
+        }
+        Ok(path)
     }
 
     /// Ping the TUI socket and read the method list, and remember the result.
@@ -259,6 +301,38 @@ mod tests {
     #[test]
     fn a_schema_without_methods_is_malformed() {
         assert!(matches!(parse_methods("{}"), Err(ProbeError::Malformed(_))));
+    }
+
+    /// MA12: with no variable set, herdr's default socket path is found.
+    #[test]
+    fn the_default_socket_is_found_without_the_variable() {
+        let none = |_: &str| None;
+        let xdg = |n: &str| (n == "XDG_CONFIG_HOME").then(|| "/x/cfg".into());
+        let home = |n: &str| (n == "HOME").then(|| "/h".into());
+        let var = |n: &str| (n == "HERDR_SOCKET_PATH").then(|| "/v.sock".into());
+        assert_eq!(resolve_socket(None, None, &none), None);
+        assert_eq!(
+            resolve_socket(None, None, &xdg).unwrap().0,
+            PathBuf::from("/x/cfg/herdr/herdr.sock")
+        );
+        assert_eq!(
+            resolve_socket(None, None, &home).unwrap().0,
+            PathBuf::from("/h/.config/herdr/herdr.sock")
+        );
+        assert_eq!(
+            resolve_socket(None, None, &var).unwrap().0,
+            PathBuf::from("/v.sock")
+        );
+        // The adapter's own socket wins over everything.
+        let own = Path::new("/own.sock");
+        assert_eq!(resolve_socket(Some(own), None, &var).unwrap().0, own);
+        // The adapter's HOME override beats the process's HOME.
+        assert_eq!(
+            resolve_socket(None, Some(Path::new("/p")), &home)
+                .unwrap()
+                .0,
+            PathBuf::from("/p/.config/herdr/herdr.sock")
+        );
     }
 
     #[test]
