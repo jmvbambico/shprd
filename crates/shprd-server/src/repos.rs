@@ -970,6 +970,9 @@ async fn health_repos(
     })))
 }
 
+/// How long `GET /api/live-agents` waits for one repository's board.
+const LIVE_AGENTS_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// `GET /api/live-agents`: every repository's live agents in one answer, for the
 /// sidebar's Agents list, which shows them across all spaces. One read of the
 /// cached boards instead of a request per repository. `?since=<version>` (or
@@ -981,11 +984,30 @@ async fn live_agents(
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    // Every repository is read at once, each with its own budget: one whose
+    // board is slow to build answers from its last board, marked `stale`, and
+    // goes on building in the background for the next read.
+    let reads = registry
+        .counted()
+        .into_iter()
+        .map(|(repo, state)| async move {
+            let root = state.repo.clone();
+            let build = tokio::spawn(async move { crate::api::board_agents(&state).await });
+            let view = match tokio::time::timeout(LIVE_AGENTS_BUDGET, build).await {
+                Ok(Ok(Ok(view))) => Some((view, false)),
+                // A board that cannot be built, or a build that overran: the last one.
+                _ => crate::api::last_board_agents(&root).map(|view| (view, true)),
+            };
+            (repo, view)
+        });
     let mut repos = Vec::new();
-    for (repo, state) in registry.counted() {
-        // A repository whose board cannot be built is left out, not the whole answer.
-        if let Ok(view) = crate::api::board_agents(&state).await {
-            repos.push(serde_json::json!({"repo": repo.id, "view": *view}));
+    for (repo, view) in futures_util::future::join_all(reads).await {
+        match view {
+            Some((view, stale)) => {
+                repos.push(serde_json::json!({"repo": repo.id, "view": *view, "stale": stale}));
+            }
+            // Never built and slow: still named, so the list says so.
+            None => repos.push(serde_json::json!({"repo": repo.id, "view": null, "stale": true})),
         }
     }
     let body = serde_json::to_vec(&serde_json::json!({ "repos": repos })).unwrap_or_default();

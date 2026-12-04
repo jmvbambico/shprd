@@ -55,8 +55,12 @@ const LINE = 18;
 const EXPIRE_MS = 1000;
 /** How long to wait before looking for a service that is not there, ms. */
 const RETRY_MS = 5000;
-/** The long poll's wait in seconds: the loop sits in the old repository's poll for at most this long. */
-const TOAST_POLL_WAIT = 5;
+/**
+ * The long poll's wait in seconds. It is only a slow backstop now: the reader's token
+ * (`look`) wakes the toasts the moment a board moves, so an idle window asks once per
+ * this wait instead of every five seconds (MD6).
+ */
+const TOAST_POLL_WAIT = 20;
 
 /** How many dismissed toast ids the copy remembers. */
 const DISMISSED_KEPT = 200;
@@ -216,7 +220,18 @@ export default class Toasts extends View {
           const answer = await this.client.state(this.state?.version ?? null);
           if (answer === UNCHANGED) return;
           this.state = answer;
-          this.absorb([], this.state);
+          // The events since the cursor, read at once (the token says the board moved),
+          // so the long poll is not what tells the news.
+          let events = [];
+          if (this.since !== null) {
+            const change = await this.client.changes(this.since, 0);
+            if (change) {
+              const ahead = Number.isInteger(change.seq) ? change.seq : this.since;
+              this.since = Math.max(this.since, ahead);
+              events = change.events ?? [];
+            }
+          }
+          this.absorb(events, this.state);
           cx.notify();
         } catch {
           this.client = null;

@@ -237,3 +237,25 @@ test("ND24: two repositories with standing failures are each told once, and a pa
   const passed = { tasks: [{ id: "T9", attempts: [{ gates: [{ gate: "review", passed: true }] }] }] };
   assert.deepEqual(newsItems([{ seq: 5, kind: "gate_failed", task: "T9" }], passed), []);
 });
+
+test("MD6: a board that moved on the reader's token brings the events with it, so the toasts need no fast poll of their own", async () => {
+  const view = new Toasts();
+  view.items = [];
+  view.dismissed = new Set();
+  view.passTold = new Map();
+  view.since = 3;
+  const asked = [];
+  view.client = {
+    state: async () => ({ seq: 9, version: "v2", tasks: [] }),
+    changes: async (since, wait) => {
+      asked.push([since, wait]);
+      return { seq: 9, events: [] };
+    },
+  };
+  const cx = { spawn: (f) => f(), notify() {} };
+  view.reload(cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(asked, [[3, 0]], "the events since the cursor are read once, at once");
+  assert.equal(view.since, 9);
+  assert.equal(view.state.version, "v2");
+});

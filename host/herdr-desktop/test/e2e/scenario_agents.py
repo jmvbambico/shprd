@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--mods", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--hold", action="store_true")
+    ap.add_argument("--stale", action="store_true", help="SHP-203: make beta's board build really slow (a git that sleeps there) and shoot the stale note")
     args = ap.parse_args()
     binary = os.path.abspath(args.shprd)
     binary_dir = os.path.dirname(binary)
@@ -46,6 +47,11 @@ def main():
     os.makedirs(fakebin)
     shutil.copy(f"{HERE}/fake_claude.py", f"{fakebin}/claude")
     os.chmod(f"{fakebin}/claude", 0o755)
+    slow_flag = f"{base}/slow-beta"
+    with open(f"{fakebin}/git", "w") as f:
+        # Inert until `slow-beta` exists; then every git run in beta's folder takes 30 s, so beta's board build is slow for real.
+        f.write(f'#!/bin/sh\nif [ -f "{slow_flag}" ]; then case "$PWD $*" in *"/proj/beta"*) sleep 30;; esac; fi\nexec /usr/bin/git "$@"\n')
+    os.chmod(f"{fakebin}/git", 0o755)
     zdot = f"{base}/zdot"
     os.makedirs(zdot)
     open(f"{zdot}/.zshrc", "w").write(f'export PATH="{fakebin}:{binary_dir}:$PATH"\n')
@@ -137,6 +143,14 @@ def main():
         time.sleep(6)
         json.dump(sc.ls(e), open(f"{out}/ls-after-click.json", "w"), indent=1)
         sc.shot(e, out, "3-after-click-beta-row")
+        if args.stale:
+            open(slow_flag, "w").close()
+            sc.say("beta's git is now slow: its next board build overruns the budget")
+            time.sleep(45)
+            sc.shot(e, out, "4-stale-note")
+            stale = sc.api(e, "GET", "/api/live-agents", folders["alpha"])
+            json.dump(stale, open(f"{out}/live-agents-stale.json", "w"), indent=1)
+            sc.say("stale flags: " + json.dumps([[r["repo"], r.get("stale")] for r in stale.get("repos", [])]))
         if args.hold:
             open(f"{base}/env.sh", "w").write("".join(f"export {k}='{v}'\n" for k, v in e.items()))
             sc.say(f"HOLD base={base}")

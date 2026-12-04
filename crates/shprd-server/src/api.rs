@@ -961,9 +961,8 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     // requests wait for the one build instead of each running their own. A hit
     // costs a few `stat`s and a reference count: no fold, no settings read, no
     // clone and no serialization.
-    static CACHE: std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>> = std::sync::Mutex::new(Vec::new());
     let fresh = |key: &BoardKey| {
-        CACHE.lock().ok().and_then(|cache| {
+        board_cache().lock().ok().and_then(|cache| {
             cache
                 .iter()
                 .find(|(repo, board)| {
@@ -1006,7 +1005,7 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
         agents,
     });
     if key.is_some()
-        && let Ok(mut cache) = CACHE.lock()
+        && let Ok(mut cache) = board_cache().lock()
     {
         cache.retain(|(repo, _)| *repo != state.repo);
         cache.push((state.repo.clone(), board.clone()));
@@ -1035,6 +1034,31 @@ fn agents_view(snapshot: &SnapshotDto) -> serde_json::Value {
         "tasks": tasks,
         "role_titles": snapshot.role_titles,
     })
+}
+
+/// The last Agents-list view built for `repo`, however old: what the list shows
+/// of a repository whose board is slow to build, marked stale.
+pub(crate) fn last_board_agents(repo: &Path) -> Option<Arc<serde_json::Value>> {
+    board_cache()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(path, _)| path == repo)
+        .map(|(_, board)| board.agents.clone())
+}
+
+/// Holds `repo`'s board build lock, so its next build waits: how a test makes a
+/// repository slow.
+#[doc(hidden)]
+pub async fn hold_board_build(repo: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    build_lock(repo).lock_owned().await
+}
+
+type BoardCache = std::sync::Mutex<Vec<(PathBuf, Arc<Board>)>>;
+
+fn board_cache() -> &'static BoardCache {
+    static CACHE: BoardCache = std::sync::Mutex::new(Vec::new());
+    &CACHE
 }
 
 /// The Agents-list view of one repository, from the cached board (rebuilt only

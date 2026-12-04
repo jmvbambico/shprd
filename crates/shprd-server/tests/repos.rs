@@ -706,6 +706,47 @@ async fn one_read_lists_every_repositorys_space_and_a_held_version_answers_304()
 }
 
 #[tokio::test]
+async fn a_slow_repository_is_marked_stale_and_does_not_hold_up_the_others() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    let (_b, blog) = folder("blog");
+    for path in [&shop, &blog] {
+        fx.call("POST", "/api/repos", Some(json!({"folder": path})))
+            .await;
+    }
+    // Both boards built once, so each has a last board.
+    let (_, first) = fx.call("GET", "/api/live-agents", None).await;
+    assert!(
+        first["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["stale"] == false),
+        "{first}"
+    );
+    // Hold the shop's build, and move its log so the cached board is not fresh.
+    let roots = fx.service.registry().list();
+    let held_root = roots.iter().find(|r| r.root.contains("shop")).unwrap();
+    let _held = shprd_server::api::hold_board_build(Path::new(&held_root.root)).await;
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let started = std::time::Instant::now();
+    let (status, all) = fx.call("GET", "/api/live-agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "waited for the held repository: {:?}",
+        started.elapsed()
+    );
+    let repos = all["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "{all}");
+    for repo in repos {
+        let is_shop = repo["view"]["spaces"][0]["id"] == "sp-shop";
+        assert_eq!(repo["stale"], is_shop, "{repo}");
+        assert!(repo["view"].is_object(), "the last board stays: {repo}");
+    }
+}
+
+#[tokio::test]
 async fn delete_repos_refuses_a_space_with_an_unfinished_task() {
     let fx = fixture().await;
     let (_dir, shop) = folder("shop");
