@@ -38,7 +38,7 @@ import {
   encodeLine,
   selectionLabel,
   selectionWrites,
-  roleWrites,
+  planRoleWrites,
   sendWrites,
   switchFailure,
   LEVEL,
@@ -628,53 +628,48 @@ test("a program that needs a provider is added with a model of a vendor the othe
   assert.equal(newLine(doc, roster, "reviewer").model, "Command Code/deepseek/deepseek-v4.1-flash");
 });
 
-test("in this repo's scope a switch that would keep an inherited model is not written", () => {
+test("SHP-233 MD15: a switch for one repo keeps the Everywhere values; an Everywhere switch clears what does not fit", () => {
   const document = {
     values: [
       { key: "roles.worker.agent", value: "claude", source: "you" },
       { key: "roles.worker.model", value: "opus", source: "you" },
+      { key: "roles.worker.effort", value: "high", source: "repo_entry", yours: "low" },
+    ],
+  };
+  const before = { agent: "claude", model: "opus", effort: "high", fast: false, perm: null };
+  const after = { agent: "pi", model: "glm", effort: null, fast: false, perm: null };
+  const repo = planRoleWrites(document, "worker", before, after, "repo");
+  assert.equal(repo.blocked, null);
+  assert.ok(repo.writes.every((w) => w.repo === true), "every write goes to the repo's own entry");
+  assert.ok(repo.writes.some((w) => w.key === "roles.worker.agent" && w.value === "pi"));
+  assert.ok(repo.writes.some((w) => w.key === "roles.worker.model" && w.value === "glm"));
+  // Nothing is written to the Everywhere layer: its model stays.
+  assert.ok(!repo.writes.some((w) => w.repo === false));
+  // Everywhere clears the repo's own level where it lives.
+  const you = planRoleWrites(document, "worker", before, after, "you");
+  assert.equal(you.blocked, null);
+  assert.ok(you.writes.some((w) => w.key === "roles.worker.effort" && w.value === null && w.repo === true));
+  assert.ok(you.writes.some((w) => w.key === "roles.worker.agent" && w.repo === false));
+});
+
+test("SHP-233 MD15: Settings, the tab menu and the chat button give the same writes", async () => {
+  const { coordinatorSwitch } = await import("../mods/lib/settings.js");
+  const doc = {
+    values: [
+      { key: "roles.coordinator.agent", value: "claude", source: "repo_entry" },
+      { key: "roles.coordinator.model", value: "opus", source: "you" },
     ],
   };
   const before = { agent: "claude", model: "opus", effort: null, fast: false, perm: null };
   const after = { agent: "pi", model: null, effort: null, fast: false, perm: null };
-  const repo = roleWrites(document, "worker", before, after, true);
-  assert.deepEqual(repo.writes, []);
-  assert.match(repo.blocked, /model it inherits from Everywhere/);
-  // The refusal sends the person to a control the window draws: the switch is
-  // labelled LEVEL.label and its choices are SCOPES' words, which is what the
-  // dropdown shows (shprd-settings levelBar reads the same list).
-  assert.ok(repo.blocked.includes(`“${LEVEL.label}” to “${scopeOf("you").word}”`), repo.blocked);
-  for (const word of repo.blocked.match(/“([^”]+)”/g).map((q) => q.slice(1, -1))) {
-    assert.ok(
-      word === LEVEL.label || SCOPES.some((scope) => scope.word === word),
-      `“${word}” is a word the settings window shows`,
-    );
-  }
-  // Everywhere clears it where it lives, so the switch goes through.
-  const you = roleWrites(document, "worker", before, after, false);
-  assert.equal(you.blocked, null);
-  assert.ok(you.writes.some((w) => w.key === "roles.worker.agent"));
-  // The repo's own value is its to clear; a new model chosen replaces the inherited one.
-  const own = { values: [{ key: "roles.worker.model", value: "opus", source: "repo_entry" }] };
-  assert.equal(roleWrites(own, "worker", before, after, true).blocked, null);
-  // The repo's own value with the person's own one beneath it: clearing the
-  // repo's lets the inherited one through, so the switch is not sent either.
-  const shadowed = {
-    values: [
-      { key: "roles.worker.agent", value: "claude", source: "repo_entry" },
-      { key: "roles.worker.model", value: "sonnet", source: "repo_entry", yours: "opus" },
-    ],
-  };
-  const stacked = roleWrites(shadowed, "worker", before, after, true);
-  assert.deepEqual(stacked.writes, []);
-  assert.match(stacked.blocked, /model it inherits from Everywhere/);
-  // Everywhere clears the person's own value where it lives.
-  assert.equal(roleWrites(shadowed, "worker", before, after, false).blocked, null);
-  // A false speed beneath is nothing inherited.
-  const slow = { values: [{ key: "roles.worker.fast", value: true, source: "repo_entry", yours: false }] };
-  assert.equal(roleWrites(slow, "worker", { ...before, fast: true }, after, true).blocked, null);
-  const picked = { ...after, model: "glm" };
-  assert.equal(roleWrites(document, "worker", before, picked, true).blocked, null);
+  const settings = planRoleWrites(doc, "coordinator", before, after, "repo").writes; // Settings and chat call this
+  const menu = coordinatorSwitch(doc, "pi").writes; // the tab menu
+  assert.deepEqual(menu, settings);
+  assert.ok(!settings.some((w) => w.repo === false && w.key.endsWith(".model")), "Everywhere model untouched");
+  // The line writer Settings uses for the worker's lines agrees too.
+  const lines = lineWritesIn(doc, "coordinator", [after], true);
+  assert.equal(lines.blocked, null);
+  assert.ok(lines.writes.every((w) => w.repo !== false));
 });
 
 test("the level dropdown draws the scope words a refusal names, and offers the same two", async () => {
@@ -767,7 +762,7 @@ test("a putting back that is refused too is named in the failure line", async ()
 
 // -- SHP-148 D31: Worker/Reviewer lines check the inherited value like a role row --
 
-test("D31: a line switch in This repo that would keep an inherited model is blocked", () => {
+test("D31 / SHP-233: a line switch in This repo is written, never refused, and keeps Everywhere", () => {
   const doc = {
     values: [
       { key: "roles.worker.agent", value: "claude", source: "you" },
@@ -776,8 +771,9 @@ test("D31: a line switch in This repo that would keep an inherited model is bloc
   };
   const lines = [{ agent: "pi", model: null, effort: null, fast: false, perm: null }];
   const repo = lineWritesIn(doc, "worker", lines, true);
-  assert.deepEqual(repo.writes, []);
-  assert.match(repo.blocked, /would keep the model/);
+  assert.equal(repo.blocked, null);
+  assert.ok(repo.writes.some((w) => w.key === "roles.worker.agent" && w.value === "pi" && w.repo === true));
+  assert.ok(!repo.writes.some((w) => w.repo === false));
   const everywhere = lineWritesIn(doc, "worker", lines, false);
   assert.equal(everywhere.blocked, null);
   assert.ok(everywhere.writes.some((w) => w.key === "roles.worker.agent" && w.value === "pi"));

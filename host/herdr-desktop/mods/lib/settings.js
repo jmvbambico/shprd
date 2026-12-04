@@ -438,10 +438,9 @@ export function coordinatorSwitch(settings, program) {
 }
 
 /**
- * [`lineWrites`] for a scope: the first line goes through [`roleWrites`], so a
- * program switch that would leave an inherited model, level or access mode in the
- * repo's layer is refused with the same sentence a role row gives (D31), instead of
- * being stored half done.
+ * [`lineWrites`] for a scope: the first line goes through [`planRoleWrites`], the
+ * one planner every caller shares, so Settings, the tab menu and the chat give the
+ * same writes for the same switch (MD15).
  *
  * @returns {{ writes: object[], blocked: string|null }}
  */
@@ -452,8 +451,7 @@ export function lineWritesIn(document, roleId, lines, repo) {
   const rest = all.filter((write) => !own.has(write.key));
   const before = roleSelection(document, roleId);
   const after = lines[0] ?? before;
-  const plan = roleWrites(document, roleId, before, after, repo);
-  if (plan.blocked) return { writes: [], blocked: plan.blocked };
+  const plan = planRoleWrites(document, roleId, before, after, repo ? "repo" : "you");
   return { writes: [...(head.length > 0 ? plan.writes : []), ...rest], blocked: null };
 }
 
@@ -1541,43 +1539,6 @@ export function selectionWrites(roleId, before, after) {
 }
 
 /**
- * The role writes for one choice in one scope, and the reason they cannot all
- * take effect there.
- *
- * In "This repo" scope a cleared model, level, speed or access mode only removes
- * the repo's own override: a value inherited from the person's own layer stays
- * (whether it answers the row now or sits under the repo's value, `yours`), and the
- * service would refuse the pair (or store a mismatch) with the new program. When
- * the program changes and such an inherited value would survive, nothing is sent
- * and `blocked` says which, so the row can say it instead of storing half a switch.
- *
- * @returns {{ writes: object[], blocked: string|null }}
- */
-export function roleWrites(document, roleId, before, after, repo) {
-  const writes = selectionWrites(roleId, before, after);
-  if (!repo || (after.agent ?? null) === (before.agent ?? null)) return { writes, blocked: null };
-  const rows = document?.values ?? [];
-  const inherited = [];
-  for (const field of ["model", "effort", "fast", "perm"]) {
-    const clears = writes.some((w) => w.key === `roles.${roleId}.${field}` && (w.value === null || w.value === false));
-    const kept = writes.some(
-      (w) => w.key === `roles.${roleId}.${field}` && w.value !== null && w.value !== false,
-    );
-    const row = rows.find((entry) => entry.key === `roles.${roleId}.${field}`);
-    const set = (value) => value !== null && value !== undefined && value !== false;
-    // What clearing leaves: the person's own value, whether it answers the row
-    // now or sits under the repo's own one (the service's `yours`).
-    const left = row?.source === "you" ? row.value : row?.source === "repo_entry" ? row.yours : null;
-    if (clears && !kept && set(left)) inherited.push(field);
-  }
-  if (inherited.length === 0) return { writes, blocked: null };
-  return {
-    writes: [],
-    blocked: `${scopeOf("repo").word} would keep the ${inherited.join(", ")} it inherits from ${scopeOf("you").word}, which the new program may not accept. Switch “${LEVEL.label}” to “${scopeOf("you").word}” to change the program.`,
-  };
-}
-
-/**
  * What a write put back would be to leave a scope's layer as it was: the value the
  * layer itself held, or `null` (take the key out) when the value came from another
  * layer or nothing set it. Used to undo the writes of a choice whose later write
@@ -1596,11 +1557,12 @@ export function priorInScope(document, key, forRepo) {
  * The one planner of a role's writes for the tab menu, the chat's model button
  * and any caller that has no "Applies to" control. Every write carries the layer
  * it goes to (`repo`: true for this repository's entry, false for the person's
- * own). The program and the new values go to `layer` ("repo" or "you"); when the
- * program changes, the model, level, speed and access mode the OTHER layer holds
- * are cleared too, so the new program is never left under a value the old one
- * chose in a layer this write does not touch (MD15). Nothing is ever answered
- * with an instruction for a control the caller does not draw.
+ * own). The program and the new values go to `layer` ("repo" or "you").
+ * A switch for ONE repository (`layer` "repo") writes that repository's entry only
+ * and never clears the person's Everywhere values; an Everywhere switch ("you")
+ * also clears the model, level, speed and access mode this repository's entry holds,
+ * so the new program is not left under a value the old one chose there. Nothing is
+ * ever answered with an instruction for a control the caller does not draw.
  *
  * @returns {{ writes: object[], blocked: null }}
  */
@@ -1608,24 +1570,15 @@ export function planRoleWrites(document, roleId, before, after, layer) {
   const repo = layer === "repo";
   const own = selectionWrites(roleId, before, after).map((write) => ({ ...write, repo }));
   if ((after.agent ?? null) === (before.agent ?? null)) return { writes: own, blocked: null };
+  if (repo) return { writes: own, blocked: null };
   const rows = document?.values ?? [];
   const other = [];
   for (const field of ["model", "effort", "fast", "perm"]) {
     const key = `roles.${roleId}.${field}`;
     const row = rows.find((entry) => entry.key === key);
-    if (!row) continue;
-    const set = (value) => value !== null && value !== undefined && value !== false;
-    // The value the other layer holds, if any.
-    const held = repo
-      ? row.source === "you"
-        ? row.value
-        : row.source === "repo_entry"
-          ? row.yours
-          : null
-      : row.source === "repo_entry"
-        ? row.value
-        : null;
-    if (set(held)) other.push({ key, value: field === "fast" ? false : null, prior: held, repo: !repo });
+    const held = row?.source === "repo_entry" ? row.value : null;
+    const set = held !== null && held !== undefined && held !== false;
+    if (set) other.push({ key, value: field === "fast" ? false : null, prior: held, repo: true });
   }
   return { writes: [...other, ...own], blocked: null };
 }

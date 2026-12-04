@@ -61,7 +61,7 @@ import {
   restartNotice,
   roleSelection,
   selectionLabel,
-  roleWrites,
+  planRoleWrites,
   cleanTitle,
   needsCoordinatorRestart,
   sessionRows,
@@ -523,7 +523,7 @@ export default class Settings extends View {
     for (const write of writes) {
       // A write may name its own layer (removing a role clears both); the rest go
       // to the scope the person chose when they chose it, not when it is sent.
-      const repo = write.for_repo === undefined ? forRepo(scope) : write.for_repo;
+      const repo = write.for_repo ?? write.repo ?? forRepo(scope);
       // What this scope's layer held before, so a refused later write can undo the earlier ones.
       const prior = priorInScope(this.settings, write.key, repo);
       // The repository a repo-scope write was meant for: a switch of space must
@@ -2111,7 +2111,7 @@ export default class Settings extends View {
 
   /** One role choice in the shown scope; a pair this scope cannot hold is said, not stored. */
   applySelection(roleId, before, after) {
-    const { writes, blocked } = roleWrites(this.settings, roleId, before, after, forRepo(this.scope));
+    const { writes, blocked } = planRoleWrites(this.settings, roleId, before, after, forRepo(this.scope) ? "repo" : "you");
     if (blocked) {
       this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
       this.cx.notify();
