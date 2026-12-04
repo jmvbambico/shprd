@@ -1234,13 +1234,17 @@ export class Client {
   }
 
   /** `PUT /api/settings`: write one key, and answer the settings as they now are. */
-  async putSetting(key, value, forRepo = null) {
+  async putSetting(key, value, forRepo = null, also = null) {
     const body = { key };
     if (value !== null && value !== undefined) body.value = value;
     if (forRepo) body.for_repo = forRepo;
+    // More keys of the same layer, judged together with this one.
+    if (also?.length) {
+      body.also = also.map((more) => (more.value === null || more.value === undefined ? { key: more.key } : { key: more.key, value: more.value }));
+    }
     // The merge mode and a role's permission are the person's own decision: over
     // the token the service also wants the user key (`userkey.js`).
-    const needs = settingNeedsUserKey(key);
+    const needs = settingNeedsUserKey(key) || (also ?? []).some((more) => settingNeedsUserKey(more.key));
     const headers = needs ? await this.userKeyHeader() : null;
     try {
       return await this.call("PUT", "/api/settings", { body, headers });

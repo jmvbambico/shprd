@@ -420,7 +420,7 @@ export function lineWrites(document, roleId, lines) {
  *
  * @returns {{ writes: object[], blocked: string|null, forRepo: boolean, unread: boolean }}
  */
-export function coordinatorSwitch(settings, program) {
+export function coordinatorSwitch(settings, program, roster = null) {
   if (!settings) return { writes: [], blocked: null, forRepo: false, unread: true };
   const rows = settings.values ?? [];
   const value = (key) => rows.find((item) => item?.key === key)?.value ?? null;
@@ -433,7 +433,7 @@ export function coordinatorSwitch(settings, program) {
   };
   const after = { agent: program, model: null, effort: null, fast: false, perm: null };
   const forRepo = rows.find((item) => item?.key === "roles.coordinator.agent")?.source === "repo_entry";
-  const plan = planRoleWrites(settings, "coordinator", before, after, forRepo ? "repo" : "you");
+  const plan = planRoleWrites(settings, "coordinator", before, after, forRepo ? "repo" : "you", roster);
   return { ...plan, forRepo, unread: false };
 }
 
@@ -444,14 +444,14 @@ export function coordinatorSwitch(settings, program) {
  *
  * @returns {{ writes: object[], blocked: string|null }}
  */
-export function lineWritesIn(document, roleId, lines, repo) {
+export function lineWritesIn(document, roleId, lines, repo, roster = null) {
   const all = lineWrites(document, roleId, lines);
   const own = new Set(["agent", "model", "effort", "fast", "perm"].map((field) => `roles.${roleId}.${field}`));
   const head = all.filter((write) => own.has(write.key));
   const rest = all.filter((write) => !own.has(write.key));
   const before = roleSelection(document, roleId);
   const after = lines[0] ?? before;
-  const plan = planRoleWrites(document, roleId, before, after, repo ? "repo" : "you");
+  const plan = planRoleWrites(document, roleId, before, after, repo ? "repo" : "you", roster);
   return { writes: [...(head.length > 0 ? plan.writes : []), ...rest], blocked: null };
 }
 
@@ -1538,6 +1538,65 @@ export function selectionWrites(roleId, before, after) {
   return writes;
 }
 
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+/**
+ * The repository-layer writes that make what a role INHERITS from Everywhere fit
+ * the program it was just switched to. A model, level, speed or access mode the
+ * new program does not offer would be refused by the service, so the repository
+ * gets its own fitting value: the program's first listed model (its default one
+ * where it names one), the nearest level, no speed, and its default access mode.
+ * Nothing is written for a value the repository sets itself in `after`, nor when
+ * the roster does not list the program (nothing to fit against).
+ */
+export function fittingWrites(document, roleId, after, roster) {
+  const program = programOf(roster, after.agent);
+  if (!program) return [];
+  const rows = document?.values ?? [];
+  const inherited = (field) => {
+    const row = rows.find((entry) => entry.key === `roles.${roleId}.${field}`);
+    if (!row) return null;
+    const value = row.source === "repo_entry" ? (row.yours ?? null) : (row.value ?? null);
+    return value === undefined ? null : value;
+  };
+  const writes = [];
+  const listed = program.models ?? [];
+  let model = after.model ?? null;
+  const baseModel = inherited("model");
+  if (!model && baseModel && listed.length > 0 && !listed.some((entry) => entry.id === baseModel)) {
+    model = defaultModel(roster, after.agent) ?? listed[0].id;
+    writes.push({ key: `roles.${roleId}.model`, value: model, prior: null });
+  } else if (!model && baseModel) {
+    model = baseModel;
+  }
+  const levels = effortLevels(program, model);
+  const baseEffort = inherited("effort");
+  if (!after.effort && baseEffort && levels.length > 0 && !levels.includes(baseEffort)) {
+    const at = EFFORT_ORDER.indexOf(baseEffort);
+    let pick = levels[0];
+    if (at >= 0) {
+      const rank = (level) => {
+        const i = EFFORT_ORDER.indexOf(level);
+        return i < 0 ? Infinity : Math.abs(i - at);
+      };
+      pick = levels.reduce((best, level) => (rank(level) < rank(best) ? level : best), levels[0]);
+    }
+    writes.push({ key: `roles.${roleId}.effort`, value: pick, prior: null });
+  }
+  const found = listed.find((entry) => entry.id === model);
+  const fastOk = found ? found.fast === true : program.fast === true;
+  if (!after.fast && inherited("fast") === true && !fastOk) {
+    writes.push({ key: `roles.${roleId}.fast`, value: false, prior: null });
+  }
+  const perms = program.permissions ?? [];
+  const basePerm = inherited("perm");
+  if (!after.perm && basePerm && perms.length > 0 && !perms.some((entry) => entry.id === basePerm)) {
+    const pick = perms.find((entry) => entry.id === program.default_permission) ?? perms[0];
+    writes.push({ key: `roles.${roleId}.perm`, value: pick.id, prior: null });
+  }
+  return writes;
+}
+
 /**
  * What a write put back would be to leave a scope's layer as it was: the value the
  * layer itself held, or `null` (take the key out) when the value came from another
@@ -1566,11 +1625,16 @@ export function priorInScope(document, key, forRepo) {
  *
  * @returns {{ writes: object[], blocked: null }}
  */
-export function planRoleWrites(document, roleId, before, after, layer) {
+export function planRoleWrites(document, roleId, before, after, layer, roster = null) {
   const repo = layer === "repo";
   const own = selectionWrites(roleId, before, after).map((write) => ({ ...write, repo }));
   if ((after.agent ?? null) === (before.agent ?? null)) return { writes: own, blocked: null };
-  if (repo) return { writes: own, blocked: null };
+  if (repo) {
+    // Everywhere stays as decided, so what this repository inherits must fit the
+    // new program: the repository's own fitting values go in the same batch.
+    const fit = fittingWrites(document, roleId, after, roster).map((write) => ({ ...write, repo: true }));
+    return { writes: [...own, ...fit], blocked: null };
+  }
   const rows = document?.values ?? [];
   const other = [];
   for (const field of ["model", "effort", "fast", "perm"]) {
@@ -1581,6 +1645,24 @@ export function planRoleWrites(document, roleId, before, after, layer) {
     if (set) other.push({ key, value: field === "fast" ? false : null, prior: held, repo: true });
   }
   return { writes: [...other, ...own], blocked: null };
+}
+
+/**
+ * Folds the leading repository-layer writes of a program switch into ONE write:
+ * the service judges the program and the values it takes together, since each
+ * alone does not fit the other (codex under the Everywhere access mode, then that
+ * mode under claude). The first write carries the rest as `also` (`key`, `value`,
+ * `prior`). Anything else, and a list without a repository program write, is
+ * returned as it came.
+ */
+export function foldRepoSwitch(writes) {
+  let end = 0;
+  while (end < writes.length && writes[end].repo === true) end += 1;
+  const head = writes.slice(0, end);
+  if (head.length < 2 || !head.some((write) => write.key.endsWith(".agent"))) return writes;
+  const [first, ...rest] = head;
+  const also = rest.map(({ key, value, prior }) => ({ key, value, prior: prior ?? null }));
+  return [{ ...first, also }, ...writes.slice(end)];
 }
 
 /**
@@ -1598,11 +1680,11 @@ export function planRoleWrites(document, roleId, before, after, layer) {
  */
 export async function sendWrites(put, document, writes, forRepo) {
   const sent = [];
-  for (const write of writes) {
+  for (const write of foldRepoSwitch(writes)) {
     const where = write.repo ?? forRepo;
     try {
-      await put(write.key, write.value, where);
-      sent.push(write);
+      await put(write.key, write.value, where, write.also ?? null);
+      sent.push(write, ...(write.also ?? []).map((more) => ({ ...more, repo: where })));
     } catch (error) {
       if (error?.code === "no-answer") return { error, noAnswer: true, stuck: [] };
       const stuck = [];

@@ -62,6 +62,7 @@ import {
   roleSelection,
   selectionLabel,
   planRoleWrites,
+  foldRepoSwitch,
   cleanTitle,
   needsCoordinatorRestart,
   sessionRows,
@@ -520,7 +521,7 @@ export default class Settings extends View {
     this.confirmClose = false;
     this.batchId += 1;
     const batch = this.batchId;
-    for (const write of writes) {
+    for (const write of foldRepoSwitch(writes)) {
       // A write may name its own layer (removing a role clears both); the rest go
       // to the scope the person chose when they chose it, not when it is sent.
       const repo = write.for_repo ?? write.repo ?? forRepo(scope);
@@ -529,7 +530,8 @@ export default class Settings extends View {
       // The repository a repo-scope write was meant for: a switch of space must
       // not carry it to another.
       const dir = repo ? (this.client?.dir ?? null) : null;
-      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir });
+      const also = (write.also ?? []).map((more) => ({ key: more.key, value: more.value, prior: priorInScope(this.settings, more.key, repo) }));
+      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir, also });
     }
     return this.pump();
   }
@@ -579,7 +581,7 @@ export default class Settings extends View {
       }
       try {
         this.writes += 1;
-        const reply = await this.client.putSetting(next.key, next.value, next.for_repo);
+        const reply = await this.client.putSetting(next.key, next.value, next.for_repo, next.also ?? null);
         this.writes += 1;
         if (reply?.settings) this.settings = reply.settings;
         this.notePut(next, reply);
@@ -633,6 +635,9 @@ export default class Settings extends View {
           const done = this.batchDone[next.batch] ?? [];
           for (const write of done) {
             this.queue.unshift({ key: write.key, value: write.prior ?? null, for_repo: write.for_repo, batch: next.batch, undo: true });
+            for (const more of write.also ?? []) {
+              this.queue.unshift({ key: more.key, value: more.prior ?? null, for_repo: write.for_repo, batch: next.batch, undo: true });
+            }
           }
         }
         delete this.batchDone[next.batch];
@@ -967,7 +972,7 @@ export default class Settings extends View {
 
   /** Writes the worker's lines as one choice. */
   setLines(roleId, lines) {
-    const { writes, blocked } = lineWritesIn(this.settings, roleId, lines, forRepo(this.scope));
+    const { writes, blocked } = lineWritesIn(this.settings, roleId, lines, forRepo(this.scope), this.roster);
     if (blocked) {
       this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
       this.cx.notify();
@@ -2111,7 +2116,7 @@ export default class Settings extends View {
 
   /** One role choice in the shown scope; a pair this scope cannot hold is said, not stored. */
   applySelection(roleId, before, after) {
-    const { writes, blocked } = planRoleWrites(this.settings, roleId, before, after, forRepo(this.scope) ? "repo" : "you");
+    const { writes, blocked } = planRoleWrites(this.settings, roleId, before, after, forRepo(this.scope) ? "repo" : "you", this.roster);
     if (blocked) {
       this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
       this.cx.notify();

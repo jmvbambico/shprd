@@ -121,8 +121,13 @@ impl Fixture {
         let key_file = shprd_remote::user_key_file(self.home.path());
         // Only the writes the person alone may make carry the key, so only they
         // pay for the password's hash.
-        let name = body["key"].as_str().unwrap_or_default();
-        let needs = shprd_core::settings::Key::parse(name).is_ok_and(|key| key.needs_person());
+        let also = body["also"].as_array().cloned().unwrap_or_default();
+        let needs = std::iter::once(&body["key"])
+            .chain(also.iter().map(|more| &more["key"]))
+            .any(|name| {
+                shprd_core::settings::Key::parse(name.as_str().unwrap_or_default())
+                    .is_ok_and(|key| key.needs_person())
+            });
         if with_key && needs && !key_file.exists() {
             let (status, reply) = self
                 .send(
@@ -818,4 +823,52 @@ async fn guessing_the_current_password_with_the_token_is_rate_limited() {
         assert_eq!(status, StatusCode::CONFLICT);
     }
     assert!(limited, "twelve wrong guesses must hit the limit");
+}
+
+/// SHP-235: a repository's program switch is judged with the values it takes as
+/// one write: the program alone is refused under an Everywhere access mode it
+/// lacks, and that mode alone is refused under the old program.
+#[tokio::test]
+async fn a_repo_program_switch_goes_through_with_values_that_fit_it() {
+    let fixture = Fixture::new();
+    for (key, value) in [
+        ("roles.worker.agent", "claude"),
+        ("roles.worker.perm", "bypassPermissions"),
+    ] {
+        let (status, reply) = fixture.put(json!({"key": key, "value": value})).await;
+        assert_eq!(status, StatusCode::OK, "{key}: {reply}");
+    }
+    let (status, reply) = fixture
+        .put(json!({"key": "roles.worker.agent", "value": "codex", "for_repo": true}))
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the program alone does not fit: {reply}"
+    );
+    let (status, reply) = fixture
+        .put(json!({"key": "roles.worker.perm", "value": "read-only", "for_repo": true}))
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the mode alone does not fit claude: {reply}"
+    );
+    let (status, reply) = fixture
+        .put(json!({
+            "key": "roles.worker.agent", "value": "codex", "for_repo": true,
+            "also": [{"key": "roles.worker.perm", "value": "read-only"}],
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "together they fit: {reply}");
+    let document = fixture.settings().await;
+    assert_eq!(row(&document, "roles.worker.agent")["value"], "codex");
+    assert_eq!(row(&document, "roles.worker.perm")["value"], "read-only");
+    assert_eq!(row(&document, "roles.worker.perm")["source"], "repo_entry");
+    // Everywhere is not touched.
+    assert_eq!(
+        row(&document, "roles.worker.perm")["yours"],
+        "bypassPermissions"
+    );
+    assert!(fixture.settings_text().contains("bypassPermissions"));
 }

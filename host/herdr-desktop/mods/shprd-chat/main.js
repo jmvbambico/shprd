@@ -48,6 +48,7 @@ import {
   priorInScope,
   roleSelection,
   planRoleWrites,
+  foldRepoSwitch,
 } from "./lib/settings.js";
 import { answeredAsks, errorLine, noticeLine, overlay, probe, read as readOps } from "./lib/optimistic.js";
 import { answerBody, cards as cardsOf, footer, forSpace, questionCard } from "./lib/asks.js";
@@ -905,7 +906,7 @@ export default class Chat extends View {
     this.picked = null;
     const before = this.selection();
     if (!after || !before || !this.client) return;
-    const writes = planRoleWrites(this.doc, "coordinator", before, after, "repo").writes;
+    const writes = planRoleWrites(this.doc, "coordinator", before, after, "repo", this.roster).writes;
     if (writes.length === 0) return;
     const label = pickLabel(this.menus, after) || after.model || after.agent;
     this.switching = label;
@@ -914,10 +915,13 @@ export default class Chat extends View {
     this.cx.notify();
     const done = [];
     try {
-      for (const write of writes) {
+      for (const write of foldRepoSwitch(writes)) {
         const prior = priorInScope(this.doc, write.key, write.repo);
-        await this.client.putSetting(write.key, write.value, write.repo);
+        await this.client.putSetting(write.key, write.value, write.repo, write.also ?? null);
         done.push({ key: write.key, prior, repo: write.repo });
+        for (const more of write.also ?? []) {
+          done.push({ key: more.key, prior: priorInScope(this.doc, more.key, write.repo), repo: write.repo });
+        }
       }
       this.doc = await this.client.settings();
       if (coordinatorRunning(this.state)) {

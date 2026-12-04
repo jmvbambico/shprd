@@ -2663,12 +2663,26 @@ impl Loaded {
         change: Option<&Value>,
         task: Option<&Layer>,
     ) -> Resolved {
+        self.preview_all(scope, &[(key.clone(), change.cloned())], task)
+    }
+
+    /// [`Self::preview`] for several changes to one layer at once, applied in
+    /// order: the settings a batch of writes would leave behind, so a set that
+    /// only fits together (a new program and the values it takes) is judged as one.
+    pub fn preview_all(
+        &self,
+        scope: &Scope,
+        changes: &[(Key, Option<Value>)],
+        task: Option<&Layer>,
+    ) -> Resolved {
         let mut file = self.file.clone();
-        match scope {
-            Scope::You => apply(&mut file.you, key, change),
-            Scope::Repo(name) => {
-                let entry = file.repos.entry(name.clone()).or_default();
-                apply(entry, key, change);
+        for (key, change) in changes {
+            match scope {
+                Scope::You => apply(&mut file.you, key, change.as_ref()),
+                Scope::Repo(name) => {
+                    let entry = file.repos.entry(name.clone()).or_default();
+                    apply(entry, key, change.as_ref());
+                }
             }
         }
         resolve(
