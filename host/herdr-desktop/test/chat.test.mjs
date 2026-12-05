@@ -141,6 +141,7 @@ test("a message keeps its shape even when the service left a field out", () => {
     text: "hi",
     tools: [],
     at_ms: null,
+    attachments: [],
   });
 });
 
@@ -653,7 +654,7 @@ test("a read given up on changes nothing if it finishes late (SHPR-80)", async (
 
 // --- optimistic echo (m11-chat-latency) ---
 
-import { echoOf, settleEchoes, withEchoes } from "../mods/lib/chat.js";
+import { echoOf, normalize, settleEchoes, withEchoes } from "../mods/lib/chat.js";
 
 test("a send shows the turn and empties the composer before the service answers", async () => {
   const { view } = panel([page({ messages: [] })]);
@@ -716,11 +717,12 @@ test("two identical turns keep two echoes, and one transcript line settles only 
 
 test("an echo the transcript never confirms goes after two minutes; an attachment echo names its files", () => {
   const a = echoOf({ text: "hi", attachments: [{ path: "/t/shot.png", name: "shot.png" }] }, 0);
-  assert.match(a.shown, /hi\n📎 shot\.png/);
+  assert.equal(a.shown, "hi");
+  assert.deepEqual(a.chips, [{ path: "/t/shot.png", name: "shot.png" }], "the echo draws its files as chips, not as text");
   assert.deepEqual(settleEchoes([a], [], 60_000), [a]);
   assert.deepEqual(settleEchoes([a], [], 130_000), []);
   const filesOnly = echoOf({ text: "", attachments: [{ path: "/t/shot.png", name: "shot.png" }] }, 0);
-  assert.deepEqual(settleEchoes([filesOnly], [{ role: "user", text: "Attached file (open it with your file tools):\n/w/shot.png" }], 1), []);
+  assert.deepEqual(settleEchoes([filesOnly], [{ role: "user", text: "", attachments: ["/w/shot.png"] }], 1), []);
 });
 
 test("a refused send takes the echo away and gives the words and files back", async () => {
@@ -779,8 +781,8 @@ test("an echo is confirmed by the same turn, not by a longer line that starts al
   assert.deepEqual(settleEchoes([a], [{ role: "user", text: "ok", at_ms: 1000 }], 100_001), [a], "an older line is another turn");
   assert.deepEqual(settleEchoes([a], [{ role: "user", text: "ok", at_ms: 100_500 }], 100_501), []);
   const withFile = echoOf({ text: "see", attachments: [{ path: "/t/s.png", name: "s.png" }] }, 100_000);
-  assert.deepEqual(settleEchoes([withFile], [{ role: "user", text: "see\n\nAttached file (open it with your file tools):\n/w/s.png" }], 100_001), []);
-  assert.deepEqual(settleEchoes([withFile], [{ role: "user", text: "see s.png" }], 100_001), [withFile], "no composed header, no match");
+  assert.deepEqual(settleEchoes([withFile], [{ role: "user", text: "see", attachments: ["/w/s.png"] }], 100_001), []);
+  assert.deepEqual(settleEchoes([withFile], [{ role: "user", text: "see s.png" }], 100_001), [withFile], "other words, no match");
 });
 
 test("a refusal shows only on the conversation the send came from", async () => {
@@ -1320,4 +1322,43 @@ test("SHP-265: the copy icon writes the block's text, turns into a check for 2 s
   assert.notEqual(JSON.stringify(icon().kids[0].__node?.src ?? icon().kids[0]), before, "the icon is the check now");
   timers.at(-1).fn();
   assert.equal(JSON.stringify(icon().kids[0].__node?.src ?? icon().kids[0]), before);
+});
+
+// What the service's reader hands over for the recorded Claude turns of
+// `crates/shprd-agents/tests/fixtures/claude-attachments/*.jsonl`: Claude rewrote
+// the pasted path to `[Image #N]` and recorded the path on a line of its own, and
+// the reader folds that to the person's words plus the files' paths.
+const SHOT = "/Users/x/repo/.shprd/attachments/1796483719315-1/1-Screenshot_2026-12-05_at_10.15.03_PM.png";
+
+test("an echo settles against the line Claude rewrote: words and files, no duplicate bubble", () => {
+  const sent = echoOf({ text: "leftover repo space can't be deleted", attachments: [{ path: "/Users/x/Desktop/Screenshot 2026-12-05 at 10.15.03 PM.png", name: "Screenshot 2026-12-05 at 10.15.03 PM.png" }] }, 100_000);
+  const turn = normalize({ role: "user", text: "leftover repo space can't be deleted", at_ms: 100_200, attachments: [SHOT] });
+  assert.deepEqual(settleEchoes([sent], [turn], 100_300), []);
+  assert.deepEqual(turn.attachments, [{ path: SHOT, name: "Screenshot_2026-12-05_at_10.15.03_PM.png" }], "the chip carries the file's name and path");
+  const drawn = withEchoes({ messages: [turn] }, settleEchoes([sent], [turn], 100_300)).messages;
+  assert.equal(drawn.length, 1, "one sent message is one bubble");
+});
+
+test("an image alone and two images each settle one echo", () => {
+  const alone = echoOf({ text: "", attachments: [{ path: "/t/a.png", name: "a.png" }] }, 100_000);
+  assert.deepEqual(settleEchoes([alone], [normalize({ role: "user", text: "", at_ms: 100_100, attachments: [SHOT] })], 100_200), []);
+  const two = echoOf({ text: "compare these", attachments: [{ path: "/t/a.png", name: "a.png" }, { path: "/t/b.png", name: "b.png" }] }, 100_000);
+  const turn = normalize({ role: "user", text: "compare these", at_ms: 100_100, attachments: ["/x/1-a.png", "/x/2-b.png"] });
+  assert.deepEqual(settleEchoes([two], [turn], 100_200), []);
+  const one = normalize({ role: "user", text: "compare these", at_ms: 100_100, attachments: ["/x/1-a.png"] });
+  assert.deepEqual(settleEchoes([two], [one], 100_200), [two], "a different number of files is another message");
+});
+
+test("an echo no line matches is dropped after its grace once a line of its turn exists; a plain echo is not", () => {
+  const sent = echoOf({ text: "words Claude changed", attachments: [{ path: "/t/a.png", name: "a.png" }] }, 100_000);
+  const odd = normalize({ role: "user", text: "something else entirely", at_ms: 100_400 });
+  assert.deepEqual(settleEchoes([sent], [odd], 105_000), [sent], "inside the grace the echo waits");
+  assert.deepEqual(settleEchoes([sent], [odd], 120_000), [], "after it, the line of its turn replaces the echo");
+  assert.deepEqual(settleEchoes([sent], [], 120_000), [sent], "no line of its turn yet: still waiting");
+  assert.deepEqual(settleEchoes([sent], [normalize({ role: "user", text: "old", at_ms: 1000 })], 120_000), [sent], "an older line is another turn");
+});
+
+test("a message of only files is a row of its own", () => {
+  const rows = timeline({ messages: [normalize({ role: "user", text: "", attachments: [SHOT], at_ms: 5 })] });
+  assert.equal(rows.filter((r) => r.kind === "message").length, 1);
 });
