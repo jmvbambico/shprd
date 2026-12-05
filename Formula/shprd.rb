@@ -8,17 +8,17 @@
 class Shprd < Formula
   desc "Orchestrates coding agents inside terminal multiplexers"
   homepage "https://github.com/jmvbambico/shprd"
-  version "0.1.1"
+  version "0.1.2"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/jmvbambico/shprd/releases/download/v0.1.1/shprd-0.1.1-aarch64-apple-darwin.tar.gz"
-      sha256 "3a30c40fb33f8b7d4c42a0df67d017b18d9c405fcdcb0bfe44b396565481794d"
+      url "https://github.com/jmvbambico/shprd/releases/download/v0.1.2/shprd-0.1.2-aarch64-apple-darwin.tar.gz"
+      sha256 "91b392457c4bb2d623becac9125aa560c50adae84fe7a833171240724108b5d1"
     end
     on_intel do
-      url "https://github.com/jmvbambico/shprd/releases/download/v0.1.1/shprd-0.1.1-x86_64-apple-darwin.tar.gz"
-      sha256 "33bee3473dc0cdc9673c216512b998bcf0ebe2eca5653bebf12a70a3954d12d9"
+      url "https://github.com/jmvbambico/shprd/releases/download/v0.1.2/shprd-0.1.2-x86_64-apple-darwin.tar.gz"
+      sha256 "cce4158dceb4092badc58fd3b5ed554ab482950f26f267fdfa7dbbf90e2ecf0a"
     end
   end
 
