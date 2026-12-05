@@ -25,10 +25,24 @@ const MIN_ROWS = 24;
 export const MAX_COLS = 400;
 export const MAX_ROWS = 400;
 
+/**
+ * What changed at the end of the screen last shown: its last `back` lines are
+ * replaced by `tail` (lines joined by `\n`, never empty). `back` is 0 for lines
+ * that were only appended.
+ */
+export interface Patch {
+  back: number;
+  tail: string;
+}
+
 /** What the view needs from a drawn terminal; a test passes a fake. */
 export interface Screen {
-  /** Draws the pane's whole screen. */
-  show(text: string): void;
+  /**
+   * Draws the pane's screen, `text` being the whole of it. With a `patch` (what
+   * changed since the last call) only that is written, when the drawing allows;
+   * otherwise the whole screen is drawn again.
+   */
+  show(text: string, patch?: Patch): void;
   /** Scrolls to the newest line and follows output again. */
   scrollToBottom(): void;
   /** Tells `listener` whether the view sits at the bottom, whenever that changes. */
@@ -109,9 +123,39 @@ export const xtermScreen: ScreenFactory = (host, onData) => {
   if (host.parentElement) {
     watcher?.observe(host.parentElement);
   }
+  /** Whether `patch` can be written over what is drawn: same grid, a region inside the box, no wrapped line. */
+  const patchable = (before: string, text: string, patch: Patch) => {
+    const grid = sizeOf(text, fit());
+    if (grid.cols !== size.cols || grid.rows !== size.rows || patch.back > size.rows) {
+      return false;
+    }
+    const old = before.split("\n");
+    if (patch.back > old.length) {
+      return false;
+    }
+    const region = old.slice(old.length - patch.back);
+    return [...region, ...patch.tail.split("\n")].every((line) => line.length <= size.cols);
+  };
   const api: Screen = {
-    show(text) {
+    show(text, patch) {
+      const before = last;
       last = text;
+      if (patch && size.rows > 0 && patchable(before, text, patch)) {
+        const follow = atBottom();
+        drawing = true;
+        // Only the end moves: go up to where the change starts, clear from there
+        // and write the new end. Lines pushed off the top join the scrollback by
+        // themselves, and the scrollback and the person's place stay as they are.
+        const start = patch.back > 0 ? `${patch.back > 1 ? `\x1b[${patch.back - 1}A` : ""}\r\x1b[J` : "\r\n";
+        term.write(`${start}${patch.tail.replace(/\n/g, "\r\n")}`, () => {
+          if (follow) {
+            term.scrollToBottom();
+          }
+          drawing = false;
+          listener?.(atBottom());
+        });
+        return;
+      }
       if (size.rows === 0) {
         // The first frame: draw the grid once so a row can be measured, then fit it.
         size = sizeOf(text);

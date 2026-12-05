@@ -150,6 +150,47 @@ describe("xtermScreen", () => {
     expect(rec.viewportY).toBe(130);
   });
 
+  it("writes only the end of the screen for a patch, and redraws whole when it cannot", () => {
+    const shown = xtermScreen(document.createElement("div"), () => undefined);
+    const rec = made[0]!;
+    shown.show("a\nb\nc");
+    // Pure append: a new line, nothing erased.
+    shown.show("a\nb\nc\nd", { back: 0, tail: "d" });
+    // The last two lines are replaced.
+    shown.show("a\nb\nx\ny", { back: 2, tail: "x\ny" });
+    // One line replaced: no cursor move up.
+    shown.show("a\nb\nx\nz", { back: 1, tail: "z" });
+    expect(rec.writes).toEqual([
+      "\x1bc" + "a\r\nb\r\nc",
+      "\r\n" + "d",
+      "\x1b[1A\r\x1b[J" + "x\r\ny",
+      "\r\x1b[J" + "z",
+    ]);
+    // A region taller than the box, or a line wider than the grid: the whole screen again.
+    shown.show("a\nb", { back: 99, tail: "b" });
+    shown.show(`${"w".repeat(500)}\nq`, { back: 0, tail: "q" });
+    expect(rec.writes.slice(4).every((w) => w.startsWith("\x1bc"))).toBe(true);
+    expect(rec.writes).toHaveLength(6);
+  });
+
+  it("follows at the bottom after a patch and leaves a scrolled-up view alone", () => {
+    const shown = xtermScreen(document.createElement("div"), () => undefined);
+    const rec = made[0]!;
+    rec.baseY = 100;
+    rec.viewportY = 100;
+    shown.show("a");
+    rec.pending.pop()!();
+    shown.show("a\nb", { back: 0, tail: "b" });
+    rec.baseY = 101;
+    rec.pending.pop()!();
+    expect(rec.viewportY).toBe(101);
+    rec.viewportY = 40;
+    shown.show("a\nb\nc", { back: 0, tail: "c" });
+    rec.baseY = 102;
+    rec.pending.pop()!();
+    expect(rec.viewportY).toBe(40);
+  });
+
   it("hands the keyboard's data to the caller", () => {
     const got: string[] = [];
     xtermScreen(document.createElement("div"), (d) => got.push(d));
