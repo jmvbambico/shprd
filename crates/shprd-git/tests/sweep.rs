@@ -262,10 +262,8 @@ fn open_run(repo: &Repo, drop: bool) -> RunState {
         1,
     );
     let mut state = RunState::fold(&events).unwrap_or_else(|err| panic!("fold: {err}"));
-    if drop {
-        state.tasks.get_mut("T1").map(|task| {
-            std::sync::Arc::make_mut(task).status = shprd_core::state::TaskStatus::Dropped;
-        });
+    if drop && let Some(task) = state.tasks.get_mut("T1") {
+        std::sync::Arc::make_mut(task).status = shprd_core::state::TaskStatus::Dropped;
     }
     state
 }
