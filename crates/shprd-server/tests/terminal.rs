@@ -414,3 +414,64 @@ async fn only_eight_terminals_open_at_once() {
     assert!(ninth.is_err(), "the ninth is refused");
     drop(held);
 }
+
+/// Measures a busy pane: a line every 50 ms for 30 s on a full 5000-line window.
+///
+/// Run by hand: `cargo test -p shprd-server --test terminal busy_pane -- --ignored --nocapture`.
+/// "Before" is what the old socket sent for the same frames: the whole screen each time.
+#[tokio::test]
+#[ignore = "takes 30 s; run by hand to measure"]
+async fn busy_pane_costs_a_small_fraction_of_whole_screens() {
+    let live = Live::start(true);
+    let line = |n: usize| format!("{n:05} the agent printed this line of output, about sixty b");
+    let window = move |from: usize| (from..from + 5000).map(line).collect::<Vec<_>>().join("\n");
+    *live.pane.screen.lock().unwrap() = window(0);
+    let mut socket = live.connect("?space=coordinator").await;
+    let pane = live.pane.clone();
+    let feeder = tokio::spawn(async move {
+        for from in 1..=600 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            *pane.screen.lock().unwrap() = window(from);
+        }
+    });
+    let started = std::time::Instant::now();
+    let (mut sent, mut whole, mut frames, mut redraws) = (0usize, 0usize, 0usize, 0usize);
+    let mut held: Vec<String> = Vec::new();
+    while started.elapsed() < Duration::from_secs(30) {
+        let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_secs(1), socket.next()).await
+        else {
+            continue;
+        };
+        let Message::Text(text) = message else { continue };
+        let value: Value = serde_json::from_str(&text).expect("json");
+        match value["type"].as_str() {
+            Some("screen") => {
+                sent += text.len();
+                redraws += 1;
+                frames += 1;
+                held = value["text"].as_str().unwrap().split('\n').map(str::to_owned).collect();
+                whole += held.iter().map(|l| l.len() + 1).sum::<usize>();
+            }
+            Some("delta") => {
+                sent += text.len();
+                frames += 1;
+                let (drop, keep) = (
+                    value["drop"].as_u64().unwrap() as usize,
+                    value["keep"].as_u64().unwrap() as usize,
+                );
+                let mut next: Vec<String> = held[drop..drop + keep].to_vec();
+                next.extend(value["text"].as_str().unwrap().split('\n').map(str::to_owned));
+                held = next;
+                whole += held.iter().map(|l| l.len() + 1).sum::<usize>();
+            }
+            _ => {}
+        }
+    }
+    feeder.abort();
+    println!("frames pushed: {frames}");
+    println!("BEFORE bytes (whole screen per frame): {whole}; full redraws: {frames}");
+    println!("AFTER  bytes (first whole, then deltas): {sent}; full redraws: {redraws}");
+    println!("ratio: {:.1}x smaller", whole as f64 / sent as f64);
+    assert!(whole >= sent * 10);
+}
