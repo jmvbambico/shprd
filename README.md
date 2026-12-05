@@ -64,17 +64,13 @@ below with where they stand.
 
 ### 1. Get `shprd`
 
-With Homebrew *(from v0.1.0)*:
+With Homebrew (the first way):
 
 ```
-brew install jmvbambico/tap/shprd
+brew install jmvbambico/shprd/shprd
 ```
 
-Or from the release page *(from v0.1.0)*: download the macOS archive for your
-chip from [Releases](https://github.com/jmvbambico/shprd/releases), check it
-against `SHA256SUMS`, and put `shprd` on your `PATH`.
-
-Or from source (today, before v0.1.0). You need [rustup](https://rustup.rs) and
+From source (the second way). You need [rustup](https://rustup.rs) and
 Node 24 (what CI builds the web app with; Vite 7 needs at least 20.19):
 
 ```
@@ -83,6 +79,10 @@ cd shprd
 (cd web && npm ci && npm run build)          # the web app the binary embeds
 cargo install --path crates/shprd --locked   # rust-toolchain.toml picks the Rust version
 ```
+
+Or from the release page: download the macOS archive for your chip from
+[Releases](https://github.com/jmvbambico/shprd/releases), check it against
+`SHA256SUMS`, and put `shprd` on your `PATH`.
 
 Then check the machine:
 
@@ -106,10 +106,10 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
    `$HERDR_APP_HOME`), keeps a manifest of exactly what it wrote, never
    overwrites a file or key binding of yours (it stops and names the clash
    instead), and `--uninstall` takes back exactly those files.
-3. **Switch to the shprd layout:** in Herdr press `ctrl-shift-l` and pick
+3. **Switch the layout:** in Herdr press `ctrl-shift-l` and pick
    **shprd**. The footer starts the shprd service for you; nobody types
    `shprd serve`.
-4. **Add a repository:** Spaces › **+** › choose the repository's folder (a git
+4. **Add a space:** Spaces › **+** › choose the repository's folder (a git
    repository with a GitHub remote). shprd prepares it and starts the
    coordinator in the space's chat.
 5. **Pick your agents:** footer › **shprd** › Settings › Agents: the
@@ -127,9 +127,21 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
 7. **Ask for something** in the chat. Tasks appear in the Tasks panel; when one
    is ready, review it and press **Accept**.
 
-**Updating:** install the new `shprd` (Homebrew: `brew upgrade shprd`), then run
-`shprd install herdr-desktop` again; it upgrades the files it owns and leaves
-yours alone. **Removing:** `shprd install herdr-desktop --uninstall`.
+**Removing:** `shprd install herdr-desktop --uninstall`.
+
+#### Updating
+
+- **Upgrade the program:** `brew upgrade shprd`. (From source, pull and run
+  the `cargo install` step again.)
+- **The layout follows by itself.** After an upgrade the Herdr layout and mods
+  are brought up to the running version, keeping your edits; you do not need to
+  run `shprd install herdr-desktop` again. If it ever looks stale, running it
+  again is safe: it upgrades only the files it owns.
+- **Settings › Updates** shows the installed version, what is new and **Check
+  now**. **Auto-update** is **off by default**: while it is off, shprd only tells
+  you a release is waiting. Turn it on and shprd upgrades itself (Homebrew
+  installs only) when no task is working. It is set on the desktop, not from
+  the web app.
 
 #### Phone and browser (optional)
 
