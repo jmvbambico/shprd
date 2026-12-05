@@ -235,6 +235,27 @@ SOFTWARE.
   separate brand or trademark terms, and kilo.ai publishes none). The logo is the product's mark,
   shown only to identify Kilo (nominative use) in this open-source tool.
 
+## Lucide icons
+
+- Source: https://github.com/lucide-icons/lucide, icons `copy`, `eye`, `eye-off` and `qr-code`
+  (plus `qr-code-off`, which is `qr-code` with the slash stroke of `eye-off` added), copied to
+  `host/herdr-desktop/mods/shprd-tabs/icons/{copy,eye,eye-off,qr-code,qr-code-off}.svg`
+- Used for: the copy icon on chat code blocks and the icon buttons (Reveal, Copy, Show QR) of the
+  Remote tunnel link card in Settings
+- License: ISC. Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of
+  Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+  Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+  fee is hereby granted, provided that the above copyright notice and this permission notice appear
+  in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+  SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+  AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+  NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+  OF THIS SOFTWARE.
+
 ## Dependencies shipped in the release
 
 Everything below is a dependency, not shprd code, and keeps its own licence.
@@ -275,3 +296,18 @@ binary. No GPL, AGPL, LGPL-only or proprietary dependency was found.
 | react | 19.3.1 | MIT |
 | react-dom | 19.3.1 | MIT |
 | scheduler | 0.28.0 | MIT |
+
+## Lucide icons
+
+- Project: Lucide
+- URL: https://github.com/lucide-icons/lucide
+- Used for: the inline copy, check, eye, eye-off and QR icons in `web/src/icons.tsx`
+- License: ISC
+
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

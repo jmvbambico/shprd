@@ -91,7 +91,8 @@ jobs:
 
       - name: Write SHA256SUMS
         working-directory: dist
-        run: shasum -a 256 ./*.tar.gz | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS
+        run: |
+          shasum -a 256 ./*.tar.gz | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS
 
       - name: Attach to the release
         run: |

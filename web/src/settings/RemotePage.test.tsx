@@ -94,6 +94,12 @@ describe("RemotePage: the tunnel", () => {
     expect(screen.getByText(/Anyone with this link reaches the login page/)).toBeDefined();
     expect(screen.getByText("cloudflared 2026.12.0 · started 14 min ago")).toBeDefined();
     expect(document.body.textContent).not.toContain("cloudflared cloudflared");
+    for (const name of ["Reveal", "Copy", "Show QR"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button.textContent).toBe("");
+      expect(button.getAttribute("title")).toBe(name);
+      expect(button.querySelector("svg")).not.toBeNull();
+    }
     fireEvent.click(screen.getByRole("button", { name: "Reveal" }));
     expect(screen.getByText("https://quiet-river-1234.trycloudflare.com")).toBeDefined();
     // Reveal never opens the QR.

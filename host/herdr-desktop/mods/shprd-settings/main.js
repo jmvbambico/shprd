@@ -116,6 +116,7 @@ import {
   badge,
   button,
   icon,
+  iconButton,
   harnessIcons,
   iconFile,
   link,
@@ -2664,22 +2665,23 @@ export default class Settings extends View {
               .child(this.revealed && !off ? shown : maskLink(shown)),
           )
           .child(
-            link(t, "tunnel-reveal", this.revealed ? "Hide" : "Reveal", () => {
-              this.linkChanged = false;
-              this.revealed = !this.revealed;
-              this.cx.notify();
-            }, off),
+            iconButton(t, "tunnel-reveal", this.revealed ? "eye-off" : "eye", this.revealed ? "Hide" : "Reveal", {
+              disabled: off,
+              onClick: () => {
+                this.linkChanged = false;
+                this.revealed = !this.revealed;
+                this.cx.notify();
+              },
+            }),
           )
           .child(
-            button(t, "tunnel-copy", this.copied ? "Copied" : "Copy", {
-              size: "xs",
+            iconButton(t, "tunnel-copy", this.copied ? "check" : "copy", this.copied ? "Copied" : "Copy", {
               disabled: off || !shown,
               onClick: (_event, cx) => this.copyLink(shown, cx),
             }),
           )
           .child(
-            button(t, "tunnel-qr", this.qrOpen ? "Hide QR" : "Show QR", {
-              size: "xs",
+            iconButton(t, "tunnel-qr", this.qrOpen ? "qr-code-off" : "qr-code", this.qrOpen ? "Hide QR" : "Show QR", {
               disabled: off || !view.qr,
               onClick: () => {
                 if (this.qrOpen) this.hideQr();

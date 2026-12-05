@@ -1126,6 +1126,39 @@ export function button(
 }
 
 /**
+ * An icon-only button: a line icon in a square, a hover tooltip of `tip` (the
+ * word the button used to show) and the same click rules as [`button`]. `active`
+ * paints it as pressed (a QR that is open). The label is also the accessibility
+ * label, so a screen reader still reads the word.
+ */
+export function iconButton(t, id, iconName, tip, { size = 24, disabled = false, active = false, onClick = null } = {}) {
+  const live = !disabled && Boolean(onClick);
+  return div()
+    .id(id)
+    .size(size)
+    .flex_none()
+    .flex()
+    .items_center()
+    .justify_center()
+    .rounded(RADIUS.control)
+    .text_color(active ? t.foreground : t.muted)
+    .when(active, (el) => el.bg(t.hover))
+    .when(disabled, (el) => el.opacity(0.5))
+    .when(live, (el) =>
+      el
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((event, cx) => {
+          cx?.stop_propagation?.();
+          onClick(event, cx);
+          cx?.notify?.();
+        }),
+    )
+    .tooltip(tip)
+    .child(svg(iconFile(iconName)).size(Math.round(size / 2) + 2).flex_none());
+}
+
+/**
  * A dialog's footer, 32 px: a dim note at the left (red when `error`), then a
  * plain Cancel and the one solid primary.
  *
