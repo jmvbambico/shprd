@@ -234,9 +234,39 @@ async fn a_socket_says_hello_then_pushes_the_screen_when_it_changes() {
     assert_eq!(first["text"], "$ cargo test");
     assert_eq!(first["seq"], 1);
     *live.pane.screen.lock().unwrap() = "$ cargo test\nok".to_string();
-    let second = next_of(&mut socket, "screen").await;
-    assert_eq!(second["text"], "$ cargo test\nok");
+    let second = next_of(&mut socket, "delta").await;
+    assert_eq!(second["text"], "ok");
+    assert_eq!((second["base"].as_u64(), second["keep"].as_u64()), (Some(1), Some(1)));
     assert_eq!(second["seq"], 2);
+}
+
+#[tokio::test]
+async fn later_screens_are_deltas_and_a_resync_brings_the_whole_screen_back() {
+    let live = Live::start(true);
+    let history = |to: usize| {
+        (0..to)
+            .map(|n| format!("history line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    *live.pane.screen.lock().unwrap() = history(300);
+    let mut socket = live.connect("?space=coordinator").await;
+    let first = next_of(&mut socket, "screen").await;
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["text"], history(300));
+    // Ten lines scroll in: only they are sent, against the first screen.
+    *live.pane.screen.lock().unwrap() = history(310);
+    let delta = next_of(&mut socket, "delta").await;
+    assert_eq!(delta["seq"], 2);
+    assert_eq!(delta["base"], 1);
+    assert_eq!((delta["drop"].as_u64(), delta["keep"].as_u64()), (Some(0), Some(300)));
+    assert!(delta["text"].as_str().unwrap().starts_with("history line 300"));
+    assert!(delta["text"].as_str().unwrap().len() < 400);
+    // The page lost track: the next message is the whole screen again.
+    send(&mut socket, json!({"type": "resync"})).await;
+    let whole = next_of(&mut socket, "screen").await;
+    assert_eq!(whole["seq"], 3);
+    assert_eq!(whole["text"], history(310));
 }
 
 #[tokio::test]

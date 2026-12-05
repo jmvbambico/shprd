@@ -11,4 +11,4 @@ data: string, } | { "type": "key",
 /**
  * The key's word.
  */
-key: string, } | { "type": "ping" };
+key: string, } | { "type": "ping" } | { "type": "resync" };
