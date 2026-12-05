@@ -2683,8 +2683,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CLAUDE_SLUG_MAX, Role, TranscriptFormat, claude_person, clip, cwd_slug, matches_name,
-        Message, fold_attachments, parse_line, summary_of, whole_lines,
+        CLAUDE_SLUG_MAX, Message, Role, TranscriptFormat, claude_person, clip, cwd_slug,
+        fold_attachments, matches_name, parse_line, summary_of, whole_lines,
     };
 
     fn line(value: &serde_json::Value) -> Vec<u8> {
@@ -3099,7 +3099,10 @@ mod tests {
             .filter_map(|raw| parse_line(TranscriptFormat::ClaudeJsonl, raw.as_bytes()))
             .enumerate()
             .collect();
-        fold_attachments(lines).into_iter().map(|(_, m)| m).collect()
+        fold_attachments(lines)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect()
     }
 
     #[test]
@@ -3110,7 +3113,9 @@ mod tests {
         assert_eq!(messages[0].text, "leftover repo space can't be deleted");
         assert_eq!(
             messages[0].attachments,
-            ["/Users/x/repo/.shprd/attachments/1796483719315-1/1-Screenshot_2026-12-05_at_10.15.03_PM.png"]
+            [
+                "/Users/x/repo/.shprd/attachments/1796483719315-1/1-Screenshot_2026-12-05_at_10.15.03_PM.png"
+            ]
         );
     }
 
@@ -3150,5 +3155,4 @@ mod tests {
         assert_eq!(message.text, "Attached file is the log, see [Image] below");
         assert!(message.attachments.is_empty());
     }
-
 }
