@@ -114,7 +114,22 @@ pub fn run(args: &SetupArgs, home: Option<&Path>, json: bool) -> Result<(), CliE
     let config_changes = merged != existing;
     let linked = herdr_lists_shprd(&herdr);
 
+    // Every program a pane or event runs must be on PATH, or each pane would
+    // open to "command not found".
+    let missing = missing_programs(PLUGIN_TOML, std::env::var_os("PATH").as_deref());
+    if !missing.is_empty() && !args.dry_run {
+        return Err(CliError::other(anyhow!(
+            "{} not found on PATH: the herdr plugin runs it for every pane; install it next to shprd, then run `shprd setup` again",
+            missing.join(", ")
+        )));
+    }
+
     let mut report = Vec::new();
+    for program in &missing {
+        report.push(format!(
+            "missing: `{program}` is not on PATH (the plugin's panes run it); setup will refuse until it is installed"
+        ));
+    }
     report.push(if linked {
         "plugin: already linked in herdr".to_string()
     } else {
@@ -190,6 +205,53 @@ pub fn run(args: &SetupArgs, home: Option<&Path>, json: bool) -> Result<(), CliE
     Ok(())
 }
 
+/// The programs the manifest's panes and events run (first word of each
+/// `command`), de-duplicated. Actions run `herdr`, which `--herdr-bin` names.
+pub fn manifest_programs(manifest: &str) -> Vec<String> {
+    let Ok(doc) = toml::from_str::<toml::Table>(manifest) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for table in ["panes", "events"] {
+        for entry in doc
+            .get(table)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let program = entry
+                .get("command")
+                .and_then(|c| c.as_array())
+                .and_then(|c| c.first())
+                .and_then(|p| p.as_str());
+            if let Some(p) = program
+                && !out.iter().any(|o| o == p)
+            {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The manifest's programs that no folder of `path` holds as an executable file.
+pub fn missing_programs(manifest: &str, path: Option<&std::ffi::OsStr>) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs: Vec<PathBuf> = path
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    manifest_programs(manifest)
+        .into_iter()
+        .filter(|prog| {
+            !dirs.iter().any(|d| {
+                fs::metadata(d.join(prog))
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            })
+        })
+        .collect()
+}
+
 /// True when `herdr plugin list` names a `shprd` plugin. A herdr that cannot
 /// be run counts as "not linked", and the link step then reports the error.
 fn herdr_lists_shprd(herdr: &Path) -> bool {
@@ -237,6 +299,77 @@ mod tests {
         assert!(output_names_shprd("[{\"name\": \"shprd\", \"id\":1}]"));
         assert!(!output_names_shprd("- shprd-other\n- foo\n"));
         assert!(!output_names_shprd(""));
+    }
+
+    /// Every command in the shipped manifest runs something that exists.
+    #[test]
+    fn manifest_commands_exist() {
+        use clap::CommandFactory;
+        let doc: toml::Table = toml::from_str(PLUGIN_TOML).unwrap();
+        let panes: Vec<&str> = doc["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(panes, shprd_tui::app::VIEWS, "one pane per TUI view");
+        let cli = crate::cli::Cli::command();
+        let words = |e: &toml::Value| -> Vec<String> {
+            e["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w.as_str().unwrap().to_string())
+                .collect()
+        };
+        for pane in doc["panes"].as_array().unwrap() {
+            let cmd = words(pane);
+            assert_eq!(cmd[0], "shprd-tui");
+            assert_eq!(cmd.len(), 2, "shprd-tui takes exactly the view");
+            assert!(shprd_tui::app::VIEWS.contains(&cmd[1].as_str()), "{cmd:?}");
+            assert_eq!(cmd[1], pane["id"].as_str().unwrap());
+        }
+        for action in doc["actions"].as_array().unwrap() {
+            let cmd = words(action);
+            assert_eq!(&cmd[..4], ["herdr", "plugin", "pane", "open"]);
+            let entry = &cmd[cmd.iter().position(|w| w == "--entrypoint").unwrap() + 1];
+            assert!(panes.contains(&entry.as_str()), "{cmd:?}");
+        }
+        for event in doc
+            .get("events")
+            .and_then(|e| e.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let cmd = words(event);
+            assert_eq!(cmd[0], "shprd");
+            let mut c = &cli;
+            for w in &cmd[1..] {
+                match c.find_subcommand(w) {
+                    Some(next) => c = next,
+                    None => break,
+                }
+            }
+            assert!(
+                c.get_name() != cli.get_name(),
+                "no such subcommand: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_programs_checks_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            missing_programs(PLUGIN_TOML, Some(dir.path().as_os_str())),
+            ["shprd-tui"]
+        );
+        let bin = dir.path().join("shprd-tui");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(missing_programs(PLUGIN_TOML, Some(dir.path().as_os_str())).is_empty());
+        assert_eq!(missing_programs(PLUGIN_TOML, None), ["shprd-tui"]);
     }
 
     #[test]
