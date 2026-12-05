@@ -1243,7 +1243,8 @@ fn every_line_shprd_types_is_news_and_the_persons_ish_their_own() {
         .map(|m| (m.role, m.text.as_str()))
         .collect();
     let news = |at: usize| got[at];
-    let restart = "shprd restarted and is now running version 0.1.1+5.gff74dfe7 (commit ff74dfe7c).";
+    let restart =
+        "shprd restarted and is now running version 0.1.1+5.gff74dfe7 (commit ff74dfe7c).";
     let brief = "You are the worker for SHP-279: continue from the checkpoint, do not start over.";
     // The fixture's own three, then the restart notice, the tagged news, the
     // hand-off brief, the person's question, and the mixed line as two.
@@ -1251,7 +1252,10 @@ fn every_line_shprd_types_is_news_and_the_persons_ish_their_own() {
     assert_eq!(news(3), (Role::News, restart));
     assert_eq!(news(4), (Role::News, "T7 needs you: pick one"));
     assert_eq!(news(5), (Role::News, brief));
-    assert_eq!(news(6), (Role::User, "what does [from shprd] mean in the chat?"));
+    assert_eq!(
+        news(6),
+        (Role::User, "what does [from shprd] mean in the chat?")
+    );
     assert_eq!(news(7), (Role::News, "T7 is done"));
     assert_eq!(news(8), (Role::User, "merge it please"));
     let shown = format!("{got:?}");
