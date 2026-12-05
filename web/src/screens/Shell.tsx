@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { ApiClient } from "../api/client";
-import { SCREENS, SCREEN_LABEL, type Screen } from "../layout/layout";
+import type { Screen } from "../layout/layout";
 import { useLayout } from "../layout/useLayout";
 import { AgentScreen } from "../agent/AgentScreen";
 import { COORDINATOR } from "../agent/chatModel";
@@ -19,6 +19,7 @@ import { attempt, counts, needsYou, ref, taskById } from "../tasks/board";
 import { agentRows, repoFromAddress, spaceRows, type AgentRow } from "../spaces/directory";
 import { useDirectory, useTunnelOn, type Directory } from "../spaces/useDirectory";
 import { Rail, Sidebar } from "./Sidebar";
+import { AgentsTab, MoreTab, NeedsStrip, PhoneNav, SpacePicker, SpaceTitle, type PhoneTab } from "./Phone";
 import type { Layout } from "../layout/layout";
 import { TaskThread } from "../tasks/TaskThread";
 import { TasksScreen } from "../tasks/TasksScreen";
@@ -141,12 +142,6 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
   // The space the Chat and Terminal screens show: one choice for both, as a
   // pane's Chat │ Terminal switch is one pane.
   const [agentSpace, setAgentSpace] = useState<string>(COORDINATOR);
-  // A run-wide need's card is in the coordinator's chat, whatever space was open.
-  const openCoordinator = useCallback(() => {
-    setAgentSpace(COORDINATOR);
-    setSelected("chat");
-  }, []);
-  const screen = selected === "settings" ? under : selected;
   const settingsOpen = selected === "settings";
   const board = useBoard(client);
   // The wide layouts: the tabs the person opened beside the coordinator's, the
@@ -155,6 +150,9 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
   const [panel, setPanel] = useState<"tasks" | "graph">("tasks");
   const [agentView, setAgentView] = useState<"chat" | "terminal">("chat");
   const [drawer, setDrawer] = useState(false);
+  // The phone: which bottom tab is up, and whether the space picker is open.
+  const [tab, setTab] = useState<PhoneTab>("tasks");
+  const [picking, setPicking] = useState(false);
   // The task whose thread is open, and the one whose Accept card is.
   const [thread, setThread] = useState<string | null>(null);
   const [accepting, setAccepting] = useState<string | null>(null);
@@ -213,6 +211,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
 
   const openThread = useCallback((id: string) => {
     setSelected("tasks");
+    setTab("tasks");
     setThread(id);
     setTabs((list) => (list.includes(id) ? list : [...list, id]));
     setAgentSpace(id);
@@ -223,6 +222,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
     setAgentSpace(COORDINATOR);
     setThread(null);
     setSelected("chat");
+    setTab("chat");
   }, []);
   const closeTab = (id: string) => {
     setTabs((list) => list.filter((entry) => entry !== id));
@@ -241,8 +241,12 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
     if (pending.task === null) {
       return;
     }
+    if (pending.task === COORDINATOR) {
+      openCoordinatorTab();
+      return;
+    }
     openThread(pending.task);
-  }, [pending, openThread]);
+  }, [pending, openThread, openCoordinatorTab]);
 
   // A tap on a toast: the card for a task ready to review, the thread for one
   // that needs the person, the list for anything else.
@@ -308,6 +312,17 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
     onSettings: () => setScreen("settings"),
     onSignOut: signOut,
   };
+  // The phone's needs: the open space's own count, the other spaces' from the
+  // live read; the Tasks badge is the total.
+  const otherNeeds = spaces.reduce((sum, row) => (row.repo === open ? sum : sum + (row.needs ?? 0)), 0);
+  const needsTotal = (openNeeds ?? openRow?.needs ?? 0) + otherNeeds;
+  const workingTotal = others.rows.filter((row) => row.state === "working").length;
+  const openItems = needsYou(board.state).items;
+  const reviewTask =
+    openItems
+      .filter((item) => item.kind !== "ready")
+      .map((item) => ("task" in item ? item.task : undefined))
+      .find((id): id is string => id !== undefined && canReview(taskById(board.state, id))) ?? null;
 
   const dialogs = (
     <>
@@ -362,74 +377,131 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
   );
 
   if (layout === "phone") {
+    const agentTap = (row: AgentRow) => {
+      if (row.repo !== open) {
+        onSwitch(row.repo, row.task ?? COORDINATOR);
+      } else if (row.task !== null) {
+        openThread(row.task);
+      } else {
+        openCoordinatorTab();
+      }
+    };
+    const phoneBranch = openRow?.branch ?? board.state?.spaces?.[0]?.branch ?? "";
     return (
-    <div className="shell" data-layout="phone" data-screen={screen}>
-      <header className="topbar">
-        <span className="brand">
+      <div className="shell" data-layout="phone" data-screen={tab === "tasks" ? "tasks" : tab}>
+        <header className="topbar">
           <span className="brand-mark" aria-hidden="true" />
-          <span className="brand-word">shprd</span>
-        </span>
-        <button className="quiet" type="button" onClick={signOut}>
-          Sign out
-        </button>
-      </header>
+          <SpaceTitle name={spaceName} branch={phoneBranch} onOpen={() => setPicking(true)} />
+          <span className="grow" />
+          <span className={board.stale ? "svc svc-down" : "svc"} role="status">
+            <span className="svc-dot" aria-hidden="true" />
+            {board.stale ? "not reachable" : "up"}
+          </span>
+        </header>
 
-      {board.outdated ? (
-        <p className="tasks-stale" role="status" data-testid="outdated">
-          shprd was updated while this page was open.{" "}
-          <button type="button" className="quiet" onClick={() => globalThis.location.reload()}>
-            Reload
-          </button>
-        </p>
-      ) : null}
+        {board.outdated ? (
+          <p className="tasks-stale" role="status" data-testid="outdated">
+            shprd was updated while this page was open.{" "}
+            <button type="button" className="quiet" onClick={() => globalThis.location.reload()}>
+              Reload
+            </button>
+          </p>
+        ) : null}
 
-      <main className="board" aria-labelledby="screen-heading">
-        {screen === "graph" ? (
-          <GraphScreen client={client} />
-        ) : screen === "chat" || screen === "terminal" ? (
-          <AgentScreen
-            client={client}
-            view={screen}
-            onView={setScreen}
-            space={agentSpace}
-            onSpace={setAgentSpace}
-            board={board.state}
-            asks={board.asks}
-            onReload={board.reload}
-            onReview={review}
-          />
-        ) : screen === "tasks" ? (
-          <TasksScreen
-            client={client}
-            board={board}
-            onOpen={openThread}
-            onCoordinator={openCoordinator}
-            onReview={review}
-            onDrop={dropTask}
-            reauthed={reauthed}
-            reauthCancelled={reauthCancelled}
+        <main className="board" aria-label="Screen">
+          {tab === "tasks" ? (
+            <div className="phone-body">
+              <NeedsStrip
+                count={openNeeds ?? 0}
+                reviewTask={reviewTask}
+                others={otherNeeds}
+                onReview={review}
+                onOthers={() => setPicking(true)}
+              />
+              <div className="wseg phone-seg" role="group" aria-label="Panel">
+                {(["tasks", "graph"] as const).map((name) => (
+                  <button key={name} type="button" className="wseg-button" aria-pressed={panel === name} onClick={() => setPanel(name)}>
+                    {name === "tasks" ? "Tasks" : "Graph"}
+                  </button>
+                ))}
+              </div>
+              {panel === "graph" ? (
+                <GraphScreen client={client} />
+              ) : (
+                <TasksScreen
+                  client={client}
+                  board={board}
+                  onOpen={openThread}
+                  onCoordinator={openCoordinatorTab}
+                  onReview={review}
+                  onDrop={dropTask}
+                  reauthed={reauthed}
+                  reauthCancelled={reauthCancelled}
+                />
+              )}
+            </div>
+          ) : tab === "agents" ? (
+            <AgentsTab agents={others.rows} unchecked={others.unchecked} read={directory.live !== null} onAgent={agentTap} />
+          ) : tab === "chat" ? (
+            <div className="phone-body">
+              <div className="agent-switch phone-seg" role="group" aria-label="View">
+                {(["chat", "terminal"] as const).map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className="agent-switch-button"
+                    aria-pressed={agentView === name}
+                    onClick={() => setAgentView(name)}
+                  >
+                    {name === "chat" ? "Chat" : "Terminal"}
+                  </button>
+                ))}
+              </div>
+              <AgentScreen
+                client={client}
+                view={agentView}
+                onView={setAgentView}
+                space={COORDINATOR}
+                onSpace={setAgentSpace}
+                board={board.state}
+                asks={board.asks}
+                onReload={board.reload}
+                onReview={review}
+                bare
+              />
+            </div>
+          ) : (
+            <MoreTab onSettings={() => setScreen("settings")} onSignOut={signOut} />
+          )}
+        </main>
+
+        <nav className="tabs" aria-label="Screens">
+          <PhoneNav tab={tab} onTab={(next) => { setThread(null); setTab(next); }} needs={needsTotal} working={workingTotal} />
+        </nav>
+
+        {/* On a phone a task opens as a full-screen sheet over the board. */}
+        {tab === "tasks" && thread !== null ? (
+          <div className="thread-sheet" role="dialog" aria-modal="true" aria-label="Task">
+            <TaskThread client={client} board={board} taskId={thread} onBack={() => setThread(null)} onReview={review} />
+          </div>
+        ) : null}
+
+        {picking ? (
+          <SpacePicker
+            spaces={spaces}
+            open={open}
+            openNeeds={openNeeds}
+            onPick={(next) => {
+              setPicking(false);
+              if (next !== open) {
+                onSwitch(next, null);
+              }
+            }}
+            onClose={() => setPicking(false)}
           />
         ) : null}
-      </main>
 
-      <nav className="tabs" aria-label="Screens">
-        <ScreenList screen={selected} onScreen={setScreen} compact />
-      </nav>
-
-      {/* On a phone a task opens as a full-screen sheet over the board. */}
-      {screen === "tasks" && thread !== null ? (
-        <div className="thread-sheet" role="dialog" aria-modal="true" aria-label="Task">
-          <TaskThread
-            client={client}
-            board={board}
-            taskId={thread}
-            onBack={() => setThread(null)}
-            onReview={review}
-          />
-        </div>
-      ) : null}
-
-      {dialogs}
+        {dialogs}
       </div>
     );
   }
@@ -599,34 +671,5 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
 
       {dialogs}
     </div>
-  );
-}
-
-/** The screen switcher: a sidebar on a desktop, tabs on a phone. */
-function ScreenList({
-  screen,
-  onScreen,
-  compact = false,
-}: {
-  screen: Screen;
-  onScreen: (screen: Screen) => void;
-  compact?: boolean;
-}) {
-  return (
-    <ul className={compact ? "screen-list compact" : "screen-list"}>
-      {SCREENS.map((name) => (
-        <li key={name}>
-          <button
-            type="button"
-            className="screen-button"
-            aria-current={name === screen ? "page" : undefined}
-            onClick={() => onScreen(name)}
-          >
-            <span className="screen-glyph" aria-hidden="true" />
-            <span className="screen-label">{SCREEN_LABEL[name]}</span>
-          </button>
-        </li>
-      ))}
-    </ul>
   );
 }

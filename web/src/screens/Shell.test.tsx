@@ -176,16 +176,11 @@ describe("Shell: run-wide needs (MD14)", () => {
       await screen.findAllByRole("button", { name: /the self-update failed/ });
       expect(screen.getAllByRole("button", { name: /pick a model/ })).toBeDefined();
       expect(document.querySelectorAll('[data-row="run-wide"]')).toHaveLength(2);
-      // Leave the coordinator: open Chat and pick the task's space.
-      fireEvent.click(screen.getByRole("button", { name: "Chat" }));
-      const picker = (await screen.findByLabelText("Space")) as HTMLSelectElement;
-      fireEvent.change(picker, { target: { value: "T1" } });
-      expect(picker.value).toBe("T1");
-      fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
-      fireEvent.click((await screen.findAllByRole("button", { name: /the self-update failed/ }))[0]!);
-      await screen.findByRole("heading", { name: "Chat" });
-      const after = document.querySelector(".agent-pick select") as HTMLSelectElement;
-      expect(after.value).toBe("coordinator");
+      // A run-wide row opens the Chat tab: the coordinator's chat, Terminal as its switch.
+      fireEvent.click(screen.getAllByRole("button", { name: /the self-update failed/ })[0]!);
+      expect(await screen.findByRole("group", { name: "View" })).toBeDefined();
+      expect(screen.getByRole("button", { name: "Terminal" })).toBeDefined();
+      expect(document.querySelector(".agent-bare")).not.toBeNull();
     } finally {
       Object.defineProperty(globalThis, "innerWidth", { value: before, configurable: true, writable: true });
     }
