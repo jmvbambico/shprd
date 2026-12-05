@@ -15,6 +15,14 @@ A step checks that `shprd --version` prints `shprd <version>` and that the web a
 
 Verify a download with `shasum -a 256 -c SHA256SUMS`.
 
+## Before announcing a release
+
+Do not announce a release on the workflow's green tick alone.
+
+1. Download the tarball for your Mac from the release page (and `SHA256SUMS`), then run `shasum -a 256 -c SHA256SUMS`.
+2. Run the scripted check on the downloaded tarball: `scripts/clean-machine-check.sh ~/Downloads/shprd-<version>-<target>.tar.gz`. It unpacks into a temp folder, runs with a private `HOME`, XDG folders and `HERDR_APP_HOME` (it refuses to start if any equals the real one) with every `HERDR_*` and `HC_*` variable stripped, and prints one line per step: `shprd --version`, `shprd doctor`, `shprd install herdr-desktop` into the private app home (files present, keys merged), then `shprd serve` on a temp repo answering `/api/health` with the same version and serving the web app at `/`. It stops what it started and removes its temp folders. Exit 0 means every step passed.
+3. Then the maintainer's own check: on a fresh macOS user account with Herdr installed, unpack the same tarball, run `shprd install herdr-desktop` and open the shprd layout in Herdr. The script cannot stand in for this: it never runs a real Herdr window.
+
 ## Homebrew tap
 
 After the binaries are attached, the `homebrew` job renders `packaging/homebrew/shprd.rb` with `packaging/homebrew/render.sh <tag>` (version, URLs and sha256s come from the release's `SHA256SUMS`) and pushes it to `Formula/shprd.rb` in the tap repository `jmvbambico/homebrew-shprd`. People then install with `brew install jmvbambico/shprd/shprd`.
