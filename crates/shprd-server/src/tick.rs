@@ -1408,10 +1408,22 @@ impl Worker {
             .repo
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
-        let mut actions = clean::only_for(
+        let planned = clean::only_for(
             shprd_git::janitor::plan(&state, &events, &layout, now_ms, u32::MAX),
             &ready,
         );
+        // A branch with a commit that is in neither the integration nor the
+        // base branch is kept, whatever the ledger says about its task.
+        let (mut actions, kept) =
+            shprd_git::sweep::keep_unlanded(&self.repo, &layout, &state, planned);
+        for note in kept {
+            tracing::info!(%note, "a cleanup kept unlanded work in place");
+        }
+        // The `origin` branch of a task that landed or was dropped goes with
+        // it, whether or not the ledger ever recorded the push.
+        actions.extend(shprd_git::sweep::landed_remote_branches(
+            &self.repo, &layout, &state, &ready,
+        ));
         // Past runs' worktrees and handed-in tasks' build output are found on
         // disk, not in the plan; a dirty past worktree is kept and reported as a step, never removed.
         if let Some(name) = repo_name.as_deref() {
@@ -1435,7 +1447,23 @@ impl Worker {
                 let task = outcome.action.task().cloned().unwrap_or_default();
                 match outcome.result {
                     Ok(kinds) => {
-                        self.record_cleanup(kinds, &task);
+                        // A remote branch the ledger never recorded has no
+                        // record to close: the push is gone, nothing to write.
+                        let recorded = match &outcome.action {
+                            shprd_git::janitor::Action::DeleteRemoteBranch { branch } => state
+                                .resources
+                                .get(&(
+                                    shprd_core::event::ResourceKind::RemoteBranch,
+                                    branch.clone(),
+                                ))
+                                .is_some_and(|record| {
+                                    record.status == shprd_core::state::ResourceStatus::Live
+                                }),
+                            _ => true,
+                        };
+                        if recorded {
+                            self.record_cleanup(kinds, &task);
+                        }
                         report.steps.push(StepReport::ok(
                             "clean",
                             &task,
