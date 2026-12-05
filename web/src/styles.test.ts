@@ -49,6 +49,19 @@ describe("styles.css", () => {
     expect(css).toContain(`@media (min-width: ${DESKTOP_MIN}px)`);
   });
 
+  it("stacks toasts above the bottom tabs on a phone, never over the top bar", () => {
+    const phone = css.slice(css.indexOf(".toasts {"));
+    const start = phone.indexOf("@media (max-width: 799px)");
+    const block = phone.slice(start, phone.indexOf("@media (prefers-reduced-motion", start));
+    const rule = /\.toasts\s*\{[^}]*\}/.exec(block)?.[0] ?? "";
+    expect(rule).toContain("top: auto");
+    expect(rule).toMatch(/bottom:\s*calc\(48px \+ 1px/);
+    expect(rule).toContain("safe-area-inset-bottom");
+    expect(rule).toContain("left: 12px");
+    expect(rule).toContain("right: 12px");
+    expect(rule).not.toContain("env(safe-area-inset-top");
+  });
+
   it("gives the wide window a 300 px sidebar at the desktop width and a 52 px rail on a tablet", () => {
     expect(/\.shell\.shell-wide\[data-layout="desktop"\]\s*\{[^}]*300px/.test(css)).toBe(true);
     expect(/\.shell\.shell-wide\[data-layout="tablet"\]\s*\{[^}]*52px/.test(css)).toBe(true);

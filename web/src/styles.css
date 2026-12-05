@@ -3421,12 +3421,14 @@ textarea.input {
 }
 
 @media (max-width: 799px) {
-  /* On a phone the news drops from the top, clear of the tabs. */
+  /* On a phone the news stacks just above the bottom tabs (48 px tab + 1 px
+     border + the home-bar inset), so it never covers the top bar's space
+     picker or the tabs. */
   .toasts {
-    top: calc(8px + env(safe-area-inset-top, 0px));
-    bottom: auto;
-    right: 8px;
-    left: 8px;
+    top: auto;
+    bottom: calc(48px + 1px + 8px + env(safe-area-inset-bottom, 0px));
+    right: 12px;
+    left: 12px;
     width: auto;
     max-width: none;
   }
