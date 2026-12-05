@@ -130,12 +130,22 @@ pub struct Message {
     pub tools: Vec<ToolCall>,
     /// When the program recorded it, in ms since the epoch, when it did.
     pub at_ms: Option<i64>,
+    /// The files the person attached, as absolute paths, in order. Empty for a
+    /// message that carried none.
+    pub attachments: Vec<String>,
+    /// The line named attached files (shprd's note, or Claude's `[Image #N]`)
+    /// but not where they are: the program records the paths on a line of their
+    /// own, right after, which [`fold_attachments`] joins to this message.
+    pub awaits_files: bool,
 }
 
 impl Message {
     /// Whether there is nothing a person would read.
     fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.tools.is_empty()
+        self.text.trim().is_empty()
+            && self.tools.is_empty()
+            && self.attachments.is_empty()
+            && !self.awaits_files
     }
 }
 
@@ -611,6 +621,7 @@ impl Transcript {
                 window = window.saturating_mul(2);
                 continue;
             }
+            let mut lines = fold_attachments(lines);
             let dropped = lines.len().saturating_sub(MAX_MESSAGES);
             let kept = lines.split_off(dropped);
             let older = match kept.first() {
@@ -777,9 +788,13 @@ impl Transcript {
             if let Some(message) = parse_line(self.format, text)
                 && delivered.admit(&message, is_queued_line(self.format, text))
             {
-                messages.push(message);
+                messages.push((position, message));
             }
         }
+        let messages = fold_attachments(messages)
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect();
         let more = position < len as usize;
         Ok(Page {
             messages,
@@ -915,7 +930,117 @@ fn parse_line(format: TranscriptFormat, line: &[u8]) -> Option<Message> {
         // OpenCode's two shapes are read from files of their own, not lines.
         TranscriptFormat::OpencodeStorage | TranscriptFormat::OpencodeSqlite => None,
     }?;
-    hc_clean(notice_of(news_of(message)))
+    hc_clean(notice_of(news_of(message))).and_then(files_of)
+}
+
+/// The header shprd's service writes before the files it names to the agent
+/// (`attachments::compose`), one spelling for one file and one for several.
+const FILE_HEADERS: [&str; 2] = [
+    "Attached file (open it with your file tools):",
+    "Attached files (open them with your file tools):",
+];
+
+/// A person's message with the attachment plumbing taken out: the words, and
+/// the files as paths.
+///
+/// shprd types the words, then a header naming the files, then one path per
+/// line. Claude Code rewrites a pasted path into `[Image #N]` and records the
+/// path on its own line as `[Image: source: PATH]`. None of that is the
+/// person's words: the words stay, the paths become [`Message::attachments`],
+/// and a line that names files without their paths is marked
+/// [`Message::awaits_files`].
+fn files_of(message: Message) -> Option<Message> {
+    if message.role != Role::User {
+        return Some(message);
+    }
+    let mut paths: Vec<String> = Vec::new();
+    let mut seen_image = false;
+    // `[Image: source: PATH]` and `[Image #N]`, wherever they stand in the text.
+    let mut words = String::with_capacity(message.text.len());
+    let mut rest = message.text.as_str();
+    while let Some(at) = rest.find("[Image") {
+        let after = &rest[at..];
+        let source = after.strip_prefix("[Image: source:").and_then(|tail| {
+            let end = tail.find(']')?;
+            Some((tail[..end].trim(), at + "[Image: source:".len() + end + 1))
+        });
+        let numbered = after.strip_prefix("[Image #").and_then(|tail| {
+            let digits = tail.chars().take_while(char::is_ascii_digit).count();
+            (digits > 0 && tail[digits..].starts_with(']'))
+                .then_some(at + "[Image #".len() + digits + 1)
+        });
+        if let Some((path, end)) = source {
+            if !path.is_empty() {
+                paths.push(path.to_owned());
+            }
+            words.push_str(&rest[..at]);
+            rest = &rest[end..];
+        } else if let Some(end) = numbered {
+            seen_image = true;
+            words.push_str(&rest[..at]);
+            rest = &rest[end..];
+        } else {
+            words.push_str(&rest[..at + "[Image".len()]);
+            rest = &rest[at + "[Image".len()..];
+        }
+    }
+    words.push_str(rest);
+    // shprd's header: it starts the text or a line, and everything after it is
+    // the file list.
+    let mut named = false;
+    for header in FILE_HEADERS {
+        let found = words
+            .match_indices(header)
+            .find(|(at, _)| *at == 0 || words[..*at].ends_with('\n'))
+            .map(|(at, _)| at);
+        if let Some(at) = found {
+            named = true;
+            let tail = words[at + header.len()..].to_owned();
+            words.truncate(at);
+            paths.extend(
+                tail.lines()
+                    .map(str::trim)
+                    .filter(|line| line.starts_with('/') || line.contains(":\\"))
+                    .map(str::to_owned),
+            );
+            break;
+        }
+    }
+    let awaits = (named || seen_image) && paths.is_empty();
+    let message = Message {
+        text: words.trim().to_owned(),
+        attachments: paths,
+        awaits_files: awaits,
+        ..message
+    };
+    (!message.is_empty()).then_some(message)
+}
+
+/// Join the line that names a message's files to the line that records where
+/// they are, and drop what is left of a message that never got its files.
+///
+/// Claude Code writes `[Image: source: PATH]` as a user line of its own after
+/// the person's, so without this the one message is two.
+fn fold_attachments(items: Vec<(usize, Message)>) -> Vec<(usize, Message)> {
+    let mut out: Vec<(usize, Message)> = Vec::with_capacity(items.len());
+    for (at, message) in items {
+        let files_only = message.role == Role::User
+            && message.text.is_empty()
+            && !message.attachments.is_empty()
+            && !message.awaits_files;
+        if files_only
+            && let Some((_, last)) = out.last_mut()
+            && last.role == Role::User
+            && last.awaits_files
+        {
+            last.attachments.extend(message.attachments);
+            last.awaits_files = false;
+            continue;
+        }
+        out.push((at, message));
+    }
+    out.retain(|(_, message)| !(message.awaits_files && message.text.is_empty()));
+    out
 }
 
 /// Herdr's own `<hc …>` markup, taken out of a message.
@@ -1103,6 +1228,8 @@ fn claude_message(value: &Value) -> Option<Message> {
             text: claude_person(prompt.trim())?,
             tools: Vec::new(),
             at_ms,
+            attachments: Vec::new(),
+            awaits_files: false,
         };
         return (!message.is_empty()).then_some(message);
     }
@@ -1128,6 +1255,8 @@ fn claude_message(value: &Value) -> Option<Message> {
         text,
         tools,
         at_ms,
+        attachments: Vec::new(),
+        awaits_files: false,
     };
     (!message.is_empty()).then_some(message)
 }
@@ -1162,6 +1291,8 @@ fn pi_message(value: &Value) -> Option<Message> {
         text,
         tools,
         at_ms,
+        attachments: Vec::new(),
+        awaits_files: false,
     };
     (!message.is_empty()).then_some(message)
 }
@@ -1204,6 +1335,8 @@ fn codex_message(value: &Value) -> Option<Message> {
                 text,
                 tools: Vec::new(),
                 at_ms,
+                attachments: Vec::new(),
+                awaits_files: false,
             };
             (!message.is_empty()).then_some(message)
         }
@@ -1238,6 +1371,8 @@ fn tool_message(name: &str, arguments: Option<&str>, at_ms: Option<i64>) -> Mess
             summary,
         }],
         at_ms,
+        attachments: Vec::new(),
+        awaits_files: false,
     }
 }
 
@@ -1953,6 +2088,8 @@ fn fold_opencode(header: &Value, parts: &[Value]) -> Option<Message> {
         text: texts.join("\n\n"),
         tools,
         at_ms,
+        attachments: Vec::new(),
+        awaits_files: false,
     };
     (!message.is_empty()).then_some(message)
 }
@@ -2546,8 +2683,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CLAUDE_SLUG_MAX, Role, TranscriptFormat, claude_person, clip, cwd_slug, matches_name,
-        parse_line, summary_of, whole_lines,
+        CLAUDE_SLUG_MAX, Message, Role, TranscriptFormat, claude_person, clip, cwd_slug,
+        matches_name, parse_line, summary_of, whole_lines,
     };
 
     fn line(value: &serde_json::Value) -> Vec<u8> {
@@ -2950,5 +3087,73 @@ mod tests {
         assert_eq!(summary.chars().count(), 121);
         assert!(summary.ends_with('…'));
         assert_eq!(clip("one\ntwo"), "one");
+    }
+    /// A recorded Claude Code conversation, read the way a page reads it: the
+    /// real `read` (from the start) and `read_tail`, through the delivery check,
+    /// which must agree.
+    fn claude_fixture(name: &str) -> Vec<Message> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-attachments")
+            .join(name);
+        let transcript = super::Transcript {
+            format: TranscriptFormat::ClaudeJsonl,
+            session: "fixture".to_owned(),
+            source: super::Source::File(path),
+        };
+        let forward = transcript.read("").unwrap().messages;
+        let tail = transcript.read_tail().unwrap().messages;
+        assert_eq!(forward, tail, "the two reads of {name} differ");
+        forward
+    }
+
+    #[test]
+    fn a_claude_message_with_a_screenshot_is_one_message_with_its_file() {
+        let messages = claude_fixture("text-image.jsonl");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[0].text, "leftover repo space can't be deleted");
+        assert_eq!(
+            messages[0].attachments,
+            [
+                "/Users/x/repo/.shprd/attachments/1796483719315-1/1-Screenshot_2026-12-05_at_10.15.03_PM.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_claude_image_alone_is_one_message_of_just_its_file() {
+        let messages = claude_fixture("image-only.jsonl");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].text, "");
+        assert_eq!(messages[0].attachments.len(), 1);
+    }
+
+    #[test]
+    fn two_claude_images_are_one_message_with_two_files_and_the_next_stays_apart() {
+        let messages = claude_fixture("two-images.jsonl");
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0].text, "compare these");
+        assert_eq!(messages[0].attachments.len(), 2);
+        assert!(messages[0].attachments[1].ends_with("2-b.png"));
+        assert_eq!(messages[1].text, "and a plain follow-up");
+        assert!(messages[1].attachments.is_empty());
+    }
+
+    #[test]
+    fn a_program_that_does_not_rewrite_shows_words_and_files_too() {
+        let said = serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "what is this?\n\nAttached file (open it with your file tools):\n/r/.shprd/attachments/1/a.txt"}
+        ]}});
+        let message = parse_line(TranscriptFormat::CodexJsonl, &line(&said)).unwrap();
+        assert_eq!(message.text, "what is this?");
+        assert_eq!(message.attachments, ["/r/.shprd/attachments/1/a.txt"]);
+    }
+
+    #[test]
+    fn a_person_who_writes_the_word_attached_keeps_their_words() {
+        let said = serde_json::json!({"type": "user", "message": {"role": "user", "content": "Attached file is the log, see [Image] below"}});
+        let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&said)).unwrap();
+        assert_eq!(message.text, "Attached file is the log, see [Image] below");
+        assert!(message.attachments.is_empty());
     }
 }

@@ -354,6 +354,7 @@ pub(crate) fn page(
                 })
                 .collect(),
             at_ms: message.at_ms,
+            attachments: message.attachments,
         })
         .collect();
     if answer.messages.is_empty() && answer.note.is_none() {

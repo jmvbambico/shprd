@@ -175,7 +175,27 @@ export function normalize(message) {
         }))
       : [],
     at_ms: Number.isFinite(message?.at_ms) ? message.at_ms : null,
+    attachments: attachmentsOf(message?.attachments),
   };
+}
+
+/**
+ * A message's attached files as chips: `{ path, name }`. The service sends
+ * paths; the name is the file's own, minus the `N-` the service puts before it
+ * when it copies the file into the message's folder. A chip already shaped
+ * `{ path, name }` (an echo's) is kept.
+ */
+export function attachmentsOf(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((item) => {
+      const path = typeof item === "string" ? item : String(item?.path ?? "");
+      if (path === "") return null;
+      const given = typeof item === "string" ? "" : String(item?.name ?? "");
+      const base = path.split("/").filter(Boolean).pop() ?? path;
+      return { path, name: given !== "" ? given : base.replace(/^\d+-/, "") };
+    })
+    .filter((chip) => chip !== null);
 }
 
 /** The last `count` messages, oldest first: what a short panel can draw. */
@@ -296,7 +316,8 @@ export const ECHO_TTL_MS = 2 * 60 * 1000;
 export function echoOf(body, now = Date.now()) {
   const files = (body?.attachments ?? []).map((file) => String(file?.name ?? file?.path ?? "")).filter((name) => name !== "");
   const text = String(body?.text ?? "");
-  return { text, files, shown: [text, ...files.map((name) => `📎 ${name}`)].filter((part) => part !== "").join("\n"), at_ms: now, sent: false };
+  const chips = attachmentsOf((body?.attachments ?? []).map((file) => ({ path: String(file?.path ?? ""), name: String(file?.name ?? "") })));
+  return { text, files, chips, shown: text, at_ms: now, sent: false };
 }
 
 /** How far before the send a transcript line may be stamped and still be its turn (clock slack). */
@@ -304,24 +325,44 @@ const ECHO_SKEW_MS = 5000;
 
 /**
  * Whether a transcript message is the turn an echo stands for: the same words
- * exactly (the service types them unchanged, files named after them), recorded
- * no earlier than the send. A line a read brought in from before the send is
- * never this turn, and a longer line that merely starts with the words is not
- * either.
+ * (the reader has already taken the attachment note, Claude's `[Image #N]` and
+ * `[Image: source: …]` out of a line, so what is left is what the person wrote),
+ * recorded no earlier than the send, with as many files as the echo has when the
+ * line names any. A line a read brought in from before the send is never this
+ * turn, and a longer line that merely starts with the words is not either.
  */
 export function confirms(echo, message) {
   if (message?.role !== "user") return false;
   if (typeof message.at_ms === "number" && message.at_ms < echo.at_ms - ECHO_SKEW_MS) return false;
-  const said = String(message?.text ?? "");
-  const words = echo.text.trim();
-  if (echo.files.length === 0) return said.trim() === words;
-  // The service composes: the words, a blank line, a header naming the files, one path per line.
-  const header = said.search(/(^|\n\n)Attached files? \(open /);
-  if (header === -1) return false;
-  const front = said.slice(0, header).trim();
-  if (front !== words) return false;
-  return echo.files.every((name) => said.includes(name));
+  if (String(message?.text ?? "").trim() !== echo.text.trim()) return false;
+  const held = message.attachments ?? [];
+  // A line with no files yet is a Claude line whose `[Image: source]` line has not been read: still this turn.
+  if (echo.files.length === 0) return held.length === 0;
+  if (held.length === 0) return true;
+  if (held.length !== echo.files.length) return false;
+  // The service copies a file into the message's folder as `N-name` (and may tidy the name), so the files are
+  // matched by their tidied names, each used once, never by the full path.
+  const left = (echo.chips ?? []).map((chip) => tidyName(chip.name !== "" ? chip.name : chip.path));
+  if (left.length !== echo.files.length) return true;
+  for (const chip of attachmentsOf(held)) {
+    const at = left.indexOf(tidyName(chip.name));
+    if (at === -1) return false;
+    left.splice(at, 1);
+  }
+  return true;
 }
+
+/**
+ * A file name as two copies of one file agree on it (the service's `safe_name`: other characters one `_`, no
+ * leading `.` or `_`, at most 80 characters): compared in lower case, so either spelling meets the other.
+ */
+function tidyName(name) {
+  const tidy = String(name).replace(/^\d+-/, "").toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/^[._]+/, "").replace(/_+$/, "");
+  return tidy.slice(0, 80);
+}
+
+/** How long an echo waits for its own line before another line of the same turn replaces it. */
+export const ECHO_GRACE_MS = 15 * 1000;
 
 /**
  * The echoes still waiting after an answer: each transcript message that is the
@@ -330,9 +371,21 @@ export function confirms(echo, message) {
  */
 export function settleEchoes(echoes, messages, now = Date.now()) {
   const left = (echoes ?? []).slice();
+  const unclaimed = [];
   for (const message of messages ?? []) {
     const at = left.findIndex((echo) => confirms(echo, message));
     if (at !== -1) left.splice(at, 1);
+    else if (message?.role === "user") unclaimed.push(message);
+  }
+  // A program may rewrite the line past matching (words and all). An echo that waited its grace, with a user line of
+  // its turn beside it that no echo claimed, is that line: it goes, never a second bubble.
+  for (let at = left.length - 1; at >= 0; at -= 1) {
+    const echo = left[at];
+    if (echo.failed === true || now - echo.at_ms < ECHO_GRACE_MS) continue;
+    const turn = unclaimed.findIndex((message) => typeof message.at_ms === "number" && message.at_ms >= echo.at_ms - ECHO_SKEW_MS);
+    if (turn === -1) continue;
+    unclaimed.splice(turn, 1);
+    left.splice(at, 1);
   }
   // A failed echo is the record of a lost message: it stays until the person sends again.
   return left.filter((echo) => echo.failed === true || now - echo.at_ms < ECHO_TTL_MS);
@@ -364,7 +417,13 @@ export function withEchoes(chat, echoes) {
   if (!echoes || echoes.length === 0) return chat;
   const messages = (chat?.messages ?? []).concat(
     echoes.map((echo) =>
-      normalize({ role: "user", text: echo.failed === true ? `${echo.shown}\n${NOT_DELIVERED}` : echo.shown, tools: [], at_ms: echo.at_ms }),
+      normalize({
+        role: "user",
+        text: echo.failed === true ? `${echo.shown}\n${NOT_DELIVERED}` : echo.shown,
+        tools: [],
+        at_ms: echo.at_ms,
+        attachments: echo.chips ?? [],
+      }),
     ),
   );
   return { ...chat, messages };
@@ -589,7 +648,7 @@ export function timeline(chat, cards = []) {
       rows.push({ kind: "card", key: waiting[next].id, card: waiting[next] });
       next += 1;
     }
-    if (message.text.trim() !== "" || message.tools.length === 0) {
+    if (message.text.trim() !== "" || message.attachments.length > 0 || message.tools.length === 0) {
       rows.push({ kind: "message", key: messageKey(message), message: { ...message, tools: [] } });
     }
     if (message.tools.length > 0) {

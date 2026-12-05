@@ -155,7 +155,27 @@ def midturn(spec):
     append("assistant", [{"type": "text", "text": spec["reply"]}])
 
 
+def image_turn(spec):
+    """A pasted screenshot the way Claude Code records it: the path in the text rewritten to `[Image #N]`
+    (shprd's attachment note kept) with the image as a content part, then the path on a line of its own."""
+    def raw(obj):
+        with open(path, "a") as f:
+            f.write(json.dumps(obj) + "\n")
+    raw({"type": "user", "isSidechain": False, "timestamp": stamp(), "message": {"role": "user", "content": [
+        {"type": "text", "text": f"[Image #1]{spec['words']}\nAttached file (open it with your file tools):"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}]}})
+    raw({"type": "user", "isSidechain": False, "timestamp": stamp(), "isMeta": True, "message": {"role": "user", "content": [
+        {"type": "text", "text": f"[Image: source: {spec['path']}]"}]}})
+    time.sleep(1)
+    append("assistant", [{"type": "text", "text": spec["reply"]}])
+
+
 while True:
+    if os.path.exists(".fake-image"):
+        spec = json.load(open(".fake-image"))
+        os.remove(".fake-image")
+        image_turn(spec)
+        continue
     if os.path.exists(".fake-midturn"):
         spec = json.load(open(".fake-midturn"))
         os.remove(".fake-midturn")

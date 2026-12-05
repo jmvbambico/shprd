@@ -211,6 +211,32 @@ describe("ChatView", () => {
     expect(screen.getByText("→ Bash · cargo test")).toBeDefined();
   });
 
+  it("draws a sent message with files as one bubble: the words and a chip per file, no Claude or shprd plumbing", async () => {
+    const dir = "/Users/x/repo/.shprd/attachments/1796483719315-1/";
+    const { api } = scripted({
+      "GET /api/chat": json(
+        200,
+        chatPage({
+          messages: [
+            // What the reader hands over for the recorded Claude turns (`crates/shprd-agents/tests/fixtures/claude-attachments`).
+            { role: "user", text: "leftover repo space can't be deleted", tools: [], at_ms: null, attachments: [`${dir}1-Screenshot_2026-12-05_at_10.15.03_PM.png`] },
+            { role: "user", text: "", tools: [], at_ms: null, attachments: [`${dir}1-a.png`, `${dir}2-b.png`] },
+          ],
+        }),
+      ),
+      "GET /api/changes": QUIET,
+    });
+    const { container } = render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("Start of conversation");
+    expect(container.querySelectorAll(".chat-row")).toHaveLength(2);
+    const first = container.querySelectorAll(".chat-bubble")[0];
+    expect(first?.textContent).toContain("leftover repo space can't be deleted");
+    expect(first?.querySelectorAll(".chat-file")).toHaveLength(1);
+    expect(first?.textContent).toContain("Screenshot_2026-12-05_at_10.15.03_PM.png");
+    expect(container.querySelectorAll(".chat-bubble")[1]?.querySelectorAll(".chat-file")).toHaveLength(2);
+    expect(container.textContent).not.toMatch(/\[Image|Attached file|open it with your file tools/);
+  });
+
   it("folds a long reply under Show more", async () => {
     const long = Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\n\n");
     const { api } = scripted({
