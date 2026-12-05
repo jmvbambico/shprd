@@ -137,9 +137,9 @@ Goal: shprd knows which agents exist, can run, and have quota.
 | M3.0 | Harden `spec.rs` (from the M0 review): reject empty locations and misplaced `*`; reject an unmatched `{` in templates; validate launch templates at load (placeholder fits its field, `model_args` uses `{model}`); `load_dir` runs `validate` | `shprd-roster/src/spec.rs` | S |
 | M3.1 | Detection: binary, version, sign-in probes per harness file; `shprd roster` | `shprd-roster/src/detect.rs` | M |
 | M3.2 | Models: list per CLI where possible; `program/model` + effort parsing; `shprd set` | `shprd-roster/src/models.rs`, `shprd/src/cmd/set.rs` | S |
-| M3.3 | Quota probes: Claude OAuth usage and Codex wham usage ported from og (`installer/og_quota.py:168-318`, credited); kilo profile; cache and 429 fallback | `shprd-roster/src/quota/` | M |
+| M3.3 | Quota probes: Claude OAuth usage and Codex wham usage; kilo profile; cache and 429 fallback | `shprd-roster/src/quota/` | M |
 | M3.4 | Skills: discover global + native per CLI **in the launch environment**, compat list, folder-hash change detection | `shprd-roster/src/skills.rs`, `data/skills/compat.toml` | M |
-| M3.5 | Clean launch environment builder (strip push credentials, drop og-style overrides) | `shprd-roster/src/env.rs` | S |
+| M3.5 | Clean launch environment builder (strip push credentials, drop the old harness's env overrides) | `shprd-roster/src/env.rs` | S |
 | M3.6 | `shprd doctor` | `shprd/src/cmd/doctor.rs` | S |
 
 Lanes: M3.0 first (same file as later roster work); then M3.1 ∥ M3.3 ∥ M3.4 ∥ M3.5; then M3.2 ∥ M3.6.
@@ -653,7 +653,14 @@ change a DTO, so they regenerate `web/src/gen`.
 - `shprd install herdr-desktop`;
 - install docs for the Herdr desktop;
 - a clean-machine run on the desktop;
-- the `THIRD_PARTY_NOTICES.md` audit.
+- the `THIRD_PARTY_NOTICES.md` audit;
+- the version comes from the tag: `shprd --version`, the health endpoint and
+  the status row all show it;
+- `brew upgrade shprd` is the update path for the binary;
+- after an upgrade the desktop layout is brought up to the running version,
+  keeping the person's edits;
+- an Updates page in Settings: the running version, a newer release if any,
+  What's new, Check now, and Auto-update (off by default).
 
 After it, in this order: the herdr TUI release (v0.2, with Linux binaries), the
 cross-machine spikes below, Rex, and tuios last. The other hosts are not part of

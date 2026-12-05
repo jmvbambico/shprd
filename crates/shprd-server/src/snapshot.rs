@@ -39,6 +39,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
             integration_branch: run.integration_branch.clone(),
         }),
         last_tick: None,
+        layout_updated: None,
         hint: state.run.is_none().then(|| NO_RUN_HINT.to_string()),
         tasks: state
             .tasks

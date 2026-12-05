@@ -47,6 +47,8 @@ import {
   ago,
   sessionRows,
   tunnelView,
+  updatesView,
+  AUTO_UPDATE_ABOUT,
   versionLine,
   qrBoxes,
   QR_MS,
@@ -473,15 +475,15 @@ test("the layout no longer carries a settings block for the panel to show", () =
   assert.ok(panel.children.some((child) => child.id === panel.active), panel.active);
 });
 
-test("the pages are the five shprd has, in the window's order, each with an icon", () => {
+test("the pages are the six shprd has, in the window's order, each with an icon", () => {
   assert.deepEqual(
     PAGES.map((page) => page.title),
-    ["Agents", "Tasks", "Prompts", "Remote", "Look"],
+    ["Agents", "Tasks", "Prompts", "Remote", "Updates", "Look"],
   );
   assert.equal(TITLE, "Settings");
   assert.deepEqual(
     PAGES.map((page) => page.icon),
-    ["bot", "list-checks", "file-text", "globe", "monitor"],
+    ["bot", "list-checks", "file-text", "globe", "zap", "monitor"],
   );
   for (const page of PAGES) {
     assert.ok(!page.soon, `${page.id} is a page, not a place held`);
@@ -1788,6 +1790,31 @@ async function remoteWindow() {
   return { view, after, copies };
 }
 
+test("SHP-253: the state pill sits right after the word Tunnel, and the action alone is at the right", async () => {
+  const { view } = await remoteWindow();
+  const texts = (node) => (typeof node === "string" ? [node] : (node?.__node ?? node).kids.flatMap(texts));
+  const states = [
+    [UP, "On · cloudflared", "tunnel-stop"],
+    [{ ...UP, on: false, link: null }, "Off", "tunnel-start"],
+    [{ ...UP, on: false, link: null, why: "boom" }, "Failed", "tunnel-start"],
+  ];
+  for (const [data, word, action] of states) {
+    view.tunnelRead = { data };
+    record(true);
+    const row = view.tunnelSection(view.theme?.() ?? {}, {}).__node.kids[0].__node;
+    record(false);
+    const order = row.kids.map((kid) => {
+      const node = kid.__node ?? kid;
+      return node.idv ?? texts(kid).join("");
+    });
+    assert.equal(order[0], "Tunnel", word);
+    assert.equal(order[1], "tunnel-pill", word);
+    assert.equal(order.at(-1), action, word);
+    assert.ok(texts(row.kids[1]).join("").includes(word), word);
+    assert.equal(order.length, 4, "heading, pill, spacer, action");
+  }
+});
+
 test("SHP-242: Copy writes the whole link while it is still masked, and says Copied for 2 s", async () => {
   const { view, after, copies } = await remoteWindow();
   assert.equal(view.revealed, false);
@@ -1850,4 +1877,73 @@ test("SHP-242: a failed read after a good one is shown as not checked, and the g
   assert.ok(view.pageBody(t, tone(t)).length > 0);
   view.takeTunnel({ data: UP });
   assert.equal(view.tunnelStale, null);
+});
+
+// -- Updates ----------------------------------------------------------------
+
+const NOW = 1_800_000_000;
+const UPDATES = { installed: "0.1.0", latest: "0.2.0", available: true, notes_url: "https://github.com/jmvbambico/shprd/releases/tag/v0.2.0", checked_at_ms: (NOW - 300) * 1000, check_ok: true, auto: false, note: "Auto-update is off. Turn it on in Settings > Updates to upgrade by itself." };
+
+test("the Updates page: a newer release, up to date, a failed check and no check yet", () => {
+  const newer = updatesView(UPDATES, NOW);
+  assert.equal(newer.headline, "shprd 0.2.0 is available");
+  assert.equal(newer.checked, "Last checked 5 min ago");
+  assert.equal(newer.whatsNew, UPDATES.notes_url);
+  assert.equal(newer.installed, "0.1.0");
+  assert.equal(newer.auto, false);
+
+  const same = updatesView({ ...UPDATES, latest: "0.1.0", available: false, notes_url: undefined, note: undefined }, NOW);
+  assert.equal(same.headline, "Up to date");
+  assert.equal(same.whatsNew, null);
+
+  const failed = updatesView({ installed: "0.1.0", available: false, checked_at_ms: (NOW - 7200) * 1000, check_ok: false, error: "GitHub could not be reached", auto: true }, NOW);
+  assert.equal(failed.headline, "Could not check", "a failure is never Up to date");
+  assert.equal(failed.checked, "Could not check 2 h ago");
+  assert.equal(failed.error, "GitHub could not be reached");
+
+  const fresh = updatesView({ installed: "0.1.0", available: false, auto: false }, NOW);
+  assert.equal(fresh.headline, "Not checked yet");
+  assert.equal(fresh.checked, "Not checked yet");
+  assert.equal(updatesView(null), null);
+});
+
+test("the Updates page reads the service, Check now asks it, and the switch writes the person's own layer", async () => {
+  const { view } = await settled({ page: "updates" });
+  view.client = remoteClient({
+    "/api/updates": UPDATES,
+    "POST /api/updates/check": { ...UPDATES, checked_at_ms: NOW * 1000 },
+  });
+  await view.readUpdates();
+  assert.equal(view.updatesRead.data.latest, "0.2.0");
+  await view.checkUpdates();
+  assert.deepEqual(view.client.calls.at(-1), { method: "POST", path: "/api/updates/check", body: {} });
+  assert.equal(view.updatesRead.data.checked_at_ms, NOW * 1000);
+  assert.equal(view.updatesBusy, false);
+
+  // The switch is the person's own setting, whatever level another page was left on.
+  const written = [];
+  view.scope = "repo";
+  view.client.putSetting = async (key, value, repo) => {
+    written.push({ key, value, repo });
+    return { outcome: "stored", settings: SETTINGS };
+  };
+  await view.setAutoUpdate(true);
+  assert.deepEqual(written, [{ key: "updates.auto", value: true, repo: false }]);
+});
+
+test("the Updates page says when the service has no such route, and draws its three rows", async () => {
+  const { view } = await settled({ page: "updates" });
+  view.client = remoteClient({ "/api/updates": new ServiceError("not found", { status: 404 }) });
+  await view.readUpdates();
+  assert.deepEqual(view.updatesRead, { unavailable: true });
+
+  view.settings = SETTINGS;
+  view.updatesRead = { data: UPDATES };
+  record(true);
+  const nodes = walk(view.render());
+  record(false);
+  const words = nodes.flatMap((node) => node.kids.filter((kid) => typeof kid === "string"));
+  for (const expected of ["Updates", "Installed version", "0.1.0", "shprd 0.2.0 is available", "What's new", "Check now", "Auto-update", AUTO_UPDATE_ABOUT]) {
+    assert.ok(words.includes(expected), `${expected} is drawn: ${words.join(" | ")}`);
+  }
 });

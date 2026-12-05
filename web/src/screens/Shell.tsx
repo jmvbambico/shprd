@@ -19,6 +19,7 @@ import { attempt, counts, needsYou, ref, taskById } from "../tasks/board";
 import { agentRows, readyForYou, repoFromAddress, spaceRows, type AgentRow } from "../spaces/directory";
 import { useDirectory, useTunnelOn, type Directory } from "../spaces/useDirectory";
 import { Mark, Rail, Sidebar } from "./Sidebar";
+import { useGrouped } from "../spaces/AgentList";
 import { AgentsTab, MoreTab, NeedsStrip, PhoneNav, SpacePicker, SpaceTitle, type PhoneTab } from "./Phone";
 import type { Layout } from "../layout/layout";
 import { TaskThread } from "../tasks/TaskThread";
@@ -150,6 +151,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
   const [panel, setPanel] = useState<"tasks" | "graph">("tasks");
   const [agentView, setAgentView] = useState<"chat" | "terminal">("chat");
   const [drawer, setDrawer] = useState(false);
+  const [grouped, toggleGrouped] = useGrouped();
   // The phone: which bottom tab is up, and whether the space picker is open.
   const [tab, setTab] = useState<PhoneTab>("tasks");
   const [picking, setPicking] = useState(false);
@@ -293,6 +295,8 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
     agents: others.rows,
     unchecked: others.unchecked,
     agentsRead: directory.live !== null,
+    grouped,
+    onGrouped: toggleGrouped,
     openNeeds,
     onSpace: (next: string) => {
       if (next !== open) {
@@ -447,7 +451,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
               )}
             </div>
           ) : tab === "agents" ? (
-            <AgentsTab agents={others.rows} unchecked={others.unchecked} read={directory.live !== null} onAgent={agentTap} />
+            <AgentsTab agents={others.rows} unchecked={others.unchecked} read={directory.live !== null} grouped={grouped} onGrouped={toggleGrouped} onAgent={agentTap} />
           ) : tab === "chat" ? (
             <div className="phone-body">
               <div className="agent-switch phone-seg" role="group" aria-label="View">

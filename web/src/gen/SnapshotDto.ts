@@ -41,6 +41,11 @@ run: RunDto | null,
  */
 last_tick?: LastTickDto, 
 /**
+ * The shprd version the installed desktop layout was just brought up to, when
+ * this service's start did it. The desktop tells the person once.
+ */
+layout_updated?: string, 
+/**
  * What the person can do about a board that cannot advance on its own —
  * no run started, for one.
  */

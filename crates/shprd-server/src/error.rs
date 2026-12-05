@@ -205,6 +205,11 @@ impl ApiReject {
         Self::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, message)
     }
 
+    /// The action is the desktop's alone: a signed-in browser may not do it.
+    pub fn desktop_only(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, ErrorCode::Refused, message)
+    }
+
     /// The request named something this service has not listed.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)

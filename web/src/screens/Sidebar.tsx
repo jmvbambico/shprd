@@ -5,7 +5,8 @@
 
 import type { TaskDto } from "../gen";
 import iconUrl from "../assets/shprd-icon.png";
-import { AGENT_STATE_WORD, age, type AgentRow, type SpaceRow } from "../spaces/directory";
+import { AgentRows, GroupedToggle } from "../spaces/AgentList";
+import type { AgentRow, SpaceRow } from "../spaces/directory";
 import { Glyph } from "../tasks/Glyph";
 import { look, progressOf, ref } from "../tasks/board";
 
@@ -29,6 +30,10 @@ export interface SidebarProps {
   onSpace: (repo: string) => void;
   /** Opens a task of the open space. */
   onTask: (id: string) => void;
+  /** "Grouped": agents under their space (on) or in one list (off). */
+  grouped: boolean;
+  /** Flips "Grouped". */
+  onGrouped: () => void;
   /** Opens an agent: its task in its space, or the space's coordinator. */
   onAgent: (row: AgentRow) => void;
   /** Opens Settings. */
@@ -118,33 +123,15 @@ export function Sidebar(props: SidebarProps & { openNeeds: number | null }) {
         )}
 
         <h2 className="side-head">
-          Agents{props.agentsRead ? ` · ${agents.length}` : ""}
+          <span>Agents{props.agentsRead ? ` · ${agents.length}` : ""}</span>
+          <GroupedToggle grouped={props.grouped} onToggle={props.onGrouped} />
         </h2>
         {!props.agentsRead ? (
           <p className="side-empty">Not checked yet.</p>
         ) : agents.length === 0 && unchecked.length === 0 ? (
           <p className="side-empty">No agents running.</p>
         ) : (
-          <ul className="agent-list">
-            {agents.map((row) => (
-              <li key={row.key}>
-                <button type="button" className="agent-row" onClick={() => props.onAgent(row)}>
-                  <span className={`agent-state state-${row.state}`} aria-hidden="true" />
-                  <span className="agent-text">
-                    <span className="agent-line">
-                      {row.task ? <b>{ref(row.task)} </b> : null}
-                      {row.title}
-                    </span>
-                    <span className="agent-role">{row.role}</span>
-                    <span className="agent-role">
-                      {row.space} · {AGENT_STATE_WORD[row.state]}
-                      {age(row.sinceMs) ? ` · ${age(row.sinceMs)}` : ""}
-                    </span>
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <AgentRows agents={agents} grouped={props.grouped} onAgent={props.onAgent} />
         )}
         {props.agentsRead && unchecked.length > 0 ? (
           <p className="side-empty" role="status">

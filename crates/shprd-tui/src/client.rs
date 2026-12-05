@@ -291,7 +291,7 @@ fn get_json<T: serde::de::DeserializeOwned>(
 /// client's age; the same version answering something unreadable is a bug.
 fn older_client(err: &serde_json::Error, service_version: Option<&str>) -> String {
     match service_version {
-        Some(env!("CARGO_PKG_VERSION")) => {
+        Some(shprd_api::VERSION) => {
             format!("the service answered something this client could not read ({err})")
         }
         _ => format!("this client is older than the service; update shprd ({err})"),
@@ -307,7 +307,7 @@ mod version_tests {
     #[test]
     fn only_another_version_is_blamed_on_the_client() {
         let err = serde_json::from_str::<u8>("x").unwrap_err();
-        let same = older_client(&err, Some(env!("CARGO_PKG_VERSION")));
+        let same = older_client(&err, Some(shprd_api::VERSION));
         assert!(!same.contains("older"), "{same}");
         assert!(older_client(&err, Some("0.0.0-other")).contains("older"));
         assert!(older_client(&err, None).contains("older"));

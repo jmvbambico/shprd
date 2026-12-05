@@ -34,7 +34,8 @@ fn four_panes_and_an_action_to_open_each() {
     assert_eq!(panes, ["tasks", "chat", "asks", "settings"]);
     for pane in m["panes"].as_array().unwrap() {
         let cmd = pane["command"].as_array().unwrap();
-        assert_eq!(cmd[0].as_str(), Some("shprd"));
+        assert_eq!(cmd[0].as_str(), Some("shprd-tui"));
+        assert_eq!(cmd[1].as_str(), pane["id"].as_str());
     }
     let actions = m["actions"].as_array().unwrap();
     for pane in &panes {
@@ -54,15 +55,10 @@ fn four_panes_and_an_action_to_open_each() {
 }
 
 #[test]
-fn events_cover_pane_closed_and_agent_status() {
-    let m = manifest();
-    let on: Vec<&str> = m["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["on"].as_str().unwrap())
-        .collect();
-    assert_eq!(on, ["pane.closed", "pane.agent_status_changed"]);
+fn no_event_runs_a_command_that_does_not_exist() {
+    // `shprd host event` never existed; events are left out until a real
+    // command handles them (the setup test checks any that are added).
+    assert!(!manifest().contains_key("events"));
 }
 
 #[test]

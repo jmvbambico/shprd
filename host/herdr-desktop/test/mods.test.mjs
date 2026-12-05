@@ -58,6 +58,7 @@ import {
   clip,
   dismiss,
   fromSnapshot,
+  layoutItem,
   levelTone,
   mergeNews,
   newsItems,
@@ -587,6 +588,16 @@ test("an operational card gets no Needs you toast; a protected-path accept does"
 test("a batch of events nobody acts on says nothing", () => {
   const quiet = EVENTS.filter((event) => ["spawned", "reported", "task_status", "task_added"].includes(event.kind));
   assert.deepEqual(newsItems(quiet, STATE), []);
+});
+
+test("a layout update is one success toast named for the version, and nothing without it", () => {
+  const item = layoutItem({ ...STATE, layout_updated: "0.2.0" });
+  assert.equal(item.title, "shprd's layout was updated to 0.2.0");
+  assert.equal(item.level, "success");
+  assert.equal(item.id, layoutItem({ ...STATE, layout_updated: "0.2.0" }).id);
+  assert.notEqual(item.id, layoutItem({ ...STATE, layout_updated: "0.3.0" }).id);
+  assert.equal(layoutItem(STATE), null);
+  assert.equal(layoutItem({ ...STATE, layout_updated: "" }), null);
 });
 
 test("a standing failure is one toast across passes; a changed error is another", () => {

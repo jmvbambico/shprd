@@ -40,6 +40,7 @@ import {
   WIDTH,
   clip,
   dismiss,
+  layoutItem,
   levelTone,
   mergeNews,
   newsItems,
@@ -259,6 +260,13 @@ export default class Toasts extends View {
         this.passTold.set(dir, key);
         items.push(pass);
       }
+    }
+    // The layout update is told once per version for the life of this copy.
+    const layout = layoutItem(state);
+    this.layoutTold ??= new Set();
+    if (layout && !this.layoutTold.has(layout.id)) {
+      this.layoutTold.add(layout.id);
+      items.push(layout);
     }
     if (items.length === 0) return;
     this.items = mergeNews(this.items, items);

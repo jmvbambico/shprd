@@ -69,6 +69,7 @@ pub mod disk;
 pub mod engine;
 pub mod error;
 pub mod graph;
+pub mod layout_update;
 pub mod pass;
 pub mod release;
 pub mod repos;
@@ -80,6 +81,8 @@ pub mod tasks;
 pub mod terminal;
 pub mod tick;
 mod tunnels;
+pub mod updates;
+mod updates_api;
 
 pub(crate) mod actions;
 pub(crate) mod auth;

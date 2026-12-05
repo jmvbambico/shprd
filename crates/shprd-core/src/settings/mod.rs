@@ -158,7 +158,7 @@ const REPO_LIMIT: &str = "a repository's committed settings file may only set `t
 
 /// The hint an unknown key's error carries.
 const KEY_HINT: &str = "keys are `roles.order`, `roles.<id>.<field>`, `tasks.<key>`, `graph.dagr`, \
-     `review.cross_vendor`, `host` and `web.<key>`";
+     `review.cross_vendor`, `host`, `updates.auto` and `web.<key>`";
 
 /// Where one layer of settings sits in the resolution chain, nearest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -720,6 +720,8 @@ pub enum Key {
     Host,
     /// A `web.<key>`: how remote access is reached.
     Web(WebKey),
+    /// `updates.auto`: whether shprd upgrades itself when a newer release exists.
+    UpdatesAuto,
 }
 
 impl Key {
@@ -759,6 +761,7 @@ impl Key {
             ["review", "cross_vendor"] => Ok(Self::CrossVendor),
             ["host"] => Ok(Self::Host),
             ["web", name] => WebKey::parse(name).map(Self::Web).ok_or_else(unknown),
+            ["updates", "auto"] => Ok(Self::UpdatesAuto),
             ["land", "merge"] => Ok(Self::Task(TaskKey::Merge)),
             ["land", "gh_user"] => Ok(Self::Task(TaskKey::GhUser)),
             ["tick", "max_running"] => Ok(Self::Task(TaskKey::MaxRunning)),
@@ -781,6 +784,7 @@ impl Key {
             Self::CrossVendor => "review.cross_vendor".to_owned(),
             Self::Host => "host".to_owned(),
             Self::Web(key) => format!("web.{}", key.name()),
+            Self::UpdatesAuto => "updates.auto".to_owned(),
         }
     }
 
@@ -817,6 +821,7 @@ impl Key {
             Self::Web(WebKey::Tunnel) => Kind::OneOf(&WEB_TUNNEL_WORDS),
             Self::Web(WebKey::Stable) => Kind::Switch,
             Self::Web(_) => Kind::Text,
+            Self::UpdatesAuto => Kind::Switch,
         }
     }
 
@@ -1450,6 +1455,18 @@ fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Lay
                 }
             }
             "host" => store(&mut layer, Key::Host, item, origin, limit)?,
+            "updates" => {
+                let section = item.as_table().ok_or_else(|| SettingsError::BadValue {
+                    key: named(origin, "updates"),
+                    reason: "must be a table".to_owned(),
+                })?;
+                for (field, value) in section {
+                    match field.as_str() {
+                        "auto" => store(&mut layer, Key::UpdatesAuto, value, origin, limit)?,
+                        other => return Err(unknown_key(origin, "updates", other)),
+                    }
+                }
+            }
             "web" => {
                 let section = item.as_table().ok_or_else(|| SettingsError::BadValue {
                     key: named(origin, "web"),
@@ -1652,6 +1669,7 @@ pub fn builtin() -> Layer {
     layer.set(Key::GraphDagr, Value::Text(String::new()));
     layer.set(Key::CrossVendor, Value::Switch(true));
     layer.set(Key::Host, Value::Text(HostChoice::Auto.name().to_owned()));
+    layer.set(Key::UpdatesAuto, Value::Switch(false));
     layer.set(
         Key::Web(WebKey::Tunnel),
         Value::Text(WEB_TUNNEL_WORDS[0].to_owned()),
@@ -2521,6 +2539,14 @@ impl Resolved {
         self.web_text(WebKey::CloudflaredHost)
     }
 
+    /// Whether shprd upgrades itself when a newer release exists
+    /// (`updates.auto`); off unless the person turned it on.
+    pub fn updates_auto(&self) -> bool {
+        self.get(&Key::UpdatesAuto)
+            .and_then(|sourced| sourced.value.switch())
+            .unwrap_or(false)
+    }
+
     /// Whether a reviewer must be another vendor than the worker.
     pub fn cross_vendor(&self) -> bool {
         self.get(&Key::CrossVendor)
@@ -2573,6 +2599,7 @@ impl Resolved {
         self.push_row(&mut rows, Key::GraphDagr);
         self.push_row(&mut rows, Key::CrossVendor);
         self.push_row(&mut rows, Key::Host);
+        self.push_row(&mut rows, Key::UpdatesAuto);
         for key in WEB_KEYS {
             self.push_row(&mut rows, Key::Web(key));
         }

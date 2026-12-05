@@ -19,7 +19,7 @@ use crate::api::Paths;
 use crate::error::ServerError;
 
 /// The version every answer reports.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = shprd_api::VERSION;
 
 /// Where this service keeps its discovery files: `<state_home>/shprd`.
 ///
@@ -703,6 +703,10 @@ pub struct Config {
     /// `SHPRD_HOME`. `None` is a service nobody told, which the chat's route
     /// says rather than looking in the wrong directory.
     pub transcript_roots: Option<shprd_agents::transcript::Roots>,
+    /// The updater (the check against GitHub and the auto-update), when the
+    /// binary supplies one. Without it the updates routes answer the version
+    /// alone and nothing checks.
+    pub updates: Option<std::sync::Arc<crate::updates::Updates>>,
     /// The hostnames this service answers to besides loopback.
     ///
     /// The tunnel task adds its hostname here when a tunnel starts and removes it
@@ -772,6 +776,7 @@ impl Config {
             agents: crate::agents::Agents::new(),
             live: crate::live::LiveAgents::new(),
             transcript_roots: None,
+            updates: None,
             allowed_hosts: shprd_remote::AllowedHosts::loopback_only(),
             factory: None,
         }
@@ -848,6 +853,7 @@ impl Service {
                 path_env: config.path_env.clone(),
                 dagr: config.dagr.clone(),
                 transcript_roots: config.transcript_roots.clone(),
+                updates: config.updates.clone(),
                 allowed_hosts: config.allowed_hosts.clone(),
             },
             has_repo.then_some(config.repo.as_path()),
@@ -939,6 +945,10 @@ impl Service {
         // ask raised that way, so a card arrives without waiting for a client
         // to poll the file.
         registry.start_ticks(tick);
+        // The update check and the auto-update rule run beside the API.
+        if let Some(updater) = registry.base().updates.clone() {
+            tokio::spawn(updates_loop(std::sync::Arc::clone(&registry), updater));
+        }
         // A tunnel that was on before a restart (a self-update's) comes back.
         {
             let state = registry.base().clone();
@@ -973,6 +983,38 @@ impl Service {
         tracing::info!(port = info.port, "shprd service stopped");
         served.map_err(ServerError::Serve)?;
         removed
+    }
+}
+
+/// How often the updater looks at whether to check or upgrade. A check itself is
+/// made at most once a day ([`crate::updates::CHECK_EVERY_MS`]); this only
+/// catches the moment work stops, so a waiting upgrade is not left for a day.
+const UPDATES_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The first look comes this long after the service starts, so a restart is not
+/// also a request.
+const UPDATES_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs [`crate::updates::Updates::pass`] on a timer until the service stops.
+async fn updates_loop(
+    registry: std::sync::Arc<crate::repos::Registry>,
+    updater: std::sync::Arc<crate::updates::Updates>,
+) {
+    tokio::time::sleep(UPDATES_FIRST).await;
+    loop {
+        let (state, updater) = (registry.base().clone(), updater.clone());
+        let repos = std::sync::Arc::clone(&registry);
+        let _ = tokio::task::spawn_blocking(move || {
+            let working = move || repos.any_working();
+            updater.pass(
+                &state.state_dir,
+                state.home.as_deref(),
+                &working,
+                shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+            );
+        })
+        .await;
+        tokio::time::sleep(UPDATES_EVERY).await;
     }
 }
 

@@ -1,6 +1,7 @@
 //! The disk floor: below `tasks.min_free_gb` the tick cleans first, holds new
 //! workers if that is not enough, raises one card for the coordinator, and
 //! starts again by itself once space is back. A fake reader stands in for `df`.
+//! The same pass harness also covers the desktop layout card (SHP-250).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -320,4 +321,40 @@ fn df_output_parses_to_the_available_bytes() {
     let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 971350180 700000000 4800000 99% /\n";
     assert_eq!(shprd_server::disk::parse_df(text), Some(4_800_000 * 1024));
     assert_eq!(shprd_server::disk::parse_df(""), None);
+}
+
+/// A layout upgrade that met a clash is one run-wide card naming it and the
+/// command, raised once however many passes run, and closed when the clash is
+/// gone.
+#[test]
+fn a_layout_clash_is_one_card_naming_the_command_and_closes_when_settled() {
+    use shprd_server::layout_update::{CARD_PREFIX, LayoutUpdate};
+    let fixture = Fixture::new();
+    let worker = fixture.worker(fixture.plain());
+    let record = LayoutUpdate {
+        updated_to: None,
+        clashes: vec![String::from("layouts/shprd.json was edited")],
+    };
+    record.write(&worker.state_dir).unwrap();
+    worker.tick().expect("the pass ran");
+    worker.tick().expect("the pass ran");
+    let cards: Vec<String> = fixture
+        .cards()
+        .into_iter()
+        .filter(|body| body.starts_with(CARD_PREFIX))
+        .collect();
+    assert_eq!(cards.len(), 1, "raised once across passes");
+    assert!(cards[0].contains("layouts/shprd.json was edited"));
+    assert!(cards[0].contains("shprd install herdr-desktop"));
+    let dismissed = |fixture: &Fixture| {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::NeedDismissed { .. }))
+            .count()
+    };
+    assert_eq!(dismissed(&fixture), 0);
+    LayoutUpdate::default().write(&worker.state_dir).unwrap();
+    worker.tick().expect("the pass ran");
+    assert_eq!(dismissed(&fixture), 1, "the settled clash closes its card");
 }

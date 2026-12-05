@@ -176,7 +176,23 @@ SOFTWARE.
   owner and machine name read from `status --json`, what `serve status --json`
   says about the mount, the refusal to serve where Funnel is on, never replacing
   a mount that points elsewhere, and the taken-HTTPS-port handling — from
-  `service/tailscale.ts`, in `crates/shprd-remote/src/tunnel/{parse,tailscale}.rs`
+  `service/tailscale.ts`, in `crates/shprd-remote/src/tunnel/{parse,tailscale}.rs`;
+  and, added by the SHP-261 audit (each file's own header names the Shepherdr
+  file and commit `a3f327a`): the tick pass and its cadence in
+  `crates/shprd-core/src/tick.rs`; the agents-run-the-Shepherdr-way launch
+  design in `crates/shprd-mux/src/agent.rs`; the role pick in
+  `crates/shprd-agents/src/roles.rs`; the service-discovery rule in
+  `crates/shprd-server/src/service.rs`; the "+" menu's start-an-agent list in
+  `crates/shprd-server/src/agents.rs`; the herdr-core framing, event-address
+  and placement caveats in `crates/shprd-mux-hc/src/{wire,events,placement}.rs`;
+  the coordinator news typing and sign-in check cadence in
+  `crates/shprd/src/cmd/{live_news,live_fallback}.rs`; the web app's
+  settings pages, dropdown and model menu, status glyphs, three-column
+  breakpoints, toasts numbers, graph gestures and task sheet, and chat model
+  in `web/src/{settings,tasks,layout,graph,agent}/`; and the Herdr mods'
+  status bar, models dropdown, chat entrances, task view, inbox watcher,
+  local-service client, board line length, task PR card and Accept card in
+  `host/herdr-desktop/mods/{shprd-status,shprd-models,shprd-chat,shprd-accept,lib}/`
 - License: MIT
 
 MIT License
@@ -218,3 +234,44 @@ SOFTWARE.
 - License: MIT, Copyright (c) 2026 Kilo Code (Kilo-Org/kilocode `LICENSE`; the repository has no
   separate brand or trademark terms, and kilo.ai publishes none). The logo is the product's mark,
   shown only to identify Kilo (nominative use) in this open-source tool.
+
+## Dependencies shipped in the release
+
+Everything below is a dependency, not shprd code, and keeps its own licence.
+Each is MIT, Apache-2.0, BSD, ISC, Zlib, Unicode or MPL-2.0 licensed, or offered
+under one of them, except where marked. The full per-package list (name, version
+and SPDX expression) is `cargo metadata --locked --format-version 1` for the 291
+Rust crates (all targets, dev-dependencies included, so a superset of the
+binary) and the non-dev entries of `web/package-lock.json` for npm.
+
+### Rust crates, by licence expression
+
+| Licence | Crates |
+|---|---|
+| MIT OR Apache-2.0 (either order or spelling) | 190 |
+| MIT | 63 |
+| Zlib, ISC, BSD-3-Clause, and OR-combinations of MIT, Apache-2.0, Zlib, BSD | 21 |
+| Unlicense OR MIT, 0BSD OR MIT OR Apache-2.0 (MIT option taken) | 8 |
+| Apache-2.0 only (`approx`, `sync_wrapper`) | 2 |
+| Apache-2.0 AND ISC (`ring`), MIT AND BSD-3-Clause (`matchit`) | 2 |
+| MIT OR Apache-2.0 OR LGPL-2.1-or-later (`r-efi`; MIT option taken) | 2 |
+| Apache-2.0 OR BSL-1.0 (`ryu`) | 1 |
+| (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
+| CDLA-Permissive-2.0 (`webpki-roots`, the CA list `ureq` ships) | 1 |
+
+Outside the allowed set, and kept: `webpki-roots` (CDLA-Permissive-2.0, a
+permissive data licence that asks the licence text travel with the data) and the
+two Apache-2.0-only crates, whose licence asks the notice travel with the
+binary. No GPL, AGPL, LGPL-only or proprietary dependency was found.
+
+### npm packages in the web app (production)
+
+| Package | Version | Licence |
+|---|---|---|
+| @types/trusted-types | 2.0.7 | MIT |
+| @xterm/xterm | 6.0.0 | MIT |
+| dompurify | 3.4.18 | MPL-2.0 OR Apache-2.0 |
+| marked | 18.2.1 | MIT |
+| react | 19.3.1 | MIT |
+| react-dom | 19.3.1 | MIT |
+| scheduler | 0.28.0 | MIT |
