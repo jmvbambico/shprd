@@ -9,7 +9,7 @@ use shprd_core::event::ReportStatus;
 #[derive(Debug, Parser)]
 #[command(
     name = "shprd",
-    version,
+    version = shprd_api::VERSION,
     about = "Orchestrate coding agents inside a terminal multiplexer"
 )]
 pub struct Cli {

@@ -1812,6 +1812,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shprd-agents",
+ "shprd-api",
  "shprd-core",
  "shprd-git",
  "shprd-mux",

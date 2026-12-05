@@ -17,6 +17,7 @@ clap.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 serde.workspace = true
+shprd-api = { path = "../shprd-api" }
 shprd-core = { path = "../shprd-core" }
 shprd-git = { path = "../shprd-git" }
 shprd-mux = { path = "../shprd-mux" }

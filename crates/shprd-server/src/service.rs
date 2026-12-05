@@ -19,7 +19,7 @@ use crate::api::Paths;
 use crate::error::ServerError;
 
 /// The version every answer reports.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = shprd_api::VERSION;
 
 /// Where this service keeps its discovery files: `<state_home>/shprd`.
 ///
