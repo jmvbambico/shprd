@@ -47,6 +47,10 @@ import {
   ago,
   sessionRows,
   tunnelView,
+  versionLine,
+  qrBoxes,
+  QR_MS,
+  COPIED_MS,
   effortChoices,
   effortLevels,
   forRepo,
@@ -1724,4 +1728,126 @@ test("SHP-236: Settings' own program switch (applySelection) sends the same sing
   assert.equal(bodies[0].value ?? null, planned[0].value ?? null);
   assert.deepEqual((bodies[0].also ?? []).map((w) => w.key), planned[0].also.map((w) => w.key));
   await settleClock();
+});
+
+// -- SHP-242: the Tunnel heading, the link card, Copy and the QR ---------------
+
+const UP = {
+  on: true, starting: false, at: 1000, password_set: true, default_provider: "cloudflared", provider: "cloudflared",
+  version: "cloudflared version 2026.12.0 (built 2026-12-01-1200 UTC)", link: "https://abc.trycloudflare.com/x?k=secret",
+  qr_svg: '<svg viewBox="0 0 10 10"><rect/><path fill="#000" d="M1 1h1v1H1V1M2 1h1v1H2V1M1 2h1v1H1V2"/></svg>',
+  providers: [{ id: "cloudflared", public_internet: true }],
+};
+
+test("SHP-242: each state's pill and button", () => {
+  const off = { ...UP, on: false, link: null };
+  const cases = [
+    [tunnelView(off), "off", "Off", "Start tunnel", false],
+    [tunnelView(off, null, { busy: "start" }), "starting", "Starting…", "Starting…", true],
+    [tunnelView({ ...off, starting: true }), "starting", "Starting…", "Starting…", true],
+    [tunnelView(UP), "on", "On · cloudflared", "Stop tunnel", false],
+    [tunnelView({ ...off, why: "cloudflared exited" }), "failed", "Failed", "Try again", false],
+    [tunnelView(UP, null, { stale: { at: 1000 }, now: 1000 + 5 * 60 }), "stale", "Not checked · last seen 5 min ago", undefined, undefined],
+  ];
+  for (const [view, state, pill, label, disabled] of cases) {
+    assert.equal(view.state, state);
+    assert.equal(view.pill.word, pill);
+    assert.equal(view.action?.label, label, state);
+    assert.equal(view.action?.disabled, disabled, state);
+  }
+  assert.match(tunnelView({ ...off, starting: true }).wait, /Waiting for cloudflared to hand out a link\./);
+  assert.equal(tunnelView({ ...off, why: "boom" }).why, "boom");
+  assert.equal(tunnelView(UP, null, { stale: { at: 1 } }).dimmed, true);
+  assert.equal(tunnelView(UP, null, { stale: { at: 1 } }).action, null, "stale: no start or stop, a Check again link instead");
+  assert.equal(tunnelView({ ...UP, password_set: false }).noPassword, true);
+  assert.equal(tunnelView(UP).noPassword, false);
+});
+
+test("SHP-242: the version line drops the provider's own name and the build stamp", () => {
+  assert.equal(versionLine("cloudflared", UP.version, 1000, 1000 + 5 * 60), "cloudflared 2026.12.0 · started 5 min ago");
+  assert.equal(tunnelView(UP, null, { now: 1000 + 120 }).versionLine, "cloudflared 2026.12.0 · started 2 min ago");
+  for (const v of ["cloudflared", "cloudflared cloudflared", null, "cloudflared version cloudflared"]) {
+    assert.ok(!/cloudflared cloudflared/.test(versionLine("cloudflared", v, 1, 2) ?? ""), String(v));
+  }
+});
+
+test("SHP-242: the QR modules come out of qr_svg as boxes, with a row's neighbours joined", () => {
+  assert.deepEqual(qrBoxes(UP.qr_svg), { size: 10, rects: [{ x: 1, y: 1, w: 2, h: 1 }, { x: 1, y: 2, w: 1, h: 1 }] });
+  assert.equal(qrBoxes("<svg/>"), null);
+});
+
+async function remoteWindow() {
+  const { view, after } = await settled({ page: "remote" });
+  view.settings = SETTINGS;
+  view.tunnelRead = { data: UP };
+  view.takeTunnel({ data: UP });
+  const copies = [];
+  view.cx.write_to_clipboard = (text) => copies.push(text);
+  const notes = [];
+  view.cx.notify = () => notes.push(1);
+  return { view, after, copies };
+}
+
+test("SHP-242: Copy writes the whole link while it is still masked, and says Copied for 2 s", async () => {
+  const { view, after, copies } = await remoteWindow();
+  assert.equal(view.revealed, false);
+  view.copyLink(UP.link);
+  assert.deepEqual(copies, [UP.link]);
+  assert.equal(view.revealed, false, "Copy does not reveal");
+  assert.equal(view.copied, true);
+  const timer = after.at(-1);
+  assert.equal(timer.ms, COPIED_MS);
+  timer.fn();
+  assert.equal(view.copied, false);
+});
+
+test("SHP-242: the QR opens on its own click, never on Reveal, and hides after 60 s", async () => {
+  const { view, after } = await remoteWindow();
+  view.revealed = true;
+  assert.equal(view.qrOpen, false, "Reveal does not open the QR");
+  view.showQr();
+  assert.equal(view.qrOpen, true);
+  const timer = after.at(-1);
+  assert.equal(timer.ms, QR_MS);
+  assert.equal(QR_MS, 60_000);
+  timer.fn();
+  assert.equal(view.qrOpen, false);
+  // A timer left over from an earlier open never closes a newer one.
+  view.showQr();
+  const first = after.at(-1);
+  view.hideQr();
+  view.showQr();
+  first.fn();
+  assert.equal(view.qrOpen, true);
+  const t = herdr.theme();
+  assert.ok(view.pageBody(t, tone(t)).length > 0, "the QR draws inside the card");
+});
+
+test("SHP-242: the QR and the link hide when the link changes, on Stop and when Settings closes", async () => {
+  const { view } = await remoteWindow();
+  view.revealed = true;
+  view.showQr();
+  view.takeTunnel({ data: { ...UP, link: "https://new.trycloudflare.com/y" } });
+  assert.equal(view.qrOpen, false);
+  assert.equal(view.revealed, false);
+  assert.equal(view.linkChanged, true, "the card says: The link changed. Show it again.");
+  view.showQr();
+  assert.equal(view.linkChanged, false);
+  view.client = remoteClient({ "POST /api/tunnels/stop": { ...UP, on: false, link: null, qr_svg: null } });
+  await view.tunnelCall("stop");
+  assert.equal(view.qrOpen, false, "Stop hides the QR");
+  view.showQr();
+  await view.close();
+  assert.equal(view.qrOpen, false, "closing Settings hides the QR");
+});
+
+test("SHP-242: a failed read after a good one is shown as not checked, and the good link stays", async () => {
+  const { view } = await remoteWindow();
+  view.takeTunnel({ error: "service down" });
+  assert.ok(view.tunnelStale);
+  assert.equal(view.tunnelRead.data.link, UP.link);
+  const t = herdr.theme();
+  assert.ok(view.pageBody(t, tone(t)).length > 0);
+  view.takeTunnel({ data: UP });
+  assert.equal(view.tunnelStale, null);
 });

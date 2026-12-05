@@ -38,7 +38,8 @@ use crate::chat::{self, ChatHost, ChatWriter, Space};
 use crate::dto::{
     Action, ActionReply, AgentTabDto, AnswerAsk, AskListDto, AskReply, ChangeDto, ChatAnswerReply,
     ChatDto, ChatSendReply, ChatStopReply, ClientMessage, ErrorCode, GraphDto, HealthDto,
-    PromptDto, PromptListDto, RosterDto, SettingsDto, SettingsWriteDto, SnapshotDto, WsMessage,
+    LiveSpaceDto, LiveTaskDto, LiveViewDto, PromptDto, PromptListDto, RosterDto, SettingsDto,
+    SettingsWriteDto, SnapshotDto, WsMessage,
 };
 use crate::engine::Engine;
 use crate::error::{ApiReject, ServerError};
@@ -910,7 +911,7 @@ struct Board {
     /// What the sidebar's Agents list reads of this repository: its space, its
     /// live agents, the tasks they work on and the role titles. Built with the
     /// board, so a read of every repository costs a lookup each.
-    agents: Arc<serde_json::Value>,
+    agents: Arc<LiveViewDto>,
 }
 
 /// What a built board depends on that a `stat` can see: the log's stamp, and
@@ -1013,32 +1014,56 @@ async fn cached_board(state: &AppState) -> Result<Arc<Board>, ApiReject> {
     Ok(board)
 }
 
-/// One repository's part of `GET /api/live-agents`: its space, its live agents,
-/// and the id, title and status of each task (an agent's row names its task).
-fn agents_view(snapshot: &SnapshotDto) -> serde_json::Value {
-    let tasks: Vec<serde_json::Value> = snapshot
-        .tasks
-        .iter()
-        .map(|task| {
-            serde_json::json!({
-                "id": task.id,
-                "title": task.title,
-                "space": task.space,
-                "status": task.status,
+/// One repository's part of `GET /api/live-agents`: its space with the counts
+/// the board shows, its live agents, and each task's status and whether it is
+/// the person's. The space's `repo` and `stale` are filled when it is read.
+fn agents_view(snapshot: &SnapshotDto) -> LiveViewDto {
+    use crate::dto::DerivedStatusDto;
+    let count = |wanted: DerivedStatusDto, for_you: bool| {
+        snapshot
+            .tasks
+            .iter()
+            .filter(|task| task.derived.status == wanted && (!for_you || task.derived.for_you))
+            .count() as u32
+    };
+    let working = count(DerivedStatusDto::Working, false);
+    let needs_you = count(DerivedStatusDto::NeedsYou, true);
+    LiveViewDto {
+        spaces: snapshot
+            .spaces
+            .iter()
+            .map(|space| LiveSpaceDto {
+                repo: String::new(),
+                id: space.id.clone(),
+                name: space.name.clone(),
+                folder: space.folder.clone(),
+                branch: space.branch.clone(),
+                herdr_id: space.herdr_id.clone(),
+                herdr_name: space.herdr_name.clone(),
+                working,
+                needs_you,
+                stale: false,
             })
-        })
-        .collect();
-    serde_json::json!({
-        "spaces": snapshot.spaces,
-        "live_agents": snapshot.live_agents,
-        "tasks": tasks,
-        "role_titles": snapshot.role_titles,
-    })
+            .collect(),
+        live_agents: snapshot.live_agents.clone(),
+        tasks: snapshot
+            .tasks
+            .iter()
+            .map(|task| LiveTaskDto {
+                id: task.id.clone(),
+                title: task.title.clone(),
+                space: task.space.clone(),
+                status: task.status,
+                derived: task.derived.clone(),
+            })
+            .collect(),
+        role_titles: snapshot.role_titles.clone(),
+    }
 }
 
 /// The last Agents-list view built for `repo`, however old: what the list shows
 /// of a repository whose board is slow to build, marked stale.
-pub(crate) fn last_board_agents(repo: &Path) -> Option<Arc<serde_json::Value>> {
+pub(crate) fn last_board_agents(repo: &Path) -> Option<Arc<LiveViewDto>> {
     board_cache()
         .lock()
         .ok()?
@@ -1063,7 +1088,7 @@ fn board_cache() -> &'static BoardCache {
 
 /// The Agents-list view of one repository, from the cached board (rebuilt only
 /// when a stamp it depends on moved).
-pub(crate) async fn board_agents(state: &AppState) -> Result<Arc<serde_json::Value>, ApiReject> {
+pub(crate) async fn board_agents(state: &AppState) -> Result<Arc<LiveViewDto>, ApiReject> {
     Ok(cached_board(state).await?.agents.clone())
 }
 

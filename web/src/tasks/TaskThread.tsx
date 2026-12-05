@@ -34,10 +34,12 @@ export interface TaskThreadProps {
   onBack: () => void;
   /** Opens the Accept card. */
   onReview: (id: string) => void;
+  /** The task's chat is drawn elsewhere (the wide window's chat pane): the thread is its head and its pull request. */
+  chatInPane?: boolean;
 }
 
 /** The thread. */
-export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThreadProps) {
+export function TaskThread({ client, board, taskId, onBack, onReview, chatInPane = false }: TaskThreadProps) {
   const task = taskById(board.state, taskId);
   const [view, setView] = useState<ThreadView>("chat");
 
@@ -88,7 +90,7 @@ export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThre
             <p className="thread-says">{said ?? ""}</p>
           </div>
         </div>
-        <div className="seg" role="tablist" aria-label="Thread view">
+        {chatInPane ? null : <div className="seg" role="tablist" aria-label="Thread view">
           {segs.map((seg) => (
             <button
               key={seg.key}
@@ -102,7 +104,7 @@ export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThre
               {seg.word}
             </button>
           ))}
-        </div>
+        </div>}
       </header>
 
       <div className="thread-body">
@@ -110,6 +112,8 @@ export function TaskThread({ client, board, taskId, onBack, onReview }: TaskThre
           <p className="note">
             {board.phase === "loading" ? "Reading the task…" : "This task is no longer on the board."}
           </p>
+        ) : chatInPane ? (
+          <PullRequest client={client} task={task} />
         ) : view === "chat" ? (
           <ChatView
             client={client}

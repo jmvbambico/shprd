@@ -63,10 +63,12 @@ export interface AgentScreenProps {
   onReload?: () => Promise<void>;
   /** A card's Review: opens the task's Accept card. */
   onReview?: (task: string) => void;
+  /** Draws only the conversation: the shell's chat header carries the switch and the picker. */
+  bare?: boolean;
 }
 
 /** The Chat or Terminal screen. */
-export function AgentScreen({ client, view, onView, space, onSpace, screenFactory, board, onReload, onReview, asks = null }: AgentScreenProps) {
+export function AgentScreen({ client, view, onView, space, onSpace, screenFactory, board, onReload, onReview, asks = null, bare = false }: AgentScreenProps) {
   const shared = board !== undefined;
   const [own, setOwn] = useState<SnapshotDto | null>(null);
 
@@ -107,7 +109,8 @@ export function AgentScreen({ client, view, onView, space, onSpace, screenFactor
   }, [known, tasks.length, onSpace]);
 
   return (
-    <section className="card agent" data-view={view}>
+    <section className={bare ? "agent agent-bare" : "card agent"} data-view={view}>
+      {bare ? null : (
       <header className="agent-head">
         <h1 id="screen-heading" className="agent-title">
           {view === "chat" ? "Chat" : "Terminal"}
@@ -136,6 +139,7 @@ export function AgentScreen({ client, view, onView, space, onSpace, screenFactor
           ))}
         </div>
       </header>
+      )}
       {view === "chat" ? (
         <ChatView
           client={client}

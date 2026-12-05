@@ -3057,10 +3057,24 @@ textarea.input {
 
 .accept.sheet {
   width: 100%;
-  max-height: 92dvh;
-  border-width: 1px 0 0;
-  border-radius: 14px 14px 0 0;
+  height: 100dvh;
+  max-height: none;
+  border-width: 0;
+  border-radius: 0;
+  padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Review on a phone is a full page: the body scrolls, Accept sticks to the bottom. */
+.accept.sheet .accept-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.accept.sheet .accept-foot {
+  border-top: 1px solid var(--h-border);
+  background: var(--h-popover);
 }
 
 .accept-head {
@@ -3407,12 +3421,14 @@ textarea.input {
 }
 
 @media (max-width: 799px) {
-  /* On a phone the news drops from the top, clear of the tabs. */
+  /* On a phone the news stacks just above the bottom tabs (48 px tab + 1 px
+     border + the home-bar inset), so it never covers the top bar's space
+     picker or the tabs. */
   .toasts {
-    top: calc(8px + env(safe-area-inset-top, 0px));
-    bottom: auto;
-    right: 8px;
-    left: 8px;
+    top: auto;
+    bottom: calc(48px + 1px + 8px + env(safe-area-inset-bottom, 0px));
+    right: 12px;
+    left: 12px;
     width: auto;
     max-width: none;
   }
@@ -3933,4 +3949,819 @@ textarea.input {
 .inline-password {
   flex-wrap: wrap;
   padding: 6px 0;
+}
+
+/* remote: tunnel heading pill, link card */
+
+.thead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tgrow {
+  flex: 1;
+}
+
+.tpill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 10px 1px 8px;
+  border: 1px solid var(--h-border);
+  border-radius: 999px;
+  color: var(--h-dim);
+  font-size: var(--text-label);
+}
+
+.tpill .dot {
+  margin-right: 6px;
+}
+
+.dot.tone-red {
+  background: var(--h-red);
+}
+
+.dot.tone-yellow {
+  background: #e5b33d;
+}
+
+.tconfirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+}
+
+.linkcard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-card);
+}
+
+.linkcard[data-stale="true"] {
+  opacity: 0.6;
+}
+
+.linkrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.linklabel {
+  color: var(--h-dim);
+  font-size: var(--text-label);
+}
+
+.qrbox {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.qrbox .qr {
+  width: 200px;
+  height: 200px;
+}
+
+/* --- the wide window: sidebar, rounded sheet, status row ------------------
+ * 1024 px and up the sidebar is 300 px; 800–1023 it is a 52 px rail and the
+ * Tasks panel is a drawer over the chat. Below 800 px the phone's own layout
+ * (above) stays. The breakpoints are the same two numbers as `layout.ts`.
+ */
+
+.shell.shell-wide {
+  height: 100%;
+  min-height: 0;
+  gap: 0;
+  padding: 0;
+  grid-template-areas: none;
+  grid-template-rows: minmax(0, 1fr);
+  background: var(--h-chrome);
+}
+
+.shell.shell-wide[data-layout="desktop"] {
+  grid-template-columns: 300px minmax(0, 1fr);
+}
+
+.shell.shell-wide[data-layout="tablet"] {
+  grid-template-columns: 52px minmax(0, 1fr);
+}
+
+.brand-icon {
+  flex: none;
+  border-radius: 6px;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  padding: 12px 10px 10px;
+}
+
+.side-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 4px 10px;
+}
+
+.side-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.side-head {
+  display: flex;
+  justify-content: space-between;
+  margin: 12px 4px 4px;
+  color: var(--h-dim);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.side-empty {
+  margin: 4px 6px;
+  color: var(--h-dim);
+  font-size: var(--text-label);
+}
+
+.space-list,
+.tree,
+.agent-list,
+.rail-spaces {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.space-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.space-row:hover,
+.tree-row:hover,
+.agent-row:hover {
+  background: var(--h-hover);
+}
+
+.space-row[aria-current="true"] {
+  background: var(--h-surface);
+}
+
+.space-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.space-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.space-branch {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+}
+
+.space-unchecked {
+  flex: none;
+  color: var(--h-dim);
+  font-size: 10px;
+  font-style: italic;
+}
+
+.tree {
+  margin-bottom: 4px;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 8px 3px 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: var(--text-label);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-id {
+  flex: none;
+  font-weight: 600;
+}
+
+.tree-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--h-muted);
+}
+
+.agent-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-state {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--h-dim);
+}
+
+.agent-state.state-working {
+  background: var(--h-sky);
+}
+
+.agent-state.state-needs_you {
+  background: var(--h-amber);
+}
+
+.agent-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.agent-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-label);
+}
+
+.agent-role {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+}
+
+.side-foot {
+  display: flex;
+  justify-content: space-between;
+  padding-top: 8px;
+  border-top: 1px solid var(--h-border);
+}
+
+.rail-narrow {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-height: 0;
+  padding: 10px 0;
+}
+
+.rail-narrow .rail-spaces {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.rail-space {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  color: var(--h-on-status);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.rail-space[aria-current="true"] {
+  border-color: var(--h-foreground);
+}
+
+.rail-dot {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--h-amber);
+  border: 2px solid var(--h-chrome);
+}
+
+.rail-unchecked {
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+  background: repeating-linear-gradient(135deg, transparent 0 4px, rgb(0 0 0 / 35%) 4px 6px);
+}
+
+.rail-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* the work area: tabs, the rounded sheet, the status row */
+
+.work {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) 28px;
+  grid-template-areas: "stale" "tabs" "sheet" "status";
+  min-width: 0;
+  min-height: 0;
+}
+
+.work > .tasks-stale {
+  grid-area: stale;
+  margin: 0 8px 4px 0;
+}
+
+.wtabs {
+  grid-area: tabs;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px 0;
+  overflow-x: auto;
+}
+
+.wtab-wrap {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9px 9px 0 0;
+}
+
+.wtab {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 9px 9px 0 0;
+  background: transparent;
+  color: var(--h-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wtab[aria-selected="true"] {
+  background: var(--h-background);
+  color: var(--h-foreground);
+  font-weight: 600;
+}
+
+.wtab-wrap:has(.wtab[aria-selected="true"]) {
+  background: var(--h-background);
+}
+
+.wtab-close {
+  margin: 0 4px 0 -6px;
+  padding: 0 4px;
+}
+
+.wsheet {
+  grid-area: sheet;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 30vw, 440px);
+  min-height: 0;
+  margin: 0 8px 0 0;
+  overflow: hidden;
+  background: var(--h-background);
+  border: 1px solid var(--h-border);
+  border-radius: 11px;
+}
+
+.wsheet[data-layout="tablet"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wpane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.whead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px 12px;
+  background: var(--h-chrome);
+  border-bottom: 1px solid var(--h-border);
+  white-space: nowrap;
+}
+
+.whead-who {
+  flex: none;
+}
+
+.whead-where {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--h-dim);
+  font-size: var(--text-label);
+}
+
+.agent-bare {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wpanel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px;
+  gap: 8px;
+  border-left: 1px solid var(--h-border);
+  background: var(--h-background);
+}
+
+.wpanel .panel-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: auto;
+}
+
+.wpanel .panel-body > * {
+  min-width: 0;
+}
+
+.wpanel .panel-body > .card,
+.wpanel .panel-body > section {
+  border: 0;
+  background: transparent;
+}
+
+.wsheet[data-layout="tablet"] .wpanel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  width: min(360px, 90%);
+  box-shadow: -12px 0 30px rgb(0 0 0 / 50%);
+}
+
+.wsheet[data-layout="tablet"] .wpanel[data-open="false"] {
+  display: none;
+}
+
+.wseg {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wseg-button {
+  padding: 2px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--h-muted);
+  cursor: pointer;
+}
+
+.wseg-button[aria-pressed="true"] {
+  background: var(--h-raised);
+  color: var(--h-foreground);
+}
+
+.wseg-close {
+  margin-left: auto;
+}
+
+.wstatus {
+  grid-area: status;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 12px;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.wstatus .quiet {
+  padding: 0 4px;
+  font-size: var(--text-id);
+}
+
+.svc {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--h-green);
+}
+
+.svc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.svc-down {
+  color: var(--h-red);
+}
+
+.grow {
+  flex: 1;
+}
+
+.accept-space {
+  margin: 2px 0 0;
+  color: var(--h-muted);
+  font-size: var(--text-label);
+}
+
+
+/* --- phone: space picker title, needs strip, bottom tabs ------------------ */
+
+.shell[data-layout="phone"] .topbar {
+  gap: 10px;
+}
+
+.phone-title {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--h-foreground);
+  text-align: left;
+  cursor: pointer;
+}
+
+.phone-title b {
+  font-size: var(--text-title);
+  font-weight: 600;
+}
+
+.phone-title small {
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+}
+
+.phone-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.phone-body > .card,
+.phone-body > .panel-body {
+  flex: 1;
+  min-height: 0;
+}
+
+.needs-strip {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  background: var(--h-background);
+  border-bottom: 1px solid var(--h-border);
+}
+
+.needs-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.needs-strip-main b {
+  color: var(--h-amber);
+}
+
+.needs-strip-main span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.needs-strip-other {
+  align-self: flex-start;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+  cursor: pointer;
+}
+
+.phone-seg {
+  flex: none;
+  padding: 0 12px;
+}
+
+.phone-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px;
+}
+
+.phone-page h2 {
+  margin: 12px 0 4px;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.phone-nav {
+  display: flex;
+  width: 100%;
+  gap: 2px;
+}
+
+.phone-tab {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 48px;
+  border: 0;
+  background: transparent;
+  color: var(--h-muted);
+  font-size: var(--text-id);
+  cursor: pointer;
+}
+
+.phone-tab[aria-current="page"] {
+  color: var(--h-foreground);
+}
+
+.phone-tab-ico {
+  position: relative;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.phone-tab-badge {
+  position: absolute;
+  top: -6px;
+  left: 60%;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--h-amber);
+  color: #000;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.phone-tab-badge[data-tone="accent"] {
+  background: var(--h-accent);
+}
+
+.picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: flex-end;
+  background: rgb(0 0 0 / 55%);
+}
+
+.picker {
+  width: 100%;
+  max-height: 80dvh;
+  overflow-y: auto;
+  padding: 10px 14px calc(14px + env(safe-area-inset-bottom, 0px));
+  background: var(--h-popover);
+  border-top: 1px solid var(--h-border);
+  border-radius: 14px 14px 0 0;
+}
+
+.picker-grab {
+  width: 36px;
+  height: 4px;
+  margin: 0 auto 10px;
+  border-radius: 2px;
+  background: var(--h-border);
+}
+
+.picker h2 {
+  margin: 0 0 8px;
+  font-size: var(--text-title);
+}
+
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--h-foreground);
+  text-align: left;
+  cursor: pointer;
+}
+
+.picker-row[aria-current="true"] {
+  background: var(--h-raised);
+}
+
+.picker-row .space-branch {
+  flex: 1;
+  min-width: 0;
+}
+
+.picker-note {
+  margin: 10px 0 0;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+}
+
+.phone-more {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+}
+
+.phone-more button {
+  min-height: 48px;
+  text-align: left;
 }

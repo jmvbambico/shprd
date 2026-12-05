@@ -125,21 +125,89 @@ function Heading({ id, title }: { id: string; title: string }) {
   );
 }
 
+/** "cloudflared 2026.12.0": the program name once, the build stamp dropped. */
+export function versionLine(provider: string, version?: string): string {
+  const first = (version ?? "").split("\n")[0] ?? "";
+  let rest = first.replace(/\s*\(.*$/, "").trim();
+  if (rest.toLowerCase().startsWith(provider.toLowerCase())) {
+    rest = rest.slice(provider.length).trim();
+  }
+  rest = rest.replace(/^version\s+/i, "").trim();
+  return rest ? `${provider} ${rest}` : provider;
+}
+
+/** How long the QR stays open, and how long "Copied" shows. */
+const QR_MS = 60_000;
+const COPIED_MS = 2_000;
+/** How often the tunnel is read again, so a changed link or a dead service shows. */
+const POLL_MS = 15_000;
+
 function TunnelSection({ client }: { client: ApiClient }) {
-  const [load, set] = useLoad(() => client.tunnels());
+  const [load, set, reload] = useLoad(() => client.tunnels());
+  // The last good read: when a later read fails the page keeps showing it, dimmed,
+  // as "Not checked" rather than pretending to know.
+  const lastGood = useRef<{ status: TunnelStatusDto; seen: number } | null>(null);
+  if (load.state === "data") {
+    if (lastGood.current?.status !== load.data) {
+      lastGood.current = { status: load.data, seen: Date.now() / 1000 };
+    }
+  }
   const [provider, setProvider] = useState<string | null>(null);
   const [busy, setBusy] = useState<"start" | "stop" | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [revealed, setRevealed] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
+  const [changed, setChanged] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [confirmStop, setConfirmStop] = useState(false);
+
+  const status = load.state === "data" ? load.data : null;
+  const link = status?.on ? (status.link ?? null) : null;
+
+  // A new link (a restart hands out a new address) hides the link and the QR.
+  const previousLink = useRef<string | null>(null);
+  useEffect(() => {
+    if (previousLink.current !== null && previousLink.current !== link) {
+      setRevealed(false);
+      setQrOpen(false);
+      setChanged(link !== null);
+    }
+    previousLink.current = link;
+  }, [link]);
+
+  // The QR closes itself after a minute.
+  useEffect(() => {
+    if (!qrOpen) {
+      return undefined;
+    }
+    const timer = setTimeout(() => setQrOpen(false), QR_MS);
+    return () => clearTimeout(timer);
+  }, [qrOpen]);
+
+  useEffect(() => {
+    const timer = setInterval(reload, POLL_MS);
+    return () => clearInterval(timer);
+  }, [reload]);
+
+  useEffect(() => {
+    if (!copied) {
+      return undefined;
+    }
+    const timer = setTimeout(() => setCopied(false), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [copied]);
 
   async function act(kind: "start" | "stop", chosen: string) {
     setBusy(kind);
     setRefusal(null);
+    setConfirmStop(false);
     try {
       const next =
         kind === "start" ? await client.startTunnel({ provider: chosen }) : await client.stopTunnel();
       set(next);
       setRevealed(false);
+      setQrOpen(false);
+      setChanged(false);
     } catch (error) {
       // The service's own sentence: a public tunnel with no password is refused in
       // words that say so, and the person needs those words.
@@ -149,24 +217,52 @@ function TunnelSection({ client }: { client: ApiClient }) {
     }
   }
 
+  async function copy() {
+    if (!link) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopied(true);
+    } catch {
+      setRefusal("The link could not be copied. Reveal it and copy it by hand.");
+    }
+  }
+
+  const stale = load.state === "error" && lastGood.current !== null;
+  const shown = status ?? (stale ? (lastGood.current?.status ?? null) : null);
+
   return (
     <section className="rsection" aria-labelledby="remote-tunnel">
-      <Heading id="remote-tunnel" title="Tunnel" />
+      {shown === null ? <Heading id="remote-tunnel" title="Tunnel" /> : null}
       {load.state === "loading" ? <p className="snote">Reading the tunnel…</p> : null}
       {load.state === "unavailable" ? (
         <p className="snote">Tunnels are not available on this service.</p>
       ) : null}
-      {load.state === "error" ? <Refusal text={load.message} /> : null}
-      {load.state === "data" ? (
+      {load.state === "error" && !stale ? <Refusal text={load.message} /> : null}
+      {shown !== null ? (
         <TunnelBody
-          status={load.data}
-          provider={provider ?? load.data.default_provider}
+          status={shown}
+          stale={stale ? (lastGood.current?.seen ?? 0) : null}
+          onCheck={reload}
+          provider={provider ?? shown.default_provider}
           onProvider={setProvider}
           busy={busy}
           refusal={refusal}
           revealed={revealed}
+          qrOpen={qrOpen}
+          changed={changed}
+          copied={copied}
+          confirmStop={confirmStop}
           onReveal={() => setRevealed((value) => !value)}
-          onStart={() => void act("start", provider ?? load.data.default_provider)}
+          onCopy={() => void copy()}
+          onQr={() => {
+            setChanged(false);
+            setQrOpen((value) => !value);
+          }}
+          onStart={() => void act("start", provider ?? shown.default_provider)}
+          onAskStop={() => setConfirmStop(true)}
+          onCancelStop={() => setConfirmStop(false)}
           onStop={() => void act("stop", "")}
         />
       ) : null}
@@ -176,87 +272,155 @@ function TunnelSection({ client }: { client: ApiClient }) {
 
 function TunnelBody({
   status,
+  stale,
+  onCheck,
   provider,
   onProvider,
   busy,
   refusal,
   revealed,
+  qrOpen,
+  changed,
+  copied,
+  confirmStop,
   onReveal,
+  onCopy,
+  onQr,
   onStart,
+  onAskStop,
+  onCancelStop,
   onStop,
 }: {
   status: TunnelStatusDto;
+  /** When the last good read was (epoch seconds), if the latest read failed. */
+  stale: number | null;
+  onCheck: () => void;
   provider: string;
   onProvider: (id: string) => void;
   busy: "start" | "stop" | null;
   refusal: string | null;
   revealed: boolean;
+  qrOpen: boolean;
+  changed: boolean;
+  copied: boolean;
+  confirmStop: boolean;
   onReveal: () => void;
+  onCopy: () => void;
+  onQr: () => void;
   onStart: () => void;
+  onAskStop: () => void;
+  onCancelStop: () => void;
   onStop: () => void;
 }) {
   const starting = status.starting || busy === "start";
   const chosen = status.providers.find((entry) => entry.id === provider);
   const needsPassword = chosen?.public_internet === true && !status.password_set;
   const showLink = status.on && Boolean(status.link);
+  const failed = !status.on && !starting && Boolean(status.why);
+  const state = stale !== null ? "stale" : status.on ? "on" : starting ? "starting" : failed ? "failed" : "off";
+  const pill =
+    state === "stale"
+      ? `Not checked · last seen ${ago(stale ?? 0)}`
+      : state === "on"
+        ? `On · ${status.provider ?? "tunnel"}`
+        : state === "starting"
+          ? "Starting…"
+          : state === "failed"
+            ? "Failed"
+            : "Off";
+  const tone = state === "on" ? "tone-green" : state === "failed" ? "tone-red" : state === "stale" ? "tone-yellow" : "";
   return (
-    <div className="tunnel" data-tunnel={status.on ? "on" : "off"}>
-      <div className="srow" data-row="tunnel">
-        <div className="srow-main">
-          <div className="srow-words">
-            <div className="srow-title">
-              <span className={status.on ? "dot tone-green" : "dot"} aria-hidden="true" />
-              Status
-            </div>
-            <div className="srow-about" data-status={status.on ? "on" : starting ? "starting" : "off"}>
-              {status.on ? (
-                showLink ? (
-                  <>
-                    On at{" "}
-                    <code className="link-text" data-revealed={revealed}>
-                      {revealed ? status.link : maskLink(status.link ?? "")}
-                    </code>{" "}
-                    <button type="button" className="link" aria-pressed={revealed} onClick={onReveal}>
-                      {revealed ? "Hide" : "Reveal"}
-                    </button>
-                  </>
-                ) : (
-                  "On"
-                )
-              ) : starting ? (
-                "Starting…"
-              ) : (
-                "Off"
-              )}
-            </div>
-          </div>
-          <div className="srow-control">
-            {status.on ? (
-              <button type="button" className="btn" disabled={busy !== null} onClick={onStop}>
-                {busy === "stop" ? "Stopping…" : "Stop tunnel"}
-              </button>
-            ) : (
-              <button type="button" className="btn" disabled={starting} onClick={onStart}>
-                {starting ? "Starting…" : "Start tunnel"}
-              </button>
-            )}
-          </div>
-        </div>
-        {status.on && status.qr_svg && revealed ? (
-          <img
-            className="qr"
-            alt="QR code for the link"
-            src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(status.qr_svg)}`}
-          />
-        ) : null}
+    <div className="tunnel" data-tunnel={state}>
+      <div className="thead">
+        <h3 id="remote-tunnel" className="rsection-title">
+          Tunnel
+        </h3>
+        <span className="tpill" data-status={state}>
+          <span className={`dot ${tone}`} aria-hidden="true" />
+          {pill}
+        </span>
+        <span className="tgrow" />
+        {stale !== null ? null : status.on ? (
+          confirmStop ? null : (
+            <button type="button" className="btn" disabled={busy !== null} onClick={onAskStop}>
+              {busy === "stop" ? "Stopping…" : "Stop tunnel"}
+            </button>
+          )
+        ) : (
+          <button type="button" className="btn" disabled={starting} onClick={onStart}>
+            {starting ? "Starting…" : failed ? "Try again" : "Start tunnel"}
+          </button>
+        )}
       </div>
-      {status.on && status.provider ? (
+      {confirmStop ? (
+        <div className="tconfirm" role="alertdialog" aria-label="Stop the tunnel">
+          <span>Stop the tunnel? This page will stop working.</span>
+          <button type="button" className="btn" disabled={busy !== null} onClick={onStop}>
+            Stop tunnel
+          </button>
+          <button type="button" className="btn" onClick={onCancelStop}>
+            Cancel
+          </button>
+        </div>
+      ) : null}
+      {state === "starting" ? (
+        <p className="snote">Waiting for {status.provider ?? provider} to hand out a link.</p>
+      ) : null}
+
+      {showLink ? (
+        <div className="linkcard" data-stale={stale !== null}>
+          <div className="linkrow">
+            <span className="linklabel">Link</span>
+            <code className="link-text" data-revealed={revealed}>
+              {revealed ? status.link : maskLink(status.link ?? "")}
+            </code>
+            <span className="tgrow" />
+            <button type="button" className="btn sm" aria-pressed={revealed} disabled={stale !== null} onClick={onReveal}>
+              {revealed ? "Hide" : "Reveal"}
+            </button>
+            <button type="button" className="btn sm" disabled={stale !== null} onClick={onCopy}>
+              {copied ? "Copied" : "Copy"}
+            </button>
+            <button type="button" className="btn sm" aria-expanded={qrOpen} disabled={stale !== null || !status.qr_svg} onClick={onQr}>
+              {qrOpen ? "Hide QR" : "Show QR"}
+            </button>
+          </div>
+          <p className="snote">Anyone with this link reaches the login page. Share it only with yourself.</p>
+          {copied ? <p className="snote">The link is on your clipboard. Clear it when you are done.</p> : null}
+          {changed ? <p className="snote">The link changed. Show it again.</p> : null}
+          {!status.password_set ? (
+            <p className="snote">
+              No login password is set, so nobody can sign in through this link yet. Set one on the desktop.
+            </p>
+          ) : null}
+          {qrOpen && status.qr_svg ? (
+            <div className="qrbox">
+              <img
+                className="qr"
+                alt="QR code for the link"
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(status.qr_svg)}`}
+              />
+              <p className="snote">
+                Scan with your phone’s camera. Anyone who sees this code can reach the login page.
+              </p>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {stale !== null ? (
         <p className="snote">
-          Carried by {status.provider}
-          {status.version ? ` ${status.version}` : ""}.
+          <button type="button" className="link" onClick={onCheck}>
+            Check again
+          </button>
         </p>
       ) : null}
-      {!status.on && status.why ? <p className="snote">{status.why}</p> : null}
+      {status.on && status.provider ? (
+        <p className="snote" data-line="version">
+          {versionLine(status.provider, status.version)}
+          {status.at > 0 ? ` · started ${ago(status.at)}` : ""}
+        </p>
+      ) : null}
+      {!status.on && status.why ? <Refusal text={status.why} /> : null}
       {status.tailnet_user ? (
         <p className="snote">Signed in through Tailscale as {status.tailnet_user}.</p>
       ) : null}
@@ -285,10 +449,14 @@ function TunnelBody({
       ) : null}
       {!status.on && needsPassword ? (
         <p className="snote">
-          A public tunnel needs a login password first. Set it in the Herdr desktop’s Settings (a browser cannot set it, by design).
+          A public tunnel needs a login password first: set one on the desktop, under Login password.
         </p>
       ) : null}
       {refusal !== null ? <Refusal text={refusal} /> : null}
+      <section className="rsection" aria-labelledby="remote-password" data-row="password">
+        <Heading id="remote-password" title="Login password" />
+        <p className="snote">Set on the desktop</p>
+      </section>
     </div>
   );
 }

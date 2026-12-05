@@ -55,8 +55,16 @@ describe("columnsFor", () => {
   });
 });
 
+describe("the wide window", () => {
+  it("is a sidebar, the sheet and its panel on a desktop, a rail and a drawer on a tablet", () => {
+    // A desktop and a tablet both draw the sheet; only the desktop has the panel beside it.
+    expect(layoutFor(DESKTOP_MIN)).toBe("desktop");
+    expect(layoutFor(PHONE_MAX)).toBe("tablet");
+  });
+});
+
 describe("screens", () => {
-  it("are the five this task stubs", () => {
+  it("are the five the phone switches between", () => {
     expect(SCREENS).toEqual(["tasks", "graph", "terminal", "chat", "settings"]);
   });
 

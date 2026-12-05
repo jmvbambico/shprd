@@ -990,7 +990,7 @@ const LIVE_AGENTS_BUDGET: std::time::Duration = std::time::Duration::from_millis
 /// cached boards instead of a request per repository. `?since=<version>` (or
 /// `If-None-Match`) answers `304` with no body while nothing moved.
 ///
-/// The body is `{repos: [{repo, spaces, live_agents, tasks, role_titles}], version}`.
+/// The body is a [`shprd_api::dto::LiveAgentsDto`].
 async fn live_agents(
     State(registry): State<Arc<Registry>>,
     headers: axum::http::HeaderMap,
@@ -1014,16 +1014,31 @@ async fn live_agents(
         });
     let mut repos = Vec::new();
     for (repo, view) in futures_util::future::join_all(reads).await {
-        match view {
+        // Never built and slow: still named, so the list says so.
+        let (view, stale) = match view {
             Some((view, stale)) => {
-                repos.push(serde_json::json!({"repo": repo.id, "view": *view, "stale": stale}));
+                let mut view = (*view).clone();
+                for space in &mut view.spaces {
+                    space.repo = repo.id.clone();
+                    space.stale = stale;
+                }
+                (Some(view), stale)
             }
-            // Never built and slow: still named, so the list says so.
-            None => repos.push(serde_json::json!({"repo": repo.id, "view": null, "stale": true})),
-        }
+            None => (None, true),
+        };
+        repos.push(shprd_api::dto::LiveRepoDto {
+            repo: repo.id,
+            view,
+            stale,
+        });
     }
-    let body = serde_json::to_vec(&serde_json::json!({ "repos": repos })).unwrap_or_default();
+    let mut dto = shprd_api::dto::LiveAgentsDto {
+        repos,
+        version: None,
+    };
+    let body = serde_json::to_vec(&dto).unwrap_or_default();
     let version = crate::api::content_version(&body);
+    dto.version = Some(version.clone());
     let known = headers
         .get(axum::http::header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -1044,7 +1059,7 @@ async fn live_agents(
                 axum::http::HeaderValue::from_static("application/json"),
             )],
             // The version rides inside the body too, so a client keeps it with the data.
-            crate::api::with_version(body, &version),
+            serde_json::to_vec(&dto).unwrap_or_default(),
         )
             .into_response()
     };
@@ -1056,28 +1071,40 @@ async fn live_agents(
     response
 }
 
-#[derive(Serialize)]
-struct ReposDto {
-    repos: Vec<RepoInfo>,
-}
-
-async fn list_repos(State(registry): State<Arc<Registry>>) -> Json<ReposDto> {
+async fn list_repos(State(registry): State<Arc<Registry>>) -> Json<shprd_api::dto::ReposDto> {
     let counted = registry.counted();
     // Counting folds each repository's ledger: off the runtime, like the board read.
     let repos = tokio::task::spawn_blocking(move || {
         counted
             .into_iter()
-            .map(|(mut repo, state)| {
-                repo.tasks = crate::ledger::load(&state.repo)
+            .map(|(repo, state)| {
+                let tasks = crate::ledger::load(&state.repo)
                     .ok()
                     .map(|(folded, _)| folded.tasks.len());
-                repo
+                let name = state
+                    .repo
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "repo".to_string());
+                let branch = shprd_git::git::Git::new(&state.repo)
+                    .current_branch()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                shprd_api::dto::RepoDto {
+                    id: repo.id,
+                    root: repo.root,
+                    dir: repo.dir,
+                    tasks,
+                    name,
+                    branch,
+                }
             })
             .collect()
     })
     .await
     .unwrap_or_default();
-    Json(ReposDto { repos })
+    Json(shprd_api::dto::ReposDto { repos })
 }
 
 #[derive(Deserialize)]

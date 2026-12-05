@@ -882,3 +882,142 @@ async fn first_password_with_no_run_reaches_the_board() {
         snap.needs.iter().map(|n| &n.body).collect::<Vec<_>>()
     );
 }
+
+/// Raises an open question on `id`, which the person (not the coordinator) answers.
+fn raise_question(root: &str, id: &str) {
+    use shprd_core::event::{Actor, EventKind};
+    use shprd_core::log::{EventLog, SystemClock};
+    let mut log = EventLog::open(&Path::new(root).join(".shprd").join("events.jsonl")).unwrap();
+    log.append(
+        Actor::Human,
+        EventKind::AskRaised {
+            task: id.into(),
+            ask: "a1".into(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: "shprd test: which colour?".into(),
+            options: vec![],
+            created_at_ms: 1,
+            expires_at_ms: None,
+        },
+        &SystemClock,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_agents_is_typed_with_repo_id_counts_and_stale() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    let (_b, blog) = folder("blog");
+    add_task(&shop, "T1", false);
+    raise_question(&shop, "T1");
+    add_task(&blog, "T2", false);
+    for path in [&shop, &blog] {
+        fx.call("POST", "/api/repos", Some(json!({"folder": path})))
+            .await;
+    }
+    let (status, all) = fx.call("GET", "/api/live-agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    // It reads back as the typed DTO the web generates its type from.
+    let typed: shprd_server::dto::LiveAgentsDto = serde_json::from_value(all.clone()).unwrap();
+    assert_eq!(typed.repos.len(), 2);
+    let roots = fx.service.registry().list();
+    for repo in &typed.repos {
+        let info = roots.iter().find(|r| r.id == repo.repo).unwrap();
+        let view = repo.view.as_ref().unwrap();
+        let space = &view.spaces[0];
+        assert_eq!(space.repo, info.id, "the key the web uses for ?repo=");
+        assert!(!space.stale && !repo.stale);
+        let (name, task, for_you) = if info.root.ends_with("shop") {
+            ("shop", "T1", 1)
+        } else {
+            ("blog", "T2", 0)
+        };
+        assert_eq!(space.name, name);
+        assert_eq!(space.branch, "integration/m1", "no git: the run's branch");
+        assert_eq!(space.needs_you, for_you, "{repo:?}");
+        assert_eq!(space.working, 0);
+        let row = view.tasks.iter().find(|t| t.id == task).unwrap();
+        assert_eq!(row.derived.for_you, for_you == 1, "{row:?}");
+    }
+    let shop_view = typed
+        .repos
+        .iter()
+        .find(|r| {
+            roots
+                .iter()
+                .any(|i| i.id == r.repo && i.root.ends_with("shop"))
+        })
+        .unwrap();
+    assert_eq!(
+        shop_view.view.as_ref().unwrap().tasks[0].derived.status,
+        shprd_server::dto::DerivedStatusDto::NeedsYou
+    );
+}
+
+#[tokio::test]
+async fn live_agents_marks_a_repository_not_read_as_stale_on_its_space() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    fx.call("GET", "/api/live-agents", None).await;
+    let roots = fx.service.registry().list();
+    let _held = shprd_server::api::hold_board_build(Path::new(&roots[0].root)).await;
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (_, all) = fx.call("GET", "/api/live-agents", None).await;
+    let typed: shprd_server::dto::LiveAgentsDto = serde_json::from_value(all).unwrap();
+    assert!(typed.repos[0].stale);
+    assert!(typed.repos[0].view.as_ref().unwrap().spaces[0].stale);
+}
+
+#[tokio::test]
+async fn live_agents_answers_304_to_since_and_to_if_none_match() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let (_, first) = fx.call("GET", "/api/live-agents", None).await;
+    let version = first["version"].as_str().unwrap().to_string();
+    let (status, body) = fx
+        .call("GET", &format!("/api/live-agents?since={version}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(body, Value::Null);
+    let (status, _) = fx.call("GET", "/api/live-agents?since=nope", None).await;
+    assert_eq!(status, StatusCode::OK, "a version that moved gets the body");
+}
+
+#[tokio::test]
+async fn repos_carry_a_display_name_and_the_current_branch() {
+    let fx = fixture().await;
+    let (_a, shop) = folder("shop");
+    for args in [
+        &["init", "-q", "-b", "feature/x"][..],
+        &[
+            "-c",
+            "user.name=shprd test",
+            "-c",
+            "user.email=t@example.test",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "shprd test",
+        ][..],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&shop)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    fx.call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    let (status, out) = fx.call("GET", "/api/repos", None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let typed: shprd_server::dto::ReposDto = serde_json::from_value(out).unwrap();
+    assert_eq!(typed.repos[0].name, "shop");
+    assert_eq!(typed.repos[0].branch, "feature/x");
+}
