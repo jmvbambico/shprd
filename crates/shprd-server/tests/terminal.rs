@@ -236,7 +236,10 @@ async fn a_socket_says_hello_then_pushes_the_screen_when_it_changes() {
     *live.pane.screen.lock().unwrap() = "$ cargo test\nok".to_string();
     let second = next_of(&mut socket, "delta").await;
     assert_eq!(second["text"], "ok");
-    assert_eq!((second["base"].as_u64(), second["keep"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(
+        (second["base"].as_u64(), second["keep"].as_u64()),
+        (Some(1), Some(1))
+    );
     assert_eq!(second["seq"], 2);
 }
 
@@ -259,8 +262,16 @@ async fn later_screens_are_deltas_and_a_resync_brings_the_whole_screen_back() {
     let delta = next_of(&mut socket, "delta").await;
     assert_eq!(delta["seq"], 2);
     assert_eq!(delta["base"], 1);
-    assert_eq!((delta["drop"].as_u64(), delta["keep"].as_u64()), (Some(0), Some(300)));
-    assert!(delta["text"].as_str().unwrap().starts_with("history line 300"));
+    assert_eq!(
+        (delta["drop"].as_u64(), delta["keep"].as_u64()),
+        (Some(0), Some(300))
+    );
+    assert!(
+        delta["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("history line 300")
+    );
     assert!(delta["text"].as_str().unwrap().len() < 400);
     // The page lost track: the next message is the whole screen again.
     send(&mut socket, json!({"type": "resync"})).await;
@@ -443,14 +454,21 @@ async fn busy_pane_costs_a_small_fraction_of_whole_screens() {
         else {
             continue;
         };
-        let Message::Text(text) = message else { continue };
+        let Message::Text(text) = message else {
+            continue;
+        };
         let value: Value = serde_json::from_str(&text).expect("json");
         match value["type"].as_str() {
             Some("screen") => {
                 sent += text.len();
                 redraws += 1;
                 frames += 1;
-                held = value["text"].as_str().unwrap().split('\n').map(str::to_owned).collect();
+                held = value["text"]
+                    .as_str()
+                    .unwrap()
+                    .split('\n')
+                    .map(str::to_owned)
+                    .collect();
                 whole += held.iter().map(|l| l.len() + 1).sum::<usize>();
             }
             Some("delta") => {
@@ -461,7 +479,13 @@ async fn busy_pane_costs_a_small_fraction_of_whole_screens() {
                     value["keep"].as_u64().unwrap() as usize,
                 );
                 let mut next: Vec<String> = held[drop..drop + keep].to_vec();
-                next.extend(value["text"].as_str().unwrap().split('\n').map(str::to_owned));
+                next.extend(
+                    value["text"]
+                        .as_str()
+                        .unwrap()
+                        .split('\n')
+                        .map(str::to_owned),
+                );
                 held = next;
                 whole += held.iter().map(|l| l.len() + 1).sum::<usize>();
             }

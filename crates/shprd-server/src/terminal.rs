@@ -698,6 +698,11 @@ async fn send(socket: &mut WebSocket, message: &TerminalServerMsg) -> Result<(),
 mod tests {
     use super::*;
 
+    #[allow(clippy::expect_used)]
+    fn delta_of(before: &str, after: &str) -> LineDelta {
+        line_delta(before, after).expect("a delta")
+    }
+
     fn lines(from: usize, to: usize) -> String {
         (from..to)
             .map(|n| format!("line {n}"))
@@ -718,7 +723,7 @@ mod tests {
     fn lines_that_scrolled_in_are_a_small_tail() {
         let before = lines(0, 500);
         let after = lines(0, 508);
-        let delta = line_delta(&before, &after).expect("a delta");
+        let delta = delta_of(&before, &after);
         assert_eq!((delta.drop, delta.keep), (0, 500));
         assert_eq!(delta.tail, lines(500, 508));
         assert_eq!(apply(&before, &delta), after);
@@ -728,7 +733,7 @@ mod tests {
     fn lines_that_scrolled_off_the_top_are_dropped() {
         let before = lines(0, 500);
         let after = format!("{}\nstatus line", lines(8, 500));
-        let delta = line_delta(&before, &after).expect("a delta");
+        let delta = delta_of(&before, &after);
         assert_eq!((delta.drop, delta.keep), (8, 492));
         assert_eq!(delta.tail, "status line");
         assert_eq!(apply(&before, &delta), after);
@@ -738,7 +743,7 @@ mod tests {
     fn a_changed_visible_screen_is_in_the_tail() {
         let before = format!("{}\nprompt 1\nspinner a", lines(0, 300));
         let after = format!("{}\nprompt 2\nspinner b", lines(0, 300));
-        let delta = line_delta(&before, &after).expect("a delta");
+        let delta = delta_of(&before, &after);
         assert_eq!((delta.drop, delta.keep), (0, 300));
         assert_eq!(delta.tail, "prompt 2\nspinner b");
         assert_eq!(apply(&before, &delta), after);
