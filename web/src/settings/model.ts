@@ -425,7 +425,7 @@ export const TITLE = "Settings";
 /** One page of the dialog. */
 export interface Page {
   /** Its id. */
-  id: "agents" | "tasks" | "prompts" | "remote";
+  id: "agents" | "tasks" | "prompts" | "remote" | "updates";
   /** Its title. */
   title: string;
   /** Whether a repository can own its settings (puts the level switch over it). */
@@ -438,6 +438,7 @@ export const PAGES: Page[] = [
   { id: "tasks", title: "Tasks", repo: true },
   { id: "prompts", title: "Prompts" },
   { id: "remote", title: "Remote" },
+  { id: "updates", title: "Updates" },
 ];
 
 /** Where a write goes: your own settings, or this repository's entry. */

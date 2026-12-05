@@ -81,6 +81,8 @@ pub mod tasks;
 pub mod terminal;
 pub mod tick;
 mod tunnels;
+pub mod updates;
+mod updates_api;
 
 pub(crate) mod actions;
 pub(crate) mod auth;

@@ -41,6 +41,8 @@ const BRANCH_MS = 5000;
 const FAILURE_W = 200;
 /** How often the bar asks whether a tunnel is on (ms). */
 const TUNNEL_EVERY_MS = 15_000;
+/** How often the status row asks whether a newer release is known (the service itself checks once a day). */
+const UPDATES_EVERY_MS = 5 * 60_000;
 
 export default class Status extends View {
   init(_props, cx) {
@@ -114,6 +116,25 @@ export default class Status extends View {
     return (this.tunnelOn === true) !== was;
   }
 
+  /**
+   * The newer release the service knows of, read at most every five minutes: only
+   * its version is kept, for the row's hint. A failed read keeps the last answer.
+   * Answers whether the hint changed.
+   */
+  async readUpdates() {
+    const now = Date.now();
+    if (now - (this.updatesAt ?? 0) < UPDATES_EVERY_MS) return false;
+    this.updatesAt = now;
+    const was = this.updateHint ?? null;
+    try {
+      const view = await this.client.call("GET", "/api/updates", { strict: true });
+      this.updateHint = view?.available === true && view.latest ? String(view.latest) : null;
+    } catch {
+      // Not known now: the last answer stands.
+    }
+    return (this.updateHint ?? null) !== was;
+  }
+
   /** One read of the service and one repaint; [`refresh`] is what callers use. */
   async readOnce(cx) {
     await this.readBranch();
@@ -134,7 +155,7 @@ export default class Status extends View {
       this.service = this.client.record;
       const quiet = this.failure === null && !this.holding;
       const changed = await readBoard(this);
-      const tunnelMoved = await this.readTunnel();
+      const tunnelMoved = (await this.readTunnel()) || (await this.readUpdates());
       this.failure = null;
       // A 304 is the board this pane already draws: no repaint (D19).
       if (!changed && quiet && !tunnelMoved) return;
@@ -249,6 +270,23 @@ export default class Status extends View {
       .child(div().text_color(colors.green).child("Tunnel on"));
   }
 
+  /** "shprd 0.2.0 available" in amber while a newer release is out; a click opens Settings › Updates. */
+  updateChip(t, colors) {
+    return h_flex()
+      .id("status-update")
+      .flex_none()
+      .gap(6)
+      .items_center()
+      .px(6)
+      .h(20)
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .hover((style) => style.bg(t.hover))
+      .on_click(() => openSettings({ page: "updates" }))
+      .child(icon("zap", 14, colors.amber))
+      .child(div().text_color(colors.amber).child(`shprd ${this.updateHint} available`));
+  }
+
   render() {
     syncRepo(this);
     const t = theme();
@@ -274,6 +312,7 @@ export default class Status extends View {
       .child(this.label(t, "monitor", "This computer"))
       .child(this.chip(t, colors, live))
       .when(live && this.tunnelOn === true, (el) => el.child(this.tunnelChip(t, colors)))
+      .when(live && Boolean(this.updateHint), (el) => el.child(this.updateChip(t, colors)))
       // Left to right: the machine, the service, the run, the branch (the
       // maintainer's layout, 2026-11-29), so what a person reads sits together.
       .when(live && Boolean(this.state), (el) =>

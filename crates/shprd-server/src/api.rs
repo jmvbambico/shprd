@@ -39,7 +39,7 @@ use crate::dto::{
     Action, ActionReply, AgentTabDto, AnswerAsk, AskListDto, AskReply, ChangeDto, ChatAnswerReply,
     ChatDto, ChatSendReply, ChatStopReply, ClientMessage, ErrorCode, GraphDto, HealthDto,
     LiveSpaceDto, LiveTaskDto, LiveViewDto, PromptDto, PromptListDto, RosterDto, SettingsDto,
-    SettingsWriteDto, SnapshotDto, WsMessage,
+    SettingsWriteDto, SnapshotDto, UpdatesDto, WsMessage,
 };
 use crate::engine::Engine;
 use crate::error::{ApiReject, ServerError};
@@ -214,6 +214,8 @@ pub(crate) struct AppState {
     /// it unset, and a chat then says it was not told rather than looking in a
     /// directory that can never hold a session.
     pub(crate) transcript_roots: Option<shprd_agents::transcript::Roots>,
+    /// The updater, when the binary supplied one.
+    pub(crate) updates: Option<Arc<crate::updates::Updates>>,
     /// Where the built web app's files come from.
     ///
     /// Production serves the build embedded in this binary ([`crate::web`]); a
@@ -253,6 +255,8 @@ pub(crate) struct Paths {
     pub(crate) dagr: Option<crate::graph::Dagr>,
     /// The home and data home the agent CLIs run with, when there is one.
     pub(crate) transcript_roots: Option<shprd_agents::transcript::Roots>,
+    /// The updater, when the binary supplied one.
+    pub(crate) updates: Option<Arc<crate::updates::Updates>>,
     /// The hostnames this service answers to besides loopback.
     ///
     /// The binary passes the set a tunnel added; a test passes its own. The
@@ -340,6 +344,7 @@ impl Shared {
             agents: crate::agents::Agents::new(),
             live: crate::live::LiveAgents::new(),
             transcript_roots: paths.transcript_roots,
+            updates: paths.updates,
             web: crate::web::Source::Embedded,
             tunnels,
             tunnel_factory,
@@ -481,6 +486,13 @@ impl App {
     /// never read or write the developer's own settings file.
     pub fn with_home(mut self, home: PathBuf) -> Self {
         self.state.home = Some(home);
+        self.router = router(self.state.clone());
+        self
+    }
+
+    /// Answer the updates routes from `updates`, and let it check and upgrade.
+    pub fn with_updates(mut self, updates: Arc<crate::updates::Updates>) -> Self {
+        self.state.updates = Some(updates);
         self.router = router(self.state.clone());
         self
     }
@@ -777,6 +789,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/tasks/{id}/decisions", get(task_decisions))
         .route("/api/tasks/{id}/remarks/answer", post(answer_remark))
         .route("/api/settings", get(settings).put(put_settings))
+        .route("/api/updates", get(updates))
+        .route("/api/updates/check", post(updates_check))
         .route("/api/coordinator/restart", post(restart_coordinator))
         .route("/api/roster", get(roster))
         .route("/api/agents", post(open_agent))
@@ -1660,6 +1674,13 @@ async fn put_settings(
     body: Bytes,
 ) -> Result<Json<SettingsWriteDto>, ApiReject> {
     state.remote.require_fresh(&door).map_err(login::reject)?;
+    // Auto-update starts a program on the person's machine, so it is set on the
+    // desktop (the token door) and never from a signed-in browser.
+    if matches!(door, shprd_remote::Door::Session(_)) && settings_api::touches_updates_auto(&body) {
+        return Err(ApiReject::desktop_only(
+            "Auto-update is set on the desktop only: it starts a program on this machine",
+        ));
+    }
     // The merge mode and a role's permission mode decide what lands or runs
     // without the person: over the token door they carry the same proof Accept
     // does, or an agent could skip Accept by writing `tasks.merge = auto` (NS2).
@@ -1668,6 +1689,20 @@ async fn put_settings(
     }
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
     answer.map(Json)
+}
+
+/// `GET /api/updates`: the installed version, a newer release and the last check.
+async fn updates(State(state): State<AppState>) -> Result<Json<UpdatesDto>, ApiReject> {
+    blocking(move || crate::updates_api::read(&state))
+        .await
+        .map(Json)
+}
+
+/// `POST /api/updates/check`: ask GitHub now (Check now), and answer the page.
+async fn updates_check(State(state): State<AppState>) -> Result<Json<UpdatesDto>, ApiReject> {
+    blocking(move || crate::updates_api::check(&state))
+        .await?
+        .map(Json)
 }
 
 /// `POST /api/coordinator/restart`: end the coordinator and start it again from

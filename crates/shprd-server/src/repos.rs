@@ -340,6 +340,22 @@ impl Registry {
         &self.base
     }
 
+    /// Whether any registered repository has a task an agent is working on.
+    ///
+    /// A repository whose log cannot be read counts as working: an upgrade that
+    /// cannot tell waits.
+    pub fn any_working(&self) -> bool {
+        self.counted()
+            .into_iter()
+            .any(|(_, state)| match crate::ledger::load(&state.repo) {
+                Ok((folded, _)) => folded
+                    .tasks
+                    .values()
+                    .any(|task| task.status == shprd_core::state::TaskStatus::Working),
+                Err(_) => true,
+            })
+    }
+
     /// Every registered repository, by id.
     pub fn list(&self) -> Vec<RepoInfo> {
         self.slots

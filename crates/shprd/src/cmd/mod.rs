@@ -39,6 +39,7 @@ pub mod spawn;
 pub mod sync;
 pub mod task;
 pub mod tick;
+pub mod updates;
 pub mod verdict;
 pub mod view;
 pub mod watch;

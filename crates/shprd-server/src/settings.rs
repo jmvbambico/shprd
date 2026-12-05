@@ -162,6 +162,17 @@ pub(crate) fn needs_person(body: &Bytes) -> bool {
         .any(|key| Key::parse(key).is_ok_and(|key| key.needs_person()))
 }
 
+/// Whether a write names `updates.auto`, by the parsed key (so padding or case
+/// cannot go round it).
+pub(crate) fn touches_updates_auto(body: &Bytes) -> bool {
+    let Ok(request) = serde_json::from_slice::<SettingsPutDto>(body) else {
+        return false;
+    };
+    std::iter::once(&request.key)
+        .chain(request.also.iter().map(|more| &more.key))
+        .any(|key| matches!(Key::parse(key), Ok(Key::UpdatesAuto)))
+}
+
 pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, ApiReject> {
     let place = Place::of(state)?;
     let request: SettingsPutDto = serde_json::from_slice(body).map_err(|err| {

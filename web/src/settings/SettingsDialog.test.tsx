@@ -30,7 +30,7 @@ function open(routes: Parameters<typeof scripted>[0]) {
 }
 
 describe("SettingsDialog: frame", () => {
-  it("lists the four pages beside the page and has no Save button", async () => {
+  it("lists the five pages beside the page and has no Save button", async () => {
     open(reads());
     const nav = screen.getByRole("navigation", { name: "Settings pages" });
     expect(within(nav).getAllByRole("button").map((b) => b.textContent)).toEqual([
@@ -38,6 +38,7 @@ describe("SettingsDialog: frame", () => {
       "Tasks",
       "Prompts",
       "Remote",
+      "Updates",
     ]);
     await screen.findByText("Worker (s)");
     expect(screen.queryByRole("button", { name: /save/i })).toBeNull();

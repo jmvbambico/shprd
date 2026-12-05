@@ -107,7 +107,9 @@ pub fn run(ctx: &Ctx, args: &ServeArgs, home: Option<&Path>, named: bool) -> Res
         data: data.clone(),
         built: Arc::new(Mutex::new(std::collections::HashMap::new())),
     });
+    let updater = crate::cmd::updates::updater(&state_dir);
     let mut config = Config::service(state_dir, factory.clone());
+    config.updates = Some(updater);
     config.port = args.port;
     config.actor = ctx.actor.clone();
     let write_ctx = ctx.clone().with_home(Some(home.clone()));
