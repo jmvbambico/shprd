@@ -1,4 +1,5 @@
-//! `shprd-tui`: the terminal client binary (its own bin, not a `shprd` subcommand).
+//! `shprd-tui [tasks|chat|asks|settings]`: the terminal client binary (its own
+//! bin, not a `shprd` subcommand). The optional view picks the first panel.
 //!
 //! It does no I/O of its own beyond the keyboard and the screen: the state
 //! directory is resolved here, and everything else — the socket, the snapshots,
@@ -38,6 +39,14 @@ fn main() -> Result<()> {
         .map(|p| p.display().to_string());
 
     let mut app = App::new();
+    // `shprd-tui [tasks|chat|asks|settings]` opens on that view.
+    let mut args = std::env::args().skip(1);
+    if let Some(view) = args.next() {
+        if args.next().is_some() {
+            anyhow::bail!("usage: shprd-tui [{}]", shprd_tui::app::VIEWS.join("|"));
+        }
+        app.select_view(&view).map_err(anyhow::Error::msg)?;
+    }
     let mut model = ViewModel::new();
     let mut feed = Feed::spawn(dir.clone(), repo.clone());
     let chat = ChatWorker::spawn(dir.clone(), repo.clone());

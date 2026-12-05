@@ -37,6 +37,9 @@ pub struct App {
     pub refresh: bool,
 }
 
+/// The views the command line can open, in tab order.
+pub const VIEWS: [&str; 4] = ["tasks", "chat", "asks", "settings"];
+
 impl Default for App {
     fn default() -> Self {
         Self::new()
@@ -82,6 +85,17 @@ impl App {
     /// Moves to the previous panel, wrapping.
     pub fn prev(&mut self) {
         self.selected = (self.selected + self.panels.len() - 1) % self.panels.len();
+    }
+
+    /// Opens the panel named by a command-line view (`tasks`, `chat`, `asks`
+    /// or `settings`); any other name is an error that lists the valid ones.
+    pub fn select_view(&mut self, name: &str) -> Result<(), String> {
+        let index = VIEWS
+            .iter()
+            .position(|v| *v == name)
+            .ok_or_else(|| format!("unknown view `{name}`; use one of: {}", VIEWS.join(", ")))?;
+        self.select(index);
+        Ok(())
     }
 
     /// Moves to the panel at `index`, when there is one.
@@ -190,6 +204,17 @@ mod tests {
 
     fn board() -> SnapshotDto {
         serde_json::from_str(include_str!("../tests/fixtures/board.json")).expect("the fixture")
+    }
+
+    #[test]
+    fn views_open_the_matching_panel() {
+        let mut app = App::new();
+        for (i, v) in VIEWS.iter().enumerate() {
+            app.select_view(v).unwrap();
+            assert_eq!(app.selected, i);
+        }
+        assert!(app.on_settings());
+        assert!(app.select_view("nope").is_err());
     }
 
     #[test]

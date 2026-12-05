@@ -146,11 +146,19 @@ shprd web down
 
 ### herdr TUI *(coming after v0.1.0)*
 
-Built and used, not released yet. When it ships: install
-[herdr](https://herdr.dev) 0.9.5 or newer, then `shprd setup` links the shprd
-plugin into herdr and binds its keys between `# >>> shprd` and `# <<< shprd`
-markers in herdr's `config.toml` (`--dry-run` shows the change first). Remote
-access through the shprd web app or herdr-mobile-relay.
+Built and used, not released yet. When it ships:
+
+1. Install [herdr](https://herdr.dev) 0.9.5 or newer.
+2. Put `shprd` and `shprd-tui` (the terminal client the panes run) on your
+   `PATH`, in the same folder.
+3. Run `shprd setup`. It refuses with a clear line if `shprd-tui` is not on
+   `PATH`; `--dry-run` shows the same line and the change first. Otherwise it
+   links the shprd plugin into herdr and binds its keys between `# >>> shprd`
+   and `# <<< shprd` markers in herdr's `config.toml`.
+4. In herdr: `prefix+t` Tasks, `prefix+c` Chat, `prefix+q` Asks, `prefix+S`
+   Settings. Each opens a pane running `shprd-tui <view>`.
+
+Remote access through the shprd web app or herdr-mobile-relay.
 
 ### Rex *(planned)*
 

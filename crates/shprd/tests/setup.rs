@@ -5,6 +5,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 fn run(home: &std::path::Path, extra: &[&str]) -> (bool, String) {
+    run_with(home, extra, true)
+}
+
+/// Runs setup with `PATH` holding only `home` (and `shprd-tui` there when `tui`).
+fn run_with(home: &std::path::Path, extra: &[&str], tui: bool) -> (bool, String) {
+    if tui {
+        let fake_tui = home.join("shprd-tui");
+        fs::write(&fake_tui, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_tui, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let fake = home.join("herdr");
     fs::write(
         &fake,
@@ -17,15 +27,15 @@ fn run(home: &std::path::Path, extra: &[&str]) -> (bool, String) {
         .env_remove("XDG_DATA_HOME")
         .env_remove("SHPRD_HOME")
         .env("HOME", home)
+        .env("PATH", home)
         .args(["setup", "--herdr-bin"])
         .arg(&fake)
         .args(extra)
         .output()
         .unwrap();
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into(),
-    )
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
 }
 
 #[test]
@@ -64,4 +74,20 @@ fn setup_links_writes_and_is_idempotent() {
     let (ok, _) = run(home, &[]);
     assert!(ok);
     assert_eq!(fs::read_to_string(&cfg).unwrap(), first);
+}
+
+#[test]
+fn setup_refuses_without_shprd_tui_and_dry_run_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (ok, text) = run_with(home, &["--dry-run"], false);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("missing: `shprd-tui` is not on PATH"),
+        "{text}"
+    );
+    let (ok, text) = run_with(home, &[], false);
+    assert!(!ok, "{text}");
+    assert!(text.contains("shprd-tui not found on PATH"), "{text}");
+    assert!(!home.join(".config/herdr/config.toml").exists());
 }

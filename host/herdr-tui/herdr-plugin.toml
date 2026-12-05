@@ -5,7 +5,7 @@
 #   key = "prefix+t"
 #   type = "plugin_action"
 #   command = "shprd.open-tasks"
-# `shprd` must be on PATH. Commands run without a shell, in the plugin folder;
+# `shprd-tui` (the terminal client, installed next to `shprd`) must be on PATH. Commands run without a shell, in the plugin folder;
 # herdr injects the workspace, tab and pane ids into the environment.
 
 id = "shprd"
@@ -20,25 +20,25 @@ platforms = ["linux", "macos"]
 id = "tasks"
 title = "shprd: Tasks"
 placement = "split"
-command = ["shprd", "tui", "tasks"]
+command = ["shprd-tui", "tasks"]
 
 [[panes]]
 id = "chat"
 title = "shprd: Chat"
 placement = "split"
-command = ["shprd", "tui", "chat"]
+command = ["shprd-tui", "chat"]
 
 [[panes]]
 id = "asks"
 title = "shprd: Asks"
 placement = "split"
-command = ["shprd", "tui", "asks"]
+command = ["shprd-tui", "asks"]
 
 [[panes]]
 id = "settings"
 title = "shprd: Settings"
 placement = "zoomed"
-command = ["shprd", "tui", "settings"]
+command = ["shprd-tui", "settings"]
 
 # One action per pane, opened through herdr by entrypoint id.
 [[actions]]
@@ -69,11 +69,6 @@ description = "Open the shprd settings."
 contexts = ["workspace"]
 command = ["herdr", "plugin", "pane", "open", "--plugin", "shprd", "--entrypoint", "settings"]
 
-# Events: herdr tells shprd what happened; shprd reads HERDR_PLUGIN_EVENT_JSON.
-[[events]]
-on = "pane.closed"
-command = ["shprd", "host", "event", "pane-closed"]
-
-[[events]]
-on = "pane.agent_status_changed"
-command = ["shprd", "host", "event", "agent-status"]
+# No [[events]]: the herdr host adapter needs no pane.closed or
+# pane.agent_status_changed hook from this plugin (the service reads herdr's
+# state itself), and shprd has no command for them, so none are declared.
