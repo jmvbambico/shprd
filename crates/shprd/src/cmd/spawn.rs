@@ -3994,8 +3994,14 @@ fn remember_window_tabs(mux: &dyn Host, env: &SpawnEnv<'_>, prepared: &PreparedS
         .iter()
         .map(|tab| bare_id(tab.as_str()))
         .collect();
+    // The window's New space dialog opens its own chat-only tab titled with the
+    // coordinator's name, before the coordinator's tab exists: it is the window's
+    // too, or the space ends with two tabs of one name.
+    let role = env.settings.resolve(None).role(COORDINATOR_ROLE);
+    let own_title = coordinator_name(role.as_ref());
     for (id, name) in named {
-        if name.trim().eq_ignore_ascii_case(ASSISTANT_TITLE)
+        let name = name.trim();
+        if (name.eq_ignore_ascii_case(ASSISTANT_TITLE) || name.eq_ignore_ascii_case(&own_title))
             && !claimed.contains(&bare_id(id.as_str()))
             && !is_coordinator_tab(id.as_str())
             && id.as_str() != OLD_COORDINATOR_TAB
@@ -4011,6 +4017,54 @@ fn remember_window_tabs(mux: &dyn Host, env: &SpawnEnv<'_>, prepared: &PreparedS
     }
 }
 
+/// The chat-only tabs the window's New space dialog opened, titled with the
+/// coordinator's name, that the first look at the space did not see: tabs with
+/// no program in them, named like the coordinator's, that no other product's
+/// agent claims and that are not the coordinator's own (`keep`).
+fn late_window_chat_tabs(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    space: &shprd_mux::Space,
+    keep: Option<&shprd_mux::TabId>,
+) -> Vec<String> {
+    let Ok(named) = mux.tab_names(&space.id) else {
+        return Vec::new();
+    };
+    let programs: Vec<_> = mux
+        .list_tabs(&space.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tab| tab.id)
+        .collect();
+    let coordinators: Vec<_> = mux
+        .list_coordinators()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|agent| agent.tab.id)
+        .collect();
+    let claimed: Vec<String> = mux
+        .foreign_agent_tabs()
+        .iter()
+        .map(|tab| bare_id(tab.as_str()))
+        .collect();
+    let role = env.settings.resolve(None).role(COORDINATOR_ROLE);
+    let own_title = coordinator_name(role.as_ref());
+    named
+        .into_iter()
+        .filter(|(id, name)| {
+            let name = name.trim();
+            (name.eq_ignore_ascii_case(ASSISTANT_TITLE) || name.eq_ignore_ascii_case(&own_title))
+                && keep.is_none_or(|keep| keep != id)
+                && !claimed.contains(&bare_id(id.as_str()))
+                && !is_coordinator_tab(id.as_str())
+                && id.as_str() != OLD_COORDINATOR_TAB
+                && !coordinators.contains(id)
+                && !programs.contains(id)
+        })
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect()
+}
+
 /// Closes the tabs [`remember_window_tabs`] listed, now that the coordinator
 /// runs, and shows the coordinator. `keep` is the coordinator's own tab, which
 /// is never closed.
@@ -4024,9 +4078,19 @@ fn tidy_window_tabs(
     let Ok(text) = std::fs::read_to_string(&path) else {
         return;
     };
+    // The dialog's own chat-only tab is made after the service first looked at
+    // the space, so it is not on the record: it is found again now, while the
+    // record still says this is a space the window just made, and goes with
+    // the rest. (A restart has no record, so it closes nothing here.)
+    let late = late_window_chat_tabs(mux, env, space, keep);
     // A tab that could not be closed stays on the record for the next start.
     let mut left: Vec<&str> = Vec::new();
-    for id in text.lines().map(str::trim).filter(|id| !id.is_empty()) {
+    for id in text
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .chain(late.iter().map(String::as_str))
+    {
         if keep.is_some_and(|keep| keep.as_str() == id) || is_coordinator_tab(id) {
             continue;
         }
@@ -6029,6 +6093,89 @@ project_dirs = []
         assert!(
             closed.contains(&empty),
             "the empty one is the window's: {closed:?}"
+        );
+    }
+
+    /// SHP-272: the New space dialog's own chat-only tab, titled with the
+    /// coordinator's name, is the window's: the new space ends with exactly one
+    /// such tab, the coordinator's, and a restart adds none.
+    #[test]
+    fn the_dialogs_orchestrator_tab_does_not_stay_beside_the_coordinators() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let mut prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        prepared.created = false;
+        prepared.fresh = true;
+        let bare = mux.with_mod_tab(&prepared.space.id, "tb-bare", DEFAULT_COORDINATOR_TITLE);
+        let _ = mux.take_calls();
+
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let closed: Vec<_> = mux
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::CloseTab(tab) => Some(tab),
+                _ => None,
+            })
+            .collect();
+        assert!(closed.contains(&bare), "the bare tab goes: {closed:?}");
+
+        // A restart looks again and closes nothing more.
+        let _ = mux.take_calls();
+        prepared.fresh = false;
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            !mux.calls()
+                .iter()
+                .any(|call| matches!(call, Call::CloseTab(_))),
+            "a restart closes no tab"
+        );
+    }
+
+    /// SHP-272, the live order: the service looks at the new space (and records
+    /// the window's tabs) before the dialog opens its own chat-only tab, so that
+    /// tab is not on the record. It still goes once the coordinator runs.
+    #[test]
+    fn a_dialog_tab_opened_after_the_first_look_still_goes() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let mut prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        prepared.created = false;
+        prepared.fresh = true;
+        remember_window_tabs(&mux, &env, &prepared);
+        let bare = mux.with_mod_tab(&prepared.space.id, "tb-late", DEFAULT_COORDINATOR_TITLE);
+        let _ = mux.take_calls();
+
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let closed: Vec<_> = mux
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::CloseTab(tab) => Some(tab),
+                _ => None,
+            })
+            .collect();
+        assert!(closed.contains(&bare), "the late bare tab goes: {closed:?}");
+
+        // A restart looks again and closes nothing more.
+        let _ = mux.take_calls();
+        prepared.fresh = false;
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            !mux.calls()
+                .iter()
+                .any(|call| matches!(call, Call::CloseTab(_))),
+            "a restart closes no tab"
         );
     }
 

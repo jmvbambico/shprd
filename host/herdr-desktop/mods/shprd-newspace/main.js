@@ -162,8 +162,12 @@ export default class NewSpace extends View {
         if (out.code !== 0 || answer.error) {
           throw new Error(WORDS.cantSpace(String(answer.error ?? out.stderr ?? "").trim().split("\n").pop()));
         }
-        await this.restoreRepo(folder);
+        // The dialog's tab goes in (and the window's own comes out) before the service
+        // is told about the folder: the service starts the coordinator as soon as it
+        // knows the space, and a tab opened after that would stay beside the
+        // coordinator's, two tabs of one name.
         await this.openAssistant(madeOf(answer));
+        await this.restoreRepo(folder);
         this.close();
         return;
       } catch (err) {
