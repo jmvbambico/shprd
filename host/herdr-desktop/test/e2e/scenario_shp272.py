@@ -7,7 +7,7 @@ One private Herdr window, real clicks (realclick.py) the whole way: Spaces "+", 
 (typed), "Create space". The window's own order then runs (space.new, the dialog's chat-only
 "Orchestrator" tab), the service opens the coordinator's tab once the stand-in `claude` shows
 claude's ready screen, and the dialog's bare tab must go. The scenario fails unless the space ends
-with exactly one tab titled Orchestrator and it is the coordinator's (it has a terminal).
+with exactly one tab titled Orchestrator and it is the coordinator's (its tab id is the coordinator's).
 
     01-dialog             the New space dialog, folder typed
     02-new-space          the new space: one Orchestrator tab, the coordinator's
@@ -101,6 +101,9 @@ def main():
         cfg = f"{home}/.config/shprd"
         os.makedirs(cfg, exist_ok=True)
         open(f"{cfg}/settings.toml", "w").write('version = 1\n\n[roles.worker]\nagent = "claude"\n\n[roles.coordinator]\nagent = "claude"\n')
+        # The service looks for the window under XDG_CONFIG_HOME/herdr-app (it has no HERDR_APP_HOME); this window's home is
+        # the private app dir, so point the one at the other, or the service could not close a tab.
+        os.symlink(env.app, f"{env.dirs['cfg']}/herdr-app")
         shared_path = f"{env.app}/shared.json"
         shared = json.load(open(shared_path))
         shared["layout"] = "shprd"
@@ -125,6 +128,11 @@ def main():
         assert e, "window did not start"
         sc.app_do(e, "layout.switch", name="shprd")
         time.sleep(3)
+        def dialog_open(ws):
+            # The OCR reads the dimmed dialog loosely: any of its words will do.
+            words = " ".join(w[4].lower() for w in ws)
+            return any(k in words for k in ("cancel", "create", "browse", "folder", "new space", "soace"))
+
         rc.tools(f"{base}/tools")
         pids = rc.window_pid(env.window.pid)
 
@@ -158,17 +166,17 @@ def main():
             time.sleep(2.5)
             path = sc.shot(e, out, "find-dialog")
             ws, size = rc.words(path)
-            if any(w[4].lower().startswith("cancel") for w in ws):
+            if dialog_open(ws):
                 break
-        assert any(w[4].lower().startswith("cancel") for w in ws), "dialog did not open"
-        assert rc.click_px(pids, (0.481 * size[0], 0.469 * size[1]), size, log=sc.say, mode="--hid"), "field click refused"
+        assert dialog_open(ws), f"dialog did not open: {[w[4] for w in ws][:50]}"
+        assert rc.click_px(pids, (size[0] / 2 - 76, size[1] / 2 - 76), size, log=sc.say, mode="--hid"), "field click refused"
         time.sleep(0.5)
         rc.type_text(pids, "/proj/practice", log=sc.say)
         time.sleep(2)
         sc.shot(e, out, "01-dialog")
         path = sc.shot(e, out, "find-create")
         size = rc.words(path)[1]
-        assert rc.click_px(pids, (0.583 * size[0], 0.575 * size[1]), size, log=sc.say, mode="--hid"), "Create click refused"
+        assert rc.click_px(pids, (size[0] / 2 + 315, size[1] / 2 + 180), size, log=sc.say, mode="--hid"), "Create click refused"
         deadline = time.time() + 150
         names, final = [], None
         while time.time() < deadline:
@@ -178,7 +186,7 @@ def main():
             if sp:
                 names = [(t.get("name"), bool(t.get("terminals"))) for t in sp[0].get("tabs", [])]
                 final = tree
-                if len(names) == 1 and names[0][0] == "Orchestrator" and names[0][1]:
+                if len(names) == 1 and str(sp[0]["tabs"][0].get("id", "")).startswith("shprd-coordinator-"):
                     break
         time.sleep(8)
         tree = sc.ls(e)
@@ -188,19 +196,15 @@ def main():
         listing = json.dumps(sp[0], indent=1)
         open(f"{out}/tabs.txt", "w").write(listing + "\n")
         sc.shot(e, out, "02-new-space")
-        orch = [t for t in tabs if t.get("name") == "Orchestrator"]
-        assert len(orch) == 1, f"expected exactly one Orchestrator tab, got {len(orch)}: {listing}"
-        assert len(tabs) == 1, f"expected only that tab: {listing}"
-        assert orch[0].get("terminals"), f"the one Orchestrator tab is not the coordinator's (no program): {listing}"
+        # The listing names the coordinator's tab by its own id; the strip draws it as "Orchestrator".
+        assert len(tabs) == 1, f"expected exactly one tab in the new space: {listing}"
+        assert str(tabs[0].get("id", "")).startswith("shprd-coordinator-") and tabs[0].get("name") == "Orchestrator", f"the one tab is not the coordinator's: {listing}"
+        path = sc.shot(e, out, "03-strip-check")
+        ws, size = rc.words(path)
+        strip = [w for w in ws if w[1] < 0.05 * size[1] and w[0] > 0.18 * size[0] and "orchestrat" in w[4].lower()]
+        assert len(strip) == 1, f"the tab strip must draw exactly one Orchestrator tab, OCR saw {len(strip)}: {[w[4] for w in ws if w[1] < 0.05 * size[1]]}"
         sc.say("OK: exactly one Orchestrator tab, the coordinator's")
     finally:
-        if os.environ.get("SHP272_DEBUG"):
-            os.system(f"find {base} -name '*window-tabs*' -exec sh -c 'echo {{}}; cat {{}}' \\; > /private/tmp/claude-501/SHP-272/dbg-record.txt 2>&1; ls -R {base}/home/.local 2>/dev/null | head -50 >> /private/tmp/claude-501/SHP-272/dbg-record.txt")
-            for route in ("/api/chat", "/api/state"):
-                try:
-                    open(f"/private/tmp/claude-501/SHP-272/dbg{route.replace('/', '-')}.json", "w").write(json.dumps(sc.api(e, "GET", route, folder))[:20000])
-                except Exception as exc:  # noqa: BLE001
-                    open("/private/tmp/claude-501/SHP-272/dbg-err.txt", "a").write(f"{route}: {exc}\n")
         left = sc.teardown(env, binary_dir, False)
         sc.say(f"torn down; left: {left}")
         failed |= bool(left)
