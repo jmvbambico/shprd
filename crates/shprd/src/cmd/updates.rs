@@ -153,3 +153,91 @@ pub fn updater(state_dir: &Path) -> Arc<Updates> {
         }),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// Serves `status` and `body` to the first request, on a local port, and
+    /// answers the address plus what the request said.
+    fn serve_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!(
+            "http://{}/releases",
+            listener.local_addr().expect("an address")
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a request");
+            let mut seen = vec![0u8; 4096];
+            let n = stream.read(&mut seen).expect("the request reads");
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(reply.as_bytes())
+                .expect("the reply writes");
+            String::from_utf8_lossy(&seen[..n]).into_owned()
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn the_release_list_is_read_with_a_generic_request() {
+        let (url, server) = serve_once("200 OK", r#"[{"tag_name":"v0.2.0"}]"#);
+        let body = Github { url }.releases().expect("the list");
+        assert_eq!(body, r#"[{"tag_name":"v0.2.0"}]"#);
+        let request = server.join().expect("the server").to_lowercase();
+        assert!(request.starts_with("get /releases"), "{request}");
+        assert!(
+            request.contains("user-agent: shprd-update-check"),
+            "{request}"
+        );
+        // Nothing but the request itself: no cookie, no token, no identity.
+        assert!(
+            !request.contains("authorization") && !request.contains("cookie"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_from_github_is_an_error_not_an_empty_list() {
+        let (url, server) = serve_once("403 Forbidden", r#"{"message":"rate limit"}"#);
+        let why = Github { url }.releases().expect_err("a failure");
+        assert!(why.contains("403"), "{why}");
+        server.join().expect("the server");
+    }
+
+    #[test]
+    fn nothing_listening_is_a_failure_to_reach_github() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!(
+            "http://{}/releases",
+            listener.local_addr().expect("an address")
+        );
+        drop(listener);
+        let why = Github { url }.releases().expect_err("a failure");
+        assert!(why.contains("could not be reached"), "{why}");
+    }
+
+    #[test]
+    fn only_a_cellar_binary_is_upgraded_through_brew() {
+        let brew = Brew {
+            prefix: Some(PathBuf::from("/opt/homebrew")),
+            state_dir: PathBuf::from("/nowhere"),
+        };
+        assert_eq!(brew.install(), Install::Homebrew);
+        let other = Brew {
+            prefix: None,
+            state_dir: PathBuf::from("/nowhere"),
+        };
+        assert_eq!(other.install(), Install::Other);
+        assert!(other.upgrade().is_err());
+    }
+}

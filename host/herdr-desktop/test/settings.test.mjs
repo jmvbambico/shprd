@@ -47,6 +47,8 @@ import {
   ago,
   sessionRows,
   tunnelView,
+  updatesView,
+  AUTO_UPDATE_ABOUT,
   versionLine,
   qrBoxes,
   QR_MS,
@@ -1875,4 +1877,73 @@ test("SHP-242: a failed read after a good one is shown as not checked, and the g
   assert.ok(view.pageBody(t, tone(t)).length > 0);
   view.takeTunnel({ data: UP });
   assert.equal(view.tunnelStale, null);
+});
+
+// -- Updates ----------------------------------------------------------------
+
+const NOW = 1_800_000_000;
+const UPDATES = { installed: "0.1.0", latest: "0.2.0", available: true, notes_url: "https://github.com/jmvbambico/shprd/releases/tag/v0.2.0", checked_at_ms: (NOW - 300) * 1000, check_ok: true, auto: false, note: "Auto-update is off. Turn it on in Settings > Updates to upgrade by itself." };
+
+test("the Updates page: a newer release, up to date, a failed check and no check yet", () => {
+  const newer = updatesView(UPDATES, NOW);
+  assert.equal(newer.headline, "shprd 0.2.0 is available");
+  assert.equal(newer.checked, "Last checked 5 min ago");
+  assert.equal(newer.whatsNew, UPDATES.notes_url);
+  assert.equal(newer.installed, "0.1.0");
+  assert.equal(newer.auto, false);
+
+  const same = updatesView({ ...UPDATES, latest: "0.1.0", available: false, notes_url: undefined, note: undefined }, NOW);
+  assert.equal(same.headline, "Up to date");
+  assert.equal(same.whatsNew, null);
+
+  const failed = updatesView({ installed: "0.1.0", available: false, checked_at_ms: (NOW - 7200) * 1000, check_ok: false, error: "GitHub could not be reached", auto: true }, NOW);
+  assert.equal(failed.headline, "Could not check", "a failure is never Up to date");
+  assert.equal(failed.checked, "Could not check 2 h ago");
+  assert.equal(failed.error, "GitHub could not be reached");
+
+  const fresh = updatesView({ installed: "0.1.0", available: false, auto: false }, NOW);
+  assert.equal(fresh.headline, "Not checked yet");
+  assert.equal(fresh.checked, "Not checked yet");
+  assert.equal(updatesView(null), null);
+});
+
+test("the Updates page reads the service, Check now asks it, and the switch writes the person's own layer", async () => {
+  const { view } = await settled({ page: "updates" });
+  view.client = remoteClient({
+    "/api/updates": UPDATES,
+    "POST /api/updates/check": { ...UPDATES, checked_at_ms: NOW * 1000 },
+  });
+  await view.readUpdates();
+  assert.equal(view.updatesRead.data.latest, "0.2.0");
+  await view.checkUpdates();
+  assert.deepEqual(view.client.calls.at(-1), { method: "POST", path: "/api/updates/check", body: {} });
+  assert.equal(view.updatesRead.data.checked_at_ms, NOW * 1000);
+  assert.equal(view.updatesBusy, false);
+
+  // The switch is the person's own setting, whatever level another page was left on.
+  const written = [];
+  view.scope = "repo";
+  view.client.putSetting = async (key, value, repo) => {
+    written.push({ key, value, repo });
+    return { outcome: "stored", settings: SETTINGS };
+  };
+  await view.setAutoUpdate(true);
+  assert.deepEqual(written, [{ key: "updates.auto", value: true, repo: false }]);
+});
+
+test("the Updates page says when the service has no such route, and draws its three rows", async () => {
+  const { view } = await settled({ page: "updates" });
+  view.client = remoteClient({ "/api/updates": new ServiceError("not found", { status: 404 }) });
+  await view.readUpdates();
+  assert.deepEqual(view.updatesRead, { unavailable: true });
+
+  view.settings = SETTINGS;
+  view.updatesRead = { data: UPDATES };
+  record(true);
+  const nodes = walk(view.render());
+  record(false);
+  const words = nodes.flatMap((node) => node.kids.filter((kid) => typeof kid === "string"));
+  for (const expected of ["Updates", "Installed version", "0.1.0", "shprd 0.2.0 is available", "What's new", "Check now", "Auto-update", AUTO_UPDATE_ABOUT]) {
+    assert.ok(words.includes(expected), `${expected} is drawn: ${words.join(" | ")}`);
+  }
 });
