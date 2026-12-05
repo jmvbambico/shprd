@@ -348,6 +348,11 @@ fn checked_tree(path: &Path, named: &str) -> Result<PathBuf, CliError> {
 struct Manifest {
     /// The shape's version, so a later one can migrate rather than guess.
     version: u32,
+    /// The shprd version that wrote this manifest. The service compares it with
+    /// its own at start and brings the layout up to date when they differ; a
+    /// manifest from before this field counts as different.
+    #[serde(default)]
+    shprd_version: String,
     /// Every installed file, relative to the app home, with its content's hash.
     files: BTreeMap<String, String>,
     /// Every directory install created, relative to the app home, so uninstall
@@ -722,12 +727,18 @@ impl InstallPlan {
 /// removes the block and nothing else — so it is recognised and the shipped file
 /// is written over it. Every other difference from what we wrote is the person's
 /// and is refused.
-fn plan(source: &Source, app_home: &Path, previous: &Manifest) -> Result<InstallPlan, CliError> {
+fn plan(
+    source: &Source,
+    app_home: &Path,
+    previous: &Manifest,
+    shprd_version: &str,
+) -> Result<InstallPlan, CliError> {
     let sources = source_files(source)?;
     let mut files = Vec::with_capacity(sources.len());
     let mut clashes = Vec::new();
     let mut manifest = Manifest {
         version: MANIFEST_VERSION,
+        shprd_version: shprd_version.to_owned(),
         ..Manifest::default()
     };
     for source in sources {
@@ -910,10 +921,43 @@ fn plan(source: &Source, app_home: &Path, previous: &Manifest) -> Result<Install
     })
 }
 
+/// Writes a decided plan: every file it puts or puts back, the stale files it
+/// takes away, the merged `keys.json`, and last the manifest. The verb and the
+/// service's upgrade at start both go through here, so there is one writer.
+fn apply(plan: &InstallPlan, app_home: &Path) -> Result<(), CliError> {
+    for (file, decision) in &plan.files {
+        if !decision.writes() {
+            continue;
+        }
+        let target = app_home.join(&file.rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                CliError::other(anyhow!(err).context(format!("making {}", parent.display())))
+            })?;
+        }
+        write_atomic(&target, &file.bytes)?;
+    }
+    for rel in &plan.stale {
+        let path = app_home.join(rel);
+        fs::remove_file(&path).map_err(|err| {
+            CliError::other(anyhow!(err).context(format!("removing {}", path.display())))
+        })?;
+    }
+    // Deepest first; a directory the person filled stays.
+    for rel in &plan.stale_dirs {
+        let _ = fs::remove_dir(app_home.join(rel));
+    }
+    if let Some(bytes) = &plan.keys_json {
+        write_atomic(&app_home.join("keys.json"), bytes)?;
+    }
+    plan.manifest.write(app_home)?;
+    Ok(())
+}
+
 /// An install, refusing every clash before it writes anything.
 fn install(source: &Source, app_home: &Path, dry_run: bool, json: bool) -> Result<(), CliError> {
     let previous = Manifest::read(app_home)?;
-    let plan = plan(source, app_home, &previous)?;
+    let plan = plan(source, app_home, &previous, shprd_api::VERSION.trim())?;
     if !plan.clashes.is_empty() {
         let mut message = String::from(
             "these files are in the Herdr app home and are not shprd's, so nothing was written:\n",
@@ -929,32 +973,7 @@ fn install(source: &Source, app_home: &Path, dry_run: bool, json: bool) -> Resul
     }
 
     if !dry_run {
-        for (file, decision) in &plan.files {
-            if !decision.writes() {
-                continue;
-            }
-            let target = app_home.join(&file.rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    CliError::other(anyhow!(err).context(format!("making {}", parent.display())))
-                })?;
-            }
-            write_atomic(&target, &file.bytes)?;
-        }
-        for rel in &plan.stale {
-            let path = app_home.join(rel);
-            fs::remove_file(&path).map_err(|err| {
-                CliError::other(anyhow!(err).context(format!("removing {}", path.display())))
-            })?;
-        }
-        // Deepest first; a directory the person filled stays.
-        for rel in &plan.stale_dirs {
-            let _ = fs::remove_dir(app_home.join(rel));
-        }
-        if let Some(bytes) = &plan.keys_json {
-            write_atomic(&app_home.join("keys.json"), bytes)?;
-        }
-        plan.manifest.write(app_home)?;
+        apply(&plan, app_home)?;
     }
 
     let changed = plan.files.iter().filter(|(_, plan)| plan.writes()).count();
@@ -1064,6 +1083,126 @@ fn install(source: &Source, app_home: &Path, dry_run: bool, json: bool) -> Resul
         );
     }
     Ok(())
+}
+
+/// What the service's upgrade at start did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Upgrade {
+    /// No manifest: the person never installed the desktop, so nothing is touched.
+    NotInstalled,
+    /// The manifest already records this version: nothing was planned or written.
+    Current,
+    /// The layout was brought up to `version` (updating only what moved, keeping
+    /// the person's edits, putting pruned blocks back).
+    Updated {
+        /// The version now recorded.
+        version: String,
+    },
+    /// A clash the upgrade may not resolve: nothing was written. One line each.
+    Clashes(Vec<String>),
+}
+
+/// Brings the desktop installed under `app_home` up to `version`, when it was
+/// installed by a different one.
+///
+/// The same plan and writer `shprd install herdr-desktop` uses, so it updates only
+/// what moved, keeps the person's edits and restores pruned blocks. It differs from
+/// the verb in two ways: it never runs when there is no manifest, and a file the
+/// person edited that the new version also changed, or a key they rebound, writes
+/// nothing at all (the verb keeps a rebound key and installs the rest; an upgrade
+/// nobody asked for does not make that choice for them).
+fn upgrade(source: &Source, app_home: &Path, version: &str) -> Result<Upgrade, CliError> {
+    if !manifest_path(app_home).exists() {
+        return Ok(Upgrade::NotInstalled);
+    }
+    let previous = Manifest::read(app_home)?;
+    if previous.shprd_version == version {
+        return Ok(Upgrade::Current);
+    }
+    let plan = plan(source, app_home, &previous, version)?;
+    if !plan.clashes.is_empty() || !plan.kept_keys.is_empty() {
+        let mut lines: Vec<String> = plan
+            .clashes
+            .iter()
+            .map(|rel| format!("{} was edited and the new version changes it too", rel))
+            .collect();
+        lines.extend(plan.kept_keys.iter().map(|(section, key, _)| {
+            format!("keys.json {section} {key} is bound to your own command")
+        }));
+        return Ok(Upgrade::Clashes(lines));
+    }
+    apply(&plan, app_home)?;
+    Ok(Upgrade::Updated {
+        version: version.to_owned(),
+    })
+}
+
+/// The service's upgrade at start: finds the app home and the copy this binary
+/// carries, runs [`upgrade`], and leaves what it found in `state_dir` for the
+/// board (the toast) and the tick (the card).
+///
+/// Never fatal: a failure is a warning, because a service that cannot touch a
+/// layout must still serve. Skipped quietly where an agent-started process would
+/// write into the person's real app home ([`refuse_agent_on_real_home`]).
+pub fn upgrade_on_start(home: &Path, state_dir: &Path) {
+    let env: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let app_home = match std::env::var_os("HERDR_APP_HOME").filter(|v| !v.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home.join(".config").join("herdr-app"),
+    };
+    let real_home = env_home(&env).map(|home| home.join(".config").join("herdr-app"));
+    if let Err(why) = refuse_agent_on_real_home(&env, &app_home, real_home.as_deref(), false) {
+        tracing::debug!(%why, "the desktop layout upgrade is skipped");
+        return;
+    }
+    settle(
+        &Source::Embedded,
+        &app_home,
+        shprd_api::VERSION.trim(),
+        state_dir,
+    );
+}
+
+/// Runs [`upgrade`] and leaves what it found in `state_dir`.
+fn settle(source: &Source, app_home: &Path, version: &str, state_dir: &Path) {
+    let record = match upgrade(source, app_home, version) {
+        Ok(Upgrade::Updated { version }) => shprd_server::layout_update::LayoutUpdate {
+            updated_to: Some(version),
+            clashes: Vec::new(),
+        },
+        Ok(Upgrade::Clashes(clashes)) => shprd_server::layout_update::LayoutUpdate {
+            updated_to: None,
+            clashes,
+        },
+        Ok(Upgrade::NotInstalled | Upgrade::Current) => {
+            // Nothing new to say. An earlier start's toast record is left, so a
+            // restart does not take it away; clashes it recorded are over (the
+            // person ran the install, or removed the desktop), so the card goes.
+            let stale = shprd_server::layout_update::LayoutUpdate::read(state_dir)
+                .is_some_and(|record| !record.clashes.is_empty());
+            if stale
+                && let Err(err) =
+                    shprd_server::layout_update::LayoutUpdate::default().write(state_dir)
+            {
+                tracing::warn!(%err, "could not clear the desktop layout record");
+            }
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(%err, "the desktop layout could not be brought up to date");
+            return;
+        }
+    };
+    if let Err(err) = record.write(state_dir) {
+        tracing::warn!(%err, "could not record the desktop layout upgrade");
+    }
 }
 
 /// An uninstall: take back exactly what the manifest lists.
@@ -1330,7 +1469,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{Manifest, parents, parse_keys, refuse_agent_on_real_home, sha256};
+    use super::{
+        Manifest, Source, apply, parents, parse_keys, plan, refuse_agent_on_real_home, settle,
+        sha256,
+    };
+    use shprd_server::layout_update::LayoutUpdate;
     use std::path::Path;
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1426,6 +1569,130 @@ mod tests {
     fn a_keys_file_that_is_not_one_is_refused() {
         let err = parse_keys("[1, 2]", std::path::Path::new("/keys.json")).expect_err("refused");
         assert!(format!("{err:?}").contains("not an object"));
+    }
+
+    fn installed(version: &str) -> (tempfile::TempDir, tempfile::TempDir) {
+        let app = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let source = Source::Embedded;
+        let plan = plan(
+            &source,
+            app.path(),
+            &Manifest::read(app.path()).unwrap(),
+            version,
+        )
+        .unwrap();
+        apply(&plan, app.path()).unwrap();
+        (app, state)
+    }
+
+    fn layout_rel(app: &Path) -> String {
+        Manifest::read(app)
+            .unwrap()
+            .files
+            .keys()
+            .find(|rel| rel.starts_with("layouts/"))
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_older_manifest_is_upgraded_and_the_toast_is_recorded() {
+        let (app, state) = installed("1.0.0");
+        // The file as an older build shipped it: ours, unchanged since.
+        let rel = layout_rel(app.path());
+        let mut manifest = Manifest::read(app.path()).unwrap();
+        let old = b"{\"old\": true}".to_vec();
+        std::fs::write(app.path().join(&rel), &old).unwrap();
+        manifest.files.insert(rel.clone(), sha256(&old));
+        manifest.write(app.path()).unwrap();
+
+        settle(&Source::Embedded, app.path(), "2.0.0", state.path());
+
+        assert_ne!(std::fs::read(app.path().join(&rel)).unwrap(), old);
+        assert_eq!(Manifest::read(app.path()).unwrap().shprd_version, "2.0.0");
+        let record = LayoutUpdate::read(state.path()).unwrap();
+        assert_eq!(record.updated_to.as_deref(), Some("2.0.0"));
+        assert!(record.clashes.is_empty());
+    }
+
+    #[test]
+    fn the_same_version_writes_nothing() {
+        let (app, state) = installed("1.0.0");
+        let rel = layout_rel(app.path());
+        let mut manifest = Manifest::read(app.path()).unwrap();
+        let old = b"{\"old\": true}".to_vec();
+        std::fs::write(app.path().join(&rel), &old).unwrap();
+        manifest.files.insert(rel.clone(), sha256(&old));
+        manifest.write(app.path()).unwrap();
+
+        settle(&Source::Embedded, app.path(), "1.0.0", state.path());
+
+        assert_eq!(std::fs::read(app.path().join(&rel)).unwrap(), old);
+        assert_eq!(LayoutUpdate::read(state.path()), None);
+    }
+
+    #[test]
+    fn no_manifest_writes_nothing() {
+        let app = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        settle(&Source::Embedded, app.path(), "2.0.0", state.path());
+        assert_eq!(std::fs::read_dir(app.path()).unwrap().count(), 0);
+        assert_eq!(LayoutUpdate::read(state.path()), None);
+    }
+
+    #[test]
+    fn an_edited_file_gives_the_card_and_no_write() {
+        let (app, state) = installed("1.0.0");
+        let rel = layout_rel(app.path());
+        std::fs::write(app.path().join(&rel), br#"{"mine": true}"#).unwrap();
+        // The new version also changes this file: the manifest's hash is of an
+        // older build's copy, so the edit is neither ours nor the shipped file.
+        let mut manifest = Manifest::read(app.path()).unwrap();
+        manifest
+            .files
+            .insert(rel.clone(), sha256(b"what an old build wrote"));
+        manifest.write(app.path()).unwrap();
+
+        settle(&Source::Embedded, app.path(), "2.0.0", state.path());
+
+        assert_eq!(
+            std::fs::read(app.path().join(&rel)).unwrap(),
+            br#"{"mine": true}"#
+        );
+        assert_eq!(Manifest::read(app.path()).unwrap().shprd_version, "1.0.0");
+        let record = LayoutUpdate::read(state.path()).unwrap();
+        assert_eq!(record.updated_to, None);
+        assert!(record.clashes.iter().any(|line| line.contains(&rel)));
+        assert!(
+            record
+                .card_body()
+                .unwrap()
+                .contains("shprd install herdr-desktop")
+        );
+    }
+
+    #[test]
+    fn a_rebound_key_gives_the_card_and_no_write() {
+        let (app, state) = installed("1.0.0");
+        let keys_path = app.path().join("keys.json");
+        let mut keys: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&keys_path).unwrap()).unwrap();
+        let (section, key) = {
+            let manifest = Manifest::read(app.path()).unwrap();
+            let (section, entries) = manifest.keys.iter().next().expect("a key shipped");
+            (section.clone(), entries.keys().next().unwrap().clone())
+        };
+        keys[&section][&key] = serde_json::json!("my.own.command");
+        std::fs::write(&keys_path, serde_json::to_vec_pretty(&keys).unwrap()).unwrap();
+        let before = std::fs::read(&keys_path).unwrap();
+
+        settle(&Source::Embedded, app.path(), "2.0.0", state.path());
+
+        assert_eq!(std::fs::read(&keys_path).unwrap(), before);
+        assert_eq!(Manifest::read(app.path()).unwrap().shprd_version, "1.0.0");
+        let record = LayoutUpdate::read(state.path()).unwrap();
+        assert!(record.clashes.iter().any(|line| line.contains(&key)));
     }
 
     #[test]

@@ -905,6 +905,11 @@ pub struct SnapshotDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_tick: Option<LastTickDto>,
+    /// The shprd version the installed desktop layout was just brought up to, when
+    /// this service's start did it. The desktop tells the person once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub layout_updated: Option<String>,
     /// What the person can do about a board that cannot advance on its own —
     /// no run started, for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

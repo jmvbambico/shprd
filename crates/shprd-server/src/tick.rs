@@ -61,6 +61,7 @@ use shprd_watch::records::ErrorKind as CutKind;
 use crate::clean;
 use crate::error::ServerError;
 use crate::hub::Hub;
+use crate::layout_update::{self, LayoutUpdate};
 use crate::ledger;
 use crate::news::{self, NewsDesk, NewsSent};
 use crate::pass;
@@ -1027,6 +1028,7 @@ impl Worker {
             self.clear_host_cards(&state);
         }
         self.clear_disk_cards(&state);
+        self.layout_cards(&state);
         let planned: BTreeSet<String> = steps.iter().map(|step| step.task().to_string()).collect();
         // A step that keeps failing the same way waits out a growing back-off
         // rather than run, and touch the forge, every pass. It is reported
@@ -1906,6 +1908,54 @@ impl Worker {
         })?;
         self.notify(Some(seq));
         Ok(())
+    }
+
+    /// Keeps the run-wide card for a desktop layout upgrade that met a clash.
+    ///
+    /// The service's start wrote what it found ([`LayoutUpdate`]); a clash it may
+    /// not resolve is put in front of the person once, naming each clash and the
+    /// command that applies the update. A card with the same words is never raised
+    /// twice, dismissed or not, and a card whose clashes are gone (or changed) is
+    /// closed.
+    fn layout_cards(&self, state: &RunState) {
+        let record = LayoutUpdate::read(&self.state_dir);
+        let wanted = record.as_ref().and_then(LayoutUpdate::card_body);
+        let ours = |escalation: &&shprd_core::state::Escalation| {
+            escalation.task.is_none()
+                && !escalation.by_agent
+                && escalation.body.starts_with(layout_update::CARD_PREFIX)
+        };
+        for escalation in state.escalations.iter().filter(ours) {
+            if wanted.as_deref() != Some(escalation.body.as_str())
+                && !state.dismissed_needs.contains(&escalation.seq)
+                && let Err(err) = self.commit(EventKind::NeedDismissed {
+                    need: escalation.seq,
+                })
+            {
+                tracing::warn!(%err, "could not close the layout card");
+            }
+        }
+        let Some(body) = wanted else {
+            return;
+        };
+        if state
+            .escalations
+            .iter()
+            .filter(ours)
+            .any(|e| e.body == body)
+        {
+            return;
+        }
+        match self.commit(EventKind::Escalated {
+            task: None,
+            body,
+            default_action: String::from(
+                "shprd keeps the layout as it is and checks again at the next start",
+            ),
+        }) {
+            Ok(seq) => self.notify(Some(seq)),
+            Err(err) => tracing::warn!(%err, "the layout card could not be recorded"),
+        }
     }
 
     /// Closes the host card once the host has answered.
