@@ -653,7 +653,14 @@ change a DTO, so they regenerate `web/src/gen`.
 - `shprd install herdr-desktop`;
 - install docs for the Herdr desktop;
 - a clean-machine run on the desktop;
-- the `THIRD_PARTY_NOTICES.md` audit.
+- the `THIRD_PARTY_NOTICES.md` audit;
+- the version comes from the tag: `shprd --version`, the health endpoint and
+  the status row all show it;
+- `brew upgrade shprd` is the update path for the binary;
+- after an upgrade the desktop layout is brought up to the running version,
+  keeping the person's edits;
+- an Updates page in Settings: the running version, a newer release if any,
+  What's new, Check now, and Auto-update (off by default).
 
 After it, in this order: the herdr TUI release (v0.2, with Linux binaries), the
 cross-machine spikes below, Rex, and tuios last. The other hosts are not part of
