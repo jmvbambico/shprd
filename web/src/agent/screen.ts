@@ -87,6 +87,7 @@ export const xtermScreen: ScreenFactory = (host, onData) => {
   term.onData(onData);
   let size = { cols: 0, rows: 0 };
   let drawing = false;
+  let last = "";
   let listener: ((atBottom: boolean) => void) | null = null;
   const atBottom = () => term.buffer.active.viewportY >= term.buffer.active.baseY;
   term.onScroll(() => {
@@ -103,8 +104,19 @@ export const xtermScreen: ScreenFactory = (host, onData) => {
     }
     return Math.floor((box.clientHeight - 12) / (screen.clientHeight / size.rows));
   };
-  return {
+  // A box that changes size (a rotated phone, a resized window) refits the rows.
+  const watcher = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => size.rows > 0 && api.show(last));
+  if (host.parentElement) {
+    watcher?.observe(host.parentElement);
+  }
+  const api: Screen = {
     show(text) {
+      last = text;
+      if (size.rows === 0) {
+        // The first frame: draw the grid once so a row can be measured, then fit it.
+        size = sizeOf(text);
+        term.resize(size.cols, size.rows);
+      }
       const next = sizeOf(text, fit());
       if (next.cols !== size.cols || next.rows !== size.rows) {
         term.resize(next.cols, next.rows);
@@ -137,7 +149,9 @@ export const xtermScreen: ScreenFactory = (host, onData) => {
       term.focus();
     },
     dispose() {
+      watcher?.disconnect();
       term.dispose();
     },
   };
+  return api;
 };
