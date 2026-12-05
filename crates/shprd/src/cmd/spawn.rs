@@ -6172,7 +6172,9 @@ project_dirs = []
         ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
             .unwrap_or_else(|err| panic!("{err}"));
         assert!(
-            !mux.calls().iter().any(|call| matches!(call, Call::CloseTab(_))),
+            !mux.calls()
+                .iter()
+                .any(|call| matches!(call, Call::CloseTab(_))),
             "a restart closes no tab"
         );
     }
