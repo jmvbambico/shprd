@@ -1,13 +1,11 @@
-//! Per-agent quota probes, ported from `og`.
-//!
-//! Ported from og installer/og_quota.py.
+//! Per-agent quota probes.
 //!
 //! Each probe reads one agent's credential store or one vendor's usage
 //! endpoint and produces a [`QuotaReport`]. A probe never panics and never
 //! carries a token into a detail string: a failure is a report with
 //! [`QuotaState::Unknown`] and a one-line, non-secret reason.
 //!
-//! Privacy contract (carried over from og): read-only, tokens are never
+//! Privacy contract: read-only, tokens are never
 //! printed, logged or persisted, and OAuth tokens are never refreshed (a
 //! refresh rotates the user's real session).
 
@@ -21,7 +19,7 @@ pub mod cache;
 pub mod claude;
 pub mod codex;
 pub mod kilo;
-/// Worst-case wall clock for one network probe (og `TIMEOUT_S`).
+/// Worst-case wall clock for one network probe.
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Capacity state of one agent.
@@ -226,7 +224,7 @@ pub(crate) fn pct_exact(value: &Value) -> Option<f64> {
 /// Normalize a utilization to 0-100.
 ///
 /// Vendors disagree: `utilization` is a 0-1 fraction, `used_percentage` is
-/// already 0-100. Anything above 1.0 is treated as a percentage (og `_pct`).
+/// already 0-100. Anything above 1.0 is treated as a percentage.
 pub(crate) fn pct(value: &Value) -> Option<f64> {
     let v = match value {
         Value::Number(n) => n.as_f64()?,
@@ -239,7 +237,7 @@ pub(crate) fn pct(value: &Value) -> Option<f64> {
     Some(if v > 1.0 { v } else { v * 100.0 })
 }
 
-/// First present, non-null field among `names` (og `_first`).
+/// First present, non-null field among `names`.
 pub(crate) fn first<'a>(obj: &'a Value, names: &[&str]) -> Option<&'a Value> {
     names
         .iter()

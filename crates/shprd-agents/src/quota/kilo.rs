@@ -1,11 +1,9 @@
 //! Kilo credit probe, driven by the local `kilo profile --json` command.
 //!
-//! Ported from og installer/og_quota.py.
-//!
 //! `balance` is Kilo's *paid* credit pool. A worker pinned to the free router
 //! (`kilo/kilo-auto/free`) never draws on it, so the balance stays zero and a
 //! measured `dry` would blacklist a healthy worker. A free pin therefore
-//! reports `ok` at tier `assumed`, with no number (og's rule).
+//! reports `ok` at tier `assumed`, with no number.
 
 use std::path::Path;
 use std::time::Duration;
@@ -18,7 +16,7 @@ use crate::quota::{ProbeContext, QuotaError, QuotaReport, QuotaState, Tier, firs
 /// `source` field of a report produced here.
 pub const SOURCE: &str = "kilo-profile";
 
-/// How long `kilo profile --json` may run (og's 8 s).
+/// How long `kilo profile --json` may run.
 ///
 /// A `kilo` that hangs must not freeze `shprd doctor`.
 pub const PROFILE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -87,7 +85,7 @@ pub fn balance(body: &str, free_pin: bool, now_ms: u64) -> Result<QuotaReport, Q
 /// True when a pinned Kilo model routes inside the free tier.
 ///
 /// Derived from the id's shape, never from a list of tier names, so a future
-/// `kilo/<router>/free` maps without a code change (og's `_kilo_free_pin`).
+/// `kilo/<router>/free` maps without a code change.
 /// A concrete free model is `kilo/<vendor>/<model>:free`, whose `:free` suffix
 /// counts too.
 #[must_use]

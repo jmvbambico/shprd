@@ -25,7 +25,7 @@ harness table, so supporting a new CLI version is a table change.
 | CLI | Before dispatch | After failure |
 |---|---|---|
 | codex | yes: `event_msg/token_count.rate_limits.primary{used_percent, window_minutes, resets_at}` | yes |
-| claude | yes: the OAuth usage windows `five_hour` and `seven_day` with `resets_at` (og's `og stats` reads these) | yes, with reset time |
+| claude | yes: the OAuth usage windows `five_hour` and `seven_day` with `resets_at` | yes, with reset time |
 | opencode | no (`opencode stats` is local token/cost accounting) | final error only |
 | kilo | no | final error only |
 | pi | no | error message only |
@@ -37,8 +37,8 @@ the work. See [Availability](availability.md).
 
 | CLI | Source |
 |---|---|
-| claude | `GET https://api.anthropic.com/api/oauth/usage`, bearer token from Claude Code's own Keychain credential; `five_hour` / `seven_day` with `utilization` or `used_percentage` and `resets_at`. Ported from og (`installer/og_quota.py:168-211`). |
-| codex | `GET https://chatgpt.com/backend-api/wham/usage`, token and account id from `~/.codex/auth.json`; `rate_limit.primary_window` / `secondary_window`, `reset_at`, `credits`. Ported from og (`og_quota.py:252-318`). |
+| claude | `GET https://api.anthropic.com/api/oauth/usage`, bearer token from Claude Code's own Keychain credential; `five_hour` / `seven_day` with `utilization` or `used_percentage` and `resets_at`. |
+| codex | `GET https://chatgpt.com/backend-api/wham/usage`, token and account id from `~/.codex/auth.json`; `rate_limit.primary_window` / `secondary_window`, `reset_at`, `credits`. |
 | kilo | `kilo profile --json` balance; on the free router the balance doesn't bind. |
 | opencode, kilo | `opencode serve` / `kilo serve`: `GET /session/status` and the `/event` SSE stream carry `SessionStatus {type: "retry", attempt, message, next}` while a turn is being retried. Also `session.next.retried` and `session.error` with `statusCode` and `isRetryable`. |
 | pi | `--mode json` / `--mode rpc` emit `auto_retry_start {attempt, maxAttempts, delayMs, errorMessage}` and `auto_retry_end`. No quota. |
