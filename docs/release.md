@@ -22,6 +22,7 @@ Do not announce a release on the workflow's green tick alone.
 1. Download the tarball for your Mac from the release page (and `SHA256SUMS`), then run `shasum -a 256 -c SHA256SUMS`.
 2. Run the scripted check on the downloaded tarball: `scripts/clean-machine-check.sh ~/Downloads/shprd-<version>-<target>.tar.gz`. It unpacks into a temp folder, runs with a private `HOME`, XDG folders and `HERDR_APP_HOME` (it refuses to start if any equals the real one) with every `HERDR_*` and `HC_*` variable stripped, and prints one line per step: `shprd --version`, `shprd doctor`, `shprd install herdr-desktop` into the private app home (files present, keys merged), then `shprd serve` on a temp repo answering `/api/health` with the same version and serving the web app at `/`. It stops what it started and removes its temp folders. Exit 0 means every step passed.
 3. Then the maintainer's own check: on a fresh macOS user account with Herdr installed, unpack the same tarball, run `shprd install herdr-desktop` and open the shprd layout in Herdr. The script cannot stand in for this: it never runs a real Herdr window.
+4. After the formula pull request is merged, check the Homebrew way on a Mac: `brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd`, `brew trust jmvbambico/shprd`, then `brew install shprd` (or `brew fetch shprd` to only verify the archives) and `shprd --version` shows the new version.
 
 ## Homebrew formula
 
@@ -29,8 +30,11 @@ The formula lives in this repo as `Formula/shprd.rb` (Homebrew's tap layout), so
 
 ```
 brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd
+brew trust jmvbambico/shprd
 brew install shprd
 ```
+
+The `brew trust` line is required: current Homebrew refuses to load a formula from a third-party tap until it is trusted (`Refusing to load formula ... from untrusted tap`).
 
 After the binaries are attached, the `formula` job renders `Formula/shprd.rb` from `scripts/homebrew/shprd.rb.in` with `scripts/homebrew/render.sh <tag>` (version, URLs and sha256s come from the release's `SHA256SUMS`) and opens a pull request to `main` from branch `formula/<version>`, titled `shprd <version> formula`, using only `GITHUB_TOKEN`. Merge that pull request to publish the new formula. Pre-release tags (with a `-`) skip the job.
 

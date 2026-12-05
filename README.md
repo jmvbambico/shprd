@@ -69,8 +69,12 @@ URL:
 
 ```
 brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd
+brew trust jmvbambico/shprd
 brew install shprd
 ```
+
+Current Homebrew asks before it loads formulae from taps it does not ship, so
+`brew trust` is needed once; without it `brew install` refuses with "untrusted tap".
 
 From source (the second way). You need [rustup](https://rustup.rs) and
 Node 24 (what CI builds the web app with; Vite 7 needs at least 20.19):
