@@ -41,6 +41,7 @@ ratatui.workspace = true
 shprd-tui = { path = "../shprd-tui" }
 sha2.workspace = true
 tempfile.workspace = true
+serde_yaml.workspace = true
 
 [lints]
 workspace = true
