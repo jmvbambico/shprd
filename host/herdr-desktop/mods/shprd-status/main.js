@@ -39,6 +39,8 @@ const BRANCH_MS = 5000;
  * on the toast and in `shprd status`.
  */
 const FAILURE_W = 200;
+/** How often the bar asks whether a tunnel is on (ms). */
+const TUNNEL_EVERY_MS = 15_000;
 
 export default class Status extends View {
   init(_props, cx) {
@@ -93,6 +95,25 @@ export default class Status extends View {
     this.branch = folder ? await gitBranch(folder).catch(() => null) : null;
   }
 
+  /**
+   * Whether a tunnel is on, read at most every 15 s. Only that one fact is kept:
+   * the link and its QR in the answer are never stored here. A failed read keeps
+   * the last answer. Answers whether the fact changed.
+   */
+  async readTunnel() {
+    const now = Date.now();
+    if (now - (this.tunnelAt ?? 0) < TUNNEL_EVERY_MS) return false;
+    this.tunnelAt = now;
+    const was = this.tunnelOn === true;
+    try {
+      const status = await this.client.call("GET", "/api/tunnels", { strict: true });
+      this.tunnelOn = status?.on === true;
+    } catch {
+      // Not known now: the last answer stands.
+    }
+    return (this.tunnelOn === true) !== was;
+  }
+
   /** One read of the service and one repaint; [`refresh`] is what callers use. */
   async readOnce(cx) {
     await this.readBranch();
@@ -113,9 +134,10 @@ export default class Status extends View {
       this.service = this.client.record;
       const quiet = this.failure === null && !this.holding;
       const changed = await readBoard(this);
+      const tunnelMoved = await this.readTunnel();
       this.failure = null;
       // A 304 is the board this pane already draws: no repaint (D19).
-      if (!changed && quiet) return;
+      if (!changed && quiet && !tunnelMoved) return;
     } catch (err) {
       // A slow read keeps the client and the board; a restart is noticed by `attach` (D2, D23).
       if (!onReadError(this, err)) this.service = null;
@@ -210,6 +232,23 @@ export default class Status extends View {
       .child(div().text_color(hue).child(word));
   }
 
+  /** A globe and "Tunnel on" while a tunnel is up; a click opens Settings › Remote. Never the link. */
+  tunnelChip(t, colors) {
+    return h_flex()
+      .id("status-tunnel")
+      .flex_none()
+      .gap(6)
+      .items_center()
+      .px(6)
+      .h(20)
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .hover((style) => style.bg(t.hover))
+      .on_click(() => openSettings({ page: "remote" }))
+      .child(icon("globe", 14, colors.green))
+      .child(div().text_color(colors.green).child("Tunnel on"));
+  }
+
   render() {
     syncRepo(this);
     const t = theme();
@@ -234,6 +273,7 @@ export default class Status extends View {
       .text_color(t.muted)
       .child(this.label(t, "monitor", "This computer"))
       .child(this.chip(t, colors, live))
+      .when(live && this.tunnelOn === true, (el) => el.child(this.tunnelChip(t, colors)))
       // Left to right: the machine, the service, the run, the branch (the
       // maintainer's layout, 2026-11-29), so what a person reads sits together.
       .when(live && Boolean(this.state), (el) =>
