@@ -3934,3 +3934,84 @@ textarea.input {
   flex-wrap: wrap;
   padding: 6px 0;
 }
+
+/* remote: tunnel heading pill, link card */
+
+.thead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tgrow {
+  flex: 1;
+}
+
+.tpill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 10px 1px 8px;
+  border: 1px solid var(--h-border);
+  border-radius: 999px;
+  color: var(--h-dim);
+  font-size: var(--text-label);
+}
+
+.tpill .dot {
+  margin-right: 6px;
+}
+
+.dot.tone-red {
+  background: var(--h-red);
+}
+
+.dot.tone-yellow {
+  background: #e5b33d;
+}
+
+.tconfirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+}
+
+.linkcard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-card);
+}
+
+.linkcard[data-stale="true"] {
+  opacity: 0.6;
+}
+
+.linkrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.linklabel {
+  color: var(--h-dim);
+  font-size: var(--text-label);
+}
+
+.qrbox {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.qrbox .qr {
+  width: 200px;
+  height: 200px;
+}
