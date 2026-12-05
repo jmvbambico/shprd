@@ -52,6 +52,12 @@ function element(src = null) {
           return proxy;
         };
       }
+      if (recording && name === "tooltip") {
+        return (text) => {
+          node.tip = text;
+          return proxy;
+        };
+      }
       if (recording && name === "on_key_down") {
         return (fn) => {
           node.keydown = fn;

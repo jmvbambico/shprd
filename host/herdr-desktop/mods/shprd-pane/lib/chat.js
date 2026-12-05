@@ -512,6 +512,48 @@ export function markdownOf(message, text = message?.text) {
   return mine(message) ? typed(text) : literal(text);
 }
 
+/** How long a copy icon shows its check (ms). */
+export const COPIED_MS = 2_000;
+
+/**
+ * A message's text as the parts a bubble draws: `{ kind: "prose", text }` for
+ * words (drawn as markdown), and `{ kind: "code", text, copy }` for a fenced code
+ * block or a line that is nothing but one inline command. `text` is the markdown
+ * to draw; `copy` is exactly what the copy icon puts on the clipboard: the block's
+ * own lines, no fence markers and no newline added. An unclosed fence (a reply
+ * still arriving) runs to the end.
+ */
+export function segments(text) {
+  const out = [];
+  const prose = [];
+  const flush = () => {
+    if (prose.length > 0) out.push({ kind: "prose", text: prose.join("\n") });
+    prose.length = 0;
+  };
+  const lines = String(text ?? "").split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const open = /^ {0,3}(`{3,})[^`]*$/.exec(lines[i]);
+    if (open) {
+      const close = new RegExp(`^ {0,3}\`{${open[1].length},}\\s*$`);
+      let end = i + 1;
+      while (end < lines.length && !close.test(lines[end])) end += 1;
+      flush();
+      out.push({ kind: "code", text: lines.slice(i, Math.min(end + 1, lines.length)).join("\n"), copy: lines.slice(i + 1, end).join("\n") });
+      i = end;
+      continue;
+    }
+    const inline = /^\s*`([^`\n]+)`\s*$/.exec(lines[i]);
+    if (inline) {
+      flush();
+      out.push({ kind: "code", text: lines[i].trim(), copy: inline[1] });
+      continue;
+    }
+    prose.push(lines[i]);
+  }
+  flush();
+  return out;
+}
+
 /** Whether a link a bubble holds may be opened: web pages only. */
 export function safeLink(url) {
   return /^https?:\/\/[^\s]+$/i.test(String(url ?? "").trim());

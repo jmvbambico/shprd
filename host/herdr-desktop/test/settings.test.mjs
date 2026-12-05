@@ -1947,3 +1947,30 @@ test("the Updates page says when the service has no such route, and draws its th
     assert.ok(words.includes(expected), `${expected} is drawn: ${words.join(" | ")}`);
   }
 });
+
+test("SHP-265: Reveal, Copy and Show QR are icon buttons with their old word as tooltip, and keep their actions", async () => {
+  const { view, copies } = await remoteWindow();
+  const t = herdr.theme();
+  const card = () => {
+    record(true);
+    const el = view.linkCard(t, {}, tunnelView(UP));
+    record(false);
+    return walk(el);
+  };
+  const by = (id) => card().find((node) => node.idv === id);
+  assert.equal(by("tunnel-reveal").tip, "Reveal");
+  assert.equal(by("tunnel-copy").tip, "Copy");
+  assert.equal(by("tunnel-qr").tip, "Show QR");
+  by("tunnel-reveal").click({}, view.cx);
+  assert.equal(view.revealed, true);
+  assert.equal(view.qrOpen, false, "Reveal does not open the QR");
+  assert.equal(by("tunnel-reveal").tip, "Hide");
+  view.revealed = false;
+  by("tunnel-copy").click({}, view.cx);
+  assert.deepEqual(copies, [UP.link], "Copy works while masked");
+  assert.equal(by("tunnel-copy").tip, "Copied");
+  by("tunnel-qr").click({}, view.cx);
+  assert.equal(view.qrOpen, true);
+  assert.equal(by("tunnel-qr").tip, "Hide QR");
+  assert.ok(!card().some((n) => n.idv === "tunnel-stop"), "Stop stays a text button outside the card");
+});

@@ -32,6 +32,8 @@ import {
   literal,
   markdownOf,
   messageKey,
+  segments,
+  COPIED_MS,
   paneChat,
   taskOfTab,
   taskTerminal,
@@ -1273,4 +1275,49 @@ test("D9: a lone props-less chat pane's own tab is used, not the shown one", () 
   assert.equal(view.ownTab()?.id, "tabA", "two such panes: the shown tab stands in");
   herdr.setPanes([]);
   herdr.setSpaces([]);
+});
+
+// -- SHP-265: a code block's copy icon -------------------------------------------
+
+test("SHP-265: segments split fenced code and lone commands from prose, and copy the exact text", () => {
+  const text = "Run this:\n```sh\nshprd run start\nshprd tick\n```\nthen\n`shprd status`\nand `inline` stays prose.";
+  const parts = segments(text);
+  assert.deepEqual(
+    parts.map((part) => part.kind),
+    ["prose", "code", "prose", "code", "prose"],
+  );
+  assert.equal(parts[1].copy, "shprd run start\nshprd tick", "no fence markers and no newline added");
+  assert.equal(parts[1].text, "```sh\nshprd run start\nshprd tick\n```");
+  assert.equal(parts[3].copy, "shprd status");
+  assert.equal(parts[4].text, "and `inline` stays prose.");
+  // A reply still arriving: an unclosed fence runs to the end.
+  assert.equal(segments("```\nls -la").at(0).copy, "ls -la");
+  // Words alone are one prose part, untouched.
+  assert.deepEqual(segments("just words\n\nmore"), [{ kind: "prose", text: "just words\n\nmore" }]);
+  assert.equal(COPIED_MS, 2000);
+});
+
+test("SHP-265: the copy icon writes the block's text, turns into a check for 2 s and has a Copy tooltip", () => {
+  const { view } = panel();
+  const copies = [];
+  const timers = [];
+  view.cx.write_to_clipboard = (text) => copies.push(text);
+  view.cx.timer = { after: (ms, fn) => (timers.push({ ms, fn }), { cancel() {} }) };
+  const message = { role: "assistant", text: "x", at_ms: 1, tools: [] };
+  const draw = () => {
+    record(true);
+    const body = view.body(herdr.theme(), "k", message, "Run:\n```sh\nls -la\n```");
+    record(false);
+    return walk(body);
+  };
+  const icon = () => draw().find((node) => node.idv === "chat-copy-k-1");
+  assert.equal(icon().tip, "Copy");
+  assert.ok(icon().kids.length === 1);
+  const before = JSON.stringify(icon().kids[0].__node?.src ?? icon().kids[0]);
+  icon().click({}, view.cx);
+  assert.deepEqual(copies, ["ls -la"]);
+  assert.equal(timers.at(-1).ms, COPIED_MS);
+  assert.notEqual(JSON.stringify(icon().kids[0].__node?.src ?? icon().kids[0]), before, "the icon is the check now");
+  timers.at(-1).fn();
+  assert.equal(JSON.stringify(icon().kids[0].__node?.src ?? icon().kids[0]), before);
 });
