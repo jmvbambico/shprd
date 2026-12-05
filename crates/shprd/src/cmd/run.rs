@@ -508,6 +508,8 @@ pub fn finish(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>, end: EndRun) -> Re
         if !ctx.json {
             println!("archived run {id} to {}", dest.display());
         }
+        // The run is over: what of it landed goes, local and on origin.
+        crate::cmd::janitor::sweep_closed_run(ctx, home, &state);
     }
     Ok(())
 }

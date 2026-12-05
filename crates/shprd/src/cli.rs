@@ -570,6 +570,14 @@ pub struct JanitorArgs {
     /// Defaults to `[janitor] archive_days` from the config, or 14.
     #[arg(long = "archive-days", value_name = "DAYS")]
     pub archive_days: Option<u32>,
+    /// Sweep the runs that are already closed instead of the open one.
+    ///
+    /// Prints, per worktree and branch (local and on origin), whether it goes
+    /// and why, or why it stays. A branch goes only when all of its commits are
+    /// already in the integration or base branch it landed on; a worktree with
+    /// uncommitted changes stays. Without `--apply` nothing is changed.
+    #[arg(long = "closed-runs")]
+    pub closed_runs: bool,
 }
 
 /// Arguments for `restore`.

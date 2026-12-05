@@ -646,10 +646,20 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                 if !layout.owns_branch(branch) || is_protected_branch(branch) {
                     Err(format!("branch {branch} may not be deleted from origin"))
                 } else {
-                    Git::new(repo)
-                        .run(&["push", "origin", "--delete", branch])
-                        .map(|_| action.events())
-                        .map_err(|err| err.to_string())
+                    match Git::new(repo).run(&["push", "origin", "--delete", branch]) {
+                        Ok(_) => Ok(action.events()),
+                        // The forge deletes a merged head by itself, and
+                        // deleting what is gone is the goal reached.
+                        Err(err) if err.to_string().contains("remote ref does not exist") => {
+                            let _ = Git::new(repo).run(&[
+                                "update-ref",
+                                "-d",
+                                &format!("refs/remotes/origin/{branch}"),
+                            ]);
+                            Ok(action.events())
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
                 }
             }
             Action::RemovePastWorktree { path } => {
@@ -914,7 +924,7 @@ fn recorded_task(task: &TaskId) -> Option<TaskId> {
 /// A branch the layout names differently — the extra `-retry` branch an older
 /// shprd made — is not the task's own branch, so it keeps the ref derived from
 /// its own name, which no attempt ref can collide with.
-fn task_archive_ref(
+pub(crate) fn task_archive_ref(
     layout: &Layout,
     run: &str,
     record: Option<&Task>,
