@@ -4365,7 +4365,7 @@ project_dirs = []
         );
         assert_eq!(
             prompts(&mux),
-            vec![deliver::KICKOFF.to_string()],
+            vec![format!("[from shprd] {}", deliver::KICKOFF)],
             "the reviewer gets the same first turn a worker gets"
         );
         assert!(

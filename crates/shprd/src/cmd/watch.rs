@@ -1561,7 +1561,8 @@ fn ask_rewrite(
         "Your findings.json could not be read ({}). Rewrite it as one valid JSON array of findings, with nothing before or after the array, then stop.",
         err.replace('\n', " ")
     );
-    mux.write(&pane, &text, true).is_ok()
+    mux.write(&pane, &shprd_watch::records::from_shprd(&text), true)
+        .is_ok()
 }
 
 /// The attempt of `task` a review is still owed for, if there is one.

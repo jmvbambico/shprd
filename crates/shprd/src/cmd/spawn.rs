@@ -3199,7 +3199,13 @@ pub(crate) fn resend_brief(
     let text = std::fs::read_to_string(&brief).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("reading {}", brief.display())))
     })?;
-    prompt_in(mux, home, ctx, task, &text)?;
+    prompt_in(
+        mux,
+        home,
+        ctx,
+        task,
+        &shprd_watch::records::from_shprd(&text),
+    )?;
     Ok(format!("brief delivered to {task}"))
 }
 
@@ -8284,7 +8290,10 @@ project_dirs = []
             argv.iter().any(|arg| arg.ends_with(".md")),
             "the brief travels as a file path: {argv:?}"
         );
-        assert_eq!(prompts(&calls), [crate::cmd::deliver::KICKOFF.to_string()]);
+        assert_eq!(
+            prompts(&calls),
+            [format!("[from shprd] {}", crate::cmd::deliver::KICKOFF)]
+        );
         assert!(
             !crate::cmd::deliver::KICKOFF.contains('\n'),
             "the kickoff is one line"

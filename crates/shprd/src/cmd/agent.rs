@@ -303,7 +303,7 @@ pub(crate) fn deliver_worker_notes(ctx: &Ctx) {
         let Ok(pane) = spawn::task_pane(&*mux, home, &reader, &note.task) else {
             return NoteSend::NoWorker;
         };
-        match mux.write(&pane, &note.text, true) {
+        match mux.write(&pane, &shprd_watch::records::from_shprd(&note.text), true) {
             Ok(()) => NoteSend::Sent,
             Err(_) => NoteSend::Failed,
         }
