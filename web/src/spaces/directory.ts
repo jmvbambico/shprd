@@ -68,6 +68,16 @@ export function spaceRows(repos: readonly RepoDto[], live: LiveAgentsDto | null)
   });
 }
 
+/**
+ * How many of a space's tasks are ready for the person to accept. The service's
+ * `needs_you` count leaves a plain Ready task out (it is a chip of its own), but
+ * Review on a phone is exactly that action, so the phone counts it as needs-you.
+ */
+export function readyForYou(live: LiveAgentsDto | null, repo: string): number {
+  const tasks = liveOf(live, repo)?.view?.tasks ?? [];
+  return tasks.filter((task) => task.derived.status === "ready" && task.derived.for_you).length;
+}
+
 /** One agent in the list. */
 export interface AgentRow {
   key: string;

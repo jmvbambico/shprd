@@ -16,7 +16,7 @@ import { SettingsDialog } from "../settings/SettingsDialog";
 import { AcceptDialog } from "../tasks/AcceptDialog";
 import { canReview } from "../tasks/accept";
 import { attempt, counts, needsYou, ref, taskById } from "../tasks/board";
-import { agentRows, repoFromAddress, spaceRows, type AgentRow } from "../spaces/directory";
+import { agentRows, readyForYou, repoFromAddress, spaceRows, type AgentRow } from "../spaces/directory";
 import { useDirectory, useTunnelOn, type Directory } from "../spaces/useDirectory";
 import { Rail, Sidebar } from "./Sidebar";
 import { AgentsTab, MoreTab, NeedsStrip, PhoneNav, SpacePicker, SpaceTitle, type PhoneTab } from "./Phone";
@@ -314,15 +314,21 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
   };
   // The phone's needs: the open space's own count, the other spaces' from the
   // live read; the Tasks badge is the total.
-  const otherNeeds = spaces.reduce((sum, row) => (row.repo === open ? sum : sum + (row.needs ?? 0)), 0);
-  const needsTotal = (openNeeds ?? openRow?.needs ?? 0) + otherNeeds;
+  const otherNeeds = spaces.reduce(
+    (sum, row) => (row.repo === open ? sum : sum + (row.needs ?? 0) + readyForYou(directory.live, row.repo)),
+    0,
+  );
+  // This space: what needs the person, plus what is ready for them to accept.
+  const readyMine = needsYou(board.state).items.filter(
+    (item) => item.kind === "ready" && item.task !== undefined && taskById(board.state, item.task)?.derived.for_you === true,
+  );
+  const stripCount = (openNeeds ?? 0) + readyMine.length;
+  const needsTotal = (board.state === null ? (openRow?.needs ?? 0) : stripCount) + otherNeeds;
   const workingTotal = others.rows.filter((row) => row.state === "working").length;
-  const openItems = needsYou(board.state).items;
   const reviewTask =
-    openItems
-      .filter((item) => item.kind !== "ready")
-      .map((item) => ("task" in item ? item.task : undefined))
-      .find((id): id is string => id !== undefined && canReview(taskById(board.state, id))) ?? null;
+    [...needsYou(board.state).items.filter((item) => item.kind !== "ready"), ...readyMine]
+      .map((item) => item.task)
+      .find((id): id is string => id !== undefined && id !== null && canReview(taskById(board.state, id))) ?? null;
 
   const dialogs = (
     <>
@@ -412,7 +418,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
           {tab === "tasks" ? (
             <div className="phone-body">
               <NeedsStrip
-                count={openNeeds ?? 0}
+                count={stripCount}
                 reviewTask={reviewTask}
                 others={otherNeeds}
                 onReview={review}
@@ -490,7 +496,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
           <SpacePicker
             spaces={spaces}
             open={open}
-            openNeeds={openNeeds}
+            needsOf={(row) => (row.repo === open && board.state !== null ? stripCount : (row.needs ?? 0) + readyForYou(directory.live, row.repo))}
             onPick={(next) => {
               setPicking(false);
               if (next !== open) {

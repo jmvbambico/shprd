@@ -73,13 +73,14 @@ export function SpaceTitle({ name, branch, onOpen }: { name: string; branch: str
 export function SpacePicker({
   spaces,
   open,
-  openNeeds,
+  needsOf,
   onPick,
   onClose,
 }: {
   spaces: SpaceRow[];
   open: string | null;
-  openNeeds: number | null;
+  /** What waits on the person in a space. */
+  needsOf: (row: SpaceRow) => number | null;
   onPick: (repo: string) => void;
   onClose: () => void;
 }) {
@@ -97,7 +98,7 @@ export function SpacePicker({
         <h2>Spaces</h2>
         {spaces.map((row) => {
           const isOpen = row.repo === open;
-          const needs = isOpen && openNeeds !== null ? openNeeds : row.needs;
+          const needs = needsOf(row);
           return (
             <button
               key={row.repo}

@@ -178,6 +178,25 @@ describe("the phone: tabs", () => {
 });
 
 describe("the phone: needs-you strip and Review", () => {
+  it("counts a task ready for the person's Accept as needs-you", async () => {
+    const ready = { ...board, tasks: [task("SHP-2", "Reviewed thing", "passed", "ready")] };
+    const { api } = scripted(
+      reads({
+        "GET /api/repos": json(200, repos),
+        "GET /api/live-agents": json(200, live),
+        "GET /api/state": json(200, ready),
+        "GET /api/asks": json(200, { asks: [] }),
+        "GET /api/chat": chat,
+        "GET /api/tunnels": json(200, {}),
+      }),
+    );
+    render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
+    const strip = await screen.findByTestId("needs-strip");
+    await within(strip).findByRole("button", { name: "Review" });
+    expect(strip.textContent).toContain("1 needs you");
+    expect(strip.textContent).toContain("Review SHP-2");
+  });
+
   it("pins the strip, opens the picker from 'other spaces' and Review as a full-screen page naming the space", async () => {
     mount();
     const strip = await screen.findByTestId("needs-strip");
