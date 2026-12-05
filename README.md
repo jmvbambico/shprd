@@ -64,10 +64,12 @@ below with where they stand.
 
 ### 1. Get `shprd`
 
-With Homebrew (the first way):
+With Homebrew (the first way). The formula lives in this repo, so tap it by
+URL:
 
 ```
-brew install jmvbambico/shprd/shprd
+brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd
+brew install shprd
 ```
 
 From source (the second way). You need [rustup](https://rustup.rs) and

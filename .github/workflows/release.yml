@@ -103,50 +103,46 @@ jobs:
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
 
-  # After the binaries are uploaded, publish the Homebrew formula to the tap.
-  # Skipped with a notice (never a failure) when HOMEBREW_TAP_TOKEN is not set.
-  homebrew:
+  # After the binaries are uploaded, render Formula/shprd.rb for the tag and open a
+  # pull request to main (branch formula/<version>), using GITHUB_TOKEN only.
+  # Skipped for pre-releases. If GitHub refuses to create the pull request, the
+  # job prints the formula and a notice; it never fails the release.
+  formula:
     needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
-    env:
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      contents: write
+      pull-requests: write
     steps:
-      - name: Check the tap token
-        run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap update. See docs/release.md."
-            echo "SKIP=1" >> "$GITHUB_ENV"
-          fi
-
-      - name: Checkout
-        if: env.SKIP != '1'
+      - name: Checkout main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          ref: main
 
-      - name: Render the formula from the release's SHA256SUMS
-        if: env.SKIP != '1'
+      - name: Render the formula and open a pull request
         run: |
+          case "$TAG" in
+            *-*) echo "::notice::$TAG is a pre-release; not updating the Homebrew formula."; exit 0 ;;
+          esac
+          version="${TAG#v}"
+          branch="formula/${version}"
           gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
-          packaging/homebrew/render.sh "$TAG" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/shprd.rb"
-          cat "$RUNNER_TEMP/shprd.rb"
-
-      - name: Push it to the tap
-        if: env.SKIP != '1'
-        run: |
-          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/jmvbambico/homebrew-shprd.git" "$RUNNER_TEMP/tap"
-          cd "$RUNNER_TEMP/tap"
-          mkdir -p Formula
+          scripts/homebrew/render.sh "$TAG" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/shprd.rb"
           cp "$RUNNER_TEMP/shprd.rb" Formula/shprd.rb
-          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
+          if [ -z "$(git status --porcelain Formula/shprd.rb)" ]; then
             echo "Formula already up to date."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
           git add Formula/shprd.rb
-          git commit -m "shprd ${TAG#v}"
-          git push origin HEAD
+          git commit -m "shprd ${version} formula"
+          git push --force origin "$branch"
+          if ! gh pr create --base main --head "$branch" \
+            --title "shprd ${version} formula" \
+            --body "Updates Formula/shprd.rb for ${TAG}, rendered from the release's SHA256SUMS."; then
+            echo "::notice::GitHub did not let this workflow open the pull request. Tick Settings > Actions > General > 'Allow GitHub Actions to create and approve pull requests', then open a pull request from branch ${branch} to main (it is already pushed). The rendered formula follows."
+            cat "$RUNNER_TEMP/shprd.rb"
+          fi
