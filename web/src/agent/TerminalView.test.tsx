@@ -19,6 +19,8 @@ function setup() {
   const sockets: Array<{ space: string; handlers: TerminalHandlers; sent: TerminalClientMsg[] }> = [];
   const shown: string[] = [];
   let onData: (data: string) => void = () => undefined;
+  let bottom: (atBottom: boolean) => void = () => undefined;
+  const jumps: number[] = [];
   const client = {
     terminal: (space: string, handlers: TerminalHandlers): TerminalSocket => {
       const entry = { space, handlers, sent: [] as TerminalClientMsg[] };
@@ -28,13 +30,32 @@ function setup() {
   };
   const factory = (_host: HTMLElement, data: (value: string) => void): Screen => {
     onData = data;
-    return { show: (text) => shown.push(text), focus: () => undefined, dispose: () => undefined };
+    return {
+      show: (text) => shown.push(text),
+      scrollToBottom: () => jumps.push(1),
+      onBottom: (listener) => {
+        bottom = listener;
+      },
+      focus: () => undefined,
+      dispose: () => undefined,
+    };
   };
   const say = (message: TerminalServerMsg) => act(() => sockets.at(-1)?.handlers.message?.(message));
-  return { sockets, shown, client, factory, say, type: (data: string) => act(() => onData(data)) };
+  return { sockets, shown, jumps, atBottom: (v: boolean) => act(() => bottom(v)), client, factory, say, type: (data: string) => act(() => onData(data)) };
 }
 
 describe("TerminalView", () => {
+  it("shows Jump to bottom only while scrolled up, and the button follows the output again", () => {
+    const t = setup();
+    render(<TerminalView client={t.client} space="coordinator" screenFactory={t.factory} />);
+    expect(screen.queryByText("Jump to bottom")).toBeNull();
+    t.atBottom(false);
+    fireEvent.click(screen.getByText("Jump to bottom"));
+    expect(t.jumps).toEqual([1]);
+    t.atBottom(true);
+    expect(screen.queryByText("Jump to bottom")).toBeNull();
+  });
+
   it("waits for the screen, then draws it, and only watches", () => {
     const t = setup();
     render(<TerminalView client={t.client} space="coordinator" screenFactory={t.factory} />);

@@ -5,6 +5,7 @@
 
 import { useCallback, useState } from "react";
 import { ref } from "../tasks/board";
+import { ProgramIcon } from "../ProgramIcon";
 import { AGENT_STATE_WORD, age, type AgentRow } from "./directory";
 
 const KEY = "agents.grouped";
@@ -52,6 +53,7 @@ function Row({ row, withSpace, onAgent }: { row: AgentRow; withSpace: boolean; o
     <li>
       <button type="button" className="agent-row" onClick={() => onAgent(row)}>
         <span className={`agent-state state-${row.state}`} aria-hidden="true" />
+        <ProgramIcon program={row.program} />
         <span className="agent-text">
           <span className="agent-line">
             {row.task ? <b>{ref(row.task)} </b> : null}

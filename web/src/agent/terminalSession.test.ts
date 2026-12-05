@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalClientMsg, TerminalServerMsg } from "../gen";
 import type { TerminalHandlers, TerminalSocket } from "../api/client";
 import {
+  applyDelta,
   LOST_INPUT,
   PASTE_MAX,
   TerminalSession,
@@ -79,6 +80,7 @@ function harness() {
   const notices: string[] = [];
   const statuses: TerminalStatus[] = [];
   const screens: string[] = [];
+  const patches: Array<unknown> = [];
   const session = new TerminalSession(
     (handlers) => {
       const fake: Fake = { handlers, sent: [], closed: false };
@@ -92,7 +94,10 @@ function harness() {
       return socket;
     },
     {
-      screen: (text) => screens.push(text),
+      screen: (text, _cut, patch) => {
+        screens.push(text);
+        patches.push(patch);
+      },
       status: (status) => statuses.push(status),
       notice: (message) => notices.push(message),
     },
@@ -101,7 +106,7 @@ function harness() {
     fake.handlers.open?.();
     fake.handlers.message?.({ type: "hello", space: "coordinator", pane: "%1" } as TerminalServerMsg);
   };
-  return { session, sockets, notices, statuses, screens, hello };
+  return { session, sockets, notices, statuses, screens, patches, hello };
 }
 
 describe("TerminalSession", () => {
@@ -132,6 +137,66 @@ describe("TerminalSession", () => {
     h.hello(socket);
     socket.handlers.message?.({ type: "screen", text: "hi\x1b]52;c;eA==\x07", seq: 1, cut: false });
     expect(h.screens).toEqual(["hi"]);
+  });
+
+  it("appends a delta to the screen it holds and reports only what changed", () => {
+    const h = harness();
+    h.session.start();
+    const socket = h.sockets[0]!;
+    h.hello(socket);
+    socket.handlers.message?.({ type: "screen", text: "a\nb\nc\nprompt", seq: 1, cut: false });
+    // One line scrolled off, "b" and "c" stay, the prompt is replaced by two lines.
+    socket.handlers.message?.({ type: "delta", text: "d\nprompt 2", seq: 2, base: 1, drop: 1, keep: 2 });
+    expect(h.screens.at(-1)).toBe("b\nc\nd\nprompt 2");
+    expect(h.patches.at(-1)).toEqual({ back: 1, tail: "d\nprompt 2" });
+    socket.handlers.message?.({ type: "delta", text: "e", seq: 3, base: 2, drop: 0, keep: 4 });
+    expect(h.screens.at(-1)).toBe("b\nc\nd\nprompt 2\ne");
+    expect(h.patches.at(-1)).toEqual({ back: 0, tail: "e" });
+    expect(socket.sent).toEqual([]);
+  });
+
+  it("asks for the whole screen once after a gap, and ignores deltas until it comes", () => {
+    const h = harness();
+    h.session.start();
+    const socket = h.sockets[0]!;
+    h.hello(socket);
+    socket.handlers.message?.({ type: "screen", text: "a\nb", seq: 1, cut: false });
+    // seq 2 never arrived: this one is based on it.
+    socket.handlers.message?.({ type: "delta", text: "x", seq: 3, base: 2, drop: 0, keep: 2 });
+    socket.handlers.message?.({ type: "delta", text: "y", seq: 4, base: 3, drop: 0, keep: 3 });
+    expect(socket.sent).toEqual([{ type: "resync" }]);
+    expect(h.screens).toEqual(["a\nb"]);
+    socket.handlers.message?.({ type: "screen", text: "a\nb\nx\ny", seq: 5, cut: false });
+    socket.handlers.message?.({ type: "delta", text: "z", seq: 6, base: 5, drop: 0, keep: 4 });
+    expect(h.screens.at(-1)).toBe("a\nb\nx\ny\nz");
+  });
+
+  it("refuses a delta that does not fit what it holds", () => {
+    const h = harness();
+    h.session.start();
+    const socket = h.sockets[0]!;
+    h.hello(socket);
+    socket.handlers.message?.({ type: "screen", text: "a\nb", seq: 1, cut: false });
+    socket.handlers.message?.({ type: "delta", text: "x", seq: 2, base: 1, drop: 1, keep: 5 });
+    expect(socket.sent).toEqual([{ type: "resync" }]);
+    expect(applyDelta(["a"], { drop: -1, keep: 0, text: "x" })).toBeNull();
+  });
+
+  it("starts from a whole screen after a reconnect", () => {
+    const h = harness();
+    h.session.start();
+    const first = h.sockets[0]!;
+    h.hello(first);
+    first.handlers.message?.({ type: "screen", text: "a\nb", seq: 1, cut: false });
+    first.handlers.close?.(1006);
+    vi.advanceTimersByTime(20_000);
+    const second = h.sockets[1]!;
+    h.hello(second);
+    // A delta before any screen on the new socket cannot be applied.
+    second.handlers.message?.({ type: "delta", text: "x", seq: 2, base: 1, drop: 0, keep: 2 });
+    expect(second.sent).toEqual([{ type: "resync" }]);
+    second.handlers.message?.({ type: "screen", text: "c", seq: 1, cut: false });
+    expect(h.screens.at(-1)).toBe("c");
   });
 
   it("drops a key typed with no socket, and says so", () => {

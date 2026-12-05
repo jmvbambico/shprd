@@ -12,6 +12,7 @@
 // - nothing the person typed is kept, logged or echoed back.
 
 import type { TerminalClientMsg, TerminalServerMsg } from "../gen";
+import type { Patch } from "./screen";
 import type { TerminalHandlers, TerminalSocket } from "../api/client";
 
 /** The most characters one paste may send; the rest is cut. */
@@ -127,10 +128,26 @@ export function safeTerminalLink(url: string): boolean {
   return /^https?:\/\/[^\s]+$/i.test(url.trim());
 }
 
+/** Applies a `delta` to the lines a page holds: `null` when the edit does not fit them. */
+export function applyDelta(
+  lines: string[],
+  delta: { drop: number; keep: number; text: string },
+): { lines: string[]; patch: Patch } | null {
+  const { drop, keep } = delta;
+  if (!Number.isInteger(drop) || !Number.isInteger(keep) || drop < 0 || keep < 0 || drop + keep > lines.length) {
+    return null;
+  }
+  const tail = delta.text.split("\n");
+  return {
+    lines: [...lines.slice(drop, drop + keep), ...tail],
+    patch: { back: lines.length - drop - keep, tail: delta.text },
+  };
+}
+
 /** What a session reports. */
 export interface SessionEvents {
-  /** The screen, whole. */
-  screen: (text: string, cut: boolean) => void;
+  /** The screen, whole; `patch` is what changed since the last one, when the service sent only that. */
+  screen: (text: string, cut: boolean, patch?: Patch) => void;
   /** The connection's state changed. */
   status: (status: TerminalStatus) => void;
   /** One line for the person (a refusal, a lost key, a paste that was cut). */
@@ -153,6 +170,11 @@ export class TerminalSession {
   #failures = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #disposed = false;
+  /** The screen this page holds, as lines, and the `seq` of the message it came from. */
+  #lines: string[] | null = null;
+  #seq = 0;
+  /** True from a `resync` until the whole screen arrives. */
+  #resyncing = false;
 
   /** Builds a session; nothing connects until [`start`](TerminalSession.start). */
   constructor(open: Open, events: SessionEvents) {
@@ -206,6 +228,10 @@ export class TerminalSession {
       return;
     }
     this.#inputOpen = false;
+    // A new socket starts with a whole screen: nothing held carries over.
+    this.#lines = null;
+    this.#seq = 0;
+    this.#resyncing = false;
     this.#events.status(this.#failures > 0 || this.#lostInput ? "reconnecting" : "connecting");
     let opened = false;
     this.#socket = this.#open({
@@ -258,9 +284,33 @@ export class TerminalSession {
 
   #message(message: TerminalServerMsg): void {
     switch (message.type) {
-      case "screen":
-        this.#events.screen(stripOsc52(message.text), message.cut);
+      case "screen": {
+        const text = stripOsc52(message.text);
+        this.#lines = text.split("\n");
+        this.#seq = message.seq;
+        this.#resyncing = false;
+        this.#events.screen(text, message.cut);
         break;
+      }
+      case "delta": {
+        const applied =
+          this.#lines && !this.#resyncing && message.base === this.#seq
+            ? applyDelta(this.#lines, { ...message, text: stripOsc52(message.text) })
+            : null;
+        if (!applied) {
+          // A gap (or a delta that does not fit): ask for the whole screen once,
+          // and ignore what comes until it does.
+          if (!this.#resyncing) {
+            this.#resyncing = true;
+            this.#socket?.send({ type: "resync" });
+          }
+          break;
+        }
+        this.#lines = applied.lines;
+        this.#seq = message.seq;
+        this.#events.screen(applied.lines.join("\n"), false, applied.patch);
+        break;
+      }
       case "notice":
         this.#events.notice(message.message);
         break;

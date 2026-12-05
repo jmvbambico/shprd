@@ -1792,7 +1792,8 @@ pub enum ClientMessage {
 /// One message the terminal socket pushes (`GET /api/terminal`).
 ///
 /// The page watches a pane: the service reads the pane's screen and pushes it
-/// whole when it changed. Nothing here resizes the pane.
+/// whole the first time (and after a `resync`), then only what changed. Nothing
+/// here resizes the pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export_to = "TerminalServerMsg.ts")]
@@ -1812,6 +1813,23 @@ pub enum TerminalServerMsg {
         seq: u64,
         /// True when the screen was longer than the cap and its start was cut.
         cut: bool,
+    },
+    /// What changed since the screen with sequence `base`, as a line edit: the
+    /// page drops `drop` lines from the top of its copy, keeps the next `keep`
+    /// lines, and replaces everything after them with `text` (lines joined by
+    /// `\n`, never empty). A page whose last screen is not `base` sends
+    /// `resync` and waits for a whole `screen`.
+    Delta {
+        /// The lines of `text`, joined by `\n`.
+        text: String,
+        /// Counts the screens and deltas sent on this socket.
+        seq: u64,
+        /// The `seq` of the message this one applies to.
+        base: u64,
+        /// How many lines scrolled off the top since `base`.
+        drop: u32,
+        /// How many lines after those stay as they were.
+        keep: u32,
     },
     /// Input is open: the first `input_open` was accepted.
     InputReady,
@@ -1850,6 +1868,8 @@ pub enum TerminalClientMsg {
     },
     /// A liveness check; answered with `pong`.
     Ping,
+    /// The page lost track of the screen (a gap): send the whole screen again.
+    Resync,
 }
 
 /// The layer one settings value came from, nearest first.

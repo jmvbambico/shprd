@@ -46,6 +46,8 @@ export function TerminalView({ client, space, screenFactory = xtermScreen }: Ter
   const [notice, setNotice] = useState<string | null>(null);
   const [blank, setBlank] = useState(true);
   const [wide, setWide] = useState(false);
+  const [away, setAway] = useState(false);
+  const screen = useRef<Screen | null>(null);
   const box = useRef<HTMLDivElement>(null);
 
   // The pane is drawn at its own width and never resized to the screen, so on a
@@ -74,12 +76,12 @@ export function TerminalView({ client, space, screenFactory = xtermScreen }: Ter
     setNotice(null);
     setBlank(true);
     const live = new TerminalSession((handlers) => client.terminal(space, handlers), {
-      screen: (text, cut) => {
+      screen: (text, cut, patch) => {
         setBlank(false);
         if (cut) {
           setNotice("The screen was longer than 1 MiB, so its start is cut.");
         }
-        drawn?.show(text);
+        drawn?.show(text, patch);
       },
       status: (next) => {
         setStatus(next);
@@ -90,11 +92,15 @@ export function TerminalView({ client, space, screenFactory = xtermScreen }: Ter
       notice: setNotice,
     });
     let drawn: Screen | null = screenFactory(el, (data) => live.type(data));
+    drawn.onBottom((atBottom) => setAway(!atBottom));
+    screen.current = drawn;
     session.current = live;
     live.start();
     return () => {
       live.dispose();
       session.current = null;
+      screen.current = null;
+      setAway(false);
       drawn?.dispose();
       drawn = null;
     };
@@ -111,6 +117,11 @@ export function TerminalView({ client, space, screenFactory = xtermScreen }: Ter
           </p>
         ) : null}
       </div>
+        {away ? (
+          <button type="button" className="terminal-jump" onClick={() => screen.current?.scrollToBottom()}>
+            Jump to bottom
+          </button>
+        ) : null}
       <div className="terminal-keys" role="group" aria-label="Keys">
         {KEYS.map(([label, data, name]) => (
           <button

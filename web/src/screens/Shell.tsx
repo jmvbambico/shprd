@@ -9,6 +9,7 @@ import type { ApiClient } from "../api/client";
 import type { Screen } from "../layout/layout";
 import { useLayout } from "../layout/useLayout";
 import { AgentScreen } from "../agent/AgentScreen";
+import { ProgramIcon } from "../ProgramIcon";
 import { COORDINATOR } from "../agent/chatModel";
 import { roleTitle } from "../roles";
 import { GraphScreen } from "../graph/GraphScreen";
@@ -276,6 +277,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
 
   // --- what the wide layouts draw ---------------------------------------
   const spaces = useMemo(() => spaceRows(directory.repos, directory.live), [directory.repos, directory.live]);
+  const phoneProgram = (board.state?.live_agents ?? []).find((entry) => entry.role === "coordinator")?.program ?? null;
   const others = useMemo(() => agentRows(directory.repos, directory.live), [directory.repos, directory.live]);
   // The open space: the one named, else the one whose folder this board is of.
   const open =
@@ -454,6 +456,12 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
             <AgentsTab agents={others.rows} unchecked={others.unchecked} read={directory.live !== null} grouped={grouped} onGrouped={toggleGrouped} onAgent={agentTap} />
           ) : tab === "chat" ? (
             <div className="phone-body">
+              {phoneProgram ? (
+                <p className="phone-program" data-testid="phone-program">
+                  <ProgramIcon program={phoneProgram} />
+                  {phoneProgram}
+                </p>
+              ) : null}
               <div className="agent-switch phone-seg" role="group" aria-label="View">
                 {(["chat", "terminal"] as const).map((name) => (
                   <button
@@ -524,6 +532,10 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
   const agent = (board.state?.live_agents ?? []).find((entry) =>
     activeTask === null ? entry.role === "coordinator" : entry.task === activeTask.id && entry.role !== "reviewer",
   );
+  const programOfTab = (id: string) =>
+    (board.state?.live_agents ?? []).find((entry) => entry.task === id && entry.role !== "reviewer")?.program ?? null;
+  const coordinatorProgram =
+    (board.state?.live_agents ?? []).find((entry) => entry.role === "coordinator")?.program ?? null;
   const folder = board.state?.spaces?.[0]?.folder ?? "";
   const branch = (activeTask ? attempt(activeTask)?.branch : null) ?? board.state?.spaces?.[0]?.branch ?? openRow?.branch ?? "";
   const counted = [
@@ -587,6 +599,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
             aria-selected={agentSpace === COORDINATOR}
             onClick={openCoordinatorTab}
           >
+            <ProgramIcon program={coordinatorProgram} />
             {coordinatorName}
           </button>
           {tabs.map((id) => (
@@ -602,6 +615,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
                   setPanel("tasks");
                 }}
               >
+                <ProgramIcon program={programOfTab(id)} />
                 {ref(id)}
               </button>
               <button type="button" className="wtab-close quiet" aria-label={`Close ${id}`} onClick={() => closeTab(id)}>

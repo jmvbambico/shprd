@@ -231,6 +231,9 @@ SOFTWARE.
   `host/herdr-desktop/mods/lib/panel.js` (copied into each mod by `bin/sync-shared`). shprd
   never copies or changes them; `OWN_HARNESS_ICONS` there adds only Kilo, and an icon Herdr
   gives always wins.
+- Also copied unchanged to `web/src/assets/kilo.svg` (SHP-267), for the program icon on the web's
+  tabs and agent rows. The web's Claude, Codex, OpenCode and Pi icons are plain marks drawn for
+  shprd (`web/src/assets/*.svg`), not copies of Herdr's agent icons, which are Apache-2.0 only.
 - License: MIT, Copyright (c) 2026 Kilo Code (Kilo-Org/kilocode `LICENSE`; the repository has no
   separate brand or trademark terms, and kilo.ai publishes none). The logo is the product's mark,
   shown only to identify Kilo (nominative use) in this open-source tool.
