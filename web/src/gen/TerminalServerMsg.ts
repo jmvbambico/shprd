@@ -4,7 +4,8 @@
  * One message the terminal socket pushes (`GET /api/terminal`).
  *
  * The page watches a pane: the service reads the pane's screen and pushes it
- * whole when it changed. Nothing here resizes the pane.
+ * whole the first time (and after a `resync`), then only what changed. Nothing
+ * here resizes the pane.
  */
 export type TerminalServerMsg = { "type": "hello", 
 /**
@@ -26,7 +27,27 @@ seq: number,
 /**
  * True when the screen was longer than the cap and its start was cut.
  */
-cut: boolean, } | { "type": "input_ready" } | { "type": "notice", 
+cut: boolean, } | { "type": "delta", 
+/**
+ * The lines of `text`, joined by `\n`.
+ */
+text: string, 
+/**
+ * Counts the screens and deltas sent on this socket.
+ */
+seq: number, 
+/**
+ * The `seq` of the message this one applies to.
+ */
+base: number, 
+/**
+ * How many lines scrolled off the top since `base`.
+ */
+drop: number, 
+/**
+ * How many lines after those stay as they were.
+ */
+keep: number, } | { "type": "input_ready" } | { "type": "notice", 
 /**
  * One line for the person.
  */

@@ -371,6 +371,7 @@ async fn pump(
     let mut input_open = false;
     let mut seq: u64 = 0;
     let mut still: u32 = 0;
+    // What the page has: the last screen shown, as sent (cut to the cap).
     let mut last: Option<String> = None;
     let mut times: VecDeque<Instant> = VecDeque::new();
     loop {
@@ -385,6 +386,15 @@ async fn pump(
                     }
                     match client_message(&mut socket, &host, &pane, &mut input_open, &text, &state, &door).await {
                         Next::Go => {
+                            // The page lost track: its next screen is a whole one.
+                            if matches!(
+                                serde_json::from_str::<TerminalClientMsg>(&text),
+                                Ok(TerminalClientMsg::Resync)
+                            ) {
+                                last = None;
+                                still = 0;
+                                poll_at = Instant::now();
+                            }
                             // Something was typed: its echo is worth seeing soon.
                             if matches!(
                                 serde_json::from_str::<TerminalClientMsg>(&text),
@@ -455,7 +465,8 @@ async fn pump(
             }
             Err(_) => return,
         };
-        if last.as_deref() == Some(text.as_str()) {
+        let (shown, cut) = cap_screen(&text);
+        if last.as_deref() == Some(shown) {
             still = still.saturating_add(1);
             poll_at = now + poll_after(still);
             continue;
@@ -464,14 +475,25 @@ async fn pump(
             still = 0;
             poll_at = now + POLL;
         }
-        let (shown, cut) = cap_screen(&text);
+        let base = seq;
         seq += 1;
-        let screen = TerminalServerMsg::Screen {
-            text: shown.to_owned(),
-            seq,
-            cut,
+        // The first screen (and the one after a `resync`) is whole; later ones
+        // carry only what changed when that is clearly smaller.
+        let message = match last.as_deref().and_then(|before| line_delta(before, shown)) {
+            Some(delta) if !cut => TerminalServerMsg::Delta {
+                text: delta.tail,
+                seq,
+                base,
+                drop: delta.drop,
+                keep: delta.keep,
+            },
+            _ => TerminalServerMsg::Screen {
+                text: shown.to_owned(),
+                seq,
+                cut,
+            },
         };
-        match tokio::time::timeout(SEND_TIMEOUT, send(&mut socket, &screen)).await {
+        match tokio::time::timeout(SEND_TIMEOUT, send(&mut socket, &message)).await {
             Ok(Ok(())) => {}
             Ok(Err(())) => return,
             Err(_) => {
@@ -479,8 +501,63 @@ async fn pump(
                 return;
             }
         }
-        last = Some(text);
+        last = Some(shown.to_owned());
     }
+}
+
+/// What changed between two screens, as a line edit.
+#[derive(Debug, PartialEq, Eq)]
+struct LineDelta {
+    /// Lines that scrolled off the top of the old screen.
+    drop: u32,
+    /// Lines after those that are the same in both.
+    keep: u32,
+    /// The rest of the new screen, lines joined by `\n`.
+    tail: String,
+}
+
+/// The edit that turns `before` into `after`, or `None` when it would not be
+/// clearly smaller than sending `after` whole (or there is nothing in common).
+///
+/// It finds how far the old screen scrolled (`drop`) so that the longest run of
+/// its lines still matches the start of the new one (`keep`); the rest is the
+/// tail: the visible screen as it is now plus whatever scrolled in.
+fn line_delta(before: &str, after: &str) -> Option<LineDelta> {
+    let old: Vec<&str> = before.split('\n').collect();
+    let new: Vec<&str> = after.split('\n').collect();
+    let first = new[0];
+    let mut best: Option<(usize, usize)> = None;
+    for (at, line) in old.iter().enumerate() {
+        if *line != first {
+            continue;
+        }
+        let limit = (old.len() - at).min(new.len());
+        let run = old[at..at + limit]
+            .iter()
+            .zip(&new)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if best.is_none_or(|(_, most)| run > most) {
+            best = Some((at, run));
+        }
+        if run + 1 >= new.len() {
+            break;
+        }
+    }
+    let (drop, keep) = best?;
+    // A tail needs at least one line, or the page cannot tell where it is.
+    if keep >= new.len() {
+        return None;
+    }
+    let tail = new[keep..].join("\n");
+    if tail.len().saturating_mul(2) >= after.len() {
+        return None;
+    }
+    Some(LineDelta {
+        drop: u32::try_from(drop).ok()?,
+        keep: u32::try_from(keep).ok()?,
+        tail,
+    })
 }
 
 /// Counts one more client message; `true` when the window is over its budget.
@@ -526,6 +603,8 @@ async fn client_message(
             let _ = send(socket, &TerminalServerMsg::Pong).await;
             Next::Go
         }
+        // Handled by the pump, which owns what was last sent.
+        TerminalClientMsg::Resync => Next::Go,
         TerminalClientMsg::InputOpen => {
             // Typing into an agent's terminal is shell-equivalent: a session
             // needs a password entered in the last five minutes, like a drop.
@@ -618,6 +697,66 @@ async fn send(socket: &mut WebSocket, message: &TerminalServerMsg) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::expect_used)]
+    fn delta_of(before: &str, after: &str) -> LineDelta {
+        line_delta(before, after).expect("a delta")
+    }
+
+    fn lines(from: usize, to: usize) -> String {
+        (from..to)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// What a page does with a delta: drop, keep, then the tail.
+    fn apply(before: &str, delta: &LineDelta) -> String {
+        let old: Vec<&str> = before.split('\n').collect();
+        let (drop, keep) = (delta.drop as usize, delta.keep as usize);
+        let mut out: Vec<&str> = old[drop..drop + keep].to_vec();
+        out.extend(delta.tail.split('\n'));
+        out.join("\n")
+    }
+
+    #[test]
+    fn lines_that_scrolled_in_are_a_small_tail() {
+        let before = lines(0, 500);
+        let after = lines(0, 508);
+        let delta = delta_of(&before, &after);
+        assert_eq!((delta.drop, delta.keep), (0, 500));
+        assert_eq!(delta.tail, lines(500, 508));
+        assert_eq!(apply(&before, &delta), after);
+    }
+
+    #[test]
+    fn lines_that_scrolled_off_the_top_are_dropped() {
+        let before = lines(0, 500);
+        let after = format!("{}\nstatus line", lines(8, 500));
+        let delta = delta_of(&before, &after);
+        assert_eq!((delta.drop, delta.keep), (8, 492));
+        assert_eq!(delta.tail, "status line");
+        assert_eq!(apply(&before, &delta), after);
+    }
+
+    #[test]
+    fn a_changed_visible_screen_is_in_the_tail() {
+        let before = format!("{}\nprompt 1\nspinner a", lines(0, 300));
+        let after = format!("{}\nprompt 2\nspinner b", lines(0, 300));
+        let delta = delta_of(&before, &after);
+        assert_eq!((delta.drop, delta.keep), (0, 300));
+        assert_eq!(delta.tail, "prompt 2\nspinner b");
+        assert_eq!(apply(&before, &delta), after);
+    }
+
+    #[test]
+    fn nothing_in_common_or_nothing_saved_is_a_whole_screen() {
+        assert_eq!(line_delta(&lines(0, 500), &lines(1000, 1500)), None);
+        // Short screens: the tail is not clearly smaller.
+        assert_eq!(line_delta("a\nbb", "a\ncc"), None);
+        // The new screen is a prefix of the old one: no tail to send.
+        assert_eq!(line_delta(&lines(0, 500), &lines(0, 400)), None);
+    }
 
     #[test]
     fn a_screen_past_the_cap_loses_its_start_on_a_character_boundary() {
