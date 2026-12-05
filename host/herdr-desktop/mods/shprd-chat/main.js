@@ -37,7 +37,7 @@ import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNo
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
 import { needsUserKey } from "./lib/userkey.js";
-import { button as panelButton, harnessIcons, iconFile, openAccept, openSettings, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
+import { button as panelButton, harnessIcons, iconButton, iconFile, openAccept, openSettings, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
   MENU_W,
   PICK_KEY,
@@ -73,6 +73,8 @@ import {
   foldOlder,
   folding,
   markdownOf,
+  segments,
+  COPIED_MS,
   mine,
   nextCursor,
   normalize,
@@ -1692,6 +1694,60 @@ export default class Chat extends View {
   }
 
   /**
+   * A message's words: markdown for the prose, and each fenced code block (or line
+   * that is only one command) drawn as its own row with a copy icon at the top
+   * right, beside the code and never over it.
+   */
+  body(t, key, message, text) {
+    const parts = segments(text);
+    if (parts.every((part) => part.kind === "prose")) {
+      return TextView.markdown(`chat-md-${key}`, markdownOf(message, text) || " ")
+        .selectable(true)
+        .on_link_click((url) => this.link(url));
+    }
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(6)
+      .children(
+        parts.map((part, i) => {
+          const id = `chat-md-${key}-${i}`;
+          if (part.kind === "prose") {
+            return TextView.markdown(id, markdownOf(message, part.text) || " ")
+              .selectable(true)
+              .on_link_click((url) => this.link(url));
+          }
+          const done = this.copiedCode === id;
+          return h_flex()
+            .w_full()
+            .min_w(0)
+            .gap(4)
+            .items_start()
+            .child(div().flex_1().min_w(0).child(TextView.markdown(id, part.text).selectable(true)))
+            .child(
+              iconButton(t, `chat-copy-${key}-${i}`, done ? "check" : "copy", "Copy", {
+                size: 22,
+                onClick: (_event, cx) => this.copyCode(id, part.copy, cx),
+              }),
+            );
+        }),
+      );
+  }
+
+  /** Puts a code block's text on the clipboard; its icon is a check for 2 s. */
+  copyCode(id, text, cx = this.cx) {
+    cx?.write_to_clipboard?.(text);
+    this.copiedCode = id;
+    this.copiedTimer?.cancel?.();
+    this.copiedTimer =
+      this.cx?.timer?.after?.(COPIED_MS, () => {
+        this.copiedCode = null;
+        this.cx?.notify?.();
+      }) ?? null;
+    this.cx?.notify?.();
+  }
+
+  /**
    * One message: the agent's at the left, the person's at the right.
    *
    * A tool call is a dim mono line under the reply that ran it rather than a
@@ -1717,11 +1773,7 @@ export default class Chat extends View {
           // What the service told the agent is a quiet news line, not a bubble.
           .when(message.role === "news", (el) => el.px(4).py(2).text_color(t.muted).text_size(TEXT.label))
           .when(mine(message), (el) => el.bg(t.accent + "33").border_1().border_color(t.accent + "4d"))
-          .child(
-            TextView.markdown(`chat-md-${row.key}${open ? "" : shown.folded ? "-f" : ""}`, markdownOf(message, shown.text) || " ")
-              .selectable(true)
-              .on_link_click((url) => this.link(url)),
-          ),
+          .child(this.body(t, row.key + (open ? "" : shown.folded ? "-f" : ""), message, shown.text)),
       );
     }
     if (shown.foldable) {
