@@ -1758,7 +1758,8 @@ export default class Chat extends View {
     const open = this.opened.has(row.key);
     const shown = folding(message.text, open);
     const parts = [];
-    if (message.text.trim() !== "") {
+    const attached = message.attachments ?? [];
+    if (message.text.trim() !== "" || attached.length > 0) {
       parts.push(
         div()
           .px(12)
@@ -1773,7 +1774,10 @@ export default class Chat extends View {
           // What the service told the agent is a quiet news line, not a bubble.
           .when(message.role === "news", (el) => el.px(4).py(2).text_color(t.muted).text_size(TEXT.label))
           .when(mine(message), (el) => el.bg(t.accent + "33").border_1().border_color(t.accent + "4d"))
-          .child(this.body(t, row.key + (open ? "" : shown.folded ? "-f" : ""), message, shown.text)),
+          .when(message.text.trim() !== "", (el) =>
+            el.child(this.body(t, row.key + (open ? "" : shown.folded ? "-f" : ""), message, shown.text)),
+          )
+          .when(attached.length > 0, (el) => el.child(this.sentFiles(t, row.key, attached, message.text.trim() !== ""))),
       );
     }
     if (shown.foldable) {
@@ -1800,7 +1804,7 @@ export default class Chat extends View {
         v_flex()
           // A definite width: sized by its content alone, a short message collapsed to one
           // letter per row (see `bubbleSpan`).
-          .w(bubbleSpan(shown.text, this.width, mine(message)))
+          .w(bubbleSpan([shown.text, ...attached.map((file) => `    ${file.name}`)].join("\n"), this.width, mine(message)))
           .min_w(0)
           .gap(3)
           .children(parts)
@@ -1818,6 +1822,42 @@ export default class Chat extends View {
           ),
       ),
     );
+  }
+
+  /** The files a sent message carried, as chips inside its bubble: a name that opens the file on a click. */
+  sentFiles(t, key, attached, below) {
+    return h_flex()
+      .w_full()
+      .min_w(0)
+      .gap(6)
+      .flex_wrap()
+      .when(below, (el) => el.pt(6))
+      .children(
+        attached.map((file, index) =>
+          h_flex()
+            .id(`chat-sent-${key}-${index}`)
+            .h(24)
+            .max_w(220)
+            .px(8)
+            .gap(5)
+            .items_center()
+            .rounded(RADIUS.control)
+            .bg(t.raised)
+            .text_size(TEXT.label)
+            .text_color(t.foreground)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click(clickPress(() => this.openFile(file.path)))
+            .child(svg(iconFile(files.isImage(file.path) ? "files" : "file-text")).size(12).flex_none().text_color(t.dim))
+            .child(div().min_w(0).truncate().child(file.name)),
+        ),
+      );
+  }
+
+  /** Opens an attached file with the system's own program for it. */
+  openFile(path) {
+    if (typeof path !== "string" || !path.startsWith("/")) return;
+    exec("open", [path]).catch(() => exec("xdg-open", [path]).catch(() => {}));
   }
 
   /**
