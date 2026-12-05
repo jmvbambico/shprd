@@ -1212,6 +1212,64 @@ fn a_message_sent_mid_turn_and_its_answer_are_read_in_order() {
 }
 
 #[test]
+fn every_line_shprd_types_is_news_and_the_persons_ish_their_own() {
+    let home = tempfile::tempdir().unwrap();
+    let path = midturn(home.path());
+    // Each line the service types into an agent, plus the person's own and one
+    // where a person's words sit beside tagged news. The restart notice is the
+    // maintainer's bug: `[from shprd]` in front of a sentence that used to be
+    // matched bare, so it showed as the person's blue bubble.
+    let lines = [
+        r#"[from shprd] shprd restarted and is now running version 0.1.1+5.gff74dfe7 (commit ff74dfe7c)."#,
+        r#"[from shprd] <shprd-news task="T7" event="needs-you">T7 needs you: pick one</shprd-news>"#,
+        r#"[from shprd] You are the worker for SHP-279: continue from the checkpoint, do not start over."#,
+        r#"what does [from shprd] mean in the chat?"#,
+        "<shprd-news task=\"T7\" event=\"landed\">T7 is done</shprd-news>\nmerge it please",
+    ];
+    for (index, content) in lines.iter().enumerate() {
+        let line = serde_json::json!({
+            "type": "user",
+            "isSidechain": false,
+            "timestamp": format!("2026-11-26T08:0{index}:00.000Z"),
+            "message": {"role": "user", "content": content},
+        });
+        append_line(&path, &line.to_string());
+    }
+    let transcript = locate("claude", home.path());
+    let page = transcript.read("").unwrap();
+    let got: Vec<(Role, &str)> = page
+        .messages
+        .iter()
+        .map(|m| (m.role, m.text.as_str()))
+        .collect();
+    let news = |at: usize| got[at];
+    let restart = "shprd restarted and is now running version 0.1.1+5.gff74dfe7 (commit ff74dfe7c).";
+    let brief = "You are the worker for SHP-279: continue from the checkpoint, do not start over.";
+    // The fixture's own three, then the restart notice, the tagged news, the
+    // hand-off brief, the person's question, and the mixed line as two.
+    assert_eq!(got.len(), 9, "{got:#?}");
+    assert_eq!(news(3), (Role::News, restart));
+    assert_eq!(news(4), (Role::News, "T7 needs you: pick one"));
+    assert_eq!(news(5), (Role::News, brief));
+    assert_eq!(news(6), (Role::User, "what does [from shprd] mean in the chat?"));
+    assert_eq!(news(7), (Role::News, "T7 is done"));
+    assert_eq!(news(8), (Role::User, "merge it please"));
+    let shown = format!("{got:?}");
+    for (role, text) in &got {
+        // Never in front of anything: that is the service's mark, not words.
+        assert!(!text.trim_start().starts_with("[from shprd]"), "{text}");
+        assert!(!text.contains("<shprd-news"), "no tags are shown: {text}");
+        // The person's own turn keeps its words, mark in them and all.
+        if *role == Role::User {
+            assert!(!text.contains("shprd restarted"), "{shown}");
+        }
+    }
+    // A reload (the newest page) reads the same messages.
+    let tail = transcript.read_tail().expect("the tail reads");
+    assert_eq!(tail.messages, page.messages);
+}
+
+#[test]
 fn a_queued_message_also_recorded_as_a_user_line_shows_once() {
     let home = tempfile::tempdir().unwrap();
     let path = midturn(home.path());
