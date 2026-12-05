@@ -12,17 +12,17 @@ import { Shell } from "./Shell";
 afterEach(cleanup);
 
 describe("Shell: settings", () => {
-  it("opens the dialog over the screen it was on and closes back to it", async () => {
+  it("opens the dialog over the window and closes back to it", async () => {
     Object.defineProperty(globalThis, "innerWidth", { value: 1280, configurable: true, writable: true });
     const { api } = scripted(reads({ "GET /api/tunnels": json(200, {}) }));
     render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
     expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
-    fireEvent.click(screen.getAllByRole("button", { name: "Settings" })[0]!);
+    fireEvent.click((await screen.findAllByRole("button", { name: "Settings" }))[0]!);
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeDefined();
-    expect(screen.getByRole("heading", { name: "Tasks" })).toBeDefined();
+    expect(screen.getByRole("tab", { name: "Assistant" })).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
     expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
-    expect(screen.getByRole("heading", { name: "Tasks" })).toBeDefined();
+    expect(screen.getByRole("tab", { name: "Assistant" })).toBeDefined();
   });
 });
 
@@ -64,12 +64,13 @@ describe("Shell: tasks", () => {
       "GET /api/settings": json(200, { values: [], problems: [] }),
     });
 
-  it("opens a task's thread beside the list on a desktop, and its Accept card as a modal", async () => {
+  it("opens a task as a tab with its thread in the panel on a desktop, and its Accept card as a modal", async () => {
     Object.defineProperty(globalThis, "innerWidth", { value: 1280, configurable: true, writable: true });
     const { api } = scripted(routes());
     render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
     fireEvent.click((await screen.findAllByText("Add the board"))[0]!);
-    expect(await screen.findByRole("tab", { name: "Chat" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "T1" })).toBeDefined();
+    expect(document.querySelector(".wpanel .thread")).not.toBeNull();
     expect(document.querySelector(".thread-sheet")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Review" }));
     const dialog = await screen.findByRole("dialog", { name: /Accept T1\?|T1/ });
@@ -112,7 +113,7 @@ describe("Shell: tasks", () => {
     expect(accept.className).toContain("sheet");
   });
 
-  it("shows the chat from the nav, with the coordinator picked", async () => {
+  it("shows the coordinator's chat in the sheet, with Chat │ Terminal in its header", async () => {
     Object.defineProperty(globalThis, "innerWidth", { value: 1280, configurable: true, writable: true });
     const { api } = scripted(
       reads({
@@ -121,9 +122,9 @@ describe("Shell: tasks", () => {
       }),
     );
     render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
-    fireEvent.click(screen.getAllByRole("button", { name: "Chat" })[0]!);
-    expect(screen.getAllByRole("heading", { name: "Chat" }).length).toBeGreaterThan(0);
-    expect(document.querySelector(".agent")).not.toBeNull();
+    expect(await screen.findByRole("group", { name: "View" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Terminal" })).toBeDefined();
+    expect(document.querySelector(".agent-bare")).not.toBeNull();
     expect(await screen.findByText("No messages yet")).toBeDefined();
   });
 });

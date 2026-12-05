@@ -54,6 +54,8 @@ export interface AcceptDialogProps {
   device: Layout;
   /** Opens the card on its Drop step, as a row's Drop does. */
   startDropping?: boolean;
+  /** The space the task is in: the card names it, so an Accept never reads as another repository's. */
+  space?: string;
   /** Closes the card. */
   onClose: () => void;
 }
@@ -68,6 +70,7 @@ export function AcceptDialog({
   taskId,
   device,
   startDropping = false,
+  space = "",
   onClose,
 }: AcceptDialogProps) {
   const task = taskById(board.state, taskId);
@@ -267,6 +270,11 @@ export function AcceptDialog({
               {title}
             </h2>
             {task ? <p className="accept-sub">{task.title}</p> : null}
+            {space ? (
+              <p className="accept-space" data-testid="accept-space">
+                in {space}
+              </p>
+            ) : null}
           </div>
           <button type="button" className="icon-button" aria-label="Close card" onClick={onClose}>
             ×
