@@ -262,9 +262,9 @@ binary) and the non-dev entries of `web/package-lock.json` for npm.
 
 | Licence | Crates |
 |---|---|
-| MIT OR Apache-2.0 (any spelling) | 189 |
+| MIT OR Apache-2.0 (either order or spelling) | 190 |
 | MIT | 63 |
-| Zlib, ISC, BSD-3-Clause, BSD-2/3-Clause OR Apache-2.0 (and OR MIT combos) | 15 |
+| Zlib, ISC, BSD-3-Clause, and OR-combinations of MIT, Apache-2.0, Zlib, BSD | 21 |
 | Unlicense OR MIT, 0BSD OR MIT OR Apache-2.0 (MIT option taken) | 8 |
 | Apache-2.0 only (`approx`, `sync_wrapper`) | 2 |
 | Apache-2.0 AND ISC (`ring`), MIT AND BSD-3-Clause (`matchit`) | 2 |
