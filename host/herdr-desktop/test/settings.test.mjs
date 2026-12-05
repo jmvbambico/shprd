@@ -1788,6 +1788,31 @@ async function remoteWindow() {
   return { view, after, copies };
 }
 
+test("SHP-253: the state pill sits right after the word Tunnel, and the action alone is at the right", async () => {
+  const { view } = await remoteWindow();
+  const texts = (node) => (typeof node === "string" ? [node] : (node?.__node ?? node).kids.flatMap(texts));
+  const states = [
+    [UP, "On · cloudflared", "tunnel-stop"],
+    [{ ...UP, on: false, link: null }, "Off", "tunnel-start"],
+    [{ ...UP, on: false, link: null, why: "boom" }, "Failed", "tunnel-start"],
+  ];
+  for (const [data, word, action] of states) {
+    view.tunnelRead = { data };
+    record(true);
+    const row = view.tunnelSection(view.theme?.() ?? {}, {}).__node.kids[0].__node;
+    record(false);
+    const order = row.kids.map((kid) => {
+      const node = kid.__node ?? kid;
+      return node.idv ?? texts(kid).join("");
+    });
+    assert.equal(order[0], "Tunnel", word);
+    assert.equal(order[1], "tunnel-pill", word);
+    assert.equal(order.at(-1), action, word);
+    assert.ok(texts(row.kids[1]).join("").includes(word), word);
+    assert.equal(order.length, 4, "heading, pill, spacer, action");
+  }
+});
+
 test("SHP-242: Copy writes the whole link while it is still masked, and says Copied for 2 s", async () => {
   const { view, after, copies } = await remoteWindow();
   assert.equal(view.revealed, false);

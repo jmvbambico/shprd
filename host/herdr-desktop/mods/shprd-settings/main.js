@@ -2498,8 +2498,9 @@ export default class Settings extends View {
         .w_full()
         .gap(12)
         .items_center()
-        .child(div().flex_1().min_w(0).child(this.heading(t, "Tunnel")))
+        .child(div().flex_none().child(this.heading(t, "Tunnel")))
         .child(pill)
+        .child(div().flex_1().min_w(0))
         .child(action),
     ];
     if (view.wait) blocks.push(note(t, view.wait));
