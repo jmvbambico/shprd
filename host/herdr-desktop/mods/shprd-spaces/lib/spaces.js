@@ -296,7 +296,7 @@ export function menuItems(row) {
   // A space Herdr made: take the window there, or close it by its own id.
   // A served space's own row: only what makes sense for it, Remove space….
   const remove = { id: "remove", label: row?.gone ? `Remove space… (${GONE})` : "Remove space…" };
-if (row?.served) return [remove];
+  if (row?.served) return [remove];
   if (row?.plain) {
     return [
       { id: "switch", label: "Open space" },
