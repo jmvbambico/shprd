@@ -1464,3 +1464,46 @@ fn release_checks_fall_back_to_forge_required_then_all() {
     release.checks = names(&["fmt"]);
     assert_eq!(release.required_checks(&required, &all), names(&["fmt"]));
 }
+
+#[test]
+fn updates_auto_is_off_by_default_and_is_the_persons_alone() {
+    let resolved = resolve(&File::default(), &Request::default());
+    assert_eq!(shown(&resolved, "updates.auto"), "false");
+    assert!(!resolved.updates_auto());
+
+    let on = resolve(&you("[updates]\nauto = true\n"), &Request::default());
+    assert!(on.updates_auto());
+    assert_eq!(source_of(&on, "updates.auto"), Some(Source::You));
+
+    let key = Key::parse("updates.auto").expect("the key parses");
+    assert_eq!(key.kind(), Kind::Switch);
+    assert!(
+        !key.is_repo_allowed(),
+        "a repository may not start a program on the machine"
+    );
+    assert!(parse_repo_committed("[updates]\nauto = true\n").is_err());
+    assert!(File::parse("[updates]\nnonsense = true\n").is_err());
+    assert!(Key::parse("updates.nonsense").is_err());
+}
+
+#[test]
+fn updates_auto_is_written_into_the_updates_table() {
+    let home = home();
+    let loaded = Loaded::read(home.path(), None).expect("an empty home loads");
+    let key = Key::parse("updates.auto").expect("the key parses");
+    let written = loaded
+        .write(
+            home.path(),
+            &Scope::You,
+            &key,
+            Some(Value::Switch(true)),
+            None,
+        )
+        .expect("the switch is stored");
+    assert!(written.resolved.updates_auto());
+    let text = std::fs::read_to_string(user_file(home.path())).expect("the file was written");
+    assert!(
+        text.contains("[updates]") && text.contains("auto = true"),
+        "{text}"
+    );
+}
