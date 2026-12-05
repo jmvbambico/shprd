@@ -139,7 +139,7 @@ Goal: shprd knows which agents exist, can run, and have quota.
 | M3.2 | Models: list per CLI where possible; `program/model` + effort parsing; `shprd set` | `shprd-roster/src/models.rs`, `shprd/src/cmd/set.rs` | S |
 | M3.3 | Quota probes: Claude OAuth usage and Codex wham usage; kilo profile; cache and 429 fallback | `shprd-roster/src/quota/` | M |
 | M3.4 | Skills: discover global + native per CLI **in the launch environment**, compat list, folder-hash change detection | `shprd-roster/src/skills.rs`, `data/skills/compat.toml` | M |
-| M3.5 | Clean launch environment builder (strip push credentials, drop og-style overrides) | `shprd-roster/src/env.rs` | S |
+| M3.5 | Clean launch environment builder (strip push credentials, drop the old harness's env overrides) | `shprd-roster/src/env.rs` | S |
 | M3.6 | `shprd doctor` | `shprd/src/cmd/doctor.rs` | S |
 
 Lanes: M3.0 first (same file as later roster work); then M3.1 ∥ M3.3 ∥ M3.4 ∥ M3.5; then M3.2 ∥ M3.6.
