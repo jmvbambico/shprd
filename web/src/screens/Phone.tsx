@@ -2,7 +2,8 @@
 // sheet), the needs-you strip pinned on Tasks, the Agents tab, the More tab and
 // the four-tab bottom nav.
 
-import { AGENT_STATE_WORD, age, type AgentRow, type SpaceRow } from "../spaces/directory";
+import { AgentRows, GroupedToggle } from "../spaces/AgentList";
+import type { AgentRow, SpaceRow } from "../spaces/directory";
 import { ref } from "../tasks/board";
 
 /** The four bottom tabs. */
@@ -169,57 +170,32 @@ export function NeedsStrip({
   );
 }
 
-/** The Agents tab: every live agent across spaces, grouped by space. */
+/** The Agents tab: every live agent across spaces, in one list or grouped by space. */
 export function AgentsTab({
   agents,
   unchecked,
   read,
+  grouped,
+  onGrouped,
   onAgent,
 }: {
   agents: AgentRow[];
   unchecked: string[];
   read: boolean;
+  grouped: boolean;
+  onGrouped: () => void;
   onAgent: (row: AgentRow) => void;
 }) {
-  const groups: { repo: string; space: string; rows: AgentRow[] }[] = [];
-  for (const row of agents) {
-    let group = groups.find((entry) => entry.repo === row.repo);
-    if (!group) {
-      group = { repo: row.repo, space: row.space, rows: [] };
-      groups.push(group);
-    }
-    group.rows.push(row);
-  }
   return (
     <div className="phone-page" aria-label="Agents">
-      <h1 className="visually-hidden">Agents</h1>
+      <div className="phone-agents-head">
+        <h1 className="visually-hidden">Agents</h1>
+        <span className="phone-agents-count">Agents{read ? ` · ${agents.length}` : ""}</span>
+        <GroupedToggle grouped={grouped} onToggle={onGrouped} />
+      </div>
       {!read ? <p className="side-empty">Not checked yet.</p> : null}
       {read && agents.length === 0 ? <p className="side-empty">No agents running.</p> : null}
-      {groups.map((group) => (
-        <section key={group.repo} aria-label={group.space}>
-          <h2>{group.space}</h2>
-          <ul className="agent-list">
-            {group.rows.map((row) => (
-              <li key={row.key}>
-                <button type="button" className="agent-row" onClick={() => onAgent(row)}>
-                  <span className={`agent-state state-${row.state}`} aria-hidden="true" />
-                  <span className="agent-text">
-                    <span className="agent-line">
-                      {row.task ? <b>{ref(row.task)} </b> : null}
-                      {row.title}
-                    </span>
-                    <span className="agent-role">{row.role}</span>
-                    <span className="agent-role">
-                      {AGENT_STATE_WORD[row.state]}
-                      {age(row.sinceMs) ? ` · ${age(row.sinceMs)}` : ""}
-                    </span>
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ))}
+      <AgentRows agents={agents} grouped={grouped} onAgent={onAgent} />
       {read && unchecked.length > 0 ? (
         <p className="side-empty" role="status">
           Not checked: {unchecked.join(", ")}.
