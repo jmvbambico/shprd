@@ -188,6 +188,24 @@ fn normalized(path: &Path) -> PathBuf {
         .collect()
 }
 
+/// Whether this service is the person's own, started by their desktop host.
+///
+/// Herdr starts the real service with `HC_*` set, so those variables cannot tell
+/// it from a worker. What a worker cannot have by accident is the pair this
+/// checks: no `agent:` `SHPRD_ACTOR`, and a state dir that is the real one
+/// (`real_state_dir`, `None` when there is no `$HOME`). Pure, so a test passes
+/// both as values.
+fn service_is_own(
+    env: &[(String, String)],
+    state_dir: &Path,
+    real_state_dir: Option<&Path>,
+) -> bool {
+    let agent_actor = env
+        .iter()
+        .any(|(key, value)| key == "SHPRD_ACTOR" && value.starts_with("agent:"));
+    !agent_actor && real_state_dir.is_some_and(|real| normalized(state_dir) == normalized(real))
+}
+
 /// Refuses an agent-started install into the person's real Herdr app home.
 ///
 /// `env` is the environment as data, `app_home` the folder about to be written,
@@ -1142,8 +1160,9 @@ fn upgrade(source: &Source, app_home: &Path, version: &str) -> Result<Upgrade, C
 /// board (the toast) and the tick (the card).
 ///
 /// Never fatal: a failure is a warning, because a service that cannot touch a
-/// layout must still serve. Skipped quietly where an agent-started process would
-/// write into the person's real app home ([`refuse_agent_on_real_home`]).
+/// layout must still serve. Skipped (logged at info) where an agent-started process would
+/// write into the person's real app home ([`refuse_agent_on_real_home`]); the
+/// person's own service ([`service_is_own`]) is let through.
 pub fn upgrade_on_start(home: &Path, state_dir: &Path) {
     let env: Vec<(String, String)> = std::env::vars_os()
         .map(|(k, v)| {
@@ -1158,8 +1177,11 @@ pub fn upgrade_on_start(home: &Path, state_dir: &Path) {
         None => home.join(".config").join("herdr-app"),
     };
     let real_home = env_home(&env).map(|home| home.join(".config").join("herdr-app"));
-    if let Err(why) = refuse_agent_on_real_home(&env, &app_home, real_home.as_deref(), false) {
-        tracing::debug!(%why, "the desktop layout upgrade is skipped");
+    let real_state_dir =
+        env_home(&env).map(|h| shprd_server::state_dir(&shprd_server::state_home(&h, None)));
+    let own = service_is_own(&env, state_dir, real_state_dir.as_deref());
+    if let Err(why) = refuse_agent_on_real_home(&env, &app_home, real_home.as_deref(), own) {
+        tracing::info!(%why, "the desktop layout upgrade is skipped");
         return;
     }
     settle(
@@ -1470,8 +1492,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{
-        Manifest, Source, apply, parents, parse_keys, plan, refuse_agent_on_real_home, settle,
-        sha256,
+        Manifest, Source, apply, parents, parse_keys, plan, refuse_agent_on_real_home,
+        service_is_own, settle, sha256,
     };
     use shprd_server::layout_update::LayoutUpdate;
     use std::path::Path;
@@ -1531,6 +1553,39 @@ mod tests {
     fn no_known_real_home_refuses_nothing() {
         let vars = env(&[("HC_SESSION", "x")]);
         assert!(refuse_agent_on_real_home(&vars, Path::new(REAL), None, false).is_ok());
+    }
+
+    const STATE: &str = "/h/.local/state/shprd";
+
+    #[test]
+    fn the_persons_own_service_is_let_through_with_hc_set() {
+        let vars = env(&[("HC_SCOPE", "x"), ("HERDR_APP_HOME", REAL)]);
+        let own = service_is_own(&vars, Path::new(STATE), Some(Path::new(STATE)));
+        assert!(own);
+        assert!(
+            refuse_agent_on_real_home(&vars, Path::new(REAL), Some(Path::new(REAL)), own).is_ok()
+        );
+    }
+
+    #[test]
+    fn an_agent_actor_is_never_the_persons_own_service() {
+        let vars = env(&[("HC_SCOPE", "x"), ("SHPRD_ACTOR", "agent:SHP-1")]);
+        let own = service_is_own(&vars, Path::new(STATE), Some(Path::new(STATE)));
+        assert!(!own);
+        assert!(
+            refuse_agent_on_real_home(&vars, Path::new(REAL), Some(Path::new(REAL)), own).is_err()
+        );
+    }
+
+    #[test]
+    fn a_private_state_dir_is_not_the_persons_own_service() {
+        let vars = env(&[("HC_SCOPE", "x")]);
+        assert!(!service_is_own(
+            &vars,
+            Path::new("/tmp/p/shprd"),
+            Some(Path::new(STATE))
+        ));
+        assert!(!service_is_own(&vars, Path::new(STATE), None));
     }
 
     #[test]
