@@ -1232,28 +1232,118 @@ export function ago(seconds, now = Date.now() / 1000) {
   return `${Math.floor(gap / 86_400)} d ago`;
 }
 
+/** How long the QR stays open, and how long Copy says "Copied" (ms). */
+export const QR_MS = 60_000;
+export const COPIED_MS = 2_000;
+
 /**
- * The tunnel section as the page draws it: the state word, whether a start is
- * possible with the provider picked, and the words that say why not.
+ * The tunnel program's version as one dim line: its name, its number, and when
+ * it started. The program prints "cloudflared version 2026.12.0 (built ...)":
+ * the name is stripped from the front (so the line never says it twice), and the
+ * build stamp is dropped.
  */
-export function tunnelView(status, picked = null) {
+export function versionLine(provider, version, at = null, now = Date.now() / 1000) {
+  const name = String(provider ?? "").trim();
+  let number = String(version ?? "").split(/\r?\n/)[0].replace(/\s*\((?:built|build)[^)]*\)/gi, "").trim();
+  if (name) {
+    const front = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b[\\s:,-]*`, "i");
+    for (;;) {
+      const next = number.replace(front, "").replace(/^version\b[\s:]*/i, "").trim();
+      if (next === number) break;
+      number = next;
+    }
+  } else {
+    number = number.replace(/^version\b[\s:]*/i, "").trim();
+  }
+  const what = [name, number].filter(Boolean).join(" ");
+  if (!what) return null;
+  const when = Number.isFinite(Number(at)) && at !== null ? ` · started ${ago(at, now)}` : "";
+  return `${what}${when}`;
+}
+
+/**
+ * The QR as boxes: the dark modules of the service's `qr_svg`, as `{ x, y, w, h }`
+ * in the SVG's own units inside a square of `size`, with each row's neighbours
+ * joined. The mods draw an image only from a file, and the link must never reach
+ * a disk, so the modules are drawn as boxes. `null` when the SVG is not one the
+ * service draws.
+ */
+export function qrBoxes(svg) {
+  const text = String(svg ?? "");
+  const box = /viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(text);
+  const path = /<path[^>]*\sd="([^"]*)"/.exec(text);
+  if (!box || !path) return null;
+  const size = Number(box[1]);
+  const rects = [];
+  for (const m of path[1].matchAll(/M(\d+) (\d+)h(\d+)v(\d+)H\d+V\d+/g)) {
+    rects.push({ x: Number(m[1]), y: Number(m[2]), w: Number(m[3]), h: Number(m[4]) });
+  }
+  if (!(size > 0) || rects.length === 0) return null;
+  rects.sort((a, b) => a.y - b.y || a.x - b.x);
+  const joined = [];
+  for (const r of rects) {
+    const last = joined[joined.length - 1];
+    if (last && last.y === r.y && last.h === r.h && last.x + last.w === r.x) last.w += r.w;
+    else joined.push({ ...r });
+  }
+  return { size, rects: joined };
+}
+
+/**
+ * The tunnel section as the page draws it: the state, the pill and the one
+ * action in the heading row, whether a start is possible with the provider
+ * picked, and the words that say why not.
+ *
+ * `busy` is the call that is out (`start` or `stop`); `stale` is `{ at }` when a
+ * read failed after a good one (the last good read's time, in epoch seconds).
+ */
+export function tunnelView(status, picked = null, { busy = null, stale = null, now = Date.now() / 1000 } = {}) {
   if (!status) return null;
   const provider = picked ?? status.default_provider ?? status.providers?.[0]?.id ?? null;
   const chosen = (status.providers ?? []).find((entry) => entry.id === provider) ?? null;
   const needsPassword = chosen?.public_internet === true && status.password_set !== true;
+  const on = status.on === true;
+  const starting = !on && (status.starting === true || busy === "start");
+  const why = on ? null : (status.why ?? null);
+  const live = on ? (status.provider ?? null) : null;
+  const state = stale ? "stale" : on ? "on" : starting ? "starting" : why ? "failed" : "off";
+  const pills = {
+    off: { word: "Off", tone: "off" },
+    starting: { word: "Starting…", tone: "busy" },
+    on: { word: `On · ${live ?? "tunnel"}`, tone: "on" },
+    failed: { word: "Failed", tone: "failed" },
+    stale: { word: `Not checked · last seen ${ago(stale?.at ?? now, now)}`, tone: "stale" },
+  };
+  let action = null;
+  if (state === "on") {
+    action = { kind: "stop", label: busy === "stop" ? "Stopping…" : "Stop tunnel", disabled: busy !== null };
+  } else if (state !== "stale") {
+    const label = state === "starting" ? "Starting…" : state === "failed" ? "Try again" : "Start tunnel";
+    action = { kind: "start", label, disabled: state === "starting" || busy !== null };
+  }
   return {
-    on: status.on === true,
-    starting: status.starting === true,
-    word: status.on ? "On" : status.starting ? "Starting…" : "Off",
+    on,
+    starting,
+    state,
+    pill: pills[state],
+    action,
+    wait: state === "starting" ? `Waiting for ${provider ?? "the provider"} to hand out a link.` : null,
+    word: on ? "On" : starting ? "Starting…" : "Off",
     provider,
     providers: (status.providers ?? []).map((entry) => ({
       id: entry.id,
       word: entry.public_internet ? `${entry.id} · public` : entry.id,
     })),
-    live: status.on ? (status.provider ?? null) : null,
+    live,
     version: status.version ?? null,
-    link: status.on ? (status.link ?? null) : null,
-    why: status.on ? null : (status.why ?? null),
+    versionLine: on ? versionLine(live, status.version, status.at, now) : null,
+    link: on ? (status.link ?? null) : null,
+    qr: on ? (status.qr_svg ?? null) : null,
+    // The link card is shown while on, and also dimmed while a read has failed.
+    card: on,
+    dimmed: state === "stale",
+    noPassword: on && status.password_set !== true,
+    why,
     tailnetUser: status.tailnet_user ?? null,
     needsPassword,
     note: needsPassword ? "A public tunnel needs a login password first: set one in the Login password row below." : null,
