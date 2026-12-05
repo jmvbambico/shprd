@@ -91,6 +91,8 @@ export interface AgentRow {
   title: string;
   /** `Worker · claude`. */
   role: string;
+  /** The program it runs (`claude`), for its icon. */
+  program: string;
   state: "working" | "needs_you" | "idle" | "done";
   /** When it entered this state, ms since the epoch. */
   sinceMs: number | undefined;
@@ -134,6 +136,7 @@ export function agentRows(
         task,
         title,
         role: `${roleTitle(view.role_titles, agent.role)} · ${agent.program}`,
+        program: agent.program,
         state,
         sinceMs: agent.since_ms,
       });
