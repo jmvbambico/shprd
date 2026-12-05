@@ -23,13 +23,17 @@ Do not announce a release on the workflow's green tick alone.
 2. Run the scripted check on the downloaded tarball: `scripts/clean-machine-check.sh ~/Downloads/shprd-<version>-<target>.tar.gz`. It unpacks into a temp folder, runs with a private `HOME`, XDG folders and `HERDR_APP_HOME` (it refuses to start if any equals the real one) with every `HERDR_*` and `HC_*` variable stripped, and prints one line per step: `shprd --version`, `shprd doctor`, `shprd install herdr-desktop` into the private app home (files present, keys merged), then `shprd serve` on a temp repo answering `/api/health` with the same version and serving the web app at `/`. It stops what it started and removes its temp folders. Exit 0 means every step passed.
 3. Then the maintainer's own check: on a fresh macOS user account with Herdr installed, unpack the same tarball, run `shprd install herdr-desktop` and open the shprd layout in Herdr. The script cannot stand in for this: it never runs a real Herdr window.
 
-## Homebrew tap
+## Homebrew formula
 
-After the binaries are attached, the `homebrew` job renders `packaging/homebrew/shprd.rb` with `packaging/homebrew/render.sh <tag>` (version, URLs and sha256s come from the release's `SHA256SUMS`) and pushes it to `Formula/shprd.rb` in the tap repository `jmvbambico/homebrew-shprd`. People then install with `brew install jmvbambico/shprd/shprd`.
+The formula lives in this repo as `Formula/shprd.rb` (Homebrew's tap layout), so there is no separate tap repository and no token. People install with:
 
-Two one-time steps only the maintainer can do:
+```
+brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd
+brew install shprd
+```
 
-1. Create the public repository `jmvbambico/homebrew-shprd` (with at least one commit, such as a README, so the default branch exists).
-2. Add a repository secret named `HOMEBREW_TAP_TOKEN` to `jmvbambico/shprd`: a fine-grained personal access token with **Contents: Read and write** on the `homebrew-shprd` repository only.
+After the binaries are attached, the `formula` job renders `Formula/shprd.rb` from `scripts/homebrew/shprd.rb.in` with `scripts/homebrew/render.sh <tag>` (version, URLs and sha256s come from the release's `SHA256SUMS`) and opens a pull request to `main` from branch `formula/<version>`, titled `shprd <version> formula`, using only `GITHUB_TOKEN`. Merge that pull request to publish the new formula. Pre-release tags (with a `-`) skip the job.
 
-Until the secret exists the job is skipped with a notice in the run summary; it never fails the release.
+One-time setting only the maintainer can change: **Settings › Actions › General › Workflow permissions › Allow GitHub Actions to create and approve pull requests**. Until it is ticked, the job pushes the branch, prints the rendered formula and ends with a notice telling you to tick it (then open the pull request from the branch by hand); it never fails the release.
+
+`brew upgrade shprd` and Settings › Updates keep working for this tap: shprd decides it was installed with Homebrew from the binary living in a `Cellar`, not from a tap name.
