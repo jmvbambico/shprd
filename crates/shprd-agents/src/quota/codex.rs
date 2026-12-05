@@ -1,7 +1,5 @@
 //! Codex (ChatGPT OAuth) usage probe.
 //!
-//! Ported from og installer/og_quota.py.
-//!
 //! The credential is the ChatGPT OAuth token in `<home>/.codex/auth.json`
 //! (`tokens.access_token`, plus `tokens.account_id` for the account header).
 //! The token is never refreshed and never leaves the request header.

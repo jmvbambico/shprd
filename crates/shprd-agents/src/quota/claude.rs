@@ -1,7 +1,5 @@
 //! Claude Code (Anthropic OAuth) usage probe.
 //!
-//! Ported from og installer/og_quota.py.
-//!
 //! The credential comes from the macOS Keychain (`security
 //! find-generic-password`) or, failing that, `<home>/.claude/.credentials.json`.
 //! Only the OAuth access token is read: it is never refreshed (a refresh would
@@ -30,7 +28,7 @@ pub const SOURCE: &str = "anthropic-oauth";
 /// How long `security find-generic-password` may run.
 ///
 /// The Keychain can put up an access dialog, and a process waiting on one never
-/// returns; og bounded the call at 5 s for exactly this reason.
+/// returns; the call is bounded at 5 s for exactly this reason.
 pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a Keychain read was abandoned. Fixed text: no command output, no token.
@@ -114,7 +112,7 @@ impl CredentialSource {
 }
 
 /// Extract `claudeAiOauth.accessToken`, rejecting an API key and an expired
-/// token, exactly as og does.
+/// token.
 fn oauth_token(blob: &Value, now_ms: u64) -> Result<String, QuotaError> {
     let oauth = blob.get("claudeAiOauth").unwrap_or(&Value::Null);
     let token = match oauth.get("accessToken").and_then(Value::as_str) {
@@ -123,7 +121,7 @@ fn oauth_token(blob: &Value, now_ms: u64) -> Result<String, QuotaError> {
     };
     // Only `sk-ant-api*` is a long-lived API key; real Claude Code OAuth
     // access tokens are `sk-ant-oat01-*`, so the whole prefix must not be
-    // rejected (og's rule).
+    // rejected.
     if token.starts_with("sk-ant-api") {
         return Err(QuotaError::Credential("API key is not an OAuth token"));
     }
@@ -146,7 +144,7 @@ pub fn credentials_path(home: &Path) -> PathBuf {
 /// Read the local OAuth token and ask the usage endpoint for this account.
 pub fn probe(ctx: &ProbeContext) -> Result<QuotaReport, QuotaError> {
     let token = CredentialSource::from_ctx(ctx).token(ctx.now_ms)?;
-    // Same request og sends; the User-Agent must look like Claude Code or the
+    // Same request Claude Code sends; the User-Agent must look like Claude Code or the
     // endpoint rejects the OAuth token.
     let headers = [
         ("Authorization", format!("Bearer {token}")),

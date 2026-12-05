@@ -1,6 +1,4 @@
 //! On-disk quota cache: `<home>/.shprd/cache/quota.json`.
-//!
-//! Ported from og installer/og_quota.py.
 
 use std::collections::BTreeMap;
 use std::fs;
