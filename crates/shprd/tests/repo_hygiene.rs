@@ -49,13 +49,12 @@ fn rule_flags_known_offenders() {
 }
 
 #[test]
-fn no_tracked_proof_artefacts() {
+fn no_tracked_proof_artefacts() -> std::io::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = Command::new("git")
         .args(["ls-files", "-z"])
         .current_dir(&root)
-        .output()
-        .expect("run git ls-files");
+        .output()?;
     assert!(out.status.success(), "git ls-files failed");
     let listing = String::from_utf8_lossy(&out.stdout);
     let offenders: Vec<String> = listing
@@ -68,4 +67,5 @@ fn no_tracked_proof_artefacts() {
         "tracked proof artefacts (keep them under .shprd/proof/, never commit):\n{}",
         offenders.join("\n")
     );
+    Ok(())
 }
