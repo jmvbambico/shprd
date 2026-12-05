@@ -338,7 +338,27 @@ export function confirms(echo, message) {
   const held = message.attachments ?? [];
   // A line with no files yet is a Claude line whose `[Image: source]` line has not been read: still this turn.
   if (echo.files.length === 0) return held.length === 0;
-  return held.length === 0 || held.length === echo.files.length;
+  if (held.length === 0) return true;
+  if (held.length !== echo.files.length) return false;
+  // The service copies a file into the message's folder as `N-name` (and may tidy the name), so the files are
+  // matched by their tidied names, each used once, never by the full path.
+  const left = (echo.chips ?? []).map((chip) => tidyName(chip.name !== "" ? chip.name : chip.path));
+  if (left.length !== echo.files.length) return true;
+  for (const chip of attachmentsOf(held)) {
+    const at = left.indexOf(tidyName(chip.name));
+    if (at === -1) return false;
+    left.splice(at, 1);
+  }
+  return true;
+}
+
+/**
+ * A file name as two copies of one file agree on it (the service's `safe_name`: other characters one `_`, no
+ * leading `.` or `_`, at most 80 characters): compared in lower case, so either spelling meets the other.
+ */
+function tidyName(name) {
+  const tidy = String(name).replace(/^\d+-/, "").toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/^[._]+/, "").replace(/_+$/, "");
+  return tidy.slice(0, 80);
 }
 
 /** How long an echo waits for its own line before another line of the same turn replaces it. */

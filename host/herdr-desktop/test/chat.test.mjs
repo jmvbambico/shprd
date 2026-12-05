@@ -1340,13 +1340,21 @@ test("an echo settles against the line Claude rewrote: words and files, no dupli
 });
 
 test("an image alone and two images each settle one echo", () => {
-  const alone = echoOf({ text: "", attachments: [{ path: "/t/a.png", name: "a.png" }] }, 100_000);
+  const alone = echoOf({ text: "", attachments: [{ path: "/t/Screenshot 2026-12-05 at 10.15.03 PM.png", name: "Screenshot 2026-12-05 at 10.15.03 PM.png" }] }, 100_000);
   assert.deepEqual(settleEchoes([alone], [normalize({ role: "user", text: "", at_ms: 100_100, attachments: [SHOT] })], 100_200), []);
   const two = echoOf({ text: "compare these", attachments: [{ path: "/t/a.png", name: "a.png" }, { path: "/t/b.png", name: "b.png" }] }, 100_000);
   const turn = normalize({ role: "user", text: "compare these", at_ms: 100_100, attachments: ["/x/1-a.png", "/x/2-b.png"] });
   assert.deepEqual(settleEchoes([two], [turn], 100_200), []);
   const one = normalize({ role: "user", text: "compare these", at_ms: 100_100, attachments: ["/x/1-a.png"] });
   assert.deepEqual(settleEchoes([two], [one], 100_200), [two], "a different number of files is another message");
+});
+
+test("an echo is matched on the file names, not just their count", () => {
+  const sent = echoOf({ text: "see", attachments: [{ path: "/t/a.png", name: "a.png" }] }, 100_000);
+  const same = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-a.png"] });
+  const other = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-other.png"] });
+  assert.deepEqual(settleEchoes([sent], [same], 100_200), []);
+  assert.deepEqual(settleEchoes([sent], [other], 100_200), [sent], "same words, another file: another turn");
 });
 
 test("an echo no line matches is dropped after its grace once a line of its turn exists; a plain echo is not", () => {

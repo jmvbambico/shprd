@@ -3088,21 +3088,22 @@ mod tests {
         assert!(summary.ends_with('…'));
         assert_eq!(clip("one\ntwo"), "one");
     }
-    /// A recorded Claude Code conversation, read the way a page reads it.
+    /// A recorded Claude Code conversation, read the way a page reads it: the
+    /// real `read` (from the start) and `read_tail`, through the delivery check,
+    /// which must agree.
     fn claude_fixture(name: &str) -> Vec<Message> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/claude-attachments")
             .join(name);
-        let text = std::fs::read_to_string(path).unwrap();
-        let lines: Vec<(usize, Message)> = text
-            .lines()
-            .filter_map(|raw| parse_line(TranscriptFormat::ClaudeJsonl, raw.as_bytes()))
-            .enumerate()
-            .collect();
-        fold_attachments(lines)
-            .into_iter()
-            .map(|(_, m)| m)
-            .collect()
+        let transcript = super::Transcript {
+            format: TranscriptFormat::ClaudeJsonl,
+            session: "fixture".to_owned(),
+            source: super::Source::File(path),
+        };
+        let forward = transcript.read("").unwrap().messages;
+        let tail = transcript.read_tail().unwrap().messages;
+        assert_eq!(forward, tail, "the two reads of {name} differ");
+        forward
     }
 
     #[test]
