@@ -355,6 +355,7 @@ mod tests {
                 version: None,
                 run: None,
                 last_tick: None,
+                layout_updated: None,
                 hint: Some("no tasks yet: say what you want in the chat".to_owned()),
                 tasks: vec![],
                 agents: vec![],

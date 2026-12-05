@@ -1159,6 +1159,8 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     let (folded, _) = folded.map_err(|err| ApiReject::internal(err.to_string()))?;
     let mut snapshot = crate::snapshot::snapshot(&folded, SystemClock.now_ms());
     snapshot.last_tick = last.as_ref().map(crate::dto::LastTickDto::from);
+    snapshot.layout_updated = crate::layout_update::LayoutUpdate::read(&state.state_dir)
+        .and_then(|record| record.updated_to);
     // A Ready task the engine lands by itself is Landing, never the person's.
     let landing = {
         let (repo, home) = (state.repo.clone(), state.home.clone());

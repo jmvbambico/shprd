@@ -275,6 +275,26 @@ export function passItem(state) {
   };
 }
 
+/**
+ * The toast that says shprd brought the installed layout up to date, or null.
+ *
+ * The service puts the version in the snapshot (`layout_updated`) when its start
+ * did the update; the id is keyed on the version, so one update is one toast. A
+ * reader that keeps showing the board must also remember it told it (see the
+ * mod's `layoutTold`), or the toast would come back each time it expires.
+ */
+export function layoutItem(state) {
+  const version = String(state?.layout_updated ?? "").trim();
+  if (!version) return null;
+  return {
+    id: `layout:${version}`,
+    level: "success",
+    title: `shprd's layout was updated to ${version}`,
+    body: "Your own edits were kept.",
+    task: "",
+  };
+}
+
 /** Everything one reading of the service asks for: the news, then the pass. */
 export function fromSnapshot(changes, state) {
   const items = newsItems(changes, state);
