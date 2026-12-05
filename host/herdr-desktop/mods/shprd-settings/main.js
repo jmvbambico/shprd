@@ -80,6 +80,9 @@ import {
   withLine,
   workerLines,
   tunnelView,
+  qrBoxes,
+  QR_MS,
+  COPIED_MS,
   passwordRequest,
   passwordWord,
   maskLink,
@@ -268,6 +271,17 @@ export default class Settings extends View {
     /** The provider picked for a start, and whether the link is showing. */
     this.provider = null;
     this.revealed = false;
+    /** The QR open in the link card, its 60 s timer, and the "Copied" word's. Never kept past the window. */
+    this.qrOpen = false;
+    this.qrTimer = null;
+    this.copied = false;
+    this.copiedTimer = null;
+    /** Set when the link changed while it was showing: both are hidden and the card says so. */
+    this.linkChanged = false;
+    /** The last good tunnel read (`{ data, at }`) and whether the latest read failed after it. */
+    this.tunnelGood = null;
+    this.tunnelStale = null;
+    this.tunnelLink = null;
     /** `start`, `stop`, `logout` or a session id while that call is out. */
     this.remoteBusy = null;
     /** The id a new role gets, typed into a box made on the first Add. */
@@ -1066,9 +1080,70 @@ export default class Settings extends View {
       const first = password.data.set !== true ? "next" : password.data.key !== true ? "unlock" : null;
       if (first) this.pwBox(first)?.focus?.();
     }
-    this.tunnelRead = tunnel;
+    this.takeTunnel(tunnel);
     this.sessionRead = sessions;
     this.cx.notify();
+  }
+
+  /**
+   * Takes a tunnel read. A read that fails after a good one keeps the good one
+   * on the page as stale ("Not checked"); a link that changed hides the link and
+   * the QR it was showing.
+   */
+  takeTunnel(read) {
+    if (read?.error && this.tunnelGood) {
+      this.tunnelStale = { at: this.tunnelGood.at };
+      this.tunnelRead = { data: this.tunnelGood.data };
+      return;
+    }
+    this.tunnelStale = null;
+    if (read?.data) {
+      const link = read.data.on ? (read.data.link ?? null) : null;
+      if (this.tunnelGood && this.tunnelLink !== link && (this.revealed || this.qrOpen) && this.tunnelLink !== null) {
+        this.hideQr();
+        this.revealed = false;
+        this.linkChanged = true;
+      }
+      this.tunnelLink = link;
+      this.tunnelGood = { data: read.data, at: Date.now() / 1000 };
+    }
+    this.tunnelRead = read;
+  }
+
+  /** Hides the QR and cancels its timer. */
+  hideQr() {
+    this.qrOpen = false;
+    this.qrTimer?.cancel?.();
+    this.qrTimer = null;
+  }
+
+  /** Opens the QR for 60 s: its own click, never part of Reveal. */
+  showQr() {
+    this.linkChanged = false;
+    this.qrOpen = true;
+    this.qrTimer?.cancel?.();
+    const token = {};
+    this.qrToken = token;
+    const timer = this.cx?.timer?.after?.(QR_MS, () => {
+      if (this.qrToken !== token) return;
+      this.hideQr();
+      this.cx?.notify?.();
+    });
+    this.qrTimer = timer ?? null;
+    this.cx?.notify?.();
+  }
+
+  /** Copies the whole link, masked or not; says "Copied" for 2 s. */
+  copyLink(link, cx = this.cx) {
+    if (!link) return;
+    cx?.write_to_clipboard?.(link);
+    this.copied = true;
+    this.copiedTimer?.cancel?.();
+    this.copiedTimer = this.cx?.timer?.after?.(COPIED_MS, () => {
+      this.copied = false;
+      this.cx?.notify?.();
+    }) ?? null;
+    this.cx?.notify?.();
   }
 
   /** Starts or stops the tunnel; the service's own sentence is shown if it refuses. */
@@ -1079,12 +1154,17 @@ export default class Settings extends View {
     this.cx.notify();
     try {
       const view = tunnelView(this.tunnelRead?.data, this.provider);
+      if (kind === "stop") {
+        this.hideQr();
+        this.revealed = false;
+      }
       const reply =
         kind === "start"
           ? await this.client.startTunnel(view?.provider)
           : await this.client.call("POST", "/api/tunnels/stop", { body: {} });
-      this.tunnelRead = { data: reply };
+      this.takeTunnel({ data: reply });
       this.revealed = false;
+      if (kind === "stop") this.hideQr();
     } catch (err) {
       this.refusal = refused("tunnel", err);
     }
@@ -1426,6 +1506,7 @@ export default class Settings extends View {
       return;
     }
     this.closed = true;
+    this.hideQr();
     settingsWindowClosed(this.window_);
     closeOverlay(props()?.overlay);
   }
@@ -1475,6 +1556,7 @@ export default class Settings extends View {
    */
   async close(cx = this.cx) {
     this.closed = true;
+    this.hideQr();
     await this.flush(cx);
     settingsWindowClosed(this.window_);
   }
@@ -1592,6 +1674,7 @@ export default class Settings extends View {
               press(() => {
                 this.closePopup();
                 this.page = page.id;
+                if (page.id !== "remote") this.hideQr();
                 this.refusal = null;
                 this.saved = null;
                 this.keepKeyboard();
@@ -2376,59 +2459,57 @@ export default class Settings extends View {
     return null;
   }
 
-  /** The tunnel: one status row (Off / Starting… / On at <hidden link>) with Start or Stop, then the provider. */
+  /**
+   * The tunnel: the heading row holds the state pill and the one action; while on,
+   * the link sits in its own card (masked link, Reveal, Copy, Show QR) with the QR
+   * opening inside it; one dim line says what carries it and since when.
+   */
   tunnelSection(t, colors) {
     const read = this.tunnelRead;
     const missing = this.remoteNote(t, colors, read, "the tunnel");
-    const blocks = [this.heading(t, "Tunnel")];
-    if (missing) return v_flex().w_full().children([...blocks, missing]);
-    const view = tunnelView(read.data, this.provider);
-    const starting = view.starting || this.remoteBusy === "start";
-    const dot = div().w(7).h(7).flex_none().rounded(4).bg(view.on ? colors.green : t.dim);
-    let about = starting && !view.on ? "Starting…" : view.word;
-    if (view.on && view.link) {
-      about = h_flex()
-        .gap(6)
-        .items_center()
-        .child("On at")
-        .child(
-          div()
-            .min_w(0)
-            .truncate()
-            .font_family("JetBrains Mono")
-            .text_size(TEXT.id)
-            .text_color(t.muted)
-            .child(this.revealed ? view.link : maskLink(view.link)),
-        )
-        .child(
-          link(t, "tunnel-reveal", this.revealed ? "Hide" : "Reveal", () => {
-            this.revealed = !this.revealed;
-            this.cx.notify();
-          }),
-        );
-    }
-    const action = view.on
-      ? button(t, "tunnel-stop", this.remoteBusy === "stop" ? "Stopping…" : "Stop tunnel", {
-          disabled: this.remoteBusy !== null,
-          onClick: () => this.tunnelCall("stop"),
+    if (missing) return v_flex().w_full().children([this.heading(t, "Tunnel"), missing]);
+    const view = tunnelView(read.data, this.provider, { busy: this.remoteBusy, stale: this.tunnelStale });
+    const tones = { off: t.dim, busy: t.muted, on: colors.green, failed: colors.red, stale: colors.amber };
+    const hue = tones[view.pill.tone];
+    const mark =
+      view.pill.tone === "busy"
+        ? icon("spinner", 12, hue).spin(1000)
+        : div().w(7).h(7).flex_none().rounded(4).bg(hue);
+    const pill = h_flex()
+      .id("tunnel-pill")
+      .gap(6)
+      .items_center()
+      .px(8)
+      .h(H.xs)
+      .rounded(RADIUS.control)
+      .bg(t.raised)
+      .text_size(TEXT.label)
+      .text_color(hue)
+      .child(mark)
+      .child(div().whitespace_nowrap().child(view.pill.word));
+    const action = view.action
+      ? button(t, `tunnel-${view.action.kind}`, view.action.label, {
+          disabled: view.action.disabled,
+          onClick: () => this.tunnelCall(view.action.kind),
         })
-      : button(t, "tunnel-start", starting ? "Starting…" : "Start tunnel", {
-          disabled: starting || this.remoteBusy !== null,
-          onClick: () => this.tunnelCall("start"),
-        });
-    blocks.push(
-      this.row(t, {
-        title: h_flex().gap(8).items_center().child(dot).child("Status"),
-        about,
-        control: action,
-      }),
-    );
-    if (view.on && view.live) {
-      blocks.push(note(t, `Carried by ${view.live}${view.version ? ` ${view.version}` : ""}.`));
+      : link(t, "tunnel-check", "Check again", () => this.readRemote());
+    const blocks = [
+      h_flex()
+        .w_full()
+        .gap(12)
+        .items_center()
+        .child(div().flex_1().min_w(0).child(this.heading(t, "Tunnel")))
+        .child(pill)
+        .child(action),
+    ];
+    if (view.wait) blocks.push(note(t, view.wait));
+    if (view.state === "failed" && view.why) blocks.push(this.failureBox(t, colors, view.why));
+    if (view.card) blocks.push(this.linkCard(t, colors, view));
+    if (view.card && view.versionLine) {
+      blocks.push(div().px(12).py(4).text_size(TEXT.id).text_color(t.dim).child(view.versionLine));
     }
-    if (view.why) blocks.push(note(t, view.why));
     if (view.tailnetUser) blocks.push(note(t, `Signed in through Tailscale as ${view.tailnetUser}.`));
-    if (!view.on) {
+    if (!view.on && view.state !== "starting") {
       const options = view.providers.map((entry) => ({ id: entry.id, label: entry.word }));
       const shown = view.providers.find((entry) => entry.id === view.provider)?.word ?? "Choose";
       blocks.push(
@@ -2448,6 +2529,120 @@ export default class Settings extends View {
       if (view.note) blocks.push(note(t, view.note));
     }
     return v_flex().w_full().children(blocks);
+  }
+
+  /** The service's sentence about a failed tunnel, in the red box. */
+  failureBox(t, colors, text) {
+    return v_flex()
+      .id("tunnel-failure")
+      .mx(12)
+      .my(6)
+      .p(8)
+      .rounded(RADIUS.card)
+      .border_1()
+      .border_color(colors.red)
+      .child(div().text_size(TEXT.label).line_height("17px").text_color(colors.red).child(text));
+  }
+
+  /** The link's own card: the link, Reveal, Copy, Show QR, the warning, and the QR when it is open. */
+  linkCard(t, colors, view) {
+    const off = view.dimmed;
+    const shown = view.link ?? "";
+    const qr = this.qrOpen && !off ? qrBoxes(view.qr) : null;
+    const card = v_flex()
+      .id("tunnel-card")
+      .w_full()
+      .gap(8)
+      .p(12)
+      .mt(6)
+      .rounded(RADIUS.card)
+      .border_1()
+      .border_color(t.border)
+      .when(off, (el) => el.opacity(0.5))
+      .child(
+        h_flex()
+          .gap(10)
+          .items_center()
+          .child(
+            div()
+              .id("tunnel-link")
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .font_family("JetBrains Mono")
+              .text_size(TEXT.id)
+              .text_color(t.muted)
+              .child(this.revealed && !off ? shown : maskLink(shown)),
+          )
+          .child(
+            link(t, "tunnel-reveal", this.revealed ? "Hide" : "Reveal", () => {
+              this.linkChanged = false;
+              this.revealed = !this.revealed;
+              this.cx.notify();
+            }, off),
+          )
+          .child(
+            button(t, "tunnel-copy", this.copied ? "Copied" : "Copy", {
+              size: "xs",
+              disabled: off || !shown,
+              onClick: (_event, cx) => this.copyLink(shown, cx),
+            }),
+          )
+          .child(
+            button(t, "tunnel-qr", this.qrOpen ? "Hide QR" : "Show QR", {
+              size: "xs",
+              disabled: off || !view.qr,
+              onClick: () => {
+                if (this.qrOpen) this.hideQr();
+                else this.showQr();
+                this.cx.notify();
+              },
+            }),
+          ),
+      );
+    if (qr) card.child(this.qrTile(t, qr));
+    card.child(
+      div()
+        .text_size(TEXT.id)
+        .line_height("16px")
+        .text_color(t.dim)
+        .child(
+          this.linkChanged
+            ? "The link changed. Show it again."
+            : "Anyone with this link reaches the login page. Share it only with yourself.",
+        ),
+    );
+    if (view.noPassword) {
+      card.child(
+        div()
+          .id("tunnel-no-password")
+          .text_size(TEXT.id)
+          .line_height("16px")
+          .text_color(colors.amber)
+          .child("No login password is set, so nobody can sign in through this link yet. Set one in Login password below."),
+      );
+    }
+    return card;
+  }
+
+  /** The QR: a white tile of boxes (the link never touches a file), and what to do with it. */
+  qrTile(t, qr) {
+    const side = 200;
+    const scale = side / qr.size;
+    const tile = div().id("tunnel-qr-tile").relative().w(side).h(side).flex_none().bg("#ffffff").rounded(4);
+    for (const r of qr.rects) {
+      tile.child(div().absolute().left(r.x * scale).top(r.y * scale).w(r.w * scale).h(r.h * scale).bg("#000000"));
+    }
+    return v_flex()
+      .gap(8)
+      .child(tile)
+      .child(
+        div()
+          .text_size(TEXT.id)
+          .line_height("16px")
+          .text_color(t.dim)
+          .child("Scan with your phone's camera. Anyone who sees this code can reach the login page."),
+      );
   }
 
   /**
