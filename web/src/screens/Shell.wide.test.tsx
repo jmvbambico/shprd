@@ -106,6 +106,14 @@ function routes(extra: Record<string, ReturnType<typeof json>> = {}) {
 const mount = (api: ReturnType<typeof scripted>["api"]) =>
   render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
 
+/** The test environment has no localStorage: a small one, so "Grouped" can be remembered. */
+const memory = new Map<string, string>();
+vi.stubGlobal("localStorage", {
+  getItem: (key: string) => memory.get(key) ?? null,
+  setItem: (key: string, value: string) => void memory.set(key, value),
+  removeItem: (key: string) => void memory.delete(key),
+});
+
 describe("the wide window", () => {
   it("lists every space with its branch, the open one with its tasks, and every agent", async () => {
     const { api } = scripted(routes());
@@ -126,6 +134,22 @@ describe("the wide window", () => {
     expect(await screen.findByRole("button", { name: "Tunnel on" })).toBeDefined();
     expect(screen.getByRole("tab", { name: "Assistant" })).toBeDefined();
     expect(within(screen.getByRole("group", { name: "Panel" })).getByRole("button", { name: "Graph" })).toBeDefined();
+  });
+
+  it("the Agents header has a Grouped switch: off by default, on puts agents under their space, remembered", async () => {
+    globalThis.localStorage.removeItem("agents.grouped");
+    const { api } = scripted(routes());
+    mount(api);
+    const nav = await screen.findByRole("navigation", { name: "Spaces and agents" });
+    const toggle = await within(nav).findByRole("switch", { name: "Grouped" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(await within(nav).findByText(/shprd · working · 3m/)).toBeDefined();
+    expect(within(nav).queryByRole("region", { name: "shprd" })).toBeNull();
+    fireEvent.click(toggle);
+    expect(globalThis.localStorage.getItem("agents.grouped")).toBe("true");
+    expect(within(nav).getByRole("region", { name: "shprd" })).toBeDefined();
+    expect(within(nav).getByText(/^working · 3m/)).toBeDefined();
+    globalThis.localStorage.removeItem("agents.grouped");
   });
 
   it("opens the first listed space and reads its board with ?repo= from the first request", async () => {

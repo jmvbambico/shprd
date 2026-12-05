@@ -121,6 +121,14 @@ function mount() {
   return calls;
 }
 
+/** The test environment has no localStorage: a small one, so "Grouped" can be remembered. */
+const memory = new Map<string, string>();
+vi.stubGlobal("localStorage", {
+  getItem: (key: string) => memory.get(key) ?? null,
+  setItem: (key: string, value: string) => void memory.set(key, value),
+  removeItem: (key: string) => void memory.delete(key),
+});
+
 describe("the phone: space picker", () => {
   it("makes the title the picker, lists every space and writes ?repo=", async () => {
     const calls = mount();
@@ -155,7 +163,22 @@ describe("the phone: tabs", () => {
     expect(within(nav).getByLabelText("2 working")).toBeDefined();
   });
 
-  it("Agents groups every live agent by space, and a tap in another space switches and opens its task", async () => {
+  it("Agents is one list by default (each row names its space), and Grouped is remembered", async () => {
+    globalThis.localStorage.removeItem("agents.grouped");
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /Agents/ }));
+    const toggle = await screen.findByRole("switch", { name: "Grouped" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("region", { name: "jmanager" })).toBeNull();
+    expect(screen.getByText(/jmanager · working/)).toBeDefined();
+    fireEvent.click(toggle);
+    expect(globalThis.localStorage.getItem("agents.grouped")).toBe("true");
+    expect(screen.getByRole("region", { name: "jmanager" })).toBeDefined();
+    globalThis.localStorage.removeItem("agents.grouped");
+  });
+
+  it("Agents groups every live agent by space when Grouped is on, and a tap in another space switches and opens its task", async () => {
+    globalThis.localStorage.setItem("agents.grouped", "true");
     mount();
     fireEvent.click(await screen.findByRole("button", { name: /Agents/ }));
     const other = await screen.findByRole("region", { name: "jmanager" });
@@ -164,6 +187,7 @@ describe("the phone: tabs", () => {
     fireEvent.click(within(other).getByRole("button", { name: /Other repo task/ }));
     await screen.findByRole("button", { name: /Space: jmanager/ });
     expect(globalThis.location.search).toBe("?repo=b2");
+    globalThis.localStorage.removeItem("agents.grouped");
   });
 
   it("Chat is the coordinator's with Terminal as its switch; More has Settings and Sign out", async () => {
