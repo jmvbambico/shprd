@@ -101,3 +101,51 @@ jobs:
             gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${flags[@]}"
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+
+  # After the binaries are uploaded, publish the Homebrew formula to the tap.
+  # Skipped with a notice (never a failure) when HOMEBREW_TAP_TOKEN is not set.
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: Check the tap token
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap update. See docs/release.md."
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Checkout
+        if: env.SKIP != '1'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - name: Render the formula from the release's SHA256SUMS
+        if: env.SKIP != '1'
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          packaging/homebrew/render.sh "$TAG" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/shprd.rb"
+          cat "$RUNNER_TEMP/shprd.rb"
+
+      - name: Push it to the tap
+        if: env.SKIP != '1'
+        run: |
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/jmvbambico/homebrew-shprd.git" "$RUNNER_TEMP/tap"
+          cd "$RUNNER_TEMP/tap"
+          mkdir -p Formula
+          cp "$RUNNER_TEMP/shprd.rb" Formula/shprd.rb
+          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
+            echo "Formula already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/shprd.rb
+          git commit -m "shprd ${TAG#v}"
+          git push origin HEAD
