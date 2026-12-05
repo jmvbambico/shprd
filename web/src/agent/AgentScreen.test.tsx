@@ -17,7 +17,7 @@ afterEach(cleanup);
 
 const QUIET: Answer = () => new Promise<Response>(() => undefined);
 
-const fakeScreen = (): Screen => ({ show: () => undefined, focus: () => undefined, dispose: () => undefined });
+const fakeScreen = (): Screen => ({ show: () => undefined, scrollToBottom: () => undefined, onBottom: () => undefined, focus: () => undefined, dispose: () => undefined });
 
 function snapshot(tasks: Array<{ id: string; title: string }>) {
   return { tasks };

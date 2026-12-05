@@ -68,7 +68,7 @@ pub const MAX_SCREEN: usize = 1024 * 1024;
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many lines of the pane one read asks for.
-pub const READ_LINES: usize = 200;
+pub const READ_LINES: usize = 5000;
 
 /// How often the pane is looked at while its screen moves.
 const POLL: Duration = Duration::from_millis(400);
