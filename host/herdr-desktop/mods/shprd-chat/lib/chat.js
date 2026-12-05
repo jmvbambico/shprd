@@ -352,9 +352,13 @@ export function confirms(echo, message) {
   return true;
 }
 
-/** A file name as two copies of one file agree on it: lower case, runs of other characters one `_`. */
+/**
+ * A file name as two copies of one file agree on it (the service's `safe_name`: other characters one `_`, no
+ * leading `.` or `_`, at most 80 characters): compared in lower case, so either spelling meets the other.
+ */
 function tidyName(name) {
-  return String(name).replace(/^\d+-/, "").toLowerCase().replace(/[^a-z0-9.]+/g, "_");
+  const tidy = String(name).replace(/^\d+-/, "").toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/^[._]+/, "").replace(/_+$/, "");
+  return tidy.slice(0, 80);
 }
 
 /** How long an echo waits for its own line before another line of the same turn replaces it. */
