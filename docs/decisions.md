@@ -209,3 +209,13 @@ M11 is finished on `integration/m11`, and the way work is done changes with it.
   release (with Linux binaries), the cross-machine spikes, Rex and tuios (last)
   follow it, in that order. M14 keeps its number. See
   [plan.md](plan.md#m14--v010).
+
+## 2026-12-05
+
+- **Updates reach people through the shprd install, not the gallery.** The
+  person asked for updates to reach people who already installed the layout.
+  Herdr never updates gallery copies of a layout, so the supported path is the
+  shprd install: `brew upgrade shprd` updates the binary, and the desktop
+  layout is brought up to the running version afterwards, keeping the person's
+  edits. Settings gets an Updates page (Auto-update off by default). See
+  [plan.md](plan.md#m14--v010).
