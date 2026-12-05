@@ -451,14 +451,14 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
   ].filter((part): part is string => part !== null);
   const panelBody = (
     <>
-      <div className="seg" role="group" aria-label="Panel">
+      <div className="wseg" role="group" aria-label="Panel">
         {(["tasks", "graph"] as const).map((name) => (
-          <button key={name} type="button" className="seg-button" aria-pressed={panel === name} onClick={() => setPanel(name)}>
+          <button key={name} type="button" className="wseg-button" aria-pressed={panel === name} onClick={() => setPanel(name)}>
             {name === "tasks" ? "Tasks" : "Graph"}
           </button>
         ))}
         {layout === "tablet" ? (
-          <button type="button" className="quiet seg-close" aria-label="Close tasks" onClick={() => setDrawer(false)}>
+          <button type="button" className="quiet wseg-close" aria-label="Close tasks" onClick={() => setDrawer(false)}>
             ×
           </button>
         ) : null}
@@ -467,7 +467,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
         {panel === "graph" ? (
           <GraphScreen client={client} />
         ) : thread !== null ? (
-          <TaskThread client={client} board={board} taskId={thread} onBack={() => setThread(null)} onReview={review} />
+          <TaskThread client={client} board={board} taskId={thread} onBack={() => setThread(null)} onReview={review} chatInPane />
         ) : (
           <TasksScreen
             client={client}

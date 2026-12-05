@@ -64,12 +64,13 @@ describe("Shell: tasks", () => {
       "GET /api/settings": json(200, { values: [], problems: [] }),
     });
 
-  it("opens a task's thread beside the list on a desktop, and its Accept card as a modal", async () => {
+  it("opens a task as a tab with its thread in the panel on a desktop, and its Accept card as a modal", async () => {
     Object.defineProperty(globalThis, "innerWidth", { value: 1280, configurable: true, writable: true });
     const { api } = scripted(routes());
     render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
     fireEvent.click((await screen.findAllByText("Add the board"))[0]!);
-    expect(await screen.findByRole("tab", { name: "Chat" })).toBeDefined();
+    expect(await screen.findByRole("tab", { name: "T1" })).toBeDefined();
+    expect(document.querySelector(".wpanel .thread")).not.toBeNull();
     expect(document.querySelector(".thread-sheet")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Review" }));
     const dialog = await screen.findByRole("dialog", { name: /Accept T1\?|T1/ });
