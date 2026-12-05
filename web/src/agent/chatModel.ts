@@ -113,7 +113,18 @@ export function normalize(message: ChatMessageDto): ChatMessageDto {
       ? message.tools.map((tool) => ({ name: String(tool.name ?? "tool"), summary: String(tool.summary ?? "") }))
       : [],
     at_ms: Number.isFinite(message.at_ms) ? message.at_ms : null,
-  } as ChatMessageDto;
+    attachments: Array.isArray(message.attachments) ? message.attachments.filter((path) => typeof path === "string" && path !== "") : [],
+  };
+}
+
+/**
+ * The name a file chip shows for an attached file's path: the file's own name,
+ * minus the `N-` the service puts before it when it copies the file into the
+ * message's folder.
+ */
+export function attachmentName(path: string): string {
+  const base = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+  return base.replace(/^\d+-/, "");
 }
 
 /** Whether a message came from the person, which decides its side. */

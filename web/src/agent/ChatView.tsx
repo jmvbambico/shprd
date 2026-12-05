@@ -13,6 +13,7 @@ import type { ChatMessageDto } from "../gen";
 import {
   COORDINATOR,
   WORDS,
+  attachmentName,
   emptyWords,
   folding,
   mine,
@@ -313,12 +314,22 @@ function Bubble({ message, open, onToggle }: { message: ChatMessageDto; open: bo
   const shown = useMemo(() => folding(message.text, open), [message.text, open]);
   const html = useMemo(() => renderMarkdown(shown.text, mine(message)), [shown.text, message]);
   const time = when(message.at_ms);
+  const files = message.attachments ?? [];
   return (
     <article className="chat-row" data-from={message.role === "news" ? "news" : mine(message) ? "you" : "agent"}>
-      {message.text.trim() !== "" ? (
+      {message.text.trim() !== "" || files.length > 0 ? (
         <div className="chat-bubble">
           {/* The markup is DOMPurify's output: a short tag list, http(s) links only. */}
-          <div className="md" onClick={onCopyClick} dangerouslySetInnerHTML={{ __html: html }} />
+          {message.text.trim() !== "" ? <div className="md" onClick={onCopyClick} dangerouslySetInnerHTML={{ __html: html }} /> : null}
+          {files.length > 0 ? (
+            <ul className="chat-files">
+              {files.map((path, index) => (
+                <li key={index} className="chat-file" title={path}>
+                  <span aria-hidden="true">📎</span> {attachmentName(path)}
+                </li>
+              ))}
+            </ul>
+          ) : null}
           {shown.foldable ? (
             <button type="button" className="quiet chat-fold" onClick={onToggle}>
               {open ? WORDS.showLess : WORDS.showMore}

@@ -852,6 +852,7 @@ mod tests {
             text: text.to_owned(),
             tools: vec![],
             at_ms: None,
+            attachments: vec![],
         }
     }
 

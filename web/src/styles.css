@@ -2240,6 +2240,31 @@ textarea.input {
   border: 1px solid color-mix(in srgb, var(--h-accent) 30%, transparent);
 }
 
+/* The files a sent message carried: one chip each, inside the bubble. */
+.chat-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-bubble .md + .chat-files {
+  margin-top: 6px;
+}
+
+.chat-file {
+  max-width: 220px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--h-raised);
+  font-size: var(--text-label);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* What the service told the agent: a plain news line, not a bubble. */
 .chat-row[data-from="news"] .chat-bubble {
   background: transparent;

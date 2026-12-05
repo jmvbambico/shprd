@@ -86,3 +86,19 @@ test("MD2: New space registers its folder with the restore flag", async () => {
   await mod.restoreRepo("/a/shop");
   assert.deepEqual(calls.at(-1).body, { folder: "/a/shop", restore: true });
 });
+
+// SHP-272: a space whose folder was deleted from a temp dir is offered for removal.
+import { GONE, inTempDir, menuItems as spaceMenuItems } from "../mods/lib/spaces.js";
+
+test("only temp-dir folders are offered for removal, and the menu says the folder is gone", () => {
+  assert.equal(inTempDir("/private/tmp/shprd-x"), true);
+  assert.equal(inTempDir("/tmp/a/b"), true);
+  assert.equal(inTempDir("/var/folders/ab/T/x"), true);
+  assert.equal(inTempDir("/Users/me/projects/x"), false);
+  assert.equal(inTempDir("/Volumes/usb/x"), false);
+  assert.equal(inTempDir("/private/tmpfoo"), false);
+  assert.equal(inTempDir("/Volumes/t/x", "/Volumes/t"), true);
+  assert.deepEqual(spaceMenuItems({ served: true, gone: true }), [{ id: "remove", label: `Remove space… (${GONE})` }]);
+  assert.equal(spaceMenuItems({ plain: true, gone: true }).at(-1).label, `Remove space… (${GONE})`);
+  assert.equal(spaceMenuItems({ plain: true }).at(-1).label, "Remove space…");
+});
