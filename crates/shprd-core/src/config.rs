@@ -772,6 +772,7 @@ mod tests {
     use crate::event::Severity;
 
     #[test]
+    #[allow(clippy::expect_used)]
     fn hooks_come_only_from_the_repos_own_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let global = dir.path().join("global.toml");
