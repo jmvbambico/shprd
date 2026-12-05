@@ -2684,7 +2684,7 @@ mod tests {
 
     use super::{
         CLAUDE_SLUG_MAX, Message, Role, TranscriptFormat, claude_person, clip, cwd_slug,
-        fold_attachments, matches_name, parse_line, summary_of, whole_lines,
+        matches_name, parse_line, summary_of, whole_lines,
     };
 
     fn line(value: &serde_json::Value) -> Vec<u8> {
