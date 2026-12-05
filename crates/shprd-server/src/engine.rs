@@ -54,14 +54,14 @@ pub struct Engine {
     /// Reads a reviewer's report, when the caller has a host.
     report: Option<ReportReader>,
     /// The state directory a marker is kept in while one of this engine's
-    /// verbs runs, so a self-update's restart waits for work an API request
+    /// verbs runs, so `shprd service restart` waits for work an API request
     /// started the way it waits for a pass (S26).
     marker_dir: Option<std::path::PathBuf>,
 }
 
 /// A marker file in the state directory for as long as an API-started piece of
 /// work runs; it has the pass marker's name prefix and content (this process's
-/// pid), so the self-update helper reads it as a pass in flight.
+/// pid), so `shprd service restart` reads it as a pass in flight.
 struct WorkMarker(Option<std::path::PathBuf>);
 
 impl WorkMarker {

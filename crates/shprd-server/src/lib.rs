@@ -57,6 +57,7 @@
 //! Starting one is [`serve`]; a test that wants no socket builds
 //! an [`App`] and drives its router.
 
+pub mod after_land;
 pub mod agents;
 pub mod api;
 pub mod attachments;
@@ -73,7 +74,6 @@ pub mod layout_update;
 pub mod pass;
 pub mod release;
 pub mod repos;
-pub mod self_update;
 pub mod service;
 pub mod snapshot;
 pub mod start_queue;

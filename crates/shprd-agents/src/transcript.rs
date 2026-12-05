@@ -1128,11 +1128,9 @@ fn strip_hc_tags(text: &str) -> String {
 }
 
 /// The lines shprd's own service types into the coordinator that are not
-/// wrapped in tags: the self-update notices.
-const SYSTEM_NOTICES: [&str; 2] = [
-    "shprd will restart once",
-    "shprd restarted and is now running",
-];
+/// wrapped in tags. Nothing types one today; a line added here reads as news,
+/// not as the person's turn.
+const SYSTEM_NOTICES: [&str; 0] = [];
 
 /// A user turn that is one of shprd's own notices, as a news message.
 fn notice_of(message: Message) -> Message {
@@ -2878,23 +2876,6 @@ mod tests {
             "message": {"role": "user", "content": "start T3 please"}
         });
         let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&said)).unwrap();
-        assert_eq!(message.role, Role::User);
-    }
-
-    #[test]
-    fn self_update_notices_are_news_not_the_persons_turn() {
-        for text in [
-            "shprd will restart once to apply the accepted change (7c2b6b571). Nothing is lost: the work on the board stays.",
-            "shprd restarted and is now running version 0.0.0 (commit 7c2b6b571).",
-        ] {
-            let value =
-                serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
-            let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&value)).unwrap();
-            assert_eq!(message.role, Role::News, "{text}");
-            assert_eq!(message.text, text);
-        }
-        let value = serde_json::json!({"type": "user", "message": {"role": "user", "content": "shprd is great"}});
-        let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&value)).unwrap();
         assert_eq!(message.role, Role::User);
     }
 

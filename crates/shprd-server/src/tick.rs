@@ -4246,11 +4246,17 @@ impl Worker {
         })?;
         self.notify(Some(event));
         self.close_worker_task(task);
-        // A landing is what makes shprd rebuild itself, when the person asked
-        // for that: the trigger reads the setting and starts the helper, and is
-        // nothing where no service installed one.
+        // A landing is what a repository's `after_land` hook runs after: it is
+        // read from the repository's committed file and does nothing without one.
         if outcome.is_landed() {
-            crate::self_update::landed(&self.repo, base, self.local);
+            crate::after_land::landed(
+                &self.repo,
+                crate::after_land::Landing {
+                    task: task.to_string(),
+                    commit: head.to_string(),
+                    branch: base.to_string(),
+                },
+            );
         }
         Ok(event)
     }
@@ -4800,8 +4806,8 @@ fn phase_of(status: DerivedStatus) -> Phase {
 }
 
 /// What the name of a pass-in-flight marker file begins with. The service keeps
-/// one such file in its state directory while a pass runs, so the self-update
-/// helper does not stop the service in the middle of a landing.
+/// one such file in its state directory while a pass runs, so `shprd service
+/// restart` does not stop the service in the middle of a landing.
 pub const PASS_MARKER_PREFIX: &str = "pass-in-flight-";
 
 /// The marker file for `repo`'s pass.
@@ -4865,9 +4871,6 @@ pub async fn run(
             // An answer file with no logged event (a failed commit whose undo
             // failed too) is recorded on every pass, not only at start.
             crate::actions::reconcile_answers(&running.repo);
-            // A self-update a quiet period deferred is started again once the
-            // period is over (NS15).
-            crate::self_update::recheck(&running.repo);
             running.tick()
         });
         tokio::select! {
