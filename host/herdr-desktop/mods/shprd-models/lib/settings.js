@@ -1077,12 +1077,6 @@ export const WORKFLOW = [
     unit: "seconds",
   },
   {
-    key: "tasks.self_update",
-    title: "Update shprd after a change to it",
-    about: "When an accepted task changes shprd itself, shprd rebuilds, swaps in the new version and restarts once. A build that fails changes nothing; a new version that does not start is rolled back.",
-    kind: "switch",
-  },
-  {
     key: "tasks.auto_clean",
     title: "Clean up finished tasks",
     about: "Once a task has landed or been dropped and its windows are closed, shprd removes its worktree and branch by itself (the branch is archived first, so it can be restored).",
