@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Render the Homebrew formula for a release tag from its SHA256SUMS.
-# Usage: render.sh <tag> [SHA256SUMS] > shprd.rb
+# Usage: render.sh <tag> [SHA256SUMS] > Formula/shprd.rb
 # <tag> is like v0.1.0; SHA256SUMS defaults to ./SHA256SUMS (the release asset).
 set -euo pipefail
 tag="${1:?usage: render.sh <tag> [SHA256SUMS]}"
@@ -21,4 +21,4 @@ intel="$(sum_for x86_64-apple-darwin)"
 sed -e "s/@VERSION@/${version}/g" \
     -e "s/@SHA256_ARM64@/${arm}/" \
     -e "s/@SHA256_X86_64@/${intel}/" \
-    "$here/shprd.rb"
+    "$here/shprd.rb.in"

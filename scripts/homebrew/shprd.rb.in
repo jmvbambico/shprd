@@ -1,6 +1,9 @@
-# Homebrew formula for shprd. The release workflow renders it with
-# packaging/homebrew/render.sh and pushes it to the jmvbambico/homebrew-shprd tap.
-# The values below are placeholders until rendered.
+# frozen_string_literal: true
+
+# Homebrew formula for shprd. Do not edit by hand: each release renders it with scripts/homebrew/render.sh
+# (from scripts/homebrew/shprd.rb.in) and opens a pull request.
+# Install: brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd
+#          brew install shprd
 class Shprd < Formula
   desc "Orchestrates coding agents inside terminal multiplexers"
   homepage "https://github.com/jmvbambico/shprd"
