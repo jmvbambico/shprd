@@ -108,5 +108,6 @@ export * from "./TunnelProviderDto";
 export * from "./TunnelStartRequest";
 export * from "./TunnelStatusDto";
 export * from "./UaClass";
+export * from "./UpdatesDto";
 export * from "./ViaDto";
 export * from "./WsMessage";

@@ -49,6 +49,7 @@ import type {
   TerminalServerMsg,
   TunnelStartRequest,
   TunnelStatusDto,
+  UpdatesDto,
   WsMessage,
 } from "../gen";
 
@@ -448,6 +449,11 @@ export class ApiClient {
     return this.#get<TunnelStatusDto>("/api/tunnels");
   }
 
+  /** `GET /api/updates`: the installed version, a newer release and the last check. */
+  updates(): Promise<UpdatesDto> {
+    return this.#get<UpdatesDto>("/api/updates");
+  }
+
   /** `GET /api/sessions`: every signed-in device, with this one marked. */
   sessions(): Promise<SessionListDto> {
     return this.#get<SessionListDto>("/api/sessions");
@@ -531,6 +537,11 @@ export class ApiClient {
    */
   startTunnel(body: TunnelStartRequest = {}): Promise<TunnelStatusDto> {
     return this.#write<TunnelStatusDto>("/api/tunnels/start", body);
+  }
+
+  /** `POST /api/updates/check`: ask GitHub now (Check now); answers the page. */
+  checkUpdates(): Promise<UpdatesDto> {
+    return this.#write<UpdatesDto>("/api/updates/check", {});
   }
 
   /** `POST /api/tunnels/stop`: stop the tunnel; fine when none is up. */

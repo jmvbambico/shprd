@@ -473,15 +473,15 @@ test("the layout no longer carries a settings block for the panel to show", () =
   assert.ok(panel.children.some((child) => child.id === panel.active), panel.active);
 });
 
-test("the pages are the five shprd has, in the window's order, each with an icon", () => {
+test("the pages are the six shprd has, in the window's order, each with an icon", () => {
   assert.deepEqual(
     PAGES.map((page) => page.title),
-    ["Agents", "Tasks", "Prompts", "Remote", "Look"],
+    ["Agents", "Tasks", "Prompts", "Remote", "Updates", "Look"],
   );
   assert.equal(TITLE, "Settings");
   assert.deepEqual(
     PAGES.map((page) => page.icon),
-    ["bot", "list-checks", "file-text", "globe", "monitor"],
+    ["bot", "list-checks", "file-text", "globe", "zap", "monitor"],
   );
   for (const page of PAGES) {
     assert.ok(!page.soon, `${page.id} is a page, not a place held`);

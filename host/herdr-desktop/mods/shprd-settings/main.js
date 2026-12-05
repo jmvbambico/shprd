@@ -86,6 +86,8 @@ import {
   passwordRequest,
   passwordWord,
   maskLink,
+  AUTO_UPDATE_ABOUT,
+  updatesView,
   LEVEL,
   PAGES,
   RESET,
@@ -253,6 +255,9 @@ export default class Settings extends View {
     this.promptRetry = false;
     /** The Remote page's reads: `{ data }`, `{ unavailable }` or `{ error }`, each. */
     this.tunnelRead = null;
+    /** The Updates page's read (`{ data }`, `{ unavailable }` or `{ error }`) and whether Check now is out. */
+    this.updatesRead = null;
+    this.updatesBusy = false;
     this.passwordRead = null;
     this.passwordSaid = null;
     // The Login password row's masked boxes are made here: a state cannot be made while drawing.
@@ -341,6 +346,7 @@ export default class Settings extends View {
     if (!ask || typeof ask.page !== "string" || !Number.isFinite(ask.at) || ask.at <= (this.gotoAt ?? this.openedAt ?? 0)) return;
     this.gotoAt = ask.at;
     this.page = pageOf(ask.page).id;
+    if (this.page === "updates") this.readUpdates();
     if (ask.focus === "password") this.focusPassword = true;
     this.cx?.notify?.();
   }
@@ -433,6 +439,7 @@ export default class Settings extends View {
       const prompts = await this.client.prompts().catch(() => null);
       if (prompts) this.prompts = prompts;
       if (this.page === "remote") await this.readRemote();
+      if (this.page === "updates") await this.readUpdates();
       if (this.wantFirst) {
         this.wantFirst = false;
         const rows = promptRows(this.prompts);
@@ -1052,6 +1059,85 @@ export default class Settings extends View {
   /** Takes a role the person made out of `roles.order`. */
   removeRole(role) {
     return this.applyBatch(removeRoleWrites(this.settings, role.id));
+  }
+
+  // -- updates ---------------------------------------------------------------
+
+  /** Reads the installed version and what the last check found. */
+  async readUpdates() {
+    if (!(await this.needClient())) return;
+    try {
+      this.updatesRead = { data: await this.client.call("GET", "/api/updates", { strict: true }) };
+    } catch (err) {
+      this.updatesRead = err?.status === 404 ? { unavailable: true } : { error: reason(err) };
+    }
+    this.cx.notify();
+  }
+
+  /** Check now: asks GitHub through the service, and shows what it found. */
+  async checkUpdates() {
+    if (this.updatesBusy || !(await this.needClient())) return;
+    this.updatesBusy = true;
+    this.refusal = null;
+    this.cx.notify();
+    try {
+      this.updatesRead = { data: await this.client.call("POST", "/api/updates/check", { body: {} }) };
+    } catch (err) {
+      this.refusal = refused("updates", err);
+    }
+    this.updatesBusy = false;
+    this.cx.notify();
+  }
+
+  /**
+   * The Auto-update switch. It is the person's own setting (`updates.auto`, never
+   * a repository's), so it is written to the person's layer whatever level
+   * another page was left on; it is read again after, so the page and the
+   * service agree.
+   */
+  async setAutoUpdate(on) {
+    await this.applyBatch([{ key: "updates.auto", value: on }], "you");
+    await this.readUpdates();
+  }
+
+  /** The Updates page: the version, the headline, What's new, Check now and the Auto-update switch. */
+  updatesPage(t, colors) {
+    const read = this.updatesRead;
+    const missing = this.remoteNote(t, colors, read, "updates");
+    if (missing) return [this.title(t, "Updates"), missing];
+    const view = updatesView(read.data);
+    const open = view.whatsNew;
+    const head = [];
+    if (open) head.push(button(t, "updates-whats-new", "What's new", { onClick: (_event, cx) => cx?.open_url?.(open) }));
+    head.push(
+      button(t, "updates-check", this.updatesBusy ? "Checking…" : "Check now", {
+        disabled: this.updatesBusy,
+        onClick: () => this.checkUpdates(),
+      }),
+    );
+    const below = [];
+    if (view.error) below.push(this.failureBox(t, colors, view.error));
+    if (view.note) below.push(note(t, view.note));
+    return [
+      this.title(t, "Updates"),
+      this.row(t, {
+        title: "Installed version",
+        about: "The version this shprd is running.",
+        control: div().id("updates-installed").text_size(TEXT.label).font_family("JetBrains Mono").text_color(t.foreground).child(view.installed),
+      }),
+      this.row(t, {
+        title: view.headline,
+        about: view.checked,
+        control: h_flex().gap(8).items_center().children(head),
+        below: below.length > 0 ? v_flex().w_full().gap(4).children(below) : null,
+        status: null,
+      }),
+      this.row(t, {
+        title: "Auto-update",
+        about: AUTO_UPDATE_ABOUT,
+        control: toggleSwitch(t, "updates.auto", view.auto, (on) => this.setAutoUpdate(on)),
+      }),
+    ];
   }
 
   // -- remote ----------------------------------------------------------------
@@ -1679,6 +1765,7 @@ export default class Settings extends View {
                 this.saved = null;
                 this.keepKeyboard();
                 if (page.id === "remote") this.readRemote();
+                if (page.id === "updates") this.readUpdates();
               }),
             ),
         )
@@ -1766,6 +1853,7 @@ export default class Settings extends View {
     if (this.page === "tasks") return this.tasksPage(t);
     if (this.page === "prompts") return this.promptsPage(t, colors);
     if (this.page === "remote") return this.remotePage(t, colors);
+    if (this.page === "updates") return this.updatesPage(t, colors);
     return this.agentsPage(t, colors);
   }
 

@@ -30,6 +30,7 @@ pub mod roster;
 pub mod run;
 pub mod run_lock;
 pub mod self_update;
+pub mod updates;
 pub mod serve;
 pub mod serve_migrate;
 pub mod set;

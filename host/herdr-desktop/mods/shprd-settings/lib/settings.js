@@ -776,6 +776,7 @@ export const PAGES = [
   { id: "tasks", title: "Tasks", icon: "list-checks", repo: true },
   { id: "prompts", title: "Prompts", icon: "file-text" },
   { id: "remote", title: "Remote", icon: "globe" },
+  { id: "updates", title: "Updates", icon: "zap" },
   { id: "look", title: "Look", icon: "monitor" },
 ];
 
@@ -1231,6 +1232,42 @@ export function ago(seconds, now = Date.now() / 1000) {
   if (gap < 86_400) return `${Math.floor(gap / 3600)} h ago`;
   return `${Math.floor(gap / 86_400)} d ago`;
 }
+
+/**
+ * What the Updates page shows for one `GET /api/updates` answer.
+ *
+ * `{ headline, checked, tone, whatsNew, note, error, auto, installed }`. A check
+ * that failed says "Could not check" with when, and is never "Up to date"; a
+ * release newer than the installed one reads "shprd <new> is available" and
+ * carries the page of its notes (`whatsNew`, a URL, or null).
+ */
+export function updatesView(dto, now = Date.now() / 1000) {
+  if (!dto) return null;
+  const when = typeof dto.checked_at_ms === "number" ? ago(dto.checked_at_ms / 1000, now) : null;
+  const failed = dto.check_ok === false;
+  const available = dto.available === true && Boolean(dto.latest);
+  const headline = failed
+    ? "Could not check"
+    : available
+      ? `shprd ${dto.latest} is available`
+      : dto.check_ok === true
+        ? "Up to date"
+        : "Not checked yet";
+  const checked = when === null ? "Not checked yet" : failed ? `Could not check ${when}` : `Last checked ${when}`;
+  return {
+    installed: dto.installed,
+    headline,
+    checked,
+    tone: failed ? "failed" : available ? "available" : dto.check_ok === true ? "ok" : "idle",
+    whatsNew: available && dto.notes_url ? dto.notes_url : null,
+    note: failed ? null : (dto.note ?? null),
+    error: failed ? (dto.error ?? null) : null,
+    auto: dto.auto === true,
+  };
+}
+
+/** The line under the toggle: what turning it on does. */
+export const AUTO_UPDATE_ABOUT = "Upgrade shprd by itself when a newer release is out and no task is working.";
 
 /** How long the QR stays open, and how long Copy says "Copied" (ms). */
 export const QR_MS = 60_000;

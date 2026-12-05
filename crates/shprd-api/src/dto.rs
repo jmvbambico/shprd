@@ -2556,6 +2556,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<SettingsValueDto>(cfg)?,
         one::<SettingsDto>(cfg)?,
         one::<SettingsPutDto>(cfg)?,
+        one::<UpdatesDto>(cfg)?,
         one::<SettingsAlsoDto>(cfg)?,
         one::<SettingsWriteDto>(cfg)?,
         one::<PromptDto>(cfg)?,
@@ -2853,6 +2854,49 @@ pub struct GraphDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub message: Option<String>,
+}
+
+/// What the Updates page shows: the installed version, whether a newer release
+/// exists, and how the last check went.
+///
+/// A check that failed says so (`check_ok` false with `error`); it is never
+/// shown as "up to date". `auto` is the `updates.auto` setting, which only the
+/// desktop may change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "UpdatesDto.ts")]
+pub struct UpdatesDto {
+    /// The version this service runs.
+    pub installed: String,
+    /// The newest release the last check found, when it found one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latest: Option<String>,
+    /// Whether `latest` is newer than `installed`.
+    pub available: bool,
+    /// Where that release's notes are (its page on GitHub), when one is newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes_url: Option<String>,
+    /// When the last check ended, ms since the Unix epoch; absent before the
+    /// first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checked_at_ms: Option<u64>,
+    /// Whether the last check reached GitHub; absent before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub check_ok: Option<bool>,
+    /// Why the last check failed, in one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    /// Whether `updates.auto` is on.
+    pub auto: bool,
+    /// One line about the update that the page and the status row show: the
+    /// hint when auto-update is off, or why shprd did not upgrade by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
 }
 
 /// The program that draws the graph, and the probe that found it.
