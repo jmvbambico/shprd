@@ -4922,3 +4922,43 @@ textarea.input {
     padding-right: 44px;
   }
 }
+
+/* The program's icon on a tab, an agent row and the phone's chat header. */
+.program-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  vertical-align: -2px;
+  color: currentColor;
+}
+
+.program-icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.program-icon.program-dot::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--h-dim);
+}
+
+.wtab,
+.phone-program {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-row .program-icon {
+  margin-top: 3px;
+}
+
+.phone-program {
+  padding: 4px 12px;
+  color: var(--h-muted);
+  font-size: 12px;
+}
