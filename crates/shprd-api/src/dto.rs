@@ -2205,6 +2205,11 @@ pub struct ChatMessageDto {
     pub tools: Vec<ChatToolDto>,
     /// When the program recorded it, in ms since the epoch, when it did.
     pub at_ms: Option<i64>,
+    /// The files the person attached to a `user` message, as absolute paths in
+    /// the order they were sent. The words above never name them: a client
+    /// draws one chip per path.
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 /// One tool call, summarised to what a chat row shows.

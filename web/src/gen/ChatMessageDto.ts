@@ -26,4 +26,10 @@ tools: Array<ChatToolDto>,
 /**
  * When the program recorded it, in ms since the epoch, when it did.
  */
-at_ms: number | null, };
+at_ms: number | null, 
+/**
+ * The files the person attached to a `user` message, as absolute paths in
+ * the order they were sent. The words above never name them: a client
+ * draws one chip per path.
+ */
+attachments: Array<string>, };
