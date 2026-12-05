@@ -545,6 +545,7 @@ test("the Tasks page shows the workflow keys the settings API exposes", () => {
   assert.equal(running.value, 1);
   assert.equal(running.layer, "you");
   assert.equal(running.control, "stepper");
+  assert.equal(rows.some((row) => row.key === "tasks.self_update"), false);
   const tick = rows.find((row) => row.key === "tasks.tick_secs");
   assert.equal(tick.value, 15);
   assert.equal(tick.display, "15 seconds");

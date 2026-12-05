@@ -63,6 +63,7 @@ describe("roles", () => {
 describe("workflow rows", () => {
   it("keeps a key the service does not answer as an unset row", () => {
     const rows = workflowRows(settings());
+    expect(rows.some((r) => r.key === "tasks.self_update")).toBe(false);
     const base = rows.find((entry) => entry.key === "tasks.base");
     expect(base?.value).toBeNull();
     expect(base?.display).toBe("not set");
