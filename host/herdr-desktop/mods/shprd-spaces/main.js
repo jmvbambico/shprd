@@ -41,10 +41,10 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { closeOverlay, layoutOptions, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
+import { closeOverlay, exec, layoutOptions, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
 import { heldLine, adoptCache, attach, ensureClient, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
-import { MENU, closeWords, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, spaceMark, toggleOpen } from "./lib/spaces.js";
+import { GONE, MENU, closeWords, inTempDir, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, spaceMark, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openSettings, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, ref, tone } from "./lib/tokens.js";
@@ -171,9 +171,14 @@ export default class Spaces extends View {
     }
   }
 
+  /** Whether a space's folder is known to be gone. */
+  isGone(folder) {
+    return Boolean(this.gone?.get(String(folder ?? "").replace(/\/+$/, "")));
+  }
+
   /** The menu's row for a space entry: what a right-click on it passes. */
   rowOf(space) {
-    const common = { id: space.id, title: space.name, herdr: space.herdr, folder: space.folder, space: null };
+    const common = { id: space.id, title: space.name, herdr: space.herdr, folder: space.folder, space: null, gone: this.isGone(space.folder) };
     return space.plain ? { ...common, plain: true } : { ...common, served: true };
   }
 
@@ -215,6 +220,30 @@ export default class Spaces extends View {
       onReadError(this, err);
     }
     cx.notify();
+    this.checkGone(cx);
+  }
+
+  /**
+   * Marks the spaces whose folder was deleted from a temp dir ("folder is gone"),
+   * so the person can remove them from the row's menu. Nothing is removed here.
+   */
+  async checkGone(cx) {
+    this.gone = this.gone ?? new Map();
+    let changed = false;
+    for (const space of spaces() ?? []) {
+      const folder = String(space?.folder ?? "").replace(/\/+$/, "");
+      if (!folder || !inTempDir(folder)) continue;
+      try {
+        const there = (await exec("test", ["-d", folder])).code === 0;
+        if (this.gone.get(folder) !== !there) {
+          this.gone.set(folder, !there);
+          changed = true;
+        }
+      } catch {
+        // Unknown stays as it was.
+      }
+    }
+    if (changed) cx.notify();
   }
 
   /** The picked space's id, or null for "All spaces". */
@@ -283,6 +312,7 @@ export default class Spaces extends View {
         space: row.plain || row.served ? row.herdr : (row.space?.id ?? null),
         plain: Boolean(row.plain),
         served: Boolean(row.served),
+        gone: Boolean(row.gone),
         folder: row.folder ?? "",
       },
     });
@@ -497,9 +527,9 @@ export default class Spaces extends View {
       .on_click(() => this.pick(space))
       .on_mouse_down("right", () => {
         if (space.plain) {
-          this.menu({ id: space.id, title: space.name, plain: true, herdr: space.herdr, folder: space.folder, space: null });
+          this.menu({ id: space.id, title: space.name, plain: true, herdr: space.herdr, folder: space.folder, space: null, gone: this.isGone(space.folder) });
         } else {
-          this.menu({ id: space.id, title: space.name, served: true, herdr: space.herdr, folder: space.folder, space: null });
+          this.menu({ id: space.id, title: space.name, served: true, herdr: space.herdr, folder: space.folder, space: null, gone: this.isGone(space.folder) });
         }
       })
       .when(Boolean(mark), (el) =>
@@ -533,8 +563,8 @@ export default class Spaces extends View {
               .items_center()
               .truncate()
               .text_size(TEXT.label)
-              .text_color(t.dim)
-              .child(subtitle(space)),
+              .text_color(this.isGone(space.folder) ? t.red ?? t.dim : t.dim)
+              .child(this.isGone(space.folder) ? `${GONE} · remove it from the menu` : subtitle(space)),
           ),
       )
       .when(space.needs > 0 || space.ready > 0, (el) =>

@@ -295,18 +295,36 @@ export function menuItems(row) {
   const space = row?.space?.id ?? row?.space ?? null;
   // A space Herdr made: take the window there, or close it by its own id.
   // A served space's own row: only what makes sense for it, Remove space….
-  if (row?.served) return [{ id: "remove", label: "Remove space…" }];
+  const remove = { id: "remove", label: row?.gone ? `Remove space… (${GONE})` : "Remove space…" };
+if (row?.served) return [remove];
   if (row?.plain) {
     return [
       { id: "switch", label: "Open space" },
       { sep: true },
       { id: "close", label: "Close…" },
-      { id: "remove", label: "Remove space…" },
+      remove,
     ];
   }
   const items = [{ id: "open", label: "Open task" }];
   if (space) items.push({ sep: true }, { id: "close", label: "Close…" });
   return items;
+}
+
+/** What a row and its menu say of a space whose folder was deleted. */
+export const GONE = "folder is gone";
+
+/**
+ * Whether a folder lives under a temp dir (`/private/tmp`, `/tmp`, `$TMPDIR`):
+ * only those are offered for removal when they vanish, because a space on a
+ * drive that is merely unplugged is the person's, not a leftover.
+ */
+export function inTempDir(folder, tmpdir = "") {
+  const path = String(folder ?? "").replace(/\/+$/, "");
+  if (!path) return false;
+  const roots = ["/private/tmp", "/tmp", "/private/var/folders", "/var/folders"];
+  const own = String(tmpdir ?? "").replace(/\/+$/, "");
+  if (own && own !== "/") roots.push(own);
+  return roots.some((root) => path === root || path.startsWith(`${root}/`));
 }
 
 /** A popup's height for its items: rows, separators and padding, as `heightOf`. */
