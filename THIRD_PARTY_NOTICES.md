@@ -237,17 +237,36 @@ SOFTWARE.
 
 ## og (Omnigent) quota probes
 
-- Project: og (Omnigent), the harness shprd replaces (see `docs/decisions.md`)
+- Project: og (Omnigent), the harness shprd replaces (see `docs/decisions.md`);
+  source repo `https://github.com/jmvbambico/og`, owned by the same GitHub
+  account that owns shprd
 - Path: `installer/og_quota.py` (`docs/plan.md` M3.3 cites lines 168-318)
-- Commit: not recorded in any file header
+- Commit: `b2d441682e8a1afe758c609d4bb1450cecf49168` (last commit touching the
+  file, 2026-10-20; repo head when checked: `1868dee68da9f9c67ca489f2e88079cd084ad253`)
 - Used for: the Claude OAuth usage probe, the Codex usage probe, the Kilo
   profile, the cache and the 429 fallback — the endpoints, the fields read and
   the privacy contract (read-only, tokens never printed or refreshed) — in
   `crates/shprd-agents/src/quota/{mod,claude,codex,kilo,cache}.rs`
-- License: UNVERIFIED. No licence text, copyright line or commit for og is in
-  this repository. og is the maintainer's own earlier tool, so the maintainer
-  must confirm the owner and the licence and replace this line with the
-  copyright and licence text before v0.1.0 (SHP-261 blocking finding).
+- License: WTFPL v2 (the repo's `LICENSE`, text below). It is not on the
+  approved list (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, MPL-2.0) but it
+  places no condition on reuse, and the og owner is the shprd maintainer, so the
+  borrow is allowed. Flagged for the maintainer to confirm.
+
+```
+            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+                    Version 2, December 2004
+
+ Copyright (C) 2004 Sam Hocevar <sam@hocevar.net>
+
+ Everyone is permitted to copy and distribute verbatim or modified
+ copies of this license document, and changing it is allowed as long
+ as the name is changed.
+
+            DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
+
+  0. You just DO WHAT THE FUCK YOU WANT TO.
+```
 
 ## Dependencies shipped in the release
 
