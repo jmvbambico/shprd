@@ -366,16 +366,30 @@ impl Updates {
             Ok(latest) => (true, latest, None),
             Err(why) => (false, None, Some(why)),
         };
+        let same = |version: &Option<String>| {
+            version
+                .as_ref()
+                .is_some_and(|v| latest.as_ref().is_some_and(|l| &l.version == v))
+        };
         let attempted = before
-            .and_then(|before| before.attempted)
-            .filter(|tried| latest.as_ref().is_some_and(|l| &l.version == tried));
+            .as_ref()
+            .and_then(|before| before.attempted.clone())
+            .filter(|tried| same(&Some(tried.clone())));
+        // A standing auto-update note survives a fresh check of the same release.
+        let note = before
+            .as_ref()
+            .filter(|before| before.installed == self.installed)
+            .and_then(|before| {
+                let kept = before.latest.as_ref().map(|l| l.version.clone());
+                same(&kept).then(|| before.note.clone()).flatten()
+            });
         let record = Record {
             installed: self.installed.clone(),
             checked_at_ms: now_ms,
             ok,
             latest,
             error,
-            note: None,
+            note,
             attempted,
         };
         record.write(state_dir);
@@ -416,6 +430,8 @@ impl Updates {
             Action::Nothing | Action::Hint => {}
             Action::Cannot => record.note = Some(NOT_HOMEBREW.to_owned()),
             Action::Wait => record.note = Some(WAIT_WORKING.to_owned()),
+            // The work check is asked again right before the upgrade starts.
+            Action::Upgrade if working() => record.note = Some(WAIT_WORKING.to_owned()),
             Action::Upgrade => {
                 let version = latest.map(|l| l.version).unwrap_or_default();
                 record.attempted = Some(version.clone());
@@ -837,5 +853,33 @@ mod tests {
         let seen = updates.view(state.path(), Some(home.path()));
         assert!(seen.available);
         assert_eq!(seen.note.as_deref(), Some(NOT_HOMEBREW));
+    }
+
+    #[test]
+    fn check_now_keeps_a_standing_note() {
+        let (updates, _s, _m, state, _home) =
+            rig("0.1.0", vec![Ok(LIST.to_owned())], Install::Other);
+        let home = auto_home(true);
+        updates.pass(state.path(), Some(home.path()), &|| false, 1);
+        updates.check_now(state.path(), 2);
+        let seen = updates.view(state.path(), Some(home.path()));
+        assert_eq!(seen.note.as_deref(), Some(NOT_HOMEBREW));
+        assert_eq!(seen.checked_at_ms, Some(2));
+    }
+
+    #[test]
+    fn work_that_starts_before_the_upgrade_holds_it_back() {
+        let (updates, _s, machine, state, _home) =
+            rig("0.1.0", vec![Ok(LIST.to_owned())], Install::Homebrew);
+        let home = auto_home(true);
+        let asked = std::cell::Cell::new(0);
+        let busy_second_time = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        updates.pass(state.path(), Some(home.path()), &busy_second_time, 1);
+        assert!(machine.log.lock().unwrap().is_empty());
+        let seen = updates.view(state.path(), Some(home.path()));
+        assert_eq!(seen.note.as_deref(), Some(WAIT_WORKING));
     }
 }

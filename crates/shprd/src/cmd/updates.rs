@@ -96,10 +96,14 @@ impl Installer for Brew {
             .map(|prefix| prefix.join("bin").join("shprd"));
         let me = std::process::id();
         let state_dir = self.state_dir.clone();
+        // The start repeats this process's own launch arguments and directory,
+        // so a service run with --repo, --home or --port comes back the same.
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| state_dir.clone());
         std::thread::spawn(move || {
             std::thread::sleep(RESTART_DELAY);
             if let Some(bin) = bin {
-                detached_start(&bin, &state_dir);
+                detached_start(&bin, &state_dir, &args, &cwd);
             }
             let _ = Command::new("/bin/kill")
                 .args(["-TERM", "--", &me.to_string()])
@@ -109,8 +113,9 @@ impl Installer for Brew {
     }
 }
 
-/// Starts `bin serve` in a shell that waits for this service to be gone first.
-fn detached_start(bin: &Path, state_dir: &Path) {
+/// Starts `bin` with the launch `args` (in `cwd`) in a shell that waits for
+/// this service to be gone first. The log lives in `state_dir`.
+fn detached_start(bin: &Path, state_dir: &Path, args: &[std::ffi::OsString], cwd: &Path) {
     use std::os::unix::process::CommandExt;
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -122,9 +127,10 @@ fn detached_start(bin: &Path, state_dir: &Path) {
     };
     let started = Command::new("/bin/sh")
         .arg("-c")
-        .arg("sleep 6; exec \"$0\" serve")
+        .arg("sleep 6; exec \"$0\" \"$@\"")
         .arg(bin)
-        .current_dir(state_dir)
+        .args(args)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
