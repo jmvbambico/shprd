@@ -32,4 +32,4 @@ at_ms: number | null,
  * the order they were sent. The words above never name them: a client
  * draws one chip per path.
  */
-attachments: Array<string>, };
+attachments?: Array<string>, };

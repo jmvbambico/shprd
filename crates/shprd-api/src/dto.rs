@@ -2208,7 +2208,8 @@ pub struct ChatMessageDto {
     /// The files the person attached to a `user` message, as absolute paths in
     /// the order they were sent. The words above never name them: a client
     /// draws one chip per path.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
     pub attachments: Vec<String>,
 }
 

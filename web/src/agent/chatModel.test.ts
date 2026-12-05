@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatDto } from "../gen";
 import { ask, snapshot } from "../tasks/fixtures";
 import { cards } from "../tasks/asks";
-import { COORDINATOR, FOLD, KEEP, empty, fold, folding, outgoing, timeline, toolLine, when } from "./chatModel";
+import { COORDINATOR, FOLD, KEEP, attachmentName, empty, fold, folding, normalize, outgoing, timeline, toolLine, when } from "./chatModel";
 
 function page(over: Partial<ChatDto> = {}): ChatDto {
   return {
@@ -129,7 +129,7 @@ describe("SHP-114 chat rows", () => {
   });
 });
 
-import { normalize, prepend as prependEarlier } from "./chatModel";
+import { prepend as prependEarlier } from "./chatModel";
 describe("prepend", () => {
   it("puts an earlier page first and moves the older cursor", () => {
     const held = { ...empty("coordinator"), session: "s", cursor: "c9", older: "o1", messages: [normalize({ role: "user", text: "later", tools: [], at_ms: 2 } as never)] };
@@ -138,5 +138,19 @@ describe("prepend", () => {
     expect(next.messages.map((m) => m.text)).toEqual(["earlier", "later"]);
     expect(next.older).toBeNull();
     expect(next.cursor).toBe("c9");
+  });
+});
+
+describe("attached files", () => {
+  it("keeps a message's file paths and names a chip without the service's number", () => {
+    const message = normalize({ role: "user", text: "see", tools: [], at_ms: null, attachments: ["/r/.shprd/attachments/17-1/2-shot one.png", ""] });
+    expect(message.attachments).toEqual(["/r/.shprd/attachments/17-1/2-shot one.png"]);
+    expect(attachmentName(message.attachments?.[0] ?? "")).toBe("shot one.png");
+    expect(normalize({ role: "user", text: "x", tools: [], at_ms: null } as never).attachments).toEqual([]);
+  });
+
+  it("makes a files-only message a row of its own", () => {
+    const rows = timeline({ ...empty("coordinator"), messages: [normalize({ role: "user", text: "", tools: [], at_ms: null, attachments: ["/a/1-b.png"] })] }, []);
+    expect(rows.filter((row) => row.kind === "message")).toHaveLength(1);
   });
 });
