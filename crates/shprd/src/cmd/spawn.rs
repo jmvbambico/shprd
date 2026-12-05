@@ -3994,8 +3994,14 @@ fn remember_window_tabs(mux: &dyn Host, env: &SpawnEnv<'_>, prepared: &PreparedS
         .iter()
         .map(|tab| bare_id(tab.as_str()))
         .collect();
+    // The window's New space dialog opens its own chat-only tab titled with the
+    // coordinator's name, before the coordinator's tab exists: it is the window's
+    // too, or the space ends with two tabs of one name.
+    let role = env.settings.resolve(None).role(COORDINATOR_ROLE);
+    let own_title = coordinator_name(role.as_ref());
     for (id, name) in named {
-        if name.trim().eq_ignore_ascii_case(ASSISTANT_TITLE)
+        let name = name.trim();
+        if (name.eq_ignore_ascii_case(ASSISTANT_TITLE) || name.eq_ignore_ascii_case(&own_title))
             && !claimed.contains(&bare_id(id.as_str()))
             && !is_coordinator_tab(id.as_str())
             && id.as_str() != OLD_COORDINATOR_TAB
@@ -6029,6 +6035,45 @@ project_dirs = []
         assert!(
             closed.contains(&empty),
             "the empty one is the window's: {closed:?}"
+        );
+    }
+
+    /// SHP-272: the New space dialog's own chat-only tab, titled with the
+    /// coordinator's name, is the window's: the new space ends with exactly one
+    /// such tab, the coordinator's, and a restart adds none.
+    #[test]
+    fn the_dialogs_orchestrator_tab_does_not_stay_beside_the_coordinators() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let mut prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        prepared.created = false;
+        prepared.fresh = true;
+        let bare = mux.with_mod_tab(&prepared.space.id, "tb-bare", DEFAULT_COORDINATOR_TITLE);
+        let _ = mux.take_calls();
+
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let closed: Vec<_> = mux
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::CloseTab(tab) => Some(tab),
+                _ => None,
+            })
+            .collect();
+        assert!(closed.contains(&bare), "the bare tab goes: {closed:?}");
+
+        // A restart looks again and closes nothing more.
+        let _ = mux.take_calls();
+        prepared.fresh = false;
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            !mux.calls().iter().any(|call| matches!(call, Call::CloseTab(_))),
+            "a restart closes no tab"
         );
     }
 
