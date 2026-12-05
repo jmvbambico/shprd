@@ -2894,6 +2894,10 @@ textarea.input {
 
 /* the terminal */
 
+.terminal {
+  position: relative;
+}
+
 .terminal-screen {
   position: relative;
   flex: 1;
@@ -2919,6 +2923,20 @@ textarea.input {
 
 .terminal-host {
   width: max-content;
+}
+
+.terminal-jump {
+  position: absolute;
+  right: 16px;
+  bottom: 96px;
+  z-index: 2;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 18px;
+  background: var(--h-raised);
+  border: 1px solid var(--h-border);
+  color: var(--h-text, inherit);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
 }
 
 .terminal-wait {

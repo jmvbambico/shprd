@@ -29,6 +29,10 @@ export const MAX_ROWS = 400;
 export interface Screen {
   /** Draws the pane's whole screen. */
   show(text: string): void;
+  /** Scrolls to the newest line and follows output again. */
+  scrollToBottom(): void;
+  /** Tells `listener` whether the view sits at the bottom, whenever that changes. */
+  onBottom(listener: (atBottom: boolean) => void): void;
   /** Gives the keyboard to the terminal. */
   focus(): void;
   /** Releases it. */
@@ -38,13 +42,15 @@ export interface Screen {
 /** Makes a [`Screen`] inside `host`; `onData` gets what the keyboard sends. */
 export type ScreenFactory = (host: HTMLElement, onData: (data: string) => void) => Screen;
 
-/** The columns and rows `text` needs. */
-export function sizeOf(text: string): { cols: number; rows: number } {
-  const lines = text.split("\n");
-  const widest = lines.reduce((most, line) => Math.max(most, line.length), 0);
+/** How many lines of history the terminal keeps to scroll back through. */
+export const SCROLLBACK = 5000;
+
+/** The columns `text` needs; the rows are the window the box shows, the rest is scrollback. */
+export function sizeOf(text: string, rows = MIN_ROWS): { cols: number; rows: number } {
+  const widest = text.split("\n").reduce((most, line) => Math.max(most, line.length), 0);
   return {
     cols: Math.min(MAX_COLS, Math.max(MIN_COLS, widest)),
-    rows: Math.min(MAX_ROWS, Math.max(MIN_ROWS, lines.length)),
+    rows: Math.min(MAX_ROWS, Math.max(MIN_ROWS, rows)),
   };
 }
 
@@ -63,7 +69,7 @@ export const xtermScreen: ScreenFactory = (host, onData) => {
     convertEol: true,
     cursorBlink: false,
     cursorStyle: "bar",
-    scrollback: 0,
+    scrollback: SCROLLBACK,
     // A concrete list: xterm measures a cell with it, and a CSS variable does not resolve there.
     fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
     fontSize: 12,
@@ -80,21 +86,72 @@ export const xtermScreen: ScreenFactory = (host, onData) => {
   term.open(host);
   term.onData(onData);
   let size = { cols: 0, rows: 0 };
-  return {
+  let drawing = false;
+  let last = "";
+  let listener: ((atBottom: boolean) => void) | null = null;
+  const atBottom = () => term.buffer.active.viewportY >= term.buffer.active.baseY;
+  term.onScroll(() => {
+    if (!drawing) {
+      listener?.(atBottom());
+    }
+  });
+  /** The rows that fill the box the terminal sits in; the least when it cannot be measured. */
+  const fit = () => {
+    const box = host.parentElement;
+    const screen = host.querySelector<HTMLElement>(".xterm-screen");
+    if (!box || !screen || size.rows === 0 || screen.clientHeight === 0) {
+      return MIN_ROWS;
+    }
+    return Math.floor((box.clientHeight - 12) / (screen.clientHeight / size.rows));
+  };
+  // A box that changes size (a rotated phone, a resized window) refits the rows.
+  const watcher = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => size.rows > 0 && api.show(last));
+  if (host.parentElement) {
+    watcher?.observe(host.parentElement);
+  }
+  const api: Screen = {
     show(text) {
-      const next = sizeOf(text);
+      last = text;
+      if (size.rows === 0) {
+        // The first frame: draw the grid once so a row can be measured, then fit it.
+        size = sizeOf(text);
+        term.resize(size.cols, size.rows);
+      }
+      const next = sizeOf(text, fit());
       if (next.cols !== size.cols || next.rows !== size.rows) {
         term.resize(next.cols, next.rows);
         size = next;
       }
-      // One write: clear, home, draw. Nothing flickers between frames.
-      term.write(`\x1b[2J\x1b[3J\x1b[H${text.replace(/\n/g, "\r\n")}`);
+      const buffer = term.buffer.active;
+      const follow = atBottom();
+      const kept = buffer.viewportY;
+      drawing = true;
+      // One write: reset (which empties the scrollback too), then draw the whole
+      // history, so it refills the scrollback. Nothing flickers between frames,
+      // and the view goes back to where the person was.
+      term.write(`\x1bc${text.replace(/\n/g, "\r\n")}`, () => {
+        if (follow) {
+          term.scrollToBottom();
+        } else {
+          term.scrollToLine(Math.min(kept, term.buffer.active.baseY));
+        }
+        drawing = false;
+        listener?.(atBottom());
+      });
+    },
+    scrollToBottom() {
+      term.scrollToBottom();
+    },
+    onBottom(next) {
+      listener = next;
     },
     focus() {
       term.focus();
     },
     dispose() {
+      watcher?.disconnect();
       term.dispose();
     },
   };
+  return api;
 };
