@@ -3057,10 +3057,24 @@ textarea.input {
 
 .accept.sheet {
   width: 100%;
-  max-height: 92dvh;
-  border-width: 1px 0 0;
-  border-radius: 14px 14px 0 0;
+  height: 100dvh;
+  max-height: none;
+  border-width: 0;
+  border-radius: 0;
+  padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Review on a phone is a full page: the body scrolls, Accept sticks to the bottom. */
+.accept.sheet .accept-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.accept.sheet .accept-foot {
+  border-top: 1px solid var(--h-border);
+  background: var(--h-popover);
 }
 
 .accept-head {
@@ -4513,4 +4527,239 @@ textarea.input {
   margin: 2px 0 0;
   color: var(--h-muted);
   font-size: var(--text-label);
+}
+
+
+/* --- phone: space picker title, needs strip, bottom tabs ------------------ */
+
+.shell[data-layout="phone"] .topbar {
+  gap: 10px;
+}
+
+.phone-title {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--h-foreground);
+  text-align: left;
+  cursor: pointer;
+}
+
+.phone-title b {
+  font-size: var(--text-title);
+  font-weight: 600;
+}
+
+.phone-title small {
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+}
+
+.phone-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.phone-body > .card,
+.phone-body > .panel-body {
+  flex: 1;
+  min-height: 0;
+}
+
+.needs-strip {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  background: var(--h-background);
+  border-bottom: 1px solid var(--h-border);
+}
+
+.needs-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.needs-strip-main b {
+  color: var(--h-amber);
+}
+
+.needs-strip-main span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.needs-strip-other {
+  align-self: flex-start;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+  cursor: pointer;
+}
+
+.phone-seg {
+  flex: none;
+  padding: 0 12px;
+}
+
+.phone-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px;
+}
+
+.phone-page h2 {
+  margin: 12px 0 4px;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.phone-nav {
+  display: flex;
+  width: 100%;
+  gap: 2px;
+}
+
+.phone-tab {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 48px;
+  border: 0;
+  background: transparent;
+  color: var(--h-muted);
+  font-size: var(--text-id);
+  cursor: pointer;
+}
+
+.phone-tab[aria-current="page"] {
+  color: var(--h-foreground);
+}
+
+.phone-tab-ico {
+  position: relative;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.phone-tab-badge {
+  position: absolute;
+  top: -6px;
+  left: 60%;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--h-amber);
+  color: #000;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.phone-tab-badge[data-tone="accent"] {
+  background: var(--h-accent);
+}
+
+.picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: flex-end;
+  background: rgb(0 0 0 / 55%);
+}
+
+.picker {
+  width: 100%;
+  max-height: 80dvh;
+  overflow-y: auto;
+  padding: 10px 14px calc(14px + env(safe-area-inset-bottom, 0px));
+  background: var(--h-popover);
+  border-top: 1px solid var(--h-border);
+  border-radius: 14px 14px 0 0;
+}
+
+.picker-grab {
+  width: 36px;
+  height: 4px;
+  margin: 0 auto 10px;
+  border-radius: 2px;
+  background: var(--h-border);
+}
+
+.picker h2 {
+  margin: 0 0 8px;
+  font-size: var(--text-title);
+}
+
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--h-foreground);
+  text-align: left;
+  cursor: pointer;
+}
+
+.picker-row[aria-current="true"] {
+  background: var(--h-raised);
+}
+
+.picker-row .space-branch {
+  flex: 1;
+  min-width: 0;
+}
+
+.picker-note {
+  margin: 10px 0 0;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+}
+
+.phone-more {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+}
+
+.phone-more button {
+  min-height: 48px;
+  text-align: left;
 }
