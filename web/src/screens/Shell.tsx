@@ -18,7 +18,7 @@ import { canReview } from "../tasks/accept";
 import { attempt, counts, needsYou, ref, taskById } from "../tasks/board";
 import { agentRows, readyForYou, repoFromAddress, spaceRows, type AgentRow } from "../spaces/directory";
 import { useDirectory, useTunnelOn, type Directory } from "../spaces/useDirectory";
-import { Rail, Sidebar } from "./Sidebar";
+import { Mark, Rail, Sidebar } from "./Sidebar";
 import { AgentsTab, MoreTab, NeedsStrip, PhoneNav, SpacePicker, SpaceTitle, type PhoneTab } from "./Phone";
 import type { Layout } from "../layout/layout";
 import { TaskThread } from "../tasks/TaskThread";
@@ -396,7 +396,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
     return (
       <div className="shell" data-layout="phone" data-screen={tab === "tasks" ? "tasks" : tab}>
         <header className="topbar">
-          <span className="brand-mark" aria-hidden="true" />
+          <Mark size={26} />
           <SpaceTitle name={spaceName} branch={phoneBranch} onOpen={() => setPicking(true)} />
           <span className="grow" />
           <span className={board.stale ? "svc svc-down" : "svc"} role="status">
