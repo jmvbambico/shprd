@@ -4765,3 +4765,67 @@ textarea.input {
   min-height: 48px;
   text-align: left;
 }
+
+/* The Agents list's "Grouped" switch, and the space sections it makes. */
+.grouped-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--h-dim);
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: none;
+  cursor: pointer;
+}
+
+.grouped-toggle[aria-checked="true"] {
+  color: var(--h-text, inherit);
+}
+
+.grouped-track {
+  display: inline-flex;
+  width: 22px;
+  height: 12px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--h-surface);
+  box-sizing: border-box;
+}
+
+.grouped-toggle[aria-checked="true"] .grouped-track {
+  justify-content: flex-end;
+  background: var(--h-accent, #6c8cff);
+}
+
+.grouped-knob {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--h-dim);
+}
+
+.grouped-toggle[aria-checked="true"] .grouped-knob {
+  background: var(--h-bg, #fff);
+}
+
+.agent-group-head {
+  margin: 8px 4px 2px;
+  color: var(--h-dim);
+  font-size: var(--text-id);
+  font-weight: 600;
+}
+
+.phone-agents-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 4px 0;
+  color: var(--h-dim);
+  font-size: var(--text-label);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
