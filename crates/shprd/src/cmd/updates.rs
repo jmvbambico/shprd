@@ -156,6 +156,8 @@ pub fn updater(state_dir: &Path) -> Arc<Updates> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
