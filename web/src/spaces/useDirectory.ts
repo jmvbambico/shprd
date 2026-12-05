@@ -18,6 +18,8 @@ export interface Directory {
   repos: RepoDto[];
   /** True once `repos()` answered (an empty list then means no spaces). */
   reposRead: boolean;
+  /** True when `repos()` failed (a service without the route): the page works on its one space. */
+  reposFailed: boolean;
   /** The last live read; `null` before the first answer. */
   live: LiveAgentsDto | null;
 }
@@ -31,6 +33,7 @@ function hidden(): boolean {
 export function useDirectory(client: ApiClient, pollMs = POLL_MS): Directory {
   const [repos, setRepos] = useState<RepoDto[]>([]);
   const [reposRead, setReposRead] = useState(false);
+  const [reposFailed, setReposFailed] = useState(false);
   const [live, setLive] = useState<LiveAgentsDto | null>(null);
 
   useEffect(() => {
@@ -61,9 +64,13 @@ export function useDirectory(client: ApiClient, pollMs = POLL_MS): Directory {
         if (alive) {
           setRepos(answer.repos);
           setReposRead(true);
+          setReposFailed(false);
         }
       } catch {
         // A service without the route: the page keeps working on its one space.
+        if (alive) {
+          setReposFailed(true);
+        }
       }
     };
 
@@ -84,7 +91,7 @@ export function useDirectory(client: ApiClient, pollMs = POLL_MS): Directory {
     };
   }, [client, pollMs]);
 
-  return { repos, reposRead, live };
+  return { repos, reposRead, reposFailed, live };
 }
 
 /** How often the tunnel is asked about while the tab is shown, ms. */

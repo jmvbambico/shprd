@@ -128,6 +128,16 @@ describe("the wide window", () => {
     expect(within(screen.getByRole("group", { name: "Panel" })).getByRole("button", { name: "Graph" })).toBeDefined();
   });
 
+  it("opens the first listed space and reads its board with ?repo= from the first request", async () => {
+    const { api, calls } = scripted(routes());
+    mount(api);
+    await screen.findByRole("tab", { name: "Assistant" });
+    expect(globalThis.location.search).toBe("?repo=a1");
+    const states = calls.filter((call) => call.url.startsWith("/api/state"));
+    expect(states.length).toBeGreaterThan(0);
+    expect(states.every((call) => call.url.includes("repo=a1"))).toBe(true);
+  });
+
   it("says where spaces come from when there are none", async () => {
     const { api } = scripted(routes({ "GET /api/repos": json(200, { repos: [] }), "GET /api/live-agents": json(200, { repos: [], version: "L" }) }));
     mount(api);

@@ -17,7 +17,7 @@ describe("Shell: settings", () => {
     const { api } = scripted(reads({ "GET /api/tunnels": json(200, {}) }));
     render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
     expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
-    fireEvent.click(screen.getAllByRole("button", { name: "Settings" })[0]!);
+    fireEvent.click((await screen.findAllByRole("button", { name: "Settings" }))[0]!);
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeDefined();
     expect(screen.getByRole("tab", { name: "Assistant" })).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
@@ -121,7 +121,7 @@ describe("Shell: tasks", () => {
       }),
     );
     render(<Shell client={api} reauth={false} onReauthClose={vi.fn()} onSignedOut={vi.fn()} />);
-    expect(screen.getByRole("group", { name: "View" })).toBeDefined();
+    expect(await screen.findByRole("group", { name: "View" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Terminal" })).toBeDefined();
     expect(document.querySelector(".agent-bare")).not.toBeNull();
     expect(await screen.findByText("No messages yet")).toBeDefined();

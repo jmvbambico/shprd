@@ -77,7 +77,21 @@ export function Shell(props: ShellProps) {
   const tunnelOn = useTunnelOn(client);
   const [repo, setRepo] = useState<string | null>(null);
   const [pending, setPending] = useState<SpaceProps["pending"]>(null);
-  // The address names a space (`?repo=`); the list may name it by folder.
+  // The address names a space (`?repo=`): the page opens on it at once. When it
+  // names none, the first space the service lists is opened (and written to the
+  // address), so the first read already carries a repository instead of being
+  // refused with "name one".
+  const addressed = globalThis.location?.search.includes("repo=") === true;
+  useEffect(() => {
+    if (repo !== null || addressed || !directory.reposRead) {
+      return;
+    }
+    const first = directory.repos[0]?.id;
+    if (first !== undefined) {
+      client.useRepo(first);
+      setRepo(first);
+    }
+  }, [repo, addressed, directory.reposRead, directory.repos, client]);
   const named = useMemo(
     () => repo ?? repoFromAddress(directory.repos, globalThis.location?.search ?? ""),
     [repo, directory.repos],
@@ -91,6 +105,19 @@ export function Shell(props: ShellProps) {
     },
     [client],
   );
+  // Until the first space is known there is nothing to read; a service without
+  // the list (or with no spaces) is read as it always was.
+  const waiting = repo === null && !addressed && !directory.reposFailed && !(directory.reposRead && directory.repos.length === 0);
+  if (waiting) {
+    return (
+      <main className="boot" aria-busy="true">
+        <span className="brand-mark" aria-hidden="true" />
+        <p className="boot-word" role="status">
+          Reading spaces…
+        </p>
+      </main>
+    );
+  }
   return (
     <Space
       key={repo ?? ""}
