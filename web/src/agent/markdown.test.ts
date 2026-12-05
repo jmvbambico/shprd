@@ -46,3 +46,27 @@ describe("renderMarkdown", () => {
     expect(renderMarkdown("one\ntwo", false)).not.toContain("<br>");
   });
 });
+
+describe("copy buttons", () => {
+  it("adds a Copy button to a fenced block and after an inline command", async () => {
+    const { renderMarkdown, onCopyClick } = await import("./markdown");
+    const host = document.createElement("div");
+    host.innerHTML = renderMarkdown("Run `npm test` now\n\n```sh\nnpm ci\nnpm run build\n```\n");
+    const buttons = host.querySelectorAll("button[data-copy]");
+    expect(buttons.length).toBe(2);
+    for (const b of Array.from(buttons)) {
+      expect(b.getAttribute("aria-label")).toBe("Copy");
+      expect(b.getAttribute("title")).toBe("Copy");
+    }
+    expect(host.querySelector(".code-block > pre + button")).not.toBeNull();
+    expect(host.querySelector("p > code + button.inline")).not.toBeNull();
+    const writes: string[] = [];
+    Object.assign(navigator, { clipboard: { writeText: (t: string) => (writes.push(t), Promise.resolve()) } });
+    onCopyClick({ target: buttons[0] ?? null });
+    onCopyClick({ target: buttons[1] ?? null });
+    await Promise.resolve();
+    expect(writes).toEqual(["npm test", "npm ci\nnpm run build"]);
+    await Promise.resolve();
+    expect(buttons[1]?.hasAttribute("data-copied")).toBe(true);
+  });
+});

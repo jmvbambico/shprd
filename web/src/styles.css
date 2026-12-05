@@ -4843,3 +4843,82 @@ textarea.input {
   align-items: center;
   text-decoration: none;
 }
+
+/* Icon-only buttons and the copy icon on chat code. */
+.icon-wrap {
+  display: inline-flex;
+}
+
+.btn.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
+}
+
+.code-block {
+  position: relative;
+}
+
+.code-block > pre {
+  padding-right: 36px;
+}
+
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--h-muted);
+  cursor: pointer;
+}
+
+.code-block > .copy-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+
+.copy-btn.inline {
+  width: 20px;
+  height: 20px;
+  vertical-align: middle;
+  margin-left: 2px;
+}
+
+.copy-btn:hover {
+  color: var(--h-foreground);
+  background: var(--h-hover);
+}
+
+.copy-btn .icon[data-icon="check"],
+.copy-btn[data-copied] .icon[data-icon="copy"] {
+  display: none;
+}
+
+.copy-btn[data-copied] .icon[data-icon="check"] {
+  display: block;
+  color: var(--h-accent);
+}
+
+@media (max-width: 799px) {
+  .copy-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .copy-btn.inline {
+    width: 32px;
+    height: 32px;
+  }
+
+  .code-block > pre {
+    padding-right: 44px;
+  }
+}

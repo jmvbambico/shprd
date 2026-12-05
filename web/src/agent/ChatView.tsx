@@ -22,7 +22,7 @@ import {
 } from "./chatModel";
 import { AskCard } from "../tasks/AskCard";
 import type { Card } from "../tasks/asks";
-import { renderMarkdown } from "./markdown";
+import { onCopyClick, renderMarkdown } from "./markdown";
 import { InlinePassword } from "../screens/InlinePassword";
 import { useChat } from "./useChat";
 
@@ -318,7 +318,7 @@ function Bubble({ message, open, onToggle }: { message: ChatMessageDto; open: bo
       {message.text.trim() !== "" ? (
         <div className="chat-bubble">
           {/* The markup is DOMPurify's output: a short tag list, http(s) links only. */}
-          <div className="md" dangerouslySetInnerHTML={{ __html: html }} />
+          <div className="md" onClick={onCopyClick} dangerouslySetInnerHTML={{ __html: html }} />
           {shown.foldable ? (
             <button type="button" className="quiet chat-fold" onClick={onToggle}>
               {open ? WORDS.showLess : WORDS.showMore}

@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
 import type { SessionListDto, TunnelStatusDto } from "../gen";
+import { Icon } from "../icons";
 import { Dropdown } from "./Dropdown";
 import { reason } from "./useSettings";
 
@@ -375,14 +376,14 @@ function TunnelBody({
               {revealed ? status.link : maskLink(status.link ?? "")}
             </code>
             <span className="tgrow" />
-            <button type="button" className="btn sm" aria-pressed={revealed} disabled={stale !== null} onClick={onReveal}>
-              {revealed ? "Hide" : "Reveal"}
+            <button type="button" className="btn sm icon-btn" aria-pressed={revealed} aria-label={revealed ? "Hide" : "Reveal"} title={revealed ? "Hide" : "Reveal"} disabled={stale !== null} onClick={onReveal}>
+              <Icon name={revealed ? "eyeOff" : "eye"} />
             </button>
-            <button type="button" className="btn sm" disabled={stale !== null} onClick={onCopy}>
-              {copied ? "Copied" : "Copy"}
+            <button type="button" className="btn sm icon-btn" aria-label={copied ? "Copied" : "Copy"} title={copied ? "Copied" : "Copy"} disabled={stale !== null} onClick={onCopy}>
+              <Icon name={copied ? "check" : "copy"} />
             </button>
-            <button type="button" className="btn sm" aria-expanded={qrOpen} disabled={stale !== null || !status.qr_svg} onClick={onQr}>
-              {qrOpen ? "Hide QR" : "Show QR"}
+            <button type="button" className="btn sm icon-btn" aria-expanded={qrOpen} aria-label={qrOpen ? "Hide QR" : "Show QR"} title={qrOpen ? "Hide QR" : "Show QR"} disabled={stale !== null || !status.qr_svg} onClick={onQr}>
+              <Icon name="qr" />
             </button>
           </div>
           <p className="snote">Anyone with this link reaches the login page. Share it only with yourself.</p>
