@@ -10,6 +10,8 @@
 import DOMPurify from "dompurify";
 import { Marked } from "marked";
 
+import { iconSvg } from "../icons";
+
 /** The tags a message may use; everything else is removed, its text kept. */
 const TAGS = [
   "p", "br", "hr", "strong", "em", "del", "code", "pre", "blockquote",
@@ -71,10 +73,75 @@ export function renderMarkdown(text: string, fromPerson = false): string {
   hook();
   const source = fromPerson ? typed(text) : literal(text);
   const html = marked.parse(source) as string;
-  return DOMPurify.sanitize(html, {
+  const clean = DOMPurify.sanitize(html, {
     ALLOWED_TAGS: TAGS,
     ALLOWED_ATTR: ["href", "title"],
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
   });
+  return withCopyButtons(clean);
+}
+
+/** The text a code block or inline command copies: exactly what is shown. */
+export function codeText(code: Element): string {
+  const text = code.textContent ?? "";
+  // A fenced block ends with the newline its closing fence leaves; it is not code.
+  return code.parentElement?.tagName === "PRE" ? text.replace(/\n$/, "") : text;
+}
+
+/** A copy button, built after sanitising so DOMPurify's short tag list stays short. */
+function copyButton(doc: Document, inline: boolean): HTMLElement {
+  const button = doc.createElement("button");
+  button.setAttribute("type", "button");
+  button.className = inline ? "copy-btn inline" : "copy-btn";
+  button.setAttribute("data-copy", "");
+  button.setAttribute("aria-label", "Copy");
+  button.setAttribute("title", "Copy");
+  button.innerHTML = iconSvg("copy") + iconSvg("check");
+  return button;
+}
+
+/**
+ * Adds a copy button to every fenced block (top-right, inside a wrapper) and
+ * right after every inline command. The markup is ours, added to clean HTML.
+ */
+function withCopyButtons(clean: string): string {
+  const doc = new DOMParser().parseFromString(`<body>${clean}</body>`, "text/html");
+  for (const code of Array.from(doc.body.querySelectorAll("code"))) {
+    const pre = code.parentElement?.tagName === "PRE" ? code.parentElement : null;
+    if (pre) {
+      const wrap = doc.createElement("div");
+      wrap.className = "code-block";
+      pre.replaceWith(wrap);
+      wrap.append(pre, copyButton(doc, false));
+    } else {
+      code.after(copyButton(doc, true));
+    }
+  }
+  return doc.body.innerHTML;
+}
+
+/** How long the check shows after a copy. */
+export const COPIED_MS = 2_000;
+
+/** A click inside rendered markdown: copies when it was on a copy button. */
+export function onCopyClick(event: { target: EventTarget | null }): void {
+  const target = event.target as Element | null;
+  const button = target?.closest?.("button[data-copy]") ?? null;
+  if (!button) {
+    return;
+  }
+  const code = button.classList.contains("inline")
+    ? button.previousElementSibling
+    : button.previousElementSibling?.querySelector("code");
+  if (!code) {
+    return;
+  }
+  void navigator.clipboard.writeText(codeText(code)).then(
+    () => {
+      button.setAttribute("data-copied", "");
+      setTimeout(() => button.removeAttribute("data-copied"), COPIED_MS);
+    },
+    () => undefined,
+  );
 }
