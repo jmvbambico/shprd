@@ -355,3 +355,62 @@ describe("repository fallback", () => {
     expect(calls).toHaveLength(1);
   });
 });
+
+describe("repos, live agents and re-scoping", () => {
+  /** A socket double that records its address and whether it was closed. */
+  function sockets(): { Ctor: WebSocketLikeCtor; made: { url: string; closed: boolean }[] } {
+    const made: { url: string; closed: boolean }[] = [];
+    class Fake implements WebSocketLike {
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readonly #entry: { url: string; closed: boolean };
+      constructor(url: string) {
+        this.#entry = { url, closed: false };
+        made.push(this.#entry);
+      }
+      send(): void {}
+      close(): void {
+        this.#entry.closed = true;
+      }
+    }
+    return { Ctor: Fake, made };
+  }
+
+  it("repos() reads the global list with no repo in the address", async () => {
+    const { fetch, calls } = scripted([json(200, { repos: [{ id: "r1", name: "shop", branch: "main" }] })]);
+    const client = new ApiClient({ fetch });
+    const out = await client.repos();
+    expect(out.repos[0]?.name).toBe("shop");
+    expect(calls.map((c) => c.url)).toEqual(["/api/repos"]);
+  });
+
+  it("liveAgents() sends since and is null on a 304", async () => {
+    const { fetch, calls } = scripted([json(200, { repos: [], version: "v1" }), json(304)]);
+    const client = new ApiClient({ fetch });
+    expect((await client.liveAgents())?.version).toBe("v1");
+    expect(await client.liveAgents("v1")).toBeNull();
+    expect(calls.map((c) => c.url)).toEqual(["/api/live-agents", "/api/live-agents?since=v1"]);
+  });
+
+  it("useRepo scopes later requests and reopens the change socket on the new repository", async () => {
+    const { fetch, calls } = scripted([json(200, {}), json(200, {})]);
+    const { Ctor, made } = sockets();
+    const client = new ApiClient({ fetch, WebSocket: Ctor });
+    const socket = client.connect({});
+    client.useRepo("blog");
+    await client.asks();
+    expect(calls[0]?.url).toBe("/api/asks?repo=blog");
+    expect(made).toHaveLength(2);
+    expect(made[0]?.closed).toBe(true);
+    expect(made[1]?.url).toContain("/api/ws?repo=blog");
+    client.useRepo("shop");
+    await client.asks();
+    expect(calls[1]?.url).toBe("/api/asks?repo=shop");
+    expect(made[2]?.url).toContain("repo=shop");
+    socket.close();
+    client.useRepo("blog");
+    expect(made).toHaveLength(3);
+  });
+});

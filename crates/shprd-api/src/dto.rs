@@ -991,6 +991,129 @@ pub struct SpaceDto {
     pub herdr_name: Option<String>,
 }
 
+/// One space as `GET /api/live-agents` lists it: the repository's [`SpaceDto`]
+/// plus the repo id the web keys `?repo=` on and what its board counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "LiveSpaceDto.ts")]
+pub struct LiveSpaceDto {
+    /// The repository id: the key every `?repo=` route takes. The space `id` is
+    /// `sp-<folder name>` and can collide across two folders of one name; this
+    /// cannot.
+    pub repo: String,
+    /// The space's id, which a task's `space` and an agent's `space` name.
+    pub id: String,
+    /// The repository folder's name, for display.
+    pub name: String,
+    /// The repository's path.
+    pub folder: String,
+    /// The repository's current branch; `""` when unknown.
+    pub branch: String,
+    /// Herdr's own id for the space, when the host has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub herdr_id: Option<String>,
+    /// That space's real name in Herdr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub herdr_name: Option<String>,
+    /// How many tasks are working now (derived status `working`).
+    pub working: u32,
+    /// How many tasks need the person: derived status `needs_you` and marked
+    /// `for_you`. A row the coordinator settles itself is not counted.
+    pub needs_you: u32,
+    /// True when the repository was not read this time and the numbers are its
+    /// last known board (or nothing, when it never was read).
+    pub stale: bool,
+}
+
+/// One task row of `GET /api/live-agents`: enough to name what an agent works
+/// on and to say whether the task needs the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "LiveTaskDto.ts")]
+pub struct LiveTaskDto {
+    /// Task id.
+    pub id: String,
+    /// Human-readable title.
+    pub title: String,
+    /// The space it belongs to (`spaces[].id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub space: Option<String>,
+    /// Where it is in its lifecycle, as the log stores it.
+    pub status: TaskStatusDto,
+    /// The word a person sees for it, and whether it is the person's
+    /// (`derived.for_you`).
+    pub derived: TaskDerivedDto,
+}
+
+/// One repository's board as `GET /api/live-agents` reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "LiveViewDto.ts")]
+pub struct LiveViewDto {
+    /// The repository's space (one).
+    pub spaces: Vec<LiveSpaceDto>,
+    /// The agents the host has for it.
+    pub live_agents: Vec<LiveAgentDto>,
+    /// Its tasks.
+    pub tasks: Vec<LiveTaskDto>,
+    /// What each role is called, by role id.
+    pub role_titles: std::collections::BTreeMap<String, String>,
+}
+
+/// One repository in `GET /api/live-agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "LiveRepoDto.ts")]
+pub struct LiveRepoDto {
+    /// The repository id (`?repo=`).
+    pub repo: String,
+    /// Its board; `null` when it was never read and is slow: show it as "not
+    /// checked", never as "no agents".
+    pub view: Option<LiveViewDto>,
+    /// True when `view` is the last board rather than this read's.
+    pub stale: bool,
+}
+
+/// The answer of `GET /api/live-agents`: every repository's agents and needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "LiveAgentsDto.ts")]
+pub struct LiveAgentsDto {
+    /// Every repository this service serves.
+    pub repos: Vec<LiveRepoDto>,
+    /// The version of this answer: send it back as `?since=` (or `If-None-Match`)
+    /// to get a `304` while nothing moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+}
+
+/// One repository in `GET /api/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "RepoDto.ts")]
+pub struct RepoDto {
+    /// The stable id: the key every `?repo=` route takes.
+    pub id: String,
+    /// The repository root.
+    pub root: String,
+    /// The directory whose `changes` file a mod watches.
+    pub dir: String,
+    /// How many tasks its ledger holds, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tasks: Option<usize>,
+    /// The folder's name, for display.
+    pub name: String,
+    /// The repository's current branch; `""` when unknown (detached, no git).
+    pub branch: String,
+}
+
+/// The answer of `GET /api/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "ReposDto.ts")]
+pub struct ReposDto {
+    /// Every repository this service serves.
+    pub repos: Vec<RepoDto>,
+}
+
 /// One agent the host has: a worker, a reviewer, or the coordinator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export_to = "LiveAgentDto.ts")]
@@ -2354,6 +2477,13 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<SpaceDto>(cfg)?,
         one::<IntegrationPrDto>(cfg)?,
         one::<LiveAgentDto>(cfg)?,
+        one::<LiveSpaceDto>(cfg)?,
+        one::<LiveTaskDto>(cfg)?,
+        one::<LiveViewDto>(cfg)?,
+        one::<LiveRepoDto>(cfg)?,
+        one::<LiveAgentsDto>(cfg)?,
+        one::<RepoDto>(cfg)?,
+        one::<ReposDto>(cfg)?,
         one::<AgentOutputDto>(cfg)?,
         one::<AgentAttachDto>(cfg)?,
         one::<FileChangeDto>(cfg)?,

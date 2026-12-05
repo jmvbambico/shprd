@@ -27,6 +27,7 @@ import type {
   ChatAnswerDto,
   ChatAnswerReply,
   ClientMessage,
+  LiveAgentsDto,
   LoginReply,
   LoginRequest,
   GraphDto,
@@ -34,6 +35,7 @@ import type {
   PromptDto,
   PromptListDto,
   PromptPutDto,
+  ReposDto,
   LogoutReply,
   RosterDto,
   SessionDto,
@@ -157,13 +159,15 @@ const REPO_ROUTES = /^\/api\/(state|changes|asks|chat|terminal|action|graph|task
  * is answered by the only repository registered, and refused in words when there
  * are several.
  */
-function scopedPath(path: string, fallback: string | null = null): string {
+function scopedPath(path: string, fallback: string | null = null, forced = false): string {
   if (!REPO_ROUTES.test(path)) return path;
   let repo: string | null = null;
-  try {
-    repo = new URLSearchParams(globalThis.location?.search ?? "").get("repo");
-  } catch {
-    repo = null;
+  if (!forced) {
+    try {
+      repo = new URLSearchParams(globalThis.location?.search ?? "").get("repo");
+    } catch {
+      repo = null;
+    }
   }
   repo = repo ?? fallback;
   if (!repo) return path;
@@ -181,10 +185,10 @@ async function isRepoRefusal(response: Response): Promise<boolean> {
 }
 
 /** Puts the repository the client fell back to in the page address, so it shows and sticks. */
-function pinRepoInAddress(repo: string): void {
+function pinRepoInAddress(repo: string, replace = false): void {
   try {
     const url = new URL(globalThis.location.href);
-    if (!url.searchParams.has("repo")) {
+    if (replace || !url.searchParams.has("repo")) {
       url.searchParams.set("repo", repo);
       globalThis.history.replaceState(null, "", url);
     }
@@ -206,6 +210,10 @@ export class ApiClient {
   #repo: string | null | undefined;
   /** The repository the page last showed (from its address), tried before the first listed. */
   #shown: string | null = null;
+  /** True once {@link ApiClient.useRepo} named a repository: it then beats the page address. */
+  #forced = false;
+  /** The change sockets {@link ApiClient.connect} opened, reopened by {@link ApiClient.useRepo}. */
+  readonly #sockets = new Set<{ reopen: () => void }>();
   readonly #unauthorized = new Set<() => void>();
   readonly #reauth = new Set<() => void>();
   readonly #loggedIn = new Set<() => void>();
@@ -355,6 +363,43 @@ export class ApiClient {
       throw await this.#failure(response);
     }
     return (await response.json()) as ChangeDto;
+  }
+
+  /** `GET /api/repos`: every repository the service serves, with its display name and branch. */
+  repos(): Promise<ReposDto> {
+    return this.#get<ReposDto>("/api/repos");
+  }
+
+  /**
+   * `GET /api/live-agents`: every repository's agents and needs in one read.
+   *
+   * With `since` (the `version` of the answer held) it answers `null` while
+   * nothing moved (`304`), so a phone can poll it cheaply.
+   */
+  async liveAgents(since?: string | null): Promise<LiveAgentsDto | null> {
+    const path = since ? `/api/live-agents?since=${encodeURIComponent(since)}` : "/api/live-agents";
+    const answer = await this.#get<LiveAgentsDto | undefined>(path);
+    return answer ?? null;
+  }
+
+  /**
+   * Re-scopes the client to another repository (a repo id, as `repos()` lists it).
+   *
+   * Every later repo-scoped request carries it, the page address follows, and each
+   * change socket {@link ApiClient.connect} opened is closed and reopened on the
+   * new repository. The caller resets whatever it kept per space.
+   */
+  useRepo(repo: string): void {
+    if (this.#forced && this.#repo === repo) {
+      return;
+    }
+    this.#repo = repo;
+    this.#shown = repo;
+    this.#forced = true;
+    pinRepoInAddress(repo, true);
+    for (const socket of [...this.#sockets]) {
+      socket.reopen();
+    }
   }
 
   /** `GET /api/asks`: every ask still waiting for the person. */
@@ -513,36 +558,55 @@ export class ApiClient {
     if (!Ctor) {
       throw new ApiError(0, "unsupported", "this browser has no WebSocket");
     }
-    const socket = new Ctor(this.#socketUrl());
-    socket.onopen = () => handlers.open?.();
-    socket.onclose = () => handlers.close?.();
-    socket.onerror = () => handlers.close?.();
-    socket.onmessage = (event) => {
-      const message = parseMessage(event.data);
-      if (!message) {
-        return;
-      }
-      switch (message.type) {
-        case "hello":
-          handlers.hello?.(message);
-          break;
-        case "change":
-          handlers.change?.(message.change);
-          break;
-        case "pong":
-          break;
-        default:
-          // Forward compatibility: a newer service may send a kind this build
-          // has never heard of. Ignoring it is the whole point of the union
-          // being open on the wire.
-          break;
-      }
+    let closed = false;
+    const open = (): WebSocketLike => {
+      const socket = new Ctor(this.#socketUrl());
+      socket.onopen = () => handlers.open?.();
+      socket.onclose = () => handlers.close?.();
+      socket.onerror = () => handlers.close?.();
+      socket.onmessage = (event) => {
+        const message = parseMessage(event.data);
+        if (!message) {
+          return;
+        }
+        switch (message.type) {
+          case "hello":
+            handlers.hello?.(message);
+            break;
+          case "change":
+            handlers.change?.(message.change);
+            break;
+          case "pong":
+            break;
+          default:
+            // Forward compatibility: a newer service may send a kind this build
+            // has never heard of. Ignoring it is the whole point of the union
+            // being open on the wire.
+            break;
+        }
+      };
+      return socket;
     };
+    let socket = open();
+    const handle = {
+      reopen: () => {
+        if (closed) return;
+        // The old socket belongs to the old repository: let it go quietly.
+        socket.onopen = socket.onclose = socket.onerror = socket.onmessage = null;
+        socket.close();
+        socket = open();
+      },
+    };
+    this.#sockets.add(handle);
     return {
       send: (message) => {
         socket.send(JSON.stringify(message));
       },
-      close: () => socket.close(),
+      close: () => {
+        closed = true;
+        this.#sockets.delete(handle);
+        socket.close();
+      },
     };
   }
 
@@ -559,7 +623,7 @@ export class ApiClient {
       throw new ApiError(0, "unsupported", "this browser has no WebSocket");
     }
     const query = new URLSearchParams({ space });
-    const socket = new Ctor(`${this.#socketUrl().replace(/\/api\/ws(\?.*)?$/, "")}${scopedPath(`/api/terminal?${query.toString()}`, this.#repo ?? null)}`);
+    const socket = new Ctor(`${this.#socketUrl().replace(/\/api\/ws(\?.*)?$/, "")}${scopedPath(`/api/terminal?${query.toString()}`, this.#repo ?? null, this.#forced)}`);
     socket.onopen = () => handlers.open?.();
     socket.onclose = (event) => handlers.close?.(event?.code ?? 0);
     socket.onerror = () => {
@@ -647,7 +711,7 @@ export class ApiClient {
     }
     try {
       const call = () =>
-        this.#fetch(`${this.#base}${scopedPath(path, this.#repo ?? null)}`, {
+        this.#fetch(`${this.#base}${scopedPath(path, this.#repo ?? null, this.#forced)}`, {
           method,
           headers,
           credentials: "same-origin",
@@ -701,12 +765,12 @@ export class ApiClient {
 
   #socketUrl(): string {
     if (this.#base !== "") {
-      return `${this.#base.replace(/^http/, "ws")}${scopedPath("/api/ws", this.#repo ?? null)}`;
+      return `${this.#base.replace(/^http/, "ws")}${scopedPath("/api/ws", this.#repo ?? null, this.#forced)}`;
     }
     const location = globalThis.location;
     const scheme = location?.protocol === "https:" ? "wss:" : "ws:";
     const host = location?.host ?? "127.0.0.1";
-    return `${scheme}//${host}${scopedPath("/api/ws", this.#repo ?? null)}`;
+    return `${scheme}//${host}${scopedPath("/api/ws", this.#repo ?? null, this.#forced)}`;
   }
 }
 
