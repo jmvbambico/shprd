@@ -28,7 +28,9 @@ use shprd_core::config::{self, Config, MergePolicy};
 use shprd_core::event::{Event, EventKind, ResourceAction, ResourceKind};
 use shprd_core::rules;
 use shprd_core::state::{RunState, Task, TaskStatus};
-use shprd_git::forge::{FakeForge, Forge, GhForge};
+#[cfg(any(test, debug_assertions))]
+use shprd_git::forge::FakeForge;
+use shprd_git::forge::{Forge, GhForge};
 use shprd_git::git::Git;
 use shprd_git::integrate;
 use shprd_git::land;
@@ -42,19 +44,18 @@ use crate::ctx::{CliError, Ctx, resolve_home, resolve_layout};
 ///
 /// Production runs always use `gh`; only a test sets this, and then every forge
 /// call goes to the script named here instead of the network.
+#[cfg(any(test, debug_assertions))]
 pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 
 /// The line a task's body ends with when its review was independent.
 ///
 /// The composition itself lives in `shprd_views::pr::task_pr_body_marked`, so
 /// the service's tick pushes the same bytes this verb does.
+#[cfg(test)]
 const REVIEW_PASSED: &str = shprd_views::pr::REVIEW_PASSED;
 
 /// The line a body ends with when no independent review could be had.
-const REVIEW_DEGRADED: &str = "degraded-review";
-
-/// The attribution line every generated pull request ends with.
-const ATTRIBUTION: &str = shprd_views::pr::ATTRIBUTION;
+const REVIEW_DEGRADED: &str = shprd_views::pr::REVIEW_DEGRADED;
 
 /// How much of a sha a human line shows.
 const SHORT_SHA: usize = 7;
@@ -616,7 +617,8 @@ fn record_task_landed(
 /// Landing refuses a task without an engine-recorded cross-vendor review, so
 /// the marker is a claim the log already proves by the time this runs.
 fn render_task_body(ctx: &Ctx, state: &RunState, task: &Task) -> String {
-    let protected = shprd_git::changed::protected_for_task(&ctx.root, state, task);
+    let protected =
+        shprd_git::changed::protected_for_task(&ctx.root, ctx.home.as_deref(), state, task);
     shprd_views::pr::task_pr_body_flagged(task, &protected)
 }
 
@@ -739,7 +741,7 @@ fn open(
     let body = render_body(
         state,
         events,
-        &shprd_git::changed::protected_for_run(&ctx.root, state),
+        &shprd_git::changed::protected_for_run(&ctx.root, ctx.home.as_deref(), state),
     );
     let body_file = write_body(worktree, &body)?;
     let title = match integrated.first() {
@@ -829,7 +831,11 @@ fn render_body(state: &RunState, events: &[Event], protected: &[String]) -> Stri
     body.push_str(&review_marker(state));
     body.push('\n');
     body.push('\n');
-    body.push_str(ATTRIBUTION);
+    let tasks = integrated_tasks(state);
+    body.push_str(&shprd_views::pr::attribution(
+        &shprd_views::pr::workers_of(tasks.iter().copied()),
+        &shprd_views::pr::reviewers_of(tasks.iter().copied()),
+    ));
     body.push('\n');
     body
 }
@@ -837,16 +843,18 @@ fn render_body(state: &RunState, events: &[Event], protected: &[String]) -> Stri
 /// The review marker for the body, followed by one line per task that made it
 /// degraded.
 ///
-/// `cross-vendor-review: passed` is a claim about recorded facts: every
+/// The passed review line is a claim about recorded facts: every
 /// integrated task's latest attempt needs a review that was not degraded and a
 /// passed `review` gate that carries its reviewer provenance. Anything else —
 /// no review requested, only degraded reviews, no passed review gate, a verdict
-/// nothing proves, a review a human overrode — is `degraded-review`, and the
+/// nothing proves, a review a human overrode — is the degraded line, and the
 /// reasons say which tasks caused it and why.
 fn review_marker(state: &RunState) -> String {
     let gaps = review_gaps(state);
     if gaps.is_empty() {
-        return REVIEW_PASSED.to_string();
+        return shprd_views::pr::review_passed_line(&shprd_views::pr::reviewers_of(
+            integrated_tasks(state),
+        ));
     }
     let mut marker = String::from(REVIEW_DEGRADED);
     for gap in gaps {
@@ -966,6 +974,7 @@ fn merge(
 ///
 /// The fake forge exists for tests only, so the choice is a pure function of
 /// the environment and the build: a release binary always drives `gh`.
+#[cfg(any(test, debug_assertions))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ForgeChoice {
     /// The script `SHPRD_FAKE_FORGE` names; debug builds only.
@@ -979,6 +988,7 @@ enum ForgeChoice {
 /// `debug` is true in a build with debug assertions, which is every test
 /// binary; a release build ignores the variable entirely, so nothing but a
 /// real merge can be recorded as one.
+#[cfg(any(test, debug_assertions))]
 fn choose_forge(env_value: Option<String>, debug: bool) -> ForgeChoice {
     match env_value {
         Some(path) if debug && !path.is_empty() => ForgeChoice::Fake(PathBuf::from(path)),
@@ -1000,21 +1010,22 @@ pub(crate) fn gh_user(home: &Path, repo: &Path) -> String {
 /// The forge to drive: `gh` here, or, in a debug build, the script
 /// `SHPRD_FAKE_FORGE` names.
 fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
-    let env_value =
-        std::env::var_os(FAKE_FORGE_ENV).map(|value| value.to_string_lossy().into_owned());
-    match choose_forge(env_value, cfg!(debug_assertions)) {
-        ForgeChoice::Fake(script) => {
+    #[cfg(debug_assertions)]
+    {
+        let env_value =
+            std::env::var_os(FAKE_FORGE_ENV).map(|value| value.to_string_lossy().into_owned());
+        if let ForgeChoice::Fake(script) = choose_forge(env_value, true) {
             eprintln!("warning: using a fake forge ({FAKE_FORGE_ENV}); nothing reaches GitHub");
             let fake = FakeForge::from_script(&script).map_err(|err| {
                 CliError::other(anyhow!(err).context("reading the scripted forge"))
             })?;
-            Ok(Box::new(fake))
+            return Ok(Box::new(fake));
         }
-        ForgeChoice::Gh => Ok(Box::new(shprd_git::forge_cache::CachingForge::new(
-            GhForge::new(dir).with_user(gh_user),
-            shprd_git::forge_cache::shared_cache(dir),
-        ))),
     }
+    Ok(Box::new(shprd_git::forge_cache::CachingForge::new(
+        GhForge::new(dir).with_user(gh_user),
+        shprd_git::forge_cache::shared_cache(dir),
+    )))
 }
 
 /// Whether a landing must take the local path instead of a forge.
@@ -1028,9 +1039,8 @@ fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
 /// debug build is always usable, so the tests that drive one never take this
 /// path by accident.
 pub(crate) fn local_landing(git: &Git) -> bool {
-    if cfg!(debug_assertions)
-        && std::env::var_os(FAKE_FORGE_ENV).is_some_and(|value| !value.is_empty())
-    {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(FAKE_FORGE_ENV).is_some_and(|value| !value.is_empty()) {
         return !shprd_git::worktree::has_remote(git);
     }
     land::lands_locally(git)
@@ -1237,7 +1247,7 @@ mod tests {
         log.push(reviewed(5, "T1", "c1", false));
         log.push(review_passed(6, "T1", 5));
         log.push(integrated(7, "T1"));
-        assert_eq!(review_marker(&folded(&log)), REVIEW_PASSED);
+        assert!(review_marker(&folded(&log)).starts_with(REVIEW_PASSED));
     }
 
     #[test]
@@ -1250,7 +1260,7 @@ mod tests {
         log.push(reviewed(6, "T1", "c1", false));
         log.push(review_passed(7, "T1", 6));
         log.push(integrated(8, "T1"));
-        assert_eq!(review_marker(&folded(&log)), REVIEW_PASSED);
+        assert!(review_marker(&folded(&log)).starts_with(REVIEW_PASSED));
     }
 
     #[test]
@@ -1281,7 +1291,7 @@ mod tests {
     /// The marker under the new rules: a task can no longer be Passed by a
     /// worker gate with a review requested and no verdict (it stays Reported),
     /// so the one pass with no review behind it is review being off, recorded as
-    /// `ReviewSkipped`. A run that landed such a task is `degraded-review`.
+    /// `ReviewSkipped`. A run that landed such a task reads as not independent.
     #[test]
     fn a_task_passed_with_review_off_is_degraded() {
         let mut log = reported_log("T1");
@@ -1324,7 +1334,7 @@ mod tests {
         log.push(reviewed(5, "T1", "c1", false));
         log.push(review_passed(6, "T1", 5));
         log.push(integrated(7, "T1"));
-        assert_eq!(review_marker(&folded(&log)), REVIEW_PASSED);
+        assert!(review_marker(&folded(&log)).starts_with(REVIEW_PASSED));
     }
 
     #[test]

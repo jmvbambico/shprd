@@ -166,15 +166,16 @@ fn the_repos_own_list_and_the_built_ins_flag_undeclared_protected_paths() {
     repo.commit("docs/plan.md", "plan\n", "docs");
     repo.commit("AGENTS.md", "rules\n", "rules");
     repo.git(&["checkout", "main"]);
-    let flagged = match protected_touches(&repo.path, "main", "t1", &strings(&["src"])) {
+    let flagged = match protected_touches(&repo.path, None, "main", "t1", &strings(&["src"])) {
         Ok(paths) => paths,
         Err(err) => panic!("protected touches: {err}"),
     };
     assert_eq!(flagged, strings(&["AGENTS.md", "docs/plan.md"]));
-    let declared = match protected_touches(&repo.path, "main", "t1", &strings(&["src", "docs"])) {
-        Ok(paths) => paths,
-        Err(err) => panic!("protected touches: {err}"),
-    };
+    let declared =
+        match protected_touches(&repo.path, None, "main", "t1", &strings(&["src", "docs"])) {
+            Ok(paths) => paths,
+            Err(err) => panic!("protected touches: {err}"),
+        };
     assert_eq!(
         declared,
         strings(&["AGENTS.md"]),

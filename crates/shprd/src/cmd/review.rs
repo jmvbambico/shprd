@@ -767,6 +767,7 @@ fn write_packet(
     // flag git could not compute is left off: the person still sees the diff.
     let protected = shprd_git::changed::protected_touches(
         &env.spawn.ctx.root,
+        env.spawn.ctx.home.as_deref(),
         &env.spawn.base_branch,
         &attempt.branch,
         &task.scope,
@@ -4365,7 +4366,7 @@ project_dirs = []
         );
         assert_eq!(
             prompts(&mux),
-            vec![deliver::KICKOFF.to_string()],
+            vec![format!("[from shprd] {}", deliver::KICKOFF)],
             "the reviewer gets the same first turn a worker gets"
         );
         assert!(

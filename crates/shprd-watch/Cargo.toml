@@ -20,4 +20,5 @@ ureq.workspace = true
 workspace = true
 
 [dev-dependencies]
+shprd-mux = { path = "../shprd-mux", features = ["test-support"] }
 tempfile = { workspace = true }

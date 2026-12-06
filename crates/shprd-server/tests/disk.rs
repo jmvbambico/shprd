@@ -234,7 +234,7 @@ fn cleanup_runs_first_and_the_start_follows_when_it_frees_enough() {
 #[test]
 fn below_the_floor_nothing_starts_and_one_card_is_raised_across_passes() {
     let fixture = Fixture::new();
-    fixture.free.store(3 * GIB, Ordering::SeqCst);
+    fixture.free.store(GIB, Ordering::SeqCst);
     let worker = fixture.worker(fixture.plain());
     for _ in 0..3 {
         worker.tick().expect("the pass ran");
@@ -242,14 +242,14 @@ fn below_the_floor_nothing_starts_and_one_card_is_raised_across_passes() {
     assert!(fixture.started().is_empty(), "no worker started");
     let cards = fixture.cards();
     assert_eq!(cards.len(), 1, "one card, not one per pass: {cards:?}");
-    assert!(cards[0].contains("3.0 GB"), "{}", cards[0]);
-    assert!(cards[0].contains("20 GB"), "{}", cards[0]);
+    assert!(cards[0].contains("1.0 GB"), "{}", cards[0]);
+    assert!(cards[0].contains("3 GB"), "{}", cards[0]);
 }
 
 #[test]
 fn starts_resume_by_themselves_once_space_is_back() {
     let fixture = Fixture::new();
-    fixture.free.store(3 * GIB, Ordering::SeqCst);
+    fixture.free.store(GIB, Ordering::SeqCst);
     let worker = fixture.worker(fixture.plain());
     worker.tick().expect("the pass ran");
     assert!(fixture.started().is_empty());
@@ -262,7 +262,7 @@ fn starts_resume_by_themselves_once_space_is_back() {
 #[test]
 fn a_cleared_disk_card_is_closed_even_when_nothing_waits_to_start() {
     let fixture = Fixture::new();
-    fixture.free.store(3 * GIB, Ordering::SeqCst);
+    fixture.free.store(GIB, Ordering::SeqCst);
     let worker = fixture.worker(fixture.plain());
     worker.tick().expect("the pass ran");
     let dismissed = |fixture: &Fixture| {

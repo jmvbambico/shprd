@@ -7,3 +7,8 @@ worker = [
   "cargo clippy --workspace --all-targets -- -D warnings",
   "cargo test --workspace",
 ]
+
+# shprd's own after-land hook: rebuild shprd from the landed commit and restart
+# the service on it. It is a project file, not part of the app (docs/hooks.md).
+[hooks]
+after_land = 'scripts/dev/self-update.sh'

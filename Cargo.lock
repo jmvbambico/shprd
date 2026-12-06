@@ -1886,6 +1886,7 @@ dependencies = [
  "thiserror",
  "toml",
  "toml_edit",
+ "tracing",
 ]
 
 [[package]]
@@ -1970,6 +1971,7 @@ dependencies = [
  "shprd-git",
  "shprd-mux",
  "shprd-remote",
+ "shprd-server",
  "shprd-views",
  "shprd-watch",
  "tempfile",

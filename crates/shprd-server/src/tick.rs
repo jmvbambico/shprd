@@ -1309,7 +1309,7 @@ impl Worker {
                 task: None,
                 body,
                 default_action: String::from(
-                    "shprd starts workers again by itself once free space is back above the floor; free some space, or lower `tasks.min_free_gb`",
+                    "shprd starts workers again by itself once free space is back above the floor; free some space, or lower Keep free on disk in Settings › Tasks",
                 ),
             });
             match raised {
@@ -1408,10 +1408,31 @@ impl Worker {
             .repo
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
-        let mut actions = clean::only_for(
+        let planned = clean::only_for(
             shprd_git::janitor::plan(&state, &events, &layout, now_ms, u32::MAX),
             &ready,
         );
+        // A branch with a commit that is in neither the integration nor the
+        // base branch is kept, whatever the ledger says about its task.
+        let (mut actions, kept) = shprd_git::sweep::keep_unlanded(
+            &self.repo,
+            &layout,
+            &state,
+            planned,
+            (!self.local).then(|| self.forge()),
+        );
+        for note in kept {
+            tracing::info!(%note, "a cleanup kept unlanded work in place");
+        }
+        // The `origin` branch of a task that landed or was dropped goes with
+        // it, whether or not the ledger ever recorded the push.
+        actions.extend(shprd_git::sweep::landed_remote_branches(
+            &self.repo,
+            &layout,
+            &state,
+            &ready,
+            (!self.local).then(|| self.forge()),
+        ));
         // Past runs' worktrees and handed-in tasks' build output are found on
         // disk, not in the plan; a dirty past worktree is kept and reported as a step, never removed.
         if let Some(name) = repo_name.as_deref() {
@@ -1435,7 +1456,23 @@ impl Worker {
                 let task = outcome.action.task().cloned().unwrap_or_default();
                 match outcome.result {
                     Ok(kinds) => {
-                        self.record_cleanup(kinds, &task);
+                        // A remote branch the ledger never recorded has no
+                        // record to close: the push is gone, nothing to write.
+                        let recorded = match &outcome.action {
+                            shprd_git::janitor::Action::DeleteRemoteBranch { branch } => state
+                                .resources
+                                .get(&(
+                                    shprd_core::event::ResourceKind::RemoteBranch,
+                                    branch.clone(),
+                                ))
+                                .is_some_and(|record| {
+                                    record.status == shprd_core::state::ResourceStatus::Live
+                                }),
+                            _ => true,
+                        };
+                        if recorded {
+                            self.record_cleanup(kinds, &task);
+                        }
                         report.steps.push(StepReport::ok(
                             "clean",
                             &task,
@@ -2257,7 +2294,13 @@ impl Worker {
                     && shprd_core::rules::ready_to_land(task).is_ok()
             })
             .filter(|task| {
-                !shprd_git::changed::protected_hold_for_task(&self.repo, state, task).is_empty()
+                !shprd_git::changed::protected_hold_for_task(
+                    &self.repo,
+                    Some(&self.home),
+                    state,
+                    task,
+                )
+                .is_empty()
             })
             .map(|task| task.id.clone())
             .collect()
@@ -3800,7 +3843,7 @@ impl Worker {
             task,
             &pr::task_pr_body_flagged(
                 found,
-                &shprd_git::changed::protected_for_task(&self.repo, state, found),
+                &shprd_git::changed::protected_for_task(&self.repo, Some(&self.home), state, found),
             ),
         )
         .map_err(|err| LandFail::at(task, "writing the pull request text", err))?;
@@ -4218,11 +4261,17 @@ impl Worker {
         })?;
         self.notify(Some(event));
         self.close_worker_task(task);
-        // A landing is what makes shprd rebuild itself, when the person asked
-        // for that: the trigger reads the setting and starts the helper, and is
-        // nothing where no service installed one.
+        // A landing is what a repository's `after_land` hook runs after: it is
+        // read from the repository's committed file and does nothing without one.
         if outcome.is_landed() {
-            crate::self_update::landed(&self.repo, base, self.local);
+            crate::after_land::landed(
+                &self.repo,
+                crate::after_land::Landing {
+                    task: task.to_string(),
+                    commit: head.to_string(),
+                    branch: base.to_string(),
+                },
+            );
         }
         Ok(event)
     }
@@ -4772,8 +4821,8 @@ fn phase_of(status: DerivedStatus) -> Phase {
 }
 
 /// What the name of a pass-in-flight marker file begins with. The service keeps
-/// one such file in its state directory while a pass runs, so the self-update
-/// helper does not stop the service in the middle of a landing.
+/// one such file in its state directory while a pass runs, so `shprd service
+/// restart` does not stop the service in the middle of a landing.
 pub const PASS_MARKER_PREFIX: &str = "pass-in-flight-";
 
 /// The marker file for `repo`'s pass.
@@ -4837,9 +4886,6 @@ pub async fn run(
             // An answer file with no logged event (a failed commit whose undo
             // failed too) is recorded on every pass, not only at start.
             crate::actions::reconcile_answers(&running.repo);
-            // A self-update a quiet period deferred is started again once the
-            // period is over (NS15).
-            crate::self_update::recheck(&running.repo);
             running.tick()
         });
         tokio::select! {

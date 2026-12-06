@@ -32,6 +32,7 @@ use crate::ctx::{CliError, Ctx, resolve_home, resolve_layout};
 use shprd_core::config::{self as config, Config};
 use shprd_git::archive;
 use shprd_git::janitor;
+use shprd_git::sweep;
 use shprd_git::worktree::{self, Layout};
 
 /// Runs `shprd janitor`: print the plan, or apply it.
@@ -45,6 +46,9 @@ pub fn plan_verb(
         Some(days) => days,
         None => settings_archive_days(ctx, home)?,
     };
+    if args.closed_runs {
+        return closed_runs_verb(ctx, args, &layout, home);
+    }
     let (state, events) = ctx.load()?;
     // A plan without a run would be empty; say so instead of printing nothing.
     let run = run_id(&state)?;
@@ -115,6 +119,173 @@ pub fn plan_verb(
     if failures > 0 {
         return Err(CliError::other(anyhow!(
             "{failures} janitor action(s) failed; the rest were applied"
+        )));
+    }
+    Ok(())
+}
+
+/// The closed runs of this repository, from `.shprd/runs/*.jsonl` and from a
+/// finished log that was not archived. The open run is never one of them.
+/// Returns the runs and a note for each ledger that could not be read.
+pub fn closed_runs(ctx: &Ctx) -> (Vec<sweep::ClosedRun>, Vec<String>) {
+    use shprd_core::log::EventLog;
+
+    let mut runs: Vec<sweep::ClosedRun> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut take = |path: &Path, finished_only: bool| match EventLog::load(path) {
+        Ok(snapshot) => {
+            let Ok(state) = snapshot.state() else { return };
+            if finished_only && !state.finished {
+                return;
+            }
+            if let Some(run) = sweep::ClosedRun::from_state(state)
+                && seen.insert(run.run_id.clone())
+            {
+                runs.push(run);
+            }
+        }
+        Err(err) => notes.push(format!("{}: ledger unreadable ({err})", path.display())),
+    };
+    if ctx.log_path.exists() {
+        take(&ctx.log_path, true);
+    }
+    let dir = ctx.root.join(".shprd").join("runs");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    files.sort();
+    for path in files {
+        take(&path, false);
+    }
+    (runs, notes)
+}
+
+/// The forge the sweep asks for merged pull requests: `gh`, pinned to the
+/// repository's account and sharing the service's cache and rate-limit back-off.
+fn sweep_forge(ctx: &Ctx, home: Option<&Path>) -> Box<dyn shprd_git::forge::Forge> {
+    let gh_user = resolve_home(home)
+        .map(|home| crate::cmd::land::gh_user(&home, &ctx.root))
+        .unwrap_or_default();
+    Box::new(shprd_git::forge_cache::CachingForge::new(
+        shprd_git::forge::GhForge::new(&ctx.root).with_user(&gh_user),
+        shprd_git::forge_cache::shared_cache(&ctx.root),
+    ))
+}
+
+/// Sweeps the run that just closed when `tasks.auto_clean` is on: everything of
+/// it that landed (worktrees, local and origin branches) is removed, the rest
+/// is listed and kept. Best effort: the run is already closed and archived, so a
+/// failure here is printed, never returned.
+pub fn sweep_closed_run(ctx: &Ctx, home: Option<&Path>, state: &RunState) {
+    use shprd_core::settings::Loaded;
+
+    let Ok(home) = resolve_home(home) else { return };
+    let Ok(loaded) = Loaded::read(&home, Some(&ctx.root)) else {
+        return;
+    };
+    if !loaded.resolve(None).tasks().auto_clean {
+        return;
+    }
+    let Some(run) = sweep::ClosedRun::from_state(state) else {
+        return;
+    };
+    let Ok(layout) = resolve_layout(Some(&home), &ctx.root) else {
+        return;
+    };
+    let Ok(repo_name) = crate::cmd::land::repo_name(ctx) else {
+        return;
+    };
+    let runs = [run];
+    let forge = sweep_forge(ctx, Some(home.as_path()));
+    let steps = sweep::plan_closed_runs(
+        &ctx.root,
+        &layout,
+        &repo_name,
+        &runs,
+        true,
+        Some(forge.as_ref()),
+    );
+    for outcome in sweep::apply(&ctx.root, &layout, &runs, &steps) {
+        if let Err(err) = outcome.result {
+            eprintln!("could not clean up: {}: {err}", outcome.step.describe());
+        }
+    }
+    if !ctx.json {
+        for step in steps.iter().filter(|step| !step.remove) {
+            println!("{}", step.describe());
+        }
+    }
+}
+
+/// `shprd janitor --closed-runs`: plan, or with `--apply` carry out, the sweep
+/// of what landed in runs that are over.
+fn closed_runs_verb(
+    ctx: &Ctx,
+    args: &JanitorArgs,
+    layout: &Layout,
+    home: Option<&Path>,
+) -> Result<(), CliError> {
+    let repo_name = crate::cmd::land::repo_name(ctx)?;
+    let (runs, notes) = closed_runs(ctx);
+    let forge = sweep_forge(ctx, home);
+    let steps = sweep::plan_closed_runs(
+        &ctx.root,
+        layout,
+        &repo_name,
+        &runs,
+        true,
+        Some(forge.as_ref()),
+    );
+    let outcomes = if args.apply {
+        sweep::apply(&ctx.root, layout, &runs, &steps)
+    } else {
+        Vec::new()
+    };
+    if ctx.json {
+        let lines: Vec<serde_json::Value> = steps
+            .iter()
+            .map(|step| {
+                json!({
+                    "run": step.run, "kind": step.kind.label(), "name": step.name,
+                    "action": if step.remove { "remove" } else { "keep" },
+                    "reason": step.reason,
+                })
+            })
+            .collect();
+        println!("{}", json!({ "plan": lines, "notes": notes }));
+    } else {
+        for note in &notes {
+            println!("skipped {note}");
+        }
+        for step in &steps {
+            if step.remove {
+                println!("would {}", step.describe());
+            } else {
+                println!("{}", step.describe());
+            }
+        }
+        if steps.is_empty() {
+            println!("nothing to clean up");
+        }
+    }
+    let mut failures = 0u32;
+    for outcome in &outcomes {
+        match &outcome.result {
+            Ok(()) => println!("removed {}", outcome.step.describe()),
+            Err(err) => {
+                failures = failures.saturating_add(1);
+                eprintln!("error: {}: {err}", outcome.step.describe());
+            }
+        }
+    }
+    if failures > 0 {
+        return Err(CliError::other(anyhow!(
+            "{failures} sweep step(s) failed; the rest were applied"
         )));
     }
     Ok(())
@@ -337,6 +508,7 @@ mod tests {
             let args = JanitorArgs {
                 apply: true,
                 archive_days: None,
+                closed_runs: false,
             };
             if let Err(err) = plan_verb(&self.ctx, &args, Some(&self.home)) {
                 panic!("apply: {err}");
@@ -347,6 +519,7 @@ mod tests {
             let args = JanitorArgs {
                 apply: false,
                 archive_days: None,
+                closed_runs: false,
             };
             if let Err(err) = plan_verb(&self.ctx, &args, Some(&self.home)) {
                 panic!("dry run: {err}");
@@ -420,6 +593,91 @@ mod tests {
         }
     }
 
+    /// Runs git in `dir`, panicking on failure.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap_or_else(|err| panic!("git {args:?}: {err}"));
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn closed_runs_prints_the_plan_and_only_apply_deletes() {
+        let fixture = Fixture::new();
+        let root = fixture.ctx.root.clone();
+        let origin = fixture.home.join("origin.git");
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@example.invalid"]);
+        git(&root, &["config", "user.name", "shprd test"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+        git(
+            &fixture.home,
+            &["init", "-q", "--bare", &origin.display().to_string()],
+        );
+        git(
+            &root,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        // T1 has nothing of its own (landed); T2 holds a commit nobody merged.
+        git(&root, &["branch", "integration/m1", "main"]);
+        git(&root, &["branch", "shprd/r1/T1", "main"]);
+        git(&root, &["checkout", "-q", "-b", "shprd/r1/T2", "main"]);
+        if let Err(err) = std::fs::write(root.join("t2.txt"), "work\n") {
+            panic!("write: {err}");
+        }
+        git(&root, &["add", "t2.txt"]);
+        git(&root, &["commit", "-q", "-m", "unmerged"]);
+        git(&root, &["checkout", "-q", "main"]);
+        git(
+            &root,
+            &[
+                "push",
+                "-q",
+                "origin",
+                "main",
+                "integration/m1",
+                "shprd/r1/T1",
+                "shprd/r1/T2",
+            ],
+        );
+        fixture.start();
+        fixture.finish();
+        if let Err(err) = crate::cmd::run::archive_log(&fixture.ctx, "r1") {
+            panic!("archive: {err}");
+        }
+        let verb = |apply: bool| {
+            let args = JanitorArgs {
+                apply,
+                archive_days: None,
+                closed_runs: true,
+            };
+            if let Err(err) = plan_verb(&fixture.ctx, &args, Some(&fixture.home)) {
+                panic!("closed-runs: {err}");
+            }
+        };
+        let heads = |dir: &Path| git(dir, &["for-each-ref", "--format=%(refname:short)"]);
+
+        verb(false);
+        assert!(
+            heads(&root).contains("shprd/r1/T1"),
+            "a plan deletes nothing"
+        );
+        assert!(
+            heads(&origin).contains("shprd/r1/T1"),
+            "a plan deletes nothing"
+        );
+
+        verb(true);
+        let (local, remote) = (heads(&root), heads(&origin));
+        assert!(!local.contains("shprd/r1/T1") && !remote.contains("shprd/r1/T1"));
+        assert!(local.contains("shprd/r1/T2") && remote.contains("shprd/r1/T2"));
+        assert!(local.contains("integration/m1") && remote.contains("integration/m1"));
+    }
+
     /// An apply deletes the run's worktrees and branches, so it waits for the
     /// run's integration lock instead of pulling a worktree out from under a
     /// verb that is reading it.
@@ -442,6 +700,7 @@ mod tests {
             let args = JanitorArgs {
                 apply: true,
                 archive_days: None,
+                closed_runs: false,
             };
             let _ = tx.send(plan_verb(&ctx, &args, Some(&home)).is_ok());
         });
@@ -695,6 +954,7 @@ mod tests {
         let args = JanitorArgs {
             apply: true,
             archive_days: None,
+            closed_runs: false,
         };
         assert!(
             plan_verb(&fixture.ctx, &args, Some(&fixture.home)).is_err(),

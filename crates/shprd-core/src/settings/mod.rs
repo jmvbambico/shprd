@@ -144,21 +144,22 @@ pub const RETIRED_ROLES: [&str; 1] = ["backup"];
 /// whoever works in the repository, agents included, so it may describe how the
 /// repository is worked on (its base branch, its branch names, the words its
 /// tasks start and finish with) and never how strictly shprd guards it.
-pub const REPO_KEYS: [TaskKey; 4] = [
+pub const REPO_KEYS: [TaskKey; 5] = [
     TaskKey::Base,
     TaskKey::Branch,
     TaskKey::StartNotes,
     TaskKey::FinishNotes,
+    TaskKey::ProtectedPaths,
 ];
 
 /// Why a repository's committed file may not set a key.
 const REPO_LIMIT: &str = "a repository's committed settings file may only set `tasks.base`, \
-     `tasks.branch`, `tasks.start_notes` and `tasks.finish_notes`, so code an agent wrote cannot \
-     widen its own guards";
+     `tasks.branch`, `tasks.start_notes`, `tasks.finish_notes` and `tasks.protected_paths`, so code an \
+     agent wrote cannot widen its own guards";
 
 /// The hint an unknown key's error carries.
 const KEY_HINT: &str = "keys are `roles.order`, `roles.<id>.<field>`, `tasks.<key>`, `graph.dagr`, \
-     `review.cross_vendor`, `host`, `updates.auto` and `web.<key>`";
+     `review.cross_vendor`, `host`, `updates.auto`, `sounds.enabled` and `web.<key>`";
 
 /// Where one layer of settings sits in the resolution chain, nearest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -524,6 +525,9 @@ pub enum TaskKey {
     FinishNotes,
     /// Files copied or linked from the main checkout into every worktree.
     WorktreeFiles,
+    /// Globs of paths the person must accept a change to, on top of the built-in
+    /// list: one per line or comma-separated.
+    ProtectedPaths,
     /// Seconds between two passes of the service's tick.
     TickSecs,
     /// Seconds a change must hold before the coordinator is told about it.
@@ -537,8 +541,6 @@ pub enum TaskKey {
     /// The checks a release must pass; empty is the ones the forge marks
     /// required, else all of them.
     ReleaseChecks,
-    /// Whether shprd rebuilds and restarts itself after a landed task changes it.
-    SelfUpdate,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     AutoClean,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
@@ -550,7 +552,7 @@ pub enum TaskKey {
 }
 
 /// The free gigabytes `tasks.min_free_gb` keeps when nothing sets it.
-pub const DEFAULT_MIN_FREE_GB: u32 = 20;
+pub const DEFAULT_MIN_FREE_GB: u32 = 3;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
 pub const TASK_KEYS: [TaskKey; 23] = [
@@ -567,12 +569,12 @@ pub const TASK_KEYS: [TaskKey; 23] = [
     TaskKey::StartNotes,
     TaskKey::FinishNotes,
     TaskKey::WorktreeFiles,
+    TaskKey::ProtectedPaths,
     TaskKey::TickSecs,
     TaskKey::NewsSettleSecs,
     TaskKey::ReleaseTarget,
     TaskKey::ReleaseSync,
     TaskKey::ReleaseChecks,
-    TaskKey::SelfUpdate,
     TaskKey::AutoClean,
     TaskKey::MinFreeGb,
     TaskKey::GhUser,
@@ -596,12 +598,12 @@ impl TaskKey {
             Self::StartNotes => "start_notes",
             Self::FinishNotes => "finish_notes",
             Self::WorktreeFiles => "worktree_files",
+            Self::ProtectedPaths => "protected_paths",
             Self::TickSecs => "tick_secs",
             Self::NewsSettleSecs => "news_settle_secs",
             Self::ReleaseTarget => "release_target",
             Self::ReleaseSync => "release_sync",
             Self::ReleaseChecks => "release_checks",
-            Self::SelfUpdate => "self_update",
             Self::AutoClean => "auto_clean",
             Self::MinFreeGb => "min_free_gb",
             Self::GhUser => "gh_user",
@@ -722,6 +724,8 @@ pub enum Key {
     Web(WebKey),
     /// `updates.auto`: whether shprd upgrades itself when a newer release exists.
     UpdatesAuto,
+    /// `sounds.enabled`: whether the desktop plays its done and needs-you sounds.
+    SoundsEnabled,
 }
 
 impl Key {
@@ -762,6 +766,7 @@ impl Key {
             ["host"] => Ok(Self::Host),
             ["web", name] => WebKey::parse(name).map(Self::Web).ok_or_else(unknown),
             ["updates", "auto"] => Ok(Self::UpdatesAuto),
+            ["sounds", "enabled"] => Ok(Self::SoundsEnabled),
             ["land", "merge"] => Ok(Self::Task(TaskKey::Merge)),
             ["land", "gh_user"] => Ok(Self::Task(TaskKey::GhUser)),
             ["tick", "max_running"] => Ok(Self::Task(TaskKey::MaxRunning)),
@@ -785,6 +790,7 @@ impl Key {
             Self::Host => "host".to_owned(),
             Self::Web(key) => format!("web.{}", key.name()),
             Self::UpdatesAuto => "updates.auto".to_owned(),
+            Self::SoundsEnabled => "sounds.enabled".to_owned(),
         }
     }
 
@@ -799,9 +805,7 @@ impl Key {
                 _ => Kind::Text,
             },
             Self::Task(key) => match key {
-                TaskKey::Proof | TaskKey::Worktrees | TaskKey::SelfUpdate | TaskKey::AutoClean => {
-                    Kind::Switch
-                }
+                TaskKey::Proof | TaskKey::Worktrees | TaskKey::AutoClean => Kind::Switch,
                 TaskKey::ReleaseChecks => Kind::List,
                 TaskKey::Merge | TaskKey::MustFix | TaskKey::ReleaseSync => match key.words() {
                     Some(words) => Kind::OneOf(words),
@@ -822,6 +826,7 @@ impl Key {
             Self::Web(WebKey::Stable) => Kind::Switch,
             Self::Web(_) => Kind::Text,
             Self::UpdatesAuto => Kind::Switch,
+            Self::SoundsEnabled => Kind::Switch,
         }
     }
 
@@ -1299,6 +1304,33 @@ pub fn task_id_prefix(home: Option<&Path>, repo: &Path) -> String {
     crate::event::derive_id_prefix(&name)
 }
 
+/// The globs a `tasks.protected_paths` text holds: one per line or
+/// comma-separated, blanks dropped.
+fn split_globs(text: &str) -> Vec<String> {
+    text.split(['\n', ','])
+        .map(str::trim)
+        .filter(|glob| !glob.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The globs `repo` protects on top of the built-in list: `tasks.protected_paths`
+/// from the person's settings and the repository's committed file, else the
+/// globs of the repository's `.agents/orchestration.yaml` (a fallback only).
+///
+/// A settings file that cannot be read adds nothing.
+pub fn protected_globs(home: Option<&Path>, repo: &Path) -> Vec<String> {
+    let set = home
+        .and_then(|home| Loaded::read(home, Some(repo)).ok())
+        .map(|loaded| loaded.resolve(None).tasks().protected_paths)
+        .unwrap_or_default();
+    if set.is_empty() {
+        crate::ask::high_risk_globs_in(repo)
+    } else {
+        set
+    }
+}
+
 /// Read a file, or [`None`] when it does not exist.
 fn read_optional(path: &Path) -> Result<Option<String>, SettingsError> {
     match std::fs::read_to_string(path) {
@@ -1397,6 +1429,19 @@ fn parse_repo_committed(text: &str) -> Result<Layer, SettingsError> {
     parse_sections(&root, "", Limit::RepoCommitted)
 }
 
+/// The `tasks` key that once switched shprd's self-update on. The feature left
+/// the app (a repository's `after_land` hook replaced it), but a file that still
+/// names the key must keep loading, so it is read and ignored.
+const RETIRED_SELF_UPDATE: &str = "self_update";
+
+/// Says, once per process, that a settings file names the retired key.
+fn note_retired_self_update() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!("`tasks.self_update` is no longer a setting and is ignored");
+    });
+}
+
 /// Parse the `roles`, `tasks` and `review` tables of one layer.
 ///
 /// `origin` prefixes the key names in error messages, so a bad key inside
@@ -1413,6 +1458,10 @@ fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Lay
                     reason: "must be a table".to_owned(),
                 })?;
                 for (field, value) in section {
+                    if field == RETIRED_SELF_UPDATE {
+                        note_retired_self_update();
+                        continue;
+                    }
                     let key =
                         TaskKey::parse(field).ok_or_else(|| unknown_key(origin, "tasks", field))?;
                     store(&mut layer, Key::Task(key), value, origin, limit)?;
@@ -1464,6 +1513,18 @@ fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Lay
                     match field.as_str() {
                         "auto" => store(&mut layer, Key::UpdatesAuto, value, origin, limit)?,
                         other => return Err(unknown_key(origin, "updates", other)),
+                    }
+                }
+            }
+            "sounds" => {
+                let section = item.as_table().ok_or_else(|| SettingsError::BadValue {
+                    key: named(origin, "sounds"),
+                    reason: "must be a table".to_owned(),
+                })?;
+                for (field, value) in section {
+                    match field.as_str() {
+                        "enabled" => store(&mut layer, Key::SoundsEnabled, value, origin, limit)?,
+                        other => return Err(unknown_key(origin, "sounds", other)),
                     }
                 }
             }
@@ -1630,7 +1691,6 @@ pub fn builtin() -> Layer {
         Value::Text(config.janitor.namespace),
     );
     layer.set(Key::Task(TaskKey::Worktrees), Value::Switch(true));
-    layer.set(Key::Task(TaskKey::SelfUpdate), Value::Switch(false));
     layer.set(Key::Task(TaskKey::AutoClean), Value::Switch(true));
     layer.set(
         Key::Task(TaskKey::MinFreeGb),
@@ -1666,10 +1726,15 @@ pub fn builtin() -> Layer {
         Value::Text("merge".to_owned()),
     );
     layer.set(Key::Task(TaskKey::ReleaseChecks), Value::List(Vec::new()));
+    layer.set(
+        Key::Task(TaskKey::ProtectedPaths),
+        Value::Text(String::new()),
+    );
     layer.set(Key::GraphDagr, Value::Text(String::new()));
     layer.set(Key::CrossVendor, Value::Switch(true));
     layer.set(Key::Host, Value::Text(HostChoice::Auto.name().to_owned()));
     layer.set(Key::UpdatesAuto, Value::Switch(false));
+    layer.set(Key::SoundsEnabled, Value::Switch(true));
     layer.set(
         Key::Web(WebKey::Tunnel),
         Value::Text(WEB_TUNNEL_WORDS[0].to_owned()),
@@ -2182,8 +2247,6 @@ pub struct Tasks {
     pub archive_namespace: String,
     /// Whether every task gets its own worktree.
     pub worktrees: bool,
-    /// Whether shprd rebuilds and restarts itself after a landed task changes it.
-    pub self_update: bool,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     pub auto_clean: bool,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
@@ -2203,6 +2266,9 @@ pub struct Tasks {
     /// The files to copy or link from the main checkout into every worktree:
     /// one per line or comma-separated, `link:` before a path links it.
     pub worktree_files: String,
+    /// Globs of paths the person must accept a change to, on top of the
+    /// built-in list.
+    pub protected_paths: Vec<String>,
     /// Seconds between two passes of the service's tick.
     pub tick_secs: u64,
     /// Seconds a change must hold before a space's coordinator is told about
@@ -2422,7 +2488,6 @@ impl Resolved {
                 .unwrap_or(&defaults.janitor.namespace)
                 .to_owned(),
             worktrees: self.on(TaskKey::Worktrees, true),
-            self_update: self.on(TaskKey::SelfUpdate, false),
             auto_clean: self.on(TaskKey::AutoClean, true),
             min_free_gb: self.count(TaskKey::MinFreeGb, DEFAULT_MIN_FREE_GB),
             base: self.text(TaskKey::Base).unwrap_or_default().to_owned(),
@@ -2452,6 +2517,7 @@ impl Resolved {
                 .text(TaskKey::WorktreeFiles)
                 .unwrap_or_default()
                 .to_owned(),
+            protected_paths: split_globs(self.text(TaskKey::ProtectedPaths).unwrap_or_default()),
             tick_secs: u64::from(self.count(
                 TaskKey::TickSecs,
                 u32::try_from(defaults.tick.interval_secs).unwrap_or(15),
@@ -2547,6 +2613,14 @@ impl Resolved {
             .unwrap_or(false)
     }
 
+    /// Whether the desktop plays its done and needs-you sounds
+    /// (`sounds.enabled`); on unless the person turned it off.
+    pub fn sounds_enabled(&self) -> bool {
+        self.get(&Key::SoundsEnabled)
+            .and_then(|sourced| sourced.value.switch())
+            .unwrap_or(true)
+    }
+
     /// Whether a reviewer must be another vendor than the worker.
     pub fn cross_vendor(&self) -> bool {
         self.get(&Key::CrossVendor)
@@ -2600,6 +2674,7 @@ impl Resolved {
         self.push_row(&mut rows, Key::CrossVendor);
         self.push_row(&mut rows, Key::Host);
         self.push_row(&mut rows, Key::UpdatesAuto);
+        self.push_row(&mut rows, Key::SoundsEnabled);
         for key in WEB_KEYS {
             self.push_row(&mut rows, Key::Web(key));
         }

@@ -12,7 +12,11 @@ serde_json.workspace = true
 shprd-core = { path = "../shprd-core" }
 shprd-remote = { path = "../shprd-remote" }
 shprd-views = { path = "../shprd-views" }
-ts-rs.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[features]
+# Regenerates web/src/gen; the example and tests turn it on, a release does not.
+export-ts = ["dep:ts-rs", "shprd-remote/export-ts", "shprd-views/export-ts"]
 
 [lints]
 workspace = true

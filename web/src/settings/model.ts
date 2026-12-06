@@ -425,7 +425,7 @@ export const TITLE = "Settings";
 /** One page of the dialog. */
 export interface Page {
   /** Its id. */
-  id: "agents" | "tasks" | "prompts" | "remote" | "updates";
+  id: "agents" | "tasks" | "prompts" | "remote" | "updates" | "alerts";
   /** Its title. */
   title: string;
   /** Whether a repository can own its settings (puts the level switch over it). */
@@ -439,6 +439,7 @@ export const PAGES: Page[] = [
   { id: "prompts", title: "Prompts" },
   { id: "remote", title: "Remote" },
   { id: "updates", title: "Updates" },
+  { id: "alerts", title: "Alerts" },
 ];
 
 /** Where a write goes: your own settings, or this repository's entry. */
@@ -481,8 +482,7 @@ export const RANGE: Record<string, [number, number]> = {
   "tasks.review_rounds": [1, 10],
   "tasks.max_running": [1, 10],
   "tasks.archive_after": [0, 3650],
-  "tasks.tick_secs": [1, 3600],
-  "tasks.news_settle_secs": [0, 3600],
+  "tasks.min_free_gb": [0, 100000],
 };
 
 /** What kind of control one workflow row takes. */
@@ -502,6 +502,8 @@ export interface WorkflowSpec {
   choices?: Array<[string, string]>;
   /** A unit word for a number. */
   unit?: string;
+  /** What a number reads as at zero, when zero means off. */
+  zero?: string;
 }
 
 /** The Tasks page's rows, in the core's order. */
@@ -591,18 +593,19 @@ export const WORKFLOW: WorkflowSpec[] = [
     kind: "notes",
   },
   {
-    key: "tasks.tick_secs",
-    title: "Time between passes",
-    about: "Seconds between two passes of the service's tick.",
-    kind: "number",
-    unit: "seconds",
+    key: "tasks.protected_paths",
+    title: "Protected paths",
+    about:
+      "Paths you always accept a change to yourself, one pattern per line (for example db/** or *.lock); agent instruction files, workflows and shprd's own config are always protected.",
+    kind: "notes",
   },
   {
-    key: "tasks.news_settle_secs",
-    title: "Let news settle",
-    about: "Seconds a change holds before the coordinator is told about it.",
+    key: "tasks.min_free_gb",
+    title: "Keep free on disk",
+    about: "No new worker starts while the disk has less free space than this; Off never holds.",
     kind: "number",
-    unit: "seconds",
+    unit: "GB",
+    zero: "Off",
   },
   {
     key: "review.cross_vendor",
@@ -640,6 +643,9 @@ function displayOf(spec: WorkflowSpec, value: SettingValue): string {
     if (value === null) {
       return "not set";
     }
+    if (spec.zero !== undefined && value === 0) {
+      return spec.zero;
+    }
     return spec.unit ? `${String(value)} ${spec.unit}` : String(value);
   }
   const text = typeof value === "string" ? value : "";
@@ -670,4 +676,14 @@ export function stepped(value: SettingValue, by: number, key: string): number {
   const [min, max] = RANGE[key] ?? [0, Number.MAX_SAFE_INTEGER];
   const from = Number.isFinite(Number(value)) && value !== null ? Math.trunc(Number(value)) : min;
   return Math.max(min, Math.min(max, from + by));
+}
+
+/** The Sounds row's line on the Alerts page. */
+export const SOUNDS_ABOUT =
+  "The desktop plays Herdr's sounds when a task needs you or is ready to Accept, and when one finishes. This page plays nothing.";
+
+/** Whether `sounds.enabled` is on: the service's answer, on when it says nothing. */
+export function soundsOn(settings: SettingsDto | null): boolean {
+  const row = settings?.values.find((entry) => entry.key === "sounds.enabled");
+  return row?.value !== false;
 }

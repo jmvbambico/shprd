@@ -545,9 +545,18 @@ test("the Tasks page shows the workflow keys the settings API exposes", () => {
   assert.equal(running.value, 1);
   assert.equal(running.layer, "you");
   assert.equal(running.control, "stepper");
-  const tick = rows.find((row) => row.key === "tasks.tick_secs");
-  assert.equal(tick.value, 15);
-  assert.equal(tick.display, "15 seconds");
+  assert.equal(rows.some((row) => row.key === "tasks.self_update"), false);
+  // The engine-tuning timings are keys, not rows.
+  assert.equal(rows.some((row) => row.key === "tasks.tick_secs"), false);
+  assert.equal(rows.some((row) => row.key === "tasks.news_settle_secs"), false);
+  const floor = rows.find((row) => row.key === "tasks.min_free_gb");
+  assert.equal(floor.title, "Keep free on disk");
+  assert.equal(floor.control, "stepper");
+  assert.equal(floor.zero, "Off");
+  assert.equal(rows.find((row) => row.key === "tasks.protected_paths").control, "box");
+  const prefix = rows.find((row) => row.key === "tasks.id_prefix");
+  assert.ok(prefix.about.includes("WEB gives WEB-1"), prefix.about);
+  assert.equal(rows.find((row) => row.key === "tasks.gh_user").about.includes("land.gh_user"), false);
   assert.equal(rows.find((row) => row.key === "tasks.proof").control, "switch");
   assert.equal(rows.find((row) => row.key === "tasks.proof").display, "On");
   assert.equal(rows.find((row) => row.key === "tasks.archive_namespace").control, "box");
@@ -581,10 +590,10 @@ test("a stepper never proposes a value the service would refuse", () => {
     assert.equal(stepped(min + 1, -1, key), min);
   }
   assert.deepEqual(RANGE["tasks.max_running"], [1, 10]);
-  assert.deepEqual(RANGE["tasks.tick_secs"], [1, 3600]);
+  assert.deepEqual(RANGE["tasks.min_free_gb"], [0, 100000]);
   // A row's own bounds are the ones its stepper uses.
-  const row = workflowRows(SETTINGS).find((entry) => entry.key === "tasks.tick_secs");
-  assert.equal(stepped(row.value, 1, row.key), 16);
+  const row = workflowRows(SETTINGS).find((entry) => entry.key === "tasks.max_running");
+  assert.equal(stepped(row.value, 1, row.key), 2);
 });
 
 // -- the window itself -----------------------------------------------------
@@ -1083,7 +1092,7 @@ test("archive is a row of presets, and a value set by hand is still a segment", 
 });
 
 test("the two notes are rows now that a brief carries them", () => {
-  assert.deepEqual(HIDDEN, []);
+  assert.deepEqual(HIDDEN, ["tasks.tick_secs", "tasks.news_settle_secs"]);
   const rows = workflowRows(SETTINGS);
   for (const key of ["tasks.start_notes", "tasks.finish_notes"]) {
     const row = rows.find((entry) => entry.key === key);
@@ -1610,7 +1619,7 @@ test("Look lists the layout's four options with the value the app answers", () =
   // Nothing answered: the declared default shows.
   assert.equal(rows.find((r) => r.key === "helpers").value, "show");
   assert.equal(lookRows(undefined, {}).length, 0);
-  assert.match(LOOK_NOTE, /Herdr's Settings › Look/);
+  assert.match(LOOK_NOTE, /also in Herdr's Settings › Look/);
 });
 
 test("a Look write goes to layouts.<layout> in settings.json and keeps every other key", async () => {

@@ -40,6 +40,7 @@
 //! through [`Host::write`], which the caller chose to do.
 
 pub mod agent;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 pub mod types;
 

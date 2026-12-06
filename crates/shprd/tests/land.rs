@@ -896,8 +896,9 @@ fn the_body_records_the_review_marker_and_the_attribution() {
         Err(err) => panic!("read the body: {err}"),
     };
     assert!(body.contains("## Tasks"), "{body}");
-    assert!(body.contains("cross-vendor-review: passed"), "{body}");
-    assert!(body.contains("https://claude.com/claude-code"), "{body}");
+    assert!(body.contains("Review: passed by"), "{body}");
+    assert!(body.contains("Opened by shprd"), "{body}");
+    assert!(!body.contains("Claude Code"), "{body}");
 
     let degraded = Fixture::new();
     degraded.start();
@@ -913,8 +914,11 @@ fn the_body_records_the_review_marker_and_the_attribution() {
         Ok(body) => body,
         Err(err) => panic!("read the body: {err}"),
     };
-    assert!(body.contains("degraded-review"), "{body}");
-    assert!(!body.contains("cross-vendor-review: passed"), "{body}");
+    assert!(
+        body.contains("Review: same vendor (cross-vendor review off)"),
+        "{body}"
+    );
+    assert!(!body.contains("Review: passed by"), "{body}");
 }
 
 /// A fixture with one landed task and its pull request open.
@@ -1320,7 +1324,7 @@ fn a_dropped_task_stops_blocking_landing_and_is_listed_in_the_pull_request() {
         "{body}"
     );
     assert!(
-        body.contains("cross-vendor-review: passed"),
+        body.contains("Review: passed by"),
         "the dropped task is not an integrated task to review: {body}"
     );
 }
@@ -1442,7 +1446,7 @@ fn auto_landing_opens_one_task_pull_request_and_merges_it() {
     };
     assert!(body.starts_with("Task: T1"), "{body}");
     assert!(body.contains("## Summary\n\ndone"), "{body}");
-    assert!(body.contains("cross-vendor-review: passed"), "{body}");
+    assert!(body.contains("Review: passed by"), "{body}");
     assert!(
         body_file.starts_with(&fixture.home),
         "the body lives in shprd's home: {}",

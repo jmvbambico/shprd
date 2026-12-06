@@ -805,16 +805,8 @@ impl Registry {
         // A request for a repository that does not resolve still passes the
         // gate first, so an unauthenticated caller learns nothing about which
         // repositories are served.
-        // The self-update's check: loopback callers only, no token (the helper
-        // holds none), and it answers about folds, not about repositories.
-        let fold = Router::new()
-            .route("/api/health/repos", get(health_repos))
-            .layer(middleware::from_fn_with_state(base.clone(), auth::host))
-            .layer(middleware::from_fn_with_state(base.clone(), auth::peer))
-            .with_state(Arc::clone(self));
         Router::new()
             .merge(repos)
-            .merge(fold)
             .fallback(dispatch)
             .with_state(Arc::clone(self))
     }
@@ -915,87 +907,6 @@ fn token_only(door: &shprd_remote::Door) -> Result<(), ApiReject> {
         ));
     }
     Ok(())
-}
-
-/// One repository whose log the service could not fold.
-#[derive(Serialize)]
-struct FoldFailure {
-    id: String,
-    error: String,
-}
-
-/// `GET /api/health/repos`: folds every registered repository's log now, for
-/// the self-update's health check. `ok` is false, and `failed` names each
-/// repository and why, when any fold errors; a build that cannot read a log it
-/// was handed is not healthy, however well it answers `/api/health`. Answered
-/// to a loopback caller only, like the service's id.
-///
-/// `?folder=<path>` names one more repository to fold, registered or not. A
-/// service that has only just started has registered nothing yet (the desktop
-/// registers its repositories a moment later), so the self-update names the
-/// repository it updates and the check folds a real log instead of vouching
-/// for an empty set.
-async fn health_repos(
-    State(registry): State<Arc<Registry>>,
-    Extension(peer): Extension<auth::Peer>,
-    Query(params): Query<HashMap<String, String>>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiReject> {
-    if !auth::is_local_caller(peer.address, &headers) {
-        return Err(ApiReject::not_found("not found"));
-    }
-    let counted = registry.counted();
-    let mut targets: Vec<(String, PathBuf)> = counted
-        .into_iter()
-        .map(|(repo, state)| (repo.id, state.repo))
-        .collect();
-    // A page in a browser is not the self-update: it can send this request
-    // cross-origin (the response is unreadable, but the fold still runs), so a
-    // request that came from a page is refused whatever it names.
-    if headers.contains_key(axum::http::header::ORIGIN) {
-        return Err(ApiReject::not_found("not found"));
-    }
-    // A no-CORS GET from a page carries no `Origin` but does carry the browser's
-    // own `Sec-Fetch-Site`: a page of another site (or another port) is refused
-    // before it can have the service fold every repository (S37).
-    if let Some(site) = headers
-        .get("sec-fetch-site")
-        .and_then(|value| value.to_str().ok())
-        && !matches!(site, "none" | "same-origin")
-    {
-        return Err(ApiReject::not_found("not found"));
-    }
-    if let Some(folder) = params.get("folder").map(PathBuf::from) {
-        let canon =
-            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let known = canon(&folder);
-        let named = targets.iter().any(|(_, root)| canon(root) == known);
-        // A folder that is not a repository has no log to fold, and folding one
-        // anyway is a lever to make the service read and parse arbitrary
-        // directories: only a folder that holds shprd's own state counts.
-        if !named && folder.is_dir() && folder.join(".shprd").is_dir() {
-            targets.push((folder.display().to_string(), folder));
-        }
-    }
-    let checked = targets.len();
-    let failed: Vec<FoldFailure> = tokio::task::spawn_blocking(move || {
-        targets
-            .into_iter()
-            .filter_map(|(id, root)| {
-                crate::ledger::load(&root).err().map(|err| FoldFailure {
-                    id,
-                    error: err.to_string(),
-                })
-            })
-            .collect()
-    })
-    .await
-    .map_err(|err| ApiReject::internal(err.to_string()))?;
-    Ok(Json(serde_json::json!({
-        "ok": failed.is_empty(),
-        "checked": checked,
-        "failed": failed,
-    })))
 }
 
 /// How long `GET /api/live-agents` waits for one repository's board.

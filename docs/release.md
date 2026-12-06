@@ -15,6 +15,8 @@ A step checks that `shprd --version` prints `shprd <version>` and that the web a
 
 Verify a download with `shasum -a 256 -c SHA256SUMS`.
 
+The release is created with GitHub's generated notes (`--generate-notes`), which list merged pull request titles. They are a starting point: the workflow does not depend on any repository's pull request titles being good, and the maintainer replaces them with written release notes (edit the release on GitHub) before announcing it. No workflow change is needed.
+
 ## Before announcing a release
 
 Do not announce a release on the workflow's green tick alone.

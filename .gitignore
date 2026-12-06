@@ -9,3 +9,14 @@
 # Proof notes live in the worktree, never in the repository.
 /proof/
 .shprd/proof/
+
+# Proof screenshots never land in the repository.
+/SHOTS/
+
+# Scratch files are never committed.
+*.log
+*.rc
+*.orig
+/tmp/
+/scratch/
+/.proof*/

@@ -59,6 +59,7 @@ fn main() {
 /// the segments.
 ///
 /// Hidden entries are skipped: a `.DS_Store` in the tree is not shipped data.
+/// So is `templates/history`, the retired prompt texts only the tests read.
 fn walk(root: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -73,6 +74,11 @@ fn walk(root: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
             continue;
         }
         let path = entry.path();
+        // Retired prompt texts are for the tests that pin their digests (they
+        // `include_str!` them from `prompts.rs`), not data a binary ships.
+        if path.is_dir() && prefix == "templates" && name == "history" {
+            continue;
+        }
         let relative = if prefix.is_empty() {
             name
         } else {

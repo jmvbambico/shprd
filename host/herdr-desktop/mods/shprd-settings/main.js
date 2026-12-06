@@ -39,8 +39,10 @@ import {
   layout as layoutTree,
   layoutOptions,
   openOverlay,
+  playSound,
   props,
   readTextFile,
+  settings as herdrSettings,
   shared,
   theme,
   writeTextFile,
@@ -109,7 +111,10 @@ import {
   removeRoleWrites,
   workflowRows,
   LOOK_NOTE,
+  SOUNDS_ABOUT,
+  SOUNDS_HERDR_OFF,
   lookRows,
+  soundsRow,
   setLayoutOption,
 } from "./lib/settings.js";
 import {
@@ -2354,6 +2359,7 @@ export default class Settings extends View {
           .py(22)
           .child(this.title(t, "Look"))
           .children(rows.map((row) => this.lookRow(t, row)))
+          .child(this.soundsRow(t))
           .child(
             div()
               .id("look-note")
@@ -2367,6 +2373,36 @@ export default class Settings extends View {
             el.child(div().pt(8).text_size(TEXT.label).text_color(t.dim).child(this.lookFailure)),
           ),
       );
+  }
+
+  /**
+   * The Sounds row: shprd's own `sounds.enabled` (a setting of the person's, written to
+   * their layer whatever level another page was left on), with a Play button for each
+   * sound. It is read from the service, so it shows once the service answers.
+   */
+  soundsRow(t) {
+    const view = soundsRow(this.settings, herdrSettings());
+    const play = (sound) => button(t, `sounds-play-${sound}`, sound === "done" ? "Play done" : "Play needs you", {
+      onClick: () => playSound(sound === "done" ? "done" : "blocked"),
+    });
+    return this.row(t, {
+      title: "Sounds",
+      about: SOUNDS_ABOUT,
+      control: h_flex()
+        .gap(8)
+        .items_center()
+        .child(play("done"))
+        .child(play("blocked"))
+        .child(
+          this.settings === null
+            ? div().id("sounds-wait").text_size(TEXT.label).text_color(t.dim).child("Waiting for the service")
+            : toggleSwitch(t, "sounds.enabled", view.on, (on) => this.applyBatch([{ key: "sounds.enabled", value: on }], "you")),
+        ),
+      below: view.herdrOn
+        ? null
+        : div().id("sounds-herdr-off").pt(4).text_size(TEXT.label).text_color(t.dim).child(SOUNDS_HERDR_OFF),
+      status: null,
+    });
   }
 
   /** One Look option: a segmented control over its choices (a yes or no is On and Off). */
@@ -2583,11 +2619,22 @@ export default class Settings extends View {
         })
       : link(t, "tunnel-check", "Check again", () => this.readRemote());
     const blocks = [
+      // The heading's own top padding would push only the label down; the row carries it so the
+      // label, the pill and the button share one centre line.
       h_flex()
         .w_full()
         .gap(12)
+        .pt(14)
+        .pb(2)
         .items_center()
-        .child(div().flex_none().child(this.heading(t, "Tunnel")))
+        .child(
+          div()
+            .flex_none()
+            .text_size(TEXT.body)
+            .font_semibold()
+            .text_color(t.foreground)
+            .child("Tunnel"),
+        )
         .child(pill)
         .child(div().flex_1().min_w(0))
         .child(action),

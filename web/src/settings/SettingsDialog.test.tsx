@@ -30,7 +30,7 @@ function open(routes: Parameters<typeof scripted>[0]) {
 }
 
 describe("SettingsDialog: frame", () => {
-  it("lists the five pages beside the page and has no Save button", async () => {
+  it("lists the six pages beside the page and has no Save button", async () => {
     open(reads());
     const nav = screen.getByRole("navigation", { name: "Settings pages" });
     expect(within(nav).getAllByRole("button").map((b) => b.textContent)).toEqual([
@@ -39,6 +39,7 @@ describe("SettingsDialog: frame", () => {
       "Prompts",
       "Remote",
       "Updates",
+      "Alerts",
     ]);
     await screen.findByText("Worker (s)");
     expect(screen.queryByRole("button", { name: /save/i })).toBeNull();
@@ -359,6 +360,25 @@ describe("SettingsDialog: Tasks", () => {
       { key: "tasks.proof", value: false },
       { key: "tasks.review_rounds", value: 4 },
     ]);
+  });
+
+  it("shows the disk floor and protected paths, and no engine-tuning rows", async () => {
+    const { calls } = await tasks();
+    expect(screen.getByText("Keep free on disk")).toBeDefined();
+    expect(screen.queryByText("Time between passes")).toBeNull();
+    expect(screen.queryByText("Let news settle")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Less: Keep free on disk" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
+    expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ key: "tasks.min_free_gb", value: 2 });
+    const box = screen.getByLabelText("Protected paths");
+    fireEvent.focus(box);
+    fireEvent.change(box, { target: { value: "package.json\ndb/**" } });
+    fireEvent.blur(box);
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(2));
+    expect(calls.filter((c) => c.method === "PUT")[1]?.body).toEqual({
+      key: "tasks.protected_paths",
+      value: "package.json\ndb/**",
+    });
   });
 
   it("writes a note a moment after typing stops, and a line when it is left", async () => {

@@ -90,9 +90,6 @@ impl CardAction {
 /// How long a clash notice waits for the redo to start before it asks the person.
 pub const CLASH_NOTICE_MS: u64 = 10 * 60 * 1000;
 
-/// The key every self-update card shares: only the newest is drawn.
-pub const SELF_UPDATE_KEY: &str = "self-update";
-
 /// One card as a board draws it: what it says, what the person can do about it,
 /// and what happens if nobody answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,26 +174,21 @@ pub fn wall_ms() -> u64 {
 ///   an engine card that names no attempt ends once an attempt starts after it;
 /// - it offered a spent review's choices and those were answered with a verb
 ///   the person then ran (see [`answered`]);
-/// - it is a self-update card and a newer one of the family was raised.
 ///
-/// A card about no single task (a run's own) is kept unless it is a self-update
-/// card that a success or a newer failure settled.
+/// A card about no single task (a run's own) is always kept.
 pub fn card_at(state: &RunState, escalation: &Escalation, now_ms: u64) -> Option<Card> {
     card_at_indexed(state, &EscalationIndex::new(state), escalation, now_ms)
 }
 
 /// A state's escalations looked up by task, built once per fold.
 ///
-/// [`card_at`] asks, per escalation, about the others of the same task and about
-/// the newest failed self-update; a caller that draws every card (or every task)
+/// [`card_at`] asks, per escalation, about the others of the same task; a caller that draws every card (or every task)
 /// builds this once and uses [`card_at_indexed`] so those questions cost a lookup
 /// and not a scan of the whole log.
 #[derive(Debug, Default)]
 pub struct EscalationIndex<'a> {
     /// Each task's escalations, oldest first.
     by_task: std::collections::HashMap<&'a str, Vec<&'a Escalation>>,
-    /// The sequence of the newest failed self-update card.
-    newest_update_failure: Option<u64>,
 }
 
 impl<'a> EscalationIndex<'a> {
@@ -206,8 +198,6 @@ impl<'a> EscalationIndex<'a> {
         for escalation in state.escalations.iter() {
             if let Some(task) = escalation.task.as_deref() {
                 index.by_task.entry(task).or_default().push(escalation);
-            } else if is_update_failure(escalation) {
-                index.newest_update_failure = index.newest_update_failure.max(Some(escalation.seq));
             }
         }
         index
@@ -231,18 +221,6 @@ pub fn card_at_indexed(
         return None;
     }
     let Some(id) = escalation.task.as_deref() else {
-        // A successful update settles the failed updates before it; its record is no card.
-        if gate::is_update_settled(escalation) || gate::update_failure_settled(state, escalation) {
-            return None;
-        }
-        // Only the newest failed update is drawn: every self-update card shares one key.
-        if is_update_failure(escalation)
-            && index
-                .newest_update_failure
-                .is_some_and(|newest| newest > escalation.seq)
-        {
-            return None;
-        }
         return Some(run_wide_card(escalation));
     };
     let Some(task) = state.tasks.get(id) else {
@@ -366,18 +344,9 @@ pub fn card_at_indexed(
 ///
 /// It reaches the coordinator as news and is not the person's: a client draws it
 /// nowhere a person is asked to decide. An agent's own run-wide question is the
-/// person's, and so is a self-update that may have left shprd not running.
+/// person's.
 pub fn is_operational_run_wide(escalation: &Escalation) -> bool {
-    escalation.task.is_none()
-        && !escalation.by_agent
-        && !is_update_failure(escalation)
-        && !gate::is_update_settled(escalation)
-}
-
-/// Whether `escalation` is one of the three a failed self-update raises.
-fn is_update_failure(escalation: &Escalation) -> bool {
-    escalation.task.is_none()
-        && gate::UPDATE_FAILED_ACTIONS.contains(&escalation.default_action.as_str())
+    escalation.task.is_none() && !escalation.by_agent
 }
 
 /// Whether `body` is the engine's "ready to land" notice.
@@ -437,33 +406,19 @@ fn build(escalation: &Escalation, body: String, kind: CardKind, ids: &[&str]) ->
     }
 }
 
-/// The card of an escalation with no task: a self-update's outcome, or whatever
-/// else a run says.
+/// The card of an escalation with no task: whatever a run says.
 fn run_wide_card(escalation: &Escalation) -> Card {
-    if !is_update_failure(escalation) {
-        let (kind, ids): (_, &[&str]) = if escalation.by_agent {
-            (CardKind::Decision, &[action::REPLY, action::DISMISS])
-        } else {
-            (
-                CardKind::Decision,
-                &[action::ASK_ASSISTANT, action::DISMISS],
-            )
-        };
-        return build(escalation, plain_body(&escalation.body), kind, ids);
-    }
-    // The first two outcomes leave shprd as it was: it tells, and nothing is left to choose.
-    // The third leaves it possibly not running, which is the person's to put right.
-    let (kind, ids): (_, &[&str]) = if escalation.default_action == gate::UPDATE_FAILED_ACTIONS[2] {
-        (
-            CardKind::Decision,
-            &[action::ASK_ASSISTANT, action::DISMISS],
-        )
+    let ids: &[&str] = if escalation.by_agent {
+        &[action::REPLY, action::DISMISS]
     } else {
-        (CardKind::Notice, &[action::DISMISS])
+        &[action::ASK_ASSISTANT, action::DISMISS]
     };
-    let mut card = build(escalation, no_backticks(&escalation.body), kind, ids);
-    card.key = SELF_UPDATE_KEY.to_string();
-    card
+    build(
+        escalation,
+        plain_body(&escalation.body),
+        CardKind::Decision,
+        ids,
+    )
 }
 
 /// `text` with no backtick in it: a card is plain words, never a command.
@@ -1100,42 +1055,9 @@ mod tests {
         assert_eq!(drawn.body, escalation.body);
     }
 
-    #[test]
-    fn a_failed_update_card_clears_after_a_later_success_and_returns_after_a_new_failure() {
-        use shprd_core::gate::{UPDATE_FAILED_ACTIONS, update_settled_body};
-        let mk = |seq: u64, body: String, action: &str| Escalation {
-            task: None,
-            body,
-            default_action: action.to_string(),
-            seq,
-            by_agent: false,
-            at_ms: 0,
-        };
-        let failed = |seq| {
-            mk(
-                seq,
-                "shprd could not build".into(),
-                UPDATE_FAILED_ACTIONS[0],
-            )
-        };
-        let ok = |seq| mk(seq, update_settled_body("9.9"), "nothing needs doing");
-        let cards = |all: Vec<Escalation>| -> usize {
-            let state = RunState {
-                escalations: all.clone().into(),
-                ..Default::default()
-            };
-            all.iter().filter_map(|e| card(&state, e)).count()
-        };
-        assert_eq!(cards(vec![failed(1)]), 1);
-        assert_eq!(cards(vec![failed(1), ok(2)]), 0);
-        assert_eq!(cards(vec![failed(1), ok(2), failed(3)]), 1);
-    }
-
     // ---- kind, buttons, key (UXC-1) ----
 
-    use super::{
-        BRIEF_LOST, CLASH_NOTICE_MS, CardKind, SELF_UPDATE_KEY, card_at, is_operational_run_wide,
-    };
+    use super::{BRIEF_LOST, CLASH_NOTICE_MS, CardKind, card_at, is_operational_run_wide};
 
     /// An engine escalation about `T1` with `body` and `default_action`.
     fn raised(seq: u64, body: &str, default_action: &str) -> Escalation {
@@ -1452,52 +1374,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_newest_self_update_card_is_drawn_and_it_holds_no_backtick() {
-        let mk = |seq: u64, body: &str, action: &str| Escalation {
-            task: None,
-            body: body.to_string(),
-            default_action: action.to_string(),
-            seq,
-            by_agent: false,
-            at_ms: 0,
-        };
-        let a = mk(
-            1,
-            "shprd could not update itself to a1. Why: `cargo` failed.",
-            gate::UPDATE_FAILED_ACTIONS[0],
-        );
-        let b = mk(
-            2,
-            "shprd could not update itself to b2. Why: nope.",
-            gate::UPDATE_FAILED_ACTIONS[0],
-        );
-        let c = mk(
-            3,
-            "The new shprd did not start.",
-            gate::UPDATE_FAILED_ACTIONS[2],
-        );
-        let state = RunState {
-            escalations: vec![a.clone(), b.clone(), c.clone()].into(),
-            ..Default::default()
-        };
-        assert!(card_at(&state, &a, 0).is_none());
-        assert!(card_at(&state, &b, 0).is_none());
-        let newest = card_at(&state, &c, 0).unwrap();
-        assert_eq!(newest.key, SELF_UPDATE_KEY);
-        assert_eq!(newest.kind, CardKind::Decision);
-        assert_eq!(ids(&newest), ["ask_assistant", "dismiss"]);
-        // A failure that leaves shprd as it was is a notice with only Dismiss.
-        let state = RunState {
-            escalations: vec![a.clone()].into(),
-            ..Default::default()
-        };
-        let only = card_at(&state, &a, 0).unwrap();
-        assert_eq!(only.kind, CardKind::Notice);
-        assert_eq!(ids(&only), ["dismiss"]);
-        assert!(!only.body.contains('`'), "{}", only.body);
-    }
-
-    #[test]
     fn an_engine_card_with_no_attempt_named_retires_when_an_attempt_starts_after_it() {
         let escalation = raised(
             5,
@@ -1582,10 +1458,5 @@ mod tests {
         assert!(is_operational_run_wide(&card(None, false, "push")));
         assert!(!is_operational_run_wide(&card(None, true, "push")));
         assert!(!is_operational_run_wide(&card(Some("T1"), false, "push")));
-        assert!(!is_operational_run_wide(&card(
-            None,
-            false,
-            gate::UPDATE_FAILED_ACTIONS[2]
-        )));
     }
 }

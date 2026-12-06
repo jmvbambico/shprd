@@ -12,6 +12,7 @@
 //! Every command runs as a program, never through a shell, so a branch name or
 //! a title can never turn into a command.
 
+#[cfg(any(test, debug_assertions))]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -77,6 +78,10 @@ pub struct ChecksDetail {
     pub conflicting: bool,
 }
 
+/// The head commits of merged pull requests, by head branch name. A branch can
+/// have had several pull requests, so each name holds every merged head.
+pub type MergedHeads = BTreeMap<String, BTreeSet<String>>;
+
 /// How long one `gh` call may run before it is killed.
 pub const FORGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -136,6 +141,17 @@ pub trait Forge {
     /// Fails when the forge cannot be asked.
     fn newest(&self, _head: &str) -> Result<Option<PrLook>, ForgeError> {
         Ok(None)
+    }
+
+    /// Every merged pull request's head branch and the commit that head was at
+    /// when it merged (`headRefOid`), in one listing rather than one call per
+    /// branch. A forge that cannot list them answers with nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
+        Ok(MergedHeads::new())
     }
 
     /// Tells the forge the branch `head` was just pushed, so anything it
@@ -743,6 +759,31 @@ impl GhForge {
 }
 
 impl Forge for GhForge {
+    fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
+        let args: Vec<String> = [
+            "pr",
+            "list",
+            "--state",
+            "merged",
+            "--limit",
+            "5000",
+            "--json",
+            "headRefName,headRefOid",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+        let text = self.run(&args)?;
+        let value = self.parse(&text, "pr list --state merged")?;
+        let mut heads = MergedHeads::new();
+        for row in value.as_array().into_iter().flatten() {
+            let name = self.text(row, "headRefName")?;
+            let oid = self.text(row, "headRefOid")?;
+            heads.entry(name).or_default().insert(oid);
+        }
+        Ok(heads)
+    }
+
     fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -965,6 +1006,7 @@ pub fn is_rate_limited(stderr: &str) -> bool {
             && (s.contains("limit") || s.contains("abuse") || s.contains("retry")))
 }
 
+#[cfg(any(test, debug_assertions))]
 /// A forge that records what it was asked and answers from a script.
 ///
 /// Tests use it in two shapes. In-process, [`FakeForge::new`] starts empty and
@@ -980,6 +1022,7 @@ pub struct FakeForge {
     journal: Option<PathBuf>,
 }
 
+#[cfg(any(test, debug_assertions))]
 /// The whole state of a [`FakeForge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FakeState {
@@ -1011,8 +1054,13 @@ struct FakeState {
     rival: Option<Pr>,
     /// The branches `invalidate` was told were pushed.
     invalidated: Vec<String>,
+    /// What `merged_heads` answers with.
+    merged: MergedHeads,
+    /// True when `merged_heads` must fail, standing in for a forge that is down.
+    merged_fails: bool,
 }
 
+#[cfg(any(test, debug_assertions))]
 impl Default for FakeState {
     fn default() -> Self {
         Self {
@@ -1028,10 +1076,13 @@ impl Default for FakeState {
             newest: None,
             rival: None,
             invalidated: Vec::new(),
+            merged: MergedHeads::new(),
+            merged_fails: false,
         }
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 impl FakeForge {
     /// A scripted forge with no answers: every status is refused-looking.
     pub fn new() -> Self {
@@ -1181,6 +1232,21 @@ impl FakeForge {
         self.state.borrow_mut().newest = Some(look);
     }
 
+    /// Scripts a merged pull request whose head branch `head` was at `oid`.
+    pub fn add_merged(&self, head: &str, oid: &str) {
+        self.state
+            .borrow_mut()
+            .merged
+            .entry(head.to_string())
+            .or_default()
+            .insert(oid.to_string());
+    }
+
+    /// Makes `merged_heads` fail, as a forge that is down would.
+    pub fn fail_merged_heads(&self) {
+        self.state.borrow_mut().merged_fails = true;
+    }
+
     /// Scripts a rival that opens `pr` just before this forge's next `create`,
     /// so that `create` fails with "already exists".
     pub fn set_rival(&self, pr: Pr) {
@@ -1198,13 +1264,27 @@ impl FakeForge {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 impl Default for FakeForge {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 impl Forge for FakeForge {
+    fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
+        let state = self.state.borrow();
+        if state.merged_fails {
+            return Err(ForgeError::Failed {
+                args: vec!["pr".to_string(), "list".to_string()],
+                code: Some(1),
+                stderr: String::from("the forge is down"),
+            });
+        }
+        Ok(state.merged.clone())
+    }
+
     fn invalidate(&self, head: &str) {
         self.state.borrow_mut().invalidated.push(head.to_string());
     }

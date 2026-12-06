@@ -46,7 +46,6 @@ fn an_empty_file_resolves_to_the_built_in_values() {
     assert_eq!(shown(&resolved, "tasks.news_settle_secs"), "5");
     assert_eq!(shown(&resolved, "tasks.proof"), "true");
     assert_eq!(shown(&resolved, "tasks.worktrees"), "true");
-    assert_eq!(shown(&resolved, "tasks.self_update"), "false");
     assert_eq!(shown(&resolved, "tasks.base"), "\"\"");
     assert_eq!(shown(&resolved, "tasks.branch"), "\"{run}/{task}\"");
     assert_eq!(shown(&resolved, "review.cross_vendor"), "true");
@@ -1505,5 +1504,111 @@ fn updates_auto_is_written_into_the_updates_table() {
     assert!(
         text.contains("[updates]") && text.contains("auto = true"),
         "{text}"
+    );
+}
+
+#[test]
+fn a_file_that_still_names_the_retired_self_update_key_loads_and_ignores_it() {
+    let document = "version = 1\n[tasks]\nself_update = true\nmax_running = 3\n";
+    let file = File::parse(document).expect("the retired key is ignored");
+    let resolved = resolve(
+        &file,
+        &Request {
+            repo: None,
+            repo_file: None,
+            task: None,
+        },
+    );
+    assert_eq!(shown(&resolved, "tasks.max_running"), "3");
+    assert!(Key::parse("tasks.self_update").is_err());
+    // The repository's committed file may carry it too.
+    assert!(parse_repo_committed("version = 1\n[tasks]\nself_update = true\n").is_ok());
+}
+
+#[test]
+fn sounds_enabled_is_on_by_default_and_is_the_persons_alone() {
+    let resolved = resolve(&File::default(), &Request::default());
+    assert_eq!(shown(&resolved, "sounds.enabled"), "true");
+    assert!(resolved.sounds_enabled());
+
+    let off = resolve(&you("[sounds]\nenabled = false\n"), &Request::default());
+    assert!(!off.sounds_enabled());
+    assert_eq!(source_of(&off, "sounds.enabled"), Some(Source::You));
+
+    let key = Key::parse("sounds.enabled").expect("the key parses");
+    assert_eq!(key.kind(), Kind::Switch);
+    assert!(
+        !key.is_repo_allowed(),
+        "a repository may not silence the person"
+    );
+    assert!(parse_repo_committed("[sounds]\nenabled = false\n").is_err());
+    assert!(File::parse("[sounds]\nnonsense = true\n").is_err());
+}
+
+#[test]
+fn sounds_enabled_is_written_into_the_sounds_table() {
+    let home = home();
+    let loaded = Loaded::read(home.path(), None).expect("an empty home loads");
+    let key = Key::parse("sounds.enabled").expect("the key parses");
+    let written = loaded
+        .write(
+            home.path(),
+            &Scope::You,
+            &key,
+            Some(Value::Switch(false)),
+            None,
+        )
+        .expect("the switch is stored");
+    assert!(!written.resolved.sounds_enabled());
+    let text = std::fs::read_to_string(user_file(home.path())).expect("the file was written");
+    assert!(
+        text.contains("[sounds]") && text.contains("enabled = false"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_disk_floor_defaults_to_three_gigabytes_and_zero_turns_it_off() {
+    let resolved = resolve(&File::default(), &Request::default());
+    assert_eq!(resolved.tasks().min_free_gb, 3);
+    assert_eq!(DEFAULT_MIN_FREE_GB, 3);
+    let off = resolve(&you("[tasks]\nmin_free_gb = 0\n"), &Request::default());
+    assert_eq!(off.tasks().min_free_gb, 0);
+}
+
+#[test]
+fn protected_paths_are_lines_a_repo_may_name_and_fall_back_to_the_yaml() {
+    let key = Key::parse("tasks.protected_paths").expect("the key parses");
+    assert_eq!(key.kind(), Kind::Text);
+    let resolved = resolve(&File::default(), &Request::default());
+    assert!(resolved.tasks().protected_paths.is_empty());
+
+    let home = home();
+    let repo = TempDir::new().expect("a temp repo");
+    // Nothing set: the yaml's globs are the fallback.
+    std::fs::create_dir_all(repo.path().join(".agents")).expect("mkdir");
+    std::fs::write(
+        repo.path().join(".agents").join("orchestration.yaml"),
+        "high_risk_paths:\n  - infra/**\n",
+    )
+    .expect("write");
+    assert_eq!(
+        protected_globs(Some(home.path()), repo.path()),
+        vec!["infra/**".to_owned()]
+    );
+    // The repository's committed file names its own, and the yaml is ignored.
+    std::fs::create_dir_all(repo.path().join(".shprd")).expect("mkdir");
+    std::fs::write(
+        repo.path().join(".shprd").join("settings.toml"),
+        "version = 1\n[tasks]\nprotected_paths = \"package.json\\ndb/**, *.lock\"\n",
+    )
+    .expect("write");
+    assert_eq!(
+        protected_globs(Some(home.path()), repo.path()),
+        vec![
+            "package.json".to_owned(),
+            "db/**".to_owned(),
+            "*.lock".to_owned()
+        ]
     );
 }

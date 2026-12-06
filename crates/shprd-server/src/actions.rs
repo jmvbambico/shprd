@@ -56,6 +56,8 @@ pub(crate) struct Context<'a> {
     pub(crate) merge: Option<MergePolicy>,
     /// The prefix of auto-assigned task ids; empty derives it from the repository's name.
     pub(crate) id_prefix: String,
+    /// The home the settings are read from, for the protected paths the person named.
+    pub(crate) home: Option<&'a Path>,
 }
 
 /// Runs one action against a repository's log.
@@ -454,7 +456,8 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
         .ok_or_else(|| ApiReject::unknown_task(task))?;
     if let Some(policy) = ctx.merge
         && policy != MergePolicy::Ask
-        && shprd_git::changed::protected_hold_for_task(ctx.repo, &folded, found).is_empty()
+        && shprd_git::changed::protected_hold_for_task(ctx.repo, ctx.home, &folded, found)
+            .is_empty()
     {
         let word = shprd_core::settings::merge_name(policy);
         return Err(ApiReject::refused(format!(
@@ -1682,6 +1685,7 @@ mod tests {
                         engine: None,
                         merge: None,
                         id_prefix: String::new(),
+                        home: None,
                     };
                     answer_ask(&ctx, "T1", "A1", "waiting").map(|_| ())
                 });
@@ -1711,6 +1715,7 @@ mod tests {
                             engine: None,
                             merge: None,
                             id_prefix: String::new(),
+                            home: None,
                         };
                         let _ = answer_ask(&ctx, "T1", "A1", word);
                     });

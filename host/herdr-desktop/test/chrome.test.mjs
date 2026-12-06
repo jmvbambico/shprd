@@ -375,7 +375,7 @@ test("a dead pid starts a new service", async () => {
   assert.ok(herdr.HC_CALLS.some((args) => args[0] === "run"), "the footer starts one");
 });
 
-test("while a self-update is replacing the service the footer starts nothing", async () => {
+test("while a service restart is replacing the service the footer starts nothing", async () => {
   const view = await missedLook({ alive: false });
   herdr.putFile(`${STATE}/restarting`, String(Math.floor(Date.now() / 1000)));
   await view.inspect(view.cx);

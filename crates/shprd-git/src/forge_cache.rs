@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::forge::{Forge, ForgeError, Pr, PrLook, PrStatus, is_rate_limited};
+use crate::forge::{Forge, ForgeError, MergedHeads, Pr, PrLook, PrStatus, is_rate_limited};
 
 /// How long an answer that can still change within the minute is kept.
 pub const PENDING_TTL_MS: u64 = 60_000;
@@ -63,6 +63,8 @@ struct Memory {
     find: BTreeMap<String, Entry<Option<Pr>>>,
     /// `newest` answers by head branch.
     newest: BTreeMap<String, Entry<Option<PrLook>>>,
+    /// The listing of merged pull request heads.
+    merged: Option<Entry<MergedHeads>>,
     /// `status` answers by pull request number.
     status: BTreeMap<u64, Entry<PrStatus>>,
     /// `mergeable` answers by pull request number.
@@ -366,6 +368,14 @@ fn clock_text(ms: u64) -> String {
 }
 
 impl<F: Forge> Forge for CachingForge<F> {
+    fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
+        self.read(
+            |m| m.merged.clone(),
+            || Ok((self.inner.merged_heads()?, FINAL_TTL_MS, None)),
+            |m, entry| m.merged = Some(entry),
+        )
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         self.read(
             |m| m.find.get(head).cloned(),

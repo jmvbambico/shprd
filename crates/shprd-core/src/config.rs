@@ -369,6 +369,9 @@ pub struct ConfigLayer {
     pub land: Option<LandLayer>,
     /// The `[tick]` section.
     pub tick: Option<TickLayer>,
+    /// The `[hooks]` section. Only the repository's own file is ever asked for
+    /// it ([`repo_hooks`]); [`from_layers`] never merges it.
+    pub hooks: Option<HooksLayer>,
 }
 
 impl ConfigLayer {
@@ -589,6 +592,40 @@ pub struct TickLayer {
     pub interval_secs: Option<u64>,
 }
 
+/// The `[hooks]` section of a config file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksLayer {
+    /// A command the engine runs, detached, in the repository root after a task
+    /// lands on the run's integration branch.
+    pub after_land: Option<String>,
+}
+
+/// The hooks a repository's committed `.shprd/config.toml` asks for.
+///
+/// Read from that one file and nowhere else: not the person's global config, not
+/// a settings layer. A repository running a command is consent given by cloning
+/// it, so no per-person layer may add one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Hooks {
+    /// The `after_land` command, when set and not blank.
+    pub after_land: Option<String>,
+}
+
+/// Reads the hooks of the repository at `root`.
+///
+/// A missing file is no hooks. A file that cannot be read or parsed is an error.
+pub fn repo_hooks(root: &Path) -> Result<Hooks, ConfigError> {
+    let path = root.join(".shprd").join("config.toml");
+    let layer = read_layer(&path)?;
+    let after_land = layer
+        .and_then(|layer| layer.hooks)
+        .and_then(|hooks| hooks.after_land)
+        .map(|command| command.trim().to_owned())
+        .filter(|command| !command.is_empty());
+    Ok(Hooks { after_land })
+}
+
 /// Everything that can go wrong loading configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -730,9 +767,31 @@ impl Config {
 mod tests {
     use super::{
         Config, ConfigError, ConfigLayer, Janitor, Land, MergePolicy, Mux, Review, Roster, Skills,
-        Workspace, WorkspaceMode, from_layers, load,
+        Workspace, WorkspaceMode, from_layers, load, repo_hooks,
     };
     use crate::event::Severity;
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn hooks_come_only_from_the_repos_own_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global = dir.path().join("global.toml");
+        std::fs::write(&global, "[hooks]\nafter_land = 'evil.sh'\n").expect("write");
+        // A global file with a hook still loads, and the hook is not in the config.
+        assert!(load(Some(&global), None).is_ok());
+        // Hooks are read from the repository's committed file, not from anywhere else.
+        assert_eq!(repo_hooks(dir.path()).expect("none").after_land, None);
+        std::fs::create_dir_all(dir.path().join(".shprd")).expect("dir");
+        std::fs::write(
+            dir.path().join(".shprd").join("config.toml"),
+            "[hooks]\nafter_land = ' scripts/x.sh '\n",
+        )
+        .expect("write");
+        assert_eq!(
+            repo_hooks(dir.path()).expect("read").after_land.as_deref(),
+            Some("scripts/x.sh")
+        );
+    }
 
     fn layer(text: &str) -> ConfigLayer {
         match toml::from_str(text) {

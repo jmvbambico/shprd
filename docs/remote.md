@@ -2,7 +2,7 @@
 
 Status: built in M11 (the crate `shprd-remote`, the routes in `shprd-server`,
 the `shprd web` commands and the web app's Settings › Remote). The commands and
-routes are in [Commands](commands.md); this page is the model behind them.
+routes are in [The service](service.md); this page is the model behind them.
 
 The remote surface is the **web app**: `shprd serve` serves it on the loopback
 port, and a tunnel puts that port on an address a phone or another machine can

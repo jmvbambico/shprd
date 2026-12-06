@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# scripts/dev/isolate -- run one command away from the live Herdr and the live
+# shprd home. It is for working on shprd itself, so it lives here and not in the
+# shipped CLI.
+#
+#   scripts/dev/isolate <cmd> [args...]
+#
+# Removes every HERDR_*, HC_* and TUIOS_* variable, SHPRD_HOME, SHPRD_DATA_DIR
+# and XDG_*_HOME, points HOME at a fresh folder under /private/tmp (the system
+# temp folder when that does not exist), and refuses to run when a variable that
+# is left still names a live path. The private home is removed afterwards and the
+# command's exit status is returned.
+set -euo pipefail
+
+[ "$#" -ge 1 ] || { echo "usage: scripts/dev/isolate <cmd> [args...]" >&2; exit 2; }
+
+real_home="${HOME:-}"
+real_home="${real_home%/}"
+
+live=(
+  "$real_home/.shprd"
+  "$real_home/.config/herdr-app"
+  "$real_home/.config/shprd"
+  "$real_home/.local/state/shprd"
+  "$real_home/.local/share/shprd"
+)
+for var in SHPRD_HOME SHPRD_DATA_DIR HERDR_APP_HOME; do
+  val="${!var:-}"
+  val="${val%/}"
+  [ -n "$val" ] || continue
+  # A worker's SHPRD_HOME may be the home itself: only the state folders listed
+  # above are live then, not the bare home.
+  if [ "$val" = "$real_home" ] || [[ "$real_home" == "$val"/* ]]; then continue; fi
+  live+=("$val")
+done
+
+# Whether $1 names the live path $2. A worktree under <live>/wt is not live.
+names_live() {
+  local value="$1" path="$2" rest
+  [ "${#path}" -gt 1 ] || return 1
+  while [[ "$value" == *"$path"* ]]; do
+    rest="${value#*"$path"}"
+    case "$rest" in /wt | /wt/* | /wt:*) ;; *) return 0 ;; esac
+    value="$rest"
+  done
+  return 1
+}
+
+args=(env -i)
+while IFS= read -r -d '' pair; do
+  key="${pair%%=*}"
+  value="${pair#*=}"
+  case "$key" in
+    HOME | HERDR_* | HC_* | TUIOS_* | SHPRD_HOME | SHPRD_DATA_DIR | XDG_STATE_HOME | XDG_CONFIG_HOME | XDG_DATA_HOME | XDG_CACHE_HOME) continue ;;
+  esac
+  for path in "${live[@]}"; do
+    if names_live "$value" "$path"; then
+      echo "refused: $key still names the live path $path; unset it or pass a private one" >&2
+      exit 1
+    fi
+  done
+  args+=("$pair")
+done < <(env -0)
+
+base=/private/tmp
+[ -d "$base" ] || base="${TMPDIR:-/tmp}"
+private=$(mktemp -d "$base/shprd-isolate.XXXXXX")
+trap 'rm -rf "$private"' EXIT
+args+=("HOME=$private")
+
+"${args[@]}" "$@"

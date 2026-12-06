@@ -135,7 +135,7 @@ impl Coordinator for LiveNews {
         }
         // Marked as shprd's own, so the agent's record does not read it as a
         // person writing (which would clear a standing provider cut).
-        let text = format!("{} {text}", shprd_watch::records::SHPRD_MARK);
+        let text = shprd_watch::records::from_shprd(text);
         self.mux
             .write(&PaneId::new(pane), &text, true)
             .map_err(|err| err.to_string())

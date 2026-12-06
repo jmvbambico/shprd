@@ -27,7 +27,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, spaces, theme } from "herdr";
+import { playSound, run, settings, spaces, theme, window } from "herdr";
 
 import { UNCHANGED, activeFolder, attach, alive, singleFlight } from "./lib/client.js";
 import { canReview } from "./lib/accept.js";
@@ -49,6 +49,7 @@ import {
 } from "./lib/toasts.js";
 import { RADIUS, TEXT, tone } from "./lib/tokens.js";
 import { BEAT_MS, keyOf, readFeed } from "./lib/feed.js";
+import { arm, createGate, focusedTask, herdrSoundsOn, shprdSoundsOn, take, wanted } from "./lib/sounds.js";
 
 /** The body's line height, so three lines are a known height. */
 const LINE = 18;
@@ -86,6 +87,8 @@ export default class Toasts extends View {
     this.passTold = new Map();
     this.dir = null;
     this.checked = null;
+    // The sound gate of each repository (by its directory): its floor is that board's sequence.
+    this.gates = new Map();
     this.shown = "";
     this.run();
     cx.timer.every(EXPIRE_MS, (cx) => this.expire(cx));
@@ -127,6 +130,8 @@ export default class Toasts extends View {
             this.state = first;
             if (Number.isInteger(first?.seq) && first.seq < this.since) this.since = first.seq;
             this.checked = this.client;
+            // News told while the window was away or restarting is the toasts', never a sound.
+            arm(this.gate(), first?.seq);
             this.absorb([], this.state);
             cx.notify();
           }
@@ -137,6 +142,7 @@ export default class Toasts extends View {
             this.state = first;
             this.since = Number.isInteger(first?.seq) ? first.seq : 0;
             this.checked = this.client;
+            arm(this.gate(), this.since);
             this.absorb([], this.state);
             cx.notify();
           }
@@ -241,8 +247,44 @@ export default class Toasts extends View {
     );
   }
 
+  /** The sound gate of the repository the window is on. */
+  gate() {
+    const dir = this.dir ?? "";
+    if (!this.gates.has(dir)) this.gates.set(dir, createGate());
+    return this.gates.get(dir);
+  }
+
+  /** Whether shprd's own `sounds.enabled` is on: read from the service, on when it cannot be read. */
+  async shprdOn() {
+    try {
+      return shprdSoundsOn(await this.client?.settings());
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Plays Herdr's "blocked" or "done" sound for the news in `events` (see `lib/sounds.js`
+   * for the rules). Herdr's switch is read first and shprd's only when a sound is asked for.
+   */
+  async sound(events, state) {
+    const asks = wanted(events, state);
+    if (asks.length === 0) return;
+    const gate = this.gate();
+    const on = herdrSoundsOn(settings()) && (await this.shprdOn());
+    const focus = focusedTask(window(), spaceIndex(spaces()).tasks);
+    for (const kind of take(gate, asks, { now: Date.now(), on, focusedTask: focus })) {
+      try {
+        playSound(kind);
+      } catch {
+        // A sound that cannot play is not worth a broken toast.
+      }
+    }
+  }
+
   /** Adds what the events and the snapshot say, deduped by their seq. */
   absorb(events, state) {
+    this.sound(events, state).catch(() => {});
     const items = newsItems(events, state);
     const pass = passItem(state);
     // A standing failure is told once (D7). Its item leaves the list after

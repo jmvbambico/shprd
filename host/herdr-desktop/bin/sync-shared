@@ -44,6 +44,7 @@ mods_for() {
     taskview.js) echo "shprd-task-view" ;;
     tabstrip.js) echo "shprd-tabs shprd-prompt shprd-menu shprd-new-menu shprd-pane shprd-tasks" ;;
     toasts.js) echo "shprd-toasts" ;;
+    sounds.js) echo "shprd-toasts" ;;
     settings.js) echo "shprd-settings shprd-models shprd-chat shprd-menu" ;;
     menu.js) echo "shprd-menu shprd-prompt shprd-new-menu shprd-pane shprd-tabs shprd-tasks" ;;
     link.js) echo "shprd-link" ;;

@@ -60,6 +60,7 @@ use crate::ctx::{CliError, Ctx, resolve_home};
 /// Production runs always use `gh`; only a test sets this, and then every forge
 /// call goes to the script named here instead of the network. It is the same
 /// variable `shprd land` honours, so a test drives one forge through both paths.
+#[cfg(debug_assertions)]
 pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 
 /// The roots the agent CLIs write their records under: the environment they
@@ -377,8 +378,14 @@ fn settle_ms(home: &Path, repo: &Path) -> u64 {
 /// tabs to look for, so it reports nothing live rather than asking a host that
 /// the test never made.
 fn record_only() -> bool {
-    cfg!(debug_assertions)
-        && std::env::var_os(crate::cmd::agent::RECORD_ONLY_ENV).is_some_and(|value| value == "1")
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os(crate::cmd::agent::RECORD_ONLY_ENV).is_some_and(|value| value == "1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 /// The config in force: the global file, then the repo override.
@@ -395,23 +402,20 @@ pub(crate) fn load_config(ctx: &Ctx, home: &Path) -> Result<config::Config, CliE
 /// A release binary ignores the variable entirely, so nothing but a real merge
 /// can ever be recorded as one.
 fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge + Send + Sync>, CliError> {
-    let env_value =
-        std::env::var_os(FAKE_FORGE_ENV).map(|value| value.to_string_lossy().into_owned());
-    match env_value {
-        Some(path) if cfg!(debug_assertions) && !path.is_empty() => {
-            eprintln!("warning: using a fake forge ({FAKE_FORGE_ENV}); nothing reaches GitHub");
-            let fake = ScriptedForge::new(Path::new(&path))?;
-            Ok(Box::new(fake))
-        }
-        // One cache per repository, shared with the board's snapshot, so a pass
-        // and a page read the same answers and GitHub's budget is spent once.
-        _ => Ok(Box::new(CachingForge::new(
-            GhForge::new(dir).with_user(gh_user),
-            shprd_git::forge_cache::shared_cache(dir),
-        ))),
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os(FAKE_FORGE_ENV).filter(|value| !value.is_empty()) {
+        eprintln!("warning: using a fake forge ({FAKE_FORGE_ENV}); nothing reaches GitHub");
+        return Ok(Box::new(ScriptedForge::new(Path::new(&path))?));
     }
+    // One cache per repository, shared with the board's snapshot, so a pass
+    // and a page read the same answers and GitHub's budget is spent once.
+    Ok(Box::new(CachingForge::new(
+        GhForge::new(dir).with_user(gh_user),
+        shprd_git::forge_cache::shared_cache(dir),
+    )))
 }
 
+#[cfg(debug_assertions)]
 /// A scripted forge, shared across a pass's threads.
 ///
 /// `FakeForge` keeps its answers in a `RefCell`, which is right for one thread
@@ -424,6 +428,7 @@ struct ScriptedForge {
     inner: std::sync::Mutex<shprd_git::forge::FakeForge>,
 }
 
+#[cfg(debug_assertions)]
 impl ScriptedForge {
     /// Reads `path`, failing when the script cannot be read.
     fn new(path: &Path) -> Result<Self, CliError> {
@@ -446,6 +451,7 @@ impl ScriptedForge {
     }
 }
 
+#[cfg(debug_assertions)]
 impl Forge for ScriptedForge {
     fn find_open(
         &self,
