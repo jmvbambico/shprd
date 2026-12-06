@@ -179,21 +179,22 @@ fn normalize_patch(diff: &str) -> String {
 /// The protected paths `branch` really changes against `base` that the task's
 /// `declared` paths do not name (see [`shprd_core::gate::protected_undeclared`]).
 ///
-/// The protected list is the built-ins plus `repo`'s own `high_risk_paths`
-/// from `.agents/orchestration.yaml`. It is a flag for the person, never a
-/// refusal.
+/// The protected list is the built-ins plus the repo's `tasks.protected_paths`
+/// (read through `home`'s settings, see [`shprd_core::settings::protected_globs`]).
+/// It is a flag for the person, never a refusal.
 ///
 /// # Errors
 ///
 /// Fails when git cannot list what the branch changed.
 pub fn protected_touches(
     repo: &Path,
+    home: Option<&Path>,
     base: &str,
     branch: &str,
     declared: &[String],
 ) -> Result<Vec<String>, GitError> {
     let changed = task_changes(repo, base, branch)?;
-    let globs = shprd_core::ask::high_risk_globs_in(repo);
+    let globs = shprd_core::settings::protected_globs(home, repo);
     Ok(shprd_core::gate::protected_undeclared(
         &changed, declared, &globs,
     ))
@@ -204,14 +205,21 @@ pub fn protected_touches(
 /// policy read. Best effort: a branch git cannot read flags nothing.
 pub fn protected_for_task(
     repo: &Path,
+    home: Option<&Path>,
     state: &shprd_core::state::RunState,
     task: &shprd_core::state::Task,
 ) -> Vec<String> {
     let (Some(run), Some(attempt)) = (state.run.as_ref(), task.latest_attempt()) else {
         return Vec::new();
     };
-    protected_touches(repo, &run.integration_branch, &attempt.branch, &task.scope)
-        .unwrap_or_default()
+    protected_touches(
+        repo,
+        home,
+        &run.integration_branch,
+        &attempt.branch,
+        &task.scope,
+    )
+    .unwrap_or_default()
 }
 
 /// The protected paths `task`'s latest attempt changes, declared or not.
@@ -221,6 +229,7 @@ pub fn protected_for_task(
 /// When git cannot answer, the result is [`PROTECTED_UNKNOWN`], never empty.
 pub fn protected_hold_for_task(
     repo: &Path,
+    home: Option<&Path>,
     state: &shprd_core::state::RunState,
     task: &shprd_core::state::Task,
 ) -> Vec<String> {
@@ -231,7 +240,7 @@ pub fn protected_hold_for_task(
     // worktree being recreated) must never read as "touches nothing protected".
     // The unknown mark is a non-empty answer, so every caller holds the task
     // for the person and shows why.
-    protected_touches(repo, &run.integration_branch, &attempt.branch, &[])
+    protected_touches(repo, home, &run.integration_branch, &attempt.branch, &[])
         .unwrap_or_else(|_| vec![PROTECTED_UNKNOWN.to_string()])
 }
 
@@ -242,7 +251,11 @@ pub const PROTECTED_UNKNOWN: &str = "(unknown: git could not list what this bran
 /// The protected paths the run's integration branch changes against its base
 /// branch that no task of the run declared: the one line the milestone pull
 /// request carries. Best effort: a branch git cannot read flags nothing.
-pub fn protected_for_run(repo: &Path, state: &shprd_core::state::RunState) -> Vec<String> {
+pub fn protected_for_run(
+    repo: &Path,
+    home: Option<&Path>,
+    state: &shprd_core::state::RunState,
+) -> Vec<String> {
     let Some(run) = state.run.as_ref() else {
         return Vec::new();
     };
@@ -252,8 +265,14 @@ pub fn protected_for_run(repo: &Path, state: &shprd_core::state::RunState) -> Ve
         .filter(|task| task.status != shprd_core::state::TaskStatus::Dropped)
         .flat_map(|task| task.scope.iter().cloned())
         .collect();
-    protected_touches(repo, &run.base_branch, &run.integration_branch, &declared)
-        .unwrap_or_default()
+    protected_touches(
+        repo,
+        home,
+        &run.base_branch,
+        &run.integration_branch,
+        &declared,
+    )
+    .unwrap_or_default()
 }
 
 /// The paths that differ between `base` and `head`.

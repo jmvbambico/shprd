@@ -362,6 +362,25 @@ describe("SettingsDialog: Tasks", () => {
     ]);
   });
 
+  it("shows the disk floor and protected paths, and no engine-tuning rows", async () => {
+    const { calls } = await tasks();
+    expect(screen.getByText("Keep free on disk")).toBeDefined();
+    expect(screen.queryByText("Time between passes")).toBeNull();
+    expect(screen.queryByText("Let news settle")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Less: Keep free on disk" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
+    expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ key: "tasks.min_free_gb", value: 2 });
+    const box = screen.getByLabelText("Protected paths");
+    fireEvent.focus(box);
+    fireEvent.change(box, { target: { value: "package.json\ndb/**" } });
+    fireEvent.blur(box);
+    await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(2));
+    expect(calls.filter((c) => c.method === "PUT")[1]?.body).toEqual({
+      key: "tasks.protected_paths",
+      value: "package.json\ndb/**",
+    });
+  });
+
   it("writes a note a moment after typing stops, and a line when it is left", async () => {
     const { calls } = await tasks();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

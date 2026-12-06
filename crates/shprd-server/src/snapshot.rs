@@ -378,7 +378,7 @@ pub(crate) fn land_waits(
             .values()
             .filter(|task| shprd_core::rules::ready_to_land(task).is_ok())
             .filter(|task| {
-                !shprd_git::changed::protected_hold_for_task(repo, state, task).is_empty()
+                !shprd_git::changed::protected_hold_for_task(repo, home, state, task).is_empty()
             })
             .map(|task| task.id.clone())
             .collect();

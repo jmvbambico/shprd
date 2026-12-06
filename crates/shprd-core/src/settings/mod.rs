@@ -144,17 +144,18 @@ pub const RETIRED_ROLES: [&str; 1] = ["backup"];
 /// whoever works in the repository, agents included, so it may describe how the
 /// repository is worked on (its base branch, its branch names, the words its
 /// tasks start and finish with) and never how strictly shprd guards it.
-pub const REPO_KEYS: [TaskKey; 4] = [
+pub const REPO_KEYS: [TaskKey; 5] = [
     TaskKey::Base,
     TaskKey::Branch,
     TaskKey::StartNotes,
     TaskKey::FinishNotes,
+    TaskKey::ProtectedPaths,
 ];
 
 /// Why a repository's committed file may not set a key.
 const REPO_LIMIT: &str = "a repository's committed settings file may only set `tasks.base`, \
-     `tasks.branch`, `tasks.start_notes` and `tasks.finish_notes`, so code an agent wrote cannot \
-     widen its own guards";
+     `tasks.branch`, `tasks.start_notes`, `tasks.finish_notes` and `tasks.protected_paths`, so code an \
+     agent wrote cannot widen its own guards";
 
 /// The hint an unknown key's error carries.
 const KEY_HINT: &str = "keys are `roles.order`, `roles.<id>.<field>`, `tasks.<key>`, `graph.dagr`, \
@@ -524,6 +525,9 @@ pub enum TaskKey {
     FinishNotes,
     /// Files copied or linked from the main checkout into every worktree.
     WorktreeFiles,
+    /// Globs of paths the person must accept a change to, on top of the built-in
+    /// list: one per line or comma-separated.
+    ProtectedPaths,
     /// Seconds between two passes of the service's tick.
     TickSecs,
     /// Seconds a change must hold before the coordinator is told about it.
@@ -548,10 +552,10 @@ pub enum TaskKey {
 }
 
 /// The free gigabytes `tasks.min_free_gb` keeps when nothing sets it.
-pub const DEFAULT_MIN_FREE_GB: u32 = 20;
+pub const DEFAULT_MIN_FREE_GB: u32 = 3;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 22] = [
+pub const TASK_KEYS: [TaskKey; 23] = [
     TaskKey::Merge,
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
@@ -565,6 +569,7 @@ pub const TASK_KEYS: [TaskKey; 22] = [
     TaskKey::StartNotes,
     TaskKey::FinishNotes,
     TaskKey::WorktreeFiles,
+    TaskKey::ProtectedPaths,
     TaskKey::TickSecs,
     TaskKey::NewsSettleSecs,
     TaskKey::ReleaseTarget,
@@ -593,6 +598,7 @@ impl TaskKey {
             Self::StartNotes => "start_notes",
             Self::FinishNotes => "finish_notes",
             Self::WorktreeFiles => "worktree_files",
+            Self::ProtectedPaths => "protected_paths",
             Self::TickSecs => "tick_secs",
             Self::NewsSettleSecs => "news_settle_secs",
             Self::ReleaseTarget => "release_target",
@@ -1298,6 +1304,33 @@ pub fn task_id_prefix(home: Option<&Path>, repo: &Path) -> String {
     crate::event::derive_id_prefix(&name)
 }
 
+/// The globs a `tasks.protected_paths` text holds: one per line or
+/// comma-separated, blanks dropped.
+fn split_globs(text: &str) -> Vec<String> {
+    text.split(['\n', ','])
+        .map(str::trim)
+        .filter(|glob| !glob.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The globs `repo` protects on top of the built-in list: `tasks.protected_paths`
+/// from the person's settings and the repository's committed file, else the
+/// globs of the repository's `.agents/orchestration.yaml` (a fallback only).
+///
+/// A settings file that cannot be read adds nothing.
+pub fn protected_globs(home: Option<&Path>, repo: &Path) -> Vec<String> {
+    let set = home
+        .and_then(|home| Loaded::read(home, Some(repo)).ok())
+        .map(|loaded| loaded.resolve(None).tasks().protected_paths)
+        .unwrap_or_default();
+    if set.is_empty() {
+        crate::ask::high_risk_globs_in(repo)
+    } else {
+        set
+    }
+}
+
 /// Read a file, or [`None`] when it does not exist.
 fn read_optional(path: &Path) -> Result<Option<String>, SettingsError> {
     match std::fs::read_to_string(path) {
@@ -1693,6 +1726,10 @@ pub fn builtin() -> Layer {
         Value::Text("merge".to_owned()),
     );
     layer.set(Key::Task(TaskKey::ReleaseChecks), Value::List(Vec::new()));
+    layer.set(
+        Key::Task(TaskKey::ProtectedPaths),
+        Value::Text(String::new()),
+    );
     layer.set(Key::GraphDagr, Value::Text(String::new()));
     layer.set(Key::CrossVendor, Value::Switch(true));
     layer.set(Key::Host, Value::Text(HostChoice::Auto.name().to_owned()));
@@ -2229,6 +2266,9 @@ pub struct Tasks {
     /// The files to copy or link from the main checkout into every worktree:
     /// one per line or comma-separated, `link:` before a path links it.
     pub worktree_files: String,
+    /// Globs of paths the person must accept a change to, on top of the
+    /// built-in list.
+    pub protected_paths: Vec<String>,
     /// Seconds between two passes of the service's tick.
     pub tick_secs: u64,
     /// Seconds a change must hold before a space's coordinator is told about
@@ -2477,6 +2517,7 @@ impl Resolved {
                 .text(TaskKey::WorktreeFiles)
                 .unwrap_or_default()
                 .to_owned(),
+            protected_paths: split_globs(self.text(TaskKey::ProtectedPaths).unwrap_or_default()),
             tick_secs: u64::from(self.count(
                 TaskKey::TickSecs,
                 u32::try_from(defaults.tick.interval_secs).unwrap_or(15),

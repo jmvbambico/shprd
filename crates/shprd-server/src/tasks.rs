@@ -132,6 +132,7 @@ pub(crate) fn add(
         engine: state.engine.as_ref(),
         merge: None,
         id_prefix: shprd_core::settings::task_id_prefix(state.home.as_deref(), &state.repo),
+        home: state.home.as_deref(),
     };
     // No id given: the next free `<PREFIX>-<n>` is picked under the log's lock.
     let given = Some(id_given).filter(|id| !id.is_empty());
@@ -153,12 +154,13 @@ pub(crate) fn add(
 pub(crate) fn changes(state: &AppState, task_id: &str) -> Result<TaskChangesDto, ApiReject> {
     let (folded, _) = ledger::load(&state.repo)
         .map_err(|err| ApiReject::internal(format!("could not read the run log: {err}")))?;
-    changes_in(&state.repo, &folded, task_id)
+    changes_in(&state.repo, state.home.as_deref(), &folded, task_id)
 }
 
 /// [`changes`] against an already-folded run, so a test drives it without a log.
 pub(crate) fn changes_in(
     repo: &Path,
+    home: Option<&Path>,
     folded: &RunState,
     task_id: &str,
 ) -> Result<TaskChangesDto, ApiReject> {
@@ -240,7 +242,7 @@ pub(crate) fn changes_in(
         branch,
         merge_base,
         // The engine's own reading, so the card and the land step agree.
-        protected: changed::protected_for_task(repo, folded, task),
+        protected: changed::protected_for_task(repo, home, folded, task),
         files,
     })
 }

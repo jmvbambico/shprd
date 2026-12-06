@@ -614,7 +614,8 @@ fn record_task_landed(
 /// Landing refuses a task without an engine-recorded cross-vendor review, so
 /// the marker is a claim the log already proves by the time this runs.
 fn render_task_body(ctx: &Ctx, state: &RunState, task: &Task) -> String {
-    let protected = shprd_git::changed::protected_for_task(&ctx.root, state, task);
+    let protected =
+        shprd_git::changed::protected_for_task(&ctx.root, ctx.home.as_deref(), state, task);
     shprd_views::pr::task_pr_body_flagged(task, &protected)
 }
 
@@ -737,7 +738,7 @@ fn open(
     let body = render_body(
         state,
         events,
-        &shprd_git::changed::protected_for_run(&ctx.root, state),
+        &shprd_git::changed::protected_for_run(&ctx.root, ctx.home.as_deref(), state),
     );
     let body_file = write_body(worktree, &body)?;
     let title = match integrated.first() {

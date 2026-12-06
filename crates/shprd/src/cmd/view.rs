@@ -92,7 +92,7 @@ fn last_pass(ctx: &Ctx, home: Option<&Path>) -> Option<shprd_server::LastPass> {
 /// `shprd pr-body`: the pull-request body: the log, rendered as Markdown.
 pub fn pr_body(ctx: &Ctx) -> Result<(), CliError> {
     let (state, events) = ctx.load_owned()?;
-    let protected = shprd_git::changed::protected_for_run(&ctx.root, &state);
+    let protected = shprd_git::changed::protected_for_run(&ctx.root, ctx.home.as_deref(), &state);
     println!(
         "{}",
         shprd_views::pr::pr_body_flagged(&state, &events, &protected)

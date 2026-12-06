@@ -521,10 +521,10 @@ pub fn answered_rounds_body(task: &Task, attempt: u32, rounds: u32, answer: &str
 /// paths became a hint raised these; a log may still hold one, open or not.
 pub const HAND_IN_REFUSED_ASK_PREFIX: &str = "hand-in-refused-";
 
-/// Whether `path` is protected: deploy workflows, `AGENTS.md`,
-/// `go.mod`/`go.sum`, `package.json`, anything under `.agents/`, and anything
-/// matching one of the repo's own `globs` (the `high_risk_paths` of its
-/// `.agents/orchestration.yaml`, see [`crate::ask::high_risk_globs_in`]).
+/// Whether `path` is protected: the files that steer agents (`AGENTS.md`,
+/// `CLAUDE.md`), any GitHub workflow, shprd's own config files, and anything
+/// matching one of the repo's own `globs` (`tasks.protected_paths`, see
+/// [`crate::settings::protected_globs`]).
 ///
 /// This is the one protected list. A task may change a protected path; when
 /// it did not declare it, the path is flagged where the person decides (the
@@ -532,9 +532,9 @@ pub const HAND_IN_REFUSED_ASK_PREFIX: &str = "hand-in-refused-";
 pub fn is_high_risk_path(path: &str, globs: &[String]) -> bool {
     let path = path.trim_start_matches("./");
     let name = path.rsplit('/').next().unwrap_or_default();
-    let builtin = path.starts_with(".agents/")
-        || (path.starts_with(".github/workflows/") && path.to_lowercase().contains("deploy"))
-        || matches!(name, "AGENTS.md" | "go.mod" | "go.sum" | "package.json");
+    let builtin = path.starts_with(".github/workflows/")
+        || matches!(path, ".shprd/config.toml" | ".shprd/settings.toml")
+        || matches!(name, "AGENTS.md" | "CLAUDE.md");
     builtin || globs.iter().any(|glob| glob_matches(glob, path))
 }
 
@@ -1449,6 +1449,33 @@ mod tests {
             &dropped,
             "I will look at it tomorrow"
         ));
+    }
+
+    #[test]
+    fn the_built_in_protected_list_is_general_and_the_repos_globs_add_to_it() {
+        let none: Vec<String> = Vec::new();
+        for path in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "sub/AGENTS.md",
+            ".github/workflows/ci.yml",
+            ".shprd/config.toml",
+            ".shprd/settings.toml",
+        ] {
+            assert!(super::is_high_risk_path(path, &none), "{path}");
+        }
+        for path in [
+            "package.json",
+            "go.mod",
+            "go.sum",
+            ".agents/orchestration.yaml",
+        ] {
+            assert!(!super::is_high_risk_path(path, &none), "{path}");
+        }
+        let globs = vec!["package.json".to_string(), "infra/**".to_string()];
+        assert!(super::is_high_risk_path("package.json", &globs));
+        assert!(super::is_high_risk_path("infra/a/b.tf", &globs));
+        assert!(!super::is_high_risk_path("web/package.json", &globs));
     }
 
     #[test]

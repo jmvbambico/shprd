@@ -79,7 +79,11 @@ function WorkflowRowView({
         >
           −
         </button>
-        <span className="step-value">{String(row.value ?? row.min ?? 0)}</span>
+        <span className="step-value">
+          {row.zero !== undefined && Number(row.value) === 0
+            ? row.zero
+            : String(row.value ?? row.min ?? 0)}
+        </span>
         <button
           type="button"
           className="step"

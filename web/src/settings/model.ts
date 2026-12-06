@@ -482,8 +482,7 @@ export const RANGE: Record<string, [number, number]> = {
   "tasks.review_rounds": [1, 10],
   "tasks.max_running": [1, 10],
   "tasks.archive_after": [0, 3650],
-  "tasks.tick_secs": [1, 3600],
-  "tasks.news_settle_secs": [0, 3600],
+  "tasks.min_free_gb": [0, 100000],
 };
 
 /** What kind of control one workflow row takes. */
@@ -503,6 +502,8 @@ export interface WorkflowSpec {
   choices?: Array<[string, string]>;
   /** A unit word for a number. */
   unit?: string;
+  /** What a number reads as at zero, when zero means off. */
+  zero?: string;
 }
 
 /** The Tasks page's rows, in the core's order. */
@@ -592,18 +593,19 @@ export const WORKFLOW: WorkflowSpec[] = [
     kind: "notes",
   },
   {
-    key: "tasks.tick_secs",
-    title: "Time between passes",
-    about: "Seconds between two passes of the service's tick.",
-    kind: "number",
-    unit: "seconds",
+    key: "tasks.protected_paths",
+    title: "Protected paths",
+    about:
+      "Paths you always accept a change to yourself, one pattern per line (for example db/** or *.lock); agent instruction files, workflows and shprd's own config are always protected.",
+    kind: "notes",
   },
   {
-    key: "tasks.news_settle_secs",
-    title: "Let news settle",
-    about: "Seconds a change holds before the coordinator is told about it.",
+    key: "tasks.min_free_gb",
+    title: "Keep free on disk",
+    about: "No new worker starts while the disk has less free space than this; Off never holds.",
     kind: "number",
-    unit: "seconds",
+    unit: "GB",
+    zero: "Off",
   },
   {
     key: "review.cross_vendor",
@@ -640,6 +642,9 @@ function displayOf(spec: WorkflowSpec, value: SettingValue): string {
   if (spec.kind === "number") {
     if (value === null) {
       return "not set";
+    }
+    if (spec.zero !== undefined && value === 0) {
+      return spec.zero;
     }
     return spec.unit ? `${String(value)} ${spec.unit}` : String(value);
   }
