@@ -220,7 +220,7 @@ pub fn deliver_brief(
         Ok(Ready::Blocked(prompt)) => return Delivery::Blocked { prompt },
         Err(reason) => return Delivery::NotDelivered(reason),
     };
-    match mux.write(pane, text, true) {
+    match mux.write(pane, &shprd_watch::records::from_shprd(text), true) {
         Ok(()) => match confirm_taken(mux, pane, text) {
             Ok(()) => Delivery::Delivered { ready },
             Err(reason) => Delivery::NotDelivered(reason),
@@ -830,7 +830,7 @@ mod tests {
                 ready: ReadyBy::HostStatus
             }
         );
-        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+        assert_eq!(prompts(&mux), ["[from shprd] the brief".to_string()]);
     }
 
     #[test]
@@ -946,7 +946,7 @@ mod tests {
                 .any(|call| matches!(call, Call::Keys(_, keys) if keys == &[Key::Enter])),
             "Enter must have been pressed on the dialog"
         );
-        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+        assert_eq!(prompts(&mux), ["[from shprd] the brief".to_string()]);
     }
 
     #[test]
@@ -1057,7 +1057,7 @@ mod tests {
             matches!(delivery, Delivery::Delivered { .. }),
             "{delivery:?}"
         );
-        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+        assert_eq!(prompts(&mux), ["[from shprd] the brief".to_string()]);
     }
 
     const EMPTY_PROMPT: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} Try \"fix lint errors\"\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle)\n";
@@ -1231,7 +1231,7 @@ mod tests {
                 ready: ReadyBy::HostStatus
             }
         );
-        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+        assert_eq!(prompts(&mux), ["[from shprd] the brief".to_string()]);
     }
 
     // ---- the three readiness paths, one test each ----
@@ -1282,7 +1282,7 @@ mod tests {
             },
             "the ready line is what delivers the brief"
         );
-        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+        assert_eq!(prompts(&mux), ["[from shprd] the brief".to_string()]);
     }
 
     #[test]
@@ -1338,7 +1338,7 @@ mod tests {
                 ready: ReadyBy::ReadyLine
             }
         );
-        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+        assert_eq!(prompts(&mux), ["[from shprd] the brief".to_string()]);
     }
 
     #[test]
@@ -1506,7 +1506,7 @@ mod tests {
             },
             "the host's own word is the last resort rather than a lost brief"
         );
-        assert_eq!(prompts(&mux), ["the brief".to_string()]);
+        assert_eq!(prompts(&mux), ["[from shprd] the brief".to_string()]);
     }
 
     #[test]

@@ -250,7 +250,7 @@ impl LiveFallback {
             .map_err(|err| err.to_string())?
             .ok_or_else(|| String::from("the coordinator has no pane to write to"))?;
         self.mux
-            .write(&pane, text, true)
+            .write(&pane, &shprd_watch::records::from_shprd(text), true)
             .map_err(|err| err.to_string())?;
         Ok(format!("told the coordinator ({agent}) to carry on"))
     }
@@ -587,7 +587,11 @@ impl shprd_server::FallbackSource for LiveFallback {
             .find(|tab| tab.id.as_str() == wanted)
             .ok_or_else(|| format!("{task}'s tab is gone"))?;
         self.mux
-            .write(&tab.root_pane, text, true)
+            .write(
+                &tab.root_pane,
+                &shprd_watch::records::from_shprd(text),
+                true,
+            )
             .map_err(|err| err.to_string())?;
         Ok(format!("told {agent} to carry on"))
     }

@@ -610,10 +610,11 @@ impl Transcript {
             let mut at = start as usize + skip;
             for raw in whole.split_inclusive(|byte| *byte == b'\n') {
                 let text = raw.strip_suffix(b"\n").unwrap_or(raw);
-                if let Some(message) = parse_line(self.format, text)
-                    && delivered.admit(&message, is_queued_line(self.format, text))
-                {
-                    lines.push((at, message));
+                let queued = is_queued_line(self.format, text);
+                for message in parse_messages(self.format, text) {
+                    if delivered.admit(&message, queued) {
+                        lines.push((at, message));
+                    }
                 }
                 at += raw.len();
             }
@@ -785,10 +786,11 @@ impl Transcript {
             }
             position += line.len();
             let text = line.strip_suffix(b"\n").unwrap_or(line);
-            if let Some(message) = parse_line(self.format, text)
-                && delivered.admit(&message, is_queued_line(self.format, text))
-            {
-                messages.push((position, message));
+            let queued = is_queued_line(self.format, text);
+            for message in parse_messages(self.format, text) {
+                if delivered.admit(&message, queued) {
+                    messages.push((position, message));
+                }
             }
         }
         let messages = fold_attachments(messages)
@@ -918,19 +920,34 @@ fn whole_lines(buffer: &[u8], at_eof: bool) -> (&[u8], usize) {
 ///
 /// Malformed lines are bookkeeping too: a record is read as it is written, and
 /// one line that does not parse must not blind the rest of the conversation.
+#[cfg(test)]
 fn parse_line(format: TranscriptFormat, line: &[u8]) -> Option<Message> {
+    parse_messages(format, line).into_iter().next()
+}
+
+/// One JSONL line as its messages: usually one, two when a user turn mixes
+/// shprd's news with words the person typed.
+fn parse_messages(format: TranscriptFormat, line: &[u8]) -> Vec<Message> {
     if line.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return None;
+        return Vec::new();
     }
-    let value: Value = serde_json::from_slice(line).ok()?;
+    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        return Vec::new();
+    };
     let message = match format {
         TranscriptFormat::ClaudeJsonl => claude_message(&value),
         TranscriptFormat::CodexJsonl => codex_message(&value),
         TranscriptFormat::PiJsonl => pi_message(&value),
         // OpenCode's two shapes are read from files of their own, not lines.
         TranscriptFormat::OpencodeStorage | TranscriptFormat::OpencodeSqlite => None,
-    }?;
-    hc_clean(notice_of(news_of(message))).and_then(files_of)
+    };
+    let Some(message) = message else {
+        return Vec::new();
+    };
+    shprd_split(message)
+        .into_iter()
+        .filter_map(|message| hc_clean(message).and_then(files_of))
+        .collect()
 }
 
 /// The header shprd's service writes before the files it names to the agent
@@ -1127,37 +1144,41 @@ fn strip_hc_tags(text: &str) -> String {
     out
 }
 
-/// The lines shprd's own service types into the coordinator that are not
-/// wrapped in tags. Nothing types one today; a line added here reads as news,
-/// not as the person's turn.
-const SYSTEM_NOTICES: [&str; 0] = [];
+/// The mark the service puts at the start of every line it types into an agent
+/// ([`shprd_watch::records::SHPRD_MARK`] is the same words).
+const SHPRD_MARK: &str = "[from shprd]";
 
-/// A user turn that is one of shprd's own notices, as a news message.
-fn notice_of(message: Message) -> Message {
-    let trimmed = message.text.trim();
-    if message.role == Role::User && SYSTEM_NOTICES.iter().any(|n| trimmed.starts_with(n)) {
-        return Message {
-            role: Role::News,
-            text: trimmed.to_owned(),
-            ..message
-        };
-    }
-    message
-}
-
-/// A user turn that is shprd's news, as news lines.
+/// A user turn split into what is shprd's (news lines) and what the person
+/// typed.
 ///
-/// The service types `<shprd-news task="T7" event="needs-you">…</shprd-news>`
-/// into the coordinator, and the program records it as something the person
-/// said. It is not: the words inside the tags are shown, as a news message, and
-/// the tags, and the wrapper a paste adds around them, are not.
-fn news_of(message: Message) -> Message {
-    if message.role != Role::User || !message.text.contains("<shprd-news") {
-        return message;
+/// A blue bubble is only what the person typed or attached. Whatever the
+/// service types into an agent is shprd's: it carries [`SHPRD_MARK`] at the
+/// start (news, restart notices, nudges, review kickoffs), or is wrapped in
+/// `<shprd-news>` tags, and the program records it as a user turn all the
+/// same. The mark is never shown. Words the person typed beside tagged news
+/// stay their own message, after the news.
+fn shprd_split(message: Message) -> Vec<Message> {
+    if message.role != Role::User {
+        return vec![message];
     }
+    let trimmed = message.text.trim();
+    let marked = trimmed.starts_with(SHPRD_MARK);
+    if !marked && !trimmed.contains("<shprd-news") {
+        return vec![message];
+    }
+    // The mark opens every line the service types; a turn that queued several
+    // carries it more than once.
+    let text: String = trimmed
+        .lines()
+        .map(|line| {
+            let line = line.trim_start();
+            line.strip_prefix(SHPRD_MARK).map_or(line, str::trim_start)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut lines: Vec<String> = Vec::new();
     let mut rest = String::new();
-    let mut remaining = message.text.as_str();
+    let mut remaining = text.as_str();
     while let Some(at) = remaining.find("<shprd-news") {
         rest.push_str(&remaining[..at]);
         let after = &remaining[at..];
@@ -1183,18 +1204,36 @@ fn news_of(message: Message) -> Message {
     // What is left is a paste's wrapper tags and whitespace, or words the
     // person typed beside the news.
     let rest = unwrap_tag(&rest, "pasted_content");
-    let rest = rest.trim();
-    if !rest.is_empty() {
-        lines.push(rest.to_owned());
-    }
-    if lines.is_empty() {
-        return message;
-    }
-    Message {
+    let rest = rest.trim().to_owned();
+    let news = |text: String, from: &Message| Message {
         role: Role::News,
-        text: lines.join("\n"),
-        ..message
+        text,
+        tools: Vec::new(),
+        at_ms: from.at_ms,
+        attachments: Vec::new(),
+        awaits_files: false,
+    };
+    let mut out = Vec::new();
+    if marked {
+        // The service typed all of it.
+        if !rest.is_empty() {
+            lines.push(rest);
+        }
+        if !lines.is_empty() {
+            out.push(news(lines.join("\n"), &message));
+        }
+    } else {
+        if !lines.is_empty() {
+            out.push(news(lines.join("\n"), &message));
+        }
+        if !rest.is_empty() {
+            out.push(Message {
+                text: rest,
+                ..message.clone()
+            });
+        }
     }
+    if out.is_empty() { vec![message] } else { out }
 }
 
 /// Claude Code: `type: user` and `type: assistant` lines of the main chain.
@@ -2682,7 +2721,7 @@ mod tests {
 
     use super::{
         CLAUDE_SLUG_MAX, Message, Role, TranscriptFormat, claude_person, clip, cwd_slug,
-        matches_name, parse_line, summary_of, whole_lines,
+        matches_name, parse_line, parse_messages, summary_of, whole_lines,
     };
 
     fn line(value: &serde_json::Value) -> Vec<u8> {
@@ -2877,6 +2916,67 @@ mod tests {
         });
         let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&said)).unwrap();
         assert_eq!(message.role, Role::User);
+    }
+
+    #[test]
+    fn lines_the_service_types_are_news_never_the_persons_bubble() {
+        let parse = |text: &str| {
+            let value =
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
+            parse_messages(TranscriptFormat::ClaudeJsonl, &line(&value))
+        };
+        // The restart notice, prefixed (the maintainer's bug).
+        let restart = parse(
+            "[from shprd] shprd restarted and is now running version 0.1.1+5.gff74dfe7 (commit ff74dfe7c).",
+        );
+        assert_eq!(restart.len(), 1);
+        assert_eq!(restart[0].role, Role::News);
+        assert_eq!(
+            restart[0].text,
+            "shprd restarted and is now running version 0.1.1+5.gff74dfe7 (commit ff74dfe7c)."
+        );
+        // Prefixed tagged news: no mark and no tags shown.
+        let tagged = parse(
+            "[from shprd] <shprd-news task=\"T7\" event=\"needs-you\">T7 needs you: pick one</shprd-news>",
+        );
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].role, Role::News);
+        assert_eq!(tagged[0].text, "T7 needs you: pick one");
+        // A hand-off brief, a nudge and a start note carry the mark too.
+        for text in [
+            "[from shprd] You are the worker for SHP-1.\nRead the brief.",
+            "[from shprd] Please carry on; the last turn was cut off by the model's provider.",
+            "[from shprd] Start note: use the staging key.",
+        ] {
+            let got = parse(text);
+            assert_eq!(got.len(), 1, "{text}");
+            assert_eq!(got[0].role, Role::News, "{text}");
+            assert!(!got[0].text.contains("[from shprd]"), "{}", got[0].text);
+        }
+        // The person's own words, even ones that mention shprd, stay theirs.
+        for text in [
+            "start T3 please",
+            "what does [from shprd] mean in the chat?",
+        ] {
+            let got = parse(text);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].role, Role::User, "{text}");
+            assert_eq!(got[0].text, text);
+        }
+        // Tagged news with the person's words beside it: two messages, the
+        // words stay a user bubble.
+        let mixed = parse(
+            "<shprd-news task=\"T7\" event=\"landed\">T7 is done</shprd-news>\nmerge it please",
+        );
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(
+            (mixed[0].role, mixed[0].text.as_str()),
+            (Role::News, "T7 is done")
+        );
+        assert_eq!(
+            (mixed[1].role, mixed[1].text.as_str()),
+            (Role::User, "merge it please")
+        );
     }
 
     #[test]

@@ -135,6 +135,18 @@ pub const NUDGE_MARK: &str = "cut off by the model's provider";
 /// clears a standing cut nor zeroes the tries (NA25).
 pub const SHPRD_MARK: &str = "[from shprd]";
 
+/// `text` as a line shprd types into an agent: [`SHPRD_MARK`] first, once. The
+/// transcript reader shows a marked user turn as a news line, never as the
+/// person's own bubble, so every line the service types that is not the
+/// person's goes through this.
+pub fn from_shprd(text: &str) -> String {
+    if text.trim_start().starts_with(SHPRD_MARK) {
+        text.to_owned()
+    } else {
+        format!("{SHPRD_MARK} {text}")
+    }
+}
+
 /// The newest provider error found in a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordError {

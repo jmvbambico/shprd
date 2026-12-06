@@ -850,7 +850,10 @@ impl Watcher {
             self.orchestrator_escalated = false;
             return Ok(());
         }
-        let text = prompt_text(&wanted);
+        // Marked as shprd's own: the coordinator's record keeps it a news
+        // line, neither the person's bubble nor a turn that clears a standing
+        // provider cut.
+        let text = shprd_watch::records::from_shprd(&prompt_text(&wanted));
         let delivered = match state.orchestrator.as_ref() {
             Some(info) => {
                 let pane = PaneId::new(info.pane.clone());
@@ -1561,7 +1564,8 @@ fn ask_rewrite(
         "Your findings.json could not be read ({}). Rewrite it as one valid JSON array of findings, with nothing before or after the array, then stop.",
         err.replace('\n', " ")
     );
-    mux.write(&pane, &text, true).is_ok()
+    mux.write(&pane, &shprd_watch::records::from_shprd(&text), true)
+        .is_ok()
 }
 
 /// The attempt of `task` a review is still owed for, if there is one.
@@ -4354,6 +4358,12 @@ project_dirs = []
         assert_eq!(
             sent[0].0, pane,
             "the prompt goes to the orchestrator's pane"
+        );
+        assert!(
+            sent[0].1.starts_with("[from shprd] "),
+            "marked as shprd's, so the chat draws a news line and not the person's \
+             bubble: {}",
+            sent[0].1
         );
         assert!(
             sent[0].1.contains("shprd agent review --task T1"),
