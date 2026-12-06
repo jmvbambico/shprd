@@ -1586,6 +1586,7 @@ mod tests {
             temp: repo.path().to_path_buf(),
             socket: None,
             allowed: false,
+            agent: true,
         })
         .unwrap_or_else(|| panic!("the guard fires for a checkout in the temp dir"));
         let notice = SpaceNotice::Withheld(reason.clone());
@@ -1621,6 +1622,7 @@ mod tests {
             temp: repo.path().to_path_buf(),
             socket: None,
             allowed: false,
+            agent: true,
         });
         let notice = match &guard {
             Some(reason) => SpaceNotice::Withheld(reason.clone()),
