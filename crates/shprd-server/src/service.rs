@@ -949,7 +949,7 @@ impl Service {
         if let Some(updater) = registry.base().updates.clone() {
             tokio::spawn(updates_loop(std::sync::Arc::clone(&registry), updater));
         }
-        // A tunnel that was on before a restart (a self-update's) comes back.
+        // A tunnel that was on before a restart (a service restart's) comes back.
         {
             let state = registry.base().clone();
             tokio::spawn(async move { crate::tunnels::resume(&state).await });
@@ -973,7 +973,7 @@ impl Service {
         .await;
         registry.stop_all().await;
         // Whether the tunnel comes back on the next start is settled here, before
-        // it is stopped: only the self-update's restart brings one back (NS7).
+        // it is stopped: only a service restart brings one back (NS7).
         crate::tunnels::settle_on_shutdown(registry.base());
         // The tunnel dies with the service: stopped here, so a Tailscale mapping
         // is removed too (a child process would also die with the runtime, but

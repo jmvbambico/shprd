@@ -537,8 +537,6 @@ pub enum TaskKey {
     /// The checks a release must pass; empty is the ones the forge marks
     /// required, else all of them.
     ReleaseChecks,
-    /// Whether shprd rebuilds and restarts itself after a landed task changes it.
-    SelfUpdate,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     AutoClean,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
@@ -553,7 +551,7 @@ pub enum TaskKey {
 pub const DEFAULT_MIN_FREE_GB: u32 = 20;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 23] = [
+pub const TASK_KEYS: [TaskKey; 22] = [
     TaskKey::Merge,
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
@@ -572,7 +570,6 @@ pub const TASK_KEYS: [TaskKey; 23] = [
     TaskKey::ReleaseTarget,
     TaskKey::ReleaseSync,
     TaskKey::ReleaseChecks,
-    TaskKey::SelfUpdate,
     TaskKey::AutoClean,
     TaskKey::MinFreeGb,
     TaskKey::GhUser,
@@ -601,7 +598,6 @@ impl TaskKey {
             Self::ReleaseTarget => "release_target",
             Self::ReleaseSync => "release_sync",
             Self::ReleaseChecks => "release_checks",
-            Self::SelfUpdate => "self_update",
             Self::AutoClean => "auto_clean",
             Self::MinFreeGb => "min_free_gb",
             Self::GhUser => "gh_user",
@@ -799,9 +795,7 @@ impl Key {
                 _ => Kind::Text,
             },
             Self::Task(key) => match key {
-                TaskKey::Proof | TaskKey::Worktrees | TaskKey::SelfUpdate | TaskKey::AutoClean => {
-                    Kind::Switch
-                }
+                TaskKey::Proof | TaskKey::Worktrees | TaskKey::AutoClean => Kind::Switch,
                 TaskKey::ReleaseChecks => Kind::List,
                 TaskKey::Merge | TaskKey::MustFix | TaskKey::ReleaseSync => match key.words() {
                     Some(words) => Kind::OneOf(words),
@@ -1397,6 +1391,19 @@ fn parse_repo_committed(text: &str) -> Result<Layer, SettingsError> {
     parse_sections(&root, "", Limit::RepoCommitted)
 }
 
+/// The `tasks` key that once switched shprd's self-update on. The feature left
+/// the app (a repository's `after_land` hook replaced it), but a file that still
+/// names the key must keep loading, so it is read and ignored.
+const RETIRED_SELF_UPDATE: &str = "self_update";
+
+/// Says, once per process, that a settings file names the retired key.
+fn note_retired_self_update() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!("`tasks.self_update` is no longer a setting and is ignored");
+    });
+}
+
 /// Parse the `roles`, `tasks` and `review` tables of one layer.
 ///
 /// `origin` prefixes the key names in error messages, so a bad key inside
@@ -1413,6 +1420,10 @@ fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Lay
                     reason: "must be a table".to_owned(),
                 })?;
                 for (field, value) in section {
+                    if field == RETIRED_SELF_UPDATE {
+                        note_retired_self_update();
+                        continue;
+                    }
                     let key =
                         TaskKey::parse(field).ok_or_else(|| unknown_key(origin, "tasks", field))?;
                     store(&mut layer, Key::Task(key), value, origin, limit)?;
@@ -1630,7 +1641,6 @@ pub fn builtin() -> Layer {
         Value::Text(config.janitor.namespace),
     );
     layer.set(Key::Task(TaskKey::Worktrees), Value::Switch(true));
-    layer.set(Key::Task(TaskKey::SelfUpdate), Value::Switch(false));
     layer.set(Key::Task(TaskKey::AutoClean), Value::Switch(true));
     layer.set(
         Key::Task(TaskKey::MinFreeGb),
@@ -2182,8 +2192,6 @@ pub struct Tasks {
     pub archive_namespace: String,
     /// Whether every task gets its own worktree.
     pub worktrees: bool,
-    /// Whether shprd rebuilds and restarts itself after a landed task changes it.
-    pub self_update: bool,
     /// Whether the engine removes a landed or dropped task's worktree and branch itself.
     pub auto_clean: bool,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
@@ -2422,7 +2430,6 @@ impl Resolved {
                 .unwrap_or(&defaults.janitor.namespace)
                 .to_owned(),
             worktrees: self.on(TaskKey::Worktrees, true),
-            self_update: self.on(TaskKey::SelfUpdate, false),
             auto_clean: self.on(TaskKey::AutoClean, true),
             min_free_gb: self.count(TaskKey::MinFreeGb, DEFAULT_MIN_FREE_GB),
             base: self.text(TaskKey::Base).unwrap_or_default().to_owned(),

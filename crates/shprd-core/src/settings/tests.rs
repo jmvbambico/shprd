@@ -46,7 +46,6 @@ fn an_empty_file_resolves_to_the_built_in_values() {
     assert_eq!(shown(&resolved, "tasks.news_settle_secs"), "5");
     assert_eq!(shown(&resolved, "tasks.proof"), "true");
     assert_eq!(shown(&resolved, "tasks.worktrees"), "true");
-    assert_eq!(shown(&resolved, "tasks.self_update"), "false");
     assert_eq!(shown(&resolved, "tasks.base"), "\"\"");
     assert_eq!(shown(&resolved, "tasks.branch"), "\"{run}/{task}\"");
     assert_eq!(shown(&resolved, "review.cross_vendor"), "true");
@@ -1506,4 +1505,22 @@ fn updates_auto_is_written_into_the_updates_table() {
         text.contains("[updates]") && text.contains("auto = true"),
         "{text}"
     );
+}
+
+#[test]
+fn a_file_that_still_names_the_retired_self_update_key_loads_and_ignores_it() {
+    let document = "version = 1\n[tasks]\nself_update = true\nmax_running = 3\n";
+    let file = File::parse(document).expect("the retired key is ignored");
+    let resolved = resolve(
+        &file,
+        &Request {
+            repo: None,
+            repo_file: None,
+            task: None,
+        },
+    );
+    assert_eq!(shown(&resolved, "tasks.max_running"), "3");
+    assert!(Key::parse("tasks.self_update").is_err());
+    // The repository's committed file may carry it too.
+    assert!(parse_repo_committed("version = 1\n[tasks]\nself_update = true\n").is_ok());
 }
