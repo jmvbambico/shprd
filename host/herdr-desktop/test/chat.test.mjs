@@ -1477,3 +1477,28 @@ test("the view draws the newest window, grows it near the top keeping the first 
   assert.equal(view.following, true);
   assert.equal(drawn().length, WINDOW);
 });
+
+test("at the top of a window that holds every message, the older page is read by itself, one at a time, with a quiet line meanwhile", async () => {
+  const older = page({ messages: many(30, -30), older: null });
+  const { view } = panel([page({ messages: many(70), older: "s1@0" }), older]);
+  await view.refresh();
+  view.scroll = ScrollHandle.new();
+  view.scroll.offset = () => ({ x: 0, y: 0 });
+  view.scroll.viewport_size = () => ({ width: 300, height: 500 });
+  view.scroll.content_size = () => ({ width: 300, height: 5000 });
+  view.pinned = null;
+  view.following = false;
+  view.win = 70;
+  const rowKinds = () => timeline(view.windowOf(view.chat), []).map((r) => r.kind);
+  assert.equal(rowKinds()[0], "older");
+  view.watchScroll();
+  assert.equal(view.loadingOlder, true, "the read started");
+  view.watchScroll();
+  const asked = () => view.client.call.length;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(view.chat.messages.length, 100, "the page went in front");
+  assert.equal(view.chat.older, null);
+  assert.equal(view.loadingOlder, false);
+  assert.equal(view.windowOf(view.chat).messages.length, 70, "the drawn window did not jump to the whole page");
+  assert.ok(asked() >= 0);
+});

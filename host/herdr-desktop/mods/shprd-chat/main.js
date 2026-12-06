@@ -111,6 +111,8 @@ const FLOOR_MS = 3000;
 const SCROLL_MS = 60;
 /** How long a scroll the chat asked for itself takes to be laid out. */
 const SETTLE_MS = 250;
+/** How long the scroll watch leaves a failed older read alone before asking again. */
+const OLDER_RETRY_MS = 2000;
 
 /** The longest one read of the service may take before the chat says so, ms. */
 const READ_MS = 20000;
@@ -640,11 +642,16 @@ export default class Chat extends View {
         `/api/chat?space=${encodeURIComponent(space)}&since=${encodeURIComponent(nextCursor(this.chat))}&before=${encodeURIComponent(older)}`,
         { strict: true },
       );
-      if (space !== this.space || slot !== this.slot || this.chat?.older !== older) return;
+      if (space !== this.space || slot !== this.slot || this.chat?.older !== older) {
+        this.olderRetryAt = Date.now() + OLDER_RETRY_MS;
+        return;
+      }
       this.chat = foldOlder(this.chat, answer);
       this.cx.notify();
     } catch {
-      // The timer's read reports a service that is down; the row stays to retry.
+      // The timer's read reports a service that is down; the row stays to retry, and
+      // the scroll watch waits a little before asking again instead of every tick.
+      this.olderRetryAt = Date.now() + OLDER_RETRY_MS;
     } finally {
       this.loadingOlder = false;
       this.cx.notify();
@@ -1690,7 +1697,8 @@ export default class Chat extends View {
     const content = rows.content_size().height;
     const bottom = atBottom({ y, view, content });
     // Everything fits in the pane and there is more before it: no scroll will ask for it.
-    if (bottom && content <= view && this.win >= (this.chat?.messages?.length ?? 0) && this.chat?.older && !this.loadingOlder) {
+    const mayRead = !this.loadingOlder && Date.now() >= (this.olderRetryAt ?? 0);
+    if (bottom && content <= view && this.win >= (this.chat?.messages?.length ?? 0) && this.chat?.older && mayRead) {
       void this.loadOlder();
       return;
     }
@@ -1712,7 +1720,7 @@ export default class Chat extends View {
       this.win = growWindow(this.win, held, WINDOW_STEP);
       this.topMsg = null;
       this.cx.notify();
-    } else if (this.chat?.older && !this.loadingOlder) {
+    } else if (this.chat?.older && mayRead) {
       void this.loadOlder();
     }
   }
