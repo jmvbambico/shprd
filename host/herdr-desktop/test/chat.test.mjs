@@ -1491,14 +1491,19 @@ test("at the top of a window that holds every message, the older page is read by
   view.win = 70;
   const rowKinds = () => timeline(view.windowOf(view.chat), []).map((r) => r.kind);
   assert.equal(rowKinds()[0], "older");
+  const real = view.client.call.bind(view.client);
+  let asked = 0;
+  view.client.call = (...args) => {
+    asked += 1;
+    return real(...args);
+  };
   view.watchScroll();
   assert.equal(view.loadingOlder, true, "the read started");
   view.watchScroll();
-  const asked = () => view.client.call.length;
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(view.chat.messages.length, 100, "the page went in front");
   assert.equal(view.chat.older, null);
   assert.equal(view.loadingOlder, false);
   assert.equal(view.windowOf(view.chat).messages.length, 70, "the drawn window did not jump to the whole page");
-  assert.ok(asked() >= 0);
+  assert.equal(asked, 1, "one read for the older page, not one per tick");
 });
