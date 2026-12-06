@@ -1524,3 +1524,42 @@ fn a_file_that_still_names_the_retired_self_update_key_loads_and_ignores_it() {
     // The repository's committed file may carry it too.
     assert!(parse_repo_committed("version = 1\n[tasks]\nself_update = true\n").is_ok());
 }
+
+#[test]
+fn sounds_enabled_is_on_by_default_and_is_the_persons_alone() {
+    let resolved = resolve(&File::default(), &Request::default());
+    assert_eq!(shown(&resolved, "sounds.enabled"), "true");
+    assert!(resolved.sounds_enabled());
+
+    let off = resolve(&you("[sounds]\nenabled = false\n"), &Request::default());
+    assert!(!off.sounds_enabled());
+    assert_eq!(source_of(&off, "sounds.enabled"), Some(Source::You));
+
+    let key = Key::parse("sounds.enabled").expect("the key parses");
+    assert_eq!(key.kind(), Kind::Switch);
+    assert!(!key.is_repo_allowed(), "a repository may not silence the person");
+    assert!(parse_repo_committed("[sounds]\nenabled = false\n").is_err());
+    assert!(File::parse("[sounds]\nnonsense = true\n").is_err());
+}
+
+#[test]
+fn sounds_enabled_is_written_into_the_sounds_table() {
+    let home = home();
+    let loaded = Loaded::read(home.path(), None).expect("an empty home loads");
+    let key = Key::parse("sounds.enabled").expect("the key parses");
+    let written = loaded
+        .write(
+            home.path(),
+            &Scope::You,
+            &key,
+            Some(Value::Switch(false)),
+            None,
+        )
+        .expect("the switch is stored");
+    assert!(!written.resolved.sounds_enabled());
+    let text = std::fs::read_to_string(user_file(home.path())).expect("the file was written");
+    assert!(
+        text.contains("[sounds]") && text.contains("enabled = false"),
+        "{text}"
+    );
+}
