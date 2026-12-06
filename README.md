@@ -32,22 +32,21 @@ shprd install herdr-desktop   # put shprd's layout into the Herdr desktop app
 
 Full steps: [Install](#install).
 
-> **Status:** pre-alpha. The service, the Herdr desktop layout and the web app
-> are built and used daily to build shprd itself; v0.1.0 is the next milestone.
-> See [Status](#status).
+> **Status:** early release. The service, the Herdr desktop layout and the web
+> app are built and in use; expect rough edges. See [Status](#status).
 
 ---
 
 ## Install
 
 shprd is one program, `shprd`, plus a small set of files for the app you run it
-in. v0.1.0 ships for the **Herdr desktop app** only; the other hosts are listed
+in. The current release supports the **Herdr desktop app**; the other hosts are listed
 below with where they stand.
 
 | Host | Status | Jump to |
 |---|---|---|
-| Herdr desktop | **supported** (v0.1.0) | [Herdr desktop](#herdr-desktop) |
-| herdr TUI | built, not released yet | [herdr TUI](#herdr-tui-coming-after-v010) |
+| Herdr desktop | **supported** | [Herdr desktop](#herdr-desktop) |
+| herdr TUI | built, not released yet | [herdr TUI](#herdr-tui-coming-later) |
 | Rex | planned | [Rex](#rex-planned) |
 | tuios | planned | [tuios](#tuios-planned) |
 
@@ -162,7 +161,7 @@ shprd web down
 
 `shprd web sessions` lists signed-in browsers and `--revoke` ends one.
 
-### herdr TUI *(coming after v0.1.0)*
+### herdr TUI *(coming later)*
 
 Built and used, not released yet. When it ships:
 
@@ -216,7 +215,7 @@ access through the shprd web app, tuios-web or SSH.
 - **Strays come back.** When an agent runs out of quota, stalls or exits,
   shprd notices, keeps its work and hands the task to the next agent in line.
 - **Lands cleanly.** Each task lands through its own pull request once its
-  checks pass, and the milestone goes to `main` as one PR you merge.
+  checks pass, and the run goes to `main` as one pull request you merge.
 - **Tidies up.** shprd only touches the branches, worktrees and tabs it made,
   and archives before it deletes.
 
@@ -226,7 +225,7 @@ access through the shprd web app, tuios-web or SSH.
 |---|---|
 | **Herdr desktop app** | shprd's own layout: spaces per repository, the coordinator chat, a Tasks and Graph panel, task tabs with chat, terminal, changes and pull request, Accept cards, Settings (agents, tasks, prompts, remote, look). |
 | **Web app** | The same board, chat and Accept flow in any browser or on your phone, through a tunnel you start, behind a login password. |
-| **Terminal** *(after v0.1.0)* | herdr TUI, Rex or tuios: one workspace per repository, one tab per agent, chords for the common moves, `shprd status` and `shprd brief` for everything else. |
+| **Terminal** *(coming later)* | herdr TUI, Rex or tuios: one workspace per repository, one tab per agent, chords for the common moves, `shprd status` and `shprd brief` for everything else. |
 
 All three read the same service and the same event log, so what you see in one
 is what you see in the others.
@@ -274,8 +273,8 @@ access, with fallbacks when one runs dry.
 
 | Host | Version | Remote | Ships in |
 |---|---|---|---|
-| [Herdr desktop](https://herdr.dev) (plugin) | ≥ 0.1.20 (herdr-core ≥ 0.9.5) | shprd web app | **v0.1.0** |
-| [herdr](https://herdr.dev) TUI | ≥ 0.9.5 | shprd web app, herdr-mobile-relay | built; released after v0.1.0 |
+| [Herdr desktop](https://herdr.dev) (plugin) | ≥ 0.1.20 (herdr-core ≥ 0.9.5) | shprd web app | **supported** |
+| [herdr](https://herdr.dev) TUI | ≥ 0.9.5 | shprd web app, herdr-mobile-relay | built; released later |
 | Rex | when its plugin/block API is public | shprd web app, Rex server over ssh / Tailscale | planned |
 | [tuios](https://github.com/Gaurav-Gosain/tuios) | ≥ 0.10 | shprd web app, tuios-web / SSH | planned, last |
 
@@ -284,7 +283,6 @@ access, with fallbacks when one runs dry.
 | Command | Does |
 |---|---|
 | `shprd roster` | the agent CLIs installed here, their version and sign-in state |
-| `shprd run start` / `shprd run finish` | start or finish a run by hand (the desktop does this for you) |
 | `shprd` / `shprd status` | where every task stands, and what needs you |
 | `shprd brief` | a short summary any agent can resume from |
 | `shprd serve` | the service the desktop and web app talk to (the desktop starts it) |
@@ -293,6 +291,7 @@ access, with fallbacks when one runs dry.
 | `shprd web password set` / `shprd web up` / `shprd web down` | set the login password; open or close a tunnel for the web app |
 | `shprd settings` / `shprd prompts` | roles, workflow keys and the prompts roles start with |
 | `shprd land` / `shprd approve` | land ready work; approve where your forge needs it |
+| `shprd drop` / `shprd janitor` | drop a task you decided against; clean up what shprd made |
 | `shprd doctor` | check CLIs, sign-ins, host, git and gh |
 
 Full list: [docs/commands.md](docs/commands.md).
@@ -301,25 +300,20 @@ Full list: [docs/commands.md](docs/commands.md).
 
 | Area | State |
 |---|---|
-| Engine, event log, verbs, review gate, landing | built |
-| Service and API (`shprd serve`) | built |
-| Herdr desktop layout and mods | built |
-| Web app and remote login | built |
-| herdr TUI host | built (M12); released after the desktop plugin |
-| Rex, tuios hosts | planned |
-| v0.1.0 (Herdr desktop plugin) | next milestone |
+| Engine, review gate, landing | available |
+| Herdr desktop layout and mods | available |
+| Web app and remote login | available |
+| herdr TUI | built; released later, with Linux binaries |
+| Rex, tuios | planned |
 
 ## Roadmap
 
-| Milestone | What ships |
-|---|---|
-| **M14 · v0.1.0, Herdr desktop plugin** | `shprd` release binaries with the web app embedded (macOS arm64 + x86_64), a Homebrew tap, `shprd install herdr-desktop` into the Herdr desktop app, install docs, a clean-machine run, `THIRD_PARTY_NOTICES.md` audit. From here every merge to `main` is a tagged release. |
-| **v0.2 · herdr TUI** | the herdr TUI host (built in M12) released and documented, with Linux binaries. |
-| **Cross-machine** | two report-only spikes first: a second Mac through Herdr desktop's Add machine, and "two boards" (one coordinator filing work on another Mac's board). Built only if they hold up. |
-| **Rex** | a Rex host once Rex's plugin/block API is public: first a Lua action opening `shprd-tui` in a block, then native blocks. |
-| **tuios** | the tuios host, last. |
+- **herdr TUI:** the terminal host released and documented, with Linux binaries.
+- **Cross-machine:** a second Mac through Herdr desktop's Add machine, and one coordinator filing work on another Mac's board. Built only if they hold up.
+- **Rex:** a host once Rex's plugin/block API is public.
+- **tuios:** a host, last.
 
-Dates are not promised; each milestone ships when its gate passes.
+Dates are not promised.
 
 ## Credits
 
@@ -355,24 +349,15 @@ How shprd stays clear of the licenses above:
   borrowed from MIT, or from Apache-2.0 OR MIT projects under their MIT option,
   so everything shprd ships stays MIT.
 
-## Working on this repo
-
-The repo is indexed with [CodeGraph](https://github.com/colbymchenry/codegraph), so
-`codegraph explore "<symbol or question>"` answers "where does X happen" in one
-call instead of a grep loop. The index lives in `.codegraph/` and is local to
-each machine; only its `.gitignore` is committed. Rebuild with `codegraph index`
-after a large change.
-
-Documentation lives in [`docs/`](docs/README.md) as a wiki. When a decision
-changes, update the page and add a dated entry to
-[docs/decisions.md](docs/decisions.md).
-
 ## Docs
 
-- [docs/README.md](docs/README.md): wiki home and index
-- [Architecture](docs/architecture.md): engine, event log, host adapters, views
-- [Run lifecycle](docs/workflow.md): from `shprd up` to a landed PR
-- [Decisions](docs/decisions.md): what was decided and why
-- [Open questions](docs/open-questions.md): what still needs verifying
+- [Commands](docs/commands.md): the commands you run
 - [Remote access](docs/remote.md): the web app, tunnels and the login password
-- [Commands](docs/commands.md): human verbs and agent verbs
+- [Architecture](docs/architecture.md): engine, event log, host adapters, views
+- [Run lifecycle](docs/workflow.md): from the first task to a landed pull request
+- [The service](docs/service.md): the local service and its HTTP API
+
+## Contributing
+
+Developing shprd itself is covered in [AGENTS.md](AGENTS.md) (the gates and the
+rules for every contributor) and the design wiki in [`docs/`](docs/README.md).

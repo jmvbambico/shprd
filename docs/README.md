@@ -23,7 +23,8 @@ Where something is built, the page says so; until then, read it as the spec.
 | [Self-governance](governance.md) | ownership, namespaces, archive-before-delete, approval tiers |
 | [Multiplexers](multiplexers.md) | herdr and tuios: layout, launch, keys |
 | [Remote access](remote.md) | the relay, the invite QR, tuios-web |
-| [Commands](commands.md) | human verbs and agent verbs |
+| [Commands](commands.md) | the commands you run |
+| [The service](service.md) | the local service and its HTTP API |
 | [Licensing](licensing.md) | shprd's license, credits, rules for borrowed code |
 | [Open questions](open-questions.md) | things still unverified |
 | [Glossary](glossary.md) | words with a specific meaning here |
