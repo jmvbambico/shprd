@@ -71,6 +71,9 @@ export function reset() {
   RUNS.length = 0;
   KNOWN = [];
   AGENTS = [];
+  SETTINGS = {};
+  PLAYED.length = 0;
+  WINDOW_ACTIVE = true;
   OVERLAYS.length = 0;
   CLOSED.length = 0;
   SHARED.clear();
@@ -300,8 +303,19 @@ export function keys() {
 }
 
 /** Herdr's own settings, as `settings()` answers: a test has none. */
+export let SETTINGS = {};
+export function setSettings(next) {
+  SETTINGS = next;
+}
 export function settings() {
-  return {};
+  return SETTINGS;
+}
+
+/** The sounds `playSound` was asked for, in order. */
+export const PLAYED = [];
+export function playSound(sound) {
+  PLAYED.push(sound);
+  return null;
 }
 
 /** `window()`: the window's facts; the platform is not macOS here. */
@@ -309,8 +323,12 @@ export let WINDOW_VISIBLE = true;
 export function setWindowVisible(next) {
   WINDOW_VISIBLE = next;
 }
+export let WINDOW_ACTIVE = true;
+export function setWindowActive(next) {
+  WINDOW_ACTIVE = next;
+}
 export function window() {
-  return { platform: "linux", fullscreen: false, visible: WINDOW_VISIBLE };
+  return { platform: "linux", fullscreen: false, visible: WINDOW_VISIBLE, active: WINDOW_ACTIVE };
 }
 
 /** What `agents()` answers (Herdr's live agent state); a test sets it. */
