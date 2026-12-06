@@ -157,8 +157,9 @@ describe("the wide window", () => {
     mount(api);
     await screen.findByRole("tab", { name: "Assistant" });
     expect(globalThis.location.search).toBe("?repo=a1");
+    // The tab can paint before the first board read leaves: wait for the request.
+    await vi.waitFor(() => expect(calls.some((call) => call.url.startsWith("/api/state"))).toBe(true), { timeout: 10_000 });
     const states = calls.filter((call) => call.url.startsWith("/api/state"));
-    expect(states.length).toBeGreaterThan(0);
     expect(states.every((call) => call.url.includes("repo=a1"))).toBe(true);
   });
 
