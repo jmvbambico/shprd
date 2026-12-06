@@ -158,7 +158,7 @@ const REPO_LIMIT: &str = "a repository's committed settings file may only set `t
 
 /// The hint an unknown key's error carries.
 const KEY_HINT: &str = "keys are `roles.order`, `roles.<id>.<field>`, `tasks.<key>`, `graph.dagr`, \
-     `review.cross_vendor`, `host`, `updates.auto` and `web.<key>`";
+     `review.cross_vendor`, `host`, `updates.auto`, `sounds.enabled` and `web.<key>`";
 
 /// Where one layer of settings sits in the resolution chain, nearest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -718,6 +718,8 @@ pub enum Key {
     Web(WebKey),
     /// `updates.auto`: whether shprd upgrades itself when a newer release exists.
     UpdatesAuto,
+    /// `sounds.enabled`: whether the desktop plays its done and needs-you sounds.
+    SoundsEnabled,
 }
 
 impl Key {
@@ -758,6 +760,7 @@ impl Key {
             ["host"] => Ok(Self::Host),
             ["web", name] => WebKey::parse(name).map(Self::Web).ok_or_else(unknown),
             ["updates", "auto"] => Ok(Self::UpdatesAuto),
+            ["sounds", "enabled"] => Ok(Self::SoundsEnabled),
             ["land", "merge"] => Ok(Self::Task(TaskKey::Merge)),
             ["land", "gh_user"] => Ok(Self::Task(TaskKey::GhUser)),
             ["tick", "max_running"] => Ok(Self::Task(TaskKey::MaxRunning)),
@@ -781,6 +784,7 @@ impl Key {
             Self::Host => "host".to_owned(),
             Self::Web(key) => format!("web.{}", key.name()),
             Self::UpdatesAuto => "updates.auto".to_owned(),
+            Self::SoundsEnabled => "sounds.enabled".to_owned(),
         }
     }
 
@@ -816,6 +820,7 @@ impl Key {
             Self::Web(WebKey::Stable) => Kind::Switch,
             Self::Web(_) => Kind::Text,
             Self::UpdatesAuto => Kind::Switch,
+            Self::SoundsEnabled => Kind::Switch,
         }
     }
 
@@ -1478,6 +1483,18 @@ fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Lay
                     }
                 }
             }
+            "sounds" => {
+                let section = item.as_table().ok_or_else(|| SettingsError::BadValue {
+                    key: named(origin, "sounds"),
+                    reason: "must be a table".to_owned(),
+                })?;
+                for (field, value) in section {
+                    match field.as_str() {
+                        "enabled" => store(&mut layer, Key::SoundsEnabled, value, origin, limit)?,
+                        other => return Err(unknown_key(origin, "sounds", other)),
+                    }
+                }
+            }
             "web" => {
                 let section = item.as_table().ok_or_else(|| SettingsError::BadValue {
                     key: named(origin, "web"),
@@ -1680,6 +1697,7 @@ pub fn builtin() -> Layer {
     layer.set(Key::CrossVendor, Value::Switch(true));
     layer.set(Key::Host, Value::Text(HostChoice::Auto.name().to_owned()));
     layer.set(Key::UpdatesAuto, Value::Switch(false));
+    layer.set(Key::SoundsEnabled, Value::Switch(true));
     layer.set(
         Key::Web(WebKey::Tunnel),
         Value::Text(WEB_TUNNEL_WORDS[0].to_owned()),
@@ -2554,6 +2572,14 @@ impl Resolved {
             .unwrap_or(false)
     }
 
+    /// Whether the desktop plays its done and needs-you sounds
+    /// (`sounds.enabled`); on unless the person turned it off.
+    pub fn sounds_enabled(&self) -> bool {
+        self.get(&Key::SoundsEnabled)
+            .and_then(|sourced| sourced.value.switch())
+            .unwrap_or(true)
+    }
+
     /// Whether a reviewer must be another vendor than the worker.
     pub fn cross_vendor(&self) -> bool {
         self.get(&Key::CrossVendor)
@@ -2607,6 +2633,7 @@ impl Resolved {
         self.push_row(&mut rows, Key::CrossVendor);
         self.push_row(&mut rows, Key::Host);
         self.push_row(&mut rows, Key::UpdatesAuto);
+        self.push_row(&mut rows, Key::SoundsEnabled);
         for key in WEB_KEYS {
             self.push_row(&mut rows, Key::Web(key));
         }

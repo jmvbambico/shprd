@@ -780,6 +780,21 @@ export const PAGES = [
   { id: "look", title: "Look", icon: "monitor" },
 ];
 
+/** The Sounds row's words (SHP-286). */
+export const SOUNDS_ABOUT = "Plays Herdr's sounds when a task needs you or is ready to Accept, and when one finishes.";
+/** The note under the Sounds row when Herdr's own sounds are off. */
+export const SOUNDS_HERDR_OFF = "Herdr's own sounds are off (Settings › Alerts), so shprd stays quiet too.";
+
+/**
+ * The Sounds row: `sounds.enabled` as the service resolved it (on when it says
+ * nothing), and whether Herdr's own switch (`settings().sounds.enabled`) leaves
+ * sounds on. Returns `{ on, herdrOn }`.
+ */
+export function soundsRow(document, herdrSettings) {
+  const row = (document?.values ?? []).find((entry) => entry?.key === "sounds.enabled");
+  return { on: row?.value !== false, herdrOn: herdrSettings?.sounds?.enabled !== false };
+}
+
 /** The line under the Look options: where else the same four are. */
 export const LOOK_NOTE = "The same options are in Herdr's Settings › Look.";
 
