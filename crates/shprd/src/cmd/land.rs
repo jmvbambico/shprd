@@ -48,12 +48,11 @@ pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 ///
 /// The composition itself lives in `shprd_views::pr::task_pr_body_marked`, so
 /// the service's tick pushes the same bytes this verb does.
+#[cfg(test)]
 const REVIEW_PASSED: &str = shprd_views::pr::REVIEW_PASSED;
 
 /// The line a body ends with when no independent review could be had.
 const REVIEW_DEGRADED: &str = shprd_views::pr::REVIEW_DEGRADED;
-
-/// The attribution line every generated pull request ends with.
 
 /// How much of a sha a human line shows.
 const SHORT_SHA: usize = 7;
