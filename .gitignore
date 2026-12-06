@@ -12,3 +12,11 @@
 
 # Proof screenshots never land in the repository.
 /SHOTS/
+
+# Scratch files are never committed.
+*.log
+*.rc
+*.orig
+/tmp/
+/scratch/
+/.proof*/

@@ -39,6 +39,19 @@ design. Read [docs/plan.md](docs/plan.md) for what's being built now.
   `#[ignore]` and are run by hand at milestone gates. CI never makes model
   calls.
 
+## What ships and what stays in the repo
+
+1. Nothing about developing shprd ships to users: no setting, Settings row,
+   default, prompt line, command or message about the shprd repo or its
+   development. Such things live in this file, `.shprd/config.toml` (start
+   notes, hooks), `scripts/dev/` or `docs/`.
+2. Proof files (screenshots, captures, scenario scripts written only for one
+   task) are never committed. They stay in `.shprd/proof/` and go to the
+   reviewer with `--proof`.
+3. Worktrees live outside the repo, and the engine cleans a landed task's
+   worktree and branches. Never commit or push scratch files.
+4. The `repo_hygiene` and shipped-text tests guard these rules.
+
 ## Branches and merging
 
 | Branch | Purpose | Who writes it |
