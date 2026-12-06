@@ -138,13 +138,6 @@ pub enum Command {
     },
     /// Check this machine's setup and print what to fix.
     Doctor(DoctorArgs),
-    /// Run a command away from the live Herdr and the live shprd home.
-    ///
-    /// `shprd exec --private -- <cmd>` removes every `HERDR_*`, `HC_*` and
-    /// `TUIOS_*` variable plus `SHPRD_HOME`, `SHPRD_DATA_DIR` and
-    /// `XDG_*_HOME`, points `HOME` at a fresh folder under `/private/tmp`, and
-    /// refuses to run when the environment that is left still names a live path.
-    Exec(ExecArgs),
     /// Watch every working agent and hand work over when one goes dry.
     Watch(WatchArgs),
     /// Run the integration branch's gate commands once, in its worktree.
@@ -157,7 +150,7 @@ pub enum Command {
     /// no task, push the run's integration branch and open its pull request,
     /// merging it with `--merge` when `[land]` allows.
     Land(LandArgs),
-    /// Approve a pull request in shprd, for a maintainer whose forge will not
+    /// Approve a pull request in shprd, for an owner whose forge will not
     /// let them approve their own: the run's, or with a task, that task's. It
     /// asks on the terminal, which an agent's shell tool never has.
     Approve(ApproveArgs),
@@ -474,7 +467,7 @@ pub struct InstallArgs {
     /// Without it, an install started by an agent (an `HC_*` or `HERDR_*` child
     /// variable, or `SHPRD_ACTOR=agent:*`) refuses to write there. A private
     /// `--app-home` or `$HERDR_APP_HOME` is never refused.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub allow_agent: bool,
 }
 
@@ -730,17 +723,6 @@ pub struct PromptIdArgs {
     pub id: String,
 }
 
-/// Arguments for `exec`.
-#[derive(Debug, Args)]
-pub struct ExecArgs {
-    /// Run the command in a private environment (required).
-    #[arg(long)]
-    pub private: bool,
-    /// The command and its arguments, after `--`.
-    #[arg(last = true, required = true, num_args = 1..)]
-    pub command: Vec<String>,
-}
-
 /// Arguments for `doctor`.
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
@@ -777,7 +759,7 @@ pub enum RunCommand {
 /// Arguments for `run start`.
 #[derive(Debug, Args)]
 pub struct RunStartArgs {
-    /// Run identifier, e.g. `m1`.
+    /// Run identifier, e.g. `r1`.
     #[arg(long, value_name = "ID")]
     pub run_id: String,
     /// Branch the run was cut from.
@@ -1066,7 +1048,7 @@ pub struct TaskStatusArgs {
 /// Arguments for `agent task add`.
 #[derive(Debug, Args)]
 pub struct TaskAddArgs {
-    /// Task id, e.g. `M1.6`. Leave it out and shprd assigns the next free
+    /// Task id, e.g. `ABC-6`. Leave it out and shprd assigns the next free
     /// `<PREFIX>-<n>` (a 3-letter prefix from the repository's name, e.g.
     /// `SHP-12`; `tasks.id_prefix` overrides it) and prints it.
     #[arg(long, value_name = "ID")]

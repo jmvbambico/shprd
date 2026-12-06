@@ -683,7 +683,7 @@ fn decision(kind: AskKind, question: Option<&str>, input: &Value, answer: &str) 
 
 /// The message a worker gets when its `rm` of a variable path is refused.
 const DANGEROUS_RM_MESSAGE: &str = "Denied: this rm deletes a path built from a variable that may be empty. \
-Rewrite it with a literal path (rm -f /private/tmp/claude-501/<task>/x.rc) or guard the variable \
+Rewrite it with a literal path (rm -f /tmp/<name>/x.rc) or guard the variable \
 (rm -f \"${D:?}\"/*.rc), then run it again.";
 
 /// The message when Claude Code cannot follow a `cd` before an `rm`.

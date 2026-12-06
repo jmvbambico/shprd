@@ -10,7 +10,6 @@ pub mod deliver;
 pub mod doctor;
 pub mod drive_guard;
 pub mod drop;
-pub mod exec;
 pub mod folder_trust;
 pub mod fullgate;
 pub mod handoff;
@@ -102,10 +101,6 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     if let Some(Command::Doctor(args)) = &cli.command {
         return doctor::run(args, cli.global.json, cli.global.home.as_deref());
     }
-    // `exec` builds its own environment and needs no repository or run.
-    if let Some(Command::Exec(args)) = &cli.command {
-        return exec::run(args);
-    }
     // `serve` is the one verb that may start in a folder that is not a repository
     // yet: the window shows a space the person just added, and the repository is
     // made when they first chat (`adopt`), not when the folder is shown.
@@ -188,7 +183,6 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         Some(Command::Prompts { cmd }) => prompts::run(&cmd, ctx.json, None),
         Some(Command::Doctor(args)) => doctor::run(&args, ctx.json, None),
         // Unreachable in practice: `exec` returns above.
-        Some(Command::Exec(args)) => exec::run(&args),
         Some(Command::Watch(args)) => watch::run_verb(&ctx, &args, cli.global.home.as_deref()),
         Some(Command::Gate(args)) => fullgate::gate_verb(&ctx, &args, cli.global.home.as_deref()),
         Some(Command::Sync) => sync::sync_verb(&ctx, cli.global.home.as_deref()),

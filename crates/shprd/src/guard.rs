@@ -21,7 +21,8 @@
 //!
 //! `shprd serve` refuses to create the repository's space — and refuses to start
 //! the graph block's terminal, which is the other thing it would put in the
-//! person's host — when **both** hold:
+//! person's host — when the caller is an agent (`SHPRD_ACTOR=agent:*`, or an
+//! `HC_*` / `HERDR_*` child variable) and **both** of these hold:
 //!
 //! 1. the repository root is inside the system temporary directory
 //!    (`std::env::temp_dir()`), and
@@ -82,6 +83,9 @@ pub struct Edge {
     pub socket: Option<PathBuf>,
     /// Whether `SHPRD_ALLOW_DEFAULT_SOCKET` says the person means it.
     pub allowed: bool,
+    /// Whether the caller is an agent: `SHPRD_ACTOR=agent:*` or an `HC_*` /
+    /// `HERDR_*` child variable. A person at their own terminal is never held back.
+    pub agent: bool,
 }
 
 impl Edge {
@@ -95,8 +99,20 @@ impl Edge {
             temp: std::env::temp_dir(),
             socket,
             allowed: std::env::var_os(ALLOW_ENV).is_some_and(|value| value == "1"),
+            agent: caller_is_agent(std::env::vars_os()),
         }
     }
+}
+
+/// Whether the environment says an agent is the caller.
+fn caller_is_agent(
+    mut vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> bool {
+    vars.any(|(key, value)| {
+        let key = key.to_string_lossy();
+        (key == "SHPRD_ACTOR" && value.to_string_lossy().starts_with("agent:"))
+            || ((key.starts_with("HC_") || key.starts_with("HERDR_")) && !value.is_empty())
+    })
 }
 
 /// Why the service must not touch the host, or `None` when it may.
@@ -105,7 +121,7 @@ impl Edge {
 /// names both paths and both ways out, so a person reading one line knows what
 /// happened and what to do.
 pub fn leakage(edge: &Edge) -> Option<String> {
-    if edge.allowed {
+    if edge.allowed || !edge.agent {
         return None;
     }
     if !contains(&edge.temp, &edge.repo) {
@@ -126,10 +142,10 @@ pub fn leakage(edge: &Edge) -> Option<String> {
     };
     Some(format!(
         "refused to create this repository's space: {} is inside the temporary directory {}, \
-         and {socket}. A live check run from a temporary checkout would create a workspace in \
+         and {socket}. An agent running from a temporary checkout would create a workspace in \
          the person's own herdr, so nothing was created and no terminal was started. Point \
-         {SOCKET_ENV} at a socket inside {} (host/herdr-desktop/bin/isolate does that for a \
-         whole command), or set {ALLOW_ENV}=1 if you really mean the person's own session",
+         {SOCKET_ENV} at a socket inside {}, or set {ALLOW_ENV}=1 if you really mean the \
+         person's own session",
         edge.repo.display(),
         edge.temp.display(),
         edge.temp.display(),
@@ -184,6 +200,7 @@ mod tests {
             temp: PathBuf::from("/tmp"),
             socket: None,
             allowed: false,
+            agent: true,
         }
     }
 
@@ -241,6 +258,26 @@ mod tests {
     }
 
     #[test]
+    fn a_person_at_their_own_terminal_is_never_held_back() {
+        let edge = Edge {
+            agent: false,
+            ..leak()
+        };
+        assert_eq!(leakage(&edge), None);
+    }
+
+    #[test]
+    fn an_agent_is_told_by_its_actor_or_a_host_variable() {
+        use std::ffi::OsString;
+        let one = |k: &str, v: &str| vec![(OsString::from(k), OsString::from(v))].into_iter();
+        assert!(super::caller_is_agent(one("SHPRD_ACTOR", "agent:claude")));
+        assert!(super::caller_is_agent(one("HERDR_PANE_ID", "p1")));
+        assert!(super::caller_is_agent(one("HC_SESSION", "s")));
+        assert!(!super::caller_is_agent(one("SHPRD_ACTOR", "human")));
+        assert!(!super::caller_is_agent(one("PATH", "/usr/bin")));
+    }
+
+    #[test]
     fn the_variable_that_means_it_turns_the_guard_off() {
         let edge = Edge {
             allowed: true,
@@ -285,6 +322,7 @@ mod tests {
             temp: temp.path().to_path_buf(),
             socket: None,
             allowed: false,
+            agent: true,
         };
         assert!(
             leakage(&edge).is_some(),
