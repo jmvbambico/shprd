@@ -76,6 +76,10 @@ and the script, for whoever develops shprd:
 4. runs `shprd install herdr-desktop --allow-agent`, then `shprd service restart`;
 5. when the health check fails, puts `shprd.prev` back and restarts again.
 
-Only one run builds at a time. `SHPRD_INSTALL_PATH` and `SHPRD_UPDATE_WORK`
+Only one run builds at a time; a lock that is not a folder, or has no live pid,
+is stale and is cleared at once instead of waited on.
+Every rustc and cargo call, build scripts and proc-macros included, runs with
+`RUSTUP_TOOLCHAIN` set to the channel in the worktree's `rust-toolchain.toml`.
+`SHPRD_UPDATE_LOCK_WAIT` shortens the wait for a live lock. `SHPRD_INSTALL_PATH` and `SHPRD_UPDATE_WORK`
 override the install path and the work folder. A settings file that still sets
 the retired `tasks.self_update` is read without error and the key is ignored.
