@@ -154,3 +154,47 @@ describe("attached files", () => {
     expect(rows.filter((row) => row.kind === "message")).toHaveLength(1);
   });
 });
+
+import { WINDOW, WINDOW_MAX, growDown, growUp, newestWindow, settle, windowRange } from "./chatModel";
+describe("the drawn window", () => {
+  it("starts on the newest rows", () => {
+    expect(windowRange(newestWindow(), 5000)).toEqual({ start: 4940, end: 5000 });
+    expect(windowRange(newestWindow(), 10)).toEqual({ start: 0, end: 10 });
+  });
+
+  it("grows upward by a step and keeps the bottom until the cap", () => {
+    let win = newestWindow();
+    win = growUp(win, 5000);
+    expect(windowRange(win, 5000)).toEqual({ start: 4880, end: 5000 });
+    win = growUp(growUp(win, 5000), 5000);
+    expect(win.size).toBe(WINDOW_MAX);
+    expect(windowRange(win, 5000)).toEqual({ start: 4760, end: 4940 });
+  });
+
+  it("stops growing at the first row", () => {
+    const win = growUp({ size: 60, below: 0 }, 40);
+    expect(win).toEqual({ size: 60, below: 0 });
+  });
+
+  it("shrinks back to the newest rows when scrolled down", () => {
+    let win = { size: WINDOW_MAX, below: 120 };
+    win = growDown(win);
+    expect(win).toEqual({ size: WINDOW_MAX, below: 60 });
+    win = growDown(win);
+    expect(win).toEqual(newestWindow());
+    expect(growDown({ size: 120, below: 0 })).toEqual(newestWindow());
+    expect(WINDOW).toBe(60);
+  });
+
+  it("drops earlier pages held in front and points older back at them", () => {
+    const base = { ...empty("coordinator"), session: "s", cursor: "c9", older: "o1", messages: [normalize(say("now") as never)] };
+    const answer = (text: string, older: string | null) => ({ space: "coordinator", session: "s", messages: [say(text)], cursor: "c9", more: false, older, note: null, question: null, program: null }) as never;
+    const loaded = prependEarlier(prependEarlier(base, answer("p1", "o2")), answer("p2", null));
+    expect(loaded.messages.map((m) => m.text)).toEqual(["p2", "p1", "now"]);
+    const trimmed = settle(loaded);
+    expect(trimmed.messages.map((m) => m.text)).toEqual(["now"]);
+    expect(trimmed.older).toBe("o1");
+    expect(trimmed.extended).toBe(false);
+    expect(settle(trimmed)).toBe(trimmed);
+  });
+});

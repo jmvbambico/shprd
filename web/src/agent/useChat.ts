@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
-import { empty, fold, outgoing, prepend, type Chat } from "./chatModel";
+import { empty, fold, outgoing, prepend, settle, type Chat } from "./chatModel";
 
 /** How often the chat reads when the change feed cannot hear the service, ms. */
 export const FLOOR_MS = 3000;
@@ -47,6 +47,8 @@ export interface ChatState {
   loadOlder: () => Promise<void>;
   /** Whether an earlier page is being read. */
   loadingOlder: boolean;
+  /** Back at the newest messages: drops the earlier pages held in front. */
+  trimOlder: () => void;
 }
 
 function wording(err: unknown): string {
@@ -68,6 +70,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
   // The one line a stale password refused: sent once after the login that asked for it.
   const heldLine = useRef<ReturnType<typeof outgoing>>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const reading = useRef(false);
   const held = useRef<Chat>(chat);
   const current = useRef(space);
   // The generation of the space whose read is in flight, or -1. A switch of
@@ -219,9 +222,10 @@ export function useChat(client: ApiClient, space: string): ChatState {
   const loadOlder = useCallback(async () => {
     const asked = current.current;
     const before = held.current.older;
-    if (before === null || before === "") {
+    if (before === null || before === "" || reading.current) {
       return;
     }
+    reading.current = true;
     setLoadingOlder(true);
     try {
       const answer = await client.chat(asked, held.current.cursor, before);
@@ -235,9 +239,18 @@ export function useChat(client: ApiClient, space: string): ChatState {
         setFailure(wording(err));
       }
     } finally {
+      reading.current = false;
       setLoadingOlder(false);
     }
   }, [client]);
 
-  return { loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry: () => void refresh(), loadOlder, loadingOlder };
+  const trimOlder = useCallback(() => {
+    const next = settle(held.current);
+    if (next !== held.current) {
+      held.current = next;
+      setChat(next);
+    }
+  }, []);
+
+  return { trimOlder, loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry: () => void refresh(), loadOlder, loadingOlder };
 }
