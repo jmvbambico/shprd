@@ -48,13 +48,11 @@ pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 ///
 /// The composition itself lives in `shprd_views::pr::task_pr_body_marked`, so
 /// the service's tick pushes the same bytes this verb does.
+#[cfg(test)]
 const REVIEW_PASSED: &str = shprd_views::pr::REVIEW_PASSED;
 
 /// The line a body ends with when no independent review could be had.
-const REVIEW_DEGRADED: &str = "degraded-review";
-
-/// The attribution line every generated pull request ends with.
-const ATTRIBUTION: &str = shprd_views::pr::ATTRIBUTION;
+const REVIEW_DEGRADED: &str = shprd_views::pr::REVIEW_DEGRADED;
 
 /// How much of a sha a human line shows.
 const SHORT_SHA: usize = 7;
@@ -829,7 +827,11 @@ fn render_body(state: &RunState, events: &[Event], protected: &[String]) -> Stri
     body.push_str(&review_marker(state));
     body.push('\n');
     body.push('\n');
-    body.push_str(ATTRIBUTION);
+    let tasks = integrated_tasks(state);
+    body.push_str(&shprd_views::pr::attribution(
+        &shprd_views::pr::workers_of(tasks.iter().copied()),
+        &shprd_views::pr::reviewers_of(tasks.iter().copied()),
+    ));
     body.push('\n');
     body
 }
@@ -837,16 +839,18 @@ fn render_body(state: &RunState, events: &[Event], protected: &[String]) -> Stri
 /// The review marker for the body, followed by one line per task that made it
 /// degraded.
 ///
-/// `cross-vendor-review: passed` is a claim about recorded facts: every
+/// The passed review line is a claim about recorded facts: every
 /// integrated task's latest attempt needs a review that was not degraded and a
 /// passed `review` gate that carries its reviewer provenance. Anything else —
 /// no review requested, only degraded reviews, no passed review gate, a verdict
-/// nothing proves, a review a human overrode — is `degraded-review`, and the
+/// nothing proves, a review a human overrode — is the degraded line, and the
 /// reasons say which tasks caused it and why.
 fn review_marker(state: &RunState) -> String {
     let gaps = review_gaps(state);
     if gaps.is_empty() {
-        return REVIEW_PASSED.to_string();
+        return shprd_views::pr::review_passed_line(&shprd_views::pr::reviewers_of(
+            integrated_tasks(state),
+        ));
     }
     let mut marker = String::from(REVIEW_DEGRADED);
     for gap in gaps {
@@ -1237,7 +1241,7 @@ mod tests {
         log.push(reviewed(5, "T1", "c1", false));
         log.push(review_passed(6, "T1", 5));
         log.push(integrated(7, "T1"));
-        assert_eq!(review_marker(&folded(&log)), REVIEW_PASSED);
+        assert!(review_marker(&folded(&log)).starts_with(REVIEW_PASSED));
     }
 
     #[test]
@@ -1250,7 +1254,7 @@ mod tests {
         log.push(reviewed(6, "T1", "c1", false));
         log.push(review_passed(7, "T1", 6));
         log.push(integrated(8, "T1"));
-        assert_eq!(review_marker(&folded(&log)), REVIEW_PASSED);
+        assert!(review_marker(&folded(&log)).starts_with(REVIEW_PASSED));
     }
 
     #[test]
@@ -1281,7 +1285,7 @@ mod tests {
     /// The marker under the new rules: a task can no longer be Passed by a
     /// worker gate with a review requested and no verdict (it stays Reported),
     /// so the one pass with no review behind it is review being off, recorded as
-    /// `ReviewSkipped`. A run that landed such a task is `degraded-review`.
+    /// `ReviewSkipped`. A run that landed such a task reads as not independent.
     #[test]
     fn a_task_passed_with_review_off_is_degraded() {
         let mut log = reported_log("T1");
@@ -1324,7 +1328,7 @@ mod tests {
         log.push(reviewed(5, "T1", "c1", false));
         log.push(review_passed(6, "T1", 5));
         log.push(integrated(7, "T1"));
-        assert_eq!(review_marker(&folded(&log)), REVIEW_PASSED);
+        assert!(review_marker(&folded(&log)).starts_with(REVIEW_PASSED));
     }
 
     #[test]
