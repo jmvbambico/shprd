@@ -1619,7 +1619,7 @@ test("Look lists the layout's four options with the value the app answers", () =
   // Nothing answered: the declared default shows.
   assert.equal(rows.find((r) => r.key === "helpers").value, "show");
   assert.equal(lookRows(undefined, {}).length, 0);
-  assert.match(LOOK_NOTE, /Herdr's Settings › Look/);
+  assert.match(LOOK_NOTE, /also in Herdr's Settings › Look/);
 });
 
 test("a Look write goes to layouts.<layout> in settings.json and keeps every other key", async () => {

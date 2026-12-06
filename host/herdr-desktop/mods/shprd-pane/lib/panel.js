@@ -46,10 +46,14 @@ export function card(t, children) {
   return panelSurface(t, v_flex()).children(children);
 }
 
-/** A panel's 42 px header row: its title, then whatever sits at the right. */
-export function cardHeader(t, title, right = null) {
+/**
+ * A panel's header row: its title, then whatever sits at the right. 42 px by
+ * default; `{ height: SPACE.paneHeader }` gives the 30 px row a chat pane's
+ * header has, so two panels side by side share one height and centre line.
+ */
+export function cardHeader(t, title, right = null, { height = SPACE.panelHeader } = {}) {
   return h_flex()
-    .h(SPACE.panelHeader)
+    .h(height)
     .flex_none()
     .px(12)
     .gap(8)

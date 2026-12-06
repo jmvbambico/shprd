@@ -796,7 +796,7 @@ export function soundsRow(document, herdrSettings) {
 }
 
 /** The line under the Look options: where else the same four are. */
-export const LOOK_NOTE = "The same options are in Herdr's Settings › Look.";
+export const LOOK_NOTE = "Pane gaps, sidebar button and space marks are also in Herdr's Settings › Look.";
 
 /**
  * The layout's Look options as rows, in the order the layout declares them.
