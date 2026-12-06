@@ -87,7 +87,17 @@ git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
 git -C "$repo" worktree prune
 git -C "$repo" worktree add --detach "$wt" "$commit"
 
-version="$(git -C "$wt" describe --tags --always)"
+desc="$(git -C "$wt" describe --tags --always)"
+# Turn `git describe` into semver build metadata, so a build ahead of a release
+# is never read as a pre-release of it by the update check:
+#   v0.1.2 -> 0.1.2, v0.1.2-21-g5b655fce -> 0.1.2+21.g5b655fce,
+#   5b655fce (no tag) -> 0.0.0+g5b655fce.
+case "$desc" in
+  v[0-9]*-[0-9]*-g*) version="$(printf '%s' "${desc#v}" | sed -E 's/^(.*)-([0-9]+)-(g[0-9a-f]+)$/\1+\2.\3/')" ;;
+  v[0-9]*) version="${desc#v}" ;;
+  [0-9]*.[0-9]*) version="$desc" ;;
+  *) version="0.0.0+g$desc" ;;
+esac
 say "building $version"
 
 # web/dist is embedded in a release build, so it is built first.
