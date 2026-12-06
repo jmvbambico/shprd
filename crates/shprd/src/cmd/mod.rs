@@ -29,9 +29,9 @@ pub mod review;
 pub mod roster;
 pub mod run;
 pub mod run_lock;
-pub mod self_update;
 pub mod serve;
 pub mod serve_migrate;
+pub mod service;
 pub mod set;
 pub mod settings;
 pub mod setup;
@@ -49,7 +49,7 @@ mod web_tunnel;
 use anyhow::anyhow;
 use shprd_core::event::{Event, EventKind};
 
-use crate::cli::{AskCommand, Cli, Command, DagrCommand, RunCommand, SelfUpdateCommand, TaskVerb};
+use crate::cli::{AskCommand, Cli, Command, DagrCommand, RunCommand, TaskVerb};
 use crate::ctx::{CliError, Ctx, resolve_actor, resolve_home, resolve_root};
 
 /// Runs whichever verb the command line asked for.
@@ -87,12 +87,10 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     if let Some(Command::Setup(args)) = &cli.command {
         return setup::run(args, cli.global.home.as_deref(), cli.global.json);
     }
-    // `self-update` is the helper the service starts; it names every path it
-    // touches and reads no run log.
-    if let Some(Command::SelfUpdate { cmd }) = &cli.command {
-        return match cmd {
-            SelfUpdateCommand::Run(args) => self_update::run(args),
-        };
+    // `service` acts on the one running service, found through the state
+    // directory, not through a run log, so it answers outside a repository.
+    if let Some(Command::Service { cmd }) = &cli.command {
+        return service::run(cmd, cli.global.home.as_deref(), cli.global.json);
     }
     // `web` reads and writes the state directory of the one service (every
     // repository is served by it), not a log, so it answers before any run
@@ -184,10 +182,8 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         Some(Command::Install(args)) => install::run(&args, None, ctx.json),
         // Unreachable in practice: `setup` returns above.
         Some(Command::Setup(args)) => setup::run(&args, None, ctx.json),
-        // Unreachable in practice: `self-update` returns above.
-        Some(Command::SelfUpdate { cmd }) => match cmd {
-            SelfUpdateCommand::Run(args) => self_update::run(&args),
-        },
+        // Unreachable in practice: `service` returns above.
+        Some(Command::Service { cmd }) => service::run(&cmd, None, ctx.json),
         // Unreachable in practice: `prompts` returns above.
         Some(Command::Prompts { cmd }) => prompts::run(&cmd, ctx.json, None),
         Some(Command::Doctor(args)) => doctor::run(&args, ctx.json, None),

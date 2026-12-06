@@ -1148,12 +1148,6 @@ fn strip_hc_tags(text: &str) -> String {
 /// ([`shprd_watch::records::SHPRD_MARK`] is the same words).
 const SHPRD_MARK: &str = "[from shprd]";
 
-/// Legacy self-update notices typed without the mark by an older shprd.
-const SYSTEM_NOTICES: [&str; 2] = [
-    "shprd will restart once",
-    "shprd restarted and is now running",
-];
-
 /// A user turn split into what is shprd's (news lines) and what the person
 /// typed.
 ///
@@ -1169,8 +1163,7 @@ fn shprd_split(message: Message) -> Vec<Message> {
     }
     let trimmed = message.text.trim();
     let marked = trimmed.starts_with(SHPRD_MARK);
-    let legacy = SYSTEM_NOTICES.iter().any(|n| trimmed.starts_with(n));
-    if !marked && !legacy && !trimmed.contains("<shprd-news") {
+    if !marked && !trimmed.contains("<shprd-news") {
         return vec![message];
     }
     // The mark opens every line the service types; a turn that queued several
@@ -1221,7 +1214,7 @@ fn shprd_split(message: Message) -> Vec<Message> {
         awaits_files: false,
     };
     let mut out = Vec::new();
-    if marked || legacy {
+    if marked {
         // The service typed all of it.
         if !rest.is_empty() {
             lines.push(rest);

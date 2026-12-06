@@ -72,7 +72,7 @@ const WATCH_MS = 1200;
 const RETRY_MS = 60_000;
 /** How long a start waits for the service to write its record, ms. */
 const UP_WAIT_MS = 12_000;
-/** How long a self-update's `restarting` mark holds the footer's start back, s. */
+/** How long a `shprd service restart`'s `restarting` mark holds the footer's start back, s. */
 const RESTARTING_FRESH_S = 60;
 /** The longest one look may take before the next one is allowed, ms: a hung `exec` or `hc` must not hold `looking` for good. */
 const LOOK_DEADLINE_MS = 45_000;
@@ -163,7 +163,7 @@ export default class Chrome extends View {
       this.failedAt = null;
     } else if (!this.starting && (await this.alive() || (await this.replacing()))) {
       // One look missed (a window in the background answers late) or a
-      // self-update is replacing the service: the recorded process is alive, or
+      // `shprd service restart` is replacing the service: the recorded process is alive, or
       // being replaced, so the service is not down. The footer keeps what it
       // showed, or says "reconnecting", and neither starts nor kills anything.
       this.reconnecting = true;
@@ -204,7 +204,7 @@ export default class Chrome extends View {
   }
 
   /**
-   * Whether a self-update is replacing the service right now (it leaves a fresh
+   * Whether `shprd service restart` is replacing the service right now (it leaves a fresh
    * `restarting` file in the state directory and starts the new service itself),
    * so the footer must not start one too.
    */

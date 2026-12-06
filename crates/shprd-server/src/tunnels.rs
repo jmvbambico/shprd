@@ -159,7 +159,7 @@ pub(crate) async fn start(
 
 /// What a service needs to put the tunnel back after a restart: the provider
 /// and the options it was started with. Written when the person starts a tunnel,
-/// removed when they stop it; a shutdown leaves it, so a self-update's restart
+/// removed when they stop it; a shutdown leaves it, so a service restart
 /// does not end remote access.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct Resume {
@@ -207,7 +207,7 @@ impl Resume {
     }
 }
 
-/// The file the self-update helper writes (a unix time in seconds) just before
+/// The file `shprd service restart` writes (a unix time in seconds) just before
 /// it stops the service to replace its binary, and removes once the new one
 /// answers. It is the one reason a tunnel may come back unasked.
 const RESTARTING: &str = "restarting";
@@ -215,7 +215,7 @@ const RESTARTING: &str = "restarting";
 /// How old the restart mark may be for a tunnel to come back after it.
 const RESTART_MARK_MAX_AGE_SECS: u64 = 180;
 
-/// Whether the self-update helper is restarting the service right now.
+/// Whether `shprd service restart` is restarting the service right now.
 fn restarting(state_dir: &std::path::Path) -> bool {
     let Ok(text) = std::fs::read_to_string(state_dir.join(RESTARTING)) else {
         return false;
@@ -231,7 +231,7 @@ fn restarting(state_dir: &std::path::Path) -> bool {
 }
 
 /// What the service does with the resume file as it stops: a tunnel that is
-/// still up comes back only after the self-update's restart; a clean stop on
+/// still up comes back only after a service restart; a clean stop on
 /// any other day, or a tunnel that already ended, forgets it (NS7), so no start
 /// opens a public tunnel nobody asked for.
 pub(crate) fn settle_on_shutdown(state: &AppState) {
@@ -245,7 +245,7 @@ const RESUME_TRIES: u32 = 3;
 const RESUME_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Starts the tunnel again when the last service had one up and was replaced by
-/// the self-update's restart. Any other start forgets the file and opens nothing.
+/// a service restart. Any other start forgets the file and opens nothing.
 /// A failed start is tried again a few times; a failure is recorded in `web.json`
 /// by the manager, as for any start. A tunnel that comes back says so on the
 /// board (without its address: the log never holds one), because a quick tunnel
@@ -255,7 +255,7 @@ pub(crate) async fn resume(state: &AppState) {
         return;
     };
     if !restarting(&state.state_dir) {
-        tracing::info!("not putting the tunnel back: this start is not a self-update's restart");
+        tracing::info!("not putting the tunnel back: this start is not a service restart");
         Resume::forget(&state.state_dir);
         return;
     }
