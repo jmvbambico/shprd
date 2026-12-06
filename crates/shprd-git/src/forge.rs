@@ -77,6 +77,10 @@ pub struct ChecksDetail {
     pub conflicting: bool,
 }
 
+/// The head commits of merged pull requests, by head branch name. A branch can
+/// have had several pull requests, so each name holds every merged head.
+pub type MergedHeads = BTreeMap<String, BTreeSet<String>>;
+
 /// How long one `gh` call may run before it is killed.
 pub const FORGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -136,6 +140,17 @@ pub trait Forge {
     /// Fails when the forge cannot be asked.
     fn newest(&self, _head: &str) -> Result<Option<PrLook>, ForgeError> {
         Ok(None)
+    }
+
+    /// Every merged pull request's head branch and the commit that head was at
+    /// when it merged (`headRefOid`), in one listing rather than one call per
+    /// branch. A forge that cannot list them answers with nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
+        Ok(MergedHeads::new())
     }
 
     /// Tells the forge the branch `head` was just pushed, so anything it
@@ -743,6 +758,31 @@ impl GhForge {
 }
 
 impl Forge for GhForge {
+    fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
+        let args: Vec<String> = [
+            "pr",
+            "list",
+            "--state",
+            "merged",
+            "--limit",
+            "5000",
+            "--json",
+            "headRefName,headRefOid",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+        let text = self.run(&args)?;
+        let value = self.parse(&text, "pr list --state merged")?;
+        let mut heads = MergedHeads::new();
+        for row in value.as_array().into_iter().flatten() {
+            let name = self.text(row, "headRefName")?;
+            let oid = self.text(row, "headRefOid")?;
+            heads.entry(name).or_default().insert(oid);
+        }
+        Ok(heads)
+    }
+
     fn newest(&self, head: &str) -> Result<Option<PrLook>, ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -1011,6 +1051,10 @@ struct FakeState {
     rival: Option<Pr>,
     /// The branches `invalidate` was told were pushed.
     invalidated: Vec<String>,
+    /// What `merged_heads` answers with.
+    merged: MergedHeads,
+    /// True when `merged_heads` must fail, standing in for a forge that is down.
+    merged_fails: bool,
 }
 
 impl Default for FakeState {
@@ -1028,6 +1072,8 @@ impl Default for FakeState {
             newest: None,
             rival: None,
             invalidated: Vec::new(),
+            merged: MergedHeads::new(),
+            merged_fails: false,
         }
     }
 }
@@ -1181,6 +1227,21 @@ impl FakeForge {
         self.state.borrow_mut().newest = Some(look);
     }
 
+    /// Scripts a merged pull request whose head branch `head` was at `oid`.
+    pub fn add_merged(&self, head: &str, oid: &str) {
+        self.state
+            .borrow_mut()
+            .merged
+            .entry(head.to_string())
+            .or_default()
+            .insert(oid.to_string());
+    }
+
+    /// Makes `merged_heads` fail, as a forge that is down would.
+    pub fn fail_merged_heads(&self) {
+        self.state.borrow_mut().merged_fails = true;
+    }
+
     /// Scripts a rival that opens `pr` just before this forge's next `create`,
     /// so that `create` fails with "already exists".
     pub fn set_rival(&self, pr: Pr) {
@@ -1205,6 +1266,18 @@ impl Default for FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
+        let state = self.state.borrow();
+        if state.merged_fails {
+            return Err(ForgeError::Failed {
+                args: vec!["pr".to_string(), "list".to_string()],
+                code: Some(1),
+                stderr: String::from("the forge is down"),
+            });
+        }
+        Ok(state.merged.clone())
+    }
+
     fn invalidate(&self, head: &str) {
         self.state.borrow_mut().invalidated.push(head.to_string());
     }
