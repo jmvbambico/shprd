@@ -109,6 +109,13 @@ export function empty(space = COORDINATOR) {
  */
 export function fold(chat, answer, keep = null) {
   const held = chat ?? empty(answer?.space ?? COORDINATOR);
+  // A panel whose newest messages were dropped to stay within `KEEP` while the
+  // person is far back (see `foldOlder`) takes no forward page: the view must not
+  // move under them. Back at the bottom, `settle` clears this and the next read
+  // is the newest page again.
+  if (held.detached === true && (answer?.session ?? null) === held.session) {
+    return { ...held, more: Boolean(answer?.more), note: answer?.note ?? null, question: answer?.question ?? null };
+  }
   const session = answer?.session ?? null;
   const restarted = held.session !== null && session !== null && held.session !== session;
   // A restart the person asked for (the model picker) keeps what was said so far
@@ -155,12 +162,78 @@ export function fold(chat, answer, keep = null) {
 export function foldOlder(chat, answer) {
   if (!chat || (answer?.session ?? null) !== chat.session) return chat;
   const before = (answer?.messages ?? []).map(normalize);
+  const all = [...before, ...chat.messages];
+  // Held messages stay within `KEEP` however far back the person reads: past it
+  // the *newest* are dropped (the person is at the oldest end), the forward
+  // cursor starts over (`""`) and `detached` keeps forward pages from moving
+  // the view until `settle` brings the newest page back.
+  const over = all.length > KEEP;
   return {
     ...chat,
-    messages: [...before, ...chat.messages],
+    messages: over ? all.slice(0, KEEP) : all,
+    cursor: over ? "" : chat.cursor,
+    detached: over || chat.detached === true,
     older: answer?.older ?? null,
     expanded: true,
   };
+}
+
+/** How many of the newest messages a chat draws on open and back at the bottom. */
+export const WINDOW = 60;
+/** How many more messages the drawn window takes when the person scrolls near its top. */
+export const WINDOW_STEP = 40;
+/** Pixels from the top of the scroll area that count as "near the top". */
+export const NEAR_TOP = 160;
+/** Pixels from the end of the content that count as "at the bottom". */
+export const NEAR_BOTTOM = 24;
+
+/** The window after the person scrolled near its top: `step` more, never beyond what is held. */
+export function growWindow(win, held, step = WINDOW_STEP) {
+  return Math.min(Math.max(held, 0), Math.max(win, 0) + step);
+}
+
+/** The window back at the bottom: the newest rows again (or all there are). */
+export function shrinkWindow(held, win = WINDOW) {
+  return Math.min(Math.max(held, 0), win);
+}
+
+/**
+ * The window keeping its top message where it is when messages come in at the
+ * newest end (or older pages in front): the count from the end that starts at
+ * `top`. When `top` is no longer held (a resync replaced it) the window starts over.
+ */
+export function anchorWindow(messages, top, win = WINDOW) {
+  const at = top ? messages.indexOf(top) : -1;
+  return at >= 0 ? messages.length - at : shrinkWindow(messages.length, win);
+}
+
+/**
+ * The chat as drawn through a window of its newest `win` messages. A window that
+ * does not reach the oldest message held has no "older" or "start" row: its top
+ * is not where history ends.
+ */
+export function windowed(chat, win) {
+  const messages = chat?.messages ?? [];
+  if (win >= messages.length) return chat;
+  return { ...chat, messages: messages.slice(messages.length - win), older: null, more: true };
+}
+
+/** Whether the scroll area shows the end of its content (or has nothing to scroll). */
+export function atBottom({ y = 0, view = 0, content = 0 } = {}) {
+  return content <= view + NEAR_BOTTOM || y + view >= content - NEAR_BOTTOM;
+}
+
+/**
+ * The chat back at the bottom. A chat that dropped its newest messages
+ * (`detached`) or holds more than `KEEP` asks for a fresh first read (cursor
+ * `""`): the next read is the newest page again, with a fresh `older` cursor.
+ * Otherwise it is unchanged.
+ */
+export function settle(chat) {
+  if (!chat) return chat;
+  if (chat.detached !== true && chat.messages.length <= KEEP) return chat;
+  const messages = chat.detached === true ? chat.messages : chat.messages.slice(chat.messages.length - KEEP);
+  return { ...chat, messages, cursor: "", detached: false, expanded: false };
 }
 
 /** One message of an answer, with the fields a row draws always present. */
@@ -475,6 +548,7 @@ export function nextCursor(chat) {
 export const WORDS = {
   top: "Start of conversation",
   older: "Load earlier messages",
+  loadingOlder: "Loading earlier…",
   showMore: "Show more",
   showLess: "Show less",
   emptyTitle: "No messages yet",
