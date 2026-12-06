@@ -1005,3 +1005,75 @@ fn worker_and_coordinator_wordings_are_current_and_retired_ones_upgrade() {
         assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
     }
 }
+
+#[test]
+fn the_m14_pre_neutral_digests_are_the_listed_ones() {
+    for (id, text, listed) in [
+        (
+            "worker",
+            WORKER_M14_PRE_NEUTRAL,
+            WORKER_M14_PRE_NEUTRAL_DIGEST,
+        ),
+        (
+            "assistant",
+            ASSISTANT_M14_PRE_NEUTRAL,
+            ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
+        ),
+        (
+            "reviewer",
+            REVIEWER_M14_PRE_NEUTRAL,
+            REVIEWER_M14_PRE_NEUTRAL_DIGEST,
+        ),
+    ] {
+        assert_eq!(digest(text.as_bytes()), listed, "{id}");
+        let prompt = shipped_prompt(id).expect("shipped");
+        assert!(prompt.old.contains(&listed), "{id}'s retired list has it");
+    }
+}
+
+/// Words that belong to developing shprd itself, never to a user's project.
+const DEV_TERMS: &[&str] = &[
+    "cargo",
+    "clippy",
+    "rustup",
+    "crate",
+    "HERDR_",
+    "HC_",
+    "shprd exec",
+    "private window",
+    "/private/tmp",
+    "claude-501",
+    "SHP-",
+    "integration/m",
+    "AGENTS.md",
+    "bin/sync-shared",
+];
+
+#[test]
+fn no_shipped_template_carries_a_shprd_development_term() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/templates");
+    let mut hits = Vec::new();
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).expect("the templates dir") {
+        let path = entry.expect("an entry").path();
+        if !path.is_file() {
+            continue;
+        }
+        seen += 1;
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).expect("a template");
+        for (n, line) in text.lines().enumerate() {
+            for term in DEV_TERMS {
+                if line.contains(term) {
+                    hits.push(format!("{name}:{}: `{term}` in: {line}", n + 1));
+                }
+            }
+        }
+    }
+    assert!(seen >= 4, "the scan found the templates ({seen})");
+    assert!(
+        hits.is_empty(),
+        "shprd-development terms in shipped templates:\n{}",
+        hits.join("\n")
+    );
+}

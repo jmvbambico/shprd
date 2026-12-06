@@ -178,6 +178,15 @@ const WORKER_M13_PRE_PRIVATE_EXEC: &str =
 const WORKER_M13_PRE_PRIVATE_EXEC_DIGEST: &str =
     "1bd1a405fafd2eecc1dd5194316724a7ac0791d3751c473385495bb19e6cfe30";
 
+/// The worker wording before it dropped the shprd-development rules (live-window isolation, per-crate tests, private windows, /private/tmp paths).
+#[cfg(test)]
+const WORKER_M14_PRE_NEUTRAL: &str =
+    include_str!("../../../data/templates/history/worker-m14-pre-neutral.md");
+
+/// The SHA-256 of [`WORKER_M14_PRE_NEUTRAL`].
+const WORKER_M14_PRE_NEUTRAL_DIGEST: &str =
+    "c59c7d220d8f6cb01ea8d132d06f732674964e519c4bfd18ac3273b2913dbb6d";
+
 /// The worker's retired defaults.
 const WORKER_OLD: &[&str] = &[
     WORKER_FIRST_DIGEST,
@@ -191,6 +200,7 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M11_PRE_REAL_DATA_DIGEST,
     WORKER_M11_PRE_PROOF_UI_DIGEST,
     WORKER_M13_PRE_PRIVATE_EXEC_DIGEST,
+    WORKER_M14_PRE_NEUTRAL_DIGEST,
 ];
 
 /// The backup wording M9.5 shipped, retired for the same reason as the worker's:
@@ -344,6 +354,15 @@ const ASSISTANT_M12_PRE_GIT_FLOW: &str =
 const ASSISTANT_M12_PRE_GIT_FLOW_DIGEST: &str =
     "7e7607ce635ce3905696937edb73c1d6719e5f8ff321f1208f1fe0f1a275e1e0";
 
+/// The coordinator wording that used this repository's `SHP-` ids in its examples.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_NEUTRAL: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-neutral.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_NEUTRAL`].
+const ASSISTANT_M14_PRE_NEUTRAL_DIGEST: &str =
+    "6af9b3b7966957d6b69499d6258cfb842b538ac51e45fb908b68964c0f10214b";
+
 /// The coordinator's retired defaults.
 const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M9_ASKS_DIGEST,
@@ -358,6 +377,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M11_ASK_PERSON_DIGEST,
     ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST,
     ASSISTANT_M12_PRE_GIT_FLOW_DIGEST,
+    ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
@@ -422,6 +442,15 @@ const REVIEWER_M11_PRE_BLOCKING: &str =
 const REVIEWER_M11_PRE_BLOCKING_DIGEST: &str =
     "f87b60fe4db2564b63bc4818a5fde968b8517feff25e0472ab3a1947da1ce424";
 
+/// The reviewer wording that listed this repository's worker rules (isolation, toolchain, cleanup, fetch).
+#[cfg(test)]
+const REVIEWER_M14_PRE_NEUTRAL: &str =
+    include_str!("../../../data/templates/history/reviewer-m14-pre-neutral.md");
+
+/// The SHA-256 of [`REVIEWER_M14_PRE_NEUTRAL`].
+const REVIEWER_M14_PRE_NEUTRAL_DIGEST: &str =
+    "581892204da267a1d07c9e04665cfb78a1adab0346e0017082182946e23b80d2";
+
 /// The reviewer's retired defaults.
 const REVIEWER_OLD: &[&str] = &[
     REVIEWER_M11_PRE_BLOCKING_DIGEST,
@@ -430,6 +459,7 @@ const REVIEWER_OLD: &[&str] = &[
     REVIEWER_PRE_IDENTITY_DIGEST,
     REVIEWER_M11_LONG_DIGEST,
     REVIEWER_M11_SCOPE_DIGEST,
+    REVIEWER_M14_PRE_NEUTRAL_DIGEST,
 ];
 
 /// The prompts this build ships, in the order `shprd prompts list` prints them.
