@@ -1414,15 +1414,24 @@ impl Worker {
         );
         // A branch with a commit that is in neither the integration nor the
         // base branch is kept, whatever the ledger says about its task.
-        let (mut actions, kept) =
-            shprd_git::sweep::keep_unlanded(&self.repo, &layout, &state, planned);
+        let (mut actions, kept) = shprd_git::sweep::keep_unlanded(
+            &self.repo,
+            &layout,
+            &state,
+            planned,
+            (!self.local).then(|| self.forge()),
+        );
         for note in kept {
             tracing::info!(%note, "a cleanup kept unlanded work in place");
         }
         // The `origin` branch of a task that landed or was dropped goes with
         // it, whether or not the ledger ever recorded the push.
         actions.extend(shprd_git::sweep::landed_remote_branches(
-            &self.repo, &layout, &state, &ready,
+            &self.repo,
+            &layout,
+            &state,
+            &ready,
+            (!self.local).then(|| self.forge()),
         ));
         // Past runs' worktrees and handed-in tasks' build output are found on
         // disk, not in the plan; a dirty past worktree is kept and reported as a step, never removed.
