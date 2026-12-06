@@ -72,6 +72,15 @@ import {
   fold,
   foldOlder,
   folding,
+  NEAR_TOP,
+  WINDOW,
+  WINDOW_STEP,
+  anchorWindow,
+  atBottom,
+  growWindow,
+  settle,
+  shrinkWindow,
+  windowed,
   markdownOf,
   segments,
   COPIED_MS,
@@ -98,6 +107,10 @@ import { followDir } from "./lib/watch.js";
 
 /** How often the chat reads the conversation when nothing wakes it, ms. */
 const FLOOR_MS = 3000;
+/** How often the scroll position is looked at, for the drawn window. */
+const SCROLL_MS = 60;
+/** How long a scroll the chat asked for itself takes to be laid out. */
+const SETTLE_MS = 250;
 
 /** The longest one read of the service may take before the chat says so, ms. */
 const READ_MS = 20000;
@@ -219,6 +232,16 @@ export default class Chat extends View {
     this.scroll = ScrollHandle.new();
     this.pinned = "bottom";
     this.drawn = { rows: 0, cards: 0 };
+    // The drawn window: how many of the newest messages are rows, which message
+    // is its top (so messages coming in at the end do not move it), and whether
+    // the person is at the bottom (they follow new messages) or scrolled up.
+    this.win = WINDOW;
+    this.topMsg = null;
+    this.following = true;
+    /** The row key that stays put when rows are drawn above it (set when the window grows). */
+    this.hold = null;
+    /** Until when a scroll the chat asked for itself is still settling, so it is not read as the person's. */
+    this.settleUntil = 0;
     this.loading = false;
     this.loadedAt = Date.now();
     // A text area, because the person pastes whole prompts: Enter sends, Shift+Enter
@@ -285,6 +308,9 @@ export default class Chat extends View {
     // when the window's one reader says the board moved (`lib/feed.js`), on [`beat`].
     everyVisible(cx, FLOOR_MS, (cx) => this.refresh(cx, "floor"));
     everyVisible(cx, BEAT_MS, (cx) => this.beat(cx));
+    // The scroll area tells a mod where it is but not when it moves: look at it often
+    // (a cheap native read) to draw the next window above, or the newest rows again.
+    everyVisible(cx, SCROLL_MS, () => this.watchScroll());
     // The app's way into a focusable mod (`herdr-app do shprd-chat.<command>`, the palette, a
     // key): one command at a time. A live check has no pointer or keyboard for the window, so
     // these press the composer's own handlers by name; each is the function the key or the
@@ -607,6 +633,7 @@ export default class Chat extends View {
     const older = this.chat?.older;
     if (space === null || !this.client || !older || this.loadingOlder) return;
     this.loadingOlder = true;
+    this.cx.notify();
     try {
       const answer = await this.client.call(
         "GET",
@@ -620,6 +647,7 @@ export default class Chat extends View {
       // The timer's read reports a service that is down; the row stays to retry.
     } finally {
       this.loadingOlder = false;
+      this.cx.notify();
     }
   }
 
@@ -688,7 +716,11 @@ export default class Chat extends View {
     const kept = this.chats?.get(now) ?? null;
     this.slot = now;
     this.slotSince = Date.now();
-    this.chat = kept?.chat ?? empty(this.space ?? COORDINATOR);
+    this.chat = settle(kept?.chat) ?? empty(this.space ?? COORDINATOR);
+    this.win = WINDOW;
+    this.topMsg = null;
+    this.following = true;
+    this.hold = null;
     this.opened = kept?.opened ?? new Set();
     this.refusal = null;
     this.answerRefusal = null;
@@ -1462,7 +1494,7 @@ export default class Chat extends View {
     for (const id of [...this.held().keys()]) if (!every.some((card) => card.id === id)) this.held().delete(id);
     const list = this.space === null ? [] : forSpace(every, this.space);
     this.shown = list;
-    const rows = timeline(withEchoes(this.chat, this.myEchoes()), list);
+    const rows = timeline(this.windowOf(withEchoes(this.chat, this.myEchoes())), list);
     this.reveal(rows, list);
     const said =
       this.refusal ??
@@ -1602,7 +1634,20 @@ export default class Chat extends View {
    */
   reveal(rows, list) {
     const cards = list.length;
-    const grew = rows.length > this.drawn.rows || cards > this.drawn.cards;
+    this.firstKey = rows.find((row) => row.kind !== "older" && row.kind !== "top")?.key ?? null;
+    // Rows drawn above (a window grown, an older page) keep the row that was first
+    // where it was; rows at the end are followed only from the bottom.
+    if (this.hold !== null) {
+      const at = rows.findIndex((row) => row.key === this.hold);
+      this.hold = null;
+      if (at > 0) {
+        this.scroll.scroll_to_item(at);
+        this.settleUntil = Date.now() + SETTLE_MS;
+      }
+      this.drawn = { rows: rows.length, cards };
+      return;
+    }
+    const grew = (rows.length > this.drawn.rows && this.following) || cards > this.drawn.cards;
     if (!grew && this.pinned === null) {
       this.drawn = { rows: rows.length, cards };
       return;
@@ -1612,10 +1657,64 @@ export default class Chat extends View {
       // The newest is the spacer after the last row, so a tall last reply shows its end.
       const at = (this.pinned === "card" || cards > this.drawn.cards) && card !== -1 ? card : rows.length;
       this.scroll.scroll_to_item(at);
+      this.settleUntil = Date.now() + SETTLE_MS;
       // A "card" request waits for the rows it names; the rest are spent now.
       if (this.pinned !== "card" || card !== -1 || this.chat.messages.length > 0) this.pinned = null;
     }
     this.drawn = { rows: rows.length, cards };
+  }
+
+  /**
+   * The messages drawn: the newest `win`, or from the same top message when the
+   * person is scrolled up (new ones arriving at the end do not move it). Back at the
+   * bottom the window is the newest rows again.
+   */
+  windowOf(chat) {
+    const messages = chat?.messages ?? [];
+    this.win = this.following ? shrinkWindow(messages.length) : anchorWindow(messages, this.topMsg, this.win);
+    this.topMsg = messages[messages.length - this.win] ?? null;
+    return windowed(chat, this.win);
+  }
+
+  /**
+   * Looks at where the person has scrolled to. Near the top, the next window is
+   * drawn above (and, once the window holds every message, the older page is
+   * read); back at the bottom the newest rows are drawn again and what was loaded
+   * beyond `KEEP` goes.
+   */
+  watchScroll() {
+    const rows = this.scroll?.offset ? this.scroll : null;
+    if (rows === null || this.pinned !== null || Date.now() < this.settleUntil) return;
+    const y = rows.offset().y;
+    const view = rows.viewport_size().height;
+    const content = rows.content_size().height;
+    const bottom = atBottom({ y, view, content });
+    // Everything fits in the pane and there is more before it: no scroll will ask for it.
+    if (bottom && content <= view && this.win >= (this.chat?.messages?.length ?? 0) && this.chat?.older && !this.loadingOlder) {
+      void this.loadOlder();
+      return;
+    }
+    if (bottom && !this.following) {
+      this.following = true;
+      const before = this.chat;
+      this.chat = settle(this.chat);
+      this.pinned = "bottom";
+      if (this.chat !== before) this.refresh(this.cx, "floor");
+      this.cx.notify();
+      return;
+    }
+    if (bottom) return;
+    this.following = false;
+    if (y >= NEAR_TOP) return;
+    const held = this.chat?.messages?.length ?? 0;
+    if (this.win < held) {
+      this.hold = this.firstKey ?? null;
+      this.win = growWindow(this.win, held, WINDOW_STEP);
+      this.topMsg = null;
+      this.cx.notify();
+    } else if (this.chat?.older && !this.loadingOlder) {
+      void this.loadOlder();
+    }
   }
 
   /**
@@ -1683,9 +1782,9 @@ export default class Chat extends View {
         .justify_center()
         .text_size(TEXT.label)
         .text_color(t.muted)
-        .cursor_pointer()
-        .on_click(clickPress(() => void this.loadOlder()))
-        .child(WORDS.older);
+        // While a page is being read it is a quiet line, not a button.
+        .when(this.loadingOlder !== true, (el) => el.cursor_pointer().on_click(clickPress(() => void this.loadOlder())))
+        .child(this.loadingOlder === true ? WORDS.loadingOlder : WORDS.older);
     }
     if (row.kind === "card") return this.card(t, colors, row.card);
     if (row.kind === "tools") return this.tools(t, row);
