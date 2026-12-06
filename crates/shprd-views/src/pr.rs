@@ -112,15 +112,85 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
     out.join("\n")
 }
 
-/// The line a task's pull-request body ends with when its review was
-/// independent.
+/// The start of the review line a pull-request body carries when its review
+/// was independent: `Review: passed by <reviewer program>, a different vendor`.
 ///
-/// It is the same marker the run-level body uses, so a reader of either pull
+/// It is the same wording the run-level body uses, so a reader of either pull
 /// request reads one claim about the review.
-pub const REVIEW_PASSED: &str = "cross-vendor-review: passed";
+pub const REVIEW_PASSED: &str = "Review: passed by";
 
-/// The line a body ends with when no independent review backs the task.
-pub const REVIEW_DEGRADED: &str = "degraded-review";
+/// The review line a body carries when no independent review backs it.
+pub const REVIEW_DEGRADED: &str = "Review: same vendor (cross-vendor review off)";
+
+/// The program part of an agent string: `codex/gpt-5` is `codex`.
+fn program_of(agent: &str) -> &str {
+    agent.split('/').next().unwrap_or(agent)
+}
+
+/// The program that wrote the review verdict `task`'s latest attempt passed on.
+pub fn passing_reviewer(task: &Task) -> Option<String> {
+    let attempt = task.latest_attempt()?;
+    let source = attempt
+        .gates
+        .iter()
+        .rev()
+        .find(|gate| gate.gate == REVIEW_GATE)?
+        .source
+        .as_ref()?;
+    Some(program_of(&source.reviewer).to_string())
+}
+
+/// The review line for a body: `Review: passed by <programs>, a different
+/// vendor` when `reviewers` is not empty, else the degraded line.
+pub fn review_passed_line(reviewers: &[String]) -> String {
+    format!(
+        "{REVIEW_PASSED} {}, a different vendor",
+        reviewers.join(", ")
+    )
+}
+
+/// The credit line every generated pull request ends with: shprd, and the
+/// programs that did the work when the log knows them.
+pub fn attribution(workers: &[String], reviewers: &[String]) -> String {
+    let mut line = String::from("Opened by shprd");
+    let mut parts = Vec::new();
+    if !workers.is_empty() {
+        parts.push(format!("worker: {}", workers.join(", ")));
+    }
+    if !reviewers.is_empty() {
+        parts.push(format!("reviewer: {}", reviewers.join(", ")));
+    }
+    if !parts.is_empty() {
+        line.push_str(" · ");
+        line.push_str(&parts.join(", "));
+    }
+    line
+}
+
+/// The programs of `tasks`' latest attempts, each once, in order.
+pub fn workers_of<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for task in tasks {
+        if let Some(attempt) = task.latest_attempt() {
+            let program = program_of(&attempt.agent).to_string();
+            if !program.is_empty() && !out.contains(&program) {
+                out.push(program);
+            }
+        }
+    }
+    out
+}
+
+/// The review programs behind `tasks`' passing verdicts, each once, in order.
+pub fn reviewers_of<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for reviewer in tasks.into_iter().filter_map(passing_reviewer) {
+        if !out.contains(&reviewer) {
+            out.push(reviewer);
+        }
+    }
+    out
+}
 
 /// Why `task`'s latest attempt lacks an independent, passing review, or `None`
 /// when it has one: a review that was not degraded, no human override of the
@@ -203,24 +273,21 @@ pub fn review_gap(task: &Task) -> Option<String> {
     }
 }
 
-/// The review marker for one task's body: `cross-vendor-review: passed` only
-/// when [`review_gap`] finds nothing, else `degraded-review` and the reason.
+/// The review marker for one task's body: the passed line only when
+/// [`review_gap`] finds nothing, else the degraded line and the reason.
 pub fn review_marker(task: &Task) -> String {
     match review_gap(task) {
-        None => REVIEW_PASSED.to_string(),
+        None => review_passed_line(&reviewers_of([task])),
         Some(gap) => format!("{REVIEW_DEGRADED}\n- {gap}"),
     }
 }
-
-/// The attribution line every generated pull request ends with.
-pub const ATTRIBUTION: &str = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
 
 /// The Markdown body of one task's own pull request, as it is pushed: the
 /// task's facts, the review line, the attribution.
 ///
 /// The review marker states the task's real review outcome ([`review_marker`]):
 /// a task that landed with review off, after an accepted failure or after a
-/// degraded review says `degraded-review` and why.
+/// degraded review says so and why.
 ///
 /// It lives here rather than in the binary so the service's tick and the CLI's
 /// `land` verb compose one body, byte for byte: a body a reviewer read through
@@ -247,7 +314,7 @@ pub fn task_pr_body_flagged(task: &Task, protected: &[String]) -> String {
     body.push_str(&review_marker(task));
     body.push('\n');
     body.push('\n');
-    body.push_str(ATTRIBUTION);
+    body.push_str(&attribution(&workers_of([task]), &reviewers_of([task])));
     body.push('\n');
     body
 }
@@ -938,7 +1005,7 @@ mod tests {
         assert!(!task_pr_body_marked(task).contains("Touches protected paths"));
     }
 
-    /// NA15: a task with no review says `degraded-review`, never `passed`.
+    /// NA15: a task with no review says it was not independent, never `passed`.
     #[test]
     fn a_task_body_states_the_real_review_outcome() {
         let events = retried_events();
@@ -948,7 +1015,7 @@ mod tests {
         };
         let task = &state.tasks["T1"];
         let body = task_pr_body_marked(task);
-        assert!(body.contains("degraded-review"), "{body}");
+        assert!(body.contains(REVIEW_DEGRADED), "{body}");
         assert!(!body.contains(REVIEW_PASSED), "{body}");
     }
 
@@ -1000,7 +1067,7 @@ mod tests {
             Err(err) => panic!("the log must fold: {err}"),
         };
         let body = task_pr_body_marked(&state.tasks["T1"]);
-        assert!(body.contains("degraded-review"), "{body}");
+        assert!(body.contains(REVIEW_DEGRADED), "{body}");
         assert!(!body.contains(REVIEW_PASSED), "{body}");
     }
 }
