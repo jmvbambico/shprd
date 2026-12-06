@@ -74,6 +74,7 @@ pub struct ShippedPrompt {
 #[cfg(test)]
 const WORKER_FIRST: &str = include_str!("../../../data/templates/history/worker-first.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_FIRST`], the worker's first retired default.
 const WORKER_FIRST_DIGEST: &str =
     "4751c29cd19041fe050ad5d8fbda4b28e4ea783a22ae99ff1cfe177e1a1ed547";
@@ -85,6 +86,7 @@ const WORKER_FIRST_DIGEST: &str =
 #[cfg(test)]
 const WORKER_M9: &str = include_str!("../../../data/templates/history/worker-m9.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M9`], the worker's second retired default.
 const WORKER_M9_DIGEST: &str = "900f82be310d6ad3f688dc4276a9bd7bc0817ae18310a331960c880b50dd0872";
 
@@ -95,6 +97,7 @@ const WORKER_M9_DIGEST: &str = "900f82be310d6ad3f688dc4276a9bd7bc0817ae18310a331
 #[cfg(test)]
 const WORKER_M9_ASKS: &str = include_str!("../../../data/templates/history/worker-m9-asks.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M9_ASKS`], the worker's third retired default.
 const WORKER_M9_ASKS_DIGEST: &str =
     "59e22b0f71d7810c737e8ead9937852cd1166f3867653aea7fea92970081583f";
@@ -105,6 +108,7 @@ const WORKER_M9_ASKS_DIGEST: &str =
 #[cfg(test)]
 const WORKER_M9_PROOF: &str = include_str!("../../../data/templates/history/worker-m9-proof.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M9_PROOF`], the worker's fourth retired default.
 const WORKER_M9_PROOF_DIGEST: &str =
     "a371c687e291a4ed26386320b8f5bb9f08adf6764d459e7055e75edaa78ebcf8";
@@ -115,6 +119,7 @@ const WORKER_M9_PROOF_DIGEST: &str =
 #[cfg(test)]
 const WORKER_M10_PROOF: &str = include_str!("../../../data/templates/history/worker-m10-proof.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M10_PROOF`], the worker's fifth retired default.
 const WORKER_M10_PROOF_DIGEST: &str =
     "39c27a0d0d261505d9cf2663e11c4f724c9a33f52ce826a6bbf4d9b65895eb50";
@@ -126,6 +131,7 @@ const WORKER_M10_PROOF_DIGEST: &str =
 const WORKER_PRE_IDENTITY: &str =
     include_str!("../../../data/templates/history/worker-pre-identity.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_PRE_IDENTITY`].
 const WORKER_PRE_IDENTITY_DIGEST: &str =
     "4349b51d144d5377b3036cbf48c7af6a9e3af29db67e27a090641fde320116ba";
@@ -135,6 +141,7 @@ const WORKER_PRE_IDENTITY_DIGEST: &str =
 #[cfg(test)]
 const WORKER_M11_LONG: &str = include_str!("../../../data/templates/history/worker-m11-long.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M11_LONG`].
 const WORKER_M11_LONG_DIGEST: &str =
     "d9a7bb2a42b8245b45d85b172eb659138329186079b7d4bd2303a202e48df9fa";
@@ -144,6 +151,7 @@ const WORKER_M11_LONG_DIGEST: &str =
 #[cfg(test)]
 const WORKER_M11_SCOPE: &str = include_str!("../../../data/templates/history/worker-m11-scope.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M11_SCOPE`].
 const WORKER_M11_SCOPE_DIGEST: &str =
     "d0d28c2a06ec40f4a62ac5ca0ce6bd59b8ebbca5851aa174ba8c678e781b28ca";
@@ -154,6 +162,7 @@ const WORKER_M11_SCOPE_DIGEST: &str =
 const WORKER_M11_PRE_REAL_DATA: &str =
     include_str!("../../../data/templates/history/worker-m11-pre-real-data.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M11_PRE_REAL_DATA`].
 const WORKER_M11_PRE_REAL_DATA_DIGEST: &str =
     "b9ca850ee72a94477eed2b230fe28d36e93029e73223b2a5a53e5aac13da761a";
@@ -164,6 +173,7 @@ const WORKER_M11_PRE_REAL_DATA_DIGEST: &str =
 const WORKER_M11_PRE_PROOF_UI: &str =
     include_str!("../../../data/templates/history/worker-m11-pre-proof-ui.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M11_PRE_PROOF_UI`].
 const WORKER_M11_PRE_PROOF_UI_DIGEST: &str =
     "ab87d69308fd98f689bade382009f5a76a09d9bc864157359c08ef44b8c7caa5";
@@ -174,6 +184,7 @@ const WORKER_M11_PRE_PROOF_UI_DIGEST: &str =
 const WORKER_M13_PRE_PRIVATE_EXEC: &str =
     include_str!("../../../data/templates/history/worker-m13-pre-private-exec.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`WORKER_M13_PRE_PRIVATE_EXEC`].
 const WORKER_M13_PRE_PRIVATE_EXEC_DIGEST: &str =
     "1bd1a405fafd2eecc1dd5194316724a7ac0791d3751c473385495bb19e6cfe30";
@@ -188,6 +199,7 @@ const WORKER_M14_PRE_NEUTRAL_DIGEST: &str =
     "c59c7d220d8f6cb01ea8d132d06f732674964e519c4bfd18ac3273b2913dbb6d";
 
 /// The worker's retired defaults.
+#[cfg(test)]
 const WORKER_OLD: &[&str] = &[
     WORKER_FIRST_DIGEST,
     WORKER_M9_DIGEST,
@@ -203,11 +215,17 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_NEUTRAL_DIGEST,
 ];
 
+/// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
+/// defaults were never installed by a release, so a build no longer carries them.
+#[cfg(not(test))]
+const WORKER_OLD: &[&str] = &[WORKER_M14_PRE_NEUTRAL_DIGEST];
+
 /// The backup wording M9.5 shipped, retired for the same reason as the worker's:
 /// the ask route is the program's, not one CLI tool's.
 #[cfg(test)]
 const BACKUP_M9_ASKS: &str = include_str!("../../../data/templates/history/backup-m9-asks.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`BACKUP_M9_ASKS`], the backup's first retired default.
 const BACKUP_M9_ASKS_DIGEST: &str =
     "870902264b1bcf1c89e6fddb66dd04728fcfca510aa0722c639d1236023670f4";
@@ -217,12 +235,19 @@ const BACKUP_M9_ASKS_DIGEST: &str =
 #[cfg(test)]
 const BACKUP_M11_LONG: &str = include_str!("../../../data/templates/history/backup-m11-long.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`BACKUP_M11_LONG`].
 const BACKUP_M11_LONG_DIGEST: &str =
     "4cbcd2fd8c152a6c734421c5831cafb33c5a9549bcbfa5d255302f011761c485";
 
 /// The backup's retired defaults.
+#[cfg(test)]
 const BACKUP_OLD: &[&str] = &[BACKUP_M9_ASKS_DIGEST, BACKUP_M11_LONG_DIGEST];
+
+/// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
+/// defaults were never installed by a release, so a build no longer carries them.
+#[cfg(not(test))]
+const BACKUP_OLD: &[&str] = &[];
 
 /// The coordinator wording M9.5 shipped, retired because it named only the
 /// CLI's own question tool, which a program with no ask hook does not have.
@@ -230,6 +255,7 @@ const BACKUP_OLD: &[&str] = &[BACKUP_M9_ASKS_DIGEST, BACKUP_M11_LONG_DIGEST];
 const ASSISTANT_M9_ASKS: &str =
     include_str!("../../../data/templates/history/assistant-m9-asks.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M9_ASKS`], the coordinator's first retired
 /// default.
 const ASSISTANT_M9_ASKS_DIGEST: &str =
@@ -244,6 +270,7 @@ const ASSISTANT_M9_ASKS_DIGEST: &str =
 const ASSISTANT_ASKS_RAISE: &str =
     include_str!("../../../data/templates/history/assistant-asks-raise.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_ASKS_RAISE`], the coordinator's second retired
 /// default.
 const ASSISTANT_ASKS_RAISE_DIGEST: &str =
@@ -256,6 +283,7 @@ const ASSISTANT_ASKS_RAISE_DIGEST: &str =
 const ASSISTANT_PRE_IDENTITY: &str =
     include_str!("../../../data/templates/history/assistant-pre-identity.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_PRE_IDENTITY`].
 const ASSISTANT_PRE_IDENTITY_DIGEST: &str =
     "41298d28d3c74f5dfb9844e5ae33254dfc940a61e3b327b1411e83498b46e185";
@@ -268,6 +296,7 @@ const ASSISTANT_PRE_IDENTITY_DIGEST: &str =
 const ASSISTANT_M11_IDENTITY: &str =
     include_str!("../../../data/templates/history/assistant-m11-identity.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M11_IDENTITY`].
 const ASSISTANT_M11_IDENTITY_DIGEST: &str =
     "7845593091f7af65662ce6df93571183751c0d5e15be1d1ec3438a0a999839c3";
@@ -278,6 +307,7 @@ const ASSISTANT_M11_IDENTITY_DIGEST: &str =
 const ASSISTANT_M11_TASKS_ONLY: &str =
     include_str!("../../../data/templates/history/assistant-m11-tasks-only.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M11_TASKS_ONLY`].
 const ASSISTANT_M11_TASKS_ONLY_DIGEST: &str =
     "09e6b9146233e0219a4718d4782707c71accaa030743a15096b7d88a7c415a50";
@@ -289,6 +319,7 @@ const ASSISTANT_M11_TASKS_ONLY_DIGEST: &str =
 const ASSISTANT_M11_ACCEPT: &str =
     include_str!("../../../data/templates/history/assistant-m11-accept.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M11_ACCEPT`].
 const ASSISTANT_M11_ACCEPT_DIGEST: &str =
     "2edb55677e9ae75377a852243658a791b0169d71c55b8bd711c7192f1aa00a50";
@@ -300,6 +331,7 @@ const ASSISTANT_M11_ACCEPT_DIGEST: &str =
 const ASSISTANT_PRE_SHPR83: &str =
     include_str!("../../../data/templates/history/assistant-pre-shpr83.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_PRE_SHPR83`].
 const ASSISTANT_PRE_SHPR83_DIGEST: &str =
     "b2bb0172dfa307a6f7e93f3a2883b3c00c99f21a836d25772a86a2d1d24340a5";
@@ -310,6 +342,7 @@ const ASSISTANT_PRE_SHPR83_DIGEST: &str =
 const ASSISTANT_M11_LONG: &str =
     include_str!("../../../data/templates/history/assistant-m11-long.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M11_LONG`].
 const ASSISTANT_M11_LONG_DIGEST: &str =
     "391d4cc326bf5fd542a2486474a1496d9da08bb2f77294fd4ca7d0a0740a0e5f";
@@ -320,6 +353,7 @@ const ASSISTANT_M11_LONG_DIGEST: &str =
 const ASSISTANT_M11_SCOPE: &str =
     include_str!("../../../data/templates/history/assistant-m11-scope.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M11_SCOPE`].
 const ASSISTANT_M11_SCOPE_DIGEST: &str =
     "e482982fc547944b949a371eb414a6e762aa976996db107ebbcf28f21ece1c23";
@@ -330,6 +364,7 @@ const ASSISTANT_M11_SCOPE_DIGEST: &str =
 const ASSISTANT_M11_ASK_PERSON: &str =
     include_str!("../../../data/templates/history/assistant-m11-ask-person.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M11_ASK_PERSON`].
 const ASSISTANT_M11_ASK_PERSON_DIGEST: &str =
     "717c372ab7520dd34e1eb80ab1d54cfba3c28e5df6647a0690aede3fa0baa37a";
@@ -340,6 +375,7 @@ const ASSISTANT_M11_ASK_PERSON_DIGEST: &str =
 const ASSISTANT_M11_PRE_BOARD_BUTTONS: &str =
     include_str!("../../../data/templates/history/assistant-m11-pre-board-buttons.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M11_PRE_BOARD_BUTTONS`].
 const ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST: &str =
     "20b992a8a0cfbdaa80f53aa1c7be4e9174719fa0d9f1db8980ed27e0202a9810";
@@ -350,6 +386,7 @@ const ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST: &str =
 const ASSISTANT_M12_PRE_GIT_FLOW: &str =
     include_str!("../../../data/templates/history/assistant-m12-pre-git-flow.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`ASSISTANT_M12_PRE_GIT_FLOW`].
 const ASSISTANT_M12_PRE_GIT_FLOW_DIGEST: &str =
     "7e7607ce635ce3905696937edb73c1d6719e5f8ff321f1208f1fe0f1a275e1e0";
@@ -364,6 +401,7 @@ const ASSISTANT_M14_PRE_NEUTRAL_DIGEST: &str =
     "6af9b3b7966957d6b69499d6258cfb842b538ac51e45fb908b68964c0f10214b";
 
 /// The coordinator's retired defaults.
+#[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M9_ASKS_DIGEST,
     ASSISTANT_ASKS_RAISE_DIGEST,
@@ -380,12 +418,18 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
 ];
 
+/// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
+/// defaults were never installed by a release, so a build no longer carries them.
+#[cfg(not(test))]
+const ASSISTANT_OLD: &[&str] = &[ASSISTANT_M14_PRE_NEUTRAL_DIGEST];
+
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
 /// now carries. A criterion about asking is only checkable from those, so
 /// today's words say to use them.
 #[cfg(test)]
 const REVIEWER_M9_ASKS: &str = include_str!("../../../data/templates/history/reviewer-m9-asks.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`REVIEWER_M9_ASKS`], the reviewer's first retired default.
 const REVIEWER_M9_ASKS_DIGEST: &str =
     "3d9ee44b1a18395e0463945ab0d34baed819d8ec7ad8fa3896491ec0120a517c";
@@ -397,6 +441,7 @@ const REVIEWER_M9_ASKS_DIGEST: &str =
 const REVIEWER_PRE_IDENTITY: &str =
     include_str!("../../../data/templates/history/reviewer-pre-identity.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`REVIEWER_PRE_IDENTITY`].
 const REVIEWER_PRE_IDENTITY_DIGEST: &str =
     "2c28ab6907cffc0e9d2173d49042a0918f4f7c744ad8be2183cfd752d51c291e";
@@ -407,6 +452,7 @@ const REVIEWER_PRE_IDENTITY_DIGEST: &str =
 const REVIEWER_M11_LONG: &str =
     include_str!("../../../data/templates/history/reviewer-m11-long.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`REVIEWER_M11_LONG`].
 const REVIEWER_M11_LONG_DIGEST: &str =
     "c187a5267112fc4148487499f64ef7ac444e10bce3a0a2a901bd38daf2ef0488";
@@ -417,6 +463,7 @@ const REVIEWER_M11_LONG_DIGEST: &str =
 const REVIEWER_M11_SCOPE: &str =
     include_str!("../../../data/templates/history/reviewer-m11-scope.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`REVIEWER_M11_SCOPE`].
 const REVIEWER_M11_SCOPE_DIGEST: &str =
     "859869ecc557b7a1570bb847b00609aa546b44171a1c88e0a45e04ac91febd7f";
@@ -427,6 +474,7 @@ const REVIEWER_M11_SCOPE_DIGEST: &str =
 const REVIEWER_M11_PRE_DECISIONS: &str =
     include_str!("../../../data/templates/history/reviewer-m11-pre-decisions.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`REVIEWER_M11_PRE_DECISIONS`].
 const REVIEWER_M11_PRE_DECISIONS_DIGEST: &str =
     "b6acca26b2baeaff73d81987fdad635f97b9244494fbd96c0620345be1e81dde";
@@ -438,6 +486,7 @@ const REVIEWER_M11_PRE_DECISIONS_DIGEST: &str =
 const REVIEWER_M11_PRE_BLOCKING: &str =
     include_str!("../../../data/templates/history/reviewer-m11-pre-blocking.md");
 
+#[cfg(test)]
 /// The SHA-256 of [`REVIEWER_M11_PRE_BLOCKING`].
 const REVIEWER_M11_PRE_BLOCKING_DIGEST: &str =
     "f87b60fe4db2564b63bc4818a5fde968b8517feff25e0472ab3a1947da1ce424";
@@ -452,6 +501,7 @@ const REVIEWER_M14_PRE_NEUTRAL_DIGEST: &str =
     "581892204da267a1d07c9e04665cfb78a1adab0346e0017082182946e23b80d2";
 
 /// The reviewer's retired defaults.
+#[cfg(test)]
 const REVIEWER_OLD: &[&str] = &[
     REVIEWER_M11_PRE_BLOCKING_DIGEST,
     REVIEWER_M11_PRE_DECISIONS_DIGEST,
@@ -461,6 +511,11 @@ const REVIEWER_OLD: &[&str] = &[
     REVIEWER_M11_SCOPE_DIGEST,
     REVIEWER_M14_PRE_NEUTRAL_DIGEST,
 ];
+
+/// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
+/// defaults were never installed by a release, so a build no longer carries them.
+#[cfg(not(test))]
+const REVIEWER_OLD: &[&str] = &[REVIEWER_M14_PRE_NEUTRAL_DIGEST];
 
 /// The prompts this build ships, in the order `shprd prompts list` prints them.
 pub const SHIPPED: [ShippedPrompt; 4] = [

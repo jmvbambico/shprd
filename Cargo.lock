@@ -1971,6 +1971,7 @@ dependencies = [
  "shprd-git",
  "shprd-mux",
  "shprd-remote",
+ "shprd-server",
  "shprd-views",
  "shprd-watch",
  "tempfile",

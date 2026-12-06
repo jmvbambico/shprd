@@ -11,15 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shprd_core::ask::AskKind;
 use shprd_core::state::TaskStatus;
+#[cfg(feature = "export-ts")]
 use ts_rs::TS;
 
 /// Where a task sits in the run, as the web reads it.
 ///
 /// It is the fold's [`TaskStatus`] with `Serialize` and a TypeScript type on
 /// it; nothing derives it here, so the board and the CLI never disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "TaskStatusDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TaskStatusDto.ts"))]
 pub enum TaskStatusDto {
     /// Added to the plan, no agent has run it.
     Queued,
@@ -59,9 +61,10 @@ impl From<TaskStatus> for TaskStatusDto {
 /// It is [`shprd_views::derived::DerivedStatus`] with a TypeScript type on it:
 /// the service derives it from the fold and hands it to the client beside the
 /// stored [`TaskStatusDto`], so a card and the CLI's `status` never disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "DerivedStatusDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "DerivedStatusDto.ts"))]
 pub enum DerivedStatusDto {
     /// Added, nothing started on it.
     ToDo,
@@ -105,9 +108,10 @@ impl From<shprd_views::derived::DerivedStatus> for DerivedStatusDto {
 /// It is [`shprd_views::derived::Need`] with a TypeScript type on it: an ask,
 /// something shprd found, an agent that went quiet, no agent left, or a
 /// provider cut whose retries are used up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "NeedKindDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "NeedKindDto.ts"))]
 pub enum NeedKindDto {
     /// Something shprd found that only the person can settle.
     Attention,
@@ -139,9 +143,10 @@ impl From<shprd_views::derived::Need> for NeedKindDto {
 }
 
 /// What an agent reported about an attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "ReportStatusDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReportStatusDto.ts"))]
 pub enum ReportStatusDto {
     /// The attempt finished its scope and is ready to integrate.
     Completed,
@@ -165,9 +170,10 @@ impl From<shprd_core::event::ReportStatus> for ReportStatusDto {
 }
 
 /// How bad a gate finding is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "SeverityDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SeverityDto.ts"))]
 pub enum SeverityDto {
     /// Must be fixed before integration.
     Critical,
@@ -194,8 +200,9 @@ impl From<shprd_core::event::Severity> for SeverityDto {
 }
 
 /// The run's identity, as the header of a board shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "RunDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RunDto.ts"))]
 pub struct RunDto {
     /// Run identifier.
     pub id: String,
@@ -212,8 +219,9 @@ pub struct RunDto {
 /// It is the smallest thing that lets a board say what went wrong instead of
 /// showing an empty board: which task, which step, and the error the step was
 /// given.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "FailedStepDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "FailedStepDto.ts"))]
 pub struct FailedStepDto {
     /// The task the step was about; empty when it was the pass's own failure.
     pub task: String,
@@ -229,8 +237,9 @@ pub struct FailedStepDto {
 /// was for that task, so the failure would otherwise be invisible: it is in the
 /// service's own output at best, and `/api/state` shows the tasks as they were.
 /// This is that pass, mirrored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LastTickDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LastTickDto.ts"))]
 pub struct LastTickDto {
     /// When the pass finished, ms since the Unix epoch.
     pub at_ms: u64,
@@ -241,8 +250,9 @@ pub struct LastTickDto {
 }
 
 /// One task of the run plan, with its progress.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TaskDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TaskDto.ts"))]
 pub struct TaskDto {
     /// Task id.
     pub id: String,
@@ -265,12 +275,12 @@ pub struct TaskDto {
     pub deps: Vec<String>,
     /// Why a human dropped it, once one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub dropped_reason: Option<String>,
     /// The last progress line an agent recorded, with how far it said it had
     /// got.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub last_status: Option<TaskProgressDto>,
     /// Attempts made so far, in order.
     pub attempts: Vec<AttemptDto>,
@@ -280,16 +290,16 @@ pub struct TaskDto {
     /// landing merges the branch into its base and opens nothing, so a card
     /// that drew a pull request row for it would be inventing one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub pr: Option<TaskPrDto>,
     /// The id of the space this task belongs to (`spaces[].id`): the one
     /// repository this service serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub space: Option<String>,
     /// A short group word for the Graph view, from a `phase:<word>` tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub phase: Option<String>,
     /// True exactly when a person accepted the task's newest failure with an
     /// `integrate_after_failed_gate` override: it then reads Ready and Accept is
@@ -302,7 +312,7 @@ pub struct TaskDto {
     /// button is offered disabled with this reason rather than recording an
     /// approval that landing then refuses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub accept_blocked: Option<String>,
     /// True when `accept_blocked` is a same-vendor review
     /// (`RuleError::ReviewNotIndependent`): a person's override releases the
@@ -336,9 +346,10 @@ pub struct TaskDto {
 ///
 /// It is the fold's [`shprd_core::state::PrInfo::merged`] as a word: a board row
 /// has room for two states and a person decides by them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "PrStateDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "PrStateDto.ts"))]
 pub enum PrStateDto {
     /// The forge has not merged it, and landing still waits on it.
     Open,
@@ -354,8 +365,9 @@ pub enum PrStateDto {
 /// The per-task workflow gives every task its own pull request into the run's
 /// base branch, so this is where a person goes to read, approve or merge the
 /// work. A task that landed locally has none.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TaskPrDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TaskPrDto.ts"))]
 pub struct TaskPrDto {
     /// The forge's number for it, as a person writes it (`#12`).
     pub number: u64,
@@ -376,18 +388,19 @@ pub struct TaskPrDto {
 /// waits. It reads the log alone: a task whose agent went quiet without saying
 /// ready reads as Working here rather than claiming an agent stopped, since the
 /// snapshot handler has no terminal to look at (the service's own tick does).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TaskDerivedDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TaskDerivedDto.ts"))]
 pub struct TaskDerivedDto {
     /// The eight-word status a row shows.
     pub status: DerivedStatusDto,
     /// Why it needs the person, when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub need: Option<NeedKindDto>,
     /// The row's second line, at most 40 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub reason: Option<String>,
     /// Whether the row is the person's. A row the coordinator settles itself
     /// (an operational card, a stopped agent) still reads Needs you, so the
@@ -398,9 +411,10 @@ pub struct TaskDerivedDto {
 }
 
 /// The word on a task's review button (`TaskDto::row_action`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "RowActionDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RowActionDto.ts"))]
 pub enum RowActionDto {
     /// The task waits on the person: the button reads Accept.
     Accept,
@@ -421,22 +435,24 @@ fn yes() -> bool {
 ///
 /// It is what a board row shows under the task's name — "halfway, 50%" — and it
 /// never moves the task's derived status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TaskProgressDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TaskProgressDto.ts"))]
 pub struct TaskProgressDto {
     /// The short line the agent reported, trimmed and capped.
     pub message: String,
     /// How far along it said the task was, from 0 to 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub progress: Option<u8>,
     /// The log sequence that recorded it.
     pub seq: u64,
 }
 
 /// One attempt at a task.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AttemptDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AttemptDto.ts"))]
 pub struct AttemptDto {
     /// Attempt number, starting at 1.
     pub n: u32,
@@ -444,7 +460,7 @@ pub struct AttemptDto {
     pub agent: String,
     /// Model the agent ran on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub model: Option<String>,
     /// Worktree the agent worked in.
     pub worktree: String,
@@ -452,7 +468,7 @@ pub struct AttemptDto {
     pub branch: String,
     /// The agent's report, once it has reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub report: Option<ReportDto>,
     /// Gates run against this attempt, in order.
     pub gates: Vec<GateDto>,
@@ -461,8 +477,9 @@ pub struct AttemptDto {
 }
 
 /// What an agent reported about an attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ReportDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReportDto.ts"))]
 pub struct ReportDto {
     /// Outcome of the attempt.
     pub status: ReportStatusDto,
@@ -481,7 +498,7 @@ pub struct ReportDto {
     pub changed_paths: Vec<String>,
     /// Commit the agent made, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub commit: Option<String>,
     /// Skills the agent used.
     pub skills_used: Vec<String>,
@@ -496,8 +513,9 @@ pub struct ReportDto {
 /// It is the worker's own record of a check — the gate's name, the command, its
 /// exit code and the tail of what it printed — so a person reading the accept
 /// card sees what ran rather than a claim that it passed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "CheckDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "CheckDto.ts"))]
 pub struct CheckDto {
     /// The gate's name, e.g. `tests` or `lint`.
     pub gate: String,
@@ -505,15 +523,16 @@ pub struct CheckDto {
     pub command: String,
     /// Its exit code, or `null` when a timeout killed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub exit_code: Option<i32>,
     /// The last lines it printed, capped.
     pub output_tail: String,
 }
 
 /// The outcome of one gate against one attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "GateDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "GateDto.ts"))]
 pub struct GateDto {
     /// Gate name.
     pub gate: String,
@@ -529,8 +548,9 @@ pub struct GateDto {
 }
 
 /// One finding a gate reported.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "FindingDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "FindingDto.ts"))]
 pub struct FindingDto {
     /// How bad it is.
     pub severity: SeverityDto,
@@ -538,16 +558,17 @@ pub struct FindingDto {
     pub title: String,
     /// Where it is, e.g. `crates/shprd-core/src/log.rs:42`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub location: Option<String>,
     /// The full detail, including what to do about it.
     pub detail: String,
 }
 
 /// What the person may say about one finding or decision of a review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "RemarkAnswerDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RemarkAnswerDto.ts"))]
 pub enum RemarkAnswerDto {
     /// Seen, and it is what the person wants.
     AcceptedAsIs,
@@ -587,8 +608,9 @@ impl TryFrom<RemarkAnswerDto> for shprd_core::review::RemarkAnswer {
 
 /// A choice the worker disclosed, listed for the person to confirm on the
 /// "ready to land" card, apart from the review's findings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "DecisionDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "DecisionDto.ts"))]
 pub struct DecisionDto {
     /// Its place in the review, counted from 1; what an answer names.
     pub index: u32,
@@ -598,7 +620,7 @@ pub struct DecisionDto {
     pub detail: String,
     /// The person's answer, once there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub answer: Option<RemarkAnswerDto>,
 }
 
@@ -614,8 +636,9 @@ impl From<shprd_core::review::DecisionToConfirm> for DecisionDto {
 }
 
 /// The decisions of one attempt's review, for the "ready to land" card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "DecisionsDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "DecisionsDto.ts"))]
 pub struct DecisionsDto {
     /// The attempt whose review it is.
     pub attempt: u32,
@@ -626,8 +649,9 @@ pub struct DecisionsDto {
 /// Answer one finding or decision of a task's review.
 ///
 /// The service records it as an event; the first answer to a remark stands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AnswerRemarkRequest.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AnswerRemarkRequest.ts"))]
 pub struct AnswerRemarkRequest {
     /// The attempt whose review it is.
     pub attempt: u32,
@@ -640,9 +664,10 @@ pub struct AnswerRemarkRequest {
 }
 
 /// What kind of remark an answer is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "RemarkOfDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RemarkOfDto.ts"))]
 pub enum RemarkOfDto {
     /// A defect the reviewer found.
     Finding,
@@ -661,8 +686,9 @@ impl AnswerRemarkRequest {
 }
 
 /// A review handed to a reviewer for an attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ReviewDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReviewDto.ts"))]
 pub struct ReviewDto {
     /// The agent string the review was handed to.
     pub reviewer: String,
@@ -671,8 +697,9 @@ pub struct ReviewDto {
 }
 
 /// What the run knows about one agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AgentDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AgentDto.ts"))]
 pub struct AgentDto {
     /// The agent's id.
     pub id: String,
@@ -680,18 +707,19 @@ pub struct AgentDto {
     pub dry: bool,
     /// Why it is dry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub dry_reason: Option<String>,
     /// When it is expected back, ms since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub dry_until_ms: Option<u64>,
 }
 
 /// What an agent is waiting for, as a card shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "AskKindDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AskKindDto.ts"))]
 pub enum AskKindDto {
     /// The agent asks a question and waits for an answer.
     Question,
@@ -715,8 +743,9 @@ impl From<AskKind> for AskKindDto {
 }
 
 /// One ask still waiting for the person.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AskDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AskDto.ts"))]
 pub struct AskDto {
     /// Its id, unique inside the task.
     pub id: String,
@@ -732,21 +761,23 @@ pub struct AskDto {
     pub created_at_ms: u64,
     /// When it stops being open, ms since the Unix epoch, when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub expires_at_ms: Option<u64>,
 }
 
 /// What `GET /api/asks` answers with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AskListDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AskListDto.ts"))]
 pub struct AskListDto {
     /// Every open ask, oldest first.
     pub asks: Vec<AskDto>,
 }
 
 /// The body of `POST /api/asks/answer`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AnswerAsk.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AnswerAsk.ts"))]
 pub struct AnswerAsk {
     /// The task the ask belongs to.
     pub task: String,
@@ -758,8 +789,9 @@ pub struct AnswerAsk {
 }
 
 /// What answering an ask answers with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AskReply.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AskReply.ts"))]
 pub struct AskReply {
     /// True; a refusal answers with [`ErrorBody`] and a failure status.
     pub ok: bool,
@@ -768,12 +800,13 @@ pub struct AskReply {
 }
 
 /// Something waiting on a human.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "NeedDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "NeedDto.ts"))]
 pub struct NeedDto {
     /// The task it concerns, when it is not run-wide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub task: Option<String>,
     /// What needs deciding.
     pub body: String,
@@ -803,9 +836,10 @@ pub struct NeedDto {
 }
 
 /// What a row of the person's needs list is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "NeedsYouKindDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "NeedsYouKindDto.ts"))]
 pub enum NeedsYouKindDto {
     /// A task that needs the person.
     #[default]
@@ -822,14 +856,15 @@ pub enum NeedsYouKindDto {
 }
 
 /// One row of the person's needs list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "NeedsYouItemDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "NeedsYouItemDto.ts"))]
 pub struct NeedsYouItemDto {
     /// What the row is about.
     pub kind: NeedsYouKindDto,
     /// The task, for a task row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub task: Option<String>,
     /// The card's key, for a run-wide row (cards with one key are one row).
     #[serde(default)]
@@ -843,8 +878,9 @@ pub struct NeedsYouItemDto {
 /// Every client draws `items` and shows `count`: the badge cannot say 2 beside
 /// a list that is empty. `count` is the items that are not `ready` (a Ready
 /// task is listed, and counted apart in the board's Ready count).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "NeedsYouDto.ts")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "NeedsYouDto.ts"))]
 pub struct NeedsYouDto {
     /// How many items need the person (every item but `ready`).
     pub count: u32,
@@ -855,9 +891,10 @@ pub struct NeedsYouDto {
 /// Whether a card asks the person to choose or only tells them something.
 ///
 /// It is [`shprd_views::cards::CardKind`] with a TypeScript type on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "CardKindDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "CardKindDto.ts"))]
 pub enum CardKindDto {
     /// shprd stopped and the person chooses.
     #[default]
@@ -883,8 +920,9 @@ impl From<shprd_views::cards::CardKind> for CardKindDto {
 /// It is the small part of the run a UI draws — the run's identity, every task
 /// with its attempts, the agents' dry marks, and what is waiting on a human. A
 /// client that needs the whole log asks [`ChangeDto`] instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SnapshotDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SnapshotDto.ts"))]
 pub struct SnapshotDto {
     /// The log sequence this snapshot was folded up to.
     pub seq: u64,
@@ -894,7 +932,7 @@ pub struct SnapshotDto {
     /// response's headers (a Herdr mod's `fetch`). `None` when the board was not
     /// served through the cache (a fold read directly, a test).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub version: Option<String>,
     /// The run's identity, once it has started; `null` before `shprd run start`.
     #[serde(default)]
@@ -903,17 +941,17 @@ pub struct SnapshotDto {
     /// repository. A pass that failed a step is what a board shows as
     /// "something went wrong", rather than an unchanged board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub last_tick: Option<LastTickDto>,
     /// The shprd version the installed desktop layout was just brought up to, when
     /// this service's start did it. The desktop tells the person once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub layout_updated: Option<String>,
     /// What the person can do about a board that cannot advance on its own —
     /// no run started, for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub hint: Option<String>,
     /// Every task, in id order.
     pub tasks: Vec<TaskDto>,
@@ -926,7 +964,7 @@ pub struct SnapshotDto {
     /// What is waiting on the person, as one list with its count. Absent from an
     /// old service: a client then counts for itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub needs_you: Option<NeedsYouDto>,
     /// Whether the run has finished.
     pub finished: bool,
@@ -934,7 +972,7 @@ pub struct SnapshotDto {
     /// dropped: the one card besides a protected-path accept that is the
     /// person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub integration_pr: Option<IntegrationPrDto>,
     /// The spaces the sidebar's tree draws: one per repository this service
     /// serves.
@@ -951,8 +989,9 @@ pub struct SnapshotDto {
 }
 
 /// The run's integration pull request, as the board's "For you" draws it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "IntegrationPrDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "IntegrationPrDto.ts"))]
 pub struct IntegrationPrDto {
     /// The branch the pull request merges into.
     pub base: String,
@@ -962,18 +1001,19 @@ pub struct IntegrationPrDto {
     pub landed: u32,
     /// The pull request's forge URL, when the forge has one open for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub url: Option<String>,
     /// The head commit the pull request was checked clean and green at, when the
     /// forge said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub head: Option<String>,
 }
 
 /// One space of the sidebar's tree: a repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SpaceDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SpaceDto.ts"))]
 pub struct SpaceDto {
     /// Its id, which a task's `space` and an agent's `space` name.
     pub id: String,
@@ -988,18 +1028,19 @@ pub struct SpaceDto {
     /// repository (`shprd · <repo>`), so a window can select that real space.
     /// Absent when the host was not asked or has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub herdr_id: Option<String>,
     /// That space's real name in Herdr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub herdr_name: Option<String>,
 }
 
 /// One space as `GET /api/live-agents` lists it: the repository's [`SpaceDto`]
 /// plus the repo id the web keys `?repo=` on and what its board counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LiveSpaceDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LiveSpaceDto.ts"))]
 pub struct LiveSpaceDto {
     /// The repository id: the key every `?repo=` route takes. The space `id` is
     /// `sp-<folder name>` and can collide across two folders of one name; this
@@ -1015,11 +1056,11 @@ pub struct LiveSpaceDto {
     pub branch: String,
     /// Herdr's own id for the space, when the host has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub herdr_id: Option<String>,
     /// That space's real name in Herdr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub herdr_name: Option<String>,
     /// How many tasks are working now (derived status `working`).
     pub working: u32,
@@ -1033,8 +1074,9 @@ pub struct LiveSpaceDto {
 
 /// One task row of `GET /api/live-agents`: enough to name what an agent works
 /// on and to say whether the task needs the person.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LiveTaskDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LiveTaskDto.ts"))]
 pub struct LiveTaskDto {
     /// Task id.
     pub id: String,
@@ -1042,7 +1084,7 @@ pub struct LiveTaskDto {
     pub title: String,
     /// The space it belongs to (`spaces[].id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub space: Option<String>,
     /// Where it is in its lifecycle, as the log stores it.
     pub status: TaskStatusDto,
@@ -1052,8 +1094,9 @@ pub struct LiveTaskDto {
 }
 
 /// One repository's board as `GET /api/live-agents` reads it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LiveViewDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LiveViewDto.ts"))]
 pub struct LiveViewDto {
     /// The repository's space (one).
     pub spaces: Vec<LiveSpaceDto>,
@@ -1066,8 +1109,9 @@ pub struct LiveViewDto {
 }
 
 /// One repository in `GET /api/live-agents`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LiveRepoDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LiveRepoDto.ts"))]
 pub struct LiveRepoDto {
     /// The repository id (`?repo=`).
     pub repo: String,
@@ -1079,21 +1123,23 @@ pub struct LiveRepoDto {
 }
 
 /// The answer of `GET /api/live-agents`: every repository's agents and needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LiveAgentsDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LiveAgentsDto.ts"))]
 pub struct LiveAgentsDto {
     /// Every repository this service serves.
     pub repos: Vec<LiveRepoDto>,
     /// The version of this answer: send it back as `?since=` (or `If-None-Match`)
     /// to get a `304` while nothing moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub version: Option<String>,
 }
 
 /// One repository in `GET /api/repos`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "RepoDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RepoDto.ts"))]
 pub struct RepoDto {
     /// The stable id: the key every `?repo=` route takes.
     pub id: String,
@@ -1103,7 +1149,7 @@ pub struct RepoDto {
     pub dir: String,
     /// How many tasks its ledger holds, when readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub tasks: Option<usize>,
     /// The folder's name, for display.
     pub name: String,
@@ -1112,16 +1158,18 @@ pub struct RepoDto {
 }
 
 /// The answer of `GET /api/repos`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ReposDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReposDto.ts"))]
 pub struct ReposDto {
     /// Every repository this service serves.
     pub repos: Vec<RepoDto>,
 }
 
 /// One agent the host has: a worker, a reviewer, or the coordinator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LiveAgentDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LiveAgentDto.ts"))]
 pub struct LiveAgentDto {
     /// The id `GET /api/agents/{id}/output` takes.
     pub id: String,
@@ -1140,15 +1188,15 @@ pub struct LiveAgentDto {
     pub terminal: String,
     /// When it started, ms since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub started_ms: Option<u64>,
     /// When its program ended, when it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub ended_ms: Option<u64>,
     /// When it entered its current state, ms since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub since_ms: Option<u64>,
 }
 
@@ -1156,8 +1204,9 @@ pub struct LiveAgentDto {
 ///
 /// It is the read-only fallback for a client that cannot bind a terminal; a
 /// finished agent's output stays readable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AgentOutputDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AgentOutputDto.ts"))]
 pub struct AgentOutputDto {
     /// The agent's id.
     pub id: String,
@@ -1168,8 +1217,9 @@ pub struct AgentOutputDto {
 }
 
 /// What `POST /api/agents/{id}/attach` answers: what to bind a real terminal to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AgentAttachDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AgentAttachDto.ts"))]
 pub struct AgentAttachDto {
     /// The agent's id.
     pub id: String,
@@ -1184,8 +1234,9 @@ pub struct AgentAttachDto {
 /// `id` is the handshake: a client that read `service.json`'s `port` checks it
 /// here before it sends the token, so it never sends a secret to whatever else
 /// happens to hold that port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "HealthDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "HealthDto.ts"))]
 pub struct HealthDto {
     /// Always true; a failing service does not answer at all.
     pub ok: bool,
@@ -1193,7 +1244,7 @@ pub struct HealthDto {
     /// caller that is not on loopback: the id is the local handshake's, and a
     /// public caller has no use for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub id: Option<String>,
     /// The service's version.
     pub version: String,
@@ -1205,12 +1256,13 @@ pub struct HealthDto {
 /// board asks for a title, a scope and an acceptance line, and the service names
 /// the task from the title (see [`crate::tasks::task_id`]). A caller that does
 /// have an id — a script porting a plan — sends it and the service keeps it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "NewTaskDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "NewTaskDto.ts"))]
 pub struct NewTaskDto {
     /// The id to store it under, when the caller has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub id: Option<String>,
     /// One-line title.
     pub title: String,
@@ -1232,8 +1284,9 @@ pub struct NewTaskDto {
 }
 
 /// The body of `POST /api/agents`: the program to start in a new tab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AgentOpenDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AgentOpenDto.ts"))]
 pub struct AgentOpenDto {
     /// The harness id to start, e.g. `claude`.
     pub program: String,
@@ -1249,8 +1302,9 @@ pub struct AgentOpenDto {
 /// id, and the words the tab is named with. It is [`AgentDto`]'s tab counterpart,
 /// not the same thing: that one is the run's record of an agent, this one is a
 /// host tab that runs one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "AgentTabDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "AgentTabDto.ts"))]
 pub struct AgentTabDto {
     /// The harness id that was started, e.g. `claude`.
     pub program: String,
@@ -1261,8 +1315,9 @@ pub struct AgentTabDto {
 }
 
 /// One file a task's branch changed, with its line counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "FileChangeDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "FileChangeDto.ts"))]
 pub struct FileChangeDto {
     /// The path, repo-relative.
     pub path: String,
@@ -1275,8 +1330,9 @@ pub struct FileChangeDto {
 }
 
 /// One commit on a task's branch: its short hash and its subject line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "CommitDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "CommitDto.ts"))]
 pub struct CommitDto {
     /// The abbreviated hash.
     pub sha: String,
@@ -1289,8 +1345,9 @@ pub struct CommitDto {
 /// It is the task's branch against its base, read from the merge base, so the
 /// numbers are the work the task did rather than everything its base moved
 /// since. The accept card draws it as a count line and a list of paths.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TaskChangesDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TaskChangesDto.ts"))]
 pub struct TaskChangesDto {
     /// The task the changes belong to.
     pub task: String,
@@ -1326,8 +1383,9 @@ pub const COMMITS_LISTED: usize = 5;
 /// The change channel carries only what tells a client whether it must refetch
 /// the snapshot: the position, the kind, and the task if the event named one.
 /// A client that needs the payload reads the snapshot or the log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "EventNoticeDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "EventNoticeDto.ts"))]
 pub struct EventNoticeDto {
     /// The event's position in the log.
     pub seq: u64,
@@ -1337,13 +1395,14 @@ pub struct EventNoticeDto {
     pub kind: String,
     /// The task it named, when it named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub task: Option<String>,
 }
 
 /// What `GET /api/changes` and the WebSocket answer with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChangeDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChangeDto.ts"))]
 pub struct ChangeDto {
     /// The log's last sequence after the change.
     pub seq: u64,
@@ -1357,9 +1416,10 @@ pub struct ChangeDto {
 /// client can never reach past the verbs the CLI already has. The handler does
 /// not implement any of them itself — `actions` does, against the same fold and
 /// log the CLI writes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[ts(export_to = "Action.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "Action.ts"))]
 pub enum Action {
     /// Add a task to the run plan, as `shprd agent task add` does.
     ///
@@ -1371,7 +1431,7 @@ pub enum Action {
         /// Task id, e.g. `M1.6`. Left out, the service assigns the next free
         /// `T<n>` and the reply's `task` carries it.
         #[serde(default)]
-        #[ts(optional)]
+        #[cfg_attr(feature = "export-ts", ts(optional))]
         task: Option<String>,
         /// One-line title.
         title: String,
@@ -1406,7 +1466,7 @@ pub enum Action {
         msg: String,
         /// How far along the task is, from 0 to 100.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(feature = "export-ts", ts(optional))]
         progress: Option<u8>,
     },
     /// Start a task's first attempt, as `shprd agent spawn --task` does.
@@ -1683,8 +1743,9 @@ impl Action {
 }
 
 /// What a successful action answers with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ActionReply.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ActionReply.ts"))]
 pub struct ActionReply {
     /// True; a refused action answers with [`ErrorBody`] and a failure status.
     pub ok: bool,
@@ -1692,7 +1753,7 @@ pub struct ActionReply {
     pub seq: u64,
     /// The task the action was about, folded as it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub task: Option<TaskDto>,
     /// The tasks a `task.drop_many` dropped, in the order asked.
     #[serde(default)]
@@ -1703,9 +1764,10 @@ pub struct ActionReply {
 }
 
 /// Why a request was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "ErrorCode.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ErrorCode.ts"))]
 pub enum ErrorCode {
     /// The token was missing or wrong.
     Unauthorized,
@@ -1738,8 +1800,9 @@ pub enum ErrorCode {
 }
 
 /// The body of every refusal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ErrorBody.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ErrorBody.ts"))]
 pub struct ErrorBody {
     /// Why the request was refused.
     pub code: ErrorCode,
@@ -1748,9 +1811,10 @@ pub struct ErrorBody {
 }
 
 /// One message the WebSocket pushes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "WsMessage.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "WsMessage.ts"))]
 pub enum WsMessage {
     /// The first message on every socket: who this is, and where the log is.
     Hello {
@@ -1770,21 +1834,22 @@ pub enum WsMessage {
     Pong {
         /// The value the ping carried, echoed back.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(feature = "export-ts", ts(optional))]
         at: Option<i64>,
     },
 }
 
 /// One message a client may send on the WebSocket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "ClientMessage.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ClientMessage.ts"))]
 pub enum ClientMessage {
     /// Ask for a [`WsMessage::Pong`]; also a liveness check.
     Ping {
         /// A value to echo back.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[cfg_attr(feature = "export-ts", ts(optional))]
         at: Option<i64>,
     },
 }
@@ -1794,9 +1859,10 @@ pub enum ClientMessage {
 /// The page watches a pane: the service reads the pane's screen and pushes it
 /// whole the first time (and after a `resync`), then only what changed. Nothing
 /// here resizes the pane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "TerminalServerMsg.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TerminalServerMsg.ts"))]
 pub enum TerminalServerMsg {
     /// The first message: which pane this socket is attached to.
     Hello {
@@ -1848,9 +1914,10 @@ pub enum TerminalServerMsg {
 }
 
 /// One message a client may send on the terminal socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "TerminalClientMsg.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TerminalClientMsg.ts"))]
 pub enum TerminalClientMsg {
     /// Ask to type. A socket only watches until this is sent (once, on the
     /// first key the person presses).
@@ -1876,9 +1943,10 @@ pub enum TerminalClientMsg {
 ///
 /// The same names `shprd settings show` prints: `task`, `repo_entry`, `you`,
 /// `legacy`, `repo_file` and `built_in`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "SettingsSourceDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SettingsSourceDto.ts"))]
 pub enum SettingsSourceDto {
     /// The task's own record.
     Task,
@@ -1902,13 +1970,17 @@ pub enum SettingsSourceDto {
 /// `value` is a string, a number, a boolean or a list of strings, as the key
 /// takes; both it and `source` are `null` when nothing sets the key, because a
 /// settings page has to draw an unset field too.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SettingsValueDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SettingsValueDto.ts"))]
 pub struct SettingsValueDto {
     /// The key's canonical dotted name, e.g. `roles.worker.agent`.
     pub key: String,
     /// The value, or `null` when nothing sets it.
-    #[ts(type = "string | number | boolean | Array<string> | null")]
+    #[cfg_attr(
+        feature = "export-ts",
+        ts(type = "string | number | boolean | Array<string> | null")
+    )]
     pub value: Option<Value>,
     /// The layer that set it, or `null`.
     pub source: Option<SettingsSourceDto>,
@@ -1919,17 +1991,21 @@ pub struct SettingsValueDto {
     /// clears a key in "this repo" (a program switch clearing the old program's
     /// model) can tell the key will not be left unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "string | number | boolean | Array<string>")]
+    #[cfg_attr(
+        feature = "export-ts",
+        ts(optional, type = "string | number | boolean | Array<string>")
+    )]
     pub yours: Option<Value>,
 }
 
 /// Every setting the service resolved, with where each value came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SettingsDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SettingsDto.ts"))]
 pub struct SettingsDto {
     /// The name this repository's entry is keyed by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub repo: Option<String>,
     /// Every key, in the order a settings page draws them.
     pub values: Vec<SettingsValueDto>,
@@ -1945,7 +2021,7 @@ pub struct SettingsDto {
     /// another vendor, so it says so here rather than showing a clean bill of
     /// health.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub not_checked: Option<String>,
 }
 
@@ -1955,15 +2031,19 @@ pub struct SettingsDto {
 /// writes this repository's entry instead of the person's own defaults. A
 /// repository's committed file is never written through the API: changing it is
 /// a commit in that repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SettingsPutDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SettingsPutDto.ts"))]
 pub struct SettingsPutDto {
     /// The key to write, e.g. `tasks.merge`.
     pub key: String,
     /// The value to store, or absent to remove the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "string | number | boolean | Array<string>")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    #[cfg_attr(
+        feature = "export-ts",
+        ts(type = "string | number | boolean | Array<string>")
+    )]
     pub value: Option<Value>,
     /// Write this repository's entry instead of the person's own defaults.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1976,15 +2056,19 @@ pub struct SettingsPutDto {
 }
 
 /// One more key of a [`SettingsPutDto`] write.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SettingsAlsoDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SettingsAlsoDto.ts"))]
 pub struct SettingsAlsoDto {
     /// The key to write.
     pub key: String,
     /// The value to store, or absent to remove the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "string | number | boolean | Array<string>")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    #[cfg_attr(
+        feature = "export-ts",
+        ts(type = "string | number | boolean | Array<string>")
+    )]
     pub value: Option<Value>,
 }
 
@@ -1993,8 +2077,9 @@ pub struct SettingsAlsoDto {
 /// `state` says whether the file is exactly the words this build ships
 /// (`default`) or the person's own (`edited`); `path` is the file an editor
 /// opens, and `text` is what an agent is given.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "PromptDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "PromptDto.ts"))]
 pub struct PromptDto {
     /// The id the prompt is stored under.
     pub id: String,
@@ -2007,9 +2092,10 @@ pub struct PromptDto {
 }
 
 /// Whether one prompt file is the shipped default or the person's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "PromptStateDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "PromptStateDto.ts"))]
 pub enum PromptStateDto {
     /// The file holds exactly the words this build ships.
     Default,
@@ -2022,8 +2108,9 @@ pub enum PromptStateDto {
 }
 
 /// One prompt write: the words to store over the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "PromptPutDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "PromptPutDto.ts"))]
 pub struct PromptPutDto {
     /// The role's standing words, exactly as they should be stored.
     pub text: String,
@@ -2035,34 +2122,36 @@ pub struct PromptPutDto {
 /// The words themselves are not in the list — four prompts' standing text is a
 /// lot to send for a page that shows one at a time — so a client reads the one
 /// it opens with [`PromptDto`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "PromptSummaryDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "PromptSummaryDto.ts"))]
 pub struct PromptSummaryDto {
     /// The id it is stored under.
     pub id: String,
     /// One line about the role, when this build ships this prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub about: Option<String>,
     /// The file it lives in.
     pub path: String,
     /// Whether the file is the shipped default or the person's own words, when
     /// it could be read at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub state: Option<PromptStateDto>,
     /// Whether this build ships a prompt under this id.
     pub shipped: bool,
     /// Why the file cannot be used, when it cannot: a person's own file is never
     /// dropped from the list without a word about why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub problem: Option<String>,
 }
 
 /// What `GET /api/prompts` answers with: every prompt this machine has.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "PromptListDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "PromptListDto.ts"))]
 pub struct PromptListDto {
     /// The prompts, the shipped ones first, then the person's own by id.
     pub prompts: Vec<PromptSummaryDto>,
@@ -2074,8 +2163,9 @@ pub struct PromptListDto {
 /// It is the picker's data, served by the service for the same reason the
 /// settings are: the mod has no data directory of its own, and a picker that
 /// guessed at a program's models would offer ones it cannot run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ProgramDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ProgramDto.ts"))]
 pub struct ProgramDto {
     /// The harness id, e.g. `claude`.
     pub id: String,
@@ -2100,7 +2190,7 @@ pub struct ProgramDto {
     pub models_source: ModelsSourceDto,
     /// Why there are no models, when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub models_note: Option<String>,
     /// The effort levels the program takes overall, lowest first.
     pub efforts: Vec<String>,
@@ -2110,13 +2200,14 @@ pub struct ProgramDto {
     pub permissions: Vec<PermissionDto>,
     /// The access mode a role gets when it names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub default_permission: Option<String>,
 }
 
 /// One model a program's catalog lists, with the levels it takes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ModelChoiceDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ModelChoiceDto.ts"))]
 pub struct ModelChoiceDto {
     /// The name the program's model flag takes.
     pub id: String,
@@ -2126,7 +2217,7 @@ pub struct ModelChoiceDto {
     pub efforts: Vec<String>,
     /// The level it starts at when a role names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub default_effort: Option<String>,
     /// Whether the model has a speed tier of its own.
     pub fast: bool,
@@ -2135,13 +2226,14 @@ pub struct ModelChoiceDto {
     /// when no family claims it. The cross-vendor rule reads this, so a
     /// picker can choose a default that does not break it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub vendor: Option<String>,
 }
 
 /// One access mode a program offers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "PermissionDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "PermissionDto.ts"))]
 pub struct PermissionDto {
     /// The program's own word for the mode, e.g. `auto`.
     pub id: String,
@@ -2150,9 +2242,10 @@ pub struct PermissionDto {
 }
 
 /// Where a program's model list came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "ModelsSourceDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ModelsSourceDto.ts"))]
 pub enum ModelsSourceDto {
     /// A static list in the shipped data, e.g. `data/models/claude.toml`.
     Static,
@@ -2166,20 +2259,22 @@ pub enum ModelsSourceDto {
 }
 
 /// What `GET /api/roster` answers with: the programs a role may run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "RosterDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RosterDto.ts"))]
 pub struct RosterDto {
     /// One entry per `data/harness/*.toml`.
     pub programs: Vec<ProgramDto>,
     /// Why there are no programs, when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub note: Option<String>,
 }
 
 /// What one write did, and the settings as they now resolve.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SettingsWriteDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SettingsWriteDto.ts"))]
 pub struct SettingsWriteDto {
     /// What happened to the key.
     pub outcome: SettingsOutcomeDto,
@@ -2193,8 +2288,9 @@ pub struct SettingsWriteDto {
 /// the word `user` or `assistant`, and each tool the agent ran is beside its
 /// words rather than a row of its own, because a person reads what the agent
 /// said and only glances at what it ran.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatMessageDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatMessageDto.ts"))]
 pub struct ChatMessageDto {
     /// Who said it: `user` or `assistant`.
     pub role: String,
@@ -2209,13 +2305,14 @@ pub struct ChatMessageDto {
     /// the order they were sent. The words above never name them: a client
     /// draws one chip per path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[ts(optional = nullable)]
+    #[cfg_attr(feature = "export-ts", ts(optional = nullable))]
     pub attachments: Vec<String>,
 }
 
 /// One tool call, summarised to what a chat row shows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatToolDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatToolDto.ts"))]
 pub struct ChatToolDto {
     /// The program's own name for the tool, e.g. `Bash`.
     pub name: String,
@@ -2233,8 +2330,9 @@ pub struct ChatToolDto {
 /// A read with no cursor answers the *newest* messages, `cursor` to follow
 /// forward and `older` to go back for earlier history (`before=` on the
 /// request).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatDto.ts"))]
 pub struct ChatDto {
     /// The space asked about: `coordinator`, or a task's id.
     pub space: String,
@@ -2264,8 +2362,9 @@ pub struct ChatDto {
 }
 
 /// One choice of a waiting question.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatOptionDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatOptionDto.ts"))]
 pub struct ChatOptionDto {
     /// The choice as the dialog shows it.
     pub label: String,
@@ -2274,8 +2373,9 @@ pub struct ChatOptionDto {
 }
 
 /// A question the agent's terminal is waiting on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatQuestionDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatQuestionDto.ts"))]
 pub struct ChatQuestionDto {
     /// Names this question until it is answered; an answer carries it back.
     pub id: String,
@@ -2295,8 +2395,9 @@ pub struct ChatQuestionDto {
 }
 
 /// An answer to the question a terminal waits on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatAnswerDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatAnswerDto.ts"))]
 pub struct ChatAnswerDto {
     /// The space whose terminal waits: `coordinator`, or a task's id.
     pub space: String,
@@ -2304,17 +2405,18 @@ pub struct ChatAnswerDto {
     pub id: String,
     /// The choice, counted from 1 as the dialog numbers them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub option: Option<u32>,
     /// Words to answer with instead of a choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub text: Option<String>,
 }
 
 /// What one answer did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatAnswerReply.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatAnswerReply.ts"))]
 pub struct ChatAnswerReply {
     /// The space whose dialog got the keys.
     pub space: String,
@@ -2323,8 +2425,9 @@ pub struct ChatAnswerReply {
 }
 
 /// One chat line to type into a space's agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatSendDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatSendDto.ts"))]
 pub struct ChatSendDto {
     /// The space to type into: `coordinator`, or a task's id.
     pub space: String,
@@ -2336,33 +2439,35 @@ pub struct ChatSendDto {
     /// so the agent reads it without a permission prompt, and the message names
     /// the copy by path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub attachments: Option<Vec<ChatAttachmentDto>>,
 }
 
 /// One file to attach to a chat line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatAttachmentDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatAttachmentDto.ts"))]
 pub struct ChatAttachmentDto {
     /// The file's absolute path on the machine the service runs on. Only the
     /// local token door may name a path; a session sends `upload` instead.
     #[serde(default)]
-    #[ts(optional = nullable)]
+    #[cfg_attr(feature = "export-ts", ts(optional = nullable))]
     pub path: String,
     /// The id `POST /api/chat/upload` answered for bytes this caller sent: the
     /// way a web session attaches a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub upload: Option<String>,
     /// The name to give the copy, when not the file's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub name: Option<String>,
 }
 
 /// What one send did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatSendReply.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatSendReply.ts"))]
 pub struct ChatSendReply {
     /// The space the line went to.
     pub space: String,
@@ -2376,16 +2481,18 @@ pub struct ChatSendReply {
 }
 
 /// A request to stop a space's agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatStopDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatStopDto.ts"))]
 pub struct ChatStopDto {
     /// The space to stop: `coordinator`, or a task's id.
     pub space: String,
 }
 
 /// What one stop did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "ChatStopReply.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatStopReply.ts"))]
 pub struct ChatStopReply {
     /// The space whose agent got the Escape.
     pub space: String,
@@ -2394,9 +2501,10 @@ pub struct ChatStopReply {
 }
 
 /// What one write did to the key it named.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "SettingsOutcomeDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SettingsOutcomeDto.ts"))]
 pub enum SettingsOutcomeDto {
     /// The value is now in the scope's layer.
     Stored,
@@ -2475,6 +2583,7 @@ impl SettingsDto {
     }
 }
 
+#[cfg(feature = "export-ts")]
 /// Every type the API exports, as `(file name, file contents)`.
 ///
 /// Order does not matter: the generator writes one file per type and takes each
@@ -2855,8 +2964,9 @@ mod tests {
 /// answer carries the command to run and where the program came from, not the
 /// document: dagr reads the file and follows it. `message` is set only when
 /// there is no program, and it names the setting a person has to fix.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "GraphDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "GraphDto.ts"))]
 pub struct GraphDto {
     /// The repository the service serves.
     pub repo: String,
@@ -2864,11 +2974,11 @@ pub struct GraphDto {
     pub run_json: String,
     /// The run's identity, or `null` before `shprd run start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub run: Option<String>,
     /// The program that draws it, or `null` when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub dagr: Option<DagrDto>,
     /// The command the block runs, `[dagr, view, run_json]`; empty without a
     /// program.
@@ -2878,7 +2988,7 @@ pub struct GraphDto {
     pub setting: String,
     /// Why there is no program, in one line, when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub message: Option<String>,
 }
 
@@ -2888,46 +2998,48 @@ pub struct GraphDto {
 /// A check that failed says so (`check_ok` false with `error`); it is never
 /// shown as "up to date". `auto` is the `updates.auto` setting, which only the
 /// desktop may change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "UpdatesDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "UpdatesDto.ts"))]
 pub struct UpdatesDto {
     /// The version this service runs.
     pub installed: String,
     /// The newest release the last check found, when it found one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub latest: Option<String>,
     /// Whether `latest` is newer than `installed`.
     pub available: bool,
     /// Where that release's notes are (its page on GitHub), when one is newer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub notes_url: Option<String>,
     /// When the last check ended, ms since the Unix epoch; absent before the
     /// first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub checked_at_ms: Option<u64>,
     /// Whether the last check reached GitHub; absent before the first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub check_ok: Option<bool>,
     /// Why the last check failed, in one line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub error: Option<String>,
     /// Whether `updates.auto` is on.
     pub auto: bool,
     /// One line about the update that the page and the status row show: the
     /// hint when auto-update is off, or why shprd did not upgrade by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub note: Option<String>,
 }
 
 /// The program that draws the graph, and the probe that found it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "DagrDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "DagrDto.ts"))]
 pub struct DagrDto {
     /// The executable to run.
     pub path: String,
@@ -2936,9 +3048,10 @@ pub struct DagrDto {
 }
 
 /// Where the graph program was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "DagrOriginDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "DagrOriginDto.ts"))]
 pub enum DagrOriginDto {
     /// `$SHPRD_DAGR_BIN`.
     Env,

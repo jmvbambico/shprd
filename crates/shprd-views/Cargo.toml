@@ -15,5 +15,9 @@ thiserror.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[features]
+# Regenerates web/src/gen; the example and tests turn it on, a release does not.
+export-ts = []
+
 [lints]
 workspace = true

@@ -91,6 +91,7 @@ pub enum ServerError {
     #[error("the server stopped: {0}")]
     Serve(#[source] std::io::Error),
     /// A TypeScript binding could not be generated.
+    #[cfg(feature = "export-ts")]
     #[error("could not generate TypeScript bindings: {0}")]
     Bindings(#[from] ts_rs::ExportError),
     /// A tick pass could not read or fold the run log.

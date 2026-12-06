@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shprd_core::log::Clock;
+#[cfg(feature = "export-ts")]
 use ts_rs::TS;
 
 use crate::error::RemoteError;
@@ -60,9 +61,10 @@ pub const TOUCH_SECS: u64 = 60;
 pub const MAX_SESSIONS: usize = 64;
 
 /// What kind of device a session belongs to, from its `User-Agent`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "UaClass.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "UaClass.ts"))]
 pub enum UaClass {
     /// A phone: a small screen, and the reason the web app exists.
     Phone,

@@ -24,15 +24,20 @@ tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
-ts-rs.workspace = true
+ts-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
+shprd-server = { path = ".", features = ["export-ts"] }
 http-body-util.workspace = true
-shprd-mux = { path = "../shprd-mux" }
+shprd-mux = { path = "../shprd-mux", features = ["test-support"] }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
 ureq.workspace = true
+
+[features]
+# Regenerates web/src/gen; the example and tests turn it on, a release does not.
+export-ts = ["dep:ts-rs", "shprd-api/export-ts", "shprd-views/export-ts", "shprd-remote/export-ts"]
 
 [lints]
 workspace = true

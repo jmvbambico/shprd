@@ -28,7 +28,9 @@ use shprd_core::config::{self, Config, MergePolicy};
 use shprd_core::event::{Event, EventKind, ResourceAction, ResourceKind};
 use shprd_core::rules;
 use shprd_core::state::{RunState, Task, TaskStatus};
-use shprd_git::forge::{FakeForge, Forge, GhForge};
+#[cfg(any(test, debug_assertions))]
+use shprd_git::forge::FakeForge;
+use shprd_git::forge::{Forge, GhForge};
 use shprd_git::git::Git;
 use shprd_git::integrate;
 use shprd_git::land;
@@ -42,6 +44,7 @@ use crate::ctx::{CliError, Ctx, resolve_home, resolve_layout};
 ///
 /// Production runs always use `gh`; only a test sets this, and then every forge
 /// call goes to the script named here instead of the network.
+#[cfg(any(test, debug_assertions))]
 pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 
 /// The line a task's body ends with when its review was independent.
@@ -971,6 +974,7 @@ fn merge(
 ///
 /// The fake forge exists for tests only, so the choice is a pure function of
 /// the environment and the build: a release binary always drives `gh`.
+#[cfg(any(test, debug_assertions))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ForgeChoice {
     /// The script `SHPRD_FAKE_FORGE` names; debug builds only.
@@ -984,6 +988,7 @@ enum ForgeChoice {
 /// `debug` is true in a build with debug assertions, which is every test
 /// binary; a release build ignores the variable entirely, so nothing but a
 /// real merge can be recorded as one.
+#[cfg(any(test, debug_assertions))]
 fn choose_forge(env_value: Option<String>, debug: bool) -> ForgeChoice {
     match env_value {
         Some(path) if debug && !path.is_empty() => ForgeChoice::Fake(PathBuf::from(path)),
@@ -1005,21 +1010,22 @@ pub(crate) fn gh_user(home: &Path, repo: &Path) -> String {
 /// The forge to drive: `gh` here, or, in a debug build, the script
 /// `SHPRD_FAKE_FORGE` names.
 fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
-    let env_value =
-        std::env::var_os(FAKE_FORGE_ENV).map(|value| value.to_string_lossy().into_owned());
-    match choose_forge(env_value, cfg!(debug_assertions)) {
-        ForgeChoice::Fake(script) => {
+    #[cfg(debug_assertions)]
+    {
+        let env_value =
+            std::env::var_os(FAKE_FORGE_ENV).map(|value| value.to_string_lossy().into_owned());
+        if let ForgeChoice::Fake(script) = choose_forge(env_value, true) {
             eprintln!("warning: using a fake forge ({FAKE_FORGE_ENV}); nothing reaches GitHub");
             let fake = FakeForge::from_script(&script).map_err(|err| {
                 CliError::other(anyhow!(err).context("reading the scripted forge"))
             })?;
-            Ok(Box::new(fake))
+            return Ok(Box::new(fake));
         }
-        ForgeChoice::Gh => Ok(Box::new(shprd_git::forge_cache::CachingForge::new(
-            GhForge::new(dir).with_user(gh_user),
-            shprd_git::forge_cache::shared_cache(dir),
-        ))),
     }
+    Ok(Box::new(shprd_git::forge_cache::CachingForge::new(
+        GhForge::new(dir).with_user(gh_user),
+        shprd_git::forge_cache::shared_cache(dir),
+    )))
 }
 
 /// Whether a landing must take the local path instead of a forge.
@@ -1033,9 +1039,8 @@ fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
 /// debug build is always usable, so the tests that drive one never take this
 /// path by accident.
 pub(crate) fn local_landing(git: &Git) -> bool {
-    if cfg!(debug_assertions)
-        && std::env::var_os(FAKE_FORGE_ENV).is_some_and(|value| !value.is_empty())
-    {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(FAKE_FORGE_ENV).is_some_and(|value| !value.is_empty()) {
         return !shprd_git::worktree::has_remote(git);
     }
     land::lands_locally(git)

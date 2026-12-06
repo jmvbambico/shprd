@@ -103,6 +103,12 @@ const MOD_PREFIX: &str = "shprd-";
 /// `shprd-m11-thread.json`. SHP-217 moved the layout to Herdr 0.1.20's look (one
 /// rounded sheet, Look options, bare Files and Changes); the layout before that is
 /// `shprd-m13-link.json`.
+///
+/// None of them was ever in a release (every tag since `v0.1.0-alpha.1` ships the
+/// current layout), so only a debug build, which the upgrade tests drive, carries
+/// them; a release binary starts from an empty list and adds the layout each later
+/// release replaces.
+#[cfg(debug_assertions)]
 const PREVIOUS_LAYOUTS: &[&str] = &[
     include_str!("previous-layouts/shprd-m10.3.json"),
     include_str!("previous-layouts/shprd-m10.4.json"),
@@ -113,6 +119,10 @@ const PREVIOUS_LAYOUTS: &[&str] = &[
     include_str!("previous-layouts/shprd-m11-thread.json"),
     include_str!("previous-layouts/shprd-m13-link.json"),
 ];
+
+/// The layouts earlier releases shipped: none yet, the current one is every tag's.
+#[cfg(not(debug_assertions))]
+const PREVIOUS_LAYOUTS: &[&str] = &[];
 
 /// Runs `shprd install`, whichever mode the command line asked for.
 pub fn run(args: &InstallArgs, home: Option<&Path>, json: bool) -> Result<(), CliError> {
@@ -344,9 +354,8 @@ fn search_places(args: &InstallArgs) -> Vec<PathBuf> {
     if let Some(repo) = &args.repo {
         push(repo.clone());
     }
-    if cfg!(debug_assertions) {
-        push(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."));
-    }
+    #[cfg(debug_assertions)]
+    push(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."));
     out
 }
 
