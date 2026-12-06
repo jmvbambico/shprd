@@ -27,7 +27,8 @@ const chatPage = {
 };
 
 function routes(extra: Record<string, Answer> = {}) {
-  return { "GET /api/chat": json(200, chatPage), ...extra };
+  // The first read gives the page; a read with its cursor finds nothing new, as the service answers.
+  return { "GET /api/chat": (call: { url: string }) => json(200, call.url.includes("since=") ? { ...chatPage, messages: [] } : chatPage), ...extra };
 }
 
 function open(tasks = [task("T1", "needs_you")], extra = {}, routeExtra: Record<string, Answer> = {}) {
