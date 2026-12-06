@@ -61,6 +61,7 @@ pub mod after_land;
 pub mod agents;
 pub mod api;
 pub mod attachments;
+#[cfg(feature = "export-ts")]
 pub mod bindings;
 pub use shprd_api::dto;
 pub mod changes;

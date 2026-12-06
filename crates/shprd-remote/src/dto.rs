@@ -6,13 +6,15 @@
 //! service writes.
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "export-ts")]
 use ts_rs::TS;
 
 use crate::session::{SessionRecord, UaClass};
 
 /// The body of `POST /api/login`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LoginRequest.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LoginRequest.ts"))]
 pub struct LoginRequest {
     /// The password the person typed. It is never logged and never echoed.
     pub password: String,
@@ -23,8 +25,9 @@ pub struct LoginRequest {
 }
 
 /// What a successful login answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LoginReply.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LoginReply.ts"))]
 pub struct LoginReply {
     /// True; a refusal answers [`crate::dto::LoginFailure`] instead.
     pub ok: bool,
@@ -40,8 +43,9 @@ pub struct LoginReply {
 /// It is deliberately one message for every reason: a wrong password, no
 /// password set at all, and a stale session are all "that did not work", so a
 /// stranger learns nothing from trying.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LoginFailure.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LoginFailure.ts"))]
 pub struct LoginFailure {
     /// Always `ok: false`.
     pub ok: bool,
@@ -49,13 +53,14 @@ pub struct LoginFailure {
     pub message: String,
     /// How long to wait, in seconds, when the refusal is a rate limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub retry_after: Option<u64>,
 }
 
 /// What `POST /api/logout` answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "LogoutReply.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LogoutReply.ts"))]
 pub struct LogoutReply {
     /// True when the request was understood. A logout is idempotent: ending a
     /// session that is already gone is not a failure.
@@ -65,9 +70,10 @@ pub struct LogoutReply {
 }
 
 /// Which door a request came through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "ViaDto.ts")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ViaDto.ts"))]
 pub enum ViaDto {
     /// The loopback bearer token: a program on this machine, never a browser.
     Token,
@@ -79,8 +85,9 @@ pub enum ViaDto {
 ///
 /// The id is the stored hash's short form: the raw id lives only in the
 /// browser's cookie, so nothing here can be replayed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SessionInfoDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SessionInfoDto.ts"))]
 pub struct SessionInfoDto {
     /// Twelve hex characters naming this session; what `--revoke` takes.
     pub id: String,
@@ -124,20 +131,22 @@ impl SessionInfoDto {
 ///
 /// Only the short ids are here, never a cookie value, so the list cannot be
 /// replayed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SessionListDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SessionListDto.ts"))]
 pub struct SessionListDto {
     /// The live sessions, oldest first.
     pub sessions: Vec<SessionInfoDto>,
     /// The short id of the session that asked, when the door was a cookie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub current: Option<String>,
 }
 
 /// What `GET /api/session` answers: who is asking, and how.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "SessionDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "SessionDto.ts"))]
 pub struct SessionDto {
     /// True when the request was allowed, which it must have been to be answered.
     pub ok: bool,
@@ -150,29 +159,31 @@ pub struct SessionDto {
     pub password: bool,
     /// The session, when the door was a cookie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub session: Option<SessionInfoDto>,
 }
 
 /// The body of `POST /api/tunnels/start`. Both fields are optional: what is not
 /// given comes from the `web.*` settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TunnelStartRequest.ts")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TunnelStartRequest.ts"))]
 pub struct TunnelStartRequest {
     /// The provider's word (`tailscale`, `cloudflared`, `cloudflared-named`,
     /// `ngrok`, `tunnl`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub provider: Option<String>,
     /// tunnl.gg only: the stable address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub stable: Option<bool>,
 }
 
 /// One provider a tunnel can be started with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TunnelProviderDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TunnelProviderDto.ts"))]
 pub struct TunnelProviderDto {
     /// The word `--tunnel` takes.
     pub id: String,
@@ -186,8 +197,9 @@ pub struct TunnelProviderDto {
 ///
 /// It is only ever sent through the gate, so it carries the full link and its
 /// QR code — the person who is signed in is the person who may share it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "TunnelStatusDto.ts")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TunnelStatusDto.ts"))]
 pub struct TunnelStatusDto {
     /// Whether a tunnel is up.
     pub on: bool,
@@ -195,25 +207,25 @@ pub struct TunnelStatusDto {
     pub starting: bool,
     /// The provider's word, while one is up or was last tried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub provider: Option<String>,
     /// The full link, while a tunnel is up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub link: Option<String>,
     /// The link as an SVG QR code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub qr_svg: Option<String>,
     /// Why there is no tunnel, when the last start or run ended badly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub why: Option<String>,
     /// When the record was written, in epoch seconds.
     pub at: u64,
     /// The provider program's version line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub version: Option<String>,
     /// Whether a login password is set: without one, no public provider starts.
     pub password_set: bool,
@@ -224,6 +236,6 @@ pub struct TunnelStatusDto {
     /// The tailnet login Tailscale vouches for, only on a request that arrived
     /// through `tailscale serve`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
     pub tailnet_user: Option<String>,
 }

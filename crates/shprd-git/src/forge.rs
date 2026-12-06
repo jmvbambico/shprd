@@ -12,6 +12,7 @@
 //! Every command runs as a program, never through a shell, so a branch name or
 //! a title can never turn into a command.
 
+#[cfg(any(test, debug_assertions))]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1005,6 +1006,7 @@ pub fn is_rate_limited(stderr: &str) -> bool {
             && (s.contains("limit") || s.contains("abuse") || s.contains("retry")))
 }
 
+#[cfg(any(test, debug_assertions))]
 /// A forge that records what it was asked and answers from a script.
 ///
 /// Tests use it in two shapes. In-process, [`FakeForge::new`] starts empty and
@@ -1020,6 +1022,7 @@ pub struct FakeForge {
     journal: Option<PathBuf>,
 }
 
+#[cfg(any(test, debug_assertions))]
 /// The whole state of a [`FakeForge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FakeState {
@@ -1057,6 +1060,7 @@ struct FakeState {
     merged_fails: bool,
 }
 
+#[cfg(any(test, debug_assertions))]
 impl Default for FakeState {
     fn default() -> Self {
         Self {
@@ -1078,6 +1082,7 @@ impl Default for FakeState {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 impl FakeForge {
     /// A scripted forge with no answers: every status is refused-looking.
     pub fn new() -> Self {
@@ -1259,12 +1264,14 @@ impl FakeForge {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 impl Default for FakeForge {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 impl Forge for FakeForge {
     fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
         let state = self.state.borrow();

@@ -437,11 +437,19 @@ pub(crate) fn tick_outcome(err: crate::ctx::CliError) -> Result<String, String> 
 }
 
 /// Environment variable that makes a tick's start record the attempt only.
+#[cfg(debug_assertions)]
 pub(crate) const RECORD_ONLY_ENV: &str = "SHPRD_TICK_RECORD_ONLY";
 
 /// True when the environment asks for a record-only start, in a debug build.
 fn record_only_for_tick() -> bool {
-    cfg!(debug_assertions) && std::env::var_os(RECORD_ONLY_ENV).is_some_and(|value| value == "1")
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os(RECORD_ONLY_ENV).is_some_and(|value| value == "1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 /// Records the attempt a start would have made, and starts nothing.

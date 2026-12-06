@@ -9,5 +9,9 @@ version.workspace = true
 [dependencies]
 thiserror.workspace = true
 
+[features]
+# The in-memory `FakeMux` the other crates' tests drive; never in a release.
+test-support = []
+
 [lints]
 workspace = true

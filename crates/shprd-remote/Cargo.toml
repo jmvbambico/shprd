@@ -17,11 +17,15 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-ts-rs.workspace = true
+ts-rs = { workspace = true, optional = true }
 ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+# Regenerates web/src/gen; the example and tests turn it on, a release does not.
+export-ts = ["dep:ts-rs"]
 
 [lints]
 workspace = true

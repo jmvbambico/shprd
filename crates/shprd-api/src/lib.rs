@@ -12,4 +12,5 @@ pub mod version_parse;
 /// `<tag>+<n>.g<sha>` between tags, `SHPRD_VERSION` when set, else `0.0.0-dev`.
 pub const VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/version.txt"));
 
+#[cfg(feature = "export-ts")]
 pub use dto::exports;

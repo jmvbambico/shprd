@@ -36,6 +36,7 @@ toml_edit.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+shprd-mux = { path = "../shprd-mux", features = ["test-support"] }
 rusqlite.workspace = true
 ratatui.workspace = true
 shprd-tui = { path = "../shprd-tui" }
