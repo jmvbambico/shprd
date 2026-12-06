@@ -1537,7 +1537,10 @@ fn sounds_enabled_is_on_by_default_and_is_the_persons_alone() {
 
     let key = Key::parse("sounds.enabled").expect("the key parses");
     assert_eq!(key.kind(), Kind::Switch);
-    assert!(!key.is_repo_allowed(), "a repository may not silence the person");
+    assert!(
+        !key.is_repo_allowed(),
+        "a repository may not silence the person"
+    );
     assert!(parse_repo_committed("[sounds]\nenabled = false\n").is_err());
     assert!(File::parse("[sounds]\nnonsense = true\n").is_err());
 }

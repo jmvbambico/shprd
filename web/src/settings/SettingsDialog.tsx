@@ -26,6 +26,7 @@ import { RemotePage } from "./RemotePage";
 import { Dropdown } from "./Dropdown";
 import { plainRefusal } from "./menu";
 import { TasksPage } from "./TasksPage";
+import { AlertsPage } from "./AlertsPage";
 import { UpdatesPage } from "./UpdatesPage";
 import { useSettings } from "./useSettings";
 
@@ -142,7 +143,7 @@ export function SettingsDialog({ client, onClose, onSignedOut, page: first, boar
           {showPage ? (
             <div className="settings-body">
               <Notices state={state} />
-              {current.id === "remote" || current.id === "updates" ? null : <LevelBar page={current} scope={scope} onScope={setScope} state={state} />}
+              {current.id === "remote" || current.id === "updates" || current.id === "alerts" ? null : <LevelBar page={current} scope={scope} onScope={setScope} state={state} />}
               {state.failure !== null && current.id !== "remote" && current.id !== "updates" ? (
                 <p className="snote">
                   {state.failure}. Start it with `shprd serve`; this page fills in when it answers.
@@ -181,6 +182,9 @@ function PageBody({
   }
   if (page === "updates") {
     return <UpdatesPage client={client} />;
+  }
+  if (page === "alerts") {
+    return <AlertsPage state={state} />;
   }
   if (page === "prompts") {
     return <PromptsPage client={client} state={state} />;

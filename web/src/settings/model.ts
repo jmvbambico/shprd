@@ -425,7 +425,7 @@ export const TITLE = "Settings";
 /** One page of the dialog. */
 export interface Page {
   /** Its id. */
-  id: "agents" | "tasks" | "prompts" | "remote" | "updates";
+  id: "agents" | "tasks" | "prompts" | "remote" | "updates" | "alerts";
   /** Its title. */
   title: string;
   /** Whether a repository can own its settings (puts the level switch over it). */
@@ -439,6 +439,7 @@ export const PAGES: Page[] = [
   { id: "prompts", title: "Prompts" },
   { id: "remote", title: "Remote" },
   { id: "updates", title: "Updates" },
+  { id: "alerts", title: "Alerts" },
 ];
 
 /** Where a write goes: your own settings, or this repository's entry. */
@@ -670,4 +671,14 @@ export function stepped(value: SettingValue, by: number, key: string): number {
   const [min, max] = RANGE[key] ?? [0, Number.MAX_SAFE_INTEGER];
   const from = Number.isFinite(Number(value)) && value !== null ? Math.trunc(Number(value)) : min;
   return Math.max(min, Math.min(max, from + by));
+}
+
+/** The Sounds row's line on the Alerts page. */
+export const SOUNDS_ABOUT =
+  "The desktop plays Herdr's sounds when a task needs you or is ready to Accept, and when one finishes. This page plays nothing.";
+
+/** Whether `sounds.enabled` is on: the service's answer, on when it says nothing. */
+export function soundsOn(settings: SettingsDto | null): boolean {
+  const row = settings?.values.find((entry) => entry.key === "sounds.enabled");
+  return row?.value !== false;
 }
