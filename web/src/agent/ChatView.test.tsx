@@ -16,6 +16,11 @@ const realTimeout = globalThis.setTimeout.bind(globalThis);
 /** A change feed that never answers, so the screen's own reads are all there is. */
 const QUIET: Answer = () => new Promise<Response>(() => undefined);
 
+/** The page on the first read; later reads (with a cursor) find nothing new, as the service answers. */
+function firstRead(page: Record<string, unknown>) {
+  return (call: { url: string }) => json(200, call.url.includes("since=") ? chatPage() : page);
+}
+
 function chatPage(over: Record<string, unknown> = {}) {
   return {
     space: "coordinator",
@@ -183,8 +188,7 @@ describe("ChatView", () => {
 
   it("draws both sides, markdown safely, tool calls and the start marker", async () => {
     const { api } = scripted({
-      "GET /api/chat": json(
-        200,
+      "GET /api/chat": firstRead(
         chatPage({
           messages: [
             { role: "user", text: "run the tests", tools: [], at_ms: Date.UTC(2026, 10, 18, 9, 0) },
@@ -214,8 +218,7 @@ describe("ChatView", () => {
   it("draws a sent message with files as one bubble: the words and a chip per file, no Claude or shprd plumbing", async () => {
     const dir = "/Users/x/repo/.shprd/attachments/1796483719315-1/";
     const { api } = scripted({
-      "GET /api/chat": json(
-        200,
+      "GET /api/chat": firstRead(
         chatPage({
           messages: [
             // What the reader hands over for the recorded Claude turns (`crates/shprd-agents/tests/fixtures/claude-attachments`).
