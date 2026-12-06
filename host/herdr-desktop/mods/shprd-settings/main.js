@@ -2619,11 +2619,22 @@ export default class Settings extends View {
         })
       : link(t, "tunnel-check", "Check again", () => this.readRemote());
     const blocks = [
+      // The heading's own top padding would push only the label down; the row carries it so the
+      // label, the pill and the button share one centre line.
       h_flex()
         .w_full()
         .gap(12)
+        .pt(14)
+        .pb(2)
         .items_center()
-        .child(div().flex_none().child(this.heading(t, "Tunnel")))
+        .child(
+          div()
+            .flex_none()
+            .text_size(TEXT.body)
+            .font_semibold()
+            .text_color(t.foreground)
+            .child("Tunnel"),
+        )
         .child(pill)
         .child(div().flex_1().min_w(0))
         .child(action),
