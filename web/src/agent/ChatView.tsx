@@ -15,6 +15,7 @@ import {
   WORDS,
   attachmentName,
   emptyWords,
+  fillStep,
   folding,
   growDown,
   growUp,
@@ -198,13 +199,22 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     }
   }
 
-  // Short content never scrolls, so ask the same question after each draw.
+  // Short content never scrolls, so ask the same question after each draw; and
+  // a window that does not fill the scroller has no scroll event to ask for
+  // more, so it grows, then fetches, until it overflows or the start is reached.
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (el) {
-      setNearTop(el.scrollTop < 240);
+    if (!el) {
+      return;
     }
-  }, [start, end, allRows.length]);
+    setNearTop(el.scrollTop < 240);
+    const step = fillStep(win, allRows.length, chat.older, el);
+    if (step === "grow") {
+      setWin((now) => growUp(now, allRows.length));
+    } else if (step === "fetch" && !loadingOlder) {
+      void loadOlder();
+    }
+  }, [start, end, allRows.length, chat.older, loadingOlder]);
 
   function toggle(key: string) {
     setOpened((now) => {
@@ -274,7 +284,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
           </div>
         ) : (
           <>
-            {loadingOlder && start === 0 ? (
+            {loadingOlder ? (
               <p className="chat-older" data-testid="chat-older" role="status">
                 Loading earlier…
               </p>

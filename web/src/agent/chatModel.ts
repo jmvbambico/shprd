@@ -296,3 +296,19 @@ export function timeline(chat: Chat | null, cards: Card[] = []): Row[] {
   }
   return rows;
 }
+
+/**
+ * What a drawn window that does not fill its scroller needs: with no overflow
+ * there is nothing to scroll, so no scroll event will ever ask for more. Grow
+ * the window while rows are held above it, then fetch the page before the
+ * oldest held message, until the content overflows or the start is reached.
+ */
+export function fillStep(win: Win, count: number, older: string | null, view: { scrollHeight: number; clientHeight: number }): "grow" | "fetch" | null {
+  if (view.clientHeight <= 0 || view.scrollHeight > view.clientHeight) {
+    return null;
+  }
+  if (windowRange(win, count).start > 0) {
+    return "grow";
+  }
+  return older !== null && older !== "" ? "fetch" : null;
+}

@@ -198,3 +198,22 @@ describe("the drawn window", () => {
     expect(settle(trimmed)).toBe(trimmed);
   });
 });
+
+import { fillStep } from "./chatModel";
+describe("a window that does not fill the scroller", () => {
+  const short = { scrollHeight: 300, clientHeight: 800 };
+  it("does nothing once the content overflows or the view has no size", () => {
+    expect(fillStep(newestWindow(), 5000, "o1", { scrollHeight: 900, clientHeight: 800 })).toBeNull();
+    expect(fillStep(newestWindow(), 5000, "o1", { scrollHeight: 0, clientHeight: 0 })).toBeNull();
+  });
+  it("grows the window while rows are held above it", () => {
+    expect(fillStep(newestWindow(), 5000, "o1", short)).toBe("grow");
+  });
+  it("fetches the older page when the window already starts at the oldest held row", () => {
+    expect(fillStep(newestWindow(), 30, "o1", short)).toBe("fetch");
+  });
+  it("stops at the start of the record", () => {
+    expect(fillStep(newestWindow(), 30, null, short)).toBeNull();
+    expect(fillStep(newestWindow(), 30, "", short)).toBeNull();
+  });
+});
