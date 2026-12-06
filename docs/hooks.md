@@ -23,7 +23,11 @@ once a landing is recorded. It sets:
 Rules:
 
 - **Debounced.** Landings arrive in bursts. Each one restarts a 30 second timer;
-  the command runs once, after the last, with that landing's values.
+  the command runs once, after the last, with that landing's values. A landing
+  recorded by the `shprd land` command (what Accept runs) is the exception: that
+  process is short-lived and a timer would die with it, so the hook runs at once,
+  with no debounce. Its output goes to the same `after-land.log`. A repeated
+  `shprd land` of a landing already in the log records nothing and runs nothing.
 - **Detached and logged.** It runs in its own process group, so a hook that
   restarts the service outlives it. Its output is appended to `after-land.log`
   in the service's state directory; the start and the exit status are logged by
@@ -76,6 +80,10 @@ and the script, for whoever develops shprd:
 4. runs `shprd install herdr-desktop --allow-agent`, then `shprd service restart`;
 5. when the health check fails, puts `shprd.prev` back and restarts again.
 
-Only one run builds at a time. `SHPRD_INSTALL_PATH` and `SHPRD_UPDATE_WORK`
+Only one run builds at a time; a lock that is not a folder, or has no live pid,
+is stale and is cleared at once instead of waited on.
+Every rustc and cargo call, build scripts and proc-macros included, runs with
+`RUSTUP_TOOLCHAIN` set to the channel in the worktree's `rust-toolchain.toml`.
+`SHPRD_UPDATE_LOCK_WAIT` shortens the wait for a live lock. `SHPRD_INSTALL_PATH` and `SHPRD_UPDATE_WORK`
 override the install path and the work folder. A settings file that still sets
 the retired `tasks.self_update` is read without error and the key is ignored.

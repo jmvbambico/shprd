@@ -1,0 +1,158 @@
+//! Runs the real `scripts/dev/self-update.sh` against a temp git repo with
+//! stand-in cargo, rustup, npm and shprd on PATH: no build, install or service
+//! restart happens. Unix only (it needs `sh`).
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/dev/self-update.sh")
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "shprd test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "shprd test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    work: PathBuf,
+    commit: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let bin = root.join("bin");
+        fs::create_dir_all(repo.join("web")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        git(&repo, &["init", "-q"]);
+        fs::write(
+            repo.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"9.9.9\"\ncomponents = [\"rustfmt\"]\n",
+        )
+        .unwrap();
+        fs::write(repo.join("web/package.json"), "{}").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+
+        write_exec(&bin.join("npm"), "#!/bin/sh\nexit 0\n");
+        write_exec(
+            &bin.join("rustup"),
+            &format!("#!/bin/sh\necho {}/cargo\n", bin.display()),
+        );
+        write_exec(
+            &bin.join("cargo"),
+            &format!(
+                "#!/bin/sh\necho \"${{RUSTUP_TOOLCHAIN-unset}}\" >> {root}/cargo.env\n\
+                 mkdir -p \"$CARGO_TARGET_DIR/release\"\n\
+                 printf '#!/bin/sh\\nexit 0\\n' > \"$CARGO_TARGET_DIR/release/shprd\"\n\
+                 chmod 755 \"$CARGO_TARGET_DIR/release/shprd\"\n",
+                root = root.display()
+            ),
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        Fixture {
+            _tmp: tmp,
+            root,
+            work,
+            commit,
+        }
+    }
+
+    fn run(&self, extra: &[(&str, &str)]) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.arg(script())
+            .current_dir(self.root.join("repo"))
+            .env("PATH", path)
+            .env("HOME", &self.root)
+            .env("SHPRD_REPO", self.root.join("repo"))
+            .env("SHPRD_LANDED_COMMIT", &self.commit)
+            .env("SHPRD_INSTALL_PATH", self.root.join("installed-shprd"))
+            .env("SHPRD_UPDATE_WORK", &self.work)
+            .env_remove("RUSTUP_TOOLCHAIN");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn a_stale_lock_file_does_not_block_and_cargo_gets_the_pinned_channel() {
+    let f = Fixture::new();
+    fs::write(f.work.join("lock"), "").unwrap();
+    let out = f.run(&[
+        ("SHPRD_UPDATE_LOCK_WAIT", "2"),
+        ("SHPRD_UPDATE_LOCK_POLL", "1"),
+    ]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("done: shprd runs"), "{}", text(&out));
+    let seen = fs::read_to_string(f.root.join("cargo.env")).unwrap();
+    assert_eq!(seen.trim(), "9.9.9");
+    assert!(!f.work.join("lock").exists(), "the lock is released");
+}
+
+#[test]
+fn a_lock_folder_without_a_pid_is_stale() {
+    let f = Fixture::new();
+    fs::create_dir(f.work.join("lock")).unwrap();
+    let out = f.run(&[
+        ("SHPRD_UPDATE_LOCK_WAIT", "2"),
+        ("SHPRD_UPDATE_LOCK_POLL", "1"),
+    ]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
+fn a_lock_folder_held_by_a_live_process_still_blocks() {
+    let f = Fixture::new();
+    let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
+    fs::create_dir(f.work.join("lock")).unwrap();
+    fs::write(f.work.join("lock/pid"), holder.id().to_string()).unwrap();
+    let out = f.run(&[
+        ("SHPRD_UPDATE_LOCK_WAIT", "1"),
+        ("SHPRD_UPDATE_LOCK_POLL", "1"),
+    ]);
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("giving up"), "{}", text(&out));
+    assert!(!f.root.join("cargo.env").exists(), "no build ran");
+}

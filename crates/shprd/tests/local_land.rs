@@ -661,3 +661,52 @@ fn a_non_forge_remote_never_resets_the_local_integration_branch() {
     // The local-only commit survived: the landing sits on top of it.
     fixture.git(&["merge-base", "--is-ancestor", &ahead, &head]);
 }
+
+/// Lands `T1` through `shprd land` (the CLI path) in a repository whose config
+/// carries `hooks` (appended to the file), and returns the fixture, the head and
+/// the marker file path.
+fn land_t1_through_the_cli(hooks: &str) -> (Fixture, String, PathBuf) {
+    let fixture = Fixture::new();
+    let marker = fixture.home.join("marker.txt");
+    fixture.write_config("ask");
+    let config = fixture.root.join(".shprd").join("config.toml");
+    let body = std::fs::read_to_string(&config).expect("read the config");
+    let hooks = hooks.replace("MARKER", &marker.display().to_string());
+    std::fs::write(&config, format!("{body}\n{hooks}")).expect("write the config");
+    fixture.start();
+    let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
+    fixture.ok(&["approve", "T1", "--yes"]);
+    fixture.ok(&["land", "T1"]);
+    assert_eq!(fixture.integration_head(), head);
+    (fixture, head, marker)
+}
+
+#[test]
+fn landing_through_the_cli_runs_the_repositorys_after_land_hook() {
+    let (fixture, head, marker) = land_t1_through_the_cli(
+        "[hooks]\nafter_land = 'echo \"$SHPRD_LANDED_TASK $SHPRD_LANDED_COMMIT\" > MARKER'\n",
+    );
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && text.ends_with('\n')
+        {
+            assert_eq!(text, format!("T1 {head}\n"));
+            let landed = fixture
+                .events()
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TaskLanded { .. }))
+                .count();
+            assert_eq!(landed, 1);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the hook never wrote {}", marker.display());
+}
+
+#[test]
+fn landing_through_the_cli_without_hooks_runs_nothing() {
+    let (_fixture, _head, marker) = land_t1_through_the_cli("");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!marker.exists());
+}
