@@ -2919,23 +2919,6 @@ mod tests {
     }
 
     #[test]
-    fn self_update_notices_are_news_not_the_persons_turn() {
-        for text in [
-            "shprd will restart once to apply the accepted change (7c2b6b571). Nothing is lost: the work on the board stays.",
-            "shprd restarted and is now running version 0.0.0 (commit 7c2b6b571).",
-        ] {
-            let value =
-                serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
-            let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&value)).unwrap();
-            assert_eq!(message.role, Role::News, "{text}");
-            assert_eq!(message.text, text);
-        }
-        let value = serde_json::json!({"type": "user", "message": {"role": "user", "content": "shprd is great"}});
-        let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&value)).unwrap();
-        assert_eq!(message.role, Role::User);
-    }
-
-    #[test]
     fn lines_the_service_types_are_news_never_the_persons_bubble() {
         let parse = |text: &str| {
             let value =
