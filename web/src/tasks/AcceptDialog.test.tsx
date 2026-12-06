@@ -220,6 +220,9 @@ describe("AcceptDialog", () => {
     await screen.findByLabelText("Your password", {}, { timeout: 10_000 });
     fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
     await waitFor(() => expect(screen.queryByLabelText("Your password")).toBeNull(), { timeout: 10_000 });
+    // The card stays: its Accept button is back before the second Esc, so the
+    // key handler has been re-bound to the plain step (no reliance on effect order).
+    await screen.findByRole("button", { name: "Accept" }, { timeout: 10_000 });
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 10_000 });
