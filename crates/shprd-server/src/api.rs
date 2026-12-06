@@ -1317,6 +1317,7 @@ async fn answer(
             engine: engine.as_ref(),
             merge: None,
             id_prefix: String::new(),
+            home: None,
         };
         actions::answer_ask(&ctx, &body.task, &body.ask, &body.answer)
     })
@@ -1370,6 +1371,7 @@ async fn answer_remark(
             engine: engine.as_ref(),
             merge: None,
             id_prefix: String::new(),
+            home: None,
         };
         actions::answer_remark(&ctx, &id, &body)
     })
@@ -1613,6 +1615,7 @@ async fn action(
     let engine = state.engine.clone();
     let merge = settings_api::merge_policy(&state);
     let id_prefix = shprd_core::settings::task_id_prefix(state.home.as_deref(), &state.repo);
+    let home = state.home.clone();
     let reply = blocking(move || {
         let ctx = actions::Context {
             repo: &repo,
@@ -1622,6 +1625,7 @@ async fn action(
             engine: engine.as_ref(),
             merge,
             id_prefix,
+            home: home.as_deref(),
         };
         actions::run(&ctx, action)
     })

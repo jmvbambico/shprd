@@ -1566,3 +1566,49 @@ fn sounds_enabled_is_written_into_the_sounds_table() {
         "{text}"
     );
 }
+
+#[test]
+fn the_disk_floor_defaults_to_three_gigabytes_and_zero_turns_it_off() {
+    let resolved = resolve(&File::default(), &Request::default());
+    assert_eq!(resolved.tasks().min_free_gb, 3);
+    assert_eq!(DEFAULT_MIN_FREE_GB, 3);
+    let off = resolve(&you("[tasks]\nmin_free_gb = 0\n"), &Request::default());
+    assert_eq!(off.tasks().min_free_gb, 0);
+}
+
+#[test]
+fn protected_paths_are_lines_a_repo_may_name_and_fall_back_to_the_yaml() {
+    let key = Key::parse("tasks.protected_paths").expect("the key parses");
+    assert_eq!(key.kind(), Kind::Text);
+    let resolved = resolve(&File::default(), &Request::default());
+    assert!(resolved.tasks().protected_paths.is_empty());
+
+    let home = home();
+    let repo = TempDir::new().expect("a temp repo");
+    // Nothing set: the yaml's globs are the fallback.
+    std::fs::create_dir_all(repo.path().join(".agents")).expect("mkdir");
+    std::fs::write(
+        repo.path().join(".agents").join("orchestration.yaml"),
+        "high_risk_paths:\n  - infra/**\n",
+    )
+    .expect("write");
+    assert_eq!(
+        protected_globs(Some(home.path()), repo.path()),
+        vec!["infra/**".to_owned()]
+    );
+    // The repository's committed file names its own, and the yaml is ignored.
+    std::fs::create_dir_all(repo.path().join(".shprd")).expect("mkdir");
+    std::fs::write(
+        repo.path().join(".shprd").join("settings.toml"),
+        "version = 1\n[tasks]\nprotected_paths = \"package.json\\ndb/**, *.lock\"\n",
+    )
+    .expect("write");
+    assert_eq!(
+        protected_globs(Some(home.path()), repo.path()),
+        vec![
+            "package.json".to_owned(),
+            "db/**".to_owned(),
+            "*.lock".to_owned()
+        ]
+    );
+}

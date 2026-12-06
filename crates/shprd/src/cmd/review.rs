@@ -767,6 +767,7 @@ fn write_packet(
     // flag git could not compute is left off: the person still sees the diff.
     let protected = shprd_git::changed::protected_touches(
         &env.spawn.ctx.root,
+        env.spawn.ctx.home.as_deref(),
         &env.spawn.base_branch,
         &attempt.branch,
         &task.scope,

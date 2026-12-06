@@ -912,8 +912,7 @@ export const RANGE = {
   "tasks.review_rounds": [0, 10],
   "tasks.max_running": [1, 10],
   "tasks.archive_after": [0, 3650],
-  "tasks.tick_secs": [1, 3600],
-  "tasks.news_settle_secs": [0, 3600],
+  "tasks.min_free_gb": [0, 100000],
 };
 
 /** The days a finished task may stay before it is archived (Shepherdr's `ARCHIVE`). */
@@ -926,12 +925,10 @@ export const ARCHIVE_PRESETS = [
 ];
 
 /**
- * Settings keys the service stores but nothing reads, so no row draws them
- * rather than a control that does nothing. Empty now: `tasks.start_notes` and
- * `tasks.finish_notes` went into every worker's brief (SHPR-24), so they are
- * rows like the rest.
+ * Settings keys the service keeps for `shprd settings set` but no row draws:
+ * they tune the engine, not a person's own work.
  */
-export const HIDDEN = [];
+export const HIDDEN = ["tasks.tick_secs", "tasks.news_settle_secs"];
 
 /**
  * What is wrong with a branch-name pattern, in a sentence, or null when it is
@@ -1078,18 +1075,10 @@ export const WORKFLOW = [
     kind: "notes",
   },
   {
-    key: "tasks.tick_secs",
-    title: "Time between passes",
-    about: "Seconds between two passes of the service's tick.",
-    kind: "number",
-    unit: "seconds",
-  },
-  {
-    key: "tasks.news_settle_secs",
-    title: "Let news settle",
-    about: "Seconds a change holds before the coordinator is told about it.",
-    kind: "number",
-    unit: "seconds",
+    key: "tasks.protected_paths",
+    title: "Protected paths",
+    about: "Paths you always accept a change to yourself, one pattern per line (for example db/** or *.lock); agent instruction files, workflows and shprd's own config are always protected.",
+    kind: "notes",
   },
   {
     key: "tasks.auto_clean",
@@ -1098,15 +1087,23 @@ export const WORKFLOW = [
     kind: "switch",
   },
   {
+    key: "tasks.min_free_gb",
+    title: "Keep free on disk",
+    about: "No new worker starts while the disk has less free space than this; Off never holds.",
+    kind: "number",
+    unit: "GB",
+    zero: "Off",
+  },
+  {
     key: "tasks.gh_user",
     title: "GitHub account",
-    about: "The gh account landing and every forge call use for this repository (also written land.gh_user); empty uses whichever account gh has active.",
+    about: "The gh account landing and every forge call use for this repository; empty uses whichever account gh has active.",
     kind: "text",
   },
   {
     key: "tasks.id_prefix",
     title: "Task id prefix",
-    about: "The three letters new task ids start with (SHP gives SHP-1, SHP-2, ...); empty derives them from the repository's name.",
+    about: "The three letters new task ids start with (WEB gives WEB-1, WEB-2, ...); empty derives them from the repository's name.",
     kind: "text",
   },
   {

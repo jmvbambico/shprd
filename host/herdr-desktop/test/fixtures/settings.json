@@ -292,6 +292,16 @@
       "source": "built_in"
     },
     {
+      "key": "tasks.protected_paths",
+      "value": "",
+      "source": "built_in"
+    },
+    {
+      "key": "tasks.min_free_gb",
+      "value": 3,
+      "source": "built_in"
+    },
+    {
       "key": "tasks.tick_secs",
       "value": 15,
       "source": "built_in"

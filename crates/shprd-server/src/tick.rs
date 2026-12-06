@@ -1309,7 +1309,7 @@ impl Worker {
                 task: None,
                 body,
                 default_action: String::from(
-                    "shprd starts workers again by itself once free space is back above the floor; free some space, or lower `tasks.min_free_gb`",
+                    "shprd starts workers again by itself once free space is back above the floor; free some space, or lower Keep free on disk in Settings › Tasks",
                 ),
             });
             match raised {
@@ -2294,7 +2294,13 @@ impl Worker {
                     && shprd_core::rules::ready_to_land(task).is_ok()
             })
             .filter(|task| {
-                !shprd_git::changed::protected_hold_for_task(&self.repo, state, task).is_empty()
+                !shprd_git::changed::protected_hold_for_task(
+                    &self.repo,
+                    Some(&self.home),
+                    state,
+                    task,
+                )
+                .is_empty()
             })
             .map(|task| task.id.clone())
             .collect()
@@ -3837,7 +3843,7 @@ impl Worker {
             task,
             &pr::task_pr_body_flagged(
                 found,
-                &shprd_git::changed::protected_for_task(&self.repo, state, found),
+                &shprd_git::changed::protected_for_task(&self.repo, Some(&self.home), state, found),
             ),
         )
         .map_err(|err| LandFail::at(task, "writing the pull request text", err))?;
