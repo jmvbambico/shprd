@@ -44,7 +44,8 @@ design. Read [docs/plan.md](docs/plan.md) for what's being built now.
 1. Nothing about developing shprd ships to users: no setting, Settings row,
    default, prompt line, command or message about the shprd repo or its
    development. Such things live in this file, `.shprd/config.toml` (start
-   notes, hooks), `scripts/dev/` or `docs/`.
+   notes are per-person settings; hooks such as `after_land` are committed),
+   `scripts/dev/` (`self-update.sh`, `isolate`) or `docs/`.
 2. Proof files (screenshots, captures, scenario scripts written only for one
    task) are never committed. They stay in `.shprd/proof/` and go to the
    reviewer with `--proof`.
@@ -75,8 +76,10 @@ design. Read [docs/plan.md](docs/plan.md) for what's being built now.
   contract as text, never a worktree, and never edits.
 - If cross-vendor review is impossible, say so and label the PR
   `degraded-review`.
-- The PR body records the outcome: `cross-vendor-review: passed` only when an
-  independent reviewer from a different vendor returned no blocking findings.
+- shprd's PR bodies say `Review: passed by <program>, a different vendor` (or
+  `Review: same vendor (cross-vendor review off)`). The coordinator adds this
+  repo's own `cross-vendor-review: passed` / `degraded-review` marker to
+  milestone PRs itself; the app never writes it.
 
 ## Don't touch (unless the task explicitly says so)
 
