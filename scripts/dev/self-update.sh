@@ -17,8 +17,9 @@
 # restart's health check fails the previous binary goes back and the service is
 # restarted again.
 #
-# Optional overrides: SHPRD_INSTALL_PATH (default ~/.cargo/bin/shprd) and
-# SHPRD_UPDATE_WORK (default ~/.shprd/self-update).
+# Optional overrides: SHPRD_INSTALL_PATH (default ~/.cargo/bin/shprd),
+# SHPRD_UPDATE_WORK (default ~/.shprd/self-update), SHPRD_UPDATE_LOCK_WAIT
+# (seconds to wait for a live lock, default 3600) and SHPRD_UPDATE_LOCK_POLL.
 
 set -eu
 
@@ -39,18 +40,26 @@ mkdir -p "$work"
 # that is the commit already installed, finds nothing to do below.
 lock="$work/lock"
 waited=0
+lock_wait="${SHPRD_UPDATE_LOCK_WAIT:-3600}"
+lock_poll="${SHPRD_UPDATE_LOCK_POLL:-5}"
 until mkdir "$lock" 2>/dev/null; do
+  # A lock that is not a folder (the empty file the removed in-app updater left
+  # behind), or a folder with no readable pid, or one whose pid is gone, is stale.
+  if [ ! -d "$lock" ]; then
+    rm -f "$lock"
+    continue
+  fi
   holder="$(cat "$lock/pid" 2>/dev/null || true)"
-  if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+  if [ -z "$holder" ] || ! kill -0 "$holder" 2>/dev/null; then
     rm -rf "$lock"
     continue
   fi
-  waited=$((waited + 5))
-  if [ "$waited" -gt 3600 ]; then
-    say "another update held the lock for an hour; giving up"
+  waited=$((waited + lock_poll))
+  if [ "$waited" -gt "$lock_wait" ]; then
+    say "another update held the lock for $lock_wait seconds; giving up"
     exit 1
   fi
-  sleep 5
+  sleep "$lock_poll"
 done
 echo $$ >"$lock/pid"
 
@@ -87,6 +96,12 @@ say "building $version"
 # `rustup which cargo` run inside the worktree honours its rust-toolchain.toml;
 # the first `cargo` on PATH may not (Homebrew's ignores the pin).
 cargo="$(cd "$wt" && rustup which cargo)"
+# Pin the channel for every rustc and cargo call, including the build scripts and
+# proc-macros compiled from ~/.cargo/registry: the rustup proxy there would
+# otherwise fall back to the default toolchain (E0514 against the shared target).
+channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$wt/rust-toolchain.toml" | head -n 1)"
+[ -n "$channel" ] || { say "no channel in $wt/rust-toolchain.toml"; exit 1; }
+export RUSTUP_TOOLCHAIN="$channel"
 export CARGO_TARGET_DIR="$work/target"
 (cd "$wt" && SHPRD_VERSION="$version" "$cargo" build --release -p shprd)
 
