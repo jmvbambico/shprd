@@ -797,7 +797,7 @@ export default class Tasks extends View {
       ]);
 
     if (this.view === "graph") return this.graph(t, colors, head);
-    return card(t, [cardHeader(t, head), this.search(t, query), this.filterRow(t, chips, filter), body])
+    return card(t, [cardHeader(t, head, null, { height: SPACE.paneHeader }), this.search(t, query), this.filterRow(t, chips, filter), body])
       .id("tasks-card")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
@@ -828,7 +828,7 @@ export default class Tasks extends View {
           ? [note(t, "No tasks yet.")]
           : rows.map((row) => (row.kind === "phase" ? this.phase(t, row) : this.node(t, colors, row)));
     return card(t, [
-      cardHeader(t, head),
+      cardHeader(t, head, null, { height: SPACE.paneHeader }),
       v_flex().flex_1().min_h(0).px(8).py(6).gap(1).overflow_y_scrollbar().mode("always").children(body),
     ])
       .id("tasks-card")

@@ -795,8 +795,8 @@ export function soundsRow(document, herdrSettings) {
   return { on: row?.value !== false, herdrOn: herdrSettings?.sounds?.enabled !== false };
 }
 
-/** The line under the Look options: where else the same four are. */
-export const LOOK_NOTE = "The same options are in Herdr's Settings › Look.";
+/** The line under the Look options: where else the same three are. */
+export const LOOK_NOTE = "Pane gaps, sidebar button and space marks are also in Herdr's Settings › Look.";
 
 /**
  * The layout's Look options as rows, in the order the layout declares them.
