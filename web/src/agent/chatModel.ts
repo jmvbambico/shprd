@@ -124,6 +124,8 @@ export function settle(chat: Chat): Chat {
 
 /** How many rows the chat draws at first, and how many each step adds. */
 export const WINDOW = 60;
+/** How many rows a scroll step adds (the desktop window's step). */
+export const WINDOW_STEP = 40;
 /** The most rows drawn at once; growing further drops rows at the other end. */
 export const WINDOW_MAX = 180;
 
@@ -150,8 +152,26 @@ export function growUp(win: Win, count: number): Win {
   if (start <= 0) {
     return win;
   }
-  const size = win.size + WINDOW;
+  const size = win.size + WINDOW_STEP;
   return size > WINDOW_MAX ? { size: WINDOW_MAX, below: win.below + (size - WINDOW_MAX) } : { size, below: win.below };
+}
+
+/**
+ * An earlier page of `added` rows landed above a window that began at the oldest
+ * row: take them into the window (past [`WINDOW_MAX`] the newest rows drop off),
+ * so they are drawn and the reader can go on up.
+ */
+export function afterPrepend(win: Win, added: number): Win {
+  if (added <= 0) {
+    return win;
+  }
+  const size = win.size + added;
+  return size > WINDOW_MAX ? { size: WINDOW_MAX, below: win.below + (size - WINDOW_MAX) } : { size, below: win.below };
+}
+
+/** `added` newer rows arrived while the reader is up in history: the drawn slice stays where it was. */
+export function afterAppend(win: Win, added: number): Win {
+  return win.below > 0 && added > 0 ? { size: win.size, below: win.below + added } : win;
 }
 
 /** Grows the window downward by a step; back at the newest rows it shrinks to [`WINDOW`]. */
@@ -159,7 +179,7 @@ export function growDown(win: Win): Win {
   if (win.below <= 0) {
     return win.size > WINDOW ? newestWindow() : win;
   }
-  const below = Math.max(0, win.below - WINDOW);
+  const below = Math.max(0, win.below - WINDOW_STEP);
   return below === 0 ? newestWindow() : { size: win.size, below };
 }
 

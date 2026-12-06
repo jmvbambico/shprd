@@ -389,3 +389,65 @@ describe("ChatView: a late delivery failure (QD4)", () => {
     await waitFor(() => expect(box.value).toBe("my words"));
   });
 });
+
+describe("ChatView: earlier pages", () => {
+  const msgs = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => ({ role: "assistant", text: `m${from + i}`, tools: [], at_ms: 1000 + from + i }));
+  const atTop = (el: Element) => {
+    Object.defineProperty(el, "scrollTop", { configurable: true, writable: true, value: 0 });
+    fireEvent.scroll(el);
+  };
+
+  it("draws each fetched page and keeps going from the top: two pages in a row", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": (call) => {
+        const url = new URL(call.url, "http://x");
+        const before = url.searchParams.get("before");
+        if (before === "o1") {
+          return json(200, chatPage({ messages: msgs(20, 40), older: "o2" }));
+        }
+        if (before === "o2") {
+          return json(200, chatPage({ messages: msgs(0, 20), older: null }));
+        }
+        return json(200, url.searchParams.has("since") ? chatPage() : chatPage({ messages: msgs(40, 70), older: "o1" }));
+      },
+      "GET /api/changes": QUIET,
+    });
+    const { container } = render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("m69");
+    const scroller = container.querySelector(".chat-rows") as HTMLElement;
+    // The reader is at scrollTop 0 from the start: the first page is asked for without a scroll.
+    await waitFor(() => expect(container.querySelectorAll("article").length).toBe(50));
+    expect(screen.getByText("m20")).toBeTruthy();
+    // Still at the top, no scroll back down: the next page is asked for and drawn.
+    atTop(scroller);
+    await waitFor(() => expect(container.querySelectorAll("article").length).toBe(70));
+    expect(screen.getByText("m0")).toBeTruthy();
+    const asked = calls.filter((c) => c.url.includes("before=")).map((c) => new URL(c.url, "http://x").searchParams.get("before"));
+    expect(asked).toEqual(["o1", "o2"]);
+  });
+
+  it("offers Retry when an earlier page did not load, and does not loop", async () => {
+    let tries = 0;
+    const { api } = scripted({
+      "GET /api/chat": (call) => {
+        const url = new URL(call.url, "http://x");
+        if (url.searchParams.has("before")) {
+          tries += 1;
+          return tries === 1 ? refusal(500, "boom", "down") : json(200, chatPage({ messages: msgs(0, 5), older: null }));
+        }
+        return json(200, url.searchParams.has("since") ? chatPage() : chatPage({ messages: msgs(5, 10), older: "o1" }));
+      },
+      "GET /api/changes": QUIET,
+    });
+    const { container } = render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("m9");
+    atTop(container.querySelector(".chat-rows") as HTMLElement);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    await new Promise((r) => realTimeout(r, 50));
+    expect(tries).toBe(1);
+    fireEvent.click(retry);
+    await waitFor(() => expect(container.querySelectorAll("article").length).toBe(10));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+});

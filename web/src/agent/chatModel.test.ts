@@ -155,7 +155,7 @@ describe("attached files", () => {
   });
 });
 
-import { WINDOW, WINDOW_MAX, growDown, growUp, newestWindow, settle, windowRange } from "./chatModel";
+import { WINDOW, WINDOW_MAX, WINDOW_STEP, afterAppend, afterPrepend, growDown, growUp, newestWindow, settle, windowRange } from "./chatModel";
 describe("the drawn window", () => {
   it("starts on the newest rows", () => {
     expect(windowRange(newestWindow(), 5000)).toEqual({ start: 4940, end: 5000 });
@@ -165,10 +165,10 @@ describe("the drawn window", () => {
   it("grows upward by a step and keeps the bottom until the cap", () => {
     let win = newestWindow();
     win = growUp(win, 5000);
-    expect(windowRange(win, 5000)).toEqual({ start: 4880, end: 5000 });
-    win = growUp(growUp(win, 5000), 5000);
+    expect(windowRange(win, 5000)).toEqual({ start: 4900, end: 5000 });
+    win = growUp(growUp(growUp(win, 5000), 5000), 5000);
     expect(win.size).toBe(WINDOW_MAX);
-    expect(windowRange(win, 5000)).toEqual({ start: 4760, end: 4940 });
+    expect(windowRange(win, 5000)).toEqual({ start: 4780, end: 4960 });
   });
 
   it("stops growing at the first row", () => {
@@ -177,13 +177,35 @@ describe("the drawn window", () => {
   });
 
   it("shrinks back to the newest rows when scrolled down", () => {
-    let win = { size: WINDOW_MAX, below: 120 };
+    let win = { size: WINDOW_MAX, below: 80 };
     win = growDown(win);
-    expect(win).toEqual({ size: WINDOW_MAX, below: 60 });
+    expect(win).toEqual({ size: WINDOW_MAX, below: 40 });
     win = growDown(win);
     expect(win).toEqual(newestWindow());
     expect(growDown({ size: 120, below: 0 })).toEqual(newestWindow());
     expect(WINDOW).toBe(60);
+    expect(WINDOW_STEP).toBe(40);
+  });
+
+  it("takes a page fetched above the window into it, so it is drawn", () => {
+    // At the start of 200 held rows; a page of 50 lands in front: 250 rows, the window still begins at 0.
+    let win = { size: 60, below: 0 };
+    win = afterPrepend(win, 50);
+    expect(windowRange(win, 250)).toEqual({ start: 140, end: 250 });
+    expect(win.size).toBe(110);
+    // Two pages in a row from the top: the second is taken too, capped at WINDOW_MAX.
+    win = afterPrepend(win, 50);
+    expect(win.size).toBe(WINDOW_MAX - 20);
+    win = afterPrepend(win, 50);
+    expect(win).toEqual({ size: WINDOW_MAX, below: 30 });
+  });
+
+  it("keeps the drawn slice still when rows arrive while reading history", () => {
+    const win = { size: 60, below: 100 };
+    const before = windowRange(win, 500);
+    const next = afterAppend(win, 2);
+    expect(windowRange(next, 502)).toEqual(before);
+    expect(afterAppend(newestWindow(), 2)).toEqual(newestWindow());
   });
 
   it("drops earlier pages held in front and points older back at them", () => {

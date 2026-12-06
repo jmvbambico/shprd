@@ -44,9 +44,11 @@ export interface ChatState {
   /** Reads again now. */
   retry: () => void;
   /** Loads the page of messages before the first one drawn. */
-  loadOlder: () => Promise<void>;
+  loadOlder: (onPrepended?: (added: number) => void) => Promise<void>;
   /** Whether an earlier page is being read. */
   loadingOlder: boolean;
+  /** Whether the last read of an earlier page failed (cleared by a read that works). */
+  olderFailed: boolean;
   /** Back at the newest messages: drops the earlier pages held in front. */
   trimOlder: () => void;
 }
@@ -70,6 +72,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
   // The one line a stale password refused: sent once after the login that asked for it.
   const heldLine = useRef<ReturnType<typeof outgoing>>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderFailed, setOlderFailed] = useState(false);
   const reading = useRef(false);
   const held = useRef<Chat>(chat);
   const current = useRef(space);
@@ -219,7 +222,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
     setNeedsPassword(false);
   }, []);
 
-  const loadOlder = useCallback(async () => {
+  const loadOlder = useCallback(async (onPrepended?: (added: number) => void) => {
     const asked = current.current;
     const before = held.current.older;
     if (before === null || before === "" || reading.current) {
@@ -227,16 +230,19 @@ export function useChat(client: ApiClient, space: string): ChatState {
     }
     reading.current = true;
     setLoadingOlder(true);
+    setOlderFailed(false);
     try {
       const answer = await client.chat(asked, held.current.cursor, before);
       if (asked === current.current && held.current.older === before) {
         held.current = prepend(held.current, answer);
         setChat(held.current);
         setFailure(null);
+        // In the same batch as the page, so the window takes it before a draw.
+        onPrepended?.(answer.messages.length);
       }
     } catch (err) {
       if (asked === current.current) {
-        setFailure(wording(err));
+        setOlderFailed(true);
       }
     } finally {
       reading.current = false;
@@ -252,5 +258,5 @@ export function useChat(client: ApiClient, space: string): ChatState {
     }
   }, []);
 
-  return { trimOlder, loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry: () => void refresh(), loadOlder, loadingOlder };
+  return { trimOlder, loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry: () => void refresh(), loadOlder, loadingOlder, olderFailed };
 }

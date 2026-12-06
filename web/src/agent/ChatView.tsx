@@ -13,6 +13,8 @@ import type { ChatMessageDto } from "../gen";
 import {
   COORDINATOR,
   WORDS,
+  afterAppend,
+  afterPrepend,
   attachmentName,
   emptyWords,
   fillStep,
@@ -25,6 +27,7 @@ import {
   toolLine,
   when,
   WINDOW,
+  WINDOW_STEP,
   windowRange,
 } from "./chatModel";
 import { AskCard } from "../tasks/AskCard";
@@ -58,7 +61,7 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 
 /** One space's chat. */
 export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator", onReview }: ChatViewProps) {
-  const { loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry, loadOlder, loadingOlder, trimOlder } =
+  const { loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry, loadOlder, loadingOlder, olderFailed, trimOlder } =
     useChat(client, space);
   // The words a held line was made from, so the composer empties only if they were not edited since.
   const heldDraft = useRef("");
@@ -125,6 +128,15 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
   // Only a window of the timeline is drawn: the newest rows, grown upward on
   // scroll and shrunk back at the bottom.
   const [win, setWin] = useState(newestWindow);
+  // Rows that arrive at the end while the reader is up in history must not slide the drawn slice.
+  const [seen, setSeen] = useState({ len: allRows.length, first: allRows[0]?.key ?? "" });
+  const first = allRows[0]?.key ?? "";
+  if (seen.len !== allRows.length || seen.first !== first) {
+    setSeen({ len: allRows.length, first });
+    if (seen.first === first && allRows.length > seen.len) {
+      setWin((now) => afterAppend(now, allRows.length - seen.len));
+    }
+  }
   const { start, end } = windowRange(win, allRows.length);
   const rows = useMemo(() => allRows.slice(start, end), [allRows, start, end]);
   const atBottom = win.below === 0;
@@ -165,11 +177,11 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
   const wantsOlder = start === 0 && chat.older !== null && chat.older !== "";
   const [nearTop, setNearTop] = useState(false);
   useEffect(() => {
-    if (wantsOlder && nearTop && !loadingOlder) {
+    if (wantsOlder && nearTop && !loadingOlder && !olderFailed) {
       remember();
-      void loadOlder();
+      void loadOlder((added) => setWin((now) => afterPrepend(now, added)));
     }
-  }, [wantsOlder, nearTop, loadingOlder, loadOlder]);
+  }, [wantsOlder, nearTop, loadingOlder, olderFailed, chat.older, loadOlder]);
 
   // Stay at the newest message unless the person scrolled up to read.
   useEffect(() => {
@@ -193,7 +205,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       // Back toward the newest rows: the far end of the window drops off.
       remember();
       setWin((now) => growDown(now));
-      if (win.below <= WINDOW) {
+      if (win.below <= WINDOW_STEP) {
         trimOlder();
       }
     }
@@ -211,10 +223,10 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     const step = fillStep(win, allRows.length, chat.older, el);
     if (step === "grow") {
       setWin((now) => growUp(now, allRows.length));
-    } else if (step === "fetch" && !loadingOlder) {
-      void loadOlder();
+    } else if (step === "fetch" && !loadingOlder && !olderFailed) {
+      void loadOlder((added) => setWin((now) => afterPrepend(now, added)));
     }
-  }, [start, end, allRows.length, chat.older, loadingOlder]);
+  }, [start, end, allRows.length, chat.older, loadingOlder, olderFailed]);
 
   function toggle(key: string) {
     setOpened((now) => {
@@ -284,6 +296,21 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
           </div>
         ) : (
           <>
+            {olderFailed && !loadingOlder ? (
+              <p className="chat-older" data-testid="chat-older-failed" role="alert">
+                Earlier messages did not load.{" "}
+                <button
+                  type="button"
+                  className="quiet chat-retry"
+                  onClick={() => {
+                    remember();
+                    void loadOlder((added) => setWin((now) => afterPrepend(now, added)));
+                  }}
+                >
+                  Retry
+                </button>
+              </p>
+            ) : null}
             {loadingOlder ? (
               <p className="chat-older" data-testid="chat-older" role="status">
                 Loading earlier…
