@@ -151,3 +151,14 @@ test("the mod stays quiet on the task's own thread", async () => {
   await mod(true).sound([ev(1, "task_landed", "T1")], state());
   assert.deepEqual(herdr.PLAYED, []);
 });
+
+test("the Settings Sounds row reads sounds.enabled (on by default) and Herdr's own switch", async () => {
+  const { soundsRow, SOUNDS_ABOUT } = await import("../mods/lib/settings.js");
+  assert.deepEqual(soundsRow({ values: [] }, {}), { on: true, herdrOn: true });
+  assert.deepEqual(soundsRow(null, undefined), { on: true, herdrOn: true });
+  assert.deepEqual(soundsRow({ values: [{ key: "sounds.enabled", value: false }] }, { sounds: { enabled: false } }), {
+    on: false,
+    herdrOn: false,
+  });
+  assert.match(SOUNDS_ABOUT, /needs you|Accept/);
+});
