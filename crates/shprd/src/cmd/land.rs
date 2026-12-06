@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use shprd_core::config::{self, Config, MergePolicy};
-use shprd_core::event::{Event, EventKind, ResourceAction, ResourceKind};
+use shprd_core::event::{Event, EventKind, LandOutcome, ResourceAction, ResourceKind};
 use shprd_core::rules;
 use shprd_core::state::{RunState, Task, TaskStatus};
 #[cfg(any(test, debug_assertions))]
@@ -389,6 +389,28 @@ fn local_checks_passed(task: &Task) -> bool {
         })
 }
 
+/// Runs the repository's `after_land` hook for a landing this process just
+/// recorded, at once and detached: a CLI process is short-lived, so the
+/// service's debounce timer cannot be used here. Output goes to the service's
+/// `after-land.log`.
+fn fire_after_land(ctx: &Ctx, task: &str, base: &str, head: &str, outcome: LandOutcome) {
+    if !outcome.is_landed() {
+        return;
+    }
+    if let Some(home) = &ctx.home {
+        let state_dir = shprd_server::state_dir(&crate::ctx::resolve_state_home(home));
+        shprd_server::after_land::install(state_dir.join("after-land.log"));
+    }
+    shprd_server::after_land::landed_now(
+        &ctx.root,
+        shprd_server::after_land::Landing {
+            task: task.to_string(),
+            commit: head.to_string(),
+            branch: base.to_string(),
+        },
+    );
+}
+
 /// Records a local landing's outcome, once.
 fn record_local_landing(
     ctx: &Ctx,
@@ -411,6 +433,7 @@ fn record_local_landing(
     if known {
         return Ok(());
     }
+    let head_for_hook = head.clone();
     let event = ctx.commit(EventKind::TaskLanded {
         task: task_id.to_string(),
         base: base.to_string(),
@@ -419,6 +442,7 @@ fn record_local_landing(
         outcome,
     })?;
     crate::cmd::emit(ctx, &event)?;
+    fire_after_land(ctx, task_id, base, &head_for_hook, outcome);
     Ok(())
 }
 
@@ -601,6 +625,7 @@ fn record_task_landed(
     if known {
         return Ok(());
     }
+    let head_for_hook = head.clone();
     let event = ctx.commit(EventKind::TaskLanded {
         task: task_id.to_string(),
         base: base.to_string(),
@@ -609,6 +634,7 @@ fn record_task_landed(
         outcome,
     })?;
     crate::cmd::emit(ctx, &event)?;
+    fire_after_land(ctx, task_id, base, &head_for_hook, outcome);
     Ok(())
 }
 

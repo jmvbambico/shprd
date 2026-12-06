@@ -69,6 +69,24 @@ pub fn landed(repo: &Path, landing: Landing) {
     schedule(repo, landing, DEBOUNCE, Arc::new(spawn_hook));
 }
 
+/// Like [`landed`], but runs the hook at once instead of after the debounce.
+///
+/// For a landing recorded by a short-lived CLI process: a timer thread would die
+/// with the process, so the hook starts now, detached in its own process group.
+/// The debounce is skipped there, so two CLI landings in a burst run it twice.
+pub fn landed_now(repo: &Path, landing: Landing) {
+    match shprd_core::config::repo_hooks(repo) {
+        Ok(hooks) => {
+            if let Some(command) = hooks.after_land {
+                spawn_hook(repo, &command, &landing);
+            }
+        }
+        Err(why) => {
+            tracing::warn!(%why, "the repository's hooks could not be read; no after_land hook runs");
+        }
+    }
+}
+
 /// [`landed`] with the window and the effect named, for tests.
 pub fn schedule(repo: &Path, landing: Landing, debounce: Duration, run: Runner) {
     let command = match shprd_core::config::repo_hooks(repo) {

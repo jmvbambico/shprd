@@ -23,7 +23,11 @@ once a landing is recorded. It sets:
 Rules:
 
 - **Debounced.** Landings arrive in bursts. Each one restarts a 30 second timer;
-  the command runs once, after the last, with that landing's values.
+  the command runs once, after the last, with that landing's values. A landing
+  recorded by the `shprd land` command (what Accept runs) is the exception: that
+  process is short-lived and a timer would die with it, so the hook runs at once,
+  with no debounce. Its output goes to the same `after-land.log`. A repeated
+  `shprd land` of a landing already in the log records nothing and runs nothing.
 - **Detached and logged.** It runs in its own process group, so a hook that
   restarts the service outlives it. Its output is appended to `after-land.log`
   in the service's state directory; the start and the exit status are logged by
