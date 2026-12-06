@@ -6,7 +6,9 @@
 //! pushed before that was recorded, and every run that has closed since, stays
 //! where it is. This module reads git instead, and decides each branch and
 //! worktree on one rule: it goes only when every commit it holds is already in
-//! the integration branch it landed on (or the base branch). A branch with a
+//! the integration branch it landed on (or the base branch), or its pull
+//! request merged on the forge at exactly the commit the branch is at (shprd
+//! squash-merges, so a task branch's own commits are never ancestors). A branch with a
 //! commit nobody integrated, a worktree with an uncommitted change, a branch
 //! shprd did not create, `main`, `integration/*` and `formula/*` are kept and
 //! listed with the reason.
@@ -15,6 +17,7 @@
 //! refs of the closed runs' namespaces, refreshed with a fetch so a branch that
 //! lives only on `origin` can be compared.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +25,7 @@ use shprd_core::event::ResourceKind;
 use shprd_core::state::RunState;
 
 use crate::archive;
+use crate::forge::{Forge, MergedHeads};
 use crate::git::Git;
 use crate::janitor::{self, Action};
 use crate::worktree::{self, Layout};
@@ -203,6 +207,65 @@ pub fn landed(git: &Git, sha: &str, targets: &[String]) -> Result<String, String
     ))
 }
 
+/// The forge's list of merged pull requests, asked at most once and only when a
+/// branch fails the git rules, so a sweep of branches that all landed as plain
+/// merges never touches the network.
+pub struct MergedLookup<'a> {
+    forge: Option<&'a dyn Forge>,
+    loaded: OnceCell<Result<MergedHeads, String>>,
+}
+
+impl<'a> MergedLookup<'a> {
+    /// A lookup over `forge`; `None` means there is no forge to ask.
+    pub fn new(forge: Option<&'a dyn Forge>) -> Self {
+        Self {
+            forge,
+            loaded: OnceCell::new(),
+        }
+    }
+
+    fn heads(&self) -> Result<&MergedHeads, String> {
+        self.loaded
+            .get_or_init(|| match self.forge {
+                Some(forge) => forge.merged_heads().map_err(|err| err.to_string()),
+                None => Err(String::from("no forge")),
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+/// [`landed`], plus one more proof: the branch has a pull request the forge
+/// merged, and the branch tip is that pull request's merged head. A branch with
+/// commits after the merged head is kept and says so. With no forge, or a forge
+/// that cannot be asked, the git-only verdict stands and the reason says so.
+pub fn landed_or_merged(
+    git: &Git,
+    branch: &str,
+    sha: &str,
+    targets: &[String],
+    merged: &MergedLookup<'_>,
+) -> Result<String, String> {
+    let why = match landed(git, sha, targets) {
+        Ok(into) => return Ok(into),
+        Err(why) => why,
+    };
+    match merged.heads() {
+        Ok(heads) => match heads.get(branch) {
+            Some(oids) if oids.contains(sha) => {
+                Ok("its pull request merged on the forge at this commit".to_string())
+            }
+            Some(_) => Err(format!(
+                "{why}; its tip is ahead of its merged pull request"
+            )),
+            None => Err(why),
+        },
+        Err(err) => Err(format!(
+            "{why} (pull requests not checked, git-only rules used: {err})"
+        )),
+    }
+}
+
 /// The remote-tracking ref of `branch`, when `origin` is known to have it.
 fn tracking(git: &Git, branch: &str) -> Option<String> {
     git.rev_parse(&format!("refs/remotes/{ORIGIN}/{branch}"))
@@ -279,9 +342,11 @@ pub fn plan_closed_runs(
     repo_name: &str,
     runs: &[ClosedRun],
     fetch: bool,
+    forge: Option<&dyn Forge>,
 ) -> Vec<Step> {
     let git = Git::new(repo);
     let has_origin = git.run(&["remote", "get-url", ORIGIN]).is_ok();
+    let merged = MergedLookup::new(if has_origin { forge } else { None });
     let mut steps: Vec<Step> = Vec::new();
     let listed = listed_worktrees(&git);
     let base_dir = worktree::resolve(&layout.root.join(repo_name));
@@ -342,7 +407,8 @@ pub fn plan_closed_runs(
                 Ok(false) => match tip {
                     Some(sha) => {
                         let goes = targets(&git, &run.integration_branch, &run.base_branch, &skip);
-                        landed(&git, &sha, &goes).map(|into| format!("its work is in {into}"))
+                        landed_or_merged(&git, &skip, &sha, &goes, &merged)
+                            .map(|into| format!("its work is in {into}"))
                     }
                     None => Ok("nothing checked out".to_string()),
                 },
@@ -385,14 +451,16 @@ pub fn plan_closed_runs(
                 {
                     Err(format!("checked out at {}", held.path.display()))
                 } else {
-                    landed(&git, &sha, &goes).map(|into| format!("its work is in {into}"))
+                    landed_or_merged(&git, &name, &sha, &goes, &merged)
+                        .map(|into| format!("its work is in {into}"))
                 };
                 steps.push(step_of(run, StepKind::LocalBranch, &name, verdict));
             }
             if let Some(sha) = tracking(&git, &name) {
                 let verdict = match &fetched {
                     Err(err) => Err(format!("origin could not be fetched: {err}")),
-                    Ok(_) => landed(&git, &sha, &goes).map(|into| format!("its work is in {into}")),
+                    Ok(_) => landed_or_merged(&git, &name, &sha, &goes, &merged)
+                        .map(|into| format!("its work is in {into}")),
                 };
                 steps.push(step_of(run, StepKind::OriginBranch, &name, verdict));
             }
@@ -548,7 +616,9 @@ pub fn landed_remote_branches(
     layout: &Layout,
     state: &RunState,
     tasks: &BTreeSet<String>,
+    forge: Option<&dyn Forge>,
 ) -> Vec<Action> {
+    let merged = MergedLookup::new(forge);
     let Some(run) = &state.run else {
         return Vec::new();
     };
@@ -575,7 +645,7 @@ pub fn landed_remote_branches(
             continue;
         };
         let goes = targets(&git, &run.integration_branch, &run.base_branch, name);
-        if landed(&git, &sha, &goes).is_ok() {
+        if landed_or_merged(&git, name, &sha, &goes, &merged).is_ok() {
             actions.push(Action::DeleteRemoteBranch {
                 branch: name.clone(),
             });
@@ -594,11 +664,13 @@ pub fn keep_unlanded(
     layout: &Layout,
     state: &RunState,
     actions: Vec<Action>,
+    forge: Option<&dyn Forge>,
 ) -> (Vec<Action>, Vec<String>) {
     let Some(run) = &state.run else {
         return (actions, Vec::new());
     };
     let git = Git::new(repo);
+    let merged = MergedLookup::new(forge);
     let mut held: BTreeMap<String, String> = BTreeMap::new();
     let mut verdicts: BTreeMap<String, bool> = BTreeMap::new();
     let mut check = |task: &str| -> bool {
@@ -615,7 +687,7 @@ pub fn keep_unlanded(
                 continue;
             };
             let goes = targets(&git, &run.integration_branch, &run.base_branch, &branch);
-            if let Err(why) = landed(&git, &sha, &goes) {
+            if let Err(why) = landed_or_merged(&git, &branch, &sha, &goes, &merged) {
                 held.insert(task.to_string(), format!("{branch}: {why}"));
                 ok = false;
                 break;

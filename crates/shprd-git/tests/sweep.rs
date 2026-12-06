@@ -125,7 +125,7 @@ fn fixture() -> Fixture {
 
 fn plan(fx: &Fixture) -> Vec<sweep::Step> {
     let runs = [closed_run(&["work/recorded"])];
-    sweep::plan_closed_runs(&fx.repo.path, &fx.layout, REPO_NAME, &runs, true)
+    sweep::plan_closed_runs(&fx.repo.path, &fx.layout, REPO_NAME, &runs, true, None)
 }
 
 fn find<'a>(steps: &'a [sweep::Step], kind: StepKind, name: &str) -> &'a sweep::Step {
@@ -183,7 +183,7 @@ fn the_plan_lists_what_goes_and_what_stays_and_changes_nothing() {
 fn apply_removes_the_landed_and_keeps_everything_else() {
     let fx = fixture();
     let runs = [closed_run(&["work/recorded"])];
-    let steps = sweep::plan_closed_runs(&fx.repo.path, &fx.layout, REPO_NAME, &runs, true);
+    let steps = sweep::plan_closed_runs(&fx.repo.path, &fx.layout, REPO_NAME, &runs, true, None);
     let outcomes = sweep::apply(&fx.repo.path, &fx.layout, &runs, &steps);
     for outcome in &outcomes {
         assert!(outcome.result.is_ok(), "{outcome:?}");
@@ -223,7 +223,7 @@ fn a_clean_worktree_of_a_landed_branch_goes_with_its_branch() {
     let fx = fixture();
     std::fs::remove_file(fx.dirty_tree.join("notes.txt")).unwrap_or_else(|err| panic!("{err}"));
     let runs = [closed_run(&[])];
-    let steps = sweep::plan_closed_runs(&fx.repo.path, &fx.layout, REPO_NAME, &runs, true);
+    let steps = sweep::plan_closed_runs(&fx.repo.path, &fx.layout, REPO_NAME, &runs, true, None);
     for outcome in sweep::apply(&fx.repo.path, &fx.layout, &runs, &steps) {
         assert!(outcome.result.is_ok(), "{outcome:?}");
     }
@@ -243,7 +243,7 @@ fn a_squash_merged_branch_counts_as_landed() {
     repo.git(&["push", "-q", "origin", "integration/m1"]);
     repo.git(&["checkout", "-q", "main"]);
     let runs = [closed_run(&[])];
-    let steps = sweep::plan_closed_runs(&repo.path, &repo.layout(), REPO_NAME, &runs, true);
+    let steps = sweep::plan_closed_runs(&repo.path, &repo.layout(), REPO_NAME, &runs, true, None);
     assert!(
         find(&steps, StepKind::OriginBranch, "shprd/r1/S1").remove,
         "{steps:#?}"
@@ -279,7 +279,7 @@ fn a_landed_task_has_its_origin_branch_planned_even_when_the_ledger_never_record
     pushed_branch(&repo, "shprd/r1/T1", "t1.txt");
     integration_with(&repo, &["shprd/r1/T1"]);
     let state = open_run(&repo, false);
-    let actions = sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready());
+    let actions = sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready(), None);
     assert_eq!(
         actions,
         vec![Action::DeleteRemoteBranch {
@@ -301,7 +301,8 @@ fn a_dropped_task_with_unmerged_commits_keeps_its_branches() {
     repo.git(&["checkout", "-q", "main"]);
     let state = open_run(&repo, true);
     assert!(
-        sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready()).is_empty(),
+        sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready(), None)
+            .is_empty(),
         "unmerged commits keep the origin branch"
     );
     let layout = repo.layout();
@@ -309,7 +310,7 @@ fn a_dropped_task_with_unmerged_commits_keeps_its_branches() {
         task: "T1".to_string(),
         branch: "shprd/r1/T1".to_string(),
     }];
-    let (run, kept) = sweep::keep_unlanded(&repo.path, &layout, &state, planned);
+    let (run, kept) = sweep::keep_unlanded(&repo.path, &layout, &state, planned, None);
     assert!(run.is_empty(), "{run:?}");
     assert_eq!(kept.len(), 1, "{kept:?}");
 }
@@ -324,7 +325,7 @@ fn a_dropped_task_with_nothing_of_its_own_is_cleaned_on_origin() {
     repo.git(&["push", "-q", "origin", "integration/m1"]);
     repo.git(&["checkout", "-q", "main"]);
     let state = open_run(&repo, true);
-    let actions = sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready());
+    let actions = sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready(), None);
     let outcomes = shprd_git::janitor::execute(&repo.path, &repo.layout(), &actions);
     assert!(outcomes.iter().all(|o| o.result.is_ok()), "{outcomes:?}");
     assert!(!remote_heads(&origin).contains("shprd/r1/T1"));
@@ -338,9 +339,125 @@ fn a_remote_branch_the_forge_already_deleted_counts_as_deleted() {
     integration_with(&repo, &["shprd/r1/T1"]);
     git_in(&origin, &["branch", "-D", "shprd/r1/T1"]);
     let state = open_run(&repo, false);
-    let actions = sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready());
+    let actions = sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready(), None);
     let outcomes = shprd_git::janitor::execute(&repo.path, &repo.layout(), &actions);
     assert!(outcomes.iter().all(|o| o.result.is_ok()), "{outcomes:?}");
     // The stale tracking ref is gone, so the next pass plans nothing.
-    assert!(sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready()).is_empty());
+    assert!(
+        sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready(), None)
+            .is_empty()
+    );
+}
+
+/// A squash-merged branch whose later changes to the same file make the tree
+/// comparison fail: the branch commits are never ancestors and never reproduce
+/// the target's tree, so only the forge's merged pull request proves it landed.
+fn squashed_then_changed(repo: &Repo, branch: &str) {
+    pushed_branch(repo, branch, "shared.txt");
+    repo.git(&["checkout", "-q", "-b", "integration/m1", "main"]);
+    repo.git(&["merge", "-q", "--squash", branch]);
+    repo.git(&["commit", "-q", "-m", "squashed"]);
+    repo.commit("shared.txt", "later work\n", "a later task changed it");
+    repo.git(&["push", "-q", "origin", "integration/m1"]);
+    repo.git(&["checkout", "-q", "main"]);
+}
+
+fn plan_with(repo: &Repo, forge: Option<&dyn shprd_git::forge::Forge>) -> Vec<sweep::Step> {
+    let runs = [closed_run(&[])];
+    sweep::plan_closed_runs(&repo.path, &repo.layout(), REPO_NAME, &runs, true, forge)
+}
+
+#[test]
+fn a_merged_pull_request_at_the_branch_tip_counts_as_landed() {
+    let repo = Repo::new();
+    let origin = bare_origin(&repo);
+    squashed_then_changed(&repo, "shprd/r1/M1");
+    let tip = repo.git(&["rev-parse", "shprd/r1/M1"]);
+    let none = plan_with(&repo, None);
+    assert!(
+        !find(&none, StepKind::OriginBranch, "shprd/r1/M1").remove,
+        "{none:#?}"
+    );
+    let forge = shprd_git::forge::FakeForge::new();
+    forge.add_merged("shprd/r1/M1", tip.trim());
+    let steps = plan_with(&repo, Some(&forge));
+    assert!(
+        find(&steps, StepKind::OriginBranch, "shprd/r1/M1").remove,
+        "{steps:#?}"
+    );
+    assert!(find(&steps, StepKind::LocalBranch, "shprd/r1/M1").remove);
+    let runs = [closed_run(&[])];
+    sweep::apply(&repo.path, &repo.layout(), &runs, &steps);
+    assert!(!remote_heads(&origin).contains("shprd/r1/M1"));
+}
+
+#[test]
+fn a_branch_ahead_of_its_merged_pull_request_is_kept() {
+    let repo = Repo::new();
+    bare_origin(&repo);
+    squashed_then_changed(&repo, "shprd/r1/M2");
+    let merged_head = repo.git(&["rev-parse", "shprd/r1/M2"]);
+    repo.git(&["checkout", "-q", "shprd/r1/M2"]);
+    repo.commit("after.txt", "more\n", "work after the merge");
+    repo.git(&["push", "-q", "origin", "shprd/r1/M2"]);
+    repo.git(&["checkout", "-q", "main"]);
+    let forge = shprd_git::forge::FakeForge::new();
+    forge.add_merged("shprd/r1/M2", merged_head.trim());
+    let steps = plan_with(&repo, Some(&forge));
+    for kind in [StepKind::OriginBranch, StepKind::LocalBranch] {
+        let step = find(&steps, kind, "shprd/r1/M2");
+        assert!(!step.remove, "{steps:#?}");
+        assert!(step.reason.contains("ahead of its merged pull request"));
+    }
+}
+
+#[test]
+fn a_branch_with_no_merged_pull_request_is_kept() {
+    // An open or closed-unmerged pull request is never in the merged list.
+    let repo = Repo::new();
+    bare_origin(&repo);
+    squashed_then_changed(&repo, "shprd/r1/M3");
+    let forge = shprd_git::forge::FakeForge::new();
+    forge.add_merged("shprd/r1/other", "0000000");
+    let steps = plan_with(&repo, Some(&forge));
+    assert!(!find(&steps, StepKind::OriginBranch, "shprd/r1/M3").remove);
+    assert!(!find(&steps, StepKind::LocalBranch, "shprd/r1/M3").remove);
+}
+
+#[test]
+fn a_forge_error_falls_back_to_git_and_says_so() {
+    let repo = Repo::new();
+    bare_origin(&repo);
+    squashed_then_changed(&repo, "shprd/r1/M4");
+    let tip = repo.git(&["rev-parse", "shprd/r1/M4"]);
+    let forge = shprd_git::forge::FakeForge::new();
+    forge.add_merged("shprd/r1/M4", tip.trim());
+    forge.fail_merged_heads();
+    let steps = plan_with(&repo, Some(&forge));
+    let step = find(&steps, StepKind::OriginBranch, "shprd/r1/M4");
+    assert!(!step.remove, "{steps:#?}");
+    assert!(step.reason.contains("git-only rules"), "{}", step.reason);
+}
+
+#[test]
+fn the_engine_pass_removes_the_origin_branch_of_a_merged_pull_request() {
+    let repo = Repo::new();
+    bare_origin(&repo);
+    squashed_then_changed(&repo, "shprd/r1/T1");
+    let tip = repo.git(&["rev-parse", "shprd/r1/T1"]);
+    let state = open_run(&repo, false);
+    assert!(
+        sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready(), None)
+            .is_empty()
+    );
+    let forge = shprd_git::forge::FakeForge::new();
+    forge.add_merged("shprd/r1/T1", tip.trim());
+    let actions =
+        sweep::landed_remote_branches(&repo.path, &repo.layout(), &state, &ready(), Some(&forge));
+    assert!(
+        actions.contains(&Action::DeleteRemoteBranch {
+            branch: "shprd/r1/T1".to_string()
+        }),
+        "{actions:?}"
+    );
 }

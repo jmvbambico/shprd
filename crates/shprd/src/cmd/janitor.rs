@@ -47,7 +47,7 @@ pub fn plan_verb(
         None => settings_archive_days(ctx, home)?,
     };
     if args.closed_runs {
-        return closed_runs_verb(ctx, args, &layout);
+        return closed_runs_verb(ctx, args, &layout, home);
     }
     let (state, events) = ctx.load()?;
     // A plan without a run would be empty; say so instead of printing nothing.
@@ -165,6 +165,18 @@ pub fn closed_runs(ctx: &Ctx) -> (Vec<sweep::ClosedRun>, Vec<String>) {
     (runs, notes)
 }
 
+/// The forge the sweep asks for merged pull requests: `gh`, pinned to the
+/// repository's account and sharing the service's cache and rate-limit back-off.
+fn sweep_forge(ctx: &Ctx, home: Option<&Path>) -> Box<dyn shprd_git::forge::Forge> {
+    let gh_user = resolve_home(home)
+        .map(|home| crate::cmd::land::gh_user(&home, &ctx.root))
+        .unwrap_or_default();
+    Box::new(shprd_git::forge_cache::CachingForge::new(
+        shprd_git::forge::GhForge::new(&ctx.root).with_user(&gh_user),
+        shprd_git::forge_cache::shared_cache(&ctx.root),
+    ))
+}
+
 /// Sweeps the run that just closed when `tasks.auto_clean` is on: everything of
 /// it that landed (worktrees, local and origin branches) is removed, the rest
 /// is listed and kept. Best effort: the run is already closed and archived, so a
@@ -189,7 +201,15 @@ pub fn sweep_closed_run(ctx: &Ctx, home: Option<&Path>, state: &RunState) {
         return;
     };
     let runs = [run];
-    let steps = sweep::plan_closed_runs(&ctx.root, &layout, &repo_name, &runs, true);
+    let forge = sweep_forge(ctx, Some(home.as_path()));
+    let steps = sweep::plan_closed_runs(
+        &ctx.root,
+        &layout,
+        &repo_name,
+        &runs,
+        true,
+        Some(forge.as_ref()),
+    );
     for outcome in sweep::apply(&ctx.root, &layout, &runs, &steps) {
         if let Err(err) = outcome.result {
             eprintln!("could not clean up: {}: {err}", outcome.step.describe());
@@ -204,10 +224,23 @@ pub fn sweep_closed_run(ctx: &Ctx, home: Option<&Path>, state: &RunState) {
 
 /// `shprd janitor --closed-runs`: plan, or with `--apply` carry out, the sweep
 /// of what landed in runs that are over.
-fn closed_runs_verb(ctx: &Ctx, args: &JanitorArgs, layout: &Layout) -> Result<(), CliError> {
+fn closed_runs_verb(
+    ctx: &Ctx,
+    args: &JanitorArgs,
+    layout: &Layout,
+    home: Option<&Path>,
+) -> Result<(), CliError> {
     let repo_name = crate::cmd::land::repo_name(ctx)?;
     let (runs, notes) = closed_runs(ctx);
-    let steps = sweep::plan_closed_runs(&ctx.root, layout, &repo_name, &runs, true);
+    let forge = sweep_forge(ctx, home);
+    let steps = sweep::plan_closed_runs(
+        &ctx.root,
+        layout,
+        &repo_name,
+        &runs,
+        true,
+        Some(forge.as_ref()),
+    );
     let outcomes = if args.apply {
         sweep::apply(&ctx.root, layout, &runs, &steps)
     } else {
