@@ -51,9 +51,16 @@ effort_args = ["--effort", "{effort}"]
 # `--dangerously-skip-permissions`: "Auto-approve all tool permission requests
 # without prompting".
 auto_approve = ["--dangerously-skip-permissions"]
-# A reviewer gets no auto-approval; it gets `--sandbox` ("Run in a sandbox with
-# terminal restrictions enabled"), as Codex's reviewer gets its sandbox.
-reviewer_args = ["--sandbox"]
+# A reviewer gets no `--dangerously-skip-permissions`. It must write its packet's
+# `findings.json` itself (the engine reads it from there, as it does for OpenCode
+# and Kilo), and a prompting session would sit on that write for ever with nobody
+# to answer, so it gets `--mode accept-edits` ("file edits auto-approved") and
+# `--sandbox` ("terminal restrictions enabled") for its commands. Its folder is the
+# packet, not the worktree, so the edits it auto-approves land only there.
+# unverified live: that 1.5.25 writes the file under these two flags together; no
+# signed-in session could be started with a private HOME. The engine does not rely
+# on it: a reviewer that ends with no file is an ended review, never a verdict.
+reviewer_args = ["--mode", "accept-edits", "--sandbox"]
 # No system-prompt flag in `agy --help` (1.5.25): `--agent` selects an agent and
 # `--settings` takes settings.json keys, neither is a brief file, so the brief is
 # typed in as the first turn. `--prompt-interactive` would take it on argv, but a

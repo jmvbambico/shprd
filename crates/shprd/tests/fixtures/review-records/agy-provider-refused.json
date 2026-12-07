@@ -1,0 +1,13 @@
+{
+ "note": "Antigravity CLI 1.5.25 reviewer the provider stopped. CONSTRUCTED, not captured (see agy-wrote-findings.json): the wording is the CLI's own status string (`Quota exhausted`) and the API's `RESOURCE_EXHAUSTED`, both in data/harness/antigravity.toml dry_patterns. No findings.json exists; the pane is what tells a stopped account from a verdict.",
+ "pane": [
+  "● Read(src/lib.rs)",
+  "",
+  "Error: 429 Too Many Requests",
+  "RESOURCE_EXHAUSTED: Quota exhausted for this account.",
+  "",
+  "> ",
+  "? for shortcuts"
+ ],
+ "findings": null
+}

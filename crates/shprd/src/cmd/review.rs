@@ -6309,6 +6309,99 @@ project_dirs = []
         ));
     }
 
+    /// Loads an Antigravity reviewer fixture (SHP-299): the pane it left and the
+    /// findings it wrote, if any.
+    fn agy_fixture(name: &str) -> (String, Option<String>) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/review-records")
+            .join(name);
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let pane = recorded["pane"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let findings = (!recorded["findings"].is_null())
+            .then(|| serde_json::to_string(&recorded["findings"]).unwrap());
+        (pane, findings)
+    }
+
+    #[test]
+    fn an_antigravity_reviewer_launches_able_to_write_its_findings_and_nothing_else() {
+        let spec = shipped_spec("antigravity");
+        // No role mode: the program's own reviewer confinement applies. It must
+        // not skip permissions, and must auto-approve the findings write.
+        let args = review_confinement(&spec, None);
+        assert_eq!(args, ["--mode", "accept-edits", "--sandbox"]);
+        assert!(!args.iter().any(|arg| arg.contains("dangerously")));
+        // A role that names the full-access mode is refused the same way.
+        assert_eq!(review_confinement(&spec, Some("full")), args);
+    }
+
+    #[test]
+    fn an_antigravity_reviewer_that_wrote_findings_is_left_alone() {
+        let (pane, findings) = agy_fixture("agy-wrote-findings.json");
+        let findings = findings.expect("the fixture holds a verdict");
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let env = program_env(&scratch, &ctx, "antigravity");
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        std::fs::create_dir_all(&packet).unwrap();
+        std::fs::write(packet.join("findings.json"), &findings).unwrap();
+        let read = shprd_core::review::read_findings(&packet.join("findings.json"))
+            .expect("the file is in the schema the engine reads");
+        assert_eq!(read.len(), 1);
+        // Its pane after the write says nothing about a spent account.
+        let patterns = shipped_spec("antigravity").dry_patterns;
+        assert!(spent_pane(&patterns, &pane, false, 0).is_none());
+        let state = ctx.state().unwrap();
+        let out = switch_exhausted_in(
+            &FakeMux::default(),
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            vec![("T1".to_string(), 1, "antigravity".to_string())],
+            0,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(packet.join("findings.json")).unwrap(),
+            findings
+        );
+        assert!(!packet.join("findings.collected").exists());
+    }
+
+    #[test]
+    fn an_antigravity_reviewer_its_provider_stopped_is_not_a_verdict() {
+        let (pane, findings) = agy_fixture("agy-provider-refused.json");
+        assert!(findings.is_none());
+        let patterns = shipped_spec("antigravity").dry_patterns;
+        let spent = spent_pane(&patterns, &pane, false, 0).expect("the pane says it is spent");
+        assert!(spent.reason.starts_with("out of quota"), "{}", spent.reason);
+        // Still working: its words are not read.
+        assert!(spent_pane(&patterns, &pane, true, 0).is_none());
+        // With no findings and no record to read, a reviewer whose tab is gone
+        // has ended; one still open is left to the clock.
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = program_env(&scratch, &ctx, "antigravity");
+        assert!(matches!(
+            reviewer_ended(&env, "T1", 1, "antigravity", true),
+            Some(shprd_core::review::ReviewSwitch::Ended { cut_off: false, .. })
+        ));
+        assert!(reviewer_ended(&env, "T1", 1, "antigravity", false).is_none());
+        assert!(
+            !packet_dir(&env.reviews_dir, "t1", "T1", 1)
+                .join("findings.json")
+                .exists()
+        );
+    }
+
     #[test]
     fn a_database_session_still_being_written_is_not_read_yet() {
         let scratch = Scratch::new();

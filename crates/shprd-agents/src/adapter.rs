@@ -706,7 +706,7 @@ mod tests {
         );
         assert_eq!(
             harness.spec().launch.reviewer_args.as_deref(),
-            Some(argv(&["--sandbox"]).as_slice())
+            Some(argv(&["--mode", "accept-edits", "--sandbox"]).as_slice())
         );
         assert_eq!(
             harness.spec().launch.auto_approve.as_deref(),
