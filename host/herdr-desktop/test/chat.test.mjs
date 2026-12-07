@@ -1564,3 +1564,39 @@ test("content that grows under a view that did not move is not read as the perso
   view.watchScroll();
   assert.equal(view.following, false, "the person scrolled away");
 });
+
+test("a chat opened with messages lands at its end on the first draw", () => {
+  const { view } = panel();
+  view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
+  view.scroll = ScrollHandle.new();
+  view.scroll.offset = () => ({ x: 0, y: 0 });
+  view.scroll.viewport_size = () => ({ width: 300, height: 500 });
+  view.scroll.content_size = () => ({ width: 300, height: 5000 });
+  assert.equal(view.pinned, "bottom");
+  assert.equal(view.following, true);
+  view.scroll.revealed = [];
+  const rows = timeline(view.windowOf(view.chat), []);
+  view.reveal(rows, []);
+  assert.deepEqual(view.scroll.revealed, [rows.length], "the first draw scrolls to the end");
+});
+
+test("a scroll still settling after reveal() is not read as the person scrolling away", () => {
+  const { view } = panel();
+  view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
+  view.scroll = ScrollHandle.new();
+  const spot = { y: 3000, view: 500, content: 5000 };
+  view.scroll.offset = () => ({ x: 0, y: spot.y });
+  view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
+  view.scroll.content_size = () => ({ width: 300, height: spot.content });
+  view.pinned = null;
+  view.following = true;
+  view.drawn = { rows: 0, cards: 0 };
+  view.reveal(timeline(view.windowOf(view.chat), []), []);
+  view.pinned = null;
+  assert.ok(view.settleUntil > Date.now(), "reveal started a settle window");
+  view.watchScroll();
+  assert.equal(view.following, true, "mid-scroll reading during settle is ignored");
+  view.settleUntil = 0;
+  view.watchScroll();
+  assert.equal(view.following, false, "after settling, a not-at-bottom view is the person leaving");
+});

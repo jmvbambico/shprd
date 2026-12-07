@@ -185,7 +185,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
 
   // A reply that streams grows in place (same key): the end stays in view too.
   const lastRow = allRows[allRows.length - 1];
-  const tailSize = lastRow?.kind === "message" ? lastRow.message.text.length : 0;
+  const tailSize = lastRow?.kind === "message" ? (lastRow.message.text?.length ?? 0) : 0;
   // Stay at the newest message unless the person scrolled up to read.
   useEffect(() => {
     const el = scroller.current;
