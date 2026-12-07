@@ -77,6 +77,10 @@ import {
   promptName,
   lineWrites,
   lineWritesIn,
+  fitSelection,
+  pickRefusal,
+  everywhereView,
+  repoNote,
   nextLineProgram,
   newLine,
   withLine,
@@ -558,8 +562,9 @@ export default class Settings extends View {
       // not carry it to another.
       const dir = repo ? (this.client?.dir ?? null) : null;
       const also = (write.also ?? []).map((more) => ({ key: more.key, value: more.value, prior: priorInScope(this.settings, more.key, repo) }));
-      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir, also });
+      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir, also, pick: this.pickNote ?? null });
     }
+    this.pickNote = null;
     return this.pump();
   }
 
@@ -641,6 +646,7 @@ export default class Settings extends View {
         // stay in the box, unsaved, and the person can try again.
         if (!next.undo) {
           this.refusal = refused(next.key, err);
+          if (next.pick && /^roles\.[^.]+\.(agent|model|agents)$/.test(next.key)) this.refusal = { key: next.key, text: pickRefusal(this.refusal.text, next.pick.label, next.pick.role) };
           // Those words are not sent again until they change: a refusal, a read
           // and a rewrite would otherwise go round for ever.
           const box = this.boxes.get(next.key);
@@ -961,6 +967,11 @@ export default class Settings extends View {
     });
   }
 
+  /** The settings as the shown scope sees them: Everywhere is the person's own layer alone. */
+  get view() {
+    return this.scope === "repo" ? this.settings : everywhereView(this.settings);
+  }
+
   /** What each kind of answer does. */
   handleReply(reply) {
     const [kind, ...rest] = reply.key.split(":");
@@ -984,21 +995,33 @@ export default class Settings extends View {
       return;
     }
     if (kind === "role" && reply.field === "selection") {
-      const before = roleSelection(this.settings, id);
-      this.applySelection(id, before, reply.value ?? before);
+      const before = roleSelection(this.view, id);
+      const after = fitSelection(this.view, this.roster, id, before, reply.value ?? before);
+      this.noteRefusal(id, after);
+      this.applySelection(id, before, after);
       return;
     }
     // One of the worker's program lines was chosen: the whole list is written.
     if (kind === "line" && reply.field === "selection" && reply.value) {
       const [roleId, at] = id.split(":");
-      this.setLines(roleId, withLine(workerLines(this.settings, roleId), Number(at), reply.value));
+      const lines = workerLines(this.view, roleId);
+      const after = fitSelection(this.view, this.roster, roleId, lines[Number(at)] ?? null, reply.value, Number(at) > 0);
+      this.noteRefusal(roleId, after);
+      this.setLines(roleId, withLine(lines, Number(at), after));
       return;
     }
   }
 
+  /** Remembers what was picked, so a refusal of it is said in words ("Codex · GPT-6 Luna can't be used as reviewer"). */
+  noteRefusal(roleId, sel) {
+    const role = roles(this.view, this.roster).find((entry) => entry.id === roleId);
+    const word = String(role?.title ?? roleId).replace(/\s*\(s\)\s*$/, "").toLowerCase();
+    this.pickNote = { label: lineLabel(menusOf(this.roster), sel, this.roster), role: word };
+  }
+
   /** Writes the worker's lines as one choice. */
   setLines(roleId, lines) {
-    const { writes, blocked } = lineWritesIn(this.settings, roleId, lines, forRepo(this.scope), this.roster);
+    const { writes, blocked } = lineWritesIn(this.view, roleId, lines, forRepo(this.scope), this.roster);
     if (blocked) {
       this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
       this.cx.notify();
@@ -1009,9 +1032,9 @@ export default class Settings extends View {
 
   /** The "+": one more line, for the first program no line has yet. */
   addLine(roleId) {
-    const line = newLine(this.settings, this.roster, roleId);
+    const line = newLine(this.view, this.roster, roleId);
     if (line === null) return;
-    this.setLines(roleId, [...workerLines(this.settings, roleId), line]);
+    this.setLines(roleId, [...workerLines(this.view, roleId), line]);
   }
 
   /** Starts editing a role's name in place: the field takes the keyboard. */
@@ -2014,7 +2037,7 @@ export default class Settings extends View {
   /** The role's button: "Opus 5.5 · Medium ⌄", opening the model menu, in the same frame as a chain's line. */
   modelButton(t, role) {
     const menus = menusOf(this.roster);
-    const sel = roleSelection(this.settings, role.id);
+    const sel = roleSelection(this.view, role.id);
     const word = this.roster === null ? "Loading…" : selectionLabel(menus, sel, this.roster);
     const disabled = this.roster === null || menus.order.length === 0;
     return h_flex()
@@ -2031,7 +2054,7 @@ export default class Settings extends View {
           `model-${role.id}`,
           [div().flex_1().min_w(0).truncate().child(disabled && this.roster !== null ? "No program found" : word)],
           this.rec(`model-${role.id}`),
-          (at) => this.openModelMenu(at, `role:${role.id}`, roleSelection(this.settings, role.id)),
+          (at) => this.openModelMenu(at, `role:${role.id}`, roleSelection(this.view, role.id)),
           { disabled, width: BTN_W },
         ),
       );
@@ -2049,8 +2072,8 @@ export default class Settings extends View {
     const disabled = this.roster === null || menus.order.length === 0;
     const id = `line-${role.id}-${at}`;
     const taken = lines.filter((_, i) => i !== at).map((line) => line.agent);
-    const blocked = reviewBlocks(this.settings, this.roster, role.id, at);
-    const blockedModels = reviewModelBlocks(this.settings, this.roster, role.id, at);
+    const blocked = reviewBlocks(this.view, this.roster, role.id, at);
+    const blockedModels = reviewModelBlocks(this.view, this.roster, role.id, at);
     return h_flex()
       .w(LINE_W)
       .h(36)
@@ -2120,9 +2143,9 @@ export default class Settings extends View {
 
   /** The role's lines, one picker each, and the "Add New +" that adds another. */
   workerLinesControl(t, role) {
-    const lines = workerLines(this.settings, role.id);
+    const lines = workerLines(this.view, role.id);
     const shown = lines.length > 0 ? lines : [{ agent: null, model: null, effort: null, fast: false, perm: null }];
-    const more = this.roster !== null && lines.length > 0 && nextLineProgram(this.settings, this.roster, role.id) !== null;
+    const more = this.roster !== null && lines.length > 0 && nextLineProgram(this.view, this.roster, role.id) !== null;
     return v_flex()
       .flex_none()
       .w(LINE_W)
@@ -2176,7 +2199,7 @@ export default class Settings extends View {
 
   /** One role. */
   roleRow(t, colors, role) {
-    const other = role.id === "reviewer" ? otherCli(this.settings, this.roster) : null;
+    const other = role.id === "reviewer" ? otherCli(this.view, this.roster) : null;
     const mine = repoKeysOf(this.settings, role.id).length > 0;
     const state = this.restarting;
     // Only the coordinator's row, and only once its choice changed (or while a restart it asked for shows its answer).
@@ -2213,6 +2236,16 @@ export default class Settings extends View {
               )
               .when(role.about !== "", (el) =>
                 el.child(div().text_size(TEXT.label).line_height("17px").text_color(t.dim).child(role.about)),
+              )
+              .when(this.scope !== "repo" && repoNote(this.settings, this.roster, role.id, role.title) !== null, (el) =>
+                el.child(
+                  div()
+                    .id(`repo-note-${role.id}`)
+                    .text_size(TEXT.label)
+                    .line_height("17px")
+                    .text_color(t.muted)
+                    .child(repoNote(this.settings, this.roster, role.id, role.title)),
+                ),
               )
           )
           .child(
@@ -2285,14 +2318,14 @@ export default class Settings extends View {
 
   /** "Use other CLI": the reviewer runs the program of another vendor than the worker's. */
   useOtherCli(role, program) {
-    const before = roleSelection(this.settings, role.id);
+    const before = roleSelection(this.view, role.id);
     const after = { agent: program, model: null, effort: null, fast: false, perm: null };
     this.applySelection(role.id, before, after);
   }
 
   /** One role choice in the shown scope; a pair this scope cannot hold is said, not stored. */
   applySelection(roleId, before, after) {
-    const { writes, blocked } = planRoleWrites(this.settings, roleId, before, after, forRepo(this.scope) ? "repo" : "you", this.roster);
+    const { writes, blocked } = planRoleWrites(this.view, roleId, before, after, forRepo(this.scope) ? "repo" : "you", this.roster);
     if (blocked) {
       this.refusal = { key: `roles.${roleId}.agent`, text: blocked };
       this.cx.notify();

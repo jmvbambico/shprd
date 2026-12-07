@@ -68,4 +68,13 @@ permissions: Array<PermissionDto>,
 /**
  * The access mode a role gets when it names none.
  */
-default_permission?: string, };
+default_permission?: string, 
+/**
+ * The access mode a reviewer runs in, when the program has one.
+ */
+readonly_permission?: string, 
+/**
+ * This program's own mode for another program's, keyed `<program>:<mode>`
+ * (`claude:plan` → `read-only`), so a switch carries the choice over.
+ */
+permission_across?: { [key in string]: string }, };

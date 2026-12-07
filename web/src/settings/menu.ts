@@ -190,8 +190,15 @@ export function modelRows(menus: Menus, tab: string, query: string): ModelRow[] 
   }
   // "Use <word>" unless the word is already a listed model's id or name.
   const exact = rows.some((row) => row.id.toLowerCase() === lower || row.name.toLowerCase() === lower);
-  if (word !== "" && !exact && menus.programs[tab]) {
-    rows.push({ agent: tab, id: word, name: `Use ${word}`, typed: true });
+  if (word !== "" && !exact) {
+    // The tab's program first, then every other program that lists no models: a typed id is the
+    // only way to one of its models, so typing Codex's while the tab says Pi can still choose Codex.
+    const targets = [tab, ...menus.order.filter((agent) => agent !== tab && (menus.programs[agent]?.models ?? []).length === 0)];
+    for (const agent of targets) {
+      if (menus.programs[agent]) {
+        rows.push({ agent, id: word, name: `Use ${word}`, typed: true });
+      }
+    }
   }
   return rows;
 }
@@ -311,6 +318,108 @@ export function fittingWrites(document: SettingsDto | null, roleId: string, afte
     writes.push({ key: key("perm"), value: pick.id, prior: null });
   }
   return writes;
+}
+
+/**
+ * The settings as the Everywhere scope sees them: the person's own layer alone. A row
+ * this repository sets for itself shows what the person's layer holds under it (`yours`),
+ * or nothing, so a pick at Everywhere is judged on its own and never against the
+ * repository's values.
+ */
+export function everywhereView(document: SettingsDto | null): SettingsDto | null {
+  if (!document) {
+    return document;
+  }
+  return {
+    ...document,
+    values: document.values.map((row) => {
+      if (row.source !== "repo_entry") {
+        return row;
+      }
+      const yours = row.yours === undefined ? null : row.yours;
+      return {
+        ...row,
+        value: yours ?? (typeof row.value === "boolean" ? false : null),
+        source: yours === null ? null : "you",
+      } as typeof row;
+    }),
+  };
+}
+
+/**
+ * The one line under a role while Everywhere is shown and the repository sets its own
+ * program for it ("This repository uses Claude Code · Sonnet 5.5 for workers"), or null.
+ */
+export function repoNote(document: SettingsDto | null, roster: RosterDto | null, roleId: string, title: string): string | null {
+  const row = (field: string) => document?.values.find((entry) => entry.key === `roles.${roleId}.${field}`);
+  const agentRow = row("agent");
+  if (agentRow?.source !== "repo_entry" || typeof agentRow.value !== "string") {
+    return null;
+  }
+  const modelRow = row("model");
+  const model = modelRow?.source === "repo_entry" && typeof modelRow.value === "string" ? modelRow.value : null;
+  const program = programOf(roster, agentRow.value);
+  const modelName = model ? (program?.models.find((entry) => entry.id === model)?.name ?? model) : null;
+  const label = [program?.name ?? agentRow.value, modelName].filter(Boolean).join(" · ");
+  const word = title.replace(/\s*\(s\)\s*$/, "");
+  const plural = word !== title ? `${word.toLowerCase()}s` : word.toLowerCase();
+  return `This repository uses ${label} for ${plural}`;
+}
+
+/** Whether a role reviews: its kind is `reviewer`, or it only reads. */
+export function reviewsRole(document: SettingsDto | null, roleId: string): boolean {
+  const value = (field: string) => document?.values.find((row) => row.key === `roles.${roleId}.${field}`)?.value;
+  return value("kind") === "reviewer" || value("readonly") === true;
+}
+
+/**
+ * `after` with an access mode the program it names offers, for a switch from
+ * `before`: the old mode where the new program has it, else the program's own word
+ * for it (`permission_across`), else a reviewer's read-only mode, else none. Effort
+ * and speed the new program does not take are dropped. The same program keeps `after`.
+ */
+export function fitSelection(
+  document: SettingsDto | null,
+  roster: RosterDto | null,
+  roleId: string,
+  before: Selection | null,
+  after: Selection,
+  backup = false,
+): Selection {
+  const program = programOf(roster, after.agent);
+  if (!program || !after.agent || (before?.agent ?? null) === after.agent) {
+    return after;
+  }
+  const offers = program.permissions.map((entry) => entry.id);
+  const carried = after.perm ?? before?.perm ?? null;
+  const mapped = before?.perm ? program.permission_across?.[`${before.agent}:${before.perm}`] : undefined;
+  let perm: string | null = null;
+  if (carried !== null && offers.includes(carried)) {
+    perm = carried;
+  } else if (mapped && offers.includes(mapped)) {
+    perm = mapped;
+  } else if ((backup || before?.perm) && reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
+    perm = program.readonly_permission;
+  }
+  const model = program.models.find((entry) => entry.id === after.model);
+  const levels = model?.efforts.length ? model.efforts : program.efforts;
+  const fastOk = model ? model.fast : program.fast;
+  return {
+    ...after,
+    perm,
+    effort: after.effort && levels.includes(after.effort) ? after.effort : null,
+    fast: after.fast && fastOk,
+  };
+}
+
+/** The words a refused pick is shown in: what was picked, the role, and the reason without key paths. */
+export function pickRefusal(text: string, label: string, roleWord: string): string {
+  let why = text.replace(/^`[^`]*` (would be refused|cannot be stored): /, "").replace(/role `[^`]*` names the model `[^`]*`: /g, "");
+  const provider = /`?([\w-]+)`? needs a provider/.exec(why);
+  if (provider) {
+    why = `${provider[1]} needs a provider; pick one of its listed models.`;
+  }
+  return `${label} can't be used as ${roleWord}: ${why.replace(/`/g, "")}`;
 }
 
 /**

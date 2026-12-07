@@ -2202,6 +2202,15 @@ pub struct ProgramDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub default_permission: Option<String>,
+    /// The access mode a reviewer runs in, when the program has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub readonly_permission: Option<String>,
+    /// This program's own mode for another program's, keyed `<program>:<mode>`
+    /// (`claude:plan` → `read-only`), so a switch carries the choice over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub permission_across: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// One model a program's catalog lists, with the levels it takes.

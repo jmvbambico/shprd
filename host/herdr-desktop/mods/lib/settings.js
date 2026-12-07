@@ -455,6 +455,94 @@ export function lineWritesIn(document, roleId, lines, repo, roster = null) {
   return { writes: [...(head.length > 0 ? plan.writes : []), ...rest], blocked: null };
 }
 
+/**
+ * The settings as the Everywhere scope sees them: the person's own layer alone. A row
+ * this repository sets for itself shows what the person's layer holds under it (`yours`),
+ * or nothing, so a pick at Everywhere is judged on its own and never against the
+ * repository's values.
+ */
+export function everywhereView(document) {
+  if (!document || !Array.isArray(document.values)) return document;
+  return {
+    ...document,
+    values: document.values.map((row) => {
+      if (row?.source !== "repo_entry") return row;
+      const yours = row.yours === undefined ? null : row.yours;
+      return { ...row, value: yours ?? (typeof row.value === "boolean" ? false : null), source: yours === null ? null : "you" };
+    }),
+  };
+}
+
+/**
+ * The one line under a role while Everywhere is shown and the repository sets its
+ * own program for it ("This repository uses Claude Code · Sonnet for workers"), or null.
+ */
+export function repoNote(document, roster, roleId, title = roleId) {
+  const rows = rowsOf(document);
+  const agentRow = rows.get(`roles.${roleId}.agent`);
+  if (agentRow?.source !== "repo_entry") return null;
+  const modelRow = rows.get(`roles.${roleId}.model`);
+  const agent = textOf(agentRow);
+  const model = modelRow?.source === "repo_entry" ? textOf(modelRow) : null;
+  if (!agent) return null;
+  const menus = menusOf(roster);
+  const word = String(title).replace(/\s*\(s\)\s*$/, "");
+  const plural = word !== String(title) ? `${word.toLowerCase()}s` : word.toLowerCase();
+  const known = menus.programs[agent];
+  const modelName = model ? (modelIn(menus, { agent, model })?.name ?? model) : null;
+  const label = [known?.name ?? programOf(roster, agent)?.name ?? agent, modelName].filter(Boolean).join(" · ");
+  return `This repository uses ${label} for ${plural}`;
+}
+
+/** Whether a role reviews: its kind is `reviewer`, or it only reads. */
+export function reviewsRole(document, roleId) {
+  const rows = rowsOf(document);
+  return textOf(rows.get(`roles.${roleId}.kind`)) === "reviewer" || rows.get(`roles.${roleId}.readonly`)?.value === true;
+}
+
+/**
+ * The line `after` with an access mode the program it names offers, for a switch
+ * from `before`. The mode stays when the new program has it; else the program's
+ * own word for the old one (`permissions.across`); else a reviewer's read-only
+ * mode (on a backup line, or where the old line held a mode); else none (the program's default). Effort and speed the new program
+ * does not take are dropped. The same program keeps `after` as it is.
+ */
+export function fitSelection(document, roster, roleId, before, after, backup = false) {
+  if (!after?.agent || (before?.agent ?? null) === after.agent) return after;
+  const program = programOf(roster, after.agent);
+  if (!program) return after;
+  const offers = (program.permissions ?? []).map((entry) => entry.id);
+  const mapped = before?.perm ? (program.permission_across ?? {})[`${before.agent}:${before.perm}`] : null;
+  let perm = null;
+  if (offers.includes(after.perm ?? before?.perm)) perm = after.perm ?? before.perm;
+  else if (mapped && offers.includes(mapped)) perm = mapped;
+  // A first line's mode is the role's own `perm`, which only the person may write (a password), so a
+  // reviewer gets its read-only mode there only when the old line held a mode; a backup line holds it in its text.
+  else if ((backup || before?.perm) && reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
+    perm = program.readonly_permission;
+  }
+  const model = (program.models ?? []).find((entry) => entry.id === after.model);
+  const levels = model?.efforts?.length ? model.efforts : (program.efforts ?? []);
+  const known = (program.models ?? []).length > 0 && model;
+  return {
+    ...after,
+    perm,
+    effort: after.effort && levels.includes(after.effort) ? after.effort : null,
+    fast: after.fast && (known ? model.fast === true : program.fast === true),
+  };
+}
+
+/** The words a refused pick is shown in: what was picked, the role, and the service's reason without key paths. */
+export function pickRefusal(text, label, roleWord) {
+  let why = String(text ?? "")
+    .replace(/^`[^`]*` (would be refused|cannot be stored): /, "")
+    .replace(/role `[^`]*` names the model `[^`]*`: /g, "");
+  const provider = /`?([\w-]+)`? needs a provider/.exec(why);
+  if (provider) why = `${provider[1]} needs a provider; pick one of its listed models.`;
+  why = why.replace(/`/g, "");
+  return `${label} can't be used as ${roleWord}: ${why}`;
+}
+
 /** The program a "+" adds a line for: the first detected program no line has, or null. */
 export function nextLineProgram(document, roster, roleId = "worker") {
   const lines = workerLines(document, roleId);
@@ -1633,7 +1721,15 @@ export function modelRows(menus, tab, query) {
   }
   // "Use <word>" unless the word is already a listed model's id or name.
   const exact = rows.some((row) => row.id.toLowerCase() === lower || row.name.toLowerCase() === lower);
-  if (word !== "" && !exact && menus.programs[tab]) rows.push({ agent: tab, id: word, name: `Use ${word}`, typed: true });
+  if (word !== "" && !exact) {
+    // A typed id is offered for the tab's program first, then for every other program that lists no
+    // models (its models are typed, so a search would never find one there): the person who types
+    // Codex's model while the tab says Pi must still be able to choose Codex for it.
+    const targets = [tab, ...menus.order.filter((agent) => agent !== tab && (menus.programs[agent]?.models ?? []).length === 0)];
+    for (const agent of targets) {
+      if (menus.programs[agent]) rows.push({ agent, id: word, name: `Use ${word}`, typed: true });
+    }
+  }
   return rows;
 }
 

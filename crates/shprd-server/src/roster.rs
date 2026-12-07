@@ -213,6 +213,8 @@ fn program(
             })
             .collect(),
         default_permission: spec.permissions.default.clone(),
+        readonly_permission: spec.permissions.readonly.clone(),
+        permission_across: Some(spec.permissions.across.clone()).filter(|map| !map.is_empty()),
     }
 }
 
@@ -346,6 +348,12 @@ mod tests {
             .collect();
         assert_eq!(modes, ["plan", "accept-edits", "auto", "sandbox", "full"]);
         assert_eq!(agy.default_permission.as_deref(), Some("plan"));
+        assert_eq!(agy.readonly_permission.as_deref(), Some("plan"));
+        let across = agy.permission_across.as_ref().expect("an across table");
+        assert_eq!(
+            across.get("codex:read-only").map(String::as_str),
+            Some("plan")
+        );
     }
 
     /// The entry called `id`.
