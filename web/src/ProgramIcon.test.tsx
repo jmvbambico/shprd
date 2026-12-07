@@ -37,6 +37,13 @@ describe("ProgramIcon", () => {
     expect(icon.querySelector("svg")).not.toBeNull();
   });
 
+  it("draws Antigravity's own mark, not a dot", () => {
+    const { container } = render(<ProgramIcon program="antigravity/gemini-4-hydrogen-high" />);
+    const icon = container.querySelector(".program-icon") as HTMLElement;
+    expect(icon.dataset.program).toBe("antigravity");
+    expect(icon.querySelector("svg")).not.toBeNull();
+  });
+
   it("draws a neutral dot for an unknown program, never an image", () => {
     const { container } = render(<ProgramIcon program="mystery" />);
     expect(container.querySelector(".program-dot")).not.toBeNull();

@@ -10,6 +10,7 @@ Status: design; facts below were checked on one machine on 2026-10-27.
 | Codex `codex` | 0.164.0 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | yes, plus quota on every turn (below) |
 | OpenCode `opencode` | 1.18.35 | `~/.local/share/opencode/opencode.db` (SQLite: `session`, `message`, `part`, `event`) | final errors in `message.data.error`; **retries are not persisted** |
 | Kilo `kilo` | 7.7.3 | `~/.local/share/kilo/kilo.db` (same schema; Kilo is an OpenCode fork) | final errors in `message.data.error`; retries not persisted |
+| Antigravity `agy` | 1.5.25 | not read yet: `~/.gemini/antigravity-cli/conversations/` was empty when checked; the CLI log is `~/.gemini/antigravity-cli/log/cli-*.log` | none seen |
 | Pi `pi` | 1.4.0 | `~/.pi/agent/sessions/<cwd-slug>/<ts>_<id>.jsonl` | `stopReason: "error"` plus `errorMessage`; no reset time |
 
 The record serves two jobs:
@@ -71,6 +72,38 @@ One TOML file per CLI in `data/harness/`, loaded and validated by
 
 The starting data comes from herdr-projects' per-CLI table (MIT, credited in the
 README) and is re-checked against each CLI version we support.
+
+## Antigravity (`agy`)
+
+Google's Antigravity CLI, installed by the `antigravity-cli` brew cask as
+`/opt/homebrew/bin/agy`. Checked against 1.5.25 on 2026-12-07 with `agy --help`,
+`agy models`, `agy usage` and a launch under a private `HOME`. The spec is
+`data/harness/antigravity.toml`; each field there names the output it came from.
+
+- **Vendor:** `google`, so it counts as a different vendor from `anthropic`,
+  `openai` and the multi-model CLIs for cross-vendor review. Its models
+  (`gemini-4-hydrogen-*`) are in the `google` family.
+- **Detection:** binary `agy`, version from `agy --version`. The sign-in probe
+  is `agy models`: it lists the models and exits 0 when signed in, and prints
+  "Error: Please sign in to view available models." and exits 1 when not.
+  Signing in is launching `agy` with no arguments.
+- **Models:** `agy models` prints one `<id><TAB><display name>` per line on
+  stdout (today `gemini-4-hydrogen-high`, `-xhigh`, `-medium`, `-low`). Effort
+  levels are `--effort low|medium|high|xhigh|max`.
+- **Launch:** `agy [--model M] [--effort E] [mode flags]`. The brief is typed
+  as the first turn (no system-prompt flag). Resume is `--conversation <id>`.
+  A reviewer gets `--sandbox`; full access is `--dangerously-skip-permissions`.
+- **Permission modes:** `plan` (`--mode plan`, the default and the reviewer's
+  mode), `accept-edits`, `auto` (`--mode accept-edits` / `--mode auto`),
+  `sandbox` (`--sandbox`) and `full`. Claude's and Codex's modes map to the
+  nearest of these.
+- **Ready line:** `? for shortcuts`, the statusline hint of a signed-in session.
+  Unverified live: the only sessions run for the check used a private, signed-out
+  `HOME`, which shows the sign-in menu. The `#[ignore]` test `agy_live` settles it
+  with `SHPRD_AGY_LIVE_HOME` pointing at a private home that is signed in.
+- **Not covered yet:** no ask hook, no quota reader (`agy usage` prints the
+  weekly limit, but nothing reads it), and no chat transcript reader (the
+  conversation format is unknown until a session has run).
 
 ## Launch environment
 
