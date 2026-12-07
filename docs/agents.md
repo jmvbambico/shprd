@@ -10,7 +10,7 @@ Status: design; facts below were checked on one machine on 2026-10-27.
 | Codex `codex` | 0.164.0 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | yes, plus quota on every turn (below) |
 | OpenCode `opencode` | 1.18.35 | `~/.local/share/opencode/opencode.db` (SQLite: `session`, `message`, `part`, `event`) | final errors in `message.data.error`; **retries are not persisted** |
 | Kilo `kilo` | 7.7.3 | `~/.local/share/kilo/kilo.db` (same schema; Kilo is an OpenCode fork) | final errors in `message.data.error`; retries not persisted |
-| Antigravity `agy` | 1.5.25 | not read yet: `~/.gemini/antigravity-cli/conversations/` was empty when checked; the CLI log is `~/.gemini/antigravity-cli/log/cli-*.log` | none seen |
+| Antigravity `agy` | 1.5.25 | not read yet: format unseen (no network to record one, SHP-298); the CLI log is `~/.gemini/antigravity-cli/log/cli-*.log` | none seen |
 | Pi `pi` | 1.4.0 | `~/.pi/agent/sessions/<cwd-slug>/<ts>_<id>.jsonl` | `stopReason: "error"` plus `errorMessage`; no reset time |
 
 The record serves two jobs:
@@ -101,9 +101,23 @@ Google's Antigravity CLI, installed by the `antigravity-cli` brew cask as
   Unverified live: the only sessions run for the check used a private, signed-out
   `HOME`, which shows the sign-in menu. The `#[ignore]` test `agy_live` settles it
   with `SHPRD_AGY_LIVE_HOME` pointing at a private home that is signed in.
-- **Not covered yet:** no ask hook, no quota reader (`agy usage` prints the
-  weekly limit, but nothing reads it), and no chat transcript reader (the
-  conversation format is unknown until a session has run).
+- **Records (checked 2026-12-07, SHP-298):** a session's record could not be
+  recorded: this machine had no network (DNS for `daily-cloudcode-pa.googleapis.com`
+  failed, so `agy usage` and any model call fail) and a private `HOME` is signed
+  out. What is known: `~/.gemini/antigravity-cli/conversations/` and `brain/`
+  are empty, and `conversation_summaries.db` is a SQLite index (table
+  `conversation_summaries` with `conversation_id`, `title`, `preview`,
+  `step_count`, `status`, `workspace_uris`, a `raw_summary` blob, and an FTS5
+  table holding per-conversation `user_step_byte_offsets` and
+  `agent_step_byte_offsets`), so the conversation files are step streams read by
+  byte offset, in a format not yet seen. No transcript reader is written, and no
+  fixture is invented. Chats fall back to reading agy's screen, as for any program
+  with no reader, until a signed-in session has been recorded.
+- **Quota:** `Quota exhausted`, `429 Too Many Requests`, `RESOURCE_EXHAUSTED` and
+  `rate_limit_exceeded` (whole phrases) dry the program from the bottom of its
+  pane (test `antigravitys_quota_wording_dries_the_program`). Nothing reads
+  `agy usage` yet.
+- **Not covered yet:** no ask hook, no transcript reader, no `agy usage` reader.
 
 ## Launch environment
 
