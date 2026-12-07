@@ -127,13 +127,13 @@ delivery = "first-message"
 sources = ["hook", "screen"]
 
 [ready]
-# unverified live: no signed-in interactive session was started (the task allows
-# a private HOME only, and a private HOME is signed out). The line is the
-# statusline hint `? for shortcuts` that 1.5.25's binary prints under the prompt
-# of a signed-in session (its changelog: "statusline shortcut hints (`? for
-# shortcuts`)"). The signed-out screen, "Welcome to the Antigravity CLI. You are
-# currently not signed in.", has no such hint, so a signed-out pane is not ready.
-# The #[ignore] live test in crates/shprd-agents/tests/live_launch.rs settles it.
+# Verified on a signed-in 1.5.25 screen: the prompt screen ends with a rule, then
+# "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", then
+# "? for shortcuts" and "auto · Gemini 4 Hydrogen · high". The signed-out and
+# first-run screens ("Welcome to the Antigravity CLI. You are currently not signed
+# in.", "Choose your color scheme:") and the folder-trust prompt have no such hint,
+# so they are never ready. The #[ignore] live test in
+# crates/shprd-agents/tests/agy_live.rs runs it against a real session.
 screen = ["? for shortcuts"]
 
 [asks]
@@ -172,3 +172,26 @@ source = "none"
 # `--disable-slash-commands` ("slash command and skill expansion").
 home_dirs = ["~/.agents/skills"]
 project_dirs = []
+
+# Screens of agy's first run (SHP-300), verified on 1.5.25. A home that has not
+# finished the first run shows "Welcome to the Antigravity CLI. You are currently
+# not signed in." and then "Choose your color scheme:", and waits there. Every
+# folder agy has not seen shows "Do you trust the contents of this project?"
+# ("> Yes, I trust this folder / No, exit"); shprd passes the folder as a
+# session-only `--settings` trustedWorkspaces entry, so that one should never
+# appear, but if it does it is reported the same way. None has an `answer`: a
+# first run is finished once, by a person, in a terminal.
+[[blocking_prompts]]
+name = "first run"
+pattern = "Choose your color scheme"
+lines = 25
+
+[[blocking_prompts]]
+name = "first run"
+pattern = "You are currently not signed in"
+lines = 25
+
+[[blocking_prompts]]
+name = "first run"
+pattern = "Do you trust the contents of this project"
+lines = 25

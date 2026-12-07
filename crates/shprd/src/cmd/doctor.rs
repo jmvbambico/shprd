@@ -1024,6 +1024,12 @@ fn describe(detection: &Detection) -> (Level, String) {
     };
     let (level, signin) = match &detection.signin {
         SignIn::SignedIn => (level, "signed in".to_owned()),
+        // Antigravity is signed out until its first run is finished, and that
+        // is the whole fix, so the line says it.
+        SignIn::SignedOut if detection.id == "antigravity" => (
+            Level::Fail,
+            format!("signed out: {}", super::deliver::FIRST_RUN_FIX),
+        ),
         SignIn::SignedOut => (Level::Fail, "signed out".to_owned()),
         SignIn::Unknown(reason) => (Level::Warn, format!("unknown ({reason})")),
     };
@@ -1502,6 +1508,20 @@ mod tests {
             version: None,
             signin,
         }
+    }
+
+    #[test]
+    fn a_signed_out_antigravity_line_says_how_to_finish_its_first_run() {
+        let (level, text) = describe(&detection("antigravity", None, SignIn::SignedOut));
+        assert_eq!(level, Level::Fail);
+        assert!(
+            text.contains(
+                "Finish Antigravity's first run: open a terminal, run agy once, pick a color scheme and sign in"
+            ),
+            "{text}"
+        );
+        let (_, other) = describe(&detection("claude", None, SignIn::SignedOut));
+        assert!(!other.contains("Antigravity"), "{other}");
     }
 
     #[test]
