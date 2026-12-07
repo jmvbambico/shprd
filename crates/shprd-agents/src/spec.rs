@@ -554,6 +554,12 @@ pub enum TranscriptFormat {
     /// OpenCode's database: `session`, `message` and `part` tables in one SQLite
     /// file, which is what 1.18.35 writes and what a chat reads.
     OpencodeSqlite,
+    /// Antigravity's `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl`:
+    /// one JSON step a line (`USER_INPUT`, `PLANNER_RESPONSE` with its
+    /// `tool_calls`, `GENERIC` tool results). The folder is named for the
+    /// conversation, and `cache/last_conversations.json` maps a working
+    /// directory to its newest conversation.
+    AntigravityJsonl,
 }
 
 /// Placeholders allowed in a [`RecordsSpec::location`] pattern.

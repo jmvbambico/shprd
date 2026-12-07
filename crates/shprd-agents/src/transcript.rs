@@ -458,6 +458,9 @@ impl Transcript {
             TranscriptFormat::OpencodeSqlite => {
                 locate_database(&expand_path(location, roots)?, cwd, since_ms)
             }
+            TranscriptFormat::AntigravityJsonl => {
+                locate_antigravity(&expand_path(location, roots)?, cwd, since_ms)
+            }
             _ => locate_file(format, location, roots, cwd, since_ms),
         }
     }
@@ -491,6 +494,12 @@ impl Transcript {
             return locate_databases(&db, cwd, since_ms);
         }
         if format == TranscriptFormat::OpencodeStorage {
+            return Self::locate_since(spec, roots, cwd, since_ms)
+                .into_iter()
+                .collect();
+        }
+        if format == TranscriptFormat::AntigravityJsonl {
+            // One conversation a directory is named at a time (agy's own map).
             return Self::locate_since(spec, roots, cwd, since_ms)
                 .into_iter()
                 .collect();
@@ -938,6 +947,7 @@ fn parse_messages(format: TranscriptFormat, line: &[u8]) -> Vec<Message> {
         TranscriptFormat::ClaudeJsonl => claude_message(&value),
         TranscriptFormat::CodexJsonl => codex_message(&value),
         TranscriptFormat::PiJsonl => pi_message(&value),
+        TranscriptFormat::AntigravityJsonl => antigravity_message(&value),
         // OpenCode's two shapes are read from files of their own, not lines.
         TranscriptFormat::OpencodeStorage | TranscriptFormat::OpencodeSqlite => None,
     };
@@ -1332,6 +1342,81 @@ fn pi_message(value: &Value) -> Option<Message> {
         awaits_files: false,
     };
     (!message.is_empty()).then_some(message)
+}
+
+/// Antigravity: one step a line. `USER_INPUT` holds the person's words inside
+/// `<USER_REQUEST>` (the rest of the step is agy's own time and setting notes),
+/// `PLANNER_RESPONSE` is the model's reply with its `tool_calls`, and every other
+/// step (`GENERIC`, a tool's output) is bookkeeping a chat does not show.
+fn antigravity_message(value: &Value) -> Option<Message> {
+    let at_ms = value
+        .get("created_at")
+        .and_then(Value::as_str)
+        .and_then(iso_ms);
+    let content = value.get("content").and_then(Value::as_str).unwrap_or("");
+    let message = match value.get("type")?.as_str()? {
+        "USER_INPUT" => {
+            let text = content
+                .split_once("<USER_REQUEST>")
+                .map(|(_, rest)| rest.split("</USER_REQUEST>").next().unwrap_or(rest))
+                .unwrap_or(content);
+            Message {
+                role: Role::User,
+                text: text.trim().to_owned(),
+                tools: Vec::new(),
+                at_ms,
+                attachments: Vec::new(),
+                awaits_files: false,
+            }
+        }
+        "PLANNER_RESPONSE" => {
+            let tools = value
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .map(|call| ToolCall {
+                            name: call
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned(),
+                            summary: call
+                                .get("args")
+                                .map(lowercase_keys)
+                                .map(|args| summary_of(&args))
+                                .unwrap_or_default(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Message {
+                role: Role::Assistant,
+                text: content.trim().to_owned(),
+                tools,
+                at_ms,
+                attachments: Vec::new(),
+                awaits_files: false,
+            }
+        }
+        _ => return None,
+    };
+    (!message.is_empty()).then_some(message)
+}
+
+/// `value` with its object keys lower-cased: agy names a tool's arguments
+/// `Path`, `Command`, so [`summary_of`]'s field list must meet them.
+fn lowercase_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.to_lowercase(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// Codex: `response_item` lines holding a message or a tool call.
@@ -1854,6 +1939,63 @@ fn locate_file(
     Some(Transcript {
         format,
         session,
+        source: Source::File(path),
+    })
+}
+
+/// The record file of the newest Antigravity conversation of `cwd`, under agy's
+/// own folder `root` (`~/.gemini/antigravity-cli`), when there is one.
+pub fn antigravity_record(root: &Path, cwd: &Path) -> Option<PathBuf> {
+    match locate_antigravity(root, cwd, None)?.source {
+        Source::File(path) => Some(path),
+        Source::Store { .. } | Source::Database { .. } => None,
+    }
+}
+
+/// The newest Antigravity conversation of `cwd`.
+///
+/// `root` is agy's `~/.gemini/antigravity-cli`. Its `cache/last_conversations.json`
+/// maps each working directory to the id of the conversation last run there; the
+/// record is that conversation's `brain/<id>/.system_generated/logs/transcript.jsonl`.
+/// The directory is compared as written and as resolved, so a `/tmp` worktree
+/// meets agy's `/private/tmp` entry. With `since_ms`, a conversation whose record
+/// began before it is somebody else's.
+fn locate_antigravity(root: &Path, cwd: &Path, since_ms: Option<u64>) -> Option<Transcript> {
+    let map: Value =
+        serde_json::from_slice(&std::fs::read(root.join("cache/last_conversations.json")).ok()?)
+            .ok()?;
+    let map = map.as_object()?;
+    let resolved = std::fs::canonicalize(cwd).ok();
+    let id = map
+        .get(cwd.to_str()?)
+        .or_else(|| map.get(resolved.as_deref()?.to_str()?))
+        .or_else(|| {
+            map.iter()
+                .find(|(dir, _)| {
+                    std::fs::canonicalize(dir)
+                        .ok()
+                        .is_some_and(|real| Some(&real) == resolved.as_ref())
+                })
+                .map(|(_, id)| id)
+        })?
+        .as_str()?
+        .to_owned();
+    let path = root
+        .join("brain")
+        .join(&id)
+        .join(".system_generated/logs/transcript.jsonl");
+    let meta = std::fs::metadata(&path).ok()?;
+    if let Some(ms) = since_ms {
+        let since =
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.saturating_sub(1_000));
+        let modified = meta.modified().ok()?;
+        if meta.created().unwrap_or(modified) < since {
+            return None;
+        }
+    }
+    Some(Transcript {
+        format: TranscriptFormat::AntigravityJsonl,
+        session: id,
         source: Source::File(path),
     })
 }

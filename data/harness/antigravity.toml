@@ -143,14 +143,23 @@ screen = ["? for shortcuts"]
 supported = false
 
 [records]
-# unverified: `~/.gemini/antigravity-cli/conversations/` was empty on this
-# machine (no session had run), so the conversation format is not known. The CLI
-# log is the one file every launch writes (`log/cli-<time>.log`); it names no
-# provider error this pass could see.
+# Verified live 2026-12-07 (agy 1.5.25, `agy -p ... --output-format stream-json`,
+# two short sessions): a session's record is the JSONL
+# `~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/logs/transcript.jsonl`
+# (docs/agents.md). `cache/last_conversations.json` maps a working directory to
+# its newest conversation id. A failed turn's shape was not seen (no quota error
+# was provoked), so a provider error is read from the screen.
 kind = "jsonl"
-location = "~/.gemini/antigravity-cli/log/cli-*.log"
-errors = "unknown; the CLI log is the only record seen"
-verified = false
+location = "~/.gemini/antigravity-cli/brain/{session}/.system_generated/logs/transcript.jsonl"
+errors = "unknown; no provider error was provoked, so the screen's bottom lines are read"
+verified = true
+
+[transcript]
+# The reader finds a directory's conversation through
+# `~/.gemini/antigravity-cli/cache/last_conversations.json`, so the location names
+# agy's own folder.
+format = "antigravity_jsonl"
+location = "~/.gemini/antigravity-cli"
 
 [quota]
 # `agy usage` prints "Gemini Models<TAB>Weekly Limit Remaining<TAB>100%<TAB>

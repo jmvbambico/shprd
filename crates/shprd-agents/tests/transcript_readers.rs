@@ -657,7 +657,10 @@ fn every_shipped_harness_that_names_a_format_names_its_location() {
         .filter(|spec| spec.transcript.readable())
         .map(|spec| spec.id.as_str())
         .collect();
-    assert_eq!(readable, ["claude", "codex", "kilo", "opencode", "pi"]);
+    assert_eq!(
+        readable,
+        ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+    );
 }
 
 /// A folder store whose session files are not JSON at all is no transcript rather
@@ -1518,4 +1521,46 @@ fn codex_finds_its_own_rollout_among_others_and_keeps_it() {
         again, own,
         "the first begun since the start stays the agent's own"
     );
+}
+
+#[test]
+fn antigravity_reads_its_turn_reply_and_tool_from_the_recorded_session() {
+    let (_dir, home) = recorded("antigravity");
+    let transcript = locate("antigravity", &home);
+    assert_eq!(transcript.session(), "00000000-0000-4000-8000-0000000a9b01");
+    let page = transcript.read("").expect("the fixture reads");
+    // Four steps are recorded; the tool's output step is bookkeeping.
+    assert_eq!(page.messages.len(), 3, "{:?}", page.messages);
+    assert_eq!(page.messages[0].role, Role::User);
+    assert_eq!(
+        page.messages[0].text,
+        "Use your view_file tool to read note.txt in the current folder, then reply with the single word: done"
+    );
+    assert_eq!(page.messages[1].role, Role::Assistant);
+    assert_eq!(page.messages[1].tools[0].name, "read_file");
+    assert_eq!(page.messages[1].tools[0].summary, "/work/repo/note.txt");
+    assert_eq!(page.messages[2].text, "done");
+    let text = format!("{:?}", page.messages);
+    for injected in [
+        "ADDITIONAL_METADATA",
+        "USER_SETTINGS_CHANGE",
+        "Showing lines",
+    ] {
+        assert!(!text.contains(injected), "{injected:?} was shown: {text}");
+    }
+}
+
+#[test]
+fn antigravity_shprds_own_news_is_not_the_persons_bubble() {
+    let (_dir, home) = recorded("antigravity");
+    let path = home.join(".gemini/antigravity-cli/brain/00000000-0000-4000-8000-0000000a9b01/.system_generated/logs/transcript.jsonl");
+    let news = serde_json::json!({
+        "step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+        "created_at": "2099-12-07T06:50:00Z",
+        "content": "<USER_REQUEST>\n<shprd-news>task T1 landed</shprd-news>\n</USER_REQUEST>"
+    });
+    append_line(&path, &news.to_string());
+    let page = locate("antigravity", &home).read("").unwrap();
+    let last = page.messages.last().unwrap();
+    assert_eq!(last.role, Role::News, "{last:?}");
 }
