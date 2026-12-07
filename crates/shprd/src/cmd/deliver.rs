@@ -124,6 +124,9 @@ impl Delivery {
     /// brief arrived or was lost for no known reason.
     pub fn blocked_by(&self, program: &str) -> Option<String> {
         match self {
+            Self::Blocked { prompt } if prompt == FIRST_RUN_PROMPT => {
+                Some(FIRST_RUN_FIX.to_string())
+            }
             Self::Blocked { prompt } if prompt == "folder trust" => {
                 Some(format!("{program} is asking to trust the folder"))
             }
@@ -131,6 +134,22 @@ impl Delivery {
                 Some(format!("{program} is waiting on its \"{prompt}\" prompt"))
             }
             Self::Delivered { .. } | Self::NotDelivered(_) => None,
+        }
+    }
+
+    /// What the card's default action says when a known prompt stopped the
+    /// brief: the cause, and what to do about it. `None` when none did.
+    ///
+    /// An unfinished first run is not answered in the agent's own tab (it is
+    /// finished once, in a terminal), so its sentence says that instead.
+    pub fn blocked_action(&self, program: &str) -> Option<String> {
+        match self {
+            Self::Blocked { prompt } if prompt == FIRST_RUN_PROMPT => {
+                Some(format!("{FIRST_RUN_FIX}, then resend the brief"))
+            }
+            _ => self
+                .blocked_by(program)
+                .map(|cause| format!("{cause}: answer it in the tab, then resend the brief")),
         }
     }
 
@@ -142,6 +161,15 @@ impl Delivery {
         }
     }
 }
+
+/// The [`BlockingPrompt::name`] of a start-up screen that belongs to a program's
+/// unfinished first run (Antigravity's color scheme picker, its sign-in welcome
+/// and its folder-trust question), which nothing shprd types can finish.
+pub const FIRST_RUN_PROMPT: &str = "first run";
+
+/// What a person does about an unfinished Antigravity first run. Shown on the
+/// needs-you card and in `shprd doctor`.
+pub const FIRST_RUN_FIX: &str = "Finish Antigravity's first run: open a terminal, run agy once, pick a color scheme and sign in";
 
 /// How long to wait for an agent to be detected, from the environment.
 pub fn ready_wait() -> Duration {
@@ -858,6 +886,71 @@ mod tests {
             lines: None,
             answer: None,
         }]
+    }
+
+    /// The shipped Antigravity spec's blocking prompts.
+    fn agy_prompts() -> Vec<BlockingPrompt> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/harness/antigravity.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{err}"));
+        let spec: shprd_agents::spec::HarnessSpec =
+            toml::from_str(&text).unwrap_or_else(|err| panic!("{err}"));
+        spec.blocking_prompts
+    }
+
+    /// SHP-300: the screens of an unfinished agy first run are recognised, not
+    /// waited on, and say what to do.
+    #[test]
+    fn an_unfinished_agy_first_run_is_reported_not_waited_on() {
+        let patterns = agy_prompts();
+        let lines = vec!["? for shortcuts".to_string()];
+        for screen in [
+            "Welcome to the Antigravity CLI.\nYou are currently not signed in.\n> Select login method",
+            "Choose your color scheme:\n> 1. Dark\n  2. Light",
+            "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit",
+        ] {
+            let (mux, pane) = fixture();
+            mux.set_screen(&pane, screen);
+            let delivery = deliver_brief(
+                &mux,
+                &pane,
+                "the brief",
+                &Readiness {
+                    lines: &lines,
+                    prompts: &patterns,
+                    own_status: false,
+                },
+                Duration::from_secs(30),
+            );
+            assert_eq!(
+                delivery,
+                Delivery::Blocked {
+                    prompt: FIRST_RUN_PROMPT.to_string()
+                },
+                "{screen}"
+            );
+            assert!(prompts(&mux).is_empty(), "nothing typed over {screen}");
+            assert_eq!(
+                delivery.blocked_action("antigravity").as_deref(),
+                Some(
+                    "Finish Antigravity's first run: open a terminal, run agy once, pick a color scheme and sign in, then resend the brief"
+                )
+            );
+            assert_eq!(
+                delivery.blocked_by("antigravity").as_deref(),
+                Some(FIRST_RUN_FIX)
+            );
+        }
+    }
+
+    #[test]
+    fn a_signed_in_agy_prompt_screen_is_not_a_first_run() {
+        let (mux, pane) = fixture();
+        mux.set_screen(
+            &pane,
+            "\u{2500}\u{2500}\u{2500}\u{2500}\n> \n\u{2500}\u{2500}\u{2500}\u{2500}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n? for shortcuts      auto \u{b7} Gemini 4 Hydrogen \u{b7} high",
+        );
+        assert!(blocking_prompt(&mux, &pane, &agy_prompts()).is_none());
     }
 
     #[test]
