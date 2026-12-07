@@ -357,6 +357,7 @@ export function fitSelection(
   roleId: string,
   before: Selection | null,
   after: Selection,
+  backup = false,
 ): Selection {
   const program = programOf(roster, after.agent);
   if (!program || !after.agent || (before?.agent ?? null) === after.agent) {
@@ -370,7 +371,7 @@ export function fitSelection(
     perm = carried;
   } else if (mapped && offers.includes(mapped)) {
     perm = mapped;
-  } else if (reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
+  } else if ((backup || before?.perm) && reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
     perm = program.readonly_permission;
   }
   const model = program.models.find((entry) => entry.id === after.model);

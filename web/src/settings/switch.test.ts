@@ -42,7 +42,7 @@ const reviewer = (agent: string, extra: ReturnType<typeof row>[] = []) =>
 
 describe("switching the program with the model", () => {
   it("pi → codex on a reviewer writes the program, the model and read-only, program first", () => {
-    const doc = reviewer("pi", [row("roles.reviewer.agents", ["pi|Command Code/z-ai/glm-5.3-flash|||read-only"], "you")]);
+    const doc = reviewer("pi", [row("roles.reviewer.perm", "read-only", "you"), row("roles.reviewer.agents", ["pi|Command Code/z-ai/glm-5.3-flash|||read-only"], "you")]);
     const [line] = workerLines(doc, "reviewer");
     const next = fitSelection(doc, roster, "reviewer", line!, chooseModel(menus, line!, "codex", "gpt-6-luna"));
     expect(next).toMatchObject({ agent: "codex", model: "gpt-6-luna", perm: "read-only" });

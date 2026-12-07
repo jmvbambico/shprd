@@ -475,10 +475,10 @@ export function reviewsRole(document, roleId) {
  * The line `after` with an access mode the program it names offers, for a switch
  * from `before`. The mode stays when the new program has it; else the program's
  * own word for the old one (`permissions.across`); else a reviewer's read-only
- * mode; else none (the program's default). Effort and speed the new program
+ * mode (on a backup line, or where the old line held a mode); else none (the program's default). Effort and speed the new program
  * does not take are dropped. The same program keeps `after` as it is.
  */
-export function fitSelection(document, roster, roleId, before, after) {
+export function fitSelection(document, roster, roleId, before, after, backup = false) {
   if (!after?.agent || (before?.agent ?? null) === after.agent) return after;
   const program = programOf(roster, after.agent);
   if (!program) return after;
@@ -487,7 +487,9 @@ export function fitSelection(document, roster, roleId, before, after) {
   let perm = null;
   if (offers.includes(after.perm ?? before?.perm)) perm = after.perm ?? before.perm;
   else if (mapped && offers.includes(mapped)) perm = mapped;
-  else if (reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
+  // A first line's mode is the role's own `perm`, which only the person may write (a password), so a
+  // reviewer gets its read-only mode there only when the old line held a mode; a backup line holds it in its text.
+  else if ((backup || before?.perm) && reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
     perm = program.readonly_permission;
   }
   const model = (program.models ?? []).find((entry) => entry.id === after.model);

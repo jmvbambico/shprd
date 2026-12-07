@@ -71,7 +71,7 @@ test("a model of another program writes that program first, then its model and a
         const after = fitSelection(doc, ROSTER, roleId, before, picked);
         const offers = program(to).permissions.map((mode) => mode.id);
         assert.ok(after.perm === null || offers.includes(after.perm), `${from}→${to}: ${after.perm} is not ${to}'s`);
-        if (roleId === "reviewer" && READONLY[to]) assert.equal(after.perm, READONLY[to], `${from}→${to} reviewer reads only`);
+        if (roleId === "reviewer" && READONLY[to] && perm) assert.equal(after.perm, READONLY[to], `${from}→${to} reviewer reads only`);
         const { writes } = planRoleWrites(doc, roleId, before, after, "you", ROSTER);
         const keys = writes.map((write) => write.key);
         assert.ok(keys.indexOf(`roles.${roleId}.agent`) >= 0, `${from}→${to} writes the program`);
@@ -87,7 +87,7 @@ test("a model of another program writes that program first, then its model and a
 });
 
 test("pi → codex on the reviewer: the line holds codex, its model and read-only, and the old Pi line goes", () => {
-  const before = { agent: "pi", model: null, effort: null, fast: false, perm: null };
+  const before = { agent: "pi", model: null, effort: null, fast: false, perm: "read-only" };
   const doc = documentOf("reviewer", before, [
     { key: "roles.reviewer.agents", value: ["pi|Command Code/z-ai/glm-5.3-flash|||read-only"], source: "you" },
   ]);

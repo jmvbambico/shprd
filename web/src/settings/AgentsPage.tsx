@@ -302,7 +302,7 @@ function RoleRow({
                     blockedModels={reviewModelBlocks(state.settings, state.roster, role.id, at)}
                     onChange={(picked) => {
                       const old = (lines.length > 0 ? lines : [sel])[at] ?? null;
-                      const next = fitSelection(state.settings, state.roster, role.id, old, picked);
+                      const next = fitSelection(state.settings, state.roster, role.id, old, picked, at > 0);
                       void setLines(withLine(lines.length > 0 ? lines : [sel], at, next), next);
                     }}
                   />

@@ -998,7 +998,7 @@ export default class Settings extends View {
     if (kind === "line" && reply.field === "selection" && reply.value) {
       const [roleId, at] = id.split(":");
       const lines = workerLines(this.settings, roleId);
-      const after = fitSelection(this.settings, this.roster, roleId, lines[Number(at)] ?? null, reply.value);
+      const after = fitSelection(this.settings, this.roster, roleId, lines[Number(at)] ?? null, reply.value, Number(at) > 0);
       this.noteRefusal(roleId, after);
       this.setLines(roleId, withLine(lines, Number(at), after));
       return;
