@@ -18,8 +18,7 @@ import Chat from "../mods/shprd-chat/main.js";
 import { changeFile, serviceFile } from "../mods/lib/client.js";
 import { stopFollowing } from "../mods/lib/watch.js";
 import {
-  scrolledAway,
-  BUBBLE_MAX,
+    BUBBLE_MAX,
   CHAT_MOD,
   COORDINATOR,
   FOLD,
@@ -1461,6 +1460,7 @@ test("the view draws the newest window, grows it near the top keeping the first 
   assert.equal(drawn().length, WINDOW, "opens on the newest window");
   view.reveal(timeline(view.windowOf(view.chat), []), []);
   // Scrolled up, near the top: the next window is drawn, the old first row held.
+  view.wheel({ delta: { x: 0, y: 40 } });
   spot = { y: 50, view: 500, content: 5000 };
   const first = view.firstKey;
   view.watchScroll();
@@ -1473,6 +1473,7 @@ test("the view draws the newest window, grows it near the top keeping the first 
   assert.equal(drawn().length, WINDOW + WINDOW_STEP + 2);
   assert.equal(view.topMsg, top);
   // Back at the bottom: the newest rows again.
+  view.letGoUntil = 0;
   spot = { y: 4500, view: 500, content: 5000 };
   view.watchScroll();
   assert.equal(view.following, true);
@@ -1546,28 +1547,6 @@ test("a full window follows a new reply to the bottom, keeps a growing reply at 
   assert.deepEqual(view.scroll.revealed, []);
 });
 
-test("content that grows under a view that did not move is not read as the person scrolling up", () => {
-  const { view } = panel();
-  view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
-  view.scroll = ScrollHandle.new();
-  let spot = { y: 4500, view: 500, content: 5000 };
-  view.scroll.offset = () => ({ x: 0, y: spot.y });
-  view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
-  view.scroll.content_size = () => ({ width: 300, height: spot.content });
-  view.pinned = null;
-  view.following = true;
-  view.watchScroll();
-  assert.equal(view.following, true);
-  spot = { y: 4500, view: 500, content: 5400 };
-  view.watchScroll();
-  assert.equal(view.following, true, "a new message not yet scrolled to");
-  assert.equal(view.pinned, "bottom", "SHP-302: and the next draw scrolls to its end again");
-  view.pinned = null;
-  spot = { y: 3000, view: 500, content: 5400 };
-  view.watchScroll();
-  assert.equal(view.following, false, "the person scrolled away");
-});
-
 test("a chat opened with messages lands at its end on the first draw", () => {
   const { view } = panel();
   view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
@@ -1586,11 +1565,13 @@ test("a chat opened with messages lands at its end on the first draw", () => {
   assert.deepEqual(view.scroll.revealed, [rows.length], "the first draw scrolls to the end");
 });
 
-test("a scroll still settling after reveal() is not read as the person scrolling away", () => {
+
+/** A chat mounted on a fake scroll view whose offsets a test moves. */
+function follower() {
   const { view } = panel();
   view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
   view.scroll = ScrollHandle.new();
-  const spot = { y: 3000, view: 500, content: 5000 };
+  const spot = { y: 4500, view: 500, content: 5000 };
   view.scroll.offset = () => ({ x: 0, y: spot.y });
   view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
   view.scroll.content_size = () => ({ width: 300, height: spot.content });
@@ -1598,30 +1579,101 @@ test("a scroll still settling after reveal() is not read as the person scrolling
   view.hold = null;
   view.following = true;
   view.drawn = { rows: 0, cards: 0 };
-  view.reveal(timeline(view.windowOf(view.chat), []), []);
-  // A new reply arrives while following: reveal scrolls to it and the scroll takes time to settle.
-  view.chat = fold(view.chat, page({ messages: many(1, 900) }));
-  view.reveal(timeline(view.windowOf(view.chat), []), []);
-  assert.ok(view.settleUntil > Date.now(), "reveal started a settle window");
-  view.watchScroll();
-  assert.equal(view.following, true, "mid-scroll reading during settle is ignored");
-  view.settleUntil = 0;
-  view.watchScroll();
-  assert.equal(view.following, false, "after settling, a not-at-bottom view is the person leaving");
+  // One frame: the draw (reveal scrolls to the end when following), then the 60 ms poll.
+  const frame = () => {
+    const rows = timeline(view.windowOf(view.chat), []);
+    view.scroll.revealed = [];
+    view.reveal(rows, []);
+    const scrolled = view.scroll.revealed.length > 0;
+    if (scrolled) spot.y = Math.max(0, spot.content - spot.view);
+    view.watchScroll();
+    return { rows, scrolled };
+  };
+  frame();
+  return { view, spot, frame };
+}
+
+const tools = (id, n = 1) => ({ id, role: "agent", kind: "tools", text: "", calls: Array.from({ length: n }, (_, i) => ({ id: `${id}-${i}`, name: "Bash", detail: "ls" })) });
+
+test("SHP-303: a five-reply turn with tool rows and pauses stays at the end after every reply", () => {
+  const { view, spot, frame } = follower();
+  for (let n = 1; n <= 5; n += 1) {
+    view.chat = fold(view.chat, page({ messages: many(1, 900 + n * 10) }));
+    spot.content += 700; // the reply laid out tall
+    const { scrolled } = frame();
+    assert.ok(scrolled, `reply ${n} is scrolled to`);
+    // The layout lands after the scroll: taller, the view where it was, and the offset even drifting up as heights are measured.
+    spot.content += 300;
+    spot.y -= 40;
+    frame(); // the poll sees it off the bottom and asks for the end
+    frame(); // the next draw goes there
+    assert.equal(view.following, true, `still following after reply ${n} was measured`);
+    assert.equal(atBottom({ y: spot.y, view: spot.view, content: spot.content }), true, `reply ${n}'s end is in view`);
+    // The tool row, then the pause with the working footer changing the view's height.
+    view.chat = fold(view.chat, page({ messages: many(1, 950 + n) }));
+    spot.content += 60;
+    frame();
+    spot.view -= 24;
+    spot.y = Math.max(0, spot.y - 5);
+    frame();
+    spot.view += 24;
+    frame();
+    frame();
+    for (let tick = 0; tick < 3; tick += 1) frame();
+    assert.equal(atBottom({ y: spot.y, view: spot.view, content: spot.content }), true, `the tool row of reply ${n} is in view`);
+    assert.equal(view.following, true);
+  }
 });
 
-test("SHP-302: only a view that moved up is the person leaving; layout under a following chat is not", () => {
-  const prev = { y: 5000, content: 5800 };
-  // A new reply laid out taller after the scroll to its end: the view stayed.
-  assert.equal(scrolledAway(prev, { y: 5000, content: 6400 }), false);
-  // A collapsed message measured shorter, the offset clamped up under it.
-  assert.equal(scrolledAway(prev, { y: 4700, content: 5500 }), false);
-  // Nothing changed.
-  assert.equal(scrolledAway(prev, { y: 5000, content: 5800 }), false);
-  // The person scrolled up.
-  assert.equal(scrolledAway(prev, { y: 4000, content: 5800 }), true);
-  // Scrolled up while a reply also grew.
-  assert.equal(scrolledAway(prev, { y: 4000, content: 6400 }), true);
-  // No earlier reading.
-  assert.equal(scrolledAway(null, { y: 4000, content: 5800 }), true);
+test("SHP-303: only the person's wheel-up lets go; later replies do not move the view; reaching the bottom follows again", async () => {
+  const { view, spot, frame } = follower();
+  view.chat = fold(view.chat, page({ messages: many(1, 900) }));
+  spot.content += 700;
+  frame();
+  // The person wheels up (a positive delta.y): following is off at once, with no offset read.
+  view.wheel({ delta: { x: 0, y: 40 } });
+  assert.equal(view.following, false);
+  spot.y -= 600;
+  frame();
+  assert.equal(view.following, false, "away from the bottom, still not following");
+  const at = spot.y;
+  for (let n = 1; n <= 3; n += 1) {
+    view.chat = fold(view.chat, page({ messages: many(1, 910 + n) }));
+    spot.content += 700;
+    const { scrolled } = frame();
+    assert.equal(scrolled, false, `reply ${n} does not move the view`);
+  }
+  assert.equal(spot.y, at);
+  // A wheel down is not a reason to follow; the bottom is.
+  view.wheel({ delta: { x: 0, y: -40 } });
+  assert.equal(view.following, false);
+  view.letGoUntil = 0;
+  spot.y = spot.content - spot.view;
+  frame();
+  assert.equal(view.following, true, "back at the bottom follows again");
+  view.chat = fold(view.chat, page({ messages: many(1, 930) }));
+  spot.content += 700;
+  assert.ok(frame().scrolled, "and the next reply is scrolled to");
+});
+
+test("SHP-303: a press on the scrollbar that ends away from the bottom lets go", () => {
+  const { view, spot, frame } = follower();
+  view.grabbedAt = Date.now();
+  spot.y -= 800;
+  view.watchScroll();
+  assert.equal(view.following, false);
+  view.grabbedAt = 0;
+  view.chat = fold(view.chat, page({ messages: many(1, 940) }));
+  assert.equal(frame().scrolled, false);
+});
+
+test("SHP-303: a collapse of an earlier message while following keeps the end in view", () => {
+  const { view, spot, frame } = follower();
+  // The collapse measured shorter and the offset was clamped up under it: layout, not the person.
+  spot.content -= 900;
+  spot.y = spot.content - spot.view - 300;
+  frame();
+  frame();
+  assert.equal(view.following, true);
+  assert.equal(atBottom({ y: spot.y, view: spot.view, content: spot.content }), true);
 });
