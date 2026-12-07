@@ -301,6 +301,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       <div
         className="chat-rows"
         ref={scroller}
+        tabIndex={0}
         onScroll={(event) => onScroll(event.currentTarget)}
         onWheel={(event) => {
           if (event.deltaY < 0) letGo();

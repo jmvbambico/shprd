@@ -138,4 +138,24 @@ describe("ChatView follows the end of a long chat", () => {
     view.rerender(<ChatView client={client} space="coordinator" />);
     expect(scroller.scrollTop).toBe(height);
   });
+
+  it("SHP-303: a scroll key on the focusable scroller lets go", () => {
+    state.chat = chatOf(70);
+    const client = new ApiClient({ fetch: async () => new Response("{}") });
+    const view = render(<ChatView client={client} space="coordinator" />);
+    const scroller = view.container.querySelector(".chat-rows") as HTMLElement;
+    expect(scroller.getAttribute("tabindex")).toBe("0");
+    let height = 5000;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => height });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 500 });
+    scroller.scrollTop = 4500;
+    fireEvent.scroll(scroller);
+    fireEvent.keyDown(scroller, { key: "PageUp" });
+    scroller.scrollTop = 3000;
+    fireEvent.scroll(scroller);
+    height += 700;
+    state.chat = chatOf(71);
+    view.rerender(<ChatView client={client} space="coordinator" />);
+    expect(scroller.scrollTop).toBe(3000);
+  });
 });

@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 
 import * as herdr from "herdr";
 import { record, walk } from "gpui-kit";
-import Chat from "../mods/shprd-chat/main.js";
+import Chat, { onScrollbar } from "../mods/shprd-chat/main.js";
 import { changeFile, serviceFile } from "../mods/lib/client.js";
 import { stopFollowing } from "../mods/lib/watch.js";
 import {
@@ -1665,6 +1665,24 @@ test("SHP-303: a press on the scrollbar that ends away from the bottom lets go",
   view.grabbedAt = 0;
   view.chat = fold(view.chat, page({ messages: many(1, 940) }));
   assert.equal(frame().scrolled, false);
+});
+
+test("SHP-303: a press on a row control while following keeps following and the end in view", () => {
+  const { view, spot, frame } = follower();
+  // A press inside the rows, away from the right-edge strip: not a grab.
+  const bounds = { x: 0, y: 0, width: 600, height: 400 };
+  view.grabbedAt = onScrollbar({ bounds, position: { x: 300, y: 200 } }) ? Date.now() : 0;
+  assert.equal(view.grabbedAt, 0);
+  // "Show more" grows the row; layout drifts the offset up.
+  spot.content += 500;
+  spot.y -= 200;
+  frame();
+  frame();
+  assert.equal(view.following, true);
+  assert.equal(atBottom({ y: spot.y, view: spot.view, content: spot.content }), true);
+  // A press on the strip is a grab.
+  assert.equal(onScrollbar({ bounds, position: { x: 595, y: 200 } }), true);
+  assert.equal(onScrollbar({ position: { x: 595, y: 200 } }), false, "unknown geometry is not a grab");
 });
 
 test("SHP-303: a collapse of an earlier message while following keeps the end in view", () => {

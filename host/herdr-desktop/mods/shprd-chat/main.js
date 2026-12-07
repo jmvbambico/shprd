@@ -116,6 +116,17 @@ const SETTLE_MS = 250;
 /** How long a wheel-up holds off the return to following (the view needs a tick to move off the bottom). */
 const LET_GO_MS = 250;
 /** A press in the rows older than this is not a drag any more (the release was seen elsewhere). */
+/** The scrollbar's width, in px, measured in from the list's right edge. */
+const SCROLLBAR_W = 14;
+
+/** True when a mouse event landed on the list's scrollbar strip; unknown geometry is not a grab. */
+export function onScrollbar(event) {
+  const b = event?.bounds;
+  const x = event?.position?.x;
+  if (!b || typeof x !== "number" || typeof b.x !== "number" || typeof b.width !== "number") return false;
+  return x >= b.x + b.width - SCROLLBAR_W && x <= b.x + b.width;
+}
+
 const GRAB_MS = 15000;
 /** How long the scroll watch leaves a failed older read alone before asking again. */
 const OLDER_RETRY_MS = 2000;
@@ -1538,8 +1549,10 @@ export default class Chat extends View {
           .overflow_y_scrollbar()
           .track_scroll(this.scroll)
           .on_scroll_wheel((event) => this.wheel(event))
-          .on_mouse_down("left", () => {
-            this.grabbedAt = Date.now();
+          .on_mouse_down("left", (event) => {
+            // Only a press on the scrollbar strip (the list's right edge) is a grab; a
+            // press on a row's control ("Show more", a collapse) never lets go.
+            this.grabbedAt = onScrollbar(event) ? Date.now() : 0;
           })
           .on_mouse_up("left", () => {
             this.grabbedAt = 0;
