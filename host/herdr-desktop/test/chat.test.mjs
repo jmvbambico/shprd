@@ -1685,6 +1685,23 @@ test("SHP-303: a press on a row control while following keeps following and the 
   assert.equal(onScrollbar({ position: { x: 595, y: 200 } }), false, "unknown geometry is not a grab");
 });
 
+test("SHP-303: a press then an offset move up with no size change lets go; with a size change it does not", () => {
+  const { view, spot, frame } = follower();
+  view.pressedAt = Date.now();
+  view.watchScroll();
+  spot.y -= 800;
+  view.watchScroll();
+  assert.equal(view.following, false);
+  const b = follower();
+  b.view.pressedAt = Date.now();
+  b.view.watchScroll();
+  b.spot.content -= 400;
+  b.spot.y -= 800;
+  b.frame();
+  b.frame();
+  assert.equal(b.view.following, true);
+});
+
 test("SHP-303: a collapse of an earlier message while following keeps the end in view", () => {
   const { view, spot, frame } = follower();
   // The collapse measured shorter and the offset was clamped up under it: layout, not the person.

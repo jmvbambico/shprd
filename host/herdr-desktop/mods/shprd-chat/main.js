@@ -265,6 +265,8 @@ export default class Chat extends View {
     this.letGoUntil = 0;
     /** SHP-303: a press inside the rows (the scrollbar's thumb is one): a drag that ends away from the bottom lets go. */
     this.grabbedAt = 0;
+    this.pressedAt = 0;
+    this.lastRead = null;
     this.loading = false;
     this.loadedAt = Date.now();
     // A text area, because the person pastes whole prompts: Enter sends, Shift+Enter
@@ -1553,9 +1555,11 @@ export default class Chat extends View {
             // Only a press on the scrollbar strip (the list's right edge) is a grab; a
             // press on a row's control ("Show more", a collapse) never lets go.
             this.grabbedAt = onScrollbar(event) ? Date.now() : 0;
+            this.pressedAt = Date.now();
           })
           .on_mouse_up("left", () => {
             this.grabbedAt = 0;
+            this.pressedAt = 0;
           })
           .children(
             rows.length === 0
@@ -1743,7 +1747,15 @@ export default class Chat extends View {
     // the scrollbar), never on what the offsets look like. Every other reading that is
     // not the bottom is layout (a row laid out taller, a footer that changed height, a
     // collapse clamping the offset): a following chat scrolls to its end again.
-    const grabbing = this.grabbedAt !== 0 && Date.now() - this.grabbedAt < GRAB_MS;
+    let grabbing = this.grabbedAt !== 0 && Date.now() - this.grabbedAt < GRAB_MS;
+    // A press that is not on the strip (a synthetic drag may not report its position) and then
+    // moves the offset UP with the content and the view unchanged is a drag, not layout: layout
+    // changes the content or the view height. A row control's press changes neither offset nor size.
+    const prev = this.lastRead;
+    this.lastRead = { y, view, content };
+    if (!grabbing && this.pressedAt !== 0 && Date.now() - this.pressedAt < GRAB_MS && prev && y < prev.y - 1 && content === prev.content && view === prev.view) {
+      grabbing = true;
+    }
     if (this.following && !bottom && grabbing) this.following = false;
     if (this.following && !bottom) {
       this.pinned = "bottom";
