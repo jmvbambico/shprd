@@ -444,3 +444,12 @@ test("a passed task hides Retry review even when an older service's card offers 
   const reported = { ...state, tasks: [{ ...state.tasks[0], status: "reported" }] };
   assert.ok(cards(reported, { asks: [] }).find((c) => c.task === "T1").buttons.some((b) => b.action === "retry_review"));
 });
+
+test("a moved-branch row's Reopen is the card's, and the extra acts do not repeat it", () => {
+  const task = { id: "T1", status: "passed", derived: { status: "needs_you" }, attempts: [] };
+  const state = { tasks: [task], needs: [{ seq: 5, task: "T1", kind: "decision", body: MOVED, actions: ["reopen", "drop"] }] };
+  const acts = rowActions(task, state);
+  assert.deepEqual(acts.map((a) => a.id), ["reopen", "drop"]);
+  const extra = extraActions(task, state).filter((e) => !acts.some((a) => a.id === e.id));
+  assert.ok(!extra.some((e) => e.id === "reopen"));
+});
