@@ -75,6 +75,9 @@ import {
   NEAR_TOP,
   WINDOW,
   WINDOW_STEP,
+  tailOf,
+  tailMoved,
+  scrolledAway,
   anchorWindow,
   atBottom,
   growWindow,
@@ -1651,12 +1654,14 @@ export default class Chat extends View {
         this.scroll.scroll_to_item(at);
         this.settleUntil = Date.now() + SETTLE_MS;
       }
-      this.drawn = { rows: rows.length, cards };
+      this.drawn = { rows: rows.length, cards, tail: tailOf(rows) };
       return;
     }
-    const grew = (rows.length > this.drawn.rows && this.following) || cards > this.drawn.cards;
+    const tail = tailOf(rows);
+    const moved = tailMoved(this.drawn.tail ?? null, tail);
+    const grew = (moved !== null && this.following && this.drawn.rows > 0) || cards > this.drawn.cards;
     if (!grew && this.pinned === null) {
-      this.drawn = { rows: rows.length, cards };
+      this.drawn = { rows: rows.length, cards, tail };
       return;
     }
     if (rows.length > 0 && (grew || this.pinned !== null)) {
@@ -1668,7 +1673,7 @@ export default class Chat extends View {
       // A "card" request waits for the rows it names; the rest are spent now.
       if (this.pinned !== "card" || card !== -1 || this.chat.messages.length > 0) this.pinned = null;
     }
-    this.drawn = { rows: rows.length, cards };
+    this.drawn = { rows: rows.length, cards, tail };
   }
 
   /**
@@ -1696,6 +1701,10 @@ export default class Chat extends View {
     const view = rows.viewport_size().height;
     const content = rows.content_size().height;
     const bottom = atBottom({ y, view, content });
+    const was = this.lastSpot ?? null;
+    this.lastSpot = { y, content };
+    // Content that grew under a view that did not move up is a message not yet scrolled to, not the person leaving.
+    if (!bottom && this.following && !scrolledAway(was, { y, content })) return;
     // Everything fits in the pane and there is more before it: no scroll will ask for it.
     const mayRead = !this.loadingOlder && Date.now() >= (this.olderRetryAt ?? 0);
     if (bottom && content <= view && this.win >= (this.chat?.messages?.length ?? 0) && this.chat?.older && mayRead) {
