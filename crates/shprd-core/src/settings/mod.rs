@@ -2753,6 +2753,23 @@ impl Loaded {
         )
     }
 
+    /// Resolve the person's own (Everywhere) layer on its own: no repository entry,
+    /// no committed repository file, no task. It is what an Everywhere write is judged
+    /// against, so a repository that sets its own values is never part of the verdict.
+    pub fn resolve_own(&self) -> Resolved {
+        resolve(&self.file, &Request::default())
+    }
+
+    /// [`Self::resolve_own`] as if `changes` had already been applied to the person's
+    /// own layer.
+    pub fn preview_own(&self, changes: &[(Key, Option<Value>)]) -> Resolved {
+        let mut file = self.file.clone();
+        for (key, change) in changes {
+            apply(&mut file.you, key, change.as_ref());
+        }
+        resolve(&file, &Request::default())
+    }
+
     /// Resolve as if `change` had already been applied to one layer.
     ///
     /// The caller checks the answer — a role that names no program, a review

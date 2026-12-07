@@ -227,8 +227,18 @@ pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, 
     // anything: a refused write never reaches the disk. A refusal that is
     // already in the file is not this write's to answer, so only the new ones
     // count.
-    let before = check(&loaded.resolve(None), &checker);
-    let after = check(&loaded.preview_all(&scope, &changes, None), &checker);
+    // An Everywhere write is judged on the person's own layer alone: a repository
+    // that sets its own values for the role is not part of that verdict.
+    let (before, after) = match scope {
+        Scope::You => (
+            check(&loaded.resolve_own(), &checker),
+            check(&loaded.preview_own(&changes), &checker),
+        ),
+        Scope::Repo(_) => (
+            check(&loaded.resolve(None), &checker),
+            check(&loaded.preview_all(&scope, &changes, None), &checker),
+        ),
+    };
     let introduced = after.introduced(&before);
     if !introduced.is_empty() {
         return Err(ApiReject::refused(format!(

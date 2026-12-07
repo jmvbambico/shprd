@@ -452,17 +452,46 @@ export function lineWritesIn(document, roleId, lines, repo, roster = null) {
   const before = roleSelection(document, roleId);
   const after = lines[0] ?? before;
   const plan = planRoleWrites(document, roleId, before, after, repo ? "repo" : "you", roster);
-  const held = [];
-  if (!repo) {
-    // Everywhere's lines are shadowed by a list this repository holds itself.
-    const rows = rowsOf(document);
-    for (const field of ["agents", "fallback"]) {
-      const row = rows.get(`roles.${roleId}.${field}`);
-      const list = row?.source === "repo_entry" ? listOf(row) : null;
-      if (list && list.length > 0) held.push({ key: `roles.${roleId}.${field}`, value: [], prior: list, repo: true });
-    }
-  }
-  return { writes: [...(head.length > 0 ? plan.writes : []), ...held, ...rest], blocked: null };
+  return { writes: [...(head.length > 0 ? plan.writes : []), ...rest], blocked: null };
+}
+
+/**
+ * The settings as the Everywhere scope sees them: the person's own layer alone. A row
+ * this repository sets for itself shows what the person's layer holds under it (`yours`),
+ * or nothing, so a pick at Everywhere is judged on its own and never against the
+ * repository's values.
+ */
+export function everywhereView(document) {
+  if (!document || !Array.isArray(document.values)) return document;
+  return {
+    ...document,
+    values: document.values.map((row) => {
+      if (row?.source !== "repo_entry") return row;
+      const yours = row.yours === undefined ? null : row.yours;
+      return { ...row, value: yours ?? (typeof row.value === "boolean" ? false : null), source: yours === null ? null : "you" };
+    }),
+  };
+}
+
+/**
+ * The one line under a role while Everywhere is shown and the repository sets its
+ * own program for it ("This repository uses Claude Code · Sonnet for workers"), or null.
+ */
+export function repoNote(document, roster, roleId, title = roleId) {
+  const rows = rowsOf(document);
+  const agentRow = rows.get(`roles.${roleId}.agent`);
+  if (agentRow?.source !== "repo_entry") return null;
+  const modelRow = rows.get(`roles.${roleId}.model`);
+  const agent = textOf(agentRow);
+  const model = modelRow?.source === "repo_entry" ? textOf(modelRow) : null;
+  if (!agent) return null;
+  const menus = menusOf(roster);
+  const word = String(title).replace(/\s*\(s\)\s*$/, "");
+  const plural = word !== String(title) ? `${word.toLowerCase()}s` : word.toLowerCase();
+  const known = menus.programs[agent];
+  const modelName = model ? (modelIn(menus, { agent, model })?.name ?? model) : null;
+  const label = [known?.name ?? programOf(roster, agent)?.name ?? agent, modelName].filter(Boolean).join(" · ");
+  return `This repository uses ${label} for ${plural}`;
 }
 
 /** Whether a role reviews: its kind is `reviewer`, or it only reads. */
@@ -1692,7 +1721,15 @@ export function modelRows(menus, tab, query) {
   }
   // "Use <word>" unless the word is already a listed model's id or name.
   const exact = rows.some((row) => row.id.toLowerCase() === lower || row.name.toLowerCase() === lower);
-  if (word !== "" && !exact && menus.programs[tab]) rows.push({ agent: tab, id: word, name: `Use ${word}`, typed: true });
+  if (word !== "" && !exact) {
+    // A typed id is offered for the tab's program first, then for every other program that lists no
+    // models (its models are typed, so a search would never find one there): the person who types
+    // Codex's model while the tab says Pi must still be able to choose Codex for it.
+    const targets = [tab, ...menus.order.filter((agent) => agent !== tab && (menus.programs[agent]?.models ?? []).length === 0)];
+    for (const agent of targets) {
+      if (menus.programs[agent]) rows.push({ agent, id: word, name: `Use ${word}`, typed: true });
+    }
+  }
   return rows;
 }
 
@@ -1841,9 +1878,7 @@ export function planRoleWrites(document, roleId, before, after, layer, roster = 
   }
   const rows = document?.values ?? [];
   const other = [];
-  // The agent last: this repository's own program would win over the one just
-  // chosen, and the new model would then be sent to it (`pi/gpt-6-luna`).
-  for (const field of ["model", "effort", "fast", "perm", "agent"]) {
+  for (const field of ["model", "effort", "fast", "perm"]) {
     const key = `roles.${roleId}.${field}`;
     const row = rows.find((entry) => entry.key === key);
     const held = row?.source === "repo_entry" ? row.value : null;

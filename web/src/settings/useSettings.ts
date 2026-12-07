@@ -335,14 +335,13 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   }, [client, write]);
 
   const writeAll = useCallback(
-    async (writes: Write[], scope: boolean, pick?: { label: string; role: string }): Promise<boolean> => {
+    async (writes: Write[], forRepo: boolean, pick?: { label: string; role: string }): Promise<boolean> => {
       type Prior = string | boolean | string[] | null;
-      const done: Array<{ key: string; prior: Prior; also: Array<{ key: string; prior: Prior }>; repo: boolean }> = [];
+      const done: Array<{ key: string; prior: Prior; also: Array<{ key: string; prior: Prior }> }> = [];
       let current = settingsRef.current;
       // A program switch is ONE write of the program and its values: the service judges
       // them together, since each alone does not fit the other.
       for (const next of foldSwitch(writes)) {
-        const forRepo = next.repo ?? scope;
         const prior = priorInScope(current, next.key, forRepo);
         const also = (next.also ?? []).map((more) => ({ key: more.key, prior: priorInScope(current, more.key, forRepo) }));
         const agent = [next, ...(next.also ?? [])].find((entry) => entry.key.endsWith(".agent"));
@@ -362,7 +361,6 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
             return false;
           }
           for (const undo of done.reverse()) {
-            const forRepo = undo.repo;
             // Putting a switch back is one write too, the program first.
             const group = [{ key: undo.key, prior: undo.prior }, ...undo.also];
             group.sort((a, b) => Number(b.key.endsWith(".agent")) - Number(a.key.endsWith(".agent")));
@@ -377,12 +375,12 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
                 : undefined,
             );
           }
-          if (pick) {
+          if (pick && /^roles\.[^.]+\.(agent|model|agents)$/.test(next.key)) {
             setRefusal((was) => (was === null ? was : { ...was, text: pickRefusal(was.text, pick.label, pick.role) }));
           }
           return false;
         }
-        done.push({ key: next.key, prior, also, repo: forRepo });
+        done.push({ key: next.key, prior, also });
         current = settingsRef.current;
       }
       return true;

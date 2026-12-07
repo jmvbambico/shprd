@@ -26,7 +26,9 @@ import { ModelMenu } from "./Dropdown";
 import {
   CHAIN_NOTE,
   hasLines,
+  everywhereView,
   fitSelection,
+  repoNote,
   lineLabel,
   lineWrites,
   switchWrites,
@@ -185,15 +187,17 @@ function RoleRow({
   menus: ReturnType<typeof menusOf>;
 }) {
   const repo = forRepo(scope);
-  const sel = roleSelection(state.settings, role.id);
+  // Everywhere is the person's own layer alone: a repository's values are shown as a note, never judged against.
+  const doc = repo ? state.settings : everywhereView(state.settings);
+  const sel = roleSelection(doc, role.id);
   const mine = repoKeysOf(state.settings, role.id).length > 0;
-  const other = role.id === "reviewer" ? otherCli(state.settings, state.roster) : null;
+  const other = role.id === "reviewer" ? otherCli(doc, state.roster) : null;
   const [restarting, setRestarting] = useState<"working" | "done" | string | null>(null);
 
   const word = role.title.replace(/\s*\(s\)\s*$/, "").toLowerCase();
   async function choose(picked: Selection) {
-    const next = fitSelection(state.settings, state.roster, role.id, sel, picked);
-    await state.writeAll(switchWrites(state.settings, state.roster, role.id, sel, next, repo), repo, {
+    const next = fitSelection(doc, state.roster, role.id, sel, picked);
+    await state.writeAll(switchWrites(doc, state.roster, role.id, sel, next, repo), repo, {
       label: lineLabel(menus, next, state.roster),
       role: word,
     });
@@ -209,17 +213,17 @@ function RoleRow({
   const loading = state.roster === null;
   const none = !loading && menus.order.length === 0;
   const chained = hasLines(role.id);
-  const lines = chained ? workerLines(state.settings, role.id) : [];
-  const canAdd = chained && lines.length > 0 && nextLineProgram(state.settings, state.roster, role.id) !== null;
+  const lines = chained ? workerLines(doc, role.id) : [];
+  const canAdd = chained && lines.length > 0 && nextLineProgram(doc, state.roster, role.id) !== null;
   async function setLines(next: Selection[], changed: Selection | null = null) {
     await state.writeAll(
-      lineWrites(state.settings, role.id, next, state.roster, repo),
+      lineWrites(doc, role.id, next, state.roster, repo),
       repo,
       changed === null ? undefined : { label: lineLabel(menus, changed, state.roster), role: word },
     );
   }
   async function addLine() {
-    const line = newLine(state.settings, state.roster, role.id);
+    const line = newLine(doc, state.roster, role.id);
     if (line !== null) {
       await setLines([...lines, line]);
     }
@@ -240,6 +244,11 @@ function RoleRow({
             {mine ? <span className="badge">repo</span> : null}
           </div>
           {role.about !== "" ? <div className="srow-about">{role.about}</div> : null}
+          {!repo && repoNote(state.settings, state.roster, role.id, role.title) !== null ? (
+            <div className="srow-about" data-testid={`repo-note-${role.id}`}>
+              {repoNote(state.settings, state.roster, role.id, role.title)}
+            </div>
+          ) : null}
         </div>
         <div className="role-controls">
           {mine && scope === "repo" ? (
@@ -298,11 +307,11 @@ function RoleRow({
                     disabled={loading || none}
                     onOpen={() => void state.reloadRoster()}
                     taken={lines.filter((_, i) => i !== at).map((other) => other.agent ?? "")}
-                    blocked={reviewBlocks(state.settings, state.roster, role.id, at)}
-                    blockedModels={reviewModelBlocks(state.settings, state.roster, role.id, at)}
+                    blocked={reviewBlocks(doc, state.roster, role.id, at)}
+                    blockedModels={reviewModelBlocks(doc, state.roster, role.id, at)}
                     onChange={(picked) => {
                       const old = (lines.length > 0 ? lines : [sel])[at] ?? null;
-                      const next = fitSelection(state.settings, state.roster, role.id, old, picked, at > 0);
+                      const next = fitSelection(doc, state.roster, role.id, old, picked, at > 0);
                       void setLines(withLine(lines.length > 0 ? lines : [sel], at, next), next);
                     }}
                   />

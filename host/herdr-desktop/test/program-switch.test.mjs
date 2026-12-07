@@ -14,6 +14,9 @@ import {
   lineWritesIn,
   menusOf,
   pickRefusal,
+  everywhereView,
+  repoNote,
+  modelRows,
   planRoleWrites,
   roleSelection,
   withLine,
@@ -60,7 +63,7 @@ const put = (writes, key) => writes.filter((write) => write.key === key);
 
 test("a model of another program writes that program first, then its model and a mode it offers, in every pair and role", () => {
   let pairs = 0;
-  for (const roleId of ["worker", "reviewer", "docs"]) {
+  for (const roleId of ["coordinator", "worker", "reviewer", "docs"]) {
     for (const from of IDS) {
       for (const to of IDS) {
         if (from === to) continue;
@@ -83,7 +86,7 @@ test("a model of another program writes that program first, then its model and a
       }
     }
   }
-  assert.equal(pairs, 3 * 6 * 5);
+  assert.equal(pairs, 4 * 6 * 5);
 });
 
 test("pi → codex on the reviewer: the line holds codex, its model and read-only, and the old Pi line goes", () => {
@@ -138,16 +141,27 @@ test("a backup line switches program on its own, and the first line is not touch
   assert.deepEqual(writes[0].value, [`pi|Command Code/z-ai/glm-5.3-flash|||${next.perm ?? ""}`]);
 });
 
-test("an Everywhere pick clears the program this repository holds, so the new model is not sent to it", () => {
+test("an Everywhere pick never writes the repository layer, and the repository's program is shown as a note", () => {
   const before = { agent: "pi", model: null, effort: null, fast: false, perm: null };
   const doc = documentOf("reviewer", before);
-  doc.values.find((row) => row.key === "roles.reviewer.agent").source = "repo_entry";
-  doc.values.find((row) => row.key === "roles.reviewer.agent").yours = null;
-  const after = fitSelection(doc, ROSTER, "reviewer", before, chooseModel(menus, before, "codex", "gpt-6-luna"));
-  const { writes } = planRoleWrites(doc, "reviewer", before, after, "you", ROSTER);
-  const clear = writes.find((write) => write.key === "roles.reviewer.agent" && write.repo === true);
-  assert.ok(clear && clear.value === null, "the repository's own program is taken out");
-  assert.ok(writes.indexOf(clear) < writes.findIndex((w) => w.key === "roles.reviewer.model"));
+  // This repository holds the worker on purpose; Everywhere holds Pi for it.
+  doc.values.push(
+    { key: "roles.worker.agent", value: "claude", source: "repo_entry", yours: "pi" },
+    { key: "roles.worker.model", value: "sonnet", source: "repo_entry", yours: "Command Code/deepseek/deepseek-v4.1-flash" },
+    { key: "roles.worker.title", value: "Worker (s)", source: "built_in" },
+  );
+  const view = everywhereView(doc);
+  assert.equal(roleSelection(view, "worker").agent, "pi", "Everywhere shows the person's own value");
+  assert.equal(repoNote(doc, ROSTER, "worker", "Worker (s)"), "This repository uses Claude Code · Sonnet 5.5 for workers");
+  assert.equal(repoNote(doc, ROSTER, "reviewer", "Reviewer (s)"), null);
+  const after = fitSelection(view, ROSTER, "reviewer", before, chooseModel(menus, before, "codex", "gpt-6-luna"));
+  const everywhere = planRoleWrites(view, "reviewer", before, after, "you", ROSTER).writes;
+  assert.ok(everywhere.every((write) => write.repo !== true), "no write goes to the repository");
+  // Picking a program for the worker at Everywhere touches Everywhere only, though the repository overrides it.
+  const w = roleSelection(view, "worker");
+  const next = fitSelection(view, ROSTER, "worker", w, chooseModel(menus, w, "codex", "gpt-6-luna"));
+  const lines = lineWritesIn(view, "worker", withLine(workerLines(view, "worker"), 0, next), false, ROSTER).writes;
+  assert.ok(lines.length > 0 && lines.every((write) => write.repo !== true), "no repository write for a line either");
 });
 
 test("a refusal names what was picked in words, not pi/<provider>", () => {
