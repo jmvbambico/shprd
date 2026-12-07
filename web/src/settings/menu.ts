@@ -227,6 +227,8 @@ export interface Write {
   value: string | boolean | string[] | null;
   /** What the key held before, to put back if a later write of the same choice is refused. */
   prior?: string | boolean | string[] | null;
+  /** The layer it goes to when it is not the one the choice was made in: true for this repository's entry. */
+  repo?: boolean;
 }
 
 /** The writes that take a role from one selection to another: program, model, effort, speed, access. */
@@ -314,6 +316,85 @@ export function fittingWrites(document: SettingsDto | null, roleId: string, afte
 }
 
 /**
+ * The repository-layer writes that take out what this repository's own entry holds
+ * for a role, when it holds its own program: an Everywhere switch would otherwise
+ * be shadowed by it, and the new model sent to the old program (`pi/gpt-6-luna`).
+ * Nothing when the repository holds no program.
+ */
+export function repoHeld(document: SettingsDto | null, roleId: string): Write[] {
+  const held = (field: string) => {
+    const row = document?.values.find((entry) => entry.key === `roles.${roleId}.${field}`);
+    return row?.source === "repo_entry" ? row.value : null;
+  };
+  if (typeof held("agent") !== "string") {
+    return [];
+  }
+  const writes: Write[] = [];
+  for (const field of ["model", "effort", "fast", "perm", "agent"]) {
+    const value = held(field);
+    if (value !== null && value !== undefined && value !== false) {
+      writes.push({ key: `roles.${roleId}.${field}`, value: field === "fast" ? false : null, prior: value as string | boolean, repo: true });
+    }
+  }
+  return writes;
+}
+
+/** Whether a role reviews: its kind is `reviewer`, or it only reads. */
+export function reviewsRole(document: SettingsDto | null, roleId: string): boolean {
+  const value = (field: string) => document?.values.find((row) => row.key === `roles.${roleId}.${field}`)?.value;
+  return value("kind") === "reviewer" || value("readonly") === true;
+}
+
+/**
+ * `after` with an access mode the program it names offers, for a switch from
+ * `before`: the old mode where the new program has it, else the program's own word
+ * for it (`permission_across`), else a reviewer's read-only mode, else none. Effort
+ * and speed the new program does not take are dropped. The same program keeps `after`.
+ */
+export function fitSelection(
+  document: SettingsDto | null,
+  roster: RosterDto | null,
+  roleId: string,
+  before: Selection | null,
+  after: Selection,
+): Selection {
+  const program = programOf(roster, after.agent);
+  if (!program || !after.agent || (before?.agent ?? null) === after.agent) {
+    return after;
+  }
+  const offers = program.permissions.map((entry) => entry.id);
+  const carried = after.perm ?? before?.perm ?? null;
+  const mapped = before?.perm ? program.permission_across?.[`${before.agent}:${before.perm}`] : undefined;
+  let perm: string | null = null;
+  if (carried !== null && offers.includes(carried)) {
+    perm = carried;
+  } else if (mapped && offers.includes(mapped)) {
+    perm = mapped;
+  } else if (reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
+    perm = program.readonly_permission;
+  }
+  const model = program.models.find((entry) => entry.id === after.model);
+  const levels = model?.efforts.length ? model.efforts : program.efforts;
+  const fastOk = model ? model.fast : program.fast;
+  return {
+    ...after,
+    perm,
+    effort: after.effort && levels.includes(after.effort) ? after.effort : null,
+    fast: after.fast && fastOk,
+  };
+}
+
+/** The words a refused pick is shown in: what was picked, the role, and the reason without key paths. */
+export function pickRefusal(text: string, label: string, roleWord: string): string {
+  let why = text.replace(/^`[^`]*` (would be refused|cannot be stored): /, "").replace(/role `[^`]*` names the model `[^`]*`: /g, "");
+  const provider = /`?([\w-]+)`? needs a provider/.exec(why);
+  if (provider) {
+    why = `${provider[1]} needs a provider; pick one of its listed models.`;
+  }
+  return `${label} can't be used as ${roleWord}: ${why.replace(/`/g, "")}`;
+}
+
+/**
  * A role's writes for a choice: `selectionWrites`, and for a program switch for ONE
  * repository (`repo`) the repository's own fitting values too, because that switch
  * never touches Everywhere and what the repository inherits must fit the new program.
@@ -327,8 +408,11 @@ export function switchWrites(
   repo: boolean,
 ): Write[] {
   const own = selectionWrites(roleId, before, after);
-  if (!repo || (after.agent ?? null) === (before.agent ?? null)) {
+  if ((after.agent ?? null) === (before.agent ?? null)) {
     return own;
+  }
+  if (!repo) {
+    return [...repoHeld(document, roleId), ...own];
   }
   return [...own, ...fittingWrites(document, roleId, after, roster)];
 }
@@ -352,15 +436,16 @@ export function foldSwitch(writes: Write[]): FoldedWrite[] {
     return writes;
   }
   let end = start;
-  while (end < writes.length && ROLE_FIELD.test(writes[end]!.key)) {
+  while (end < writes.length && ROLE_FIELD.test(writes[end]!.key) && Boolean(writes[end]!.repo) === Boolean(writes[start]!.repo)) {
     end += 1;
   }
   const run = writes.slice(start, end);
+  const rest = foldSwitch(writes.slice(end));
   if (run.length < 2 || !run.some((write) => write.key.endsWith(".agent"))) {
-    return writes;
+    return [...writes.slice(0, end), ...rest];
   }
-  const [first, ...rest] = run;
-  return [...writes.slice(0, start), { ...first!, also: rest }, ...foldSwitch(writes.slice(end))];
+  const [first, ...more] = run;
+  return [...writes.slice(0, start), { ...first!, also: more }, ...rest];
 }
 
 /**
@@ -493,6 +578,15 @@ export function lineWrites(
 ): Write[] {
   const [first, ...rest] = lines;
   const writes = first ? switchWrites(document, roster, roleId, roleSelection(document, roleId), first, repo) : [];
+  if (!repo) {
+    // Everywhere's lines are shadowed by a list this repository holds itself.
+    for (const field of ["agents", "fallback"]) {
+      const row = document?.values.find((entry) => entry.key === `roles.${roleId}.${field}`);
+      if (row?.source === "repo_entry" && Array.isArray(row.value) && row.value.length > 0) {
+        writes.push({ key: `roles.${roleId}.${field}`, value: [], prior: row.value as string[], repo: true });
+      }
+    }
+  }
   const had = listOfKey(document, `roles.${roleId}.agents`);
   const next = rest.map(encodeLine);
   if (JSON.stringify(had) !== JSON.stringify(next)) {

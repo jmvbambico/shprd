@@ -911,3 +911,56 @@ async fn a_repo_program_switch_goes_through_with_values_that_fit_it() {
     );
     assert!(fixture.settings_text().contains("bypassPermissions"));
 }
+
+/// SHP-301: a reviewer on Pi (its model in an `agents` line, and this repository
+/// holding Pi itself) is switched to Codex's model from Everywhere: every write the
+/// desktop makes is accepted and the switched line is what is saved. Without the
+/// repository's program taken out, the model would be sent to Pi and refused.
+#[tokio::test]
+async fn a_reviewer_on_pi_switches_to_codex_and_its_model() {
+    let fixture = Fixture::new();
+    for (key, value, for_repo) in [
+        ("roles.worker.agent", json!("claude"), false),
+        ("roles.reviewer.agent", json!("pi"), false),
+        (
+            "roles.reviewer.agents",
+            json!(["pi|Command Code/z-ai/glm-5.3-flash|||read-only"]),
+            false,
+        ),
+        ("roles.reviewer.agent", json!("pi"), true),
+    ] {
+        let (status, reply) = fixture
+            .put(json!({"key": key, "value": value, "for_repo": for_repo}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{key}: {reply}");
+    }
+    // The model alone, with the repository still holding Pi, is the refusal the person saw.
+    let (status, reply) = fixture
+        .put(json!({"key": "roles.reviewer.model", "value": "gpt-6-luna"}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pi/gpt-6-luna"),
+        "{reply}"
+    );
+    // The desktop's writes: the repository's program out, then the line.
+    for write in [
+        json!({"key": "roles.reviewer.agent", "value": null, "for_repo": true}),
+        json!({"key": "roles.reviewer.agent", "value": "codex"}),
+        json!({"key": "roles.reviewer.model", "value": "gpt-6-luna"}),
+        json!({"key": "roles.reviewer.perm", "value": "read-only"}),
+        json!({"key": "roles.reviewer.agents", "value": []}),
+    ] {
+        let (status, reply) = fixture.put(write.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{write}: {reply}");
+    }
+    let text = fixture.settings_text();
+    assert!(text.contains("agent = \"codex\""), "{text}");
+    assert!(text.contains("model = \"gpt-6-luna\""), "{text}");
+    assert!(text.contains("perm = \"read-only\""), "{text}");
+    assert!(!text.contains("agents"), "{text}");
+    assert_eq!(fixture.settings().await["problems"], json!([]));
+}

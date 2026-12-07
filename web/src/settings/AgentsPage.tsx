@@ -26,6 +26,7 @@ import { ModelMenu } from "./Dropdown";
 import {
   CHAIN_NOTE,
   hasLines,
+  fitSelection,
   lineLabel,
   lineWrites,
   switchWrites,
@@ -189,8 +190,13 @@ function RoleRow({
   const other = role.id === "reviewer" ? otherCli(state.settings, state.roster) : null;
   const [restarting, setRestarting] = useState<"working" | "done" | string | null>(null);
 
-  async function choose(next: Selection) {
-    await state.writeAll(switchWrites(state.settings, state.roster, role.id, sel, next, repo), repo);
+  const word = role.title.replace(/\s*\(s\)\s*$/, "").toLowerCase();
+  async function choose(picked: Selection) {
+    const next = fitSelection(state.settings, state.roster, role.id, sel, picked);
+    await state.writeAll(switchWrites(state.settings, state.roster, role.id, sel, next, repo), repo, {
+      label: lineLabel(menus, next, state.roster),
+      role: word,
+    });
   }
   async function restartNow() {
     setRestarting("working");
@@ -205,8 +211,12 @@ function RoleRow({
   const chained = hasLines(role.id);
   const lines = chained ? workerLines(state.settings, role.id) : [];
   const canAdd = chained && lines.length > 0 && nextLineProgram(state.settings, state.roster, role.id) !== null;
-  async function setLines(next: Selection[]) {
-    await state.writeAll(lineWrites(state.settings, role.id, next, state.roster, repo), repo);
+  async function setLines(next: Selection[], changed: Selection | null = null) {
+    await state.writeAll(
+      lineWrites(state.settings, role.id, next, state.roster, repo),
+      repo,
+      changed === null ? undefined : { label: lineLabel(menus, changed, state.roster), role: word },
+    );
   }
   async function addLine() {
     const line = newLine(state.settings, state.roster, role.id);
@@ -290,7 +300,11 @@ function RoleRow({
                     taken={lines.filter((_, i) => i !== at).map((other) => other.agent ?? "")}
                     blocked={reviewBlocks(state.settings, state.roster, role.id, at)}
                     blockedModels={reviewModelBlocks(state.settings, state.roster, role.id, at)}
-                    onChange={(next) => void setLines(withLine(lines.length > 0 ? lines : [sel], at, next))}
+                    onChange={(picked) => {
+                      const old = (lines.length > 0 ? lines : [sel])[at] ?? null;
+                      const next = fitSelection(state.settings, state.roster, role.id, old, picked);
+                      void setLines(withLine(lines.length > 0 ? lines : [sel], at, next), next);
+                    }}
                   />
                   <span className="x-slot">
                     {lines.length > 1 ? (

@@ -12,7 +12,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, type ApiClient } from "../api/client";
 import type { PromptListDto, RosterDto, SettingsDto, SettingsPutDto, SnapshotDto } from "../gen";
 import { outcomeOf, type SettingValue } from "./model";
-import { coordinatorRunning, foldSwitch, needsCoordinatorRestart, priorInScope, restartNotice, type Write } from "./menu";
+import {
+  coordinatorRunning,
+  foldSwitch,
+  needsCoordinatorRestart,
+  pickRefusal,
+  priorInScope,
+  restartNotice,
+  type Write,
+} from "./menu";
 
 /**
  * How often the open dialog re-reads the settings and the prompt list, so
@@ -103,7 +111,7 @@ export interface SettingsState {
    * Writes several keys as one choice (program, model, level…), stopping at the
    * first the service refuses, so a role is never left half switched.
    */
-  writeAll: (writes: Write[], forRepo: boolean) => Promise<boolean>;
+  writeAll: (writes: Write[], forRepo: boolean, pick?: { label: string; role: string }) => Promise<boolean>;
   /** Whether the inline "restart the coordinator" notice shows. */
   restartNotice: boolean;
   /** Clears the refusal and the saved word. */
@@ -327,13 +335,14 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
   }, [client, write]);
 
   const writeAll = useCallback(
-    async (writes: Write[], forRepo: boolean): Promise<boolean> => {
+    async (writes: Write[], scope: boolean, pick?: { label: string; role: string }): Promise<boolean> => {
       type Prior = string | boolean | string[] | null;
-      const done: Array<{ key: string; prior: Prior; also: Array<{ key: string; prior: Prior }> }> = [];
+      const done: Array<{ key: string; prior: Prior; also: Array<{ key: string; prior: Prior }>; repo: boolean }> = [];
       let current = settingsRef.current;
       // A program switch is ONE write of the program and its values: the service judges
       // them together, since each alone does not fit the other.
       for (const next of foldSwitch(writes)) {
+        const forRepo = next.repo ?? scope;
         const prior = priorInScope(current, next.key, forRepo);
         const also = (next.also ?? []).map((more) => ({ key: more.key, prior: priorInScope(current, more.key, forRepo) }));
         const agent = [next, ...(next.also ?? [])].find((entry) => entry.key.endsWith(".agent"));
@@ -353,6 +362,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
             return false;
           }
           for (const undo of done.reverse()) {
+            const forRepo = undo.repo;
             // Putting a switch back is one write too, the program first.
             const group = [{ key: undo.key, prior: undo.prior }, ...undo.also];
             group.sort((a, b) => Number(b.key.endsWith(".agent")) - Number(a.key.endsWith(".agent")));
@@ -367,9 +377,12 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
                 : undefined,
             );
           }
+          if (pick) {
+            setRefusal((was) => (was === null ? was : { ...was, text: pickRefusal(was.text, pick.label, pick.role) }));
+          }
           return false;
         }
-        done.push({ key: next.key, prior, also });
+        done.push({ key: next.key, prior, also, repo: forRepo });
         current = settingsRef.current;
       }
       return true;

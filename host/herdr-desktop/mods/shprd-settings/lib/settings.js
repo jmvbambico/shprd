@@ -452,7 +452,64 @@ export function lineWritesIn(document, roleId, lines, repo, roster = null) {
   const before = roleSelection(document, roleId);
   const after = lines[0] ?? before;
   const plan = planRoleWrites(document, roleId, before, after, repo ? "repo" : "you", roster);
-  return { writes: [...(head.length > 0 ? plan.writes : []), ...rest], blocked: null };
+  const held = [];
+  if (!repo) {
+    // Everywhere's lines are shadowed by a list this repository holds itself.
+    const rows = rowsOf(document);
+    for (const field of ["agents", "fallback"]) {
+      const row = rows.get(`roles.${roleId}.${field}`);
+      const list = row?.source === "repo_entry" ? listOf(row) : null;
+      if (list && list.length > 0) held.push({ key: `roles.${roleId}.${field}`, value: [], prior: list, repo: true });
+    }
+  }
+  return { writes: [...(head.length > 0 ? plan.writes : []), ...held, ...rest], blocked: null };
+}
+
+/** Whether a role reviews: its kind is `reviewer`, or it only reads. */
+export function reviewsRole(document, roleId) {
+  const rows = rowsOf(document);
+  return textOf(rows.get(`roles.${roleId}.kind`)) === "reviewer" || rows.get(`roles.${roleId}.readonly`)?.value === true;
+}
+
+/**
+ * The line `after` with an access mode the program it names offers, for a switch
+ * from `before`. The mode stays when the new program has it; else the program's
+ * own word for the old one (`permissions.across`); else a reviewer's read-only
+ * mode; else none (the program's default). Effort and speed the new program
+ * does not take are dropped. The same program keeps `after` as it is.
+ */
+export function fitSelection(document, roster, roleId, before, after) {
+  if (!after?.agent || (before?.agent ?? null) === after.agent) return after;
+  const program = programOf(roster, after.agent);
+  if (!program) return after;
+  const offers = (program.permissions ?? []).map((entry) => entry.id);
+  const mapped = before?.perm ? (program.permission_across ?? {})[`${before.agent}:${before.perm}`] : null;
+  let perm = null;
+  if (offers.includes(after.perm ?? before?.perm)) perm = after.perm ?? before.perm;
+  else if (mapped && offers.includes(mapped)) perm = mapped;
+  else if (reviewsRole(document, roleId) && program.readonly_permission && offers.includes(program.readonly_permission)) {
+    perm = program.readonly_permission;
+  }
+  const model = (program.models ?? []).find((entry) => entry.id === after.model);
+  const levels = model?.efforts?.length ? model.efforts : (program.efforts ?? []);
+  const known = (program.models ?? []).length > 0 && model;
+  return {
+    ...after,
+    perm,
+    effort: after.effort && levels.includes(after.effort) ? after.effort : null,
+    fast: after.fast && (known ? model.fast === true : program.fast === true),
+  };
+}
+
+/** The words a refused pick is shown in: what was picked, the role, and the service's reason without key paths. */
+export function pickRefusal(text, label, roleWord) {
+  let why = String(text ?? "")
+    .replace(/^`[^`]*` (would be refused|cannot be stored): /, "")
+    .replace(/role `[^`]*` names the model `[^`]*`: /g, "");
+  const provider = /`?([\w-]+)`? needs a provider/.exec(why);
+  if (provider) why = `${provider[1]} needs a provider; pick one of its listed models.`;
+  why = why.replace(/`/g, "");
+  return `${label} can't be used as ${roleWord}: ${why}`;
 }
 
 /** The program a "+" adds a line for: the first detected program no line has, or null. */
@@ -1782,7 +1839,9 @@ export function planRoleWrites(document, roleId, before, after, layer, roster = 
   }
   const rows = document?.values ?? [];
   const other = [];
-  for (const field of ["model", "effort", "fast", "perm"]) {
+  // The agent last: this repository's own program would win over the one just
+  // chosen, and the new model would then be sent to it (`pi/gpt-6-luna`).
+  for (const field of ["model", "effort", "fast", "perm", "agent"]) {
     const key = `roles.${roleId}.${field}`;
     const row = rows.find((entry) => entry.key === key);
     const held = row?.source === "repo_entry" ? row.value : null;

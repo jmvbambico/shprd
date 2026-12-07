@@ -77,6 +77,8 @@ import {
   promptName,
   lineWrites,
   lineWritesIn,
+  fitSelection,
+  pickRefusal,
   nextLineProgram,
   newLine,
   withLine,
@@ -558,8 +560,9 @@ export default class Settings extends View {
       // not carry it to another.
       const dir = repo ? (this.client?.dir ?? null) : null;
       const also = (write.also ?? []).map((more) => ({ key: more.key, value: more.value, prior: priorInScope(this.settings, more.key, repo) }));
-      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir, also });
+      this.queue.push({ key: write.key, value: write.value, for_repo: repo, batch, prior, dir, also, pick: this.pickNote ?? null });
     }
+    this.pickNote = null;
     return this.pump();
   }
 
@@ -641,6 +644,7 @@ export default class Settings extends View {
         // stay in the box, unsaved, and the person can try again.
         if (!next.undo) {
           this.refusal = refused(next.key, err);
+          if (next.pick) this.refusal = { key: next.key, text: pickRefusal(this.refusal.text, next.pick.label, next.pick.role) };
           // Those words are not sent again until they change: a refusal, a read
           // and a rewrite would otherwise go round for ever.
           const box = this.boxes.get(next.key);
@@ -985,15 +989,27 @@ export default class Settings extends View {
     }
     if (kind === "role" && reply.field === "selection") {
       const before = roleSelection(this.settings, id);
-      this.applySelection(id, before, reply.value ?? before);
+      const after = fitSelection(this.settings, this.roster, id, before, reply.value ?? before);
+      this.noteRefusal(id, after);
+      this.applySelection(id, before, after);
       return;
     }
     // One of the worker's program lines was chosen: the whole list is written.
     if (kind === "line" && reply.field === "selection" && reply.value) {
       const [roleId, at] = id.split(":");
-      this.setLines(roleId, withLine(workerLines(this.settings, roleId), Number(at), reply.value));
+      const lines = workerLines(this.settings, roleId);
+      const after = fitSelection(this.settings, this.roster, roleId, lines[Number(at)] ?? null, reply.value);
+      this.noteRefusal(roleId, after);
+      this.setLines(roleId, withLine(lines, Number(at), after));
       return;
     }
+  }
+
+  /** Remembers what was picked, so a refusal of it is said in words ("Codex · GPT-6 Luna can't be used as reviewer"). */
+  noteRefusal(roleId, sel) {
+    const role = roles(this.settings, this.roster).find((entry) => entry.id === roleId);
+    const word = String(role?.title ?? roleId).replace(/\s*\(s\)\s*$/, "").toLowerCase();
+    this.pickNote = { label: lineLabel(menusOf(this.roster), sel, this.roster), role: word };
   }
 
   /** Writes the worker's lines as one choice. */
