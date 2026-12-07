@@ -204,8 +204,8 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     } else if (win.below > 0 ? fromBottom < 240 : win.size > WINDOW && fromBottom < 48) {
       // Back toward the newest rows: the far end of the window drops off.
       remember();
-      setWin((now) => growDown(now));
-      if (win.below <= WINDOW_STEP) {
+      setWin((now) => scrollDown(now, fromBottom));
+      if (win.below <= WINDOW_STEP || fromBottom < 48) {
         trimOlder();
       }
     }

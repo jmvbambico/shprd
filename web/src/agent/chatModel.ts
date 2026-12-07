@@ -183,6 +183,15 @@ export function growDown(win: Win): Win {
   return below === 0 ? newestWindow() : { size: win.size, below };
 }
 
+/**
+ * The reader sits at the bottom of the drawn slice (`fromBottom` px from its
+ * end) with newer rows left out: no further scroll event will come, so go
+ * straight to the newest rows. Otherwise a step down, as [`growDown`].
+ */
+export function scrollDown(win: Win, fromBottom: number): Win {
+  return win.below > 0 && fromBottom < 48 ? newestWindow() : growDown(win);
+}
+
 /** One message with the fields a row draws always present. */
 export function normalize(message: ChatMessageDto): ChatMessageDto {
   return {

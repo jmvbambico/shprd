@@ -132,6 +132,7 @@ export function useChat(client: ApiClient, space: string): ChatState {
     setRefusal(null);
     heldLine.current = null;
     setNeedsPassword(false);
+    setOlderFailed(false);
     generation.current += 1;
     void refresh();
   }, [space, refresh]);

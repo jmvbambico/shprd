@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatDto } from "../gen";
 import { ask, snapshot } from "../tasks/fixtures";
 import { cards } from "../tasks/asks";
+import { scrollDown } from "./chatModel";
 import { COORDINATOR, FOLD, KEEP, attachmentName, empty, fold, folding, normalize, outgoing, timeline, toolLine, when } from "./chatModel";
 
 function page(over: Partial<ChatDto> = {}): ChatDto {
@@ -185,6 +186,12 @@ describe("the drawn window", () => {
     expect(growDown({ size: 120, below: 0 })).toEqual(newestWindow());
     expect(WINDOW).toBe(60);
     expect(WINDOW_STEP).toBe(40);
+  });
+
+  it("goes straight to the newest rows when the reader is at the foot of a slice with newer rows left out", () => {
+    expect(scrollDown({ size: WINDOW_MAX, below: 100 }, 10)).toEqual(newestWindow());
+    expect(scrollDown({ size: WINDOW_MAX, below: 100 }, 200)).toEqual({ size: WINDOW_MAX, below: 60 });
+    expect(scrollDown({ size: WINDOW, below: 0 }, 0)).toEqual({ size: WINDOW, below: 0 });
   });
 
   it("takes a page fetched above the window into it, so it is drawn", () => {

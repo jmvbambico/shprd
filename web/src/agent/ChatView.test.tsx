@@ -450,4 +450,24 @@ describe("ChatView: earlier pages", () => {
     await waitFor(() => expect(container.querySelectorAll("article").length).toBe(10));
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
+
+  it("clears a failed-earlier-page notice when the space changes", async () => {
+    const { api } = scripted({
+      "GET /api/chat": (call) => {
+        const url = new URL(call.url, "http://x");
+        if (url.searchParams.has("before")) {
+          return refusal(500, "boom", "down");
+        }
+        const other = url.searchParams.get("space") === "other";
+        return json(200, url.searchParams.has("since") ? chatPage() : chatPage({ messages: msgs(5, 10), older: other ? null : "o1" }));
+      },
+      "GET /api/changes": QUIET,
+    });
+    const { container, rerender } = render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("m9");
+    atTop(container.querySelector(".chat-rows") as HTMLElement);
+    await screen.findByRole("button", { name: "Retry" });
+    rerender(<ChatView client={api} space="other" />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry" })).toBeNull());
+  });
 });
