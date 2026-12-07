@@ -759,20 +759,6 @@ export function tailMoved(prev, next) {
   return next.size > prev.size ? "grew" : null;
 }
 
-/**
- * Whether a not-at-bottom reading is the person scrolling away. Only a view that
- * moved up (a smaller `y`) with the content no shorter is the person: content
- * that grew under a view that stayed (a new reply laid out taller than when it
- * was scrolled to) or shrank (a collapsed message measured, the offset clamped)
- * is layout, and a following chat scrolls to the bottom again instead of
- * letting go.
- */
-export function scrolledAway(prev, now) {
-  if (!prev) return true;
-  if (now.content < prev.content - 1) return false;
-  return now.y < prev.y - 1;
-}
-
 /** The index of the first card row, or -1: what "open at its card" scrolls to. */
 export function firstCard(rows) {
   return rows.findIndex((row) => row.kind === "card");

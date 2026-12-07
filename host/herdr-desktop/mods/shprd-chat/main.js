@@ -77,7 +77,6 @@ import {
   WINDOW_STEP,
   tailOf,
   tailMoved,
-  scrolledAway,
   anchorWindow,
   atBottom,
   growWindow,
@@ -114,6 +113,21 @@ const FLOOR_MS = 3000;
 const SCROLL_MS = 60;
 /** How long a scroll the chat asked for itself takes to be laid out. */
 const SETTLE_MS = 250;
+/** How long a wheel-up holds off the return to following (the view needs a tick to move off the bottom). */
+const LET_GO_MS = 250;
+/** The scrollbar's width, in px, measured in from the list's right edge. */
+const SCROLLBAR_W = 14;
+
+/** True when a mouse event landed on the list's scrollbar strip; unknown geometry is not a grab. */
+export function onScrollbar(event) {
+  const b = event?.bounds;
+  const x = event?.position?.x;
+  if (!b || typeof x !== "number" || typeof b.x !== "number" || typeof b.width !== "number") return false;
+  return x >= b.x + b.width - SCROLLBAR_W && x <= b.x + b.width;
+}
+
+/** A press in the rows older than this is not a drag any more (the release was seen elsewhere). */
+const GRAB_MS = 15000;
 /** How long the scroll watch leaves a failed older read alone before asking again. */
 const OLDER_RETRY_MS = 2000;
 
@@ -245,8 +259,14 @@ export default class Chat extends View {
     this.following = true;
     /** The row key that stays put when rows are drawn above it (set when the window grows). */
     this.hold = null;
-    /** Until when a scroll the chat asked for itself is still settling, so it is not read as the person's. */
+    /** Until when a scroll the chat asked for itself (a window grown above) is still settling. */
     this.settleUntil = 0;
+    /** SHP-303: until when a wheel-up just let go of the bottom, so the next tick does not take it back. */
+    this.letGoUntil = 0;
+    /** SHP-303: a press inside the rows (the scrollbar's thumb is one): a drag that ends away from the bottom lets go. */
+    this.grabbedAt = 0;
+    this.pressedAt = 0;
+    this.lastRead = null;
     this.loading = false;
     this.loadedAt = Date.now();
     // A text area, because the person pastes whole prompts: Enter sends, Shift+Enter
@@ -1530,6 +1550,17 @@ export default class Chat extends View {
           .min_h(0)
           .overflow_y_scrollbar()
           .track_scroll(this.scroll)
+          .on_scroll_wheel((event) => this.wheel(event))
+          .on_mouse_down("left", (event) => {
+            // Only a press on the scrollbar strip (the list's right edge) is a grab; a
+            // press on a row's control ("Show more", a collapse) never lets go.
+            this.grabbedAt = onScrollbar(event) ? Date.now() : 0;
+            this.pressedAt = Date.now();
+          })
+          .on_mouse_up("left", () => {
+            this.grabbedAt = 0;
+            this.pressedAt = 0;
+          })
           .children(
             rows.length === 0
               ? [this.blank(t, said)]
@@ -1669,7 +1700,10 @@ export default class Chat extends View {
       // The newest is the spacer after the last row, so a tall last reply shows its end.
       const at = (this.pinned === "card" || cards > this.drawn.cards) && card !== -1 ? card : rows.length;
       this.scroll.scroll_to_item(at);
-      this.settleUntil = Date.now() + SETTLE_MS;
+      // A scroll to a card is somewhere other than the end: the person is now looking at it, so
+      // the re-pin in `watchScroll` must not undo it. Reaching the bottom follows again.
+      if (at !== rows.length) this.following = false;
+      if (this.pinned === "card") this.settleUntil = Date.now() + SETTLE_MS;
       // A "card" request waits for the rows it names; the rest are spent now.
       if (this.pinned !== "card" || card !== -1 || this.chat.messages.length > 0) this.pinned = null;
     }
@@ -1689,6 +1723,21 @@ export default class Chat extends View {
   }
 
   /**
+   * The person's wheel or trackpad over the rows (gpui: a positive `delta.y` moves the
+   * content down, so the view goes up). Up lets go of the bottom; down changes nothing
+   * here, `watchScroll` follows again once the person reaches the bottom.
+   */
+  wheel(event) {
+    // A wheel means no button is held on the scrollbar: a grab whose release never reached
+    // the list (let go outside it) is over.
+    this.grabbedAt = 0;
+    this.pressedAt = 0;
+    if ((event?.delta?.y ?? 0) <= 0) return;
+    this.following = false;
+    this.letGoUntil = Date.now() + LET_GO_MS;
+  }
+
+  /**
    * Looks at where the person has scrolled to. Near the top, the next window is
    * drawn above (and, once the window holds every message, the older page is
    * read); back at the bottom the newest rows are drawn again and what was loaded
@@ -1701,11 +1750,21 @@ export default class Chat extends View {
     const view = rows.viewport_size().height;
     const content = rows.content_size().height;
     const bottom = atBottom({ y, view, content });
-    const was = this.lastSpot ?? null;
-    this.lastSpot = { y, content };
-    // Content that grew under a view that did not move up is a message not yet scrolled to, not the person leaving.
-    // A following chat then scrolls to its end again: the newest content was laid out taller (or shorter) after the first scroll.
-    if (!bottom && this.following && !scrolledAway(was, { y, content })) {
+    // SHP-303: following lets go only on the person's own input (`wheel`, a press on
+    // the scrollbar), never on what the offsets look like. Every other reading that is
+    // not the bottom is layout (a row laid out taller, a footer that changed height, a
+    // collapse clamping the offset): a following chat scrolls to its end again.
+    let grabbing = this.grabbedAt !== 0 && Date.now() - this.grabbedAt < GRAB_MS;
+    // A press that is not on the strip (a synthetic drag may not report its position) and then
+    // moves the offset UP with the content and the view unchanged is a drag, not layout: layout
+    // changes the content or the view height. A row control's press changes neither offset nor size.
+    const prev = this.lastRead;
+    this.lastRead = { y, view, content };
+    if (!grabbing && this.pressedAt !== 0 && Date.now() - this.pressedAt < GRAB_MS && prev && y < prev.y - 1 && content === prev.content && view === prev.view) {
+      grabbing = true;
+    }
+    if (this.following && !bottom && grabbing) this.following = false;
+    if (this.following && !bottom) {
       this.pinned = "bottom";
       this.cx.notify();
       return;
@@ -1716,7 +1775,9 @@ export default class Chat extends View {
       void this.loadOlder();
       return;
     }
-    if (bottom && !this.following) {
+    // A stale grab (a release outside the list never reaches on_mouse_up) must not block this:
+    // at the bottom, following is right even mid-drag; a drag up lets go on the next read.
+    if (bottom && !this.following && Date.now() >= this.letGoUntil) {
       this.following = true;
       const before = this.chat;
       this.chat = settle(this.chat);
@@ -1725,8 +1786,7 @@ export default class Chat extends View {
       this.cx.notify();
       return;
     }
-    if (bottom) return;
-    this.following = false;
+    if (bottom || this.following) return;
     if (y >= NEAR_TOP) return;
     const held = this.chat?.messages?.length ?? 0;
     if (this.win < held) {

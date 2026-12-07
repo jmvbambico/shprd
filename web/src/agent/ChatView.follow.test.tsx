@@ -105,4 +105,76 @@ describe("ChatView follows the end of a long chat", () => {
       fireEvent.scroll(scroller);
     }
   });
+
+  it("SHP-303: a wheel-up lets go, later replies do not move the view, and the bottom follows again", () => {
+    state.chat = chatOf(70);
+    const client = new ApiClient({ fetch: async () => new Response("{}") });
+    const view = render(<ChatView client={client} space="coordinator" />);
+    const scroller = view.container.querySelector(".chat-rows") as HTMLElement;
+    let height = 5000;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => height });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 500 });
+    scroller.scrollTop = 4500;
+    fireEvent.scroll(scroller);
+    // Layout under a following chat (content taller, offset unchanged) is not the person leaving.
+    height = 5600;
+    fireEvent.scroll(scroller);
+    expect(scroller.scrollTop).toBe(5600);
+    // The person wheels up and scrolls.
+    fireEvent.wheel(scroller, { deltaY: -80 });
+    scroller.scrollTop = 3000;
+    fireEvent.scroll(scroller);
+    for (let n = 71; n <= 73; n += 1) {
+      height += 700;
+      state.chat = chatOf(n);
+      view.rerender(<ChatView client={client} space="coordinator" />);
+      expect(scroller.scrollTop).toBe(3000);
+    }
+    // Back at the bottom: following again.
+    scroller.scrollTop = height - 500;
+    fireEvent.scroll(scroller);
+    height += 700;
+    state.chat = chatOf(74);
+    view.rerender(<ChatView client={client} space="coordinator" />);
+    expect(scroller.scrollTop).toBe(height);
+  });
+
+  it("SHP-303: a scroll key on the focusable scroller lets go", () => {
+    state.chat = chatOf(70);
+    const client = new ApiClient({ fetch: async () => new Response("{}") });
+    const view = render(<ChatView client={client} space="coordinator" />);
+    const scroller = view.container.querySelector(".chat-rows") as HTMLElement;
+    expect(scroller.getAttribute("tabindex")).toBe("0");
+    let height = 5000;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => height });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 500 });
+    scroller.scrollTop = 4500;
+    fireEvent.scroll(scroller);
+    fireEvent.keyDown(scroller, { key: "PageUp" });
+    scroller.scrollTop = 3000;
+    fireEvent.scroll(scroller);
+    height += 700;
+    state.chat = chatOf(71);
+    view.rerender(<ChatView client={client} space="coordinator" />);
+    expect(scroller.scrollTop).toBe(3000);
+  });
+
+  it("SHP-303: a press on the scrollbar released outside the scroller does not stay a grab", () => {
+    state.chat = chatOf(70);
+    const client = new ApiClient({ fetch: async () => new Response("{}") });
+    const view = render(<ChatView client={client} space="coordinator" />);
+    const scroller = view.container.querySelector(".chat-rows") as HTMLElement;
+    let height = 5000;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => height });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 500 });
+    scroller.scrollTop = 4500;
+    fireEvent.scroll(scroller);
+    fireEvent.pointerDown(scroller);
+    // The release lands outside the scroller (on the window).
+    fireEvent.pointerUp(document.body);
+    // Layout grows under a following chat: it goes back to the end, not let go.
+    height = 5600;
+    fireEvent.scroll(scroller);
+    expect(scroller.scrollTop).toBe(5600);
+  });
 });
