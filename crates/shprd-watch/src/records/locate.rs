@@ -99,6 +99,10 @@ pub fn newest_record(program: &str, at: &(impl Where + ?Sized), cwd: &Path) -> O
             });
             found.map(|(_, path)| path)
         }
+        "antigravity" => shprd_agents::transcript::antigravity_record(
+            &home.join(".gemini").join("antigravity-cli"),
+            cwd,
+        ),
         "opencode" => {
             let db = roots.data_home.join("opencode").join("opencode.db");
             db.is_file().then_some(db)
@@ -474,6 +478,30 @@ mod tests {
         ]);
         let roots = Roots::for_launch(&env);
         assert!(newest_record("claude", &roots, cwd).is_some());
+    }
+
+    /// Antigravity keeps no folder a directory: `cache/last_conversations.json`
+    /// names the conversation, and the record is its `brain/<id>` transcript.
+    #[test]
+    fn antigravity_record_is_found_through_its_conversation_map() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".gemini").join("antigravity-cli");
+        let logs = root
+            .join("brain")
+            .join("conv-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("transcript.jsonl"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(
+            root.join("cache").join("last_conversations.json"),
+            r#"{"/work/repo": "conv-1"}"#,
+        )
+        .unwrap();
+        let found = newest_record("antigravity", home.path(), Path::new("/work/repo")).unwrap();
+        assert_eq!(found, logs.join("transcript.jsonl"));
+        assert!(newest_record("antigravity", home.path(), Path::new("/work/other")).is_none());
     }
 
     /// NA26: a pi worktree under a symlink (`/tmp` on macOS) is found by its

@@ -246,4 +246,31 @@ mod tests {
         assert_eq!(day_of(ms).as_deref(), Some("Dec 18"));
         assert_eq!(reset_at_ms("429 Too Many Requests"), None);
     }
+
+    /// agy's own dry patterns (from the shipped spec) dry the program on its
+    /// quota wording and on a Google API error, and never on a bare word a file
+    /// or a diff might hold.
+    #[test]
+    fn antigravitys_quota_wording_dries_the_program() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/harness/antigravity.toml");
+        let spec = crate::harness::Harness::load(&path).expect("antigravity spec loads");
+        let patterns = spec.spec().dry_patterns.clone();
+        assert_eq!(
+            exhausted_pane(&patterns, "Gemini Models: Quota exhausted, resets Dec 9"),
+            Some("Quota exhausted".to_string())
+        );
+        assert_eq!(
+            exhausted_pane(&patterns, "Error: 429 Too Many Requests"),
+            Some("429 Too Many Requests".to_string())
+        );
+        assert_eq!(
+            exhausted_pane(&patterns, "status: RESOURCE_EXHAUSTED"),
+            Some("RESOURCE_EXHAUSTED".to_string())
+        );
+        assert_eq!(
+            exhausted_pane(&patterns, "the quota module reads a 429 test"),
+            None
+        );
+    }
 }

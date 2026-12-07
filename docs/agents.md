@@ -10,7 +10,7 @@ Status: design; facts below were checked on one machine on 2026-10-27.
 | Codex `codex` | 0.164.0 | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | yes, plus quota on every turn (below) |
 | OpenCode `opencode` | 1.18.35 | `~/.local/share/opencode/opencode.db` (SQLite: `session`, `message`, `part`, `event`) | final errors in `message.data.error`; **retries are not persisted** |
 | Kilo `kilo` | 7.7.3 | `~/.local/share/kilo/kilo.db` (same schema; Kilo is an OpenCode fork) | final errors in `message.data.error`; retries not persisted |
-| Antigravity `agy` | 1.5.25 | not read yet: `~/.gemini/antigravity-cli/conversations/` was empty when checked; the CLI log is `~/.gemini/antigravity-cli/log/cli-*.log` | none seen |
+| Antigravity `agy` | 1.5.25 | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` (JSONL, SHP-298) | none seen |
 | Pi `pi` | 1.4.0 | `~/.pi/agent/sessions/<cwd-slug>/<ts>_<id>.jsonl` | `stopReason: "error"` plus `errorMessage`; no reset time |
 
 The record serves two jobs:
@@ -101,9 +101,31 @@ Google's Antigravity CLI, installed by the `antigravity-cli` brew cask as
   Unverified live: the only sessions run for the check used a private, signed-out
   `HOME`, which shows the sign-in menu. The `#[ignore]` test `agy_live` settles it
   with `SHPRD_AGY_LIVE_HOME` pointing at a private home that is signed in.
-- **Not covered yet:** no ask hook, no quota reader (`agy usage` prints the
-  weekly limit, but nothing reads it), and no chat transcript reader (the
-  conversation format is unknown until a session has run).
+- **Records (recorded live 2026-12-07, SHP-298; two short sessions run with
+  `agy -p ... --output-format stream-json`):** the readable record of a
+  conversation is
+  `~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/logs/transcript.jsonl`
+  (`transcript_full.jsonl` beside it is the same here). One JSON object a line:
+  `step_index`, `source` (`USER_EXPLICIT` or `MODEL`), `type`, `status`,
+  `created_at` (RFC 3339). `USER_INPUT` has `content` with the person's words in
+  `<USER_REQUEST>...</USER_REQUEST>` followed by agy's own
+  `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` notes. `PLANNER_RESPONSE`
+  has `model`, token counts, `content` (the reply) and/or `tool_calls`
+  (`[{name, args}]`, e.g. `read_file` with `{"Path": ...}`). `GENERIC` is a tool's
+  output text. `cache/last_conversations.json` maps a working directory to its
+  newest conversation id, which is how a directory's session is found.
+  `conversations/<id>.db` (SQLite) and `conversation_summaries.db` exist too but
+  are not read. `stream-json` print mode emits `init`, `step_update` and `result`
+  events with the same `conversation_id`. The reader (`antigravity_jsonl`, in
+  `shprd-agents` transcript.rs; locator `antigravity_record` in `shprd-watch`)
+  shows the user's words, the replies and tool calls, and drops the notes and
+  tool outputs. A failed turn's shape was not seen (no quota error was provoked),
+  so provider errors are still read from the pane.
+- **Quota:** `Quota exhausted`, `429 Too Many Requests`, `RESOURCE_EXHAUSTED` and
+  `rate_limit_exceeded` (whole phrases) dry the program from the bottom of its
+  pane (test `antigravitys_quota_wording_dries_the_program`). Nothing reads
+  `agy usage` yet; the record's error shape is unseen, so the screen is the signal.
+- **Not covered yet:** no ask hook, no `agy usage` reader, no record-based error cut.
 
 ## Launch environment
 

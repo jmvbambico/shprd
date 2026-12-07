@@ -167,3 +167,50 @@ fn a_real_agy_worker_session_reaches_its_ready_line() {
         harness.ready_lines()
     );
 }
+
+#[test]
+#[ignore = "runs one real agy turn (a model call); needs agy and SHPRD_AGY_LIVE_HOME, a private signed-in home"]
+fn a_real_agy_turn_is_read_back_by_the_transcript_reader() {
+    use shprd_agents::transcript::{Role as Speaker, Transcript};
+    let Ok(home) = std::env::var("SHPRD_AGY_LIVE_HOME") else {
+        panic!("set SHPRD_AGY_LIVE_HOME to a private home agy is signed in to");
+    };
+    let work = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => panic!("a temp dir should be created: {error}"),
+    };
+    let cwd = match std::fs::canonicalize(work.path()) {
+        Ok(path) => path,
+        Err(error) => panic!("the temp dir resolves: {error}"),
+    };
+    let settings = format!(r#"{{"trustedWorkspaces":["{}"]}}"#, cwd.display());
+    let status = Command::new("agy")
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .args(["-p", "Reply with the single word: hello"])
+        .args(["--output-format", "stream-json", "--settings", &settings])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+    assert!(
+        matches!(status, Ok(s) if s.success()),
+        "agy ran: {status:?}"
+    );
+    let harness_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness/antigravity.toml");
+    let harness = match Harness::load(&harness_path) {
+        Ok(harness) => harness,
+        Err(error) => panic!("antigravity should load: {error}"),
+    };
+    let Some(transcript) = Transcript::locate(harness.transcript(), Path::new(&home), &cwd) else {
+        panic!("agy's record for {} was not found", cwd.display());
+    };
+    let page = match transcript.read("") {
+        Ok(page) => page,
+        Err(error) => panic!("the record reads: {error}"),
+    };
+    assert_eq!(page.messages[0].role, Speaker::User);
+    assert!(page.messages[0].text.contains("Reply with the single word"));
+    let reply = page.messages.last().map(|m| m.text.to_lowercase());
+    assert!(reply.is_some_and(|r| r.contains("hello")));
+}
