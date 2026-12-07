@@ -1507,3 +1507,102 @@ test("at the top of a window that holds every message, the older page is read by
   assert.equal(view.windowOf(view.chat).messages.length, 70, "the drawn window did not jump to the whole page");
   assert.equal(asked, 1, "one read for the older page, not one per tick");
 });
+
+test("a full window follows a new reply to the bottom, keeps a growing reply at its end, and leaves a scrolled-up person alone", () => {
+  const { view } = panel();
+  view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
+  view.scroll = ScrollHandle.new();
+  let spot = { y: 4500, view: 500, content: 5000 };
+  view.scroll.offset = () => ({ x: 0, y: spot.y });
+  view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
+  view.scroll.content_size = () => ({ width: 300, height: spot.content });
+  view.pinned = null;
+  view.following = true;
+  view.drawn = { rows: 0, cards: 0 };
+  const draw = () => {
+    const rows = timeline(view.windowOf(view.chat), []);
+    view.reveal(rows, []);
+    return rows;
+  };
+  const first = draw();
+  view.scroll.revealed = [];
+  // A reply while at the bottom: the window slides (same row count) yet the view follows.
+  view.chat = fold(view.chat, page({ messages: many(1, 900) }));
+  const next = draw();
+  assert.equal(next.length, first.length, "the full window slides, it does not grow");
+  assert.deepEqual(view.scroll.revealed, [next.length], "the newest reply is scrolled to");
+  // The reply streams: same key, more text.
+  view.scroll.revealed = [];
+  const last = view.chat.messages[view.chat.messages.length - 1];
+  view.chat = { ...view.chat, messages: [...view.chat.messages.slice(0, -1), { ...last, text: `${last.text} and much more words` }] };
+  const grown = draw();
+  assert.deepEqual(view.scroll.revealed, [grown.length], "a growing reply keeps the view at its end");
+  // Scrolled up: a new message does not move the view.
+  view.following = false;
+  view.scroll.revealed = [];
+  view.chat = fold(view.chat, page({ messages: many(1, 901) }));
+  draw();
+  assert.deepEqual(view.scroll.revealed, []);
+});
+
+test("content that grows under a view that did not move is not read as the person scrolling up", () => {
+  const { view } = panel();
+  view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
+  view.scroll = ScrollHandle.new();
+  let spot = { y: 4500, view: 500, content: 5000 };
+  view.scroll.offset = () => ({ x: 0, y: spot.y });
+  view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
+  view.scroll.content_size = () => ({ width: 300, height: spot.content });
+  view.pinned = null;
+  view.following = true;
+  view.watchScroll();
+  assert.equal(view.following, true);
+  spot = { y: 4500, view: 500, content: 5400 };
+  view.watchScroll();
+  assert.equal(view.following, true, "a new message not yet scrolled to");
+  spot = { y: 3000, view: 500, content: 5400 };
+  view.watchScroll();
+  assert.equal(view.following, false, "the person scrolled away");
+});
+
+test("a chat opened with messages lands at its end on the first draw", () => {
+  const { view } = panel();
+  view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
+  view.scroll = ScrollHandle.new();
+  view.scroll.offset = () => ({ x: 0, y: 0 });
+  view.scroll.viewport_size = () => ({ width: 300, height: 500 });
+  view.scroll.content_size = () => ({ width: 300, height: 5000 });
+  // The state a chat opens with (the constructor's own): asked to go to the bottom, following, nothing drawn yet.
+  view.pinned = "bottom";
+  view.hold = null;
+  view.following = true;
+  view.drawn = { rows: 0, cards: 0 };
+  view.scroll.revealed = [];
+  const rows = timeline(view.windowOf(view.chat), []);
+  view.reveal(rows, []);
+  assert.deepEqual(view.scroll.revealed, [rows.length], "the first draw scrolls to the end");
+});
+
+test("a scroll still settling after reveal() is not read as the person scrolling away", () => {
+  const { view } = panel();
+  view.chat = fold(empty(), page({ messages: many(WINDOW + 5), older: null }));
+  view.scroll = ScrollHandle.new();
+  const spot = { y: 3000, view: 500, content: 5000 };
+  view.scroll.offset = () => ({ x: 0, y: spot.y });
+  view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
+  view.scroll.content_size = () => ({ width: 300, height: spot.content });
+  view.pinned = null;
+  view.hold = null;
+  view.following = true;
+  view.drawn = { rows: 0, cards: 0 };
+  view.reveal(timeline(view.windowOf(view.chat), []), []);
+  // A new reply arrives while following: reveal scrolls to it and the scroll takes time to settle.
+  view.chat = fold(view.chat, page({ messages: many(1, 900) }));
+  view.reveal(timeline(view.windowOf(view.chat), []), []);
+  assert.ok(view.settleUntil > Date.now(), "reveal started a settle window");
+  view.watchScroll();
+  assert.equal(view.following, true, "mid-scroll reading during settle is ignored");
+  view.settleUntil = 0;
+  view.watchScroll();
+  assert.equal(view.following, false, "after settling, a not-at-bottom view is the person leaving");
+});
