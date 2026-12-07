@@ -235,6 +235,21 @@ function withReadmits(card: Card, state: SnapshotDto | null): Card {
   return { ...card, buttons };
 }
 
+/**
+ * A passed task's review already wrote its verdict, and the service refuses Retry review
+ * then ("the reviewer already wrote its findings"): such a card does not offer it.
+ */
+function withoutSpentRetry(card: Card, state: SnapshotDto | null): Card {
+  if (!card.task) {
+    return card;
+  }
+  const task = (state?.tasks ?? []).find((t) => t.id === card.task);
+  if (task?.status !== "passed") {
+    return card;
+  }
+  return { ...card, buttons: card.buttons.filter((button) => button.id !== "retry_review") };
+}
+
 /** One card out of two that share a key: their buttons are the union, their words each once. */
 function merge(first: Card, next: Card): Card {
   const buttons = [...first.buttons];
@@ -270,7 +285,7 @@ export function cards(state: SnapshotDto | null, asks: AskListDto | null): Card[
   const needs = (state?.needs ?? [])
     .filter((need) => need.for_you !== false)
     .filter((need) => !quoted(need.body).some((part) => ids.has(part)))
-    .map((need) => withReadmits(fromNeed(need), state));
+    .map((need) => withoutSpentRetry(withReadmits(fromNeed(need), state), state));
   const out: Card[] = [];
   for (const card of [...open, ...needs]) {
     const at = out.findIndex((have) => have.key === card.key);

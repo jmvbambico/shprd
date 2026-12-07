@@ -67,6 +67,7 @@ impl Fixture {
             &bin.join("cargo"),
             &format!(
                 "#!/bin/sh\necho \"${{RUSTUP_TOOLCHAIN-unset}}\" >> {root}/cargo.env\n\
+                 echo \"$SHPRD_VERSION\" >> {root}/cargo.version\n\
                  mkdir -p \"$CARGO_TARGET_DIR/release\"\n\
                  printf '#!/bin/sh\\nexit 0\\n' > \"$CARGO_TARGET_DIR/release/shprd\"\n\
                  chmod 755 \"$CARGO_TARGET_DIR/release/shprd\"\n",
@@ -155,4 +156,42 @@ fn a_lock_folder_held_by_a_live_process_still_blocks() {
     assert!(!out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("giving up"), "{}", text(&out));
     assert!(!f.root.join("cargo.env").exists(), "no build ran");
+}
+
+fn built_version(f: &Fixture) -> String {
+    let out = f.run(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    fs::read_to_string(f.root.join("cargo.version"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn a_build_ahead_of_a_tag_reports_build_metadata_not_a_prerelease() {
+    let f = Fixture::new();
+    let repo = f.root.join("repo");
+    git(&repo, &["tag", "v0.1.2"]);
+    fs::write(repo.join("more.txt"), "x").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "ahead"]);
+    let short = git(&repo, &["rev-parse", "--short", "HEAD"]);
+    let out = f.run(&[("SHPRD_LANDED_COMMIT", &git(&repo, &["rev-parse", "HEAD"]))]);
+    assert!(out.status.success(), "{}", text(&out));
+    let v = fs::read_to_string(f.root.join("cargo.version")).unwrap();
+    assert_eq!(v.trim(), format!("0.1.2+1.g{short}"));
+}
+
+#[test]
+fn a_build_on_an_exact_tag_reports_the_plain_version() {
+    let f = Fixture::new();
+    git(&f.root.join("repo"), &["tag", "v0.1.2"]);
+    assert_eq!(built_version(&f), "0.1.2");
+}
+
+#[test]
+fn a_build_with_no_tag_falls_back_to_a_zero_version_with_the_commit() {
+    let f = Fixture::new();
+    let short = git(&f.root.join("repo"), &["rev-parse", "--short", "HEAD"]);
+    assert_eq!(built_version(&f), format!("0.0.0+g{short}"));
 }

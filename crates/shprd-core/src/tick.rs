@@ -1283,7 +1283,7 @@ fn already_told_moved(state: &RunState, task: &Task) -> bool {
 /// was reviewed and its worker has exited, so the land is held.
 pub fn needs_you_body_moved(task: &str) -> String {
     format!(
-        "{task} has new commits after its review and will not land by itself: send it back to its worker or drop it in the Tasks pane"
+        "{task} has new commits after its review and will not land by itself: press Reopen (or Drop) on the task in the Tasks pane"
     )
 }
 
@@ -1308,7 +1308,7 @@ fn review_unpinned(task: &Task) -> bool {
 /// commit, so the land is held: no commit was written after the review.
 pub fn needs_you_body_unpinned(task: &str) -> String {
     format!(
-        "{task}'s review cannot be pinned to a commit, so it will not land by itself: send it back to its worker for a fresh review or drop it in the Tasks pane"
+        "{task}'s review cannot be pinned to a commit, so it will not land by itself: press Reopen (or Drop) on the task in the Tasks pane"
     )
 }
 

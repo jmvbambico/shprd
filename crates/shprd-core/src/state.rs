@@ -213,6 +213,8 @@ pub struct AskRecord {
 pub const CLOSED_LANDED: &str = "task landed";
 /// The reason recorded when a drop closes a task's open cards.
 pub const CLOSED_DROPPED: &str = "task dropped";
+/// The reason recorded when a reopen closes the task's cards.
+pub const CLOSED_REOPENED: &str = "task reopened";
 /// The reason recorded when an override answers a spent review's card.
 pub const CLOSED_OVERRIDDEN: &str = "overridden";
 /// The reason recorded when a new attempt answers a spent review's card.
@@ -261,6 +263,25 @@ impl RunState {
         }
         for escalation in self.escalations.iter() {
             if escalation.task.as_deref() == Some(task)
+                && !self.dismissed_needs.contains(&escalation.seq)
+            {
+                self.dismissed_needs.insert(escalation.seq);
+                self.closed_needs.insert(escalation.seq, reason.to_string());
+            }
+        }
+    }
+
+    /// Closes the escalations that say a passed task's land is held because its
+    /// branch moved, its review cannot be pinned, or its tip cannot be read.
+    fn close_held_land_cards(&mut self, task: &str, reason: &str) {
+        let bodies = [
+            crate::tick::needs_you_body_moved(task),
+            crate::tick::needs_you_body_unpinned(task),
+            crate::tick::needs_you_body_unreadable(task),
+        ];
+        for escalation in self.escalations.iter() {
+            if escalation.task.as_deref() == Some(task)
+                && bodies.contains(&escalation.body)
                 && !self.dismissed_needs.contains(&escalation.seq)
             {
                 self.dismissed_needs.insert(escalation.seq);
@@ -1140,6 +1161,9 @@ impl RunState {
                         current.reviews.clear();
                     }
                 }
+                // Its "branch moved" / "cannot be pinned" / "cannot be read"
+                // cards described the handed-in work, which is open again.
+                self.close_held_land_cards(task, CLOSED_REOPENED);
             }
             EventKind::TaskDropped { task, reason } => {
                 // Terminal, and the reason is kept with it: a view that draws
@@ -2351,6 +2375,76 @@ mod tests {
         assert_eq!(
             state.closed_needs.get(&5).map(String::as_str),
             Some("task landed")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_reopen_closes_the_held_land_cards_of_its_task_only() {
+        let held = |seq, body: String| {
+            ev(
+                seq,
+                EventKind::Escalated {
+                    task: Some("a".to_string()),
+                    body,
+                    default_action: String::new(),
+                },
+            )
+        };
+        let state = fold_extra(vec![
+            spawned(3, 1),
+            ev(
+                4,
+                EventKind::Reported {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    status: ReportStatus::Completed,
+                    summary: "done".to_string(),
+                    tests: Vec::new(),
+                    checks: vec![CheckReport {
+                        gate: "tests".to_string(),
+                        command: "cargo test".to_string(),
+                        exit_code: Some(0),
+                        output_tail: String::new(),
+                        pre_existing: None,
+                    }],
+                    changed_paths: Vec::new(),
+                    commit: None,
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+            ev(
+                5,
+                EventKind::ReviewSkipped {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    settings: String::new(),
+                },
+            ),
+            held(6, crate::tick::needs_you_body_moved("a")),
+            held(7, crate::tick::needs_you_body_unpinned("a")),
+            held(8, crate::tick::needs_you_body_unreadable("a")),
+            escalate(9),
+            ev(
+                10,
+                EventKind::TaskReopened {
+                    task: "a".to_string(),
+                    attempt: 1,
+                },
+            ),
+        ])
+        .expect("folds");
+        for seq in [6, 7, 8] {
+            assert_eq!(
+                state.closed_needs.get(&seq).map(String::as_str),
+                Some(CLOSED_REOPENED),
+                "seq {seq}"
+            );
+        }
+        assert!(
+            !state.closed_needs.contains_key(&9),
+            "an unrelated card stays"
         );
     }
 

@@ -750,7 +750,10 @@ function cardActions(task, state) {
   const asked = (state?.asks ?? []).some((ask) => ask?.task === task.id && (ask?.options ?? []).length > 0);
   if (asked) return [{ id: "answer", label: "Answer", action: null }, drop];
   const card = newestDecision(state, task.id);
-  const primary = CARD_ACTS[(card?.actions ?? [])[0]];
+  // Retry review is refused once a task's review wrote its verdict (a passed task), so a
+  // card (an older service's) that still offers it there gives its next act instead.
+  const offered = (card?.actions ?? []).filter((id) => !(id === "retry_review" && task.status === "passed"));
+  const primary = CARD_ACTS[offered[0]];
   if (!primary) return null;
   // The card's Review, on a task waiting on the person, is the Accept button.
   if (primary.id === "review") return [{ ...primary, label: "Accept" }, drop];

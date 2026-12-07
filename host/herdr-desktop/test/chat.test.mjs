@@ -45,6 +45,15 @@ import {
   agentLabel,
   typed,
   KEEP,
+  NEAR_BOTTOM,
+  WINDOW,
+  WINDOW_STEP,
+  anchorWindow,
+  atBottom,
+  growWindow,
+  settle,
+  shrinkWindow,
+  windowed,
   bubble,
   empty,
   fold,
@@ -1369,4 +1378,132 @@ test("an echo no line matches is dropped after its grace once a line of its turn
 test("a message of only files is a row of its own", () => {
   const rows = timeline({ messages: [normalize({ role: "user", text: "", attachments: [SHOT], at_ms: 5 })] });
   assert.equal(rows.filter((r) => r.kind === "message").length, 1);
+});
+
+const many = (n, from = 0) => Array.from({ length: n }, (_, i) => ({ role: "user", text: `w${from + i}`, at_ms: from + i }));
+
+test("the window grows on top by a step, never beyond what is held, and shrinks to the newest rows", () => {
+  assert.equal(growWindow(WINDOW, 500), WINDOW + WINDOW_STEP);
+  assert.equal(growWindow(WINDOW, WINDOW + 5), WINDOW + 5);
+  assert.equal(growWindow(0, 0), 0);
+  assert.equal(shrinkWindow(500), WINDOW);
+  assert.equal(shrinkWindow(7), 7);
+  assert.equal(shrinkWindow(500, 10), 10);
+});
+
+test("a window keeps its top message when messages come in at the end or in front", () => {
+  const chat = fold(empty(), page({ messages: many(200), older: "s1@0" }));
+  const top = chat.messages[200 - 80];
+  assert.equal(anchorWindow(chat.messages, top), 80);
+  const more = fold(chat, page({ messages: many(5, 200) }));
+  assert.equal(anchorWindow(more.messages, top), 85, "new messages at the end are not a reason to move the top");
+  const older = foldOlder(chat, page({ messages: many(30, -30), older: null }));
+  assert.equal(anchorWindow(older.messages, top), 80, "an older page in front does not draw more than was drawn");
+  assert.equal(anchorWindow(chat.messages, null), WINDOW);
+  assert.equal(anchorWindow(chat.messages, { text: "gone" }), WINDOW, "a replaced top starts the window over");
+});
+
+test("a window that does not reach the oldest message has no older or start row", () => {
+  const chat = fold(empty(), page({ messages: many(200), older: "s1@0" }));
+  const kinds = (c) => timeline(c, []).map((r) => r.kind);
+  assert.equal(windowed(chat, 60).messages.length, 60);
+  assert.equal(windowed(chat, 60).messages.at(-1).text, "w199");
+  assert.ok(!kinds(windowed(chat, 60)).includes("older"));
+  assert.ok(!kinds(windowed(chat, 60)).includes("top"));
+  assert.equal(kinds(windowed(chat, 200))[0], "older", "the whole of what is held reaches the older cursor");
+  assert.equal(windowed(chat, 500), chat);
+  assert.equal(kinds(windowed({ ...chat, older: null }, 200))[0], "top", "the real start");
+});
+
+test("held messages stay within KEEP while reading back, and back at the bottom the newest page returns", () => {
+  let chat = fold(empty(), page({ cursor: "s1@4000", messages: many(KEEP - 10, 4000), older: "s1@3000" }));
+  chat = foldOlder(chat, page({ messages: many(50, 3950), older: "s1@2900" }));
+  assert.equal(chat.messages.length, KEEP);
+  assert.equal(chat.messages[0].text, "w3950");
+  assert.equal(chat.detached, true);
+  assert.equal(chat.cursor, "", "the dropped newest end is read again later");
+  assert.equal(chat.older, "s1@2900");
+  // A forward page while detached does not move what is shown.
+  const quiet = fold(chat, page({ cursor: "s1@4100", messages: many(3, 9000), older: "s1@1" }));
+  assert.equal(quiet.messages, chat.messages);
+  assert.equal(quiet.older, "s1@2900");
+  const back = settle(chat);
+  assert.equal(back.detached, false);
+  assert.equal(back.cursor, "");
+  assert.equal(back.expanded, false);
+  // The next read is the newest page again and replaces what was held.
+  const fresh = fold(back, page({ cursor: "s1@4100", messages: many(40, 4060), older: "s1@4059" }));
+  assert.equal(fresh.messages.length, 40);
+  assert.equal(fresh.messages[0].text, "w4060");
+  assert.equal(fresh.older, "s1@4059");
+  const small = fold(empty(), page({ messages: many(10) }));
+  assert.equal(settle(small), small, "a chat within KEEP is unchanged");
+});
+
+test("at the bottom means the end of the content is in view", () => {
+  assert.ok(atBottom({ y: 0, view: 500, content: 300 }), "nothing to scroll");
+  assert.ok(atBottom({ y: 4500, view: 500, content: 5000 }));
+  assert.ok(!atBottom({ y: 4500 - NEAR_BOTTOM - 1, view: 500, content: 5000 }));
+  assert.ok(!atBottom({ y: 100, view: 500, content: 5000 }));
+});
+
+test("the view draws the newest window, grows it near the top keeping the first row, and shrinks back at the bottom", () => {
+  const { view } = panel();
+  view.chat = fold(empty(), page({ messages: many(200), older: null }));
+  let spot = { y: 0, view: 500, content: 5000 };
+  view.scroll = ScrollHandle.new();
+  view.scroll.offset = () => ({ x: 0, y: spot.y });
+  view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
+  view.scroll.content_size = () => ({ width: 300, height: spot.content });
+  view.pinned = null;
+  const drawn = () => timeline(view.windowOf(view.chat), []).filter((r) => r.kind === "message");
+  assert.equal(drawn().length, WINDOW, "opens on the newest window");
+  view.reveal(timeline(view.windowOf(view.chat), []), []);
+  // Scrolled up, near the top: the next window is drawn, the old first row held.
+  spot = { y: 50, view: 500, content: 5000 };
+  const first = view.firstKey;
+  view.watchScroll();
+  assert.equal(view.following, false);
+  assert.equal(view.hold, first);
+  assert.equal(drawn().length, WINDOW + WINDOW_STEP);
+  // A message arriving while scrolled up does not move the window's top.
+  const top = view.topMsg;
+  view.chat = fold(view.chat, page({ messages: many(2, 300) }));
+  assert.equal(drawn().length, WINDOW + WINDOW_STEP + 2);
+  assert.equal(view.topMsg, top);
+  // Back at the bottom: the newest rows again.
+  spot = { y: 4500, view: 500, content: 5000 };
+  view.watchScroll();
+  assert.equal(view.following, true);
+  assert.equal(drawn().length, WINDOW);
+});
+
+test("at the top of a window that holds every message, the older page is read by itself, one at a time, with a quiet line meanwhile", async () => {
+  const older = page({ messages: many(30, -30), older: null });
+  const { view } = panel([page({ messages: many(70), older: "s1@0" }), older]);
+  await view.refresh();
+  view.scroll = ScrollHandle.new();
+  view.scroll.offset = () => ({ x: 0, y: 0 });
+  view.scroll.viewport_size = () => ({ width: 300, height: 500 });
+  view.scroll.content_size = () => ({ width: 300, height: 5000 });
+  view.pinned = null;
+  view.following = false;
+  view.win = 70;
+  const rowKinds = () => timeline(view.windowOf(view.chat), []).map((r) => r.kind);
+  assert.equal(rowKinds()[0], "older");
+  const real = view.client.call.bind(view.client);
+  let asked = 0;
+  view.client.call = (...args) => {
+    asked += 1;
+    return real(...args);
+  };
+  view.watchScroll();
+  assert.equal(view.loadingOlder, true, "the read started");
+  view.watchScroll();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(view.chat.messages.length, 100, "the page went in front");
+  assert.equal(view.chat.older, null);
+  assert.equal(view.loadingOlder, false);
+  assert.equal(view.windowOf(view.chat).messages.length, 70, "the drawn window did not jump to the whole page");
+  assert.equal(asked, 1, "one read for the older page, not one per tick");
 });
