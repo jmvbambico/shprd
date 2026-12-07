@@ -49,6 +49,22 @@ function program(id: string, extra: Partial<ProgramDto>): ProgramDto {
 
 const ROSTER: RosterDto = {
   programs: [
+    program("antigravity", {
+      vendor: "google",
+      models: [
+        { id: "gemini-4-hydrogen-high", name: "gemini-4-hydrogen-high", efforts: [], fast: false, vendor: "google" },
+        { id: "gemini-4-hydrogen-low", name: "gemini-4-hydrogen-low", efforts: [], fast: false, vendor: "google" },
+      ],
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      permissions: [
+        { id: "plan", label: "Plan" },
+        { id: "accept-edits", label: "Accept edits" },
+        { id: "auto", label: "Auto" },
+        { id: "sandbox", label: "Sandbox" },
+        { id: "full", label: "Full access" },
+      ],
+      default_permission: "plan",
+    }),
     program("claude", {
       vendor: "anthropic",
       models: [
@@ -104,7 +120,7 @@ const ROSTER: RosterDto = {
   ],
 };
 
-const FULL: Record<string, string> = { claude: "bypass", codex: "full", pi: "default" };
+const FULL: Record<string, string> = { antigravity: "full", claude: "bypass", codex: "full", pi: "default" };
 
 /** The service's checks on one line, or the sentence it refuses with. */
 function refusalOf(role: string, line: Selection): string | null {

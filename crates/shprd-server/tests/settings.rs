@@ -699,7 +699,10 @@ async fn every_harness_is_accepted_in_every_slot() {
         .iter()
         .map(|entry| entry["id"].as_str().expect("id").to_owned())
         .collect();
-    assert_eq!(programs, ["claude", "codex", "kilo", "opencode", "pi"]);
+    assert_eq!(
+        programs,
+        ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+    );
     for role in ["worker", "reviewer"] {
         for position in [0usize, 1] {
             for program in &programs {

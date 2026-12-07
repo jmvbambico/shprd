@@ -105,7 +105,7 @@ fn reports_a_fake_cli_and_the_ones_that_are_missing() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 5, "one line per CLI: {stdout}");
+    assert_eq!(lines.len(), 6, "one line per CLI: {stdout}");
     let claude = lines
         .iter()
         .find(|line| line.starts_with("claude  "))
@@ -154,7 +154,7 @@ fn prints_a_json_array_when_asked() {
         Some(rows) => rows,
         None => panic!("expected an array, got {parsed}"),
     };
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     let claude = match rows.iter().find(|row| row["id"] == "claude") {
         Some(row) => row,
         None => panic!("no claude row in {parsed}"),
@@ -207,7 +207,7 @@ fn an_installed_binary_lists_the_programs_it_ships() {
         Err(error) => panic!("output is not JSON ({error}): {stdout}"),
     };
     let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
-    for id in ["claude", "codex", "kilo", "opencode", "pi"] {
+    for id in ["antigravity", "claude", "codex", "kilo", "opencode", "pi"] {
         assert!(
             ids.contains(&id),
             "{id} is missing from the roster: {ids:?}"

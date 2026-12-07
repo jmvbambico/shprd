@@ -1075,8 +1075,8 @@ mod tests {
     #[test]
     fn the_table_loads_from_a_data_directory() {
         let table = table();
-        assert_eq!(table.specs.len(), 5, "the five shipped harnesses");
-        assert_eq!(table.specs[0].id, "claude", "in id order");
+        assert_eq!(table.specs.len(), 6, "the six shipped harnesses");
+        assert_eq!(table.specs[0].id, "antigravity", "in id order");
         assert!(table.families.family_of("claude-opus-5-5").is_some());
     }
 }

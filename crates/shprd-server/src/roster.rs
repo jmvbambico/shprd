@@ -314,6 +314,40 @@ mod tests {
         assert!(program_of(&first, "opencode").installed);
     }
 
+    /// A stand-in `agy` that answers like 1.5.25 (`models` prints one
+    /// `<id><TAB><name>` a line): the roster lists its models, its levels and its
+    /// modes, and says it is Google's.
+    #[cfg(unix)]
+    #[test]
+    fn a_stand_in_agy_is_listed_with_its_models_levels_and_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let script = bin.path().join("agy");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo 1.5.25 ;;\n  models) echo 'Fetching available models...' >&2; printf 'gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\ngemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)\\n' ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = bin.path().display().to_string();
+        let roster = cached(Some(&shipped()), Some(&env));
+        let agy = program_of(&roster, "antigravity");
+        assert!(agy.installed);
+        assert_eq!(agy.name, "Antigravity");
+        assert_eq!(agy.vendor, "google");
+        assert!(!agy.multi_model);
+        let models: Vec<&str> = agy.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(models, ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]);
+        assert_eq!(agy.efforts, ["low", "medium", "high", "xhigh", "max"]);
+        let modes: Vec<&str> = agy
+            .permissions
+            .iter()
+            .map(|mode| mode.id.as_str())
+            .collect();
+        assert_eq!(modes, ["plan", "accept-edits", "auto", "sandbox", "full"]);
+        assert_eq!(agy.default_permission.as_deref(), Some("plan"));
+    }
+
     /// The entry called `id`.
     fn program_of(roster: &RosterDto, id: &str) -> ProgramDto {
         roster
@@ -332,7 +366,10 @@ mod tests {
             .iter()
             .map(|program| program.id.as_str())
             .collect();
-        assert_eq!(ids, ["claude", "codex", "kilo", "opencode", "pi"]);
+        assert_eq!(
+            ids,
+            ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+        );
         assert_eq!(roster.note, None);
     }
 

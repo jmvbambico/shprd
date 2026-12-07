@@ -1,0 +1,158 @@
+# Verified against Antigravity CLI 1.5.25 (`agy`, brew cask antigravity-cli) on this
+# machine, 2026-12-07: `agy --version`, `agy --help`, `agy models`, `agy usage`
+# and a private-HOME launch (signed out) for the sign-in behaviour. Every fact
+# below says which of those it comes from; what none of them could show is marked
+# `unverified`.
+
+id = "antigravity"
+name = "Antigravity"
+# Google's CLI, and its models are Google's (`gemini-4-hydrogen-*`), so its vendor
+# is google: a different vendor from anthropic, openai and the multi-model CLIs.
+vendor = "google"
+# `agy --version` prints `1.5.25`.
+verified_version = "1.5.25"
+# Whole phrases only, and always a fallback: the screen is read when the record
+# and the retry signal say nothing, and only from the bottom lines of a stopped
+# agent's pane. Bare "quota", "429" and "rate limit" are not patterns, because a
+# file, a diff or a tool output the agent is reading must never dry its program.
+# "Quota exhausted" is the CLI's own status wording (a string in the 1.5.25 binary,
+# next to "Quota available"); the rest are HTTP status text and API error types.
+dry_patterns = [
+  "Quota exhausted",
+  "429 Too Many Requests",
+  "RESOURCE_EXHAUSTED",
+  "rate_limit_exceeded",
+]
+
+[detect]
+# `agy` is the binary the cask installs (/opt/homebrew/bin/agy); `agy --help`
+# names the program "antigravity" in its usage line.
+binary = "agy"
+# `agy --version` prints just the version.
+version_args = ["--version"]
+# Launching `agy` signed out says "Welcome to the Antigravity CLI. You are
+# currently not signed in. Select login method", so that launch is the sign-in.
+signin_hint = "agy"
+# `agy models` needs the account: signed in it lists the models and exits 0;
+# with a private HOME (no sign-in) it prints "Error: Please sign in to view
+# available models." and exits 1. It prints no credential. (`agy usage` also
+# refuses when signed out but exits 0, so it is not the probe.)
+signin_args = ["models"]
+
+[launch]
+# `agy` with no subcommand opens the interactive session.
+interactive = ["agy"]
+# `--model`: "Model for the current CLI session" (`agy --help`); the ids are the
+# first column of `agy models`.
+model_args = ["--model", "{model}"]
+# `--effort`: "Reasoning effort for the current CLI session
+# (low|medium|high|xhigh|max)".
+effort_args = ["--effort", "{effort}"]
+# `--dangerously-skip-permissions`: "Auto-approve all tool permission requests
+# without prompting".
+auto_approve = ["--dangerously-skip-permissions"]
+# A reviewer gets no auto-approval; it gets `--sandbox` ("Run in a sandbox with
+# terminal restrictions enabled"), as Codex's reviewer gets its sandbox.
+reviewer_args = ["--sandbox"]
+# No system-prompt flag in `agy --help` (1.5.25): `--agent` selects an agent and
+# `--settings` takes settings.json keys, neither is a brief file, so the brief is
+# typed in as the first turn. `--prompt-interactive` would take it on argv, but a
+# brief is multi-line and herdr refuses an argument holding a newline.
+# `--conversation` (alias `-r`, `--resume`): "Resume a previous conversation by ID".
+resume_args = ["--conversation", "{session}"]
+verified = false
+
+[permissions]
+# `agy --help` (1.5.25): `--mode` "Set the agent execution mode for this session
+# (accept-edits, auto, plan)", `--sandbox` as above, and
+# `--dangerously-skip-permissions` as above. The strings in the binary describe
+# the modes: "Plan mode: research & plan only", "Accept-edits mode: file edits
+# auto-approved", and Auto "approves file edits and safe commands without asking
+# and still prompts before irreversible actions" (the 1.5.x changelog).
+#
+# The default is the conservative one, as for the other specs: a role that names
+# no mode starts in plan mode, so it cannot change anything until a role says so.
+default = "plan"
+full = "full"
+readonly = "plan"
+modes = [
+  { id = "plan", label = "Plan", args = ["--mode", "plan"] },
+  { id = "accept-edits", label = "Accept edits", args = ["--mode", "accept-edits"] },
+  { id = "auto", label = "Auto", args = ["--mode", "auto"] },
+  { id = "sandbox", label = "Sandbox", args = ["--sandbox"] },
+  { id = "full", label = "Full access", args = ["--dangerously-skip-permissions"] },
+]
+
+[permissions.across]
+# This program's nearest mode to Claude's, by the descriptions above. A mode it
+# does not name (Claude's `manual`) falls back to [permissions].default.
+"claude:plan" = "plan"
+"claude:acceptEdits" = "accept-edits"
+"claude:auto" = "auto"
+"claude:bypassPermissions" = "full"
+"codex:read-only" = "plan"
+"codex:auto" = "auto"
+"codex:full" = "full"
+
+[models]
+# `agy models` prints "Fetching available models..." on stderr and, on stdout,
+# one `<id><TAB><display name>` per line (`gemini-4-hydrogen-high	Gemini 4
+# Hydrogen (High)`), which is the first-token listing the default parser reads.
+# Today: gemini-4-hydrogen-high, -xhigh, -medium and -low.
+list_command = ["agy", "models"]
+
+[models.efforts]
+# `agy --help` (1.5.25) `--effort`: low, medium, high, xhigh, max. The catalog
+# carries no per-model levels, so they are static.
+source = "static"
+levels = ["low", "medium", "high", "xhigh", "max"]
+
+[brief]
+# No system-prompt flag (see launch.resume_args): the brief is the first turn.
+delivery = "first-message"
+
+[status]
+# unverified: that agy 1.5.25 reports a status of its own. `agy --help` has no
+# hook flag and this pass found no OSC 7501 answer, so `osc7501` is not claimed:
+# the host's hook (if a core ever hears one) and then the bottom of its pane, as
+# for opencode and kilo. A program with this source list is waited for on its
+# [ready] line when the host cannot report it.
+sources = ["hook", "screen"]
+
+[ready]
+# unverified live: no signed-in interactive session was started (the task allows
+# a private HOME only, and a private HOME is signed out). The line is the
+# statusline hint `? for shortcuts` that 1.5.25's binary prints under the prompt
+# of a signed-in session (its changelog: "statusline shortcut hints (`? for
+# shortcuts`)"). The signed-out screen, "Welcome to the Antigravity CLI. You are
+# currently not signed in.", has no such hint, so a signed-out pane is not ready.
+# The #[ignore] live test in crates/shprd-agents/tests/live_launch.rs settles it.
+screen = ["? for shortcuts"]
+
+[asks]
+# `agy --help` has no hook flag and shprd has no installer for one, so no card is
+# claimed; the watchdog falls back to screen detection.
+# unverified: whether agy's `--settings` or a plugin can hold an approval.
+supported = false
+
+[records]
+# unverified: `~/.gemini/antigravity-cli/conversations/` was empty on this
+# machine (no session had run), so the conversation format is not known. The CLI
+# log is the one file every launch writes (`log/cli-<time>.log`); it names no
+# provider error this pass could see.
+kind = "jsonl"
+location = "~/.gemini/antigravity-cli/log/cli-*.log"
+errors = "unknown; the CLI log is the only record seen"
+verified = false
+
+[quota]
+# `agy usage` prints "Gemini Models<TAB>Weekly Limit Remaining<TAB>100%<TAB>
+# <reset time>" (also `--json`), but no quota reader for it exists yet, so the
+# program reports none up front.
+source = "none"
+
+[skills]
+# unverified: agy's skill folders were not checked; `agy --help` has
+# `--disable-slash-commands` ("slash command and skill expansion").
+home_dirs = ["~/.agents/skills"]
+project_dirs = []

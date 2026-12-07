@@ -45,7 +45,7 @@ pub fn isolate(command: &mut std::process::Command, anchor: &std::path::Path) {
 }
 
 /// The agent CLIs `run start` probes by name.
-const AGENT_CLIS: &[&str] = &["claude", "codex", "kilo", "opencode", "pi"];
+const AGENT_CLIS: &[&str] = &["agy", "claude", "codex", "kilo", "opencode", "pi"];
 
 /// A folder under the build's test scratch dir (never the fixture, which tests
 /// assert stays free of stray files) holding a stub for every agent CLI that prints a
