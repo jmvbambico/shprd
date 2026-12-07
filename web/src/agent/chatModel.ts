@@ -45,6 +45,8 @@ export interface Chat {
   older: string | null;
   /** Earlier pages were loaded by hand: the list is no longer trimmed from the front. */
   extended?: boolean;
+  /** Earlier pages loaded in front, newest-loaded last: their size and the cursor they were read with. */
+  pages?: { len: number; before: string }[];
   note: string | null;
   /** A message that failed delivery after it was accepted; kept until the next send. */
   delivery: string | null;
@@ -101,7 +103,93 @@ export function prepend(chat: Chat, answer: ChatDto): Chat {
     messages: answer.messages.map(normalize).concat(chat.messages),
     older: answer.older,
     extended: true,
+    pages: [...(chat.pages ?? []), { len: answer.messages.length, before: chat.older ?? "" }],
   };
+}
+
+/**
+ * Drops the earlier pages loaded in front, back to the newest messages, and
+ * points `older` at the page before them again: what is held is capped once the
+ * person is back at the bottom.
+ */
+export function settle(chat: Chat): Chat {
+  const pages = chat.pages ?? [];
+  if (pages.length === 0) {
+    return chat;
+  }
+  const dropped = pages.reduce((sum, page) => sum + page.len, 0);
+  const first = pages[0];
+  return { ...chat, messages: chat.messages.slice(dropped), older: first ? first.before : chat.older, extended: false, pages: [] };
+}
+
+/** How many rows the chat draws at first, and how many each step adds. */
+export const WINDOW = 60;
+/** How many rows a scroll step adds (the desktop window's step). */
+export const WINDOW_STEP = 40;
+/** The most rows drawn at once; growing further drops rows at the other end. */
+export const WINDOW_MAX = 180;
+
+/** The slice of the timeline drawn: `size` rows, with `below` newer rows left out under them. */
+export interface Win {
+  size: number;
+  below: number;
+}
+
+/** The window of a chat that was just opened: the newest rows. */
+export function newestWindow(): Win {
+  return { size: WINDOW, below: 0 };
+}
+
+/** Where `win` falls in `count` rows: the half-open range drawn. */
+export function windowRange(win: Win, count: number): { start: number; end: number } {
+  const end = Math.max(0, count - Math.min(win.below, Math.max(0, count - 1)));
+  return { start: Math.max(0, end - win.size), end };
+}
+
+/** Grows the window upward by a step; past [`WINDOW_MAX`] the newest rows drop off. */
+export function growUp(win: Win, count: number): Win {
+  const { start } = windowRange(win, count);
+  if (start <= 0) {
+    return win;
+  }
+  const size = win.size + WINDOW_STEP;
+  return size > WINDOW_MAX ? { size: WINDOW_MAX, below: win.below + (size - WINDOW_MAX) } : { size, below: win.below };
+}
+
+/**
+ * An earlier page of `added` rows landed above a window that began at the oldest
+ * row: take them into the window (past [`WINDOW_MAX`] the newest rows drop off),
+ * so they are drawn and the reader can go on up.
+ */
+export function afterPrepend(win: Win, added: number): Win {
+  if (added <= 0) {
+    return win;
+  }
+  const size = win.size + added;
+  return size > WINDOW_MAX ? { size: WINDOW_MAX, below: win.below + (size - WINDOW_MAX) } : { size, below: win.below };
+}
+
+/** `added` newer rows arrived while the reader is up in history: the drawn slice stays where it was. */
+export function afterAppend(win: Win, added: number): Win {
+  return win.below > 0 && added > 0 ? { size: win.size, below: win.below + added } : win;
+}
+
+/** Grows the window downward by a step; back at the newest rows it shrinks to [`WINDOW`]. */
+export function growDown(win: Win): Win {
+  if (win.below <= 0) {
+    return win.size > WINDOW ? newestWindow() : win;
+  }
+  const below = Math.max(0, win.below - WINDOW_STEP);
+  return below === 0 ? newestWindow() : { size: win.size, below };
+}
+
+/**
+ * The reader sits at the bottom of the drawn slice (`fromBottom` px from its
+ * end) with newer rows left out: no further scroll event will come, so go
+ * straight to the newest rows. Otherwise a step down, as [`growDown`].
+ */
+export function scrollDown(win: Win, fromBottom: number): Win {
+  return win.below > 0 && fromBottom < 48 ? newestWindow() : growDown(win);
 }
 
 /** One message with the fields a row draws always present. */
@@ -236,4 +324,20 @@ export function timeline(chat: Chat | null, cards: Card[] = []): Row[] {
     }
   }
   return rows;
+}
+
+/**
+ * What a drawn window that does not fill its scroller needs: with no overflow
+ * there is nothing to scroll, so no scroll event will ever ask for more. Grow
+ * the window while rows are held above it, then fetch the page before the
+ * oldest held message, until the content overflows or the start is reached.
+ */
+export function fillStep(win: Win, count: number, older: string | null, view: { scrollHeight: number; clientHeight: number }): "grow" | "fetch" | null {
+  if (view.clientHeight <= 0 || view.scrollHeight > view.clientHeight) {
+    return null;
+  }
+  if (windowRange(win, count).start > 0) {
+    return "grow";
+  }
+  return older !== null && older !== "" ? "fetch" : null;
 }

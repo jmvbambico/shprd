@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatDto } from "../gen";
 import { ask, snapshot } from "../tasks/fixtures";
 import { cards } from "../tasks/asks";
+import { scrollDown } from "./chatModel";
 import { COORDINATOR, FOLD, KEEP, attachmentName, empty, fold, folding, normalize, outgoing, timeline, toolLine, when } from "./chatModel";
 
 function page(over: Partial<ChatDto> = {}): ChatDto {
@@ -152,5 +153,96 @@ describe("attached files", () => {
   it("makes a files-only message a row of its own", () => {
     const rows = timeline({ ...empty("coordinator"), messages: [normalize({ role: "user", text: "", tools: [], at_ms: null, attachments: ["/a/1-b.png"] })] }, []);
     expect(rows.filter((row) => row.kind === "message")).toHaveLength(1);
+  });
+});
+
+import { WINDOW, WINDOW_MAX, WINDOW_STEP, afterAppend, afterPrepend, growDown, growUp, newestWindow, settle, windowRange } from "./chatModel";
+describe("the drawn window", () => {
+  it("starts on the newest rows", () => {
+    expect(windowRange(newestWindow(), 5000)).toEqual({ start: 4940, end: 5000 });
+    expect(windowRange(newestWindow(), 10)).toEqual({ start: 0, end: 10 });
+  });
+
+  it("grows upward by a step and keeps the bottom until the cap", () => {
+    let win = newestWindow();
+    win = growUp(win, 5000);
+    expect(windowRange(win, 5000)).toEqual({ start: 4900, end: 5000 });
+    win = growUp(growUp(growUp(win, 5000), 5000), 5000);
+    expect(win.size).toBe(WINDOW_MAX);
+    expect(windowRange(win, 5000)).toEqual({ start: 4780, end: 4960 });
+  });
+
+  it("stops growing at the first row", () => {
+    const win = growUp({ size: 60, below: 0 }, 40);
+    expect(win).toEqual({ size: 60, below: 0 });
+  });
+
+  it("shrinks back to the newest rows when scrolled down", () => {
+    let win = { size: WINDOW_MAX, below: 80 };
+    win = growDown(win);
+    expect(win).toEqual({ size: WINDOW_MAX, below: 40 });
+    win = growDown(win);
+    expect(win).toEqual(newestWindow());
+    expect(growDown({ size: 120, below: 0 })).toEqual(newestWindow());
+    expect(WINDOW).toBe(60);
+    expect(WINDOW_STEP).toBe(40);
+  });
+
+  it("goes straight to the newest rows when the reader is at the foot of a slice with newer rows left out", () => {
+    expect(scrollDown({ size: WINDOW_MAX, below: 100 }, 10)).toEqual(newestWindow());
+    expect(scrollDown({ size: WINDOW_MAX, below: 100 }, 200)).toEqual({ size: WINDOW_MAX, below: 60 });
+    expect(scrollDown({ size: WINDOW, below: 0 }, 0)).toEqual({ size: WINDOW, below: 0 });
+  });
+
+  it("takes a page fetched above the window into it, so it is drawn", () => {
+    // At the start of 200 held rows; a page of 50 lands in front: 250 rows, the window still begins at 0.
+    let win = { size: 60, below: 0 };
+    win = afterPrepend(win, 50);
+    expect(windowRange(win, 250)).toEqual({ start: 140, end: 250 });
+    expect(win.size).toBe(110);
+    // Two pages in a row from the top: the second is taken too, capped at WINDOW_MAX.
+    win = afterPrepend(win, 50);
+    expect(win.size).toBe(WINDOW_MAX - 20);
+    win = afterPrepend(win, 50);
+    expect(win).toEqual({ size: WINDOW_MAX, below: 30 });
+  });
+
+  it("keeps the drawn slice still when rows arrive while reading history", () => {
+    const win = { size: 60, below: 100 };
+    const before = windowRange(win, 500);
+    const next = afterAppend(win, 2);
+    expect(windowRange(next, 502)).toEqual(before);
+    expect(afterAppend(newestWindow(), 2)).toEqual(newestWindow());
+  });
+
+  it("drops earlier pages held in front and points older back at them", () => {
+    const base = { ...empty("coordinator"), session: "s", cursor: "c9", older: "o1", messages: [normalize(say("now") as never)] };
+    const answer = (text: string, older: string | null) => ({ space: "coordinator", session: "s", messages: [say(text)], cursor: "c9", more: false, older, note: null, question: null, program: null }) as never;
+    const loaded = prependEarlier(prependEarlier(base, answer("p1", "o2")), answer("p2", null));
+    expect(loaded.messages.map((m) => m.text)).toEqual(["p2", "p1", "now"]);
+    const trimmed = settle(loaded);
+    expect(trimmed.messages.map((m) => m.text)).toEqual(["now"]);
+    expect(trimmed.older).toBe("o1");
+    expect(trimmed.extended).toBe(false);
+    expect(settle(trimmed)).toBe(trimmed);
+  });
+});
+
+import { fillStep } from "./chatModel";
+describe("a window that does not fill the scroller", () => {
+  const short = { scrollHeight: 300, clientHeight: 800 };
+  it("does nothing once the content overflows or the view has no size", () => {
+    expect(fillStep(newestWindow(), 5000, "o1", { scrollHeight: 900, clientHeight: 800 })).toBeNull();
+    expect(fillStep(newestWindow(), 5000, "o1", { scrollHeight: 0, clientHeight: 0 })).toBeNull();
+  });
+  it("grows the window while rows are held above it", () => {
+    expect(fillStep(newestWindow(), 5000, "o1", short)).toBe("grow");
+  });
+  it("fetches the older page when the window already starts at the oldest held row", () => {
+    expect(fillStep(newestWindow(), 30, "o1", short)).toBe("fetch");
+  });
+  it("stops at the start of the record", () => {
+    expect(fillStep(newestWindow(), 30, null, short)).toBeNull();
+    expect(fillStep(newestWindow(), 30, "", short)).toBeNull();
   });
 });

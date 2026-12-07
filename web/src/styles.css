@@ -3974,19 +3974,12 @@ textarea.input {
 .chat-older {
   align-self: center;
   margin: 4px 0;
-  padding: 4px 10px;
-  border: 1px solid currentColor;
-  border-radius: 6px;
-  background: transparent;
   color: var(--h-dim);
-  font: inherit;
   font-size: var(--text-id);
-  cursor: pointer;
 }
 
-.chat-older:disabled {
-  opacity: 0.6;
-  cursor: default;
+.chat-card {
+  min-width: 0;
 }
 
 .inline-password {

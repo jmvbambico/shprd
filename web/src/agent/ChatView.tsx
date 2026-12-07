@@ -6,20 +6,29 @@
 // calls folded under the reply, "Show more" under a long reply, and a composer
 // with a round send. Markdown is drawn through DOMPurify, never as raw HTML.
 
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
 import type { ChatMessageDto } from "../gen";
 import {
   COORDINATOR,
   WORDS,
+  afterAppend,
+  afterPrepend,
   attachmentName,
   emptyWords,
+  fillStep,
   folding,
+  growUp,
   mine,
+  newestWindow,
+  scrollDown,
   timeline,
   toolLine,
   when,
+  WINDOW,
+  WINDOW_STEP,
+  windowRange,
 } from "./chatModel";
 import { AskCard } from "../tasks/AskCard";
 import type { Card } from "../tasks/asks";
@@ -52,7 +61,7 @@ export function placeholderFor(space: string, coordinatorName: string = "the coo
 
 /** One space's chat. */
 export function ChatView({ client, space, cards = [], onAnswered, coordinatorName = "the coordinator", onReview }: ChatViewProps) {
-  const { loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry, loadOlder, loadingOlder } =
+  const { loading, chat, failure, refusal, sending, lastSent, send, needsPassword, sendHeld, dropHeld, retry, loadOlder, loadingOlder, olderFailed, trimOlder } =
     useChat(client, space);
   // The words a held line was made from, so the composer empties only if they were not edited since.
   const heldDraft = useRef("");
@@ -111,17 +120,113 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       clearTimeout(graceTimer.current);
     }
     pinned.current = true;
+    setWin(newestWindow());
+    setNearTop(false);
   }, [space]);
 
-  const rows = useMemo(() => timeline(chat, cards), [chat, cards]);
+  const allRows = useMemo(() => timeline(chat, cards), [chat, cards]);
+  // Only a window of the timeline is drawn: the newest rows, grown upward on
+  // scroll and shrunk back at the bottom.
+  const [win, setWin] = useState(newestWindow);
+  // Rows that arrive at the end while the reader is up in history must not slide the drawn slice.
+  const [seen, setSeen] = useState({ len: allRows.length, first: allRows[0]?.key ?? "" });
+  const first = allRows[0]?.key ?? "";
+  if (seen.len !== allRows.length || seen.first !== first) {
+    setSeen({ len: allRows.length, first });
+    if (seen.first === first && allRows.length > seen.len) {
+      setWin((now) => afterAppend(now, allRows.length - seen.len));
+    }
+  }
+  const { start, end } = windowRange(win, allRows.length);
+  const rows = useMemo(() => allRows.slice(start, end), [allRows, start, end]);
+  const atBottom = win.below === 0;
+  // The row at the top of the view and how far down it sat, to put it back after the window moves.
+  const anchor = useRef<{ key: string; top: number } | null>(null);
+
+  function remember() {
+    const el = scroller.current;
+    if (!el) {
+      return;
+    }
+    const box = el.getBoundingClientRect().top;
+    for (const child of Array.from(el.querySelectorAll<HTMLElement>("[data-key]"))) {
+      const top = child.getBoundingClientRect().top - box;
+      if (top + child.offsetHeight > 0) {
+        anchor.current = { key: child.dataset.key ?? "", top };
+        return;
+      }
+    }
+    anchor.current = null;
+  }
+
+  // The window moved: keep the message the person was reading where it was.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    const held = anchor.current;
+    anchor.current = null;
+    if (!el || held === null || pinned.current) {
+      return;
+    }
+    const child = Array.from(el.querySelectorAll<HTMLElement>("[data-key]")).find((node) => node.dataset.key === held.key);
+    if (child) {
+      el.scrollTop += child.getBoundingClientRect().top - el.getBoundingClientRect().top - held.top;
+    }
+  }, [start, end]);
+
+  // The window reaches the oldest message held: read the page before it.
+  const wantsOlder = start === 0 && chat.older !== null && chat.older !== "";
+  const [nearTop, setNearTop] = useState(false);
+  useEffect(() => {
+    if (wantsOlder && nearTop && !loadingOlder && !olderFailed) {
+      remember();
+      void loadOlder((added) => setWin((now) => afterPrepend(now, added)));
+    }
+  }, [wantsOlder, nearTop, loadingOlder, olderFailed, chat.older, loadOlder]);
 
   // Stay at the newest message unless the person scrolled up to read.
   useEffect(() => {
     const el = scroller.current;
-    if (el && pinned.current) {
+    if (el && pinned.current && atBottom) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [rows.length, rows[rows.length - 1]?.key, space]);
+  }, [allRows.length, allRows[allRows.length - 1]?.key, space, atBottom]);
+
+  function onScroll(el: HTMLDivElement) {
+    const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    pinned.current = atBottom && fromBottom < 48;
+    const top = el.scrollTop < 240;
+    setNearTop(top);
+    if (top) {
+      if (start > 0) {
+        remember();
+        setWin((now) => growUp(now, allRows.length));
+      }
+    } else if (win.below > 0 ? fromBottom < 240 : win.size > WINDOW && fromBottom < 48) {
+      // Back toward the newest rows: the far end of the window drops off.
+      remember();
+      setWin((now) => scrollDown(now, fromBottom));
+      if (win.below <= WINDOW_STEP || fromBottom < 48) {
+        trimOlder();
+      }
+    }
+  }
+
+  // Short content never scrolls, so ask the same question after each draw; and
+  // a window that does not fill the scroller has no scroll event to ask for
+  // more, so it grows, then fetches, until it overflows or the start is reached.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) {
+      return;
+    }
+    setNearTop(el.scrollTop < 240);
+    const step = fillStep(win, allRows.length, chat.older, el);
+    if (step === "grow") {
+      setWin((now) => growUp(now, allRows.length));
+    } else if (step === "fetch" && !loadingOlder && !olderFailed) {
+      void loadOlder((added) => setWin((now) => afterPrepend(now, added)));
+    }
+  }, [start, end, allRows.length, chat.older, loadingOlder, olderFailed]);
 
   function toggle(key: string) {
     setOpened((now) => {
@@ -178,10 +283,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       <div
         className="chat-rows"
         ref={scroller}
-        onScroll={(event) => {
-          const el = event.currentTarget;
-          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-        }}
+        onScroll={(event) => onScroll(event.currentTarget)}
       >
         {loading && chat.messages.length === 0 ? (
           <p className="chat-empty" role="status" aria-busy="true">
@@ -194,28 +296,45 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
           </div>
         ) : (
           <>
-            {chat.older !== null && chat.older !== "" ? (
-              <button type="button" className="chat-older" data-testid="chat-older" disabled={loadingOlder} onClick={() => void loadOlder()}>
-                {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
-              </button>
+            {olderFailed && !loadingOlder ? (
+              <p className="chat-older" data-testid="chat-older-failed" role="alert">
+                Earlier messages did not load.{" "}
+                <button
+                  type="button"
+                  className="quiet chat-retry"
+                  onClick={() => {
+                    remember();
+                    void loadOlder((added) => setWin((now) => afterPrepend(now, added)));
+                  }}
+                >
+                  Retry
+                </button>
+              </p>
+            ) : null}
+            {loadingOlder ? (
+              <p className="chat-older" data-testid="chat-older" role="status">
+                Loading earlier…
+              </p>
             ) : null}
           {rows.map((row) =>
             row.kind === "top" ? (
-              <p key={row.key} className="chat-top">
+              <p key={row.key} data-key={row.key} className="chat-top">
                 {WORDS.top}
               </p>
             ) : row.kind === "card" ? (
+              <div key={row.key} data-key={row.key} className="chat-card">
               <AskCard
-                key={row.key}
                 client={client}
                 card={row.card}
                 onAnswered={async () => void (await onAnswered?.())}
                 onReview={onReview}
                 onReply={() => composer.current?.focus()}
               />
+              </div>
             ) : (
               <Bubble
                 key={row.key}
+                rowKey={row.key}
                 message={row.message}
                 open={opened.has(row.key)}
                 onToggle={() => toggle(row.key)}
@@ -310,13 +429,13 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
 }
 
 /** One message: its words, its tool calls, its time. */
-function Bubble({ message, open, onToggle }: { message: ChatMessageDto; open: boolean; onToggle: () => void }) {
+function Bubble({ message, rowKey, open, onToggle }: { message: ChatMessageDto; rowKey: string; open: boolean; onToggle: () => void }) {
   const shown = useMemo(() => folding(message.text, open), [message.text, open]);
   const html = useMemo(() => renderMarkdown(shown.text, mine(message)), [shown.text, message]);
   const time = when(message.at_ms);
   const files = message.attachments ?? [];
   return (
-    <article className="chat-row" data-from={message.role === "news" ? "news" : mine(message) ? "you" : "agent"}>
+    <article className="chat-row" data-key={rowKey} data-from={message.role === "news" ? "news" : mine(message) ? "you" : "agent"}>
       {message.text.trim() !== "" || files.length > 0 ? (
         <div className="chat-bubble">
           {/* The markup is DOMPurify's output: a short tag list, http(s) links only. */}
