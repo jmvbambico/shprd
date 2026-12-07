@@ -739,6 +739,35 @@ export function timeline(chat, cards = []) {
   return rows;
 }
 
+/**
+ * The newest row of a timeline as `{ key, size }` (size: its text length, calls
+ * or attachments), or null. A window that is full slides instead of growing, so
+ * the newest row's key, not the row count, says a message came in.
+ */
+export function tailOf(rows) {
+  const row = [...(rows ?? [])].reverse().find((r) => r.kind !== "older" && r.kind !== "top");
+  if (!row) return null;
+  const size = row.kind === "message" ? (row.message.text?.length ?? 0) + (row.message.attachments?.length ?? 0) : row.kind === "tools" ? row.calls.length : 0;
+  return { key: row.key, size };
+}
+
+/** What the newest row did since `prev`: "new" (another key), "grew" (same key, taller) or null. */
+export function tailMoved(prev, next) {
+  if (!next) return null;
+  if (!prev) return "new";
+  if (prev.key !== next.key) return "new";
+  return next.size > prev.size ? "grew" : null;
+}
+
+/**
+ * Whether a not-at-bottom reading is the person scrolling away: not when the
+ * content grew under a view that did not move up (a new message not yet scrolled to).
+ */
+export function scrolledAway(prev, now) {
+  if (!prev) return true;
+  return !(now.content > prev.content && now.y >= prev.y - 1);
+}
+
 /** The index of the first card row, or -1: what "open at its card" scrolls to. */
 export function firstCard(rows) {
   return rows.findIndex((row) => row.kind === "card");
