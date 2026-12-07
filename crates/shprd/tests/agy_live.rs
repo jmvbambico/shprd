@@ -29,7 +29,7 @@ fn a_real_agy_reviewer_writes_findings_the_engine_reads() {
     .unwrap_or_else(|err| panic!("{err}"));
     // The reviewer launch of data/harness/antigravity.toml, in print mode.
     let prompt = "You are a shprd reviewer. Read contract.md in this folder, then write \
-        `findings.json` here: a JSON array of {\"severity\":\"major|minor|nit\",\"title\":..,\
+        `findings.json` here: a JSON array of {\"severity\":\"critical|major|minor|trivial\",\"title\":..,\
         \"location\":..,\"detail\":..}. Write it once, then stop.";
     let out = Command::new("agy")
         .args(["--mode", "accept-edits", "--sandbox", "-p", prompt])
