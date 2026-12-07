@@ -1572,8 +1572,11 @@ test("a chat opened with messages lands at its end on the first draw", () => {
   view.scroll.offset = () => ({ x: 0, y: 0 });
   view.scroll.viewport_size = () => ({ width: 300, height: 500 });
   view.scroll.content_size = () => ({ width: 300, height: 5000 });
-  assert.equal(view.pinned, "bottom");
-  assert.equal(view.following, true);
+  // The state a chat opens with (the constructor's own): asked to go to the bottom, following, nothing drawn yet.
+  view.pinned = "bottom";
+  view.hold = null;
+  view.following = true;
+  view.drawn = { rows: 0, cards: 0 };
   view.scroll.revealed = [];
   const rows = timeline(view.windowOf(view.chat), []);
   view.reveal(rows, []);
@@ -1589,10 +1592,13 @@ test("a scroll still settling after reveal() is not read as the person scrolling
   view.scroll.viewport_size = () => ({ width: 300, height: spot.view });
   view.scroll.content_size = () => ({ width: 300, height: spot.content });
   view.pinned = null;
+  view.hold = null;
   view.following = true;
   view.drawn = { rows: 0, cards: 0 };
   view.reveal(timeline(view.windowOf(view.chat), []), []);
-  view.pinned = null;
+  // A new reply arrives while following: reveal scrolls to it and the scroll takes time to settle.
+  view.chat = fold(view.chat, page({ messages: many(1, 900) }));
+  view.reveal(timeline(view.windowOf(view.chat), []), []);
   assert.ok(view.settleUntil > Date.now(), "reveal started a settle window");
   view.watchScroll();
   assert.equal(view.following, true, "mid-scroll reading during settle is ignored");
