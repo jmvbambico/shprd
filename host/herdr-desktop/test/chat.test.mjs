@@ -18,7 +18,7 @@ import Chat, { onScrollbar } from "../mods/shprd-chat/main.js";
 import { changeFile, serviceFile } from "../mods/lib/client.js";
 import { stopFollowing } from "../mods/lib/watch.js";
 import {
-    BUBBLE_MAX,
+  BUBBLE_MAX,
   CHAT_MOD,
   COORDINATOR,
   FOLD,
@@ -1711,4 +1711,43 @@ test("SHP-303: a collapse of an earlier message while following keeps the end in
   frame();
   assert.equal(view.following, true);
   assert.equal(atBottom({ y: spot.y, view: spot.view, content: spot.content }), true);
+});
+
+test("SHP-303: a task opened at its waiting card stays at the card through ticks and new rows; reaching the bottom follows again", () => {
+  const { view, spot } = follower();
+  const list = [questionCard(QUESTION, COORDINATOR)];
+  const frameWith = () => {
+    const rows = timeline(view.windowOf(view.chat), list);
+    view.scroll.revealed = [];
+    view.reveal(rows, list);
+    return { rows, revealed: view.scroll.revealed.slice() };
+  };
+  view.pinned = "card";
+  const { rows, revealed } = frameWith();
+  const cardAt = rows.findIndex((row) => row.kind === "card");
+  assert.deepEqual(revealed, [cardAt], "opens at the card");
+  assert.equal(view.following, false, "looking at the card is not following the end");
+  // The scroll lands at the card (far from the bottom); the settle window passes.
+  spot.y = 1200;
+  view.settleUntil = 0;
+  for (let tick = 0; tick < 4; tick += 1) {
+    view.watchScroll();
+    assert.equal(view.pinned, null, `tick ${tick} does not ask for the end`);
+  }
+  for (let n = 1; n <= 3; n += 1) {
+    view.chat = fold(view.chat, page({ messages: many(1, 960 + n) }));
+    spot.content += 700;
+    assert.deepEqual(frameWith().revealed, [], `new row ${n} does not move the view`);
+    view.watchScroll();
+    assert.equal(view.pinned, null);
+  }
+  assert.equal(spot.y, 1200);
+  // Reaching the bottom follows again.
+  spot.y = spot.content - spot.view;
+  view.letGoUntil = 0;
+  view.watchScroll();
+  assert.equal(view.following, true);
+  view.chat = fold(view.chat, page({ messages: many(1, 990) }));
+  spot.content += 700;
+  assert.ok(frameWith().revealed.length > 0, "the next reply is scrolled to");
 });

@@ -77,7 +77,7 @@ import {
   WINDOW_STEP,
   tailOf,
   tailMoved,
-    anchorWindow,
+  anchorWindow,
   atBottom,
   growWindow,
   settle,
@@ -115,7 +115,6 @@ const SCROLL_MS = 60;
 const SETTLE_MS = 250;
 /** How long a wheel-up holds off the return to following (the view needs a tick to move off the bottom). */
 const LET_GO_MS = 250;
-/** A press in the rows older than this is not a drag any more (the release was seen elsewhere). */
 /** The scrollbar's width, in px, measured in from the list's right edge. */
 const SCROLLBAR_W = 14;
 
@@ -127,6 +126,7 @@ export function onScrollbar(event) {
   return x >= b.x + b.width - SCROLLBAR_W && x <= b.x + b.width;
 }
 
+/** A press in the rows older than this is not a drag any more (the release was seen elsewhere). */
 const GRAB_MS = 15000;
 /** How long the scroll watch leaves a failed older read alone before asking again. */
 const OLDER_RETRY_MS = 2000;
@@ -1700,6 +1700,9 @@ export default class Chat extends View {
       // The newest is the spacer after the last row, so a tall last reply shows its end.
       const at = (this.pinned === "card" || cards > this.drawn.cards) && card !== -1 ? card : rows.length;
       this.scroll.scroll_to_item(at);
+      // A scroll to a card is somewhere other than the end: the person is now looking at it, so
+      // the re-pin in `watchScroll` must not undo it. Reaching the bottom follows again.
+      if (at !== rows.length) this.following = false;
       if (this.pinned === "card") this.settleUntil = Date.now() + SETTLE_MS;
       // A "card" request waits for the rows it names; the rest are spent now.
       if (this.pinned !== "card" || card !== -1 || this.chat.messages.length > 0) this.pinned = null;
