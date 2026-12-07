@@ -760,12 +760,17 @@ export function tailMoved(prev, next) {
 }
 
 /**
- * Whether a not-at-bottom reading is the person scrolling away: not when the
- * content grew under a view that did not move up (a new message not yet scrolled to).
+ * Whether a not-at-bottom reading is the person scrolling away. Only a view that
+ * moved up (a smaller `y`) with the content no shorter is the person: content
+ * that grew under a view that stayed (a new reply laid out taller than when it
+ * was scrolled to) or shrank (a collapsed message measured, the offset clamped)
+ * is layout, and a following chat scrolls to the bottom again instead of
+ * letting go.
  */
 export function scrolledAway(prev, now) {
   if (!prev) return true;
-  return !(now.content > prev.content && now.y >= prev.y - 1);
+  if (now.content < prev.content - 1) return false;
+  return now.y < prev.y - 1;
 }
 
 /** The index of the first card row, or -1: what "open at its card" scrolls to. */

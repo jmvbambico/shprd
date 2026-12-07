@@ -18,6 +18,7 @@ import Chat from "../mods/shprd-chat/main.js";
 import { changeFile, serviceFile } from "../mods/lib/client.js";
 import { stopFollowing } from "../mods/lib/watch.js";
 import {
+  scrolledAway,
   BUBBLE_MAX,
   CHAT_MOD,
   COORDINATOR,
@@ -1560,6 +1561,8 @@ test("content that grows under a view that did not move is not read as the perso
   spot = { y: 4500, view: 500, content: 5400 };
   view.watchScroll();
   assert.equal(view.following, true, "a new message not yet scrolled to");
+  assert.equal(view.pinned, "bottom", "SHP-302: and the next draw scrolls to its end again");
+  view.pinned = null;
   spot = { y: 3000, view: 500, content: 5400 };
   view.watchScroll();
   assert.equal(view.following, false, "the person scrolled away");
@@ -1605,4 +1608,20 @@ test("a scroll still settling after reveal() is not read as the person scrolling
   view.settleUntil = 0;
   view.watchScroll();
   assert.equal(view.following, false, "after settling, a not-at-bottom view is the person leaving");
+});
+
+test("SHP-302: only a view that moved up is the person leaving; layout under a following chat is not", () => {
+  const prev = { y: 5000, content: 5800 };
+  // A new reply laid out taller after the scroll to its end: the view stayed.
+  assert.equal(scrolledAway(prev, { y: 5000, content: 6400 }), false);
+  // A collapsed message measured shorter, the offset clamped up under it.
+  assert.equal(scrolledAway(prev, { y: 4700, content: 5500 }), false);
+  // Nothing changed.
+  assert.equal(scrolledAway(prev, { y: 5000, content: 5800 }), false);
+  // The person scrolled up.
+  assert.equal(scrolledAway(prev, { y: 4000, content: 5800 }), true);
+  // Scrolled up while a reply also grew.
+  assert.equal(scrolledAway(prev, { y: 4000, content: 6400 }), true);
+  // No earlier reading.
+  assert.equal(scrolledAway(null, { y: 4000, content: 5800 }), true);
 });

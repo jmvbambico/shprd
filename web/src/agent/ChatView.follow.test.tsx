@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiClient } from "../api/client";
@@ -78,5 +78,31 @@ describe("ChatView follows the end of a long chat", () => {
     state.chat = chatOf(71);
     view.rerender(<ChatView client={client} space="coordinator" />);
     expect(scroller.scrollTop).toBe(5800);
+  });
+
+  it("stays at the end while one reply lands in several writes (tool row, then text, then more text)", () => {
+    state.chat = chatOf(70);
+    const client = new ApiClient({ fetch: async () => new Response("{}") });
+    const view = render(<ChatView client={client} space="coordinator" />);
+    const scroller = view.container.querySelector(".chat-rows") as HTMLElement;
+    let height = 5000;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => height });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 500 });
+    scroller.scrollTop = 4500;
+    fireEvent.scroll(scroller);
+    const reply = (text: string, tools: number) => {
+      const next = chatOf(71);
+      next.messages[70] = { role: "assistant", text, tools: Array.from({ length: tools }, (_, i) => ({ name: "Bash", summary: `ls ${i}` })), at_ms: 9000 } as never;
+      return next;
+    };
+    const writes: [string, number, number][] = [["", 1, 5100], ["Your paste got cut off.", 1, 5400], ["Your paste got cut off.\n\nTo finish:\n\n- one\n- two\n- three", 1, 5900]];
+    for (const [text, tools, to] of writes) {
+      height = to;
+      state.chat = reply(text, tools);
+      view.rerender(<ChatView client={client} space="coordinator" />);
+      expect(scroller.scrollTop).toBe(to);
+      // The browser reports the scroll the assignment made: a reading at the end keeps the chat following.
+      fireEvent.scroll(scroller);
+    }
   });
 });
