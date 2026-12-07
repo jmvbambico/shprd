@@ -1728,6 +1728,10 @@ export default class Chat extends View {
    * here, `watchScroll` follows again once the person reaches the bottom.
    */
   wheel(event) {
+    // A wheel means no button is held on the scrollbar: a grab whose release never reached
+    // the list (let go outside it) is over.
+    this.grabbedAt = 0;
+    this.pressedAt = 0;
     if ((event?.delta?.y ?? 0) <= 0) return;
     this.following = false;
     this.letGoUntil = Date.now() + LET_GO_MS;
@@ -1771,7 +1775,9 @@ export default class Chat extends View {
       void this.loadOlder();
       return;
     }
-    if (bottom && !this.following && Date.now() >= this.letGoUntil && !grabbing) {
+    // A stale grab (a release outside the list never reaches on_mouse_up) must not block this:
+    // at the bottom, following is right even mid-drag; a drag up lets go on the next read.
+    if (bottom && !this.following && Date.now() >= this.letGoUntil) {
       this.following = true;
       const before = this.chat;
       this.chat = settle(this.chat);

@@ -202,6 +202,18 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
   function letGo() {
     pinned.current = false;
   }
+  // A release outside the scroller never reaches its onPointerUp: end the grab anywhere.
+  useEffect(() => {
+    const end = () => {
+      grabbed.current = false;
+    };
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    return () => {
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
+  }, []);
 
   function onScroll(el: HTMLDivElement) {
     const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;

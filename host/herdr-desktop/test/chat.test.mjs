@@ -1667,6 +1667,25 @@ test("SHP-303: a press on the scrollbar that ends away from the bottom lets go",
   assert.equal(frame().scrolled, false);
 });
 
+test("SHP-303: a grab whose release never arrived does not block following at the bottom", () => {
+  const { view, spot, frame } = follower();
+  view.grabbedAt = Date.now();
+  spot.y -= 800;
+  view.watchScroll();
+  assert.equal(view.following, false);
+  // The release landed outside the list: grabbedAt is still set. Back at the bottom follows.
+  view.letGoUntil = 0;
+  spot.y = spot.content - spot.view;
+  view.watchScroll();
+  assert.equal(view.following, true);
+  view.wheel({ delta: { x: 0, y: -10 } });
+  assert.equal(view.grabbedAt, 0, "a wheel ends a stale grab");
+  assert.equal(view.pressedAt, 0);
+  view.chat = fold(view.chat, page({ messages: many(1, 950) }));
+  spot.content += 700;
+  assert.ok(frame().scrolled);
+});
+
 test("SHP-303: a press on a row control while following keeps following and the end in view", () => {
   const { view, spot, frame } = follower();
   // A press inside the rows, away from the right-edge strip: not a grab.

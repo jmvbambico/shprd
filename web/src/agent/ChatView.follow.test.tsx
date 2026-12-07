@@ -158,4 +158,23 @@ describe("ChatView follows the end of a long chat", () => {
     view.rerender(<ChatView client={client} space="coordinator" />);
     expect(scroller.scrollTop).toBe(3000);
   });
+
+  it("SHP-303: a press on the scrollbar released outside the scroller does not stay a grab", () => {
+    state.chat = chatOf(70);
+    const client = new ApiClient({ fetch: async () => new Response("{}") });
+    const view = render(<ChatView client={client} space="coordinator" />);
+    const scroller = view.container.querySelector(".chat-rows") as HTMLElement;
+    let height = 5000;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => height });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 500 });
+    scroller.scrollTop = 4500;
+    fireEvent.scroll(scroller);
+    fireEvent.pointerDown(scroller);
+    // The release lands outside the scroller (on the window).
+    fireEvent.pointerUp(document.body);
+    // Layout grows under a following chat: it goes back to the end, not let go.
+    height = 5600;
+    fireEvent.scroll(scroller);
+    expect(scroller.scrollTop).toBe(5600);
+  });
 });
