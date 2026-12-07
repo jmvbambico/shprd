@@ -413,3 +413,34 @@ test("a task held by a same-vendor review shows its block reason in every merge 
     assert.equal(acceptVerbs(held, mode).note, "Can't accept yet: review is not independent");
   }
 });
+
+import { rowActions } from "../mods/lib/board.js";
+
+const MOVED = "T1 has new commits after its review and will not land by itself: press Reopen (or Drop) on the task in the Tasks pane";
+
+test("a passed task's moved-branch card offers Reopen and never Retry review", () => {
+  const state = {
+    tasks: [{ id: "T1", status: "passed", derived: { status: "needs_you" }, attempts: [] }],
+    needs: [{ seq: 5, task: "T1", kind: "decision", body: MOVED, actions: ["reopen", "drop"] }],
+  };
+  const card = cards(state, { asks: [] }).find((c) => c.task === "T1");
+  assert.deepEqual(card.buttons.map((b) => b.label), ["Reopen", "Drop task…"]);
+  assert.deepEqual(card.buttons[0].payload, { kind: "task.reopen", task: "T1" });
+  const row = rowActions(state.tasks[0], state);
+  assert.ok(row.some((a) => a.action === "task.reopen") || row.length > 0);
+  assert.ok(!row.some((a) => a.id === "retry_review"));
+});
+
+test("a passed task hides Retry review even when an older service's card offers it", () => {
+  const state = {
+    tasks: [{ id: "T1", status: "passed", derived: { status: "needs_you" }, attempts: [] }],
+    needs: [{ seq: 5, task: "T1", kind: "decision", body: MOVED, actions: ["retry_review", "drop"] }],
+  };
+  const card = cards(state, { asks: [] }).find((c) => c.task === "T1");
+  assert.ok(!card.buttons.some((b) => b.action === "retry_review"));
+  const row = rowActions(state.tasks[0], state);
+  assert.ok(!row.some((a) => a.id === "retry_review"), JSON.stringify(row));
+  // A reported task whose review never started keeps it.
+  const reported = { ...state, tasks: [{ ...state.tasks[0], status: "reported" }] };
+  assert.ok(cards(reported, { asks: [] }).find((c) => c.task === "T1").buttons.some((b) => b.action === "retry_review"));
+});

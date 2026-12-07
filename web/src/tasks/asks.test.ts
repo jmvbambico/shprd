@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { answerBody, cards, footer, forCoordinator,
   forTask, freeText, verbOf } from "./asks";
-import { ask, snapshot } from "./fixtures";
+import { ask, snapshot, task } from "./fixtures";
 
 describe("cards", () => {
   it("draws an ask once: an escalation that names an open ask is dropped", () => {
@@ -59,6 +59,18 @@ describe("need cards", () => {
     expect(list).toHaveLength(1);
     expect(list[0]!.buttons.map((b) => b.label)).toEqual(["Review", "Drop task\u2026", "Dismiss"]);
     expect(list[0]!.text).toBe("body 1\n\nbody 2");
+  });
+
+  it("hides Retry review on a passed task, whose review already wrote its verdict", () => {
+    const moved = need(1, "k", { actions: ["retry_review", "drop"] });
+    const passed = task("T1", "needs_you", { status: "passed" });
+    const [spent] = cards(snapshot([passed], { needs: [moved] }), { asks: [] });
+    expect(spent!.buttons.map((b) => b.id)).toEqual(["drop"]);
+    const reported = task("T1", "needs_you", { status: "reported" });
+    const [fresh] = cards(snapshot([reported], { needs: [moved] }), { asks: [] });
+    expect(fresh!.buttons.map((b) => b.id)).toEqual(["retry_review", "drop"]);
+    const [reopen] = cards(snapshot([passed], { needs: [need(2, "k2", { actions: ["reopen", "drop"] })] }), { asks: [] });
+    expect(reopen!.buttons.map((b) => b.label)).toEqual(["Reopen", "Drop task\u2026"]);
   });
 
   it("adds no Dismiss to a card the service classified, only to one with no actions (ND4)", () => {
