@@ -1704,7 +1704,12 @@ export default class Chat extends View {
     const was = this.lastSpot ?? null;
     this.lastSpot = { y, content };
     // Content that grew under a view that did not move up is a message not yet scrolled to, not the person leaving.
-    if (!bottom && this.following && !scrolledAway(was, { y, content })) return;
+    // A following chat then scrolls to its end again: the newest content was laid out taller (or shorter) after the first scroll.
+    if (!bottom && this.following && !scrolledAway(was, { y, content })) {
+      this.pinned = "bottom";
+      this.cx.notify();
+      return;
+    }
     // Everything fits in the pane and there is more before it: no scroll will ask for it.
     const mayRead = !this.loadingOlder && Date.now() >= (this.olderRetryAt ?? 0);
     if (bottom && content <= view && this.win >= (this.chat?.messages?.length ?? 0) && this.chat?.older && mayRead) {
