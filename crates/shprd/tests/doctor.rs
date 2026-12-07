@@ -95,7 +95,7 @@ impl Setup {
         if let Err(error) = fs::create_dir_all(&bin) {
             panic!("creating {} failed: {error}", bin.display());
         }
-        for name in ["claude", "codex", "opencode", "pi"] {
+        for name in ["agy", "claude", "codex", "opencode", "pi"] {
             write_script(
                 &bin,
                 name,

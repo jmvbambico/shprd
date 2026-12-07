@@ -5289,7 +5289,7 @@ project_dirs = []
             .iter()
             .map(|program| program.spec.id.as_str())
             .collect();
-        for id in ["claude", "codex", "kilo", "opencode", "pi"] {
+        for id in ["antigravity", "claude", "codex", "kilo", "opencode", "pi"] {
             assert!(
                 ids.contains(&id),
                 "{id} is not in the shipped harness table: {ids:?}"
@@ -9403,7 +9403,7 @@ project_dirs = []
         let message = refused.to_string();
         assert!(message.contains("not-a-cli"), "{message}");
         assert!(
-            message.contains("claude, codex, kilo, opencode, pi"),
+            message.contains("antigravity, claude, codex, kilo, opencode, pi"),
             "{message}"
         );
         assert!(

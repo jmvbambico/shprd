@@ -332,7 +332,10 @@ mod tests {
             .iter()
             .map(|program| program.id.as_str())
             .collect();
-        assert_eq!(ids, ["claude", "codex", "kilo", "opencode", "pi"]);
+        assert_eq!(
+            ids,
+            ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+        );
         assert_eq!(roster.note, None);
     }
 

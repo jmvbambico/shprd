@@ -277,6 +277,7 @@ async fn installed_is_what_the_told_path_says_and_a_hand_built_service_claims_no
     assert_eq!(
         installed,
         [
+            ("antigravity", false),
             ("claude", true),
             ("codex", false),
             ("kilo", false),

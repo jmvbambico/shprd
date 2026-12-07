@@ -235,6 +235,8 @@ pub enum Vendor {
     Anthropic,
     /// OpenAI (Codex).
     Openai,
+    /// Google (Antigravity CLI).
+    Google,
     /// OpenCode.
     Opencode,
     /// Kilo, an OpenCode fork.
@@ -1806,7 +1808,7 @@ project_dirs = []
 "#;
 
     #[test]
-    fn loads_five_specs_with_unique_ids() {
+    fn loads_six_specs_with_unique_ids() {
         let specs = match load_dir(&harness_dir()) {
             Ok(specs) => specs,
             Err(error) => panic!("harness data should load: {error}"),
@@ -1814,8 +1816,11 @@ project_dirs = []
         let mut ids: Vec<&str> = specs.iter().map(|spec| spec.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(specs.len(), 5);
-        assert_eq!(ids, ["claude", "codex", "kilo", "opencode", "pi"]);
+        assert_eq!(specs.len(), 6);
+        assert_eq!(
+            ids,
+            ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+        );
     }
 
     #[test]
@@ -1824,7 +1829,7 @@ project_dirs = []
             Ok(specs) => specs,
             Err(error) => panic!("harness data should load: {error}"),
         };
-        assert_eq!(specs.len(), 5);
+        assert_eq!(specs.len(), 6);
         for spec in &specs {
             if let Err(error) = spec.validate() {
                 panic!("{} should validate: {error}", spec.id);

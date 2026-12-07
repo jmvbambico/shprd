@@ -207,7 +207,7 @@ fn an_installed_binary_lists_the_programs_it_ships() {
         Err(error) => panic!("output is not JSON ({error}): {stdout}"),
     };
     let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
-    for id in ["claude", "codex", "kilo", "opencode", "pi"] {
+    for id in ["antigravity", "claude", "codex", "kilo", "opencode", "pi"] {
         assert!(
             ids.contains(&id),
             "{id} is missing from the roster: {ids:?}"
