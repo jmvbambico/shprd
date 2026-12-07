@@ -1,0 +1,15 @@
+{
+ "note": "Antigravity CLI 1.5.25 reviewer that wrote findings.json itself. CONSTRUCTED, not captured: agy keeps conversations in a protobuf store no reader here parses and no signed-in session could be started under a private HOME (SHP-299), so this is the pane a reviewer leaves, in the CLI's own wording. The engine reads the file the reviewer wrote; the pane only shows the reviewer stopped without being out of quota.",
+ "pane": [
+  "● Write(findings.json)",
+  "  Wrote 1 finding to findings.json",
+  "",
+  "I reviewed the diff and wrote findings.json with one finding.",
+  "",
+  "> ",
+  "? for shortcuts"
+ ],
+ "findings": [
+  {"severity": "major", "title": "greet drops the trailing exclamation mark", "location": "src/lib.rs:4", "detail": "The contract asks for `Hello, name!`; the function returns it without the `!`."}
+ ]
+}
