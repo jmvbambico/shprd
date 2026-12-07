@@ -414,6 +414,17 @@ function withReadmits(card, state) {
 }
 
 /**
+ * A passed task's review already wrote its verdict, and the service refuses Retry review
+ * then ("the reviewer already wrote its findings"): such a card does not offer it.
+ */
+function withoutSpentRetry(card, state) {
+  if (!card.task) return card;
+  const task = (state?.tasks ?? []).find((t) => t?.id === card.task);
+  if (task?.status !== "passed") return card;
+  return { ...card, buttons: card.buttons.filter((button) => button.action !== "retry_review") };
+}
+
+/**
  * Whether an escalation names an ask that is still open.
  *
  * A spent review's card repeats the ask id it offers ("answer the card `…`"), so
@@ -468,7 +479,7 @@ export function cards(state, asks) {
   const needs = (state?.needs ?? [])
     .filter((need) => need.for_you !== false)
     .filter((need) => !namesOpenAsk(need.body, ids))
-    .map((need) => withReadmits(fromNeed(need), state));
+    .map((need) => withoutSpentRetry(withReadmits(fromNeed(need), state), state));
   const out = [];
   for (const card of [...open, ...needs]) {
     const at = out.findIndex((have) => have.key === card.key);

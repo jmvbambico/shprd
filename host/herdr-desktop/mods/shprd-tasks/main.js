@@ -1296,7 +1296,7 @@ export default class Tasks extends View {
       // A second act (Drop beside Retry) is a pill of its own.
       .when(acts.length > 1, (el) => el.child(this.act(t, task, acts[1])))
       // Reopen, Override and Sync ride in the free slot where they apply.
-      .children(more(task, this.state).map((extra) => this.act(t, task, extra)))
+      .children(more(task, this.state).filter((extra) => !acts.some((a) => a.id === extra.id)).map((extra) => this.act(t, task, extra)))
       // The full thread (Review head, Terminal, PR, Artifacts) stays one click away.
       .child(
         div()
