@@ -11,11 +11,13 @@
 #   SHPRD_REPO                the repository root
 #
 # Steps: check the commit out in a temporary worktree, build web/dist, build the
-# release binary with the pinned toolchain and a version from `git describe`,
-# keep the previous binary as `shprd.prev`, swap the new one in with one rename,
-# install the Herdr desktop it carries, and run `shprd service restart`. When the
-# restart's health check fails the previous binary goes back and the service is
-# restarted again.
+# release binaries (shprd and shprd-tui, one cargo call) with the pinned toolchain
+# and a version from `git describe`, keep the previous binaries as `shprd.prev`
+# and `shprd-tui.prev`, swap the new ones in with one rename each, install the
+# Herdr desktop shprd carries, and run `shprd service restart`. When the
+# restart's health check fails the previous binaries go back and the service is
+# restarted again. shprd-tui is installed next to shprd, also when it is not
+# there yet.
 #
 # Optional overrides: SHPRD_INSTALL_PATH (default ~/.cargo/bin/shprd),
 # SHPRD_UPDATE_WORK (default ~/.shprd/self-update), SHPRD_UPDATE_LOCK_WAIT
@@ -28,6 +30,8 @@ commit="${SHPRD_LANDED_COMMIT:?SHPRD_LANDED_COMMIT is not set}"
 branch="${SHPRD_INTEGRATION_BRANCH:-}"
 bin="${SHPRD_INSTALL_PATH:-$HOME/.cargo/bin/shprd}"
 prev="$bin.prev"
+tui="$(dirname "$bin")/shprd-tui"
+tui_prev="$tui.prev"
 work="${SHPRD_UPDATE_WORK:-$HOME/.shprd/self-update}"
 wt="$work/wt"
 
@@ -113,21 +117,30 @@ channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/
 [ -n "$channel" ] || { say "no channel in $wt/rust-toolchain.toml"; exit 1; }
 export RUSTUP_TOOLCHAIN="$channel"
 export CARGO_TARGET_DIR="$work/target"
-(cd "$wt" && SHPRD_VERSION="$version" "$cargo" build --release -p shprd)
+(cd "$wt" && SHPRD_VERSION="$version" "$cargo" build --release -p shprd -p shprd-tui)
 
 built="$CARGO_TARGET_DIR/release/shprd"
 [ -f "$built" ] || { say "the build left no binary at $built"; exit 1; }
+built_tui="$CARGO_TARGET_DIR/release/shprd-tui"
+[ -f "$built_tui" ] || { say "the build left no binary at $built_tui"; exit 1; }
 
 # Keep what runs now as shprd.prev (a hard link, so the live path never has a
 # moment with no binary), then swap the new one in with one atomic rename.
 cp "$built" "$bin.new"
 chmod 755 "$bin.new"
+cp "$built_tui" "$tui.new"
+chmod 755 "$tui.new"
 if [ -e "$bin" ]; then
   rm -f "$prev"
   ln "$bin" "$prev"
 fi
+if [ -e "$tui" ]; then
+  rm -f "$tui_prev"
+  ln "$tui" "$tui_prev"
+fi
 mv -f "$bin.new" "$bin"
-say "installed $version at $bin"
+mv -f "$tui.new" "$tui"
+say "installed $version at $bin and $tui"
 
 "$bin" install herdr-desktop --allow-agent
 
@@ -138,6 +151,9 @@ if "$bin" service restart; then
 fi
 
 say "the new shprd did not come up healthy; putting the previous one back"
+if [ -e "$tui_prev" ]; then
+  mv -f "$tui_prev" "$tui"
+fi
 if [ -e "$prev" ]; then
   mv -f "$prev" "$bin"
   "$bin" install herdr-desktop --allow-agent || true
