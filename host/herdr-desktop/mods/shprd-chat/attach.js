@@ -102,3 +102,32 @@ export async function fromClipboard(now = Date.now()) {
 export function forget(file) {
   if (file?.temp && String(file.path).startsWith(`${pasteDir()}/`)) exec("rm", ["-f", file.path]).catch(() => {});
 }
+
+/** Whether a refusal is the service's "macOS would not let shprd read this file yet" (a file iCloud is still syncing). */
+export function isSyncing(err) {
+  return err?.status === 503 && /still be syncing to iCloud/.test(String(err?.message ?? ""));
+}
+
+/**
+ * The files as copies this window makes itself, for a send the service could not read by
+ * path: the window is a foreground app, so macOS lets it read a file iCloud is still
+ * syncing, and the copy sits in the paste folder where the service can read it. Each keeps
+ * its own name; a copy is a temporary file that [`forget`] removes once sent.
+ */
+export async function stageCopies(list, now = Date.now()) {
+  const dir = pasteDir();
+  const out = [];
+  let n = 0;
+  for (const file of list ?? []) {
+    if (file?.temp) {
+      out.push(file);
+      continue;
+    }
+    const name = file.name || base(file.path);
+    const copy = `${dir}/copy-${now}-${n++}-${name.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+    const r = await exec("sh", ["-c", 'mkdir -p "$1" && exec cp -f "$2" "$3"', "x", dir, file.path, copy]);
+    if (r.code !== 0) throw new Error(`Couldn't read ${name} either. Wait for iCloud to finish syncing it, then try again.`);
+    out.push({ path: copy, name, image: file.image, temp: true, from: file });
+  }
+  return out;
+}

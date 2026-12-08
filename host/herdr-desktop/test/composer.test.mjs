@@ -41,7 +41,7 @@ function doc(model = "opus", effort = null) {
 }
 
 /** A panel that never ran `init`, with a client that records every call. */
-function panel({ refuse = false, state = { tasks: [], needs: [], live_agents: [] } } = {}) {
+function panel({ refuse = false, syncing = false, state = { tasks: [], needs: [], live_agents: [] } } = {}) {
   const calls = [];
   const timers = [];
   const cx = {
@@ -75,6 +75,12 @@ function panel({ refuse = false, state = { tasks: [], needs: [], live_agents: []
     },
     call: async (method, path, options = {}) => {
       calls.push({ method, path, body: options.body ?? null });
+      if (syncing && method === "POST" && (options.body?.attachments ?? []).some((a) => !a.path.includes("/copy-"))) {
+        const error = new Error("could not copy attachment /a/b.png: macOS would not let shprd read this file yet (it may still be syncing to iCloud). Try again in a moment, or attach it by dragging it in. Nothing was sent");
+        error.name = "ServiceError";
+        error.status = 503;
+        throw error;
+      }
       if (refuse && method === "POST") {
         const error = new Error("the pane is closed");
         error.name = "ServiceError";
@@ -328,6 +334,25 @@ test("attached files go with the message by path, are kept when it is refused, a
     record(false);
   }
   assert.equal(view.files.length, 0, "the × takes a file off");
+});
+
+test("a file iCloud is still syncing is sent as the window's own copy when the service cannot read it", async () => {
+  const ran = [];
+  herdr.setExec(async (command, args) => {
+    ran.push([command, ...args]);
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  const { view, calls } = panel({ syncing: true });
+  view.addFiles(files.entries(["/Users/me/Desktop/Screenshot 2026-12-08 at 3.56.08\u202fPM.png"]));
+  await view.send();
+  const posts = sent(calls);
+  assert.equal(posts.length, 2, "tried by path, then once more with the copy");
+  const [copy] = posts[1].body.attachments;
+  assert.ok(copy.path.includes("/copy-"), "the second try names the window's copy");
+  assert.equal(copy.name, "Screenshot 2026-12-08 at 3.56.08\u202fPM.png", "the copy keeps its own name");
+  assert.ok(ran.some((cmd) => cmd.some((x) => /cp -f/.test(x))), "the window copied the file itself");
+  assert.equal(view.files.length, 0, "the message went");
+  assert.equal(view.refusal, null);
 });
 
 test("the file picker answers the chosen paths, and none when cancelled", async () => {

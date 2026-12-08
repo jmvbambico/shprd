@@ -1150,9 +1150,20 @@ export default class Chat extends View {
     this.pinned = "bottom";
     this.cx.notify();
     try {
-      const reply = await this.client.call("POST", "/api/chat", { body });
+      let reply;
+      let sentFiles = taken;
+      try {
+        reply = await this.client.call("POST", "/api/chat", { body });
+      } catch (err) {
+        // macOS would not let the service read a file iCloud is still syncing: this window
+        // can, so it hands the service its own copies of the bytes and sends once more.
+        if (!files.isSyncing(err)) throw err;
+        sentFiles = await files.stageCopies(taken);
+        reply = await this.client.call("POST", "/api/chat", { body: outgoing(this.space, typed, sentFiles) });
+      }
       echo.sent = true;
       // Sent: the service holds its own copies, so a pasted image's temporary file goes.
+      for (const file of sentFiles) files.forget(file);
       for (const file of taken) files.forget(file);
       // One plain line about what shprd did first (it made the folder a git
       // repository); it stays above the composer for this conversation.
