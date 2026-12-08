@@ -1787,4 +1787,14 @@ test("bare-named spaces: served or coordinator-tab spaces are the coordinator's,
   assert.equal(view.canSwitch, true);
   assert.equal(view.space, COORDINATOR);
   assert.equal(spaceOfTab("tb1", SPACES), COORDINATOR, "the old shprd · name still works");
+  // A task's tab in a bare-named served space resolves to its task.
+  const withTask = [{ id: "sp1", name: "tcalc", folder: "/r/tcalc", tabs: [{ id: "tb0" }, { id: "tbT", name: "SHP-12" }] }];
+  const servedCalc = [{ id: "s1", name: "tcalc", folder: "/r/tcalc", herdr_id: "sp1" }];
+  const live = [{ address: "tw", state: "live", labels: { "shprd.task": "SHP-12", "shprd.role": "worker" } }];
+  assert.equal(taskOfTab("tbT", withTask, live), "SHP-12");
+  const taskPane = { pane: "p2", mod: CHAT_MOD, tab: "tbT" };
+  const taskView = paneChat({ pane: taskPane, terminals: live, spaces: withTask, served: servedCalc });
+  assert.equal(taskView.space, "SHP-12");
+  assert.equal(taskView.taskTab, true);
+  assert.equal(taskView.canSwitch, true);
 });
