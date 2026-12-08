@@ -1025,7 +1025,7 @@ pub struct SpaceDto {
     /// detached, `""` when neither is known.
     pub branch: String,
     /// Herdr's own id for the space this service made or reused for the
-    /// repository (`shprd · <repo>`), so a window can select that real space.
+    /// repository (named after the folder), so a window can select that real space.
     /// Absent when the host was not asked or has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]

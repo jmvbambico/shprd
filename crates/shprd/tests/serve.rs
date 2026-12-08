@@ -1043,10 +1043,10 @@ fn a_service_says_what_it_did_about_the_repositorys_space() {
     // startup and says which it did. Here the socket names no host at all, so
     // the banner says it could not, in one line that names the label it wanted.
     let label = |repo: &Path| {
-        format!(
-            "shprd · {}",
-            repo.file_name().expect("a repo name").to_string_lossy()
-        )
+        repo.file_name()
+            .expect("a repo name")
+            .to_string_lossy()
+            .to_string()
     };
 
     let (repo, state, home) = repo_with_a_run();

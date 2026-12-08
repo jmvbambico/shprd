@@ -458,15 +458,14 @@ export default class Tabs extends View {
   /**
    * Shift+F2: the rename prompt for the active space.
    *
-   * A space shprd named (`shprd · <repo>`, `shprd · <repo> · <task> · …`) is not
-   * renamed: shprd finds it by that exact label, so a new name would make the next
-   * run open a second space. Any other space is renamed as it is.
+   * A space still carrying shprd's old default name (`shprd · <repo>`) is not renamed
+   * here: shprd would rename it back to the repository's name on its next start. Any
+   * other space is renamed as it is: shprd finds its own by a mark, not by its name.
    */
   renameActiveSpace() {
     const space = this.space();
     if (!space) return;
-    // A space shprd made (`shprd · …`) keeps its name: shprd finds it again by
-    // that exact label, so renaming it would make the next run open a second one.
+    // An old-default name is not worth renaming: shprd restores the bare name.
     if (String(space.name ?? "").startsWith("shprd · ")) return;
     openOverlay({
       mod: "shprd-prompt",

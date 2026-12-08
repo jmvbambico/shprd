@@ -1326,8 +1326,10 @@ mod tests {
         );
         let calls = mux.calls();
         assert_eq!(calls[0], Call::FindSpace(label.clone()));
+        // The old default name is looked up too, for a space made before the rename.
+        assert_eq!(calls[1], Call::FindSpace(format!("shprd · {label}")));
         assert_eq!(
-            calls[1],
+            calls[2],
             Call::CreateSpace(label.clone(), repo.path().to_path_buf())
         );
         assert!(

@@ -93,7 +93,9 @@ test("the served space is Herdr's real one, and only it is left out of the plain
 test("plainSpaces hides exactly the served space's id", () => {
   assert.deepEqual(plainSpaces(served.spaces, REAL).map((space) => space.herdr), ["w2"]);
   const noId = [{ id: "sp-jmanager", name: "jmanager", folder: JMANAGER, branch: "" }];
-  assert.deepEqual(plainSpaces(noId, REAL).map((space) => space.herdr), ["w2"], "without an id the `shprd · repo` name stands in");
+  assert.deepEqual(plainSpaces(noId, REAL).map((space) => space.herdr), ["w2"], "without an id the old `shprd · repo` name stands in");
+  const bare = REAL.map((space) => (space.id === "w3" ? { ...space, name: "jmanager" } : space));
+  assert.deepEqual(plainSpaces(noId, bare).map((space) => space.herdr), ["w2"], "and so does the bare repository name");
 });
 
 test("the Tasks list's scope keeps one space's tasks, and all when none is picked", () => {
