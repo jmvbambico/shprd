@@ -75,6 +75,38 @@ export function splitSpaceName(name) {
   return { kind: "other", name: text };
 }
 
+const COORDINATOR_TAB = /(^|\/)shprd-coordinator(-|$)/;
+
+function trimPath(folder) {
+  return String(folder ?? "").replace(/\/+$/, "");
+}
+
+/** Whether the service serves this Herdr space: by `herdr_id`, else by folder where it has none. */
+export function isServedSpace(space, served = []) {
+  const folder = trimPath(space?.folder);
+  return (served ?? []).some((row) =>
+    row?.herdr_id ? row.herdr_id === space?.id : folder !== "" && trimPath(row?.folder) === folder,
+  );
+}
+
+/**
+ * What a Herdr space is to shprd, by identity rather than by name: a task's
+ * space still reads its `shprd · repo · run · task` name; a space the service
+ * serves, or that holds shprd's coordinator tab, is the repository's own whatever
+ * it is called; the old `shprd · repo` name is accepted too. Anything else is
+ * `other`, a person's own space.
+ */
+export function shprdSpaceName(space, served = []) {
+  const named = splitSpaceName(space?.name);
+  if (named.kind !== "other") return named;
+  const text = String(space?.name ?? "");
+  const holds = (space?.tabs ?? []).some((tab) => COORDINATOR_TAB.test(String(tab?.id ?? "")));
+  if (holds || isServedSpace(space, served)) {
+    return { kind: KIND.coordinator, repo: text, name: text };
+  }
+  return named;
+}
+
 /**
  * The spaces shprd owns, sorted into the coordinator's and each task's.
  *
@@ -82,11 +114,11 @@ export function splitSpaceName(name) {
  * label would otherwise make a row ambiguous, and shprd's own `ensure_space`
  * only ever reuses the one it found.
  */
-export function spaceIndex(list = []) {
+export function spaceIndex(list = [], served = []) {
   let coordinator = null;
   const tasks = new Map();
   for (const space of list ?? []) {
-    const named = splitSpaceName(space?.name);
+    const named = shprdSpaceName(space, served);
     if (named.kind === KIND.coordinator) {
       coordinator = coordinator ?? { ...space, repo: named.repo };
     } else if (named.kind === KIND.task && !tasks.has(named.task)) {
@@ -158,7 +190,7 @@ export function attention(row) {
  * click would leave.
  */
 export function sidebarRows(state, list = []) {
-  const index = spaceIndex(list);
+  const index = spaceIndex(list, state?.spaces);
   const tasks = [];
   const waiting = [];
   for (const task of orderedTasks(state)) {

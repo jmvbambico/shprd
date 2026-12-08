@@ -1770,3 +1770,21 @@ test("SHP-303: a task opened at its waiting card stays at the card through ticks
   spot.content += 700;
   assert.ok(frameWith().revealed.length > 0, "the next reply is scrolled to");
 });
+
+test("bare-named spaces: served or coordinator-tab spaces are the coordinator's, tasks by task tab", () => {
+  const bare = [
+    { id: "sp1", name: "shop", folder: "/r/shop", tabs: [{ id: "tb1" }] },
+    { id: "sp2", name: "own", folder: "/r/own", tabs: [{ id: "tb2" }] },
+    { id: "sp3", name: "shop", folder: "/r/other", tabs: [{ id: "shprd-coordinator-sp3" }, { id: "tb9", name: "T1" }] },
+  ];
+  const served = [{ id: "s1", name: "shop", folder: "/r/shop/", herdr_id: "" }];
+  assert.equal(spaceOfTab("tb1", bare, served), COORDINATOR, "served by folder");
+  assert.equal(spaceOfTab("tb1", bare, [{ id: "s1", herdr_id: "sp1" }]), COORDINATOR, "served by herdr_id");
+  assert.equal(spaceOfTab("tb2", bare, served), null, "a person's own space stays other");
+  assert.equal(spaceOfTab("shprd-coordinator-sp3", bare), COORDINATOR, "holds the coordinator tab");
+  const pane = { mod: "shprd-chat", tab: "tb1", pane: "p1", terminal: "t1", status: "idle", props: {} };
+  const view = paneChat({ pane: { ...pane, mod: "terminal" }, spaces: bare, served });
+  assert.equal(view.canSwitch, true);
+  assert.equal(view.space, COORDINATOR);
+  assert.equal(spaceOfTab("tb1", SPACES), COORDINATOR, "the old shprd · name still works");
+});
