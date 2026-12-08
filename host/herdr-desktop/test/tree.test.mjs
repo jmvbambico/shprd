@@ -94,7 +94,8 @@ test("plainSpaces hides exactly the served space's id", () => {
   assert.deepEqual(plainSpaces(served.spaces, REAL).map((space) => space.herdr), ["w2"]);
   const noId = [{ id: "sp-jmanager", name: "jmanager", folder: JMANAGER, branch: "" }];
   assert.deepEqual(plainSpaces(noId, REAL).map((space) => space.herdr), ["w2"], "without an id the old `shprd · repo` name stands in");
-  const bare = REAL.map((space) => (space.id === "w3" ? { ...space, name: "jmanager" } : space));
+  // A bare-named Herdr space with no folder of its own: only the name can tie it to the served row.
+  const bare = [...REAL.filter((space) => space.id !== "w3"), { id: "w3", name: "jmanager" }];
   assert.deepEqual(plainSpaces(noId, bare).map((space) => space.herdr), ["w2"], "and so does the bare repository name");
 });
 

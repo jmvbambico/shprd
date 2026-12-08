@@ -232,7 +232,7 @@ fn a_space_and_its_tabs_are_read_from_the_layout_document() {
 fn a_space_verb_without_a_window_is_unsupported_rather_than_faked() {
     let (_fake, host) = host("normal");
     let error = host
-        .create_space("shprd · repo", Path::new("/tmp"))
+        .create_space("repo", Path::new("/tmp"))
         .expect_err("no window makes no space");
     assert!(
         matches!(error, MuxError::Unsupported("making a space")),
@@ -248,15 +248,15 @@ fn a_space_verb_without_a_window_is_unsupported_rather_than_faked() {
 fn a_space_the_window_makes_is_named_where_the_person_sees_it() {
     let (fake, window, host) = host_with_window("normal");
     let space = host
-        .create_space("shprd · repo · r1 · T1", Path::new("/work/t1"))
+        .create_space("repo · r1 · T1", Path::new("/work/t1"))
         .expect("the window makes a space");
     assert_eq!(space.id.as_str(), "spcnew");
-    assert_eq!(space.name, "shprd · repo · r1 · T1");
+    assert_eq!(space.name, "repo · r1 · T1");
 
     let calls = window.calls();
     assert!(
         calls.iter().any(|call| call.starts_with("do space.new")
-            && call.contains("--name shprd · repo · r1 · T1")
+            && call.contains("--name repo · r1 · T1")
             && call.contains("--folder /work/t1")),
         "the window was asked for a named space: {calls:?}"
     );
@@ -267,13 +267,13 @@ fn a_space_the_window_makes_is_named_where_the_person_sees_it() {
 #[test]
 fn a_space_is_renamed_by_the_windows_own_verb_and_only_when_the_layout_holds_it() {
     let (_fake, window, host) = host_with_window("normal");
-    host.rename_space(&SpaceId::new(SPACE), "shprd · repo")
+    host.rename_space(&SpaceId::new(SPACE), "repo")
         .expect("the window renames the space");
     let calls = window.calls();
     assert!(
         calls.iter().any(|call| call.starts_with("do space.rename")
             && call.contains(&format!("--id {SPACE}"))
-            && call.contains("--name shprd · repo")),
+            && call.contains("--name repo")),
         "the window was asked to rename it: {calls:?}"
     );
     assert!(matches!(

@@ -340,11 +340,13 @@ export function subtitle(space) {
  * and a folder, no tree. Only the exact Herdr space a served row stands for
  * (`herdr_id`) is left out; every other space, including the person's own in the
  * same folder, shows. A service that reports no `herdr_id` (the host was not
- * asked) falls back to hiding the space named `shprd · <repo>`.
+ * asked) falls back to hiding the space named `<repo>` (or the old `shprd · <repo>`).
  */
 export function plainSpaces(served, herdrSpaces = []) {
   const ids = new Set(served.map((space) => space.herdr_id).filter(Boolean));
-  const names = new Set(served.filter((space) => !space.herdr_id).map((space) => `shprd · ${space.name}`));
+  const names = new Set(
+    served.filter((space) => !space.herdr_id).flatMap((space) => [space.name, `shprd · ${space.name}`]),
+  );
   // One folder is one space (SHP-222): a Herdr space in a served row's folder, or a second
   // one in a folder another plain row already has, is the same space listed twice (a folder
   // added again, or its `shprd · <repo>` coordinator space made twice), not another row.
