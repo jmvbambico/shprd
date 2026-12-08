@@ -513,7 +513,7 @@ mod tests {
         assert!((2500..=4000).contains(&total), "waited {total} ms");
         assert!(is_transient(&err));
         let source = Path::new("/Users/me/Desktop/Screenshot 2026-12-08 at 3.56.08\u{202f}PM.png");
-        let said = format!("{:?}", copy_rejection(source, &err));
+        let said = copy_rejection(source, &err).body.message;
         assert!(
             said.contains("Screenshot 2026-12-08 at 3.56.08\u{202f}PM.png"),
             "{said}"
