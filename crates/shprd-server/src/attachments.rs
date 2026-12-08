@@ -505,7 +505,7 @@ mod tests {
         let mut total = 0;
         let err = copy_file_waiting(&missing, &target, &mut copy, &mut |ms| total += ms)
             .expect_err("gives up");
-        assert!(total >= 2500 && total <= 4000, "waited {total} ms");
+        assert!((2500..=4000).contains(&total), "waited {total} ms");
         assert!(is_transient(&err));
     }
 
