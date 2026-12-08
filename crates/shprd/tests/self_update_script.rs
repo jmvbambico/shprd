@@ -69,8 +69,11 @@ impl Fixture {
                 "#!/bin/sh\necho \"${{RUSTUP_TOOLCHAIN-unset}}\" >> {root}/cargo.env\n\
                  echo \"$SHPRD_VERSION\" >> {root}/cargo.version\n\
                  mkdir -p \"$CARGO_TARGET_DIR/release\"\n\
-                 printf '#!/bin/sh\\nexit 0\\n' > \"$CARGO_TARGET_DIR/release/shprd\"\n\
-                 chmod 755 \"$CARGO_TARGET_DIR/release/shprd\"\n",
+                 echo \"$@\" >> {root}/cargo.args\n\
+                 for b in shprd shprd-tui; do\n\
+                 printf '#!/bin/sh\\n# new\\n[ \"$1 $2\" = \"service restart\" ] && [ -e {root}/fail-restart ] && exit 1\\nexit 0\\n' > \"$CARGO_TARGET_DIR/release/$b\"\n\
+                 chmod 755 \"$CARGO_TARGET_DIR/release/$b\"\n\
+                 done\n",
                 root = root.display()
             ),
         );
@@ -194,4 +197,61 @@ fn a_build_with_no_tag_falls_back_to_a_zero_version_with_the_commit() {
     let f = Fixture::new();
     let short = git(&f.root.join("repo"), &["rev-parse", "--short", "HEAD"]);
     assert_eq!(built_version(&f), format!("0.0.0+g{short}"));
+}
+
+fn is_new(path: &Path) -> bool {
+    fs::read_to_string(path).unwrap().contains("# new")
+}
+
+fn install_old(f: &Fixture, name: &str) -> PathBuf {
+    let p = f.root.join(name);
+    write_exec(&p, "#!/bin/sh\n# old\nexit 0\n");
+    p
+}
+
+#[test]
+fn both_binaries_are_built_in_one_call_and_installed_keeping_prev() {
+    let f = Fixture::new();
+    let bin = install_old(&f, "installed-shprd");
+    let tui = install_old(&f, "shprd-tui");
+    let out = f.run(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let args = fs::read_to_string(f.root.join("cargo.args")).unwrap();
+    assert_eq!(args.lines().count(), 1, "one cargo call: {args}");
+    assert!(args.contains("-p shprd -p shprd-tui"), "{args}");
+    assert!(is_new(&bin) && is_new(&tui));
+    assert!(!is_new(&f.root.join("installed-shprd.prev")));
+    assert!(!is_new(&f.root.join("shprd-tui.prev")));
+}
+
+#[test]
+fn shprd_tui_is_installed_when_it_was_not_there_yet() {
+    let f = Fixture::new();
+    install_old(&f, "installed-shprd");
+    let out = f.run(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(is_new(&f.root.join("shprd-tui")));
+    assert!(!f.root.join("shprd-tui.prev").exists());
+}
+
+#[test]
+fn an_already_built_commit_exits_early_without_building() {
+    let f = Fixture::new();
+    fs::write(f.root.join("installed-shprd.commit"), &f.commit).unwrap();
+    let out = f.run(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("nothing to do"), "{}", text(&out));
+    assert!(!f.root.join("cargo.args").exists());
+}
+
+#[test]
+fn a_failed_restart_puts_both_previous_binaries_back() {
+    let f = Fixture::new();
+    let bin = install_old(&f, "installed-shprd");
+    let tui = install_old(&f, "shprd-tui");
+    fs::write(f.root.join("fail-restart"), "").unwrap();
+    let out = f.run(&[]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(!is_new(&bin) && !is_new(&tui), "{}", text(&out));
+    assert!(!f.root.join("installed-shprd.commit").exists());
 }
