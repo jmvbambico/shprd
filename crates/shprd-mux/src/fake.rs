@@ -1698,18 +1698,10 @@ mod tests {
     #[test]
     fn a_renamed_space_is_found_by_its_mark_and_not_made_twice() {
         let mux = FakeMux::default();
-        let (first, created) = ok(crate::ensure_marked_space(
-            &mux,
-            "repo",
-            Path::new("/tmp"),
-        ));
+        let (first, created) = ok(crate::ensure_marked_space(&mux, "repo", Path::new("/tmp")));
         assert!(created);
         mux.rename_space(&first.id, "my favourite place");
-        let (again, created) = ok(crate::ensure_marked_space(
-            &mux,
-            "repo",
-            Path::new("/tmp"),
-        ));
+        let (again, created) = ok(crate::ensure_marked_space(&mux, "repo", Path::new("/tmp")));
         assert!(!created);
         assert_eq!(again.id, first.id);
         assert_eq!(ok(mux.list_spaces()).len(), 1, "no second space was made");
@@ -1722,11 +1714,7 @@ mod tests {
         let mux = FakeMux::default();
         let old = ok(mux.create_space("shprd · repo", Path::new("/tmp")));
         assert!(ok(mux.marked_space("shprd · repo")).is_none());
-        let (found, created) = ok(crate::ensure_marked_space(
-            &mux,
-            "repo",
-            Path::new("/tmp"),
-        ));
+        let (found, created) = ok(crate::ensure_marked_space(&mux, "repo", Path::new("/tmp")));
         assert!(!created);
         assert_eq!(found.id, old.id);
         // Marked now: a rename no longer loses it.
@@ -1805,18 +1793,14 @@ mod tests {
     fn a_space_with_no_terminals_keeps_its_mark() {
         // `without_starter_tab` is the default: the space holds nothing.
         let mux = FakeMux::default();
-        let (space, _) = ok(crate::ensure_marked_space(
-            &mux,
-            "empty",
-            Path::new("/tmp"),
-        ));
+        let (space, _) = ok(crate::ensure_marked_space(&mux, "empty", Path::new("/tmp")));
         assert!(ok(mux.list_tabs(&space.id)).is_empty());
         mux.rename_space(&space.id, "renamed");
         let marked = ok(mux.marked_space("shprd · empty"));
         assert_eq!(marked.map(|found| found.id), Some(space.id));
     }
 
-        #[test]
+    #[test]
     fn a_new_repo_space_gets_the_bare_name_and_the_old_mark() {
         let mux = FakeMux::default();
         let (space, created) = ok(crate::ensure_marked_space(
@@ -1878,7 +1862,7 @@ mod tests {
         assert_eq!(found.name, "my own name");
     }
 
-// ---- capability degradation, one test per missing verb ----
+    // ---- capability degradation, one test per missing verb ----
 
     #[test]
     fn a_host_without_spawn_refuses_it_and_says_so() {

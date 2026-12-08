@@ -725,7 +725,7 @@ pub fn ensure_marked_space_detail(
             },
         },
     };
-    let auto = shows_as_auto(&space, name, cwd);
+    let auto = shows_as_auto(&space, cwd);
     // A space still carrying exactly the old default name moves to the new one;
     // any other name is the person's own and stays.
     let rename = auto || space.name == mark;
@@ -743,13 +743,11 @@ pub fn ensure_marked_space_detail(
 /// one a repository adopts instead of making a second.
 fn same_folder_space(host: &dyn Host, label: &str, cwd: &Path) -> Option<Space> {
     let spaces = host.spaces_in_folder(cwd).ok()?;
-    spaces
-        .into_iter()
-        .find(|space| {
-            space.name == label
-                || space.name == repo_space_mark(label)
-                || !space.name.starts_with(SPACE_PREFIX)
-        })
+    spaces.into_iter().find(|space| {
+        space.name == label
+            || space.name == repo_space_mark(label)
+            || !space.name.starts_with(SPACE_PREFIX)
+    })
 }
 
 /// What every label starts with.
@@ -757,7 +755,7 @@ const SPACE_PREFIX: &str = "shprd · ";
 
 /// Whether a host shows `space` by something the window made up rather than by
 /// a name a person chose: its raw id, nothing, or its folder's name.
-fn shows_as_auto(space: &Space, label: &str, cwd: &Path) -> bool {
+fn shows_as_auto(space: &Space, cwd: &Path) -> bool {
     // The label is now the folder's own name, so a space showing it is what the
     // window made too; the caller's mark tells a fresh one from a kept one.
     let name = space.name.trim();
