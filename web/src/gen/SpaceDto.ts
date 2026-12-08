@@ -23,7 +23,7 @@ folder: string,
 branch: string, 
 /**
  * Herdr's own id for the space this service made or reused for the
- * repository (`shprd · <repo>`), so a window can select that real space.
+ * repository (named after the folder), so a window can select that real space.
  * Absent when the host was not asked or has none.
  */
 herdr_id?: string, 

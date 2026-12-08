@@ -2313,18 +2313,18 @@ mod tests {
     #[test]
     fn a_space_is_matched_by_its_id_then_its_name() {
         let spaces = spaces_from_document(&json!({"spaces": [
-            {"id": "sp1", "name": "shprd · repo", "tabs": []},
-            {"id": "shprd · repo · r1 · T1", "name": "", "tabs": []},
+            {"id": "sp1", "name": "repo", "tabs": []},
+            {"id": "repo · r1 · T1", "name": "", "tabs": []},
         ]}));
         assert_eq!(match_space(&spaces, "sp1").unwrap().id, "sp1");
         assert_eq!(
-            match_space(&spaces, "shprd · repo").unwrap().id,
+            match_space(&spaces, "repo").unwrap().id,
             "sp1",
             "the name a person sees"
         );
         assert_eq!(
-            match_space(&spaces, "shprd · repo · r1 · T1").unwrap().id,
-            "shprd · repo · r1 · T1",
+            match_space(&spaces, "repo · r1 · T1").unwrap().id,
+            "repo · r1 · T1",
             "a label-made space's id is its label"
         );
         assert!(match_space(&spaces, "nobody").is_none());

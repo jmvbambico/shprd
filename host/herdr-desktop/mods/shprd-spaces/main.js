@@ -271,10 +271,10 @@ export default class Spaces extends View {
     pickOpen(this.opened, space, this.selected);
     writePick(space.id);
     // Herdr's real space for the row, as the service reported it; a service that
-    // did not falls back to the space named `shprd · <repo>`.
+    // did not falls back to the space named `<repo>` (or the old `shprd · <repo>`).
     const home = space.herdr
       ? { id: space.herdr }
-      : spaces().find((entry) => entry.name === `shprd · ${space.name}`);
+      : spaces().find((entry) => entry.name === space.name || entry.name === `shprd · ${space.name}`);
     if (home) run("space.select", { id: home.id });
     this.cx.notify();
   }

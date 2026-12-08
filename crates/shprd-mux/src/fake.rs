@@ -1698,22 +1698,14 @@ mod tests {
     #[test]
     fn a_renamed_space_is_found_by_its_mark_and_not_made_twice() {
         let mux = FakeMux::default();
-        let (first, created) = ok(crate::ensure_marked_space(
-            &mux,
-            "shprd · repo",
-            Path::new("/tmp"),
-        ));
+        let (first, created) = ok(crate::ensure_marked_space(&mux, "repo", Path::new("/tmp")));
         assert!(created);
         mux.rename_space(&first.id, "my favourite place");
-        let (again, created) = ok(crate::ensure_marked_space(
-            &mux,
-            "shprd · repo",
-            Path::new("/tmp"),
-        ));
+        let (again, created) = ok(crate::ensure_marked_space(&mux, "repo", Path::new("/tmp")));
         assert!(!created);
         assert_eq!(again.id, first.id);
         assert_eq!(ok(mux.list_spaces()).len(), 1, "no second space was made");
-        let found = ok(crate::find_marked_space(&mux, "shprd · repo"));
+        let found = ok(crate::find_marked_space(&mux, "repo"));
         assert_eq!(found.map(|space| space.id), Some(first.id));
     }
 
@@ -1722,11 +1714,7 @@ mod tests {
         let mux = FakeMux::default();
         let old = ok(mux.create_space("shprd · repo", Path::new("/tmp")));
         assert!(ok(mux.marked_space("shprd · repo")).is_none());
-        let (found, created) = ok(crate::ensure_marked_space(
-            &mux,
-            "shprd · repo",
-            Path::new("/tmp"),
-        ));
+        let (found, created) = ok(crate::ensure_marked_space(&mux, "repo", Path::new("/tmp")));
         assert!(!created);
         assert_eq!(found.id, old.id);
         // Marked now: a rename no longer loses it.
@@ -1742,15 +1730,15 @@ mod tests {
         let old = mux.add_space("scratchpad", Path::new("/work/scratchpad"));
         let (found, created) = ok(crate::ensure_marked_space(
             &mux,
-            "shprd · scratchpad",
+            "scratchpad",
             Path::new("/work/scratchpad"),
         ));
         assert!(!created, "reused, not created");
         assert_eq!(found.id, old);
-        assert_eq!(found.name, "shprd · scratchpad");
+        assert_eq!(found.name, "scratchpad");
         let spaces = ok(mux.list_spaces());
         assert_eq!(spaces.len(), 1, "one repo, one space: {spaces:?}");
-        assert_eq!(spaces[0].name, "shprd · scratchpad");
+        assert_eq!(spaces[0].name, "scratchpad");
         // And it is marked: a restart finds it by the mark.
         let marked = ok(mux.marked_space("shprd · scratchpad"));
         assert_eq!(marked.map(|space| space.id), Some(old));
@@ -1764,12 +1752,12 @@ mod tests {
             mux.rename_space(&old.id, shown);
             let (found, created) = ok(crate::ensure_marked_space(
                 &mux,
-                "shprd · repo",
+                "repo",
                 Path::new("/work/repo"),
             ));
             assert!(!created);
-            assert_eq!(found.name, "shprd · repo", "shown as {shown:?}");
-            assert_eq!(ok(mux.list_spaces())[0].name, "shprd · repo");
+            assert_eq!(found.name, "repo", "shown as {shown:?}");
+            assert_eq!(ok(mux.list_spaces())[0].name, "repo");
         }
     }
 
@@ -1778,13 +1766,13 @@ mod tests {
         let mux = FakeMux::default();
         let (space, _) = ok(crate::ensure_marked_space(
             &mux,
-            "shprd · repo",
+            "repo",
             Path::new("/work/repo"),
         ));
         mux.rename_space(&space.id, "my favourite place");
         let (again, created) = ok(crate::ensure_marked_space(
             &mux,
-            "shprd · repo",
+            "repo",
             Path::new("/work/repo"),
         ));
         assert!(!created);
@@ -1794,7 +1782,7 @@ mod tests {
         let other = mux.add_space("repo2", Path::new("/work/repo2"));
         let (third, created) = ok(crate::ensure_marked_space(
             &mux,
-            "shprd · other",
+            "other",
             Path::new("/work/other"),
         ));
         assert!(created);
@@ -1805,15 +1793,73 @@ mod tests {
     fn a_space_with_no_terminals_keeps_its_mark() {
         // `without_starter_tab` is the default: the space holds nothing.
         let mux = FakeMux::default();
-        let (space, _) = ok(crate::ensure_marked_space(
-            &mux,
-            "shprd · empty",
-            Path::new("/tmp"),
-        ));
+        let (space, _) = ok(crate::ensure_marked_space(&mux, "empty", Path::new("/tmp")));
         assert!(ok(mux.list_tabs(&space.id)).is_empty());
         mux.rename_space(&space.id, "renamed");
         let marked = ok(mux.marked_space("shprd · empty"));
         assert_eq!(marked.map(|found| found.id), Some(space.id));
+    }
+
+    #[test]
+    fn a_new_repo_space_gets_the_bare_name_and_the_old_mark() {
+        let mux = FakeMux::default();
+        let (space, created) = ok(crate::ensure_marked_space(
+            &mux,
+            &crate::repo_space_name("jmanager"),
+            Path::new("/work/jmanager"),
+        ));
+        assert!(created);
+        assert_eq!(space.name, "jmanager");
+        let marked = ok(mux.marked_space("shprd · jmanager"));
+        assert_eq!(marked.map(|found| found.id), Some(space.id));
+    }
+
+    #[test]
+    fn a_space_with_the_old_default_name_is_renamed_to_the_new_one() {
+        let mux = FakeMux::default();
+        // Marked by an earlier build: found by the mark, then renamed.
+        let marked = ok(mux.create_space("shprd · jmanager", Path::new("/work/jmanager")));
+        ok(mux.mark_space(&marked.id, "shprd · jmanager"));
+        let (found, created) = ok(crate::ensure_marked_space(
+            &mux,
+            "jmanager",
+            Path::new("/work/jmanager"),
+        ));
+        assert!(!created);
+        assert_eq!(found.id, marked.id);
+        assert_eq!(found.name, "jmanager");
+        assert_eq!(ok(mux.list_spaces())[0].name, "jmanager");
+    }
+
+    #[test]
+    fn an_unmarked_old_named_space_is_still_found_and_renamed() {
+        let mux = FakeMux::default();
+        let old = ok(mux.create_space("shprd · jmanager", Path::new("/elsewhere")));
+        let found = ok(crate::find_marked_space(&mux, "jmanager"));
+        assert_eq!(found.map(|space| space.id), Some(old.id.clone()));
+        let (found, created) = ok(crate::ensure_marked_space(
+            &mux,
+            "jmanager",
+            Path::new("/work/jmanager"),
+        ));
+        assert!(!created);
+        assert_eq!(found.id, old.id);
+        assert_eq!(found.name, "jmanager");
+        assert!(ok(mux.marked_space("shprd · jmanager")).is_some());
+    }
+
+    #[test]
+    fn a_person_chosen_name_on_a_marked_space_is_kept() {
+        let mux = FakeMux::default();
+        let marked = ok(mux.create_space("shprd · jmanager", Path::new("/work/jmanager")));
+        ok(mux.mark_space(&marked.id, "shprd · jmanager"));
+        mux.rename_space(&marked.id, "my own name");
+        let (found, _) = ok(crate::ensure_marked_space(
+            &mux,
+            "jmanager",
+            Path::new("/work/jmanager"),
+        ));
+        assert_eq!(found.name, "my own name");
     }
 
     // ---- capability degradation, one test per missing verb ----

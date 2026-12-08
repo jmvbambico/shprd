@@ -27,7 +27,7 @@
 //!
 //! The layout is [`Space`]s (a herdr workspace, a tuios session), each holding
 //! [`Tab`]s, each holding [`PaneId`]s. shprd keeps **one space per repository**
-//! (`shprd · <folder>`) for its coordinator. Workers and reviewers get no space
+//! (named after the folder) for its coordinator. Workers and reviewers get no space
 //! and no tab: [`Host::spawn_agent`] starts them as labelled headless terminals
 //! where the host can ([`Capabilities::headless_agents`]) and as a tab of that
 //! space where it cannot. See [`agent`] for the design.
@@ -637,12 +637,23 @@ pub(crate) fn wait_by_polling(
 /// line is never cut off.
 const SCREEN_LINES: usize = 200;
 
-/// The space the coordinator's tabs live in, named after the repository folder.
+/// The space the coordinator's tabs live in, named after the repository folder
+/// alone.
 ///
 /// This is the one space shprd makes: it outlives every task and is only ever
-/// emptied, never closed.
+/// emptied, never closed. The name is only what a person reads; shprd finds the
+/// space by its mark ([`repo_space_mark`]).
 pub fn repo_space_name(repo_name: &str) -> String {
-    format!("shprd · {repo_name}")
+    repo_name.to_string()
+}
+
+/// The mark shprd keeps on the space named `name`, and the name older builds
+/// gave it (`shprd · <folder>`).
+///
+/// The mark is the identity, so it stays the old label: a space marked by an
+/// earlier build is still found by it, and is renamed to the bare name.
+pub fn repo_space_mark(name: &str) -> String {
+    format!("{SPACE_PREFIX}{name}")
 }
 
 /// The space shprd keeps under `name`, found by shprd's own mark first.
@@ -687,15 +698,20 @@ pub fn ensure_marked_space_detail(
     cwd: &Path,
     also: &[&Path],
 ) -> Result<(Space, bool, bool)> {
-    let marked_before = matches!(host.marked_space(name), Ok(Some(_)));
-    let known = match host.marked_space(name)? {
+    let mark = repo_space_mark(name);
+    let marked_before = matches!(host.marked_space(&mark), Ok(Some(_)));
+    let known = match host.marked_space(&mark)? {
         Some(space) => Some(space),
         None => match host.find_space(name)? {
             Some(space) => Some(space),
-            None => same_folder_space(host, name, cwd).or_else(|| {
-                also.iter()
-                    .find_map(|folder| same_folder_space(host, name, folder))
-            }),
+            // Back-compat: a space an older build named `shprd · <folder>`.
+            None => match host.find_space(&mark)? {
+                Some(space) => Some(space),
+                None => same_folder_space(host, name, cwd).or_else(|| {
+                    also.iter()
+                        .find_map(|folder| same_folder_space(host, name, folder))
+                }),
+            },
         },
     };
     let (mut space, created) = match known {
@@ -709,11 +725,14 @@ pub fn ensure_marked_space_detail(
             },
         },
     };
-    let auto = shows_as_auto(&space, name, cwd);
-    if auto && host.rename_space(&space.id, name).is_ok() {
+    let auto = shows_as_auto(&space, cwd);
+    // A space still carrying exactly the old default name moves to the new one;
+    // any other name is the person's own and stays.
+    let rename = auto || space.name == mark;
+    if rename && space.name != name && host.rename_space(&space.id, name).is_ok() {
         space.name = name.to_string();
     }
-    match host.mark_space(&space.id, name) {
+    match host.mark_space(&space.id, &mark) {
         Ok(()) | Err(MuxError::Unsupported(_)) => {}
         Err(err) => return Err(err),
     }
@@ -724,9 +743,11 @@ pub fn ensure_marked_space_detail(
 /// one a repository adopts instead of making a second.
 fn same_folder_space(host: &dyn Host, label: &str, cwd: &Path) -> Option<Space> {
     let spaces = host.spaces_in_folder(cwd).ok()?;
-    spaces
-        .into_iter()
-        .find(|space| space.name == label || !space.name.starts_with(SPACE_PREFIX))
+    spaces.into_iter().find(|space| {
+        space.name == label
+            || space.name == repo_space_mark(label)
+            || !space.name.starts_with(SPACE_PREFIX)
+    })
 }
 
 /// What every label starts with.
@@ -734,10 +755,9 @@ const SPACE_PREFIX: &str = "shprd · ";
 
 /// Whether a host shows `space` by something the window made up rather than by
 /// a name a person chose: its raw id, nothing, or its folder's name.
-fn shows_as_auto(space: &Space, label: &str, cwd: &Path) -> bool {
-    if space.name == label {
-        return false;
-    }
+fn shows_as_auto(space: &Space, cwd: &Path) -> bool {
+    // The label is now the folder's own name, so a space showing it is what the
+    // window made too; the caller's mark tells a fresh one from a kept one.
     let name = space.name.trim();
     let folder = cwd
         .file_name()
@@ -749,10 +769,15 @@ fn shows_as_auto(space: &Space, label: &str, cwd: &Path) -> bool {
 }
 
 /// The space shprd keeps under `name` if the host has it: by mark first, then
-/// (a space nobody has marked yet) by name. Never creates or marks anything.
+/// (a space nobody has marked yet) by name, the old default name included.
+/// Never creates or marks anything.
 pub fn find_marked_space(host: &dyn Host, name: &str) -> Result<Option<Space>> {
-    match host.marked_space(name)? {
+    let mark = repo_space_mark(name);
+    if let Some(space) = host.marked_space(&mark)? {
+        return Ok(Some(space));
+    }
+    match host.find_space(name)? {
         Some(space) => Ok(Some(space)),
-        None => host.find_space(name),
+        None => host.find_space(&mark),
     }
 }

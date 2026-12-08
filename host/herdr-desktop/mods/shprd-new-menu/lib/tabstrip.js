@@ -302,7 +302,7 @@ export function shprdCoordinatorTab(tab) {
  * selects it, and the layout's center shows the active tab. Hiding the pill does
  * not stop that tab from being the one shown, so the bar moves the selection to
  * the coordinator's tab. A space with no shprd coordinator tab is not shprd's,
- * and a Shepherdr Assistant in it (or in `shprd · shprd`, where the orchestrator
+ * and a Shepherdr Assistant in it (or in the space named `shprd`, where the orchestrator
  * runs) is left exactly as it is: nothing is closed, killed or renamed here.
  */
 export function strayTab(space, panes) {
@@ -324,7 +324,12 @@ export function seenWith(seen, spaces) {
   if (!Array.isArray(seen)) return null;
   const add = (spaces ?? [])
     .filter((space) => !space?.machine && !String(space?.id ?? "").includes("/"))
-    .filter((space) => String(space?.name ?? "").startsWith("shprd · "))
+    // shprd's own space: the old `shprd · <repo>` name, or (a bare folder name now)
+    // the coordinator tab shprd made in it. The name is not the identity.
+    .filter(
+      (space) =>
+        String(space?.name ?? "").startsWith("shprd · ") || (space?.tabs ?? []).some(shprdCoordinatorTab),
+    )
     .map((space) => space.id)
     .filter((id) => !seen.includes(id));
   return add.length > 0 ? [...seen, ...add] : null;
