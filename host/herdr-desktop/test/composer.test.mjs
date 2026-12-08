@@ -41,7 +41,7 @@ function doc(model = "opus", effort = null) {
 }
 
 /** A panel that never ran `init`, with a client that records every call. */
-function panel({ refuse = false, state = { tasks: [], needs: [], live_agents: [] } } = {}) {
+function panel({ refuse = false, syncing = false, state = { tasks: [], needs: [], live_agents: [] } } = {}) {
   const calls = [];
   const timers = [];
   const cx = {
@@ -73,8 +73,18 @@ function panel({ refuse = false, state = { tasks: [], needs: [], live_agents: []
     restartCoordinator: async () => {
       calls.push({ method: "RESTART" });
     },
+    upload: async (name, bytes) => {
+      calls.push({ method: "UPLOAD", path: name, body: Array.from(bytes) });
+      return "up-1";
+    },
     call: async (method, path, options = {}) => {
       calls.push({ method, path, body: options.body ?? null });
+      if (syncing && method === "POST" && (options.body?.attachments ?? []).some((a) => a.path)) {
+        const error = new Error("could not copy attachment /a/b.png: macOS would not let shprd read this file yet (it may still be syncing to iCloud). Try again in a moment, or attach it by dragging it in. Nothing was sent");
+        error.name = "ServiceError";
+        error.status = 503;
+        throw error;
+      }
       if (refuse && method === "POST") {
         const error = new Error("the pane is closed");
         error.name = "ServiceError";
@@ -328,6 +338,23 @@ test("attached files go with the message by path, are kept when it is refused, a
     record(false);
   }
   assert.equal(view.files.length, 0, "the × takes a file off");
+});
+
+test("a file iCloud is still syncing is uploaded as bytes when the service cannot read its path", async () => {
+  herdr.setExec(async (command) => {
+    if (command === "base64") return { code: 0, stdout: "aGVsbG8=\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  const { view, calls } = panel({ syncing: true });
+  view.addFiles(files.entries(["/Users/me/Desktop/Screenshot 2026-12-08 at 3.56.08\u202fPM.png"]));
+  await view.send();
+  const order = calls.filter((c) => c.method === "POST" || c.method === "UPLOAD");
+  assert.deepEqual(order.map((c) => c.method), ["POST", "UPLOAD", "POST"], "by path, then the bytes, then the send");
+  assert.equal(order[1].path, "Screenshot 2026-12-08 at 3.56.08\u202fPM.png", "the upload keeps the file's own name");
+  assert.deepEqual(order[1].body, [104, 101, 108, 108, 111], "the bytes are the file's");
+  assert.deepEqual(order[2].body.attachments, [{ upload: "up-1", name: "Screenshot 2026-12-08 at 3.56.08\u202fPM.png" }]);
+  assert.equal(view.files.length, 0, "the message went");
+  assert.equal(view.refusal, null);
 });
 
 test("the file picker answers the chosen paths, and none when cancelled", async () => {

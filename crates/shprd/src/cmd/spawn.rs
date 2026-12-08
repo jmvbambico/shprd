@@ -919,7 +919,7 @@ pub(crate) fn space_named(mux: &dyn Host, name: &str) -> Result<shprd_mux::Space
 /// What a person reads when the coordinator's space is not there.
 ///
 /// The expected label comes first and the labels the host does have follow, so a
-/// space named almost right (`shprd · gate repo` for the folder `repo`) is
+/// space named almost right (`gate repo` for the folder `repo`) is
 /// visible as the difference it is. `shprd serve` creates the space at startup,
 /// which is why the refusal can point at it.
 ///
@@ -929,7 +929,7 @@ pub(crate) fn space_named(mux: &dyn Host, name: &str) -> Result<shprd_mux::Space
 pub(crate) fn missing_space_message(expected: &str, existing: &[String]) -> String {
     let mut message = format!(
         "no space {expected:?} yet: the coordinator's tabs open in the space labelled \
-         `shprd · <repo folder name>`, and shprd leaves every other space alone. \
+         the repo folder's name, and shprd leaves every other space alone. \
          `shprd serve` creates it at startup; without a service, create it in your multiplexer \
          with that exact label"
     );
@@ -6006,7 +6006,7 @@ project_dirs = []
             .iter()
             .filter(|call| matches!(call, Call::CreateSpace(..)))
             .count();
-        assert_eq!(creates, 1, "no second `shprd · <repo>` space is created");
+        assert_eq!(creates, 1, "no second repo space is created");
     }
 
     /// A space made before marks existed is found by its old name and marked.
@@ -6024,7 +6024,7 @@ project_dirs = []
         assert_eq!(found.space.id, old.id);
         mux.rename_space(&old.id, "renamed");
         let marked = mux
-            .marked_space(&name)
+            .marked_space(&shprd_mux::repo_space_mark(&name))
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(marked.map(|space| space.id), Some(old.id));
     }
@@ -9184,9 +9184,10 @@ project_dirs = []
             mux.calls(),
             vec![
                 Call::FindSpace(name.clone()),
+                Call::FindSpace(format!("shprd · {name}")),
                 Call::CreateSpace(name, scratch.root().to_path_buf()),
             ],
-            "one lookup, one creation, and nothing else touched"
+            "one lookup (the old default name too), one creation, and nothing else touched"
         );
     }
 

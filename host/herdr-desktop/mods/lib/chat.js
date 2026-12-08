@@ -370,11 +370,11 @@ export function status(chat) {
  */
 export function outgoing(space, text, files = []) {
   const words = String(text ?? "").trim();
-  const attached = (files ?? []).filter((file) => typeof file?.path === "string" && file.path !== "");
+  const attached = (files ?? []).filter((file) => (typeof file?.path === "string" && file.path !== "") || (typeof file?.upload === "string" && file.upload !== ""));
   // Files alone are a message: the service names them to the agent.
   if (words === "" && attached.length === 0) return null;
   const body = { space: space || COORDINATOR, text: words };
-  if (attached.length > 0) body.attachments = attached.map((file) => ({ path: file.path, name: file.name }));
+  if (attached.length > 0) body.attachments = attached.map((file) => (file.upload ? { upload: file.upload, name: file.name } : { path: file.path, name: file.name }));
   return body;
 }
 
@@ -787,10 +787,10 @@ export function spaceOf({ props = {}, thread = null, named = null, lost = false 
  * The chat space a tab belongs to: a task's id in a task's space, `coordinator`
  * in the repository's own, `null` for any other (a plain shell's space).
  */
-export function spaceOfTab(tabId, list = []) {
+export function spaceOfTab(tabId, list = [], served = []) {
   const found = (list ?? []).find((space) => (space?.tabs ?? []).some((tab) => tab?.id === tabId));
   if (!found) return null;
-  const index = spaceIndex([found]);
+  const index = spaceIndex([found], served);
   if (index.coordinator) return COORDINATOR;
   const [task] = [...index.tasks.keys()];
   return task ?? null;
@@ -875,14 +875,14 @@ export function agentOf(chat, terminals = []) {
  * agent) and sits in a space whose chat shprd reads — a task's or the
  * coordinator's. A chat pane switches back while its agent is still running.
  */
-export function paneChat({ pane, terminals = [], spaces = [] } = {}) {
+export function paneChat({ pane, terminals = [], spaces = [], served = [] } = {}) {
   const chatMode = pane?.mod === CHAT_MOD;
   // A task's tab is named for the task and its agent's terminal carries it (`taskOfTab`):
   // the task's chat, never the coordinator's, whatever space the tab sits in. A pane's own
   // props name the space when the app gives them (a task shown inside the coordinator's tab).
   const tabTask = taskOfTab(pane?.tab, spaces, terminals);
   const own = chatMode && pane?.props?.space ? String(pane.props.space) : null;
-  const space = own ?? tabTask ?? spaceOfTab(pane?.tab, spaces);
+  const space = own ?? tabTask ?? spaceOfTab(pane?.tab, spaces, served);
   if (chatMode) {
     const parked = agentOf(pane?.pane, terminals);
     // A task's chat can switch to its agent's terminal even when nothing is parked behind it

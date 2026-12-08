@@ -137,6 +137,72 @@ pub fn store(
     Ok(stored)
 }
 
+/// How long a read that macOS File Provider refuses for now (a file iCloud is
+/// still materializing or uploading) is retried: the waits between tries.
+const RETRY_WAITS_MS: [u64; 6] = [50, 100, 250, 500, 1000, 1000];
+
+/// Whether `err` is the kind a File Provider gives for a moment (EDEADLK,
+/// EAGAIN, EINTR) and not a real refusal.
+fn is_transient(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
+        return true;
+    }
+    // EDEADLK is 11 on macOS and 35 on Linux; EAGAIN is 35 on macOS and 11 on
+    // Linux. Both numbers are transient on either system.
+    matches!(err.raw_os_error(), Some(4 | 11 | 35))
+}
+
+/// Copies `source` to `target`, retrying a transient refusal for about 3 s.
+///
+/// `copy` is the first try (`fs::copy` goes through clonefile/fcopyfile on
+/// macOS, which File Provider files can refuse); when it fails the bytes are
+/// read and written plainly, which File Provider treats differently.
+fn copy_file(
+    source: &Path,
+    target: &Path,
+    copy: &mut dyn FnMut(&Path, &Path) -> std::io::Result<u64>,
+) -> std::io::Result<()> {
+    copy_file_waiting(source, target, copy, &mut |ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms))
+    })
+}
+
+/// [`copy_file`] with the wait injected, so a test does not sleep.
+fn copy_file_waiting(
+    source: &Path,
+    target: &Path,
+    copy: &mut dyn FnMut(&Path, &Path) -> std::io::Result<u64>,
+    wait: &mut dyn FnMut(u64),
+) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let first = match copy(source, target) {
+            Ok(_) => return Ok(()),
+            Err(first) => first,
+        };
+        let (err, retry) = match plain_copy(source, target) {
+            Ok(_) => return Ok(()),
+            Err(second) => {
+                let retry = is_transient(&first) || is_transient(&second);
+                (if is_transient(&second) { second } else { first }, retry)
+            }
+        };
+        let Some(ms) = RETRY_WAITS_MS.get(tries).copied().filter(|_| retry) else {
+            return Err(err);
+        };
+        tries += 1;
+        wait(ms);
+    }
+}
+
+/// An open, read and write copy, with no clone or kernel copy involved.
+fn plain_copy(source: &Path, target: &Path) -> std::io::Result<u64> {
+    let mut from = fs::File::open(source)?;
+    let mut to = fs::File::create(target)?;
+    std::io::copy(&mut from, &mut to)
+}
+
 /// One file copied into the message's folder; `index` keeps two files of one
 /// name apart.
 fn copy_one(
@@ -199,13 +265,31 @@ fn copy_one(
         .or_else(|| source.file_name().and_then(|name| name.to_str()))
         .unwrap_or("file");
     let target = folder.join(format!("{}-{}", index + 1, safe_name(wanted)));
-    fs::copy(source, &target).map_err(|err| {
+    copy_file(source, &target, &mut |from, to| fs::copy(from, to))
+        .map_err(|err| copy_rejection(source, &err))?;
+    Ok(target)
+}
+
+/// What a copy that gave up says: a transient refusal names the file and gives
+/// the plain iCloud guidance; any other error is shown as it is.
+fn copy_rejection(source: &Path, err: &std::io::Error) -> ApiReject {
+    if is_transient(err) {
+        ApiReject::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            crate::dto::ErrorCode::Internal,
+            format!(
+                "could not copy attachment {}: macOS would not let shprd read this file yet \
+                 (it may still be syncing to iCloud). Try again in a moment, or attach it by \
+                 dragging it in. Nothing was sent",
+                source.display()
+            ),
+        )
+    } else {
         ApiReject::internal(format!(
             "could not copy attachment {}: {err}. Nothing was sent",
             source.display()
         ))
-    })?;
-    Ok(target)
+    }
 }
 
 /// The folder, under the service's state directory, that uploaded bytes wait in
@@ -381,6 +465,82 @@ mod tests {
             upload: None,
             name: name.map(str::to_owned),
         }
+    }
+
+    fn deadlock() -> std::io::Error {
+        std::io::Error::from_raw_os_error(11)
+    }
+
+    /// A first copy that fails EDEADLK a few times then succeeds still sends.
+    #[test]
+    fn a_transient_refusal_is_retried_until_the_copy_goes_through() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let to = dir.path().join("b");
+        let mut calls = 0;
+        let mut waited = Vec::new();
+        let mut copy = |_: &Path, _: &Path| {
+            calls += 1;
+            if calls <= 3 { Err(deadlock()) } else { Ok(1) }
+        };
+        // The source is missing, so the plain fallback fails too and only the retry can win.
+        let missing = dir.path().join("missing");
+        copy_file_waiting(&missing, &to, &mut copy, &mut |ms| waited.push(ms)).expect("retried");
+        assert_eq!(calls, 4);
+        assert_eq!(waited.len(), 3);
+    }
+
+    /// When the kernel copy fails, a plain read and write still copies.
+    #[test]
+    fn a_failing_fs_copy_falls_back_to_a_plain_copy() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&from, b"bytes").expect("source");
+        let mut copy = |_: &Path, _: &Path| Err(deadlock());
+        copy_file_waiting(&from, &to, &mut copy, &mut |_| {}).expect("fallback");
+        assert_eq!(std::fs::read(&to).expect("copy"), b"bytes");
+    }
+
+    /// A refusal that never clears gives up after the waits and is still transient.
+    #[test]
+    fn a_refusal_that_never_clears_gives_up_with_the_plain_words() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let missing = dir.path().join("missing");
+        let target = dir.path().join("b");
+        let mut copy = |_: &Path, _: &Path| Err(deadlock());
+        let mut total = 0;
+        let err = copy_file_waiting(&missing, &target, &mut copy, &mut |ms| total += ms)
+            .expect_err("gives up");
+        assert!((2500..=4000).contains(&total), "waited {total} ms");
+        assert!(is_transient(&err));
+        let source = Path::new("/Users/me/Desktop/Screenshot 2026-12-08 at 3.56.08\u{202f}PM.png");
+        let said = copy_rejection(source, &err).body.message;
+        assert!(
+            said.contains("Screenshot 2026-12-08 at 3.56.08\u{202f}PM.png"),
+            "{said}"
+        );
+        assert!(
+            said.contains("macOS would not let shprd read this file yet"),
+            "{said}"
+        );
+        assert!(said.contains("it may still be syncing to iCloud"), "{said}");
+        assert!(
+            said.contains("Try again in a moment, or attach it by dragging it in"),
+            "{said}"
+        );
+    }
+
+    /// A macOS screenshot name (U+202F before PM, spaces) copies.
+    #[test]
+    fn a_name_with_a_narrow_space_and_spaces_copies() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let from = dir
+            .path()
+            .join("Screenshot 2026-12-08 at 3.56.08\u{202f}PM.png");
+        std::fs::write(&from, b"png").expect("source");
+        let folder = dir.path().join("msg");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let stored = copy_one(&folder, dir.path(), true, 0, &item(&from, None)).expect("copied");
+        assert_eq!(std::fs::read(stored).expect("copy"), b"png");
     }
 
     /// Nothing removed a message's attachment folder, so a chat-heavy folder only

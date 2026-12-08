@@ -1686,6 +1686,12 @@ test("seenWith notes shprd's spaces so Shepherdr never adds an Assistant to them
   ];
   assert.deepEqual(seenWith(["b"], spaces), ["b", "a"]);
   assert.equal(seenWith(["a", "b"], spaces), null);
+  // A bare-named space (the repository's own name) is shprd's too: its coordinator tab says so.
+  const bare = [
+    { id: "r", name: "jmanager", tabs: [{ id: "shprd-coordinator-r" }] },
+    { id: "b", name: "sweatbrain", tabs: [{ id: "assist" }] },
+  ];
+  assert.deepEqual(seenWith([], bare), ["r"]);
   assert.equal(seenWith(null, spaces), null, "Shepherdr has not started the list: it notes every space itself");
 });
 

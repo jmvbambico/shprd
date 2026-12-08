@@ -102,3 +102,33 @@ export async function fromClipboard(now = Date.now()) {
 export function forget(file) {
   if (file?.temp && String(file.path).startsWith(`${pasteDir()}/`)) exec("rm", ["-f", file.path]).catch(() => {});
 }
+
+/** Whether a refusal is the service's "macOS would not let shprd read this file yet" (a file iCloud is still syncing). */
+export function isSyncing(err) {
+  return err?.status === 503 && /still be syncing to iCloud/.test(String(err?.message ?? ""));
+}
+
+/**
+ * Uploads each file's bytes to the service, for a send the service could not read by path.
+ * The window is a foreground app, so macOS lets it read a file iCloud is still syncing; the
+ * bytes go over the service's upload endpoint and the message then names the upload ids
+ * (`attachments[].upload`), so the service never reopens the iCloud path. Answers entries
+ * carrying `upload`; a pasted temporary file is still sent by path.
+ */
+export async function uploadBytes(client, list) {
+  const out = [];
+  for (const file of list ?? []) {
+    if (file?.temp) {
+      out.push(file);
+      continue;
+    }
+    const name = file.name || base(file.path);
+    const r = await exec("base64", ["-i", file.path]);
+    if (r.code !== 0) throw new Error(`Couldn't read ${name} either. Wait for iCloud to finish syncing it, then try again.`);
+    const raw = atob(String(r.stdout).replace(/\s+/g, ""));
+    const bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+    const upload = await client.upload(name, bytes);
+    out.push({ upload, name, image: file.image, temp: false, from: file });
+  }
+  return out;
+}

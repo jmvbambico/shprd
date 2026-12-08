@@ -22,7 +22,7 @@
 // every mod folder that imports it. Edit the source, never a copy.
 
 import { matches, secondLine } from "./board.js";
-import { KIND, coordinatorRow, spaceIndex, splitSpaceName } from "./spaces.js";
+import { KIND, coordinatorRow, shprdSpaceName, spaceIndex } from "./spaces.js";
 import { STATUS, STATUS_ORDER, roleTitle } from "./tokens.js";
 
 /** The popup's measurements, Shepherdr's: 620 × 480 at the top, offset 56. */
@@ -81,7 +81,7 @@ function rank(task) {
  */
 export function jumpItems(state, list = [], query = "", mode = null) {
   const q = String(query ?? "").trim();
-  const index = spaceIndex(list);
+  const index = spaceIndex(list, state?.spaces);
   const out = [];
   // A palette pick lists tasks only (Accept: the Ready ones).
   const picking = mode === "accept" || mode === "open";
@@ -102,7 +102,7 @@ export function jumpItems(state, list = [], query = "", mode = null) {
     }
   }
   for (const space of picking ? [] : list ?? []) {
-    if (splitSpaceName(space?.name).kind !== "other") continue;
+    if (shprdSpaceName(space, state?.spaces).kind !== "other") continue;
     if (!matches(q, space.name, space.folder)) continue;
     out.push({
       kind: "space",
