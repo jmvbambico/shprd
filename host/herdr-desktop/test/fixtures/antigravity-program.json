@@ -1,0 +1,66 @@
+{
+  "id": "antigravity",
+  "name": "Antigravity",
+  "installed": true,
+  "vendor": "google",
+  "multi_model": false,
+  "needs_provider": false,
+  "models": [
+    {
+      "id": "gemini-4-hydrogen-high",
+      "name": "gemini-4-hydrogen-high",
+      "efforts": [],
+      "fast": false
+    },
+    {
+      "id": "gemini-4-hydrogen-xhigh",
+      "name": "gemini-4-hydrogen-xhigh",
+      "efforts": [],
+      "fast": false
+    },
+    {
+      "id": "gemini-4-hydrogen-medium",
+      "name": "gemini-4-hydrogen-medium",
+      "efforts": [],
+      "fast": false
+    },
+    {
+      "id": "gemini-4-hydrogen-low",
+      "name": "gemini-4-hydrogen-low",
+      "efforts": [],
+      "fast": false
+    }
+  ],
+  "models_source": "command",
+  "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
+  "fast": false,
+  "permissions": [
+    {
+      "id": "plan",
+      "label": "Plan"
+    },
+    {
+      "id": "accept-edits",
+      "label": "Accept edits"
+    },
+    {
+      "id": "auto",
+      "label": "Auto"
+    },
+    {
+      "id": "sandbox",
+      "label": "Sandbox"
+    },
+    {
+      "id": "full",
+      "label": "Full access"
+    }
+  ],
+  "default_permission": "plan"
+}

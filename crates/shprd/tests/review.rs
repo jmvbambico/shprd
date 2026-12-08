@@ -274,3 +274,17 @@ fn review_refuses_a_worker_on_a_router() {
     );
     assert!(stderr.contains("--degraded"), "{stderr}");
 }
+
+#[test]
+fn review_accepts_an_antigravity_reviewer_for_a_claude_worker() {
+    // Antigravity's models are Google's: a different vendor from a Claude
+    // worker, so the cross-vendor rule is not what stops this review.
+    let scratch = Scratch::new(Some("antigravity/gemini-4-hydrogen-high"));
+    plan(&scratch);
+    reported(&scratch, "claude/claude-opus-5-5");
+
+    let output = run(&scratch, &["agent", "review", "--task", "T1"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("family"), "{stderr}");
+    assert!(!stderr.contains("different vendor"), "{stderr}");
+}

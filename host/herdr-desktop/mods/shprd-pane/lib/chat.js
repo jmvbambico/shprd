@@ -759,15 +759,6 @@ export function tailMoved(prev, next) {
   return next.size > prev.size ? "grew" : null;
 }
 
-/**
- * Whether a not-at-bottom reading is the person scrolling away: not when the
- * content grew under a view that did not move up (a new message not yet scrolled to).
- */
-export function scrolledAway(prev, now) {
-  if (!prev) return true;
-  return !(now.content > prev.content && now.y >= prev.y - 1);
-}
-
 /** The index of the first card row, or -1: what "open at its card" scrolls to. */
 export function firstCard(rows) {
   return rows.findIndex((row) => row.kind === "card");

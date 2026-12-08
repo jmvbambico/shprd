@@ -65,7 +65,7 @@ describe("the button and the rows", () => {
 
   it("lists the tab's models, searches every program, and offers a typed id", () => {
     expect(modelRows(menus, "claude", "").map((r) => r.id)).toEqual(["opus", "haiku"]);
-    expect(modelRows(menus, "claude", "hai").map((r) => r.id)).toEqual(["haiku", "hai"]);
+    expect(modelRows(menus, "claude", "hai").map((r) => r.id)).toEqual(["haiku", "hai", "hai"]);
     expect(modelRows(menus, "codex", "")).toEqual([]);
     expect(modelRows(menus, "codex", "gpt-6")).toEqual([{ agent: "codex", id: "gpt-6", name: "Use gpt-6", typed: true }]);
   });
@@ -73,7 +73,7 @@ describe("the button and the rows", () => {
   it("offers a typed id only when the word is not already a listed model's id or name", () => {
     expect(modelRows(menus, "claude", "Opus 5.5").map((r) => r.id)).toEqual(["opus"]);
     expect(modelRows(menus, "claude", "opus").map((r) => r.typed)).toEqual([false]);
-    expect(modelRows(menus, "claude", "opu").map((r) => r.id)).toEqual(["opus", "opu"]);
+    expect(modelRows(menus, "claude", "opu").map((r) => r.id)).toEqual(["opus", "opu", "opu"]);
   });
 
   it("offers only the levels the model takes", () => {

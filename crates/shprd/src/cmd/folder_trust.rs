@@ -114,6 +114,26 @@ pub(crate) fn trust_args(program: &str, folder: &Path) -> Vec<String> {
         ],
         // "Trust project-local files for this run".
         "pi" => vec!["--approve".to_string()],
+        // `--settings '{"trustedWorkspaces":["<folder>"]}'`: session-only, so
+        // agy's own settings.json is never written. agy asks "Do you trust the
+        // contents of this project?" in every folder it has not seen (a parent
+        // does not cover a child, and `--dangerously-skip-permissions` does not
+        // skip it). One argv element of JSON built by serde, so a path with a
+        // quote or a space stays valid. Both spellings of the folder are named,
+        // since the system may resolve it (`/tmp` is `/private/tmp`).
+        "antigravity" => {
+            let mut folders = vec![folder.display().to_string()];
+            if let Ok(real) = folder.canonicalize() {
+                let real = real.display().to_string();
+                if !folders.contains(&real) {
+                    folders.push(real);
+                }
+            }
+            vec![
+                "--settings".to_string(),
+                serde_json::json!({ "trustedWorkspaces": folders }).to_string(),
+            ]
+        }
         _ => Vec::new(),
     }
 }
@@ -792,6 +812,18 @@ mod tests {
     #[test]
     fn pi_is_approved_and_opencode_has_nothing_to_say() {
         assert_eq!(trust_args("pi", Path::new("/w")), ["--approve"]);
+
+        // agy: one `--settings` element of valid JSON, session-only.
+        let args = trust_args("antigravity", Path::new("/work/shop"));
+        assert_eq!(args[0], "--settings");
+        assert_eq!(args.len(), 2);
+        let value: serde_json::Value = serde_json::from_str(&args[1]).expect("valid JSON");
+        assert_eq!(value, json!({"trustedWorkspaces": ["/work/shop"]}));
+        // A quote and a space in the path stay valid JSON.
+        let odd = Path::new("/work/my \"shop\"");
+        let args = trust_args("antigravity", odd);
+        let value: serde_json::Value = serde_json::from_str(&args[1]).expect("valid JSON");
+        assert_eq!(value["trustedWorkspaces"][0], "/work/my \"shop\"");
         assert!(trust_args("opencode", Path::new("/w")).is_empty());
     }
 

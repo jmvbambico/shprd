@@ -724,12 +724,9 @@ fn adopt_live_worker(
                 let escalation = EventKind::Escalated {
                     task: Some(task.id.clone()),
                     body: shprd_views::cards::BRIEF_LOST.to_string(),
-                    default_action: match delivery.blocked_by(&pick.agent) {
-                        Some(cause) => {
-                            format!("{cause}: answer it in the tab, then resend the brief")
-                        }
-                        None => "resend the brief".to_string(),
-                    },
+                    default_action: delivery
+                        .blocked_action(&pick.agent)
+                        .unwrap_or_else(|| "resend the brief".to_string()),
                 };
                 if let Err(err) = env.ctx.commit(escalation) {
                     eprintln!("warning: could not record the escalation: {err}");
@@ -1346,10 +1343,9 @@ fn hand_over(
     let escalation = EventKind::Escalated {
         task: Some(task.to_string()),
         body: shprd_views::cards::BRIEF_LOST.to_string(),
-        default_action: match delivery.blocked_by(&pick.agent) {
-            Some(cause) => format!("{cause}: answer it in the tab, then resend the brief"),
-            None => "resend the brief".to_string(),
-        },
+        default_action: delivery
+            .blocked_action(&pick.agent)
+            .unwrap_or_else(|| "resend the brief".to_string()),
     };
     if let Err(err) = env.ctx.commit(escalation) {
         eprintln!("warning: could not record the escalation: {err}");
@@ -5289,7 +5285,7 @@ project_dirs = []
             .iter()
             .map(|program| program.spec.id.as_str())
             .collect();
-        for id in ["claude", "codex", "kilo", "opencode", "pi"] {
+        for id in ["antigravity", "claude", "codex", "kilo", "opencode", "pi"] {
             assert!(
                 ids.contains(&id),
                 "{id} is not in the shipped harness table: {ids:?}"
@@ -9403,7 +9399,7 @@ project_dirs = []
         let message = refused.to_string();
         assert!(message.contains("not-a-cli"), "{message}");
         assert!(
-            message.contains("claude, codex, kilo, opencode, pi"),
+            message.contains("antigravity, claude, codex, kilo, opencode, pi"),
             "{message}"
         );
         assert!(
@@ -9640,6 +9636,33 @@ impl std::error::Error for AlreadyStarting {}
 mod tests {
     use super::*;
     use shprd_agents::skills::Role as SkillRole;
+
+    /// SHP-300: every Antigravity launch (worker worktree, coordinator repo,
+    /// reviewer packet; resume goes through the same three) names its own folder
+    /// as one session-only `--settings` element, and writes no file.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn every_antigravity_role_trusts_its_own_folder_by_one_settings_argument() {
+        let home = tempfile::tempdir().expect("home");
+        let base_env: BTreeMap<String, String> =
+            [("HOME".to_string(), home.path().display().to_string())].into();
+        for folder in [
+            "/wt/shprd/m14.9/SHP-300",  // worker
+            "/work/my repo",            // coordinator: a space
+            "/packets/it's \"packet\"", // reviewer: quotes
+        ] {
+            let mut argv = vec!["agy".to_string(), "--mode".to_string(), "plan".to_string()];
+            trust_launch_folder("antigravity", Path::new(folder), &base_env, &mut argv);
+            assert_eq!(argv.len(), 5, "{argv:?}");
+            assert_eq!(argv[3], "--settings");
+            let settings: serde_json::Value =
+                serde_json::from_str(&argv[4]).expect("one element of valid JSON");
+            assert_eq!(settings["trustedWorkspaces"][0], folder);
+        }
+        let left: Vec<_> = std::fs::read_dir(home.path()).expect("dir").collect();
+        assert!(left.is_empty(), "nothing is written: {left:?}");
+    }
+
     use shprd_core::event::{Finding, Severity};
     use shprd_core::state::{GateResult, TaskStatus};
 

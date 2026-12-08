@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn loads_every_shipped_harness_by_id() {
-        for id in ["claude", "codex", "kilo", "opencode", "pi"] {
+        for id in ["antigravity", "claude", "codex", "kilo", "opencode", "pi"] {
             let harness = load(id);
             assert_eq!(harness.id(), id);
             assert_eq!(harness.path(), harness_dir().join(format!("{id}.toml")));
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_program_without_a_brief_flag_takes_it_as_its_first_message() {
-        for id in ["kilo", "opencode"] {
+        for id in ["antigravity", "kilo", "opencode"] {
             let harness = load(id);
             assert_eq!(harness.brief().delivery, BriefDelivery::FirstMessage);
             assert_eq!(harness.brief_args(), None);
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn every_harness_names_its_status_sources_in_order() {
-        for id in ["claude", "codex", "kilo", "opencode", "pi"] {
+        for id in ["antigravity", "claude", "codex", "kilo", "opencode", "pi"] {
             let harness = load(id);
             assert!(
                 harness.status_sources().len() >= 2,
@@ -355,7 +355,7 @@ mod tests {
             "pi answers the 7501 query with `state=idle` on its own"
         );
         assert!(!load("pi").status_needs_the_host());
-        for id in ["claude", "codex", "kilo", "opencode"] {
+        for id in ["antigravity", "claude", "codex", "kilo", "opencode"] {
             assert!(
                 !load(id).status_sources().contains(&StatusSource::Osc7501),
                 "{id} emits no 7501 report (verified live), so it must not claim one"
@@ -369,14 +369,14 @@ mod tests {
 
     /// The programs whose every status source is a plugin or hook, which a core
     /// without `pane.report_agent` cannot hear from (M10 gate, bug 3).
-    const PLUGIN_ONLY: [&str; 5] = ["claude", "codex", "kilo", "opencode", "pi"];
+    const PLUGIN_ONLY: [&str; 6] = ["antigravity", "claude", "codex", "kilo", "opencode", "pi"];
 
     #[test]
     fn every_harness_names_the_line_its_tui_prints_when_it_can_take_a_turn() {
         // The readiness fallback is per program, not per code path: without it a
         // program the host cannot report has no way at all to be seen as up, and
         // its brief waits out the whole timeout and is then reported missing.
-        for id in ["claude", "codex", "kilo", "opencode", "pi"] {
+        for id in ["antigravity", "claude", "codex", "kilo", "opencode", "pi"] {
             let harness = load(id);
             assert!(
                 !harness.ready_lines().is_empty(),
@@ -401,6 +401,7 @@ mod tests {
         assert_eq!(load("opencode").ready_lines(), ["Ask anything"]);
         assert_eq!(load("kilo").ready_lines(), ["Ask anything"]);
         assert_eq!(load("codex").ready_lines(), ["Ask Codex to do anything"]);
+        assert_eq!(load("antigravity").ready_lines(), ["? for shortcuts"]);
         assert!(load("pi").ready_lines().iter().any(|line| line == "0.0%/"));
         assert!(
             load("claude")
@@ -465,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_program_with_no_ask_hook_says_so() {
-        for id in ["kilo", "opencode", "pi"] {
+        for id in ["antigravity", "kilo", "opencode", "pi"] {
             let harness = load(id);
             assert!(!harness.asks().supported, "{id}");
             assert_eq!(harness.asks().format, AskHookConfig::Unsupported, "{id}");
@@ -475,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_program_with_modes_says_which_one_is_the_default() {
-        for id in ["claude", "codex"] {
+        for id in ["antigravity", "claude", "codex"] {
             let harness = load(id);
             let permissions = harness.permissions();
             assert!(!permissions.modes.is_empty(), "{id}");
@@ -502,7 +503,7 @@ mod tests {
             claude.fast().args(false),
             ["--settings", "{\"fastMode\":false}"].map(str::to_owned)
         );
-        for id in ["codex", "kilo", "opencode", "pi"] {
+        for id in ["antigravity", "codex", "kilo", "opencode", "pi"] {
             assert!(!load(id).fast().available(), "{id} takes no fast switch");
         }
     }

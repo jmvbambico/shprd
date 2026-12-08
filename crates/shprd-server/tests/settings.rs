@@ -699,7 +699,10 @@ async fn every_harness_is_accepted_in_every_slot() {
         .iter()
         .map(|entry| entry["id"].as_str().expect("id").to_owned())
         .collect();
-    assert_eq!(programs, ["claude", "codex", "kilo", "opencode", "pi"]);
+    assert_eq!(
+        programs,
+        ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+    );
     for role in ["worker", "reviewer"] {
         for position in [0usize, 1] {
             for program in &programs {
@@ -907,4 +910,101 @@ async fn a_repo_program_switch_goes_through_with_values_that_fit_it() {
         "bypassPermissions"
     );
     assert!(fixture.settings_text().contains("bypassPermissions"));
+}
+
+/// SHP-301: the person's real state: the reviewer on Pi at Everywhere only (model,
+/// read-only mode and the same Pi line in `agents`), the worker's program set by this
+/// repository over Pi at Everywhere. The writes the old desktop made for "Codex ·
+/// gpt-6-luna".
+#[tokio::test]
+async fn a_reviewer_on_pi_switches_to_codex_and_its_model() {
+    let fixture = Fixture::new();
+    let pi = "Command Code/z-ai/glm-5.3-flash";
+    for (key, value, for_repo) in [
+        ("roles.worker.agent", json!("claude"), true),
+        ("roles.worker.model", json!("sonnet"), true),
+        ("roles.worker.agent", json!("pi"), false),
+        (
+            "roles.worker.model",
+            json!("Command Code/deepseek/deepseek-v4.1-flash"),
+            false,
+        ),
+        ("roles.reviewer.agent", json!("pi"), false),
+        ("roles.reviewer.model", json!(pi), false),
+        ("roles.reviewer.perm", json!("read-only"), false),
+        (
+            "roles.reviewer.agents",
+            json!([format!("pi|{pi}|||read-only")]),
+            false,
+        ),
+    ] {
+        let (status, reply) = fixture
+            .put(json!({"key": key, "value": value, "for_repo": for_repo}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{key}: {reply}");
+    }
+    // The repository's own table, as written before the pick.
+    let repo_tables = |text: &str| {
+        let mut keep = false;
+        text.lines()
+            .filter(|line| {
+                if line.starts_with('[') {
+                    keep = line.starts_with("[repos");
+                }
+                keep
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let repo_before = repo_tables(&fixture.settings_text());
+    assert!(repo_before.contains("sonnet"), "{repo_before}");
+    for write in [
+        json!({"key": "roles.reviewer.model", "value": null}),
+        json!({"key": "roles.reviewer.perm", "value": null}),
+        json!({"key": "roles.reviewer.agent", "value": "codex"}),
+        json!({"key": "roles.reviewer.model", "value": "gpt-6-luna"}),
+        json!({"key": "roles.reviewer.perm", "value": "read-only"}),
+        json!({"key": "roles.reviewer.agents", "value": []}),
+    ] {
+        let (status, reply) = fixture.put(write.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{write}: {reply}");
+    }
+    let text = fixture.settings_text();
+    assert!(text.contains("agent = \"codex\""), "{text}");
+    assert!(text.contains("model = \"gpt-6-luna\""), "{text}");
+    assert_eq!(
+        repo_tables(&text),
+        repo_before,
+        "the repository's entry is untouched"
+    );
+    assert_eq!(fixture.settings().await["problems"], json!([]));
+}
+
+/// SHP-301: an Everywhere write is judged on the person's own layer alone: the
+/// repository's worker (claude) does not make Everywhere's Claude reviewer pass, and
+/// Everywhere's worker does not need to fit what the repository holds.
+#[tokio::test]
+async fn an_everywhere_write_is_judged_without_the_repositorys_values() {
+    let fixture = Fixture::new();
+    for (key, value, for_repo) in [
+        ("roles.worker.agent", json!("claude"), true),
+        ("roles.worker.agent", json!("codex"), false),
+        ("roles.reviewer.agent", json!("claude"), false),
+    ] {
+        let (status, reply) = fixture
+            .put(json!({"key": key, "value": value, "for_repo": for_repo}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{key}: {reply}");
+    }
+    // Everywhere itself holds codex for the worker, so Claude as its reviewer is another vendor.
+    let (_, reply) = fixture
+        .put(json!({"key": "roles.reviewer.agent", "value": "codex"}))
+        .await;
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("are both"),
+        "Everywhere's own worker is codex: {reply}"
+    );
 }

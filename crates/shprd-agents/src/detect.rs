@@ -133,6 +133,7 @@ pub fn vendor_name(vendor: Vendor) -> &'static str {
     match vendor {
         Vendor::Anthropic => "anthropic",
         Vendor::Openai => "openai",
+        Vendor::Google => "google",
         Vendor::Opencode => "opencode",
         Vendor::Kilo => "kilo",
         Vendor::Pi => "pi",
@@ -626,7 +627,8 @@ fn read_signin(how: SigninOutput, output: &Output) -> SignIn {
 }
 
 /// Whether a probe's words say the account is signed out: `claude auth status`
-/// prints `"loggedIn": false`, `codex login status` prints "Not logged in".
+/// prints `"loggedIn": false`, `codex login status` prints "Not logged in",
+/// `agy models` prints "Error: Please sign in to view available models.".
 fn says_signed_out(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
     let squeezed: String = lowered.split_whitespace().collect();
@@ -638,6 +640,7 @@ fn says_signed_out(text: &str) -> bool {
             "not authenticated",
             "no credentials",
             "login required",
+            "please sign in",
         ]
         .iter()
         .any(|phrase| lowered.contains(phrase))
@@ -1030,6 +1033,45 @@ project_dirs = []
         assert_eq!(found.vendor, Vendor::Pi);
     }
 
+    /// The shipped Antigravity spec against a stand-in `agy` that answers like
+    /// 1.5.25: `--version` prints the version, `models` lists the catalog when
+    /// signed in and refuses with exit 1 and its own words when not.
+    #[test]
+    fn the_shipped_antigravity_spec_detects_a_stand_in_agy() {
+        let dir = match TempDir::new() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let agy = crate::spec::load_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness"),
+        )
+        .ok()
+        .and_then(|specs| specs.into_iter().find(|spec| spec.id == "antigravity"))
+        .unwrap_or_else(|| panic!("the antigravity spec ships"));
+        write_script(
+            dir.path(),
+            "agy",
+            "case \"$1\" in\n  --version) echo '1.5.25' ;;\n  models) echo 'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)' ;;\nesac",
+        );
+        let found = detect_with(&agy, &path_of(dir.path()), &[], None, patient());
+        assert_eq!(found.binary, Some(dir.path().join("agy")));
+        assert_eq!(found.version.as_deref(), Some("1.5.25"));
+        assert_eq!(found.signin, SignIn::SignedIn);
+        assert_eq!(found.vendor, Vendor::Google);
+        assert_eq!(vendor_name(found.vendor), "google");
+
+        write_script(
+            dir.path(),
+            "agy",
+            "case \"$1\" in\n  --version) echo '1.5.25' ;;\n  models) echo 'Error: Please sign in to view available models. Launch the CLI without arguments to sign in.' >&2; exit 1 ;;\nesac",
+        );
+        let out = detect_with(&agy, &path_of(dir.path()), &[], None, patient());
+        assert_eq!(out.signin, SignIn::SignedOut);
+
+        let none = detect_with(&agy, "/nonexistent", &[], None, patient());
+        assert_eq!(none.binary, None);
+    }
+
     #[test]
     fn detects_a_signed_out_cli() {
         let dir = match TempDir::new() {
@@ -1163,6 +1205,7 @@ project_dirs = []
         assert_eq!(how("opencode"), Some(SigninOutput::ProviderList));
         assert_eq!(how("kilo"), Some(SigninOutput::ProviderList));
         assert_eq!(how("claude"), Some(SigninOutput::ExitCode));
+        assert_eq!(how("antigravity"), Some(SigninOutput::ExitCode));
     }
 
     #[test]

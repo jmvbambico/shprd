@@ -163,8 +163,10 @@ test("a pick writes program, model and level in order, and none of what did not 
   const after = chooseModel(menus, before, "claude", "sonnet");
   assert.deepEqual(selectionWrites("worker", before, after).map((w) => w.key), ["roles.worker.model"]);
   assert.equal(selectionLabel(menus, { ...before, effort: "high" }, ROSTER).includes("High"), true);
-  assert.deepEqual(modelRows(menus, "codex", "gpt-6-luna"), [
-    { agent: "codex", id: "gpt-6-luna", name: "Use gpt-6-luna", typed: true },
+  // The tab's program first, then every other program with no listed models (a typed id is the only way to a model there).
+  assert.deepEqual(modelRows(menus, "codex", "gpt-6-luna").map((row) => [row.agent, row.id, row.typed]), [
+    ["codex", "gpt-6-luna", true],
+    ["pi", "gpt-6-luna", true],
   ]);
   assert.ok(levelsFor(menus, before).length > 0);
 });

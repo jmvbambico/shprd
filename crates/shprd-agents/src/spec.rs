@@ -235,6 +235,8 @@ pub enum Vendor {
     Anthropic,
     /// OpenAI (Codex).
     Openai,
+    /// Google (Antigravity CLI).
+    Google,
     /// OpenCode.
     Opencode,
     /// Kilo, an OpenCode fork.
@@ -552,6 +554,12 @@ pub enum TranscriptFormat {
     /// OpenCode's database: `session`, `message` and `part` tables in one SQLite
     /// file, which is what 1.18.35 writes and what a chat reads.
     OpencodeSqlite,
+    /// Antigravity's `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl`:
+    /// one JSON step a line (`USER_INPUT`, `PLANNER_RESPONSE` with its
+    /// `tool_calls`, `GENERIC` tool results). The folder is named for the
+    /// conversation, and `cache/last_conversations.json` maps a working
+    /// directory to its newest conversation.
+    AntigravityJsonl,
 }
 
 /// Placeholders allowed in a [`RecordsSpec::location`] pattern.
@@ -1806,7 +1814,7 @@ project_dirs = []
 "#;
 
     #[test]
-    fn loads_five_specs_with_unique_ids() {
+    fn loads_six_specs_with_unique_ids() {
         let specs = match load_dir(&harness_dir()) {
             Ok(specs) => specs,
             Err(error) => panic!("harness data should load: {error}"),
@@ -1814,8 +1822,11 @@ project_dirs = []
         let mut ids: Vec<&str> = specs.iter().map(|spec| spec.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(specs.len(), 5);
-        assert_eq!(ids, ["claude", "codex", "kilo", "opencode", "pi"]);
+        assert_eq!(specs.len(), 6);
+        assert_eq!(
+            ids,
+            ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+        );
     }
 
     #[test]
@@ -1824,7 +1835,7 @@ project_dirs = []
             Ok(specs) => specs,
             Err(error) => panic!("harness data should load: {error}"),
         };
-        assert_eq!(specs.len(), 5);
+        assert_eq!(specs.len(), 6);
         for spec in &specs {
             if let Err(error) = spec.validate() {
                 panic!("{} should validate: {error}", spec.id);

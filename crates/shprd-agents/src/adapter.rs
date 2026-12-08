@@ -648,6 +648,73 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_gets_its_model_effort_and_mode_and_types_the_brief() {
+        let launch = plan(
+            "antigravity",
+            Pick {
+                model: Some("gemini-4-hydrogen-high".to_owned()),
+                effort: Some("xhigh".to_owned()),
+                perm: Some("accept-edits".to_owned()),
+                ..pick("antigravity")
+            },
+        );
+        assert_eq!(
+            launch.argv,
+            argv(&[
+                "agy",
+                "--model",
+                "gemini-4-hydrogen-high",
+                "--effort",
+                "xhigh",
+                "--mode",
+                "accept-edits",
+            ])
+        );
+        assert_eq!(launch.brief, BriefRoute::Typed);
+    }
+
+    #[test]
+    fn antigravity_modes_map_to_agys_own_flags() {
+        for (mode, flags) in [
+            ("plan", &["--mode", "plan"][..]),
+            ("accept-edits", &["--mode", "accept-edits"][..]),
+            ("auto", &["--mode", "auto"][..]),
+            ("sandbox", &["--sandbox"][..]),
+            ("full", &["--dangerously-skip-permissions"][..]),
+        ] {
+            let launch = plan(
+                "antigravity",
+                Pick {
+                    perm: Some(mode.to_owned()),
+                    ..pick("antigravity")
+                },
+            );
+            let mut want = vec!["agy"];
+            want.extend_from_slice(flags);
+            assert_eq!(launch.argv, argv(&want), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn antigravity_with_no_mode_starts_in_plan_and_resumes_by_conversation() {
+        let launch = plan("antigravity", pick("antigravity"));
+        assert_eq!(launch.argv, argv(&["agy", "--mode", "plan"]));
+        let harness = harness("antigravity");
+        assert_eq!(
+            harness.spec().launch.resume_args.as_deref(),
+            Some(argv(&["--conversation", "{session}"]).as_slice())
+        );
+        assert_eq!(
+            harness.spec().launch.reviewer_args.as_deref(),
+            Some(argv(&["--mode", "accept-edits", "--sandbox"]).as_slice())
+        );
+        assert_eq!(
+            harness.spec().launch.auto_approve.as_deref(),
+            Some(argv(&["--dangerously-skip-permissions"]).as_slice())
+        );
+    }
+
+    #[test]
     fn a_role_that_names_no_mode_gets_the_programs_default() {
         let claude = plan("claude", pick("claude"));
         assert_eq!(
@@ -675,7 +742,7 @@ mod tests {
 
     #[test]
     fn every_mode_of_every_program_reaches_the_argv() {
-        for id in ["claude", "codex", "pi", "opencode", "kilo"] {
+        for id in ["claude", "codex", "pi", "opencode", "kilo", "antigravity"] {
             let harness = harness(id);
             let modes: Vec<PermissionMode> = harness.permissions().modes.clone();
             assert!(!modes.is_empty(), "{id} should have modes");
@@ -705,7 +772,7 @@ mod tests {
 
     #[test]
     fn every_program_takes_its_brief_the_way_its_harness_says() {
-        for id in ["claude", "codex", "pi", "opencode", "kilo"] {
+        for id in ["claude", "codex", "pi", "opencode", "kilo", "antigravity"] {
             let harness = harness(id);
             let launch = plan(id, pick(id));
             let wanted = match harness.brief().delivery {
@@ -946,7 +1013,7 @@ mod tests {
 
     #[test]
     fn a_valid_pick_passes_for_every_program() {
-        for id in ["claude", "codex", "pi", "opencode", "kilo"] {
+        for id in ["claude", "codex", "pi", "opencode", "kilo", "antigravity"] {
             let harness = harness(id);
             let modes = harness.permissions().modes.clone();
             let pick = Pick {

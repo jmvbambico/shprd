@@ -194,9 +194,36 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     }
   }, [allRows.length, allRows[allRows.length - 1]?.key, tailSize, space, atBottom]);
 
+  // SHP-303: following lets go only on the person's own input (wheel up, touch, a
+  // scroll key, a press on the scrollbar), never on what an offset looks like: a
+  // reply laid out taller or a collapse clamping the offset is layout, and a
+  // following chat goes back to its end. Reaching the bottom follows again.
+  const grabbed = useRef(false);
+  function letGo() {
+    pinned.current = false;
+  }
+  // A release outside the scroller never reaches its onPointerUp: end the grab anywhere.
+  useEffect(() => {
+    const end = () => {
+      grabbed.current = false;
+    };
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    return () => {
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
+  }, []);
+
   function onScroll(el: HTMLDivElement) {
     const fromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    pinned.current = atBottom && fromBottom < 48;
+    if (atBottom && fromBottom < 48) {
+      pinned.current = true;
+    } else if (grabbed.current) {
+      pinned.current = false;
+    } else if (pinned.current && atBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
     const top = el.scrollTop < 240;
     setNearTop(top);
     if (top) {
@@ -286,7 +313,22 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       <div
         className="chat-rows"
         ref={scroller}
+        tabIndex={0}
         onScroll={(event) => onScroll(event.currentTarget)}
+        onWheel={(event) => {
+          if (event.deltaY < 0) letGo();
+        }}
+        onTouchMove={letGo}
+        onKeyDown={(event) => {
+          if (["PageUp", "Home", "ArrowUp"].includes(event.key)) letGo();
+        }}
+        onPointerDown={(event) => {
+          // A press on the scroller itself (not a row) is the scrollbar's thumb or track.
+          grabbed.current = event.target === event.currentTarget;
+        }}
+        onPointerUp={() => {
+          grabbed.current = false;
+        }}
       >
         {loading && chat.messages.length === 0 ? (
           <p className="chat-empty" role="status" aria-busy="true">

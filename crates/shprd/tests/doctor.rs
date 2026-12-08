@@ -95,7 +95,7 @@ impl Setup {
         if let Err(error) = fs::create_dir_all(&bin) {
             panic!("creating {} failed: {error}", bin.display());
         }
-        for name in ["claude", "codex", "opencode", "pi"] {
+        for name in ["agy", "claude", "codex", "opencode", "pi"] {
             write_script(
                 &bin,
                 name,
@@ -617,7 +617,7 @@ fn an_installed_binary_reads_the_data_it_ships() {
         "the source is the binary itself: {text}"
     );
     assert!(
-        text.contains("harness: 5 file(s), embedded"),
+        text.contains("harness: 6 file(s), embedded"),
         "the shipped harness table is named and counted: {text}"
     );
     for kind in ["models", "templates", "skills"] {
@@ -627,7 +627,7 @@ fn an_installed_binary_reads_the_data_it_ships() {
         );
     }
     assert!(
-        text.contains("5 harness spec(s) load and validate"),
+        text.contains("6 harness spec(s) load and validate"),
         "the embedded table loads: {text}"
     );
     assert!(text.contains("compat.toml:"), "{text}");
@@ -659,11 +659,11 @@ fn a_persons_own_harness_is_named_as_an_override() {
     let text = data_section(&stdout(&output));
     assert!(text.contains("data from overrides ("), "{text}");
     assert!(
-        text.contains("harness: 5 file(s): 1 overridden in"),
+        text.contains("harness: 6 file(s): 1 overridden in"),
         "one file is overridden and the rest are still embedded: {text}"
     );
     assert!(
-        text.contains("5 harness spec(s) load and validate"),
+        text.contains("6 harness spec(s) load and validate"),
         "the merged table loads: {text}"
     );
 }

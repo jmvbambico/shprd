@@ -406,6 +406,10 @@ mod tests {
             // A single-model CLI runs its own vendor's models.
             ("claude/claude-opus-5-5", Some("anthropic")),
             ("codex/gpt-5-codex", Some("openai")),
+            // Antigravity is Google's, so it is a different vendor from the rest.
+            ("antigravity/gemini-4-hydrogen-high", Some("google")),
+            ("antigravity", Some("google")),
+            ("antigravity/claude-opus-5-5", None),
             // A multi-model CLI is whatever model it runs.
             (
                 "pi/Command Code/deepseek/deepseek-v4.1-flash",

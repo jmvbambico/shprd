@@ -4,13 +4,14 @@
 // are shprd's plain marks); they draw in the current colour.
 
 import type { ReactNode } from "react";
+import antigravity from "./assets/antigravity.svg?raw";
 import claude from "./assets/claude.svg?raw";
 import codex from "./assets/codex.svg?raw";
 import kilo from "./assets/kilo.svg?raw";
 import opencode from "./assets/opencode.svg?raw";
 import pi from "./assets/pi.svg?raw";
 
-const FILES: Record<string, string> = { claude, codex, kilo, opencode, pi };
+const FILES: Record<string, string> = { antigravity, claude, codex, kilo, opencode, pi };
 
 /** The harness id of a program: `claude/opus` and `claude` are both `claude`. */
 export function programId(program: string | null | undefined): string {

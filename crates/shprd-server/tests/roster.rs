@@ -122,7 +122,10 @@ async fn every_program_the_harness_table_defines_is_offered() {
         .iter()
         .map(|program| program["id"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(ids, ["claude", "codex", "kilo", "opencode", "pi"]);
+    assert_eq!(
+        ids,
+        ["antigravity", "claude", "codex", "kilo", "opencode", "pi"]
+    );
     assert!(roster["note"].is_null(), "{roster}");
 }
 

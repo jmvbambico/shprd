@@ -869,7 +869,10 @@ export const iconFile = (name) => `${ICONS}/${name}.svg`;
  * has none for them, by harness id. Herdr's icons are never copied or changed; an
  * icon Herdr does give always wins.
  */
-export const OWN_HARNESS_ICONS = { kilo: { icon: iconFile("kilo"), tint: true } };
+export const OWN_HARNESS_ICONS = {
+  antigravity: { icon: iconFile("antigravity"), tint: true },
+  kilo: { icon: iconFile("kilo"), tint: true },
+};
 
 /**
  * The harnesses' icons by id (`{ icon, tint }`) from Herdr's known agents, plus
