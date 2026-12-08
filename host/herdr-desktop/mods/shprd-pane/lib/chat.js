@@ -370,11 +370,11 @@ export function status(chat) {
  */
 export function outgoing(space, text, files = []) {
   const words = String(text ?? "").trim();
-  const attached = (files ?? []).filter((file) => typeof file?.path === "string" && file.path !== "");
+  const attached = (files ?? []).filter((file) => (typeof file?.path === "string" && file.path !== "") || (typeof file?.upload === "string" && file.upload !== ""));
   // Files alone are a message: the service names them to the agent.
   if (words === "" && attached.length === 0) return null;
   const body = { space: space || COORDINATOR, text: words };
-  if (attached.length > 0) body.attachments = attached.map((file) => ({ path: file.path, name: file.name }));
+  if (attached.length > 0) body.attachments = attached.map((file) => (file.upload ? { upload: file.upload, name: file.name } : { path: file.path, name: file.name }));
   return body;
 }
 

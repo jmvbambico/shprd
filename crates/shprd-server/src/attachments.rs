@@ -265,26 +265,31 @@ fn copy_one(
         .or_else(|| source.file_name().and_then(|name| name.to_str()))
         .unwrap_or("file");
     let target = folder.join(format!("{}-{}", index + 1, safe_name(wanted)));
-    copy_file(source, &target, &mut |from, to| fs::copy(from, to)).map_err(|err| {
-        if is_transient(&err) {
-            ApiReject::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                crate::dto::ErrorCode::Internal,
-                format!(
-                    "could not copy attachment {}: macOS would not let shprd read this file yet \
-                     (it may still be syncing to iCloud). Try again in a moment, or attach it by \
-                     dragging it in. Nothing was sent",
-                    source.display()
-                ),
-            )
-        } else {
-            ApiReject::internal(format!(
-                "could not copy attachment {}: {err}. Nothing was sent",
-                source.display()
-            ))
-        }
-    })?;
+    copy_file(source, &target, &mut |from, to| fs::copy(from, to))
+        .map_err(|err| copy_rejection(source, &err))?;
     Ok(target)
+}
+
+/// What a copy that gave up says: a transient refusal names the file and gives
+/// the plain iCloud guidance; any other error is shown as it is.
+fn copy_rejection(source: &Path, err: &std::io::Error) -> ApiReject {
+    if is_transient(err) {
+        ApiReject::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            crate::dto::ErrorCode::Internal,
+            format!(
+                "could not copy attachment {}: macOS would not let shprd read this file yet \
+                 (it may still be syncing to iCloud). Try again in a moment, or attach it by \
+                 dragging it in. Nothing was sent",
+                source.display()
+            ),
+        )
+    } else {
+        ApiReject::internal(format!(
+            "could not copy attachment {}: {err}. Nothing was sent",
+            source.display()
+        ))
+    }
 }
 
 /// The folder, under the service's state directory, that uploaded bytes wait in
@@ -507,6 +512,21 @@ mod tests {
             .expect_err("gives up");
         assert!((2500..=4000).contains(&total), "waited {total} ms");
         assert!(is_transient(&err));
+        let source = Path::new("/Users/me/Desktop/Screenshot 2026-12-08 at 3.56.08\u{202f}PM.png");
+        let said = format!("{:?}", copy_rejection(source, &err));
+        assert!(
+            said.contains("Screenshot 2026-12-08 at 3.56.08\u{202f}PM.png"),
+            "{said}"
+        );
+        assert!(
+            said.contains("macOS would not let shprd read this file yet"),
+            "{said}"
+        );
+        assert!(said.contains("it may still be syncing to iCloud"), "{said}");
+        assert!(
+            said.contains("Try again in a moment, or attach it by dragging it in"),
+            "{said}"
+        );
     }
 
     /// A macOS screenshot name (U+202F before PM, spaces) copies.

@@ -1156,9 +1156,9 @@ export default class Chat extends View {
         reply = await this.client.call("POST", "/api/chat", { body });
       } catch (err) {
         // macOS would not let the service read a file iCloud is still syncing: this window
-        // can, so it hands the service its own copies of the bytes and sends once more.
+        // can, so it uploads the bytes and sends once more naming the uploads.
         if (!files.isSyncing(err)) throw err;
-        sentFiles = await files.stageCopies(taken);
+        sentFiles = await files.uploadBytes(this.client, taken);
         reply = await this.client.call("POST", "/api/chat", { body: outgoing(this.space, typed, sentFiles) });
       }
       echo.sent = true;

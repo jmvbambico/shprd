@@ -109,25 +109,26 @@ export function isSyncing(err) {
 }
 
 /**
- * The files as copies this window makes itself, for a send the service could not read by
- * path: the window is a foreground app, so macOS lets it read a file iCloud is still
- * syncing, and the copy sits in the paste folder where the service can read it. Each keeps
- * its own name; a copy is a temporary file that [`forget`] removes once sent.
+ * Uploads each file's bytes to the service, for a send the service could not read by path.
+ * The window is a foreground app, so macOS lets it read a file iCloud is still syncing; the
+ * bytes go over the service's upload endpoint and the message then names the upload ids
+ * (`attachments[].upload`), so the service never reopens the iCloud path. Answers entries
+ * carrying `upload`; a pasted temporary file is still sent by path.
  */
-export async function stageCopies(list, now = Date.now()) {
-  const dir = pasteDir();
+export async function uploadBytes(client, list) {
   const out = [];
-  let n = 0;
   for (const file of list ?? []) {
     if (file?.temp) {
       out.push(file);
       continue;
     }
     const name = file.name || base(file.path);
-    const copy = `${dir}/copy-${now}-${n++}-${name.replace(/[^A-Za-z0-9._-]/g, "_")}`;
-    const r = await exec("sh", ["-c", 'mkdir -p "$1" && exec cp -f "$2" "$3"', "x", dir, file.path, copy]);
+    const r = await exec("base64", ["-i", file.path]);
     if (r.code !== 0) throw new Error(`Couldn't read ${name} either. Wait for iCloud to finish syncing it, then try again.`);
-    out.push({ path: copy, name, image: file.image, temp: true, from: file });
+    const raw = atob(String(r.stdout).replace(/\s+/g, ""));
+    const bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+    const upload = await client.upload(name, bytes);
+    out.push({ upload, name, image: file.image, temp: false, from: file });
   }
   return out;
 }

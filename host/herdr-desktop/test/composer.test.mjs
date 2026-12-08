@@ -73,9 +73,13 @@ function panel({ refuse = false, syncing = false, state = { tasks: [], needs: []
     restartCoordinator: async () => {
       calls.push({ method: "RESTART" });
     },
+    upload: async (name, bytes) => {
+      calls.push({ method: "UPLOAD", path: name, body: Array.from(bytes) });
+      return "up-1";
+    },
     call: async (method, path, options = {}) => {
       calls.push({ method, path, body: options.body ?? null });
-      if (syncing && method === "POST" && (options.body?.attachments ?? []).some((a) => !a.path.includes("/copy-"))) {
+      if (syncing && method === "POST" && (options.body?.attachments ?? []).some((a) => a.path)) {
         const error = new Error("could not copy attachment /a/b.png: macOS would not let shprd read this file yet (it may still be syncing to iCloud). Try again in a moment, or attach it by dragging it in. Nothing was sent");
         error.name = "ServiceError";
         error.status = 503;
@@ -336,21 +340,19 @@ test("attached files go with the message by path, are kept when it is refused, a
   assert.equal(view.files.length, 0, "the × takes a file off");
 });
 
-test("a file iCloud is still syncing is sent as the window's own copy when the service cannot read it", async () => {
-  const ran = [];
-  herdr.setExec(async (command, args) => {
-    ran.push([command, ...args]);
+test("a file iCloud is still syncing is uploaded as bytes when the service cannot read its path", async () => {
+  herdr.setExec(async (command) => {
+    if (command === "base64") return { code: 0, stdout: "aGVsbG8=\n", stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   });
   const { view, calls } = panel({ syncing: true });
   view.addFiles(files.entries(["/Users/me/Desktop/Screenshot 2026-12-08 at 3.56.08\u202fPM.png"]));
   await view.send();
-  const posts = sent(calls);
-  assert.equal(posts.length, 2, "tried by path, then once more with the copy");
-  const [copy] = posts[1].body.attachments;
-  assert.ok(copy.path.includes("/copy-"), "the second try names the window's copy");
-  assert.equal(copy.name, "Screenshot 2026-12-08 at 3.56.08\u202fPM.png", "the copy keeps its own name");
-  assert.ok(ran.some((cmd) => cmd.some((x) => /cp -f/.test(x))), "the window copied the file itself");
+  const order = calls.filter((c) => c.method === "POST" || c.method === "UPLOAD");
+  assert.deepEqual(order.map((c) => c.method), ["POST", "UPLOAD", "POST"], "by path, then the bytes, then the send");
+  assert.equal(order[1].path, "Screenshot 2026-12-08 at 3.56.08\u202fPM.png", "the upload keeps the file's own name");
+  assert.deepEqual(order[1].body, [104, 101, 108, 108, 111], "the bytes are the file's");
+  assert.deepEqual(order[2].body.attachments, [{ upload: "up-1", name: "Screenshot 2026-12-08 at 3.56.08\u202fPM.png" }]);
   assert.equal(view.files.length, 0, "the message went");
   assert.equal(view.refusal, null);
 });

@@ -1055,6 +1055,31 @@ export class Client {
   }
 
   /**
+   * `POST /api/chat/upload?name=…`: keeps `bytes` in the service's uploads folder and
+   * answers the id a chat message names in `attachments[].upload`.
+   */
+  async upload(name, bytes) {
+    const url = `${this.base}${this.scoped(`/api/chat/upload?name=${encodeURIComponent(name)}`)}`;
+    const headers = { ...this.headers(true), "content-type": "application/octet-stream" };
+    let answer;
+    let text;
+    try {
+      answer = await this.fetch(url, { method: "POST", headers, body: bytes });
+      text = await answer.text();
+    } catch {
+      throw noAnswer(WRITE_UNKNOWN);
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (!answer.ok) throw new ServiceError(describe(parsed, answer.status), { status: answer.status, code: parsed?.code ?? "http", detail: parsed });
+    return parsed?.upload;
+  }
+
+  /**
    * `GET /api/state`: the whole board, folded now.
    *
    * A panel paints this, so it is read strictly: the answer is the board or a
