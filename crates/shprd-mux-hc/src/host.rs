@@ -1306,7 +1306,11 @@ impl Host for HcHost {
             .terminal(pane)
             .ok()
             .and_then(|terminal| terminal.labels.get(placement::SPACE_LABEL).cloned())
-            .or_else(|| self.spaces().ok().and_then(|all| all.first().map(|s| s.id.clone())))
+            .or_else(|| {
+                self.spaces()
+                    .ok()
+                    .and_then(|all| all.first().map(|s| s.id.clone()))
+            })
             .ok_or_else(|| MuxError::not_found("pane", pane.as_str()))?;
         self.restore_coordinator(&space, pane.as_str()).map(|_| ())
     }

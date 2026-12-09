@@ -4294,40 +4294,6 @@ pub(crate) fn reattach_coordinator_tab(
     true
 }
 
-/// Brings a running coordinator's tab back even when the window dropped the
-/// space with it: the last tab of a space closed takes the space away, and the
-/// coordinator's terminal with it, unless the space is made again.
-///
-/// It is the periodic half of SHP-13's "the tab comes back at the latest on the
-/// next app or layout restart": the window can close the space between two
-/// passes, so every look of the repository asks whether a recorded coordinator
-/// is running with no tab of its space, and gives it one. A space the person
-/// closed on purpose is let go — their `space.close` ends its agents, so a
-/// coordinator still running there is one nobody closed. Returns whether a tab
-/// came back, so a caller can say so once.
-pub(crate) fn reclaim_coordinator_tab(mux: &dyn Host, env: &SpawnEnv<'_>) -> bool {
-    let Ok(prepared_space) = ensure_repo_space(mux, &env.ctx.root) else {
-        return false;
-    };
-    // The space is here again (its last tab closed took it away): the
-    // coordinator gets its tab in it, which is the one thing a person sees
-    // coming back.
-    let Some(found) = find_coordinator(&env.home, &env.ctx.root, mux, &prepared_space.space) else {
-        return false;
-    };
-    if reattach_coordinator_tab(mux, &prepared_space.space, &found.pane) {
-        let role = env.settings.resolve(None).role(COORDINATOR_ROLE);
-        rename_found_coordinator_tab(
-            mux,
-            &prepared_space.space,
-            &found.pane,
-            &coordinator_name(role.as_ref()),
-        );
-        return true;
-    }
-    false
-}
-
 /// Opens the coordinator's chat: the running coordinator gets its tab back
 /// when it was closed, one is started when none runs, and its tab is shown.
 ///

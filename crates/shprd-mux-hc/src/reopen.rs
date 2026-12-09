@@ -62,7 +62,11 @@ impl HcHost {
                 .iter()
                 .any(|found| model::bare(&found.id) == model::bare(id))
         };
-        let own_space = terminal.labels.get(SPACE_LABEL).cloned().unwrap_or_default();
+        let own_space = terminal
+            .labels
+            .get(SPACE_LABEL)
+            .cloned()
+            .unwrap_or_default();
         let own_tab = terminal.labels.get(TAB_LABEL).cloned().unwrap_or_default();
         let (target, tab) = if !own_space.is_empty() && known(&own_space) {
             let tab = if super::host::is_coordinator_tab(&own_tab) {
