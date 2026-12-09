@@ -47,7 +47,7 @@ impl Fixture {
         let bin = root.join("bin");
         fs::create_dir_all(repo.join("web")).unwrap();
         fs::create_dir_all(&bin).unwrap();
-        git(&repo, &["init", "-q"]);
+        git(&repo, &["init", "-q", "-b", "main"]);
         fs::write(
             repo.join("rust-toolchain.toml"),
             "[toolchain]\nchannel = \"9.9.9\"\ncomponents = [\"rustfmt\"]\n",
@@ -57,6 +57,25 @@ impl Fixture {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "init"]);
         let commit = git(&repo, &["rev-parse", "HEAD"]);
+        // The script checks the commit against the fetched tip of the named
+        // branch, so the repository has a remote carrying it.
+        let origin = root.join("origin.git");
+        git(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
 
         write_exec(&bin.join("npm"), "#!/bin/sh\nexit 0\n");
         write_exec(
@@ -100,6 +119,7 @@ impl Fixture {
             .env("HOME", &self.root)
             .env("SHPRD_REPO", self.root.join("repo"))
             .env("SHPRD_LANDED_COMMIT", &self.commit)
+            .env("SHPRD_INTEGRATION_BRANCH", "main")
             .env("SHPRD_INSTALL_PATH", self.root.join("installed-shprd"))
             .env("SHPRD_UPDATE_WORK", &self.work)
             .env_remove("RUSTUP_TOOLCHAIN");
@@ -178,6 +198,7 @@ fn a_build_ahead_of_a_tag_reports_build_metadata_not_a_prerelease() {
     fs::write(repo.join("more.txt"), "x").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "ahead"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
     let short = git(&repo, &["rev-parse", "--short", "HEAD"]);
     let out = f.run(&[("SHPRD_LANDED_COMMIT", &git(&repo, &["rev-parse", "HEAD"]))]);
     assert!(out.status.success(), "{}", text(&out));
