@@ -450,6 +450,10 @@ fn reopen(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
 /// reopen, which is recorded: the service's next pass plans the same start.
 fn start_reopened(ctx: &Context<'_>, task: &str) {
     if let Some(engine) = ctx.engine
+        // The scheduler never starts a task that has a live worker, and neither
+        // does this path: a worker still running (or a host that cannot say)
+        // leaves the task Queued for the next pass.
+        && engine.is_live(ctx.repo, task) == Some(false)
         && engine.start(ctx.repo, task).is_ok()
         && let Ok(seq) = ledger::last_seq(ctx.repo)
     {

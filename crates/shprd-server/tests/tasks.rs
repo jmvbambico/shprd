@@ -1028,6 +1028,44 @@ async fn a_reopen_starts_an_agent_on_the_task_and_a_start_that_fails_does_not_un
 }
 
 #[tokio::test]
+async fn a_reopen_whose_worker_is_still_live_starts_no_second_agent() {
+    let fixture = with_a_working_task();
+    append(
+        &fixture,
+        EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: shprd_core::event::ReportStatus::Completed,
+            summary: "done".to_string(),
+            tests: Vec::new(),
+            checks: Vec::new(),
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        },
+    );
+    let (engine, started, _) = recording_engine(Ok("started"));
+    let engine = engine.with_live_check(Arc::new(|_| Some(["T1".to_string()].into())));
+    let fixture = Fixture {
+        app: fixture.app.with_engine(engine),
+        ..fixture
+    };
+    let reopened = fixture
+        .act(json!({"kind": "task.reopen", "task": "T1"}))
+        .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    assert!(calls(&started).is_empty(), "no second agent is started");
+    assert!(
+        fixture
+            .events()
+            .into_iter()
+            .any(|event| matches!(event.kind, EventKind::TaskReopened { .. })),
+        "the reopen is recorded"
+    );
+}
+
+#[tokio::test]
 async fn a_reopen_closes_the_proposal_card_that_asked_for_it() {
     let fixture = with_a_working_task();
     append(
