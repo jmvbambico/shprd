@@ -663,7 +663,7 @@ test("a read given up on changes nothing if it finishes late (SHPR-80)", async (
 
 // --- optimistic echo (m11-chat-latency) ---
 
-import { echoOf, normalize, settleEchoes, withEchoes } from "../mods/lib/chat.js";
+import { echoOf, nameSent, normalize, settleEchoes, withEchoes } from "../mods/lib/chat.js";
 
 test("a send shows the turn and empties the composer before the service answers", async () => {
   const { view } = panel([page({ messages: [] })]);
@@ -1811,4 +1811,14 @@ test("SHP-4: an echo with an attachment is confirmed when the stored name and th
   assert.deepEqual(settleEchoes([up], [{ role: "user", at_ms: 1500, text: "hi", attachments: ["/a/1-x_y.png"] }], 1600), []);
   // a different number of files is another turn
   assert.equal(settleEchoes([echo], [{ ...line, attachments: ["/a/1.png", "/a/2.png"] }], 1600).length, 1);
+});
+
+test("a confirmed message keeps the file name the person saw, with a blank line in the words", () => {
+  const seen = "Screenshot 2026-12-09 at 11.54.10 AM.png";
+  const sent = echoOf({ text: "look\n\nhere", attachments: [{ path: "/Users/x/Desktop/" + seen, name: seen }] }, 100_000);
+  const turn = normalize({ role: "user", text: "look\nhere", at_ms: 100_200, attachments: [SHOT] });
+  const [shown] = nameSent([sent], [turn]);
+  assert.deepEqual(shown.attachments, [{ path: SHOT, name: seen }], "the stored path, the sent name");
+  assert.deepEqual(settleEchoes([sent], [shown], 100_300), [], "and the echo is gone: one bubble");
+  assert.equal(nameSent([], [turn])[0], turn, "a message nobody sent is untouched");
 });
