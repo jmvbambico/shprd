@@ -884,6 +884,15 @@ impl RunState {
                     TaskStatus::Failed
                 };
                 if let Some(entry) = self.task_mut(task) {
+                    // A hand-in on a passed task replaces the verdict that
+                    // covered the earlier head: its review is owed again.
+                    if entry.status == TaskStatus::Passed
+                        && next == TaskStatus::Reported
+                        && let Some(current) = entry.attempts.last_mut()
+                    {
+                        current.gates.clear();
+                        current.reviews.clear();
+                    }
                     entry.status = next;
                     if let Some(current) = entry.attempts.last_mut() {
                         current.report = Some(Report {
