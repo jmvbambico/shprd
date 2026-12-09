@@ -4277,27 +4277,16 @@ impl Worker {
         // A landing is what a repository's `after_land` hook runs after: it is
         // read from the repository's committed file and does nothing without one.
         if outcome.is_landed() {
-            // A pull request merged outside shprd landed as a commit on its base
-            // that the task's head is not (and the head may sit on a stale
-            // base), so the hook gets the base's fetched tip. shprd's own
-            // landings keep the head they just merged.
-            let commit = if outcome == LandOutcome::AlreadyMerged {
-                crate::after_land::base_tip(&self.repo, base)
-            } else {
-                Some(head.to_string())
-            };
-            match commit {
-                Some(commit) => crate::after_land::landed(
-                    &self.repo,
-                    crate::after_land::Landing {
-                        task: task.to_string(),
-                        commit,
-                        branch: base.to_string(),
-                    },
-                ),
+            // Whatever way the task landed (shprd's own squash, merge or
+            // rebase, or a merge made outside shprd), the hook gets the commit
+            // that is on the base branch afterwards: its fetched tip. The
+            // task's own head can be on no branch of the remote at all.
+            match crate::after_land::landing_after(&self.repo, task, base) {
+                Some(landing) => crate::after_land::landed(&self.repo, landing),
                 None => tracing::warn!(
                     task,
                     base,
+                    head,
                     "the tip of the base branch could not be read; no after_land hook runs"
                 ),
             }

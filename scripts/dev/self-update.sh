@@ -88,7 +88,11 @@ git -C "$repo" cat-file -e "$commit^{commit}"
 # fetched tip of the integration branch or one of its ancestors. A task merged
 # outside shprd once handed this script its own, stale head, and the installed
 # shprd lost every task landed before it.
-if [ -n "$branch" ]; then
+if [ -z "$branch" ]; then
+  say "refusing to install $commit: SHPRD_INTEGRATION_BRANCH is not set, so there is no branch to check it against"
+  exit 1
+fi
+{
   if ! git -C "$repo" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"; then
     say "refusing to install $commit: the fetch of $branch failed, so the tip of $branch cannot be trusted and $commit might be behind it"
     exit 1
@@ -101,7 +105,7 @@ if [ -n "$branch" ]; then
     say "refusing to install $commit: it is not the tip of $branch ($tip) or an ancestor of it, so installing it could replace a newer build"
     exit 1
   fi
-fi
+}
 
 if [ -f "$bin.commit" ] && [ "$(cat "$bin.commit")" = "$commit" ]; then
   say "already built from $commit; nothing to do"
