@@ -442,22 +442,25 @@ fn reopen(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
 /// Accepts a task's work at the head its branch is at, as `shprd approve` does.
 ///
 /// The approval is pinned to a commit: what the person read is what they agreed
-/// to, so a branch that moved after it has to be accepted again. Where
-/// `tasks.merge` is not `ask`, nothing waits for an approval — the task lands
-/// on its own — and recording one would be a decision with no effect, so the
-/// action is refused instead. The exception is a task that touched a protected
-/// path it did not declare: it waits for the person's Accept whatever the
-/// policy ([`shprd_core::tick::Facts::protected`]), so its Accept is taken.
+/// to, so a branch that moved after it has to be accepted again. Where the
+/// land step lands the task by itself, nothing waits for an approval and
+/// recording one would be a decision with no effect, so the action is refused
+/// instead. Where the land step asks the person (`tasks.merge = ask`, a
+/// protected branch, or a protected path), the Accept is taken.
 fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     let (folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
     let found = folded
         .tasks
         .get(task)
         .ok_or_else(|| ApiReject::unknown_task(task))?;
+    // Whose turn it is is the land step's own reading (the settings, the branch
+    // the landing writes, the protected list and the protected paths), the same
+    // one the board's For-you list uses: an Accept is refused only where the
+    // engine lands the task by itself, never where the board offers it.
     if let Some(policy) = ctx.merge
-        && policy != MergePolicy::Ask
-        && shprd_git::changed::protected_hold_for_task(ctx.repo, ctx.home, &folded, found)
-            .is_empty()
+        && crate::snapshot::land_waits(ctx.repo, ctx.home, &folded)
+            .engine
+            .contains(task)
     {
         let word = shprd_core::settings::merge_name(policy);
         return Err(ApiReject::refused(format!(
