@@ -726,27 +726,24 @@ fn diff_against_fetched_base(
     branch: &str,
 ) -> Result<(String, String, Option<String>), CliError> {
     let git = Git::new(repo);
-    let has_origin = git.run(&["remote"]).is_ok_and(|names| {
-        names
-            .lines()
-            .any(|name| name.trim() == shprd_git::sync::REMOTE)
-    });
-    let note = if has_origin && shprd_git::sync::fetch_base(&git, base).is_err() {
-        Some(format!(
-            "`{base}` could not be fetched from `{}`, so `diff.patch` was taken against the local copy of `{base}`, which may be behind: work the base gained since may show as the task's own.",
-            shprd_git::sync::REMOTE
-        ))
-    } else {
-        None
-    };
     let head = git
         .rev_parse(&format!("{branch}^{{commit}}"))
         .map_err(|err| CliError::other(anyhow!(err).context(format!("resolving {branch}"))))?;
     // The merge base is found by the branch's name: its reflog is how a branch
     // already merged somewhere finds where it was cut.
-    let merge_base = shprd_git::sync::attempt_base(&git, base, branch, false).map_err(|err| {
-        CliError::other(anyhow!(err).context(format!("finding where {branch} forked from {base}")))
-    })?;
+    let (merge_base, fetch) =
+        shprd_git::sync::fetched_attempt_base(&git, base, branch, shprd_git::sync::BASE_FETCH_WAIT)
+            .map_err(|err| {
+                CliError::other(
+                    anyhow!(err).context(format!("finding where {branch} forked from {base}")),
+                )
+            })?;
+    let note = (fetch == shprd_git::sync::BaseFetch::Stale).then(|| {
+        format!(
+            "`{base}` could not be fetched from `{}`, so `diff.patch` was taken against the last fetched copy of `{base}`, which may be behind: work the base gained since may show as the task's own.",
+            shprd_git::sync::REMOTE
+        )
+    });
     let diff = git
         .run(&["diff", &format!("{merge_base}..{head}")])
         .map_err(|err| {

@@ -310,6 +310,53 @@ pub fn fetch_base(git: &Git, base: &str) -> Result<String, GitError> {
     git.rev_parse(&tracking)
 }
 
+/// How long a read path waits for the base to be fetched before it goes on
+/// with the last fetched copy.
+pub const BASE_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What fetching the base before a diff came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseFetch {
+    /// The base was refreshed from the remote.
+    Fetched,
+    /// There is no remote to fetch from: the local base is the truth.
+    NoRemote,
+    /// The fetch failed or ran out of time: the answer used the last fetched copy.
+    Stale,
+}
+
+/// Fetches `base` for a diff, waiting at most `wait`, and then finds the merge
+/// base of `branch` with the fresh base tip. One helper for the review packet
+/// and the Accept dialog's Changes count, so the two always agree.
+///
+/// # Errors
+///
+/// Fails when `branch` shares no commit with the base.
+pub fn fetched_attempt_base(
+    git: &Git,
+    base: &str,
+    branch: &str,
+    wait: std::time::Duration,
+) -> Result<(String, BaseFetch), GitError> {
+    let has_origin = git
+        .run(&["remote"])
+        .is_ok_and(|names| names.lines().any(|name| name.trim() == REMOTE));
+    let fetch = if !has_origin {
+        BaseFetch::NoRemote
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (git, base) = (Git::new(git.dir()), base.to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_base(&git, &base).is_ok());
+        });
+        match rx.recv_timeout(wait) {
+            Ok(true) => BaseFetch::Fetched,
+            _ => BaseFetch::Stale,
+        }
+    };
+    attempt_base(git, base, branch, false).map(|mb| (mb, fetch))
+}
+
 /// The remote-tracking ref of `base`.
 pub(crate) fn remote_ref(base: &str) -> String {
     format!("{REMOTE}/{base}")
