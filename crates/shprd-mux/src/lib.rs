@@ -301,11 +301,13 @@ pub trait Host: Send + Sync {
         Err(MuxError::Unsupported("showing a chat"))
     }
 
-    /// Give the running terminal `pane` a tab again, after the person closed the
-    /// tab it was in: the terminal (an agent) keeps running when its tab is
-    /// closed, and this brings it back to the window under the placement its
-    /// labels name, so the same tab id returns. A host with no window answers
-    /// [`MuxError::Unsupported`].
+    /// Give the running terminal `pane` its tab back, after the person closed
+    /// it: the terminal is placed again under the space and tab its own labels
+    /// name, so the same tab id returns, and a terminal the window kept without
+    /// a pane is given one. A host with no window answers
+    /// [`MuxError::Unsupported`]; a terminal the host ended with its tab is
+    /// [`MuxError::NotFound`] and cannot come back — which is why the chat view
+    /// parks a coordinator's terminal rather than leaving it in the tab.
     fn reopen_tab(&self, _pane: &PaneId) -> Result<()> {
         Err(MuxError::Unsupported("reopening a tab"))
     }
