@@ -996,7 +996,21 @@ fn files_of(message: Message) -> Option<Message> {
             (digits > 0 && tail[digits..].starts_with(']'))
                 .then_some(at + "[Image #".len() + digits + 1)
         });
-        if let Some((path, end)) = source {
+        // Claude's resize note: `[Image: original WxH, displayed at WxH. …]`.
+        let resize = after.strip_prefix("[Image: original ").and_then(|tail| {
+            let dims = tail
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == 'x')
+                .count();
+            (tail.starts_with(|c: char| c.is_ascii_digit()) && dims > 0)
+                .then(|| tail.find(']'))
+                .flatten()
+                .map(|end| at + "[Image: original ".len() + end + 1)
+        });
+        if let Some(end) = resize {
+            words.push_str(&rest[..at]);
+            rest = &rest[end..];
+        } else if let Some((path, end)) = source {
             if !path.is_empty() {
                 paths.push(path.to_owned());
             }
@@ -3360,6 +3374,42 @@ mod tests {
         assert!(messages[0].attachments[1].ends_with("2-b.png"));
         assert_eq!(messages[1].text, "and a plain follow-up");
         assert!(messages[1].attachments.is_empty());
+    }
+
+    const RESIZE_NOTE: &str = "[Image: original 3840x2160, displayed at 2576x1449. Multiply coordinates by 1.49 to map to original image.]";
+
+    #[test]
+    fn claudes_resize_note_alone_is_not_a_message() {
+        let value = serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": RESIZE_NOTE}
+        ]}});
+        assert!(parse_line(TranscriptFormat::ClaudeJsonl, &line(&value)).is_none());
+    }
+
+    #[test]
+    fn claudes_resize_note_beside_a_tool_result_is_dropped() {
+        let value = serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            {"type": "text", "text": RESIZE_NOTE}
+        ]}});
+        assert!(parse_line(TranscriptFormat::ClaudeJsonl, &line(&value)).is_none());
+    }
+
+    #[test]
+    fn claudes_resize_note_inside_typed_words_leaves_the_words() {
+        let text = format!("look at this\n{RESIZE_NOTE}");
+        let value =
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
+        let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&value)).unwrap();
+        assert_eq!(message.text, "look at this");
+        assert!(!message.awaits_files);
+    }
+
+    #[test]
+    fn a_typed_message_that_mentions_image_still_shows() {
+        let said = serde_json::json!({"type": "user", "message": {"role": "user", "content": "the [Image: original] tag is odd"}});
+        let message = parse_line(TranscriptFormat::ClaudeJsonl, &line(&said)).unwrap();
+        assert_eq!(message.text, "the [Image: original] tag is odd");
     }
 
     #[test]
