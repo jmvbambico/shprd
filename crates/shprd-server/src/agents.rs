@@ -71,6 +71,12 @@ pub trait AgentOpener: Send + Sync {
                 .to_owned(),
         )
     }
+
+    /// Opens the coordinator's chat: a running coordinator whose tab was closed
+    /// gets it back, one is started when none runs, and its tab is shown.
+    fn open_coordinator(&self) -> Result<(), String> {
+        Err("this service was started without a host, so it cannot open the coordinator".to_owned())
+    }
 }
 
 /// The opener a service holds, with a `Debug` that never prints a host.
@@ -144,6 +150,16 @@ impl Agents {
             )
         })?;
         opener.restart_coordinator().map_err(ApiReject::refused)
+    }
+
+    /// Opens the coordinator's chat (reattaching or starting it), or says why not.
+    pub fn open_coordinator(&self) -> Result<(), ApiReject> {
+        let opener = self.0.as_ref().ok_or_else(|| {
+            ApiReject::refused(
+                "this service was started without a host, so it cannot open the coordinator",
+            )
+        })?;
+        opener.open_coordinator().map_err(ApiReject::refused)
     }
 }
 

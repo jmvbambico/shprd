@@ -45,6 +45,7 @@ pub mod host;
 pub mod model;
 pub mod osc;
 pub mod placement;
+mod reopen;
 pub mod wire;
 
 pub use client::{

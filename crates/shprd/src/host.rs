@@ -1341,6 +1341,7 @@ impl Host for Reselecting {
         close_pane(&self, pane: &shprd_mux::PaneId) -> shprd_mux::Result<()>;
         tab_names(&self, space: &shprd_mux::SpaceId) -> shprd_mux::Result<Vec<(shprd_mux::TabId, String)>>;
         show_chat(&self, pane: &shprd_mux::PaneId, chat_space: &str) -> shprd_mux::Result<()>;
+        reopen_tab(&self, pane: &shprd_mux::PaneId) -> shprd_mux::Result<()>;
         write(&self, pane: &shprd_mux::PaneId, text: &str, submit: bool) -> shprd_mux::Result<()>;
         keys(&self, pane: &shprd_mux::PaneId, keys: &[shprd_mux::Key]) -> shprd_mux::Result<()>;
         read(&self, pane: &shprd_mux::PaneId, lines: usize) -> shprd_mux::Result<String>;

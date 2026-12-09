@@ -820,6 +820,19 @@ impl shprd_server::AgentOpener for HostAgents {
         .map_err(|err| err.to_string())
     }
 
+    fn open_coordinator(&self) -> Result<(), String> {
+        let delivering = self.host.clone();
+        crate::cmd::spawn::open_coordinator(
+            self.host.as_ref(),
+            &self.ctx,
+            &self.home,
+            move |pending| {
+                std::thread::spawn(move || pending.deliver(delivering.as_ref()));
+            },
+        )
+        .map_err(|err| err.to_string())
+    }
+
     fn open(&self, program: &str, space: Option<&str>) -> Result<shprd_server::OpenedTab, String> {
         let opened = crate::cmd::spawn::open_program(
             self.host.as_ref(),

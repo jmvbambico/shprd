@@ -305,12 +305,16 @@ export function shprdCoordinatorTab(tab) {
  * and a Shepherdr Assistant in it (or in the space named `shprd`, where the orchestrator
  * runs) is left exactly as it is: nothing is closed, killed or renamed here.
  */
-export function strayTab(space, panes) {
+export function strayTab(space, panes, { served = false } = {}) {
   const tabs = space?.tabs ?? [];
   const active = tabs.find((tab) => tab?.active);
   if (!active || !foreignTab(active, panes)) return null;
   const own = tabs.find((tab) => shprdCoordinatorTab(tab) && !foreignTab(tab, panes));
-  return own?.id ?? null;
+  if (own) return own.id;
+  // The coordinator's tab was closed in a space the service serves: the centre
+  // moves to a tab of the person's own if there is one, and otherwise is left to
+  // the empty screen (`lib/welcome.js`); another product's agent is never shown.
+  return served ? (tabs.find((tab) => !foreignTab(tab, panes))?.id ?? null) : null;
 }
 
 /**
@@ -320,15 +324,20 @@ export function strayTab(space, panes) {
  * Assistant to when its tab bar next draws, which is the way an Assistant tab
  * got into a space made while the shprd layout was shown.
  */
-export function seenWith(seen, spaces) {
+export function seenWith(seen, spaces, servedRows = []) {
   if (!Array.isArray(seen)) return null;
+  const servedIds = new Set((servedRows ?? []).map((row) => row?.herdr_id).filter(Boolean));
   const add = (spaces ?? [])
     .filter((space) => !space?.machine && !String(space?.id ?? "").includes("/"))
     // shprd's own space: the old `shprd · <repo>` name, or (a bare folder name now)
     // the coordinator tab shprd made in it. The name is not the identity.
     .filter(
       (space) =>
-        String(space?.name ?? "").startsWith("shprd · ") || (space?.tabs ?? []).some(shprdCoordinatorTab),
+        String(space?.name ?? "").startsWith("shprd · ") ||
+        (space?.tabs ?? []).some(shprdCoordinatorTab) ||
+        // A served space whose coordinator tab was closed is still shprd's: Shepherdr
+        // must not add its Assistant to it in the tab's place.
+        servedIds.has(space?.id),
     )
     .map((space) => space.id)
     .filter((id) => !seen.includes(id));

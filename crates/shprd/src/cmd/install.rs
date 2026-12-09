@@ -102,7 +102,9 @@ const MOD_PREFIX: &str = "shprd-";
 /// (the Terminal view's fallback) and an Artifacts child; the layout before that is
 /// `shprd-m11-thread.json`. SHP-217 moved the layout to Herdr 0.1.20's look (one
 /// rounded sheet, Look options, bare Files and Changes); the layout before that is
-/// `shprd-m13-link.json`.
+/// `shprd-m13-link.json`. SHP-13 added the centre's empty screen (a floating
+/// `welcome` block over the work area); the layout before that is
+/// `shprd-m14-coordinator.json`.
 ///
 /// None of them was ever in a release (every tag since `v0.1.0-alpha.1` ships the
 /// current layout), so only a debug build, which the upgrade tests drive, carries
@@ -118,11 +120,13 @@ const PREVIOUS_LAYOUTS: &[&str] = &[
     include_str!("previous-layouts/shprd-m11-accept.json"),
     include_str!("previous-layouts/shprd-m11-thread.json"),
     include_str!("previous-layouts/shprd-m13-link.json"),
+    include_str!("previous-layouts/shprd-m14-coordinator.json"),
 ];
 
-/// The layouts earlier releases shipped: none yet, the current one is every tag's.
+/// The layouts earlier releases shipped. SHP-13 added the centre's empty screen (a
+/// floating `welcome` block); the layout before it is `shprd-m14-coordinator.json`.
 #[cfg(not(debug_assertions))]
-const PREVIOUS_LAYOUTS: &[&str] = &[];
+const PREVIOUS_LAYOUTS: &[&str] = &[include_str!("previous-layouts/shprd-m14-coordinator.json")];
 
 /// Runs `shprd install`, whichever mode the command line asked for.
 pub fn run(args: &InstallArgs, home: Option<&Path>, json: bool) -> Result<(), CliError> {

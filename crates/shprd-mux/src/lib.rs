@@ -301,6 +301,17 @@ pub trait Host: Send + Sync {
         Err(MuxError::Unsupported("showing a chat"))
     }
 
+    /// Give the running terminal `pane` its tab back, after the person closed
+    /// it: the terminal is placed again under the space and tab its own labels
+    /// name, so the same tab id returns, and a terminal the window kept without
+    /// a pane is given one. A host with no window answers
+    /// [`MuxError::Unsupported`]; a terminal the host ended with its tab is
+    /// [`MuxError::NotFound`] and cannot come back — which is why the chat view
+    /// parks a coordinator's terminal rather than leaving it in the tab.
+    fn reopen_tab(&self, _pane: &PaneId) -> Result<()> {
+        Err(MuxError::Unsupported("reopening a tab"))
+    }
+
     /// Type `text` into `pane`, submitting it (pressing enter) when `submit`.
     ///
     /// With `submit`, this is one turn of input for an agent and one line for a
@@ -515,6 +526,10 @@ macro_rules! forward_a_wrapper {
 
                 fn show_chat(&self, pane: &PaneId, chat_space: &str) -> Result<()> {
                     (**self).show_chat(pane, chat_space)
+                }
+
+                fn reopen_tab(&self, pane: &PaneId) -> Result<()> {
+                    (**self).reopen_tab(pane)
                 }
 
                 fn write(&self, pane: &PaneId, text: &str, submit: bool) -> Result<()> {

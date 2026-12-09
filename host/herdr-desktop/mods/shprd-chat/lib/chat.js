@@ -598,7 +598,7 @@ export const WORDS = {
   lostTask: "This tab lost its task. Open the task from the board again.",
   emptyCoordinator: "The coordinator plans the work and keeps you posted.",
   coordinatorDown:
-    "shprd's coordinator isn't running, so a message has nowhere to go. shprd tries to start it again; nothing is sent to any other assistant.",
+    "shprd's coordinator isn't running, so a message has nowhere to go. Open it or start it below; nothing is sent to any other assistant.",
 };
 
 /**
