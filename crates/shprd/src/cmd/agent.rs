@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, anyhow};
-use shprd_core::event::{CheckReport, EventKind, Finding, output_tail, status_line};
+use shprd_core::event::{Actor, CheckReport, EventKind, Finding, output_tail, status_line};
 
 use crate::cli::{
     AgentCommand, EscalateArgs, GateArgs, GateOutcome, HandoffArgs, OverrideArgs, PromptArgs,
@@ -21,6 +21,18 @@ pub fn dispatch(
     cmd: AgentCommand,
     home: Option<&std::path::Path>,
 ) -> Result<(), CliError> {
+    // The coordinator chat has no task (`$SHPRD_TASK` is set only inside a
+    // task's worktree), and the verbs its prompt gives it (spawn, review,
+    // handoff, propose) record facts only the orchestrator may. It acts as the
+    // orchestrator for those; a worker, which has a task, stays an agent and is
+    // refused as before.
+    let orchestrated;
+    let ctx = if acts_as_orchestrator(&cmd, &ctx.actor, std::env::var_os("SHPRD_TASK").as_deref()) {
+        orchestrated = ctx.as_actor(Actor::Orchestrator);
+        &orchestrated
+    } else {
+        ctx
+    };
     match cmd {
         AgentCommand::Task { cmd } => match cmd {
             TaskCommand::Add(args) => task_add(ctx, &args),
@@ -42,17 +54,42 @@ pub fn dispatch(
     }
 }
 
+/// Whether `cmd` is one of the verbs the coordinator's prompt gives it.
+fn is_coordinator_verb(cmd: &AgentCommand) -> bool {
+    matches!(
+        cmd,
+        AgentCommand::Spawn(_)
+            | AgentCommand::Review(_)
+            | AgentCommand::Handoff(_)
+            | AgentCommand::Propose(_)
+    )
+}
+
+/// Whether `cmd` run by `actor` (with `$SHPRD_TASK` as `task_env`) acts as the
+/// orchestrator: a coordinator verb from an agent started for no task.
+fn acts_as_orchestrator(
+    cmd: &AgentCommand,
+    actor: &Actor,
+    task_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    is_coordinator_verb(cmd)
+        && matches!(actor, Actor::Agent { .. })
+        && task_env.is_none_or(|task| task.is_empty())
+}
+
 /// Adds a task to the run plan.
 fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     // The first task in a repository with no run starts one with the defaults, as
     // the service's own first task does: the coordinator adds tasks with this
     // verb, and nobody has typed `shprd run start`.
+    // The run is opened as the engine: the integration branch it records is a
+    // resource only a person, the orchestrator or the engine may record, and
+    // the coordinator should never have to know whether a run exists.
     if ctx.state()?.run.is_none() {
-        for event in
-            shprd_server::default_run(&ctx.root).map_err(|why| CliError::Invalid(anyhow!(why)))?
-        {
-            ctx.commit(event)?;
-        }
+        let engine = ctx.as_actor(Actor::Engine);
+        let events =
+            shprd_server::default_run(&ctx.root).map_err(|why| CliError::Invalid(anyhow!(why)))?;
+        engine.commit_batch(events)?;
     }
     for line in scope_warnings(&ctx.root, &args.scope) {
         eprintln!("{line}");
@@ -1046,9 +1083,38 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{
-        NoteSend, deliver_notes_with, has_unrecorded_work, overlap_warning, parse_check,
-        scope_warnings,
+        Actor, NoteSend, acts_as_orchestrator, deliver_notes_with, has_unrecorded_work,
+        overlap_warning, parse_check, scope_warnings,
     };
+
+    /// SHP-3: the coordinator (an agent with no task) acts as the orchestrator
+    /// for spawn; a worker (it has a task) and a verb outside the coordinator's
+    /// set do not.
+    #[test]
+    fn only_a_taskless_agent_acts_as_the_orchestrator_for_a_coordinator_verb() {
+        use crate::cli::{AgentCommand, SpawnArgs};
+        use std::ffi::OsStr;
+        let spawn = AgentCommand::Spawn(SpawnArgs {
+            task: "T1".into(),
+            agent: None,
+            effort: None,
+            record_only: false,
+            attempt: None,
+            worktree: None,
+            branch: None,
+        });
+        let agent = Actor::Agent {
+            id: "claude".to_string(),
+        };
+        assert!(acts_as_orchestrator(&spawn, &agent, None));
+        assert!(acts_as_orchestrator(&spawn, &agent, Some(OsStr::new(""))));
+        assert!(!acts_as_orchestrator(
+            &spawn,
+            &agent,
+            Some(OsStr::new("T1"))
+        ));
+        assert!(!acts_as_orchestrator(&spawn, &Actor::Human, None));
+    }
 
     #[test]
     fn an_untracked_new_file_counts_as_unrecorded_work_but_an_ignored_one_does_not() {
