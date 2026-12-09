@@ -303,11 +303,58 @@ fn is_ancestor(git: &Git, ancestor: &str, rev: &str) -> Result<bool, GitError> {
 }
 
 /// Fetches `base` into its remote-tracking ref and returns that commit.
-fn fetch_base(git: &Git, base: &str) -> Result<String, GitError> {
+pub fn fetch_base(git: &Git, base: &str) -> Result<String, GitError> {
     let tracking = format!("refs/remotes/{}", remote_ref(base));
     let refspec = format!("+refs/heads/{base}:{tracking}");
     git.run(&["fetch", REMOTE, &refspec])?;
     git.rev_parse(&tracking)
+}
+
+/// How long a read path waits for the base to be fetched before it goes on
+/// with the last fetched copy.
+pub const BASE_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What fetching the base before a diff came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseFetch {
+    /// The base was refreshed from the remote.
+    Fetched,
+    /// There is no remote to fetch from: the local base is the truth.
+    NoRemote,
+    /// The fetch failed or ran out of time: the answer used the last fetched copy.
+    Stale,
+}
+
+/// Fetches `base` for a diff, waiting at most `wait`, and then finds the merge
+/// base of `branch` with the fresh base tip. One helper for the review packet
+/// and the Accept dialog's Changes count, so the two always agree.
+///
+/// # Errors
+///
+/// Fails when `branch` shares no commit with the base.
+pub fn fetched_attempt_base(
+    git: &Git,
+    base: &str,
+    branch: &str,
+    wait: std::time::Duration,
+) -> Result<(String, BaseFetch), GitError> {
+    let has_origin = git
+        .run(&["remote"])
+        .is_ok_and(|names| names.lines().any(|name| name.trim() == REMOTE));
+    let fetch = if !has_origin {
+        BaseFetch::NoRemote
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (git, base) = (Git::new(git.dir()), base.to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_base(&git, &base).is_ok());
+        });
+        match rx.recv_timeout(wait) {
+            Ok(true) => BaseFetch::Fetched,
+            _ => BaseFetch::Stale,
+        }
+    };
+    attempt_base(git, base, branch, false).map(|mb| (mb, fetch))
 }
 
 /// The remote-tracking ref of `base`.
@@ -511,5 +558,79 @@ mod attempt_base_tests {
         assert_eq!(from, landed, "neither empty nor carrying landed work");
         let diff = run(&repo, &["diff", "--name-only", &format!("{from}..task")]);
         assert_eq!(diff, "own.txt");
+    }
+
+    /// A repo with no remote: `base` holds a seed, a task is cut from it with
+    /// one own commit, then `base` moves on by `landed.txt`. Returns the repo,
+    /// the seed and the new base tip.
+    fn moved_base_repo() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let temp = match tempfile::tempdir() {
+            Ok(temp) => temp,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let repo = temp.path().join("repo");
+        if let Err(err) = std::fs::create_dir_all(&repo) {
+            panic!("mkdir: {err}");
+        }
+        run(&repo, &["init", "-b", "integration/m11"]);
+        run(&repo, &["config", "user.name", "tests"]);
+        run(&repo, &["config", "user.email", "tests@example.invalid"]);
+        run(&repo, &["config", "commit.gpgsign", "false"]);
+        let seed = commit(&repo, "seed.txt", "seed\n");
+        run(&repo, &["checkout", "-q", "-b", "task"]);
+        commit(&repo, "own.txt", "own\n");
+        run(&repo, &["checkout", "-q", "integration/m11"]);
+        let landed = commit(&repo, "landed.txt", "landed\n");
+        run(&repo, &["checkout", "-q", "task"]);
+        (temp, repo, seed, landed)
+    }
+
+    #[test]
+    fn a_task_that_merged_a_moved_base_diffs_only_its_own_work() {
+        let (_temp, repo, _seed, landed) = moved_base_repo();
+        run(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge base", "integration/m11"],
+        );
+        // The base moves on again after the merge.
+        run(&repo, &["checkout", "-q", "integration/m11"]);
+        commit(&repo, "later.txt", "later\n");
+        run(&repo, &["checkout", "-q", "task"]);
+        let git = Git::new(&repo);
+        let from = match attempt_base(&git, "integration/m11", "task", false) {
+            Ok(from) => from,
+            Err(err) => panic!("must resolve: {err}"),
+        };
+        assert_eq!(from, landed);
+        let diff = run(&repo, &["diff", "--name-only", &format!("{from}..task")]);
+        assert_eq!(diff, "own.txt");
+    }
+
+    #[test]
+    fn a_task_that_merged_the_current_base_tip_diffs_only_its_own_work() {
+        let (_temp, repo, _seed, landed) = moved_base_repo();
+        run(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge base", "integration/m11"],
+        );
+        let git = Git::new(&repo);
+        let from = match attempt_base(&git, "integration/m11", "task", false) {
+            Ok(from) => from,
+            Err(err) => panic!("must resolve: {err}"),
+        };
+        assert_eq!(from, landed);
+        let diff = run(&repo, &["diff", "--name-only", &format!("{from}..task")]);
+        assert_eq!(diff, "own.txt");
+    }
+
+    #[test]
+    fn a_task_with_no_merge_keeps_the_commit_it_was_cut_from() {
+        let (_temp, repo, seed, _landed) = moved_base_repo();
+        let git = Git::new(&repo);
+        let from = match attempt_base(&git, "integration/m11", "task", false) {
+            Ok(from) => from,
+            Err(err) => panic!("must resolve: {err}"),
+        };
+        assert_eq!(from, seed);
     }
 }
