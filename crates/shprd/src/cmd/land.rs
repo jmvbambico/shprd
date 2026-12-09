@@ -401,14 +401,17 @@ fn fire_after_land(ctx: &Ctx, task: &str, base: &str, head: &str, outcome: LandO
         let state_dir = shprd_server::state_dir(&crate::ctx::resolve_state_home(home));
         shprd_server::after_land::install(state_dir.join("after-land.log"));
     }
-    shprd_server::after_land::landed_now(
-        &ctx.root,
-        shprd_server::after_land::Landing {
-            task: task.to_string(),
-            commit: head.to_string(),
-            branch: base.to_string(),
-        },
-    );
+    // The commit on the base branch after the landing, never the task's head.
+    let Some(landing) = shprd_server::after_land::landing_after(&ctx.root, task, base) else {
+        tracing::warn!(
+            task,
+            base,
+            head,
+            "the tip of the base branch could not be read; no after_land hook runs"
+        );
+        return;
+    };
+    shprd_server::after_land::landed_now(&ctx.root, landing);
 }
 
 /// Records a local landing's outcome, once.

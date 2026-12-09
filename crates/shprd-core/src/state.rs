@@ -904,7 +904,18 @@ impl RunState {
                 } else {
                     TaskStatus::Failed
                 };
+                let mut rehand_in = false;
                 if let Some(entry) = self.task_mut(task) {
+                    // A hand-in on a passed task replaces the verdict that
+                    // covered the earlier head: its review is owed again.
+                    if entry.status == TaskStatus::Passed
+                        && next == TaskStatus::Reported
+                        && let Some(current) = entry.attempts.last_mut()
+                    {
+                        current.gates.clear();
+                        current.reviews.clear();
+                        rehand_in = true;
+                    }
                     entry.status = next;
                     if let Some(current) = entry.attempts.last_mut() {
                         current.report = Some(Report {
@@ -921,6 +932,11 @@ impl RunState {
                             proofs: proofs.clone(),
                         });
                     }
+                }
+                if rehand_in {
+                    // The "branch moved" card described the old head, which
+                    // this hand-in replaces.
+                    self.close_held_land_cards(task, CLOSED_REOPENED);
                 }
             }
             EventKind::TaskStatus {
