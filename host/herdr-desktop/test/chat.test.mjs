@@ -1986,6 +1986,36 @@ test("rows past the first window already have row and Reply handles once the mes
   assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past the first window shows Reply");
 });
 
+test("Reply is reachable by keyboard on a row past 600 (no pool cap), none made in render", () => {
+  const { view } = panel([page()]);
+  let rendering = false;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  const messages = Array.from({ length: 700 }, (_, i) => ({ role: "assistant", text: `m${i}`, tools: [], at_ms: i + 1 }));
+  view.chat = { ...view.chat, messages };
+  view.syncHandles();
+  assert.ok(view.handles.size >= 700);
+  // Keyboard focus reaches a row past the first window: render shows its Reply.
+  const slot = 650;
+  focused.add(view.handles.get(slot, 0));
+  const row = timeline(fold(empty(), page({ messages: [SAID] })), []).find((r) => r.kind === "message");
+  view.handleSlot = slot;
+  rendering = true;
+  record(true);
+  let nodes;
+  try {
+    nodes = walk(view.message(herdr.theme(), row));
+  } finally {
+    record(false);
+  }
+  assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past 600 shows Reply");
+});
+
 // Herdr refuses cx.focus_handle() while a view renders. The stub View enforces it at
 // runtime (test/stub-gpui.js), so these render the whole chat, not a source scan.
 function manyRows(n) {
