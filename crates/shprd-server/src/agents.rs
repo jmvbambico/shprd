@@ -75,10 +75,7 @@ pub trait AgentOpener: Send + Sync {
     /// Opens the coordinator's chat: a running coordinator whose tab was closed
     /// gets it back, one is started when none runs, and its tab is shown.
     fn open_coordinator(&self) -> Result<(), String> {
-        Err(
-            "this service was started without a host, so it cannot open the coordinator"
-                .to_owned(),
-        )
+        Err("this service was started without a host, so it cannot open the coordinator".to_owned())
     }
 }
 

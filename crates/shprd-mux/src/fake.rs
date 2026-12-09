@@ -587,7 +587,10 @@ impl FakeMux {
     /// [`Host::list_tabs`] until [`Host::reopen_tab`].
     pub fn detach_tab(&self, tab: &TabId) {
         if let Ok(mut inner) = self.lock()
-            && let Some(at) = inner.tabs.iter().position(|(_, existing)| &existing.id == tab)
+            && let Some(at) = inner
+                .tabs
+                .iter()
+                .position(|(_, existing)| &existing.id == tab)
         {
             let gone = inner.tabs.remove(at);
             inner.detached.push(gone);

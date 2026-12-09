@@ -6394,7 +6394,9 @@ project_dirs = []
         assert!(calls.contains(&Call::ReopenTab(pane.clone())));
         assert!(calls.contains(&Call::ShowChat(pane, "coordinator".to_owned())));
         assert!(
-            !calls.iter().any(|call| matches!(call, Call::SpawnAgent(..))),
+            !calls
+                .iter()
+                .any(|call| matches!(call, Call::SpawnAgent(..))),
             "no second coordinator"
         );
     }
@@ -6407,9 +6409,8 @@ project_dirs = []
         let ctx = scratch.ctx();
         let env = scratch.spawn_env(&ctx);
         let mux = FakeMux::default().with_ready_agent();
-        let run = |mux: &FakeMux| {
-            open_coordinator_with(mux, &ctx, &env, |pending| pending.deliver(mux))
-        };
+        let run =
+            |mux: &FakeMux| open_coordinator_with(mux, &ctx, &env, |pending| pending.deliver(mux));
         // None runs: one is started and its tab shown.
         run(&mux).unwrap_or_else(|err| panic!("{err}"));
         let calls = mux.take_calls();
@@ -6435,8 +6436,16 @@ project_dirs = []
         run(&mux).unwrap_or_else(|err| panic!("{err}"));
         let calls = mux.take_calls();
         assert!(calls.iter().any(|call| matches!(call, Call::ReopenTab(_))));
-        assert!(calls.iter().any(|call| matches!(call, Call::FocusTab(id) if *id == tab)));
-        assert!(!calls.iter().any(|call| matches!(call, Call::SpawnAgent(..))));
+        assert!(
+            calls
+                .iter()
+                .any(|call| matches!(call, Call::FocusTab(id) if *id == tab))
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, Call::SpawnAgent(..)))
+        );
     }
 
     /// An older shprd's coordinator is running in a tab titled "Assistant": a
