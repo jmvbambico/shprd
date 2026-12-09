@@ -3382,10 +3382,23 @@ impl Worker {
         if head == decision.head {
             return Ok(None);
         }
-        // The same base the review packet's delta reads.
-        let base = run.review_base(self.local);
-        let delta =
-            shprd_git::changed::beyond_conflict_resolution(&self.repo, base, &decision.head, &head);
+        // The same base the review packet's delta reads: the branch the task
+        // lands into.
+        let base = if self.local {
+            run.review_base(true).to_string()
+        } else {
+            shprd_git::changed::landing_target(
+                self.forge(),
+                &attempt.branch,
+                run.review_base(false),
+            )
+        };
+        let delta = shprd_git::changed::beyond_conflict_resolution(
+            &self.repo,
+            &base,
+            &decision.head,
+            &head,
+        );
         if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {
             return Ok(None);
         }
@@ -4264,14 +4277,30 @@ impl Worker {
         // A landing is what a repository's `after_land` hook runs after: it is
         // read from the repository's committed file and does nothing without one.
         if outcome.is_landed() {
-            crate::after_land::landed(
-                &self.repo,
-                crate::after_land::Landing {
-                    task: task.to_string(),
-                    commit: head.to_string(),
-                    branch: base.to_string(),
-                },
-            );
+            // A pull request merged outside shprd landed as a commit on its base
+            // that the task's head is not (and the head may sit on a stale
+            // base), so the hook gets the base's fetched tip. shprd's own
+            // landings keep the head they just merged.
+            let commit = if outcome == LandOutcome::AlreadyMerged {
+                crate::after_land::base_tip(&self.repo, base)
+            } else {
+                Some(head.to_string())
+            };
+            match commit {
+                Some(commit) => crate::after_land::landed(
+                    &self.repo,
+                    crate::after_land::Landing {
+                        task: task.to_string(),
+                        commit,
+                        branch: base.to_string(),
+                    },
+                ),
+                None => tracing::warn!(
+                    task,
+                    base,
+                    "the tip of the base branch could not be read; no after_land hook runs"
+                ),
+            }
         }
         Ok(event)
     }
