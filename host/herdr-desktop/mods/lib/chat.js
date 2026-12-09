@@ -423,6 +423,24 @@ export function confirms(echo, message) {
   return true;
 }
 
+/**
+ * The transcript's messages with the files of each sent turn named as the person saw them: a message that
+ * an echo stands for (one echo per message) keeps the echo's file names, never the stored copy's (the service
+ * tidies a name, a pasted screenshot is stored under its capture time). Paths stay the stored ones.
+ */
+export function nameSent(echoes, messages) {
+  const left = (echoes ?? []).slice();
+  return (messages ?? []).map((message) => {
+    const at = left.findIndex((echo) => confirms(echo, message));
+    if (at === -1) return message;
+    const [echo] = left.splice(at, 1);
+    const held = message.attachments ?? [];
+    const sent = echo.chips ?? [];
+    if (held.length === 0 || held.length !== sent.length) return message;
+    return { ...message, attachments: held.map((chip, i) => ({ ...chip, name: sent[i].name !== "" ? sent[i].name : chip.name })) };
+  });
+}
+
 /** How long an echo waits for its own line before another line of the same turn replaces it. */
 export const ECHO_GRACE_MS = 15 * 1000;
 
