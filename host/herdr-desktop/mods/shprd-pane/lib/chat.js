@@ -361,19 +361,54 @@ export function status(chat) {
   return chat?.note || "Nothing yet.";
 }
 
+/** How many characters of a quoted message the quote keeps. */
+export const QUOTE_MAX = 200;
+
+/** The short one-line excerpt a quote carries: whitespace collapsed, cut at [`QUOTE_MAX`]. */
+export function excerptOf(text) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > QUOTE_MAX ? `${flat.slice(0, QUOTE_MAX - 1).trimEnd()}…` : flat;
+}
+
+/**
+ * The text a reply is sent as: the quoted message as a `> Author: excerpt`
+ * block, a blank line, then the person's words. The agent reads the block as the
+ * message being answered; the sent bubble takes it back out ([`splitQuote`]).
+ * `quote` is `{ author, excerpt }` or null.
+ */
+export function withQuote(quote, words) {
+  const line = quote ? `> ${quote.author}: ${quote.excerpt}` : "";
+  return quote ? `${line}\n\n${words}`.trimEnd() : words;
+}
+
+/** A sent message taken apart: `{ quote: { author, excerpt } | null, body }`. */
+export function splitQuote(text) {
+  const whole = String(text ?? "");
+  const lines = whole.split("\n");
+  let n = 0;
+  while (n < lines.length && (lines[n] ?? "").startsWith(">")) n += 1;
+  // A quote block is closed by a blank line (or is the whole message).
+  if (n === 0 || (n < lines.length && (lines[n] ?? "").trim() !== "")) return { quote: null, body: whole };
+  const quoted = lines.slice(0, n).map((line) => line.replace(/^>\s?/, "")).join(" ").trim();
+  const body = lines.slice(n).join("\n").trim();
+  const found = /^([^:\n]{1,40}): ([\s\S]*)$/.exec(quoted);
+  return { quote: found ? { author: found[1], excerpt: found[2] } : { author: "", excerpt: quoted }, body };
+}
+
 /**
  * The body `POST /api/chat` takes, or `null` when the person has typed nothing
  * worth sending.
  *
  * The words are trimmed and never sent empty: an empty turn is a submit of a
- * key that was pressed twice, not a message.
+ * key that was pressed twice, not a message. A `quote` (the message being
+ * replied to) goes before the words as a `> ` block; it is never a message alone.
  */
-export function outgoing(space, text, files = []) {
+export function outgoing(space, text, files = [], quote = null) {
   const words = String(text ?? "").trim();
   const attached = (files ?? []).filter((file) => (typeof file?.path === "string" && file.path !== "") || (typeof file?.upload === "string" && file.upload !== ""));
   // Files alone are a message: the service names them to the agent.
   if (words === "" && attached.length === 0) return null;
-  const body = { space: space || COORDINATOR, text: words };
+  const body = { space: space || COORDINATOR, text: withQuote(quote, words) };
   if (attached.length > 0) body.attachments = attached.map((file) => (file.upload ? { upload: file.upload, name: file.name } : { path: file.path, name: file.name }));
   return body;
 }

@@ -2227,6 +2227,98 @@ textarea.input {
   align-items: flex-end;
 }
 
+/* A bubble and its Reply action: the action shows on hover or keyboard focus. */
+.chat-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.chat-row[data-from="you"] .chat-line {
+  flex-direction: row-reverse;
+}
+
+.chat-reply {
+  opacity: 0;
+  flex: none;
+  font-size: var(--text-label);
+  color: var(--h-muted);
+  cursor: pointer;
+}
+
+.chat-line:hover .chat-reply,
+.chat-reply:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .chat-reply {
+    opacity: 1;
+  }
+}
+
+/* The quote a sent reply carries, above the person's words. */
+.chat-quoted {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0 0 6px;
+  padding: 2px 8px;
+  border-left: 3px solid var(--h-accent);
+  color: var(--h-muted);
+  font-size: var(--text-label);
+}
+
+.chat-quoted strong {
+  margin-right: 6px;
+  color: var(--h-foreground);
+}
+
+/* The strip above the composer: the message being answered. */
+.chat-quote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px;
+  padding: 4px 8px;
+  border-left: 3px solid var(--h-accent);
+  background: var(--h-raised);
+  border-radius: 6px;
+  font-size: var(--text-label);
+}
+
+.chat-quote-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-quote-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--h-muted);
+}
+
+.chat-quote-cancel {
+  flex: none;
+  font-size: 16px;
+  line-height: 1;
+}
+
 .chat-bubble {
   max-width: min(560px, 92%);
   padding: 8px 12px;
