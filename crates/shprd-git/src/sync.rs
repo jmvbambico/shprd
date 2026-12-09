@@ -303,7 +303,7 @@ fn is_ancestor(git: &Git, ancestor: &str, rev: &str) -> Result<bool, GitError> {
 }
 
 /// Fetches `base` into its remote-tracking ref and returns that commit.
-fn fetch_base(git: &Git, base: &str) -> Result<String, GitError> {
+pub fn fetch_base(git: &Git, base: &str) -> Result<String, GitError> {
     let tracking = format!("refs/remotes/{}", remote_ref(base));
     let refspec = format!("+refs/heads/{base}:{tracking}");
     git.run(&["fetch", REMOTE, &refspec])?;

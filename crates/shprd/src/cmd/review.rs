@@ -250,6 +250,10 @@ pub struct ContractInput<'a> {
     /// the change beyond conflict resolution is under review: the head the
     /// person decided on. The contract says the diff is that delta alone.
     pub delta_since: Option<&'a str>,
+    /// Set when the base could not be fetched from `origin`: the diff was taken
+    /// against the local copy of the base, which may be behind. The contract
+    /// says so, so the reviewer reads the diff knowing it.
+    pub base_note: Option<&'a str>,
 }
 
 /// Renders the contract a reviewer checks the diff against.
@@ -276,6 +280,9 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
             },
             attempt.branch
         ));
+    }
+    if let Some(note) = input.base_note {
+        out.push_str(&format!("## The diff's base may be stale\n\n{note}\n\n"));
     }
     if let Some(accepted) = input.delta_since {
         out.push_str(&format!(
@@ -703,13 +710,40 @@ fn diff_against_merge_base(
     base: &str,
     branch: &str,
 ) -> Result<(String, String), CliError> {
+    diff_against_fetched_base(repo, base, branch).map(|(diff, head, _)| (diff, head))
+}
+
+/// [`diff_against_merge_base`], also saying whether the base could be fetched.
+///
+/// The base is fetched from `origin` first, so a stale local ref cannot pull
+/// the base's own work into the diff; the merge base is then taken against the
+/// nearer of the local ref and `origin/<base>`. When the fetch fails (offline,
+/// no `origin`) the local ref is used and the third value is a note saying so.
+fn diff_against_fetched_base(
+    repo: &Path,
+    base: &str,
+    branch: &str,
+) -> Result<(String, String, Option<String>), CliError> {
     let git = Git::new(repo);
+    let has_origin = git.run(&["remote"]).is_ok_and(|names| {
+        names
+            .lines()
+            .any(|name| name.trim() == shprd_git::sync::REMOTE)
+    });
+    let note = if has_origin && shprd_git::sync::fetch_base(&git, base).is_err() {
+        Some(format!(
+            "`{base}` could not be fetched from `{}`, so `diff.patch` was taken against the local copy of `{base}`, which may be behind: work the base gained since may show as the task's own.",
+            shprd_git::sync::REMOTE
+        ))
+    } else {
+        None
+    };
     let head = git
         .rev_parse(&format!("{branch}^{{commit}}"))
         .map_err(|err| CliError::other(anyhow!(err).context(format!("resolving {branch}"))))?;
     // The merge base is found by the branch's name: its reflog is how a branch
     // already merged somewhere finds where it was cut.
-    let merge_base = shprd_git::sync::attempt_base(&git, base, branch, true).map_err(|err| {
+    let merge_base = shprd_git::sync::attempt_base(&git, base, branch, false).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("finding where {branch} forked from {base}")))
     })?;
     let diff = git
@@ -717,7 +751,7 @@ fn diff_against_merge_base(
         .map_err(|err| {
             CliError::other(anyhow!(err).context(format!("diffing {branch} against {base}")))
         })?;
-    Ok((diff, head))
+    Ok((diff, head, note))
 }
 
 /// Writes the packet a reviewer reads, and returns its folder.
@@ -744,8 +778,8 @@ fn write_packet(
         || env.spawn.base_branch.clone(),
         |run| run.review_base(local).to_string(),
     );
-    let (mut diff, head) =
-        diff_against_merge_base(&env.spawn.ctx.root, &review_base, &attempt.branch)?;
+    let (mut diff, head, base_note) =
+        diff_against_fetched_base(&env.spawn.ctx.root, &review_base, &attempt.branch)?;
     // A redo of an attempt a person decided on, made only because it clashed,
     // is judged on what it changed beyond resolving the clash: the person's
     // decision stands for the rest. A delta git cannot compute is a full review.
@@ -806,6 +840,7 @@ fn write_packet(
             withheld_images: withheld,
             protected: &protected,
             delta_since: delta_since.as_deref(),
+            base_note: base_note.as_deref(),
         }),
     )?;
     write_file(&dir.join("findings.schema.json"), &schema_text()?)?;
@@ -3372,6 +3407,7 @@ project_dirs = []
             withheld_images: &[],
             protected: &[],
             delta_since: None,
+            base_note: None,
         })
     }
 
@@ -3390,6 +3426,7 @@ project_dirs = []
                 withheld_images: &[],
                 protected: &[],
                 delta_since,
+                base_note: None,
             })
         };
         let delta = render(Some("abc1234"));
@@ -3421,6 +3458,7 @@ project_dirs = []
             withheld_images: &[],
             protected: &[],
             delta_since: None,
+            base_note: None,
         });
         assert!(
             contract.contains("## Where the task was expected to work (a hint, not a limit)"),
@@ -3443,6 +3481,7 @@ project_dirs = []
             withheld_images: &[],
             protected: &["AGENTS.md".to_string()],
             delta_since: None,
+            base_note: None,
         });
         assert!(
             flagged.contains("Touches protected paths: AGENTS.md. The task did not name them"),
@@ -5650,6 +5689,72 @@ project_dirs = []
         let (diff, _) = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
         assert!(diff.contains("own.txt"), "{diff}");
         assert!(!diff.contains("landed.txt"), "{diff}");
+    }
+
+    /// A clone whose local `integration/m11` is behind `origin`: the task was
+    /// cut from the seed, origin gained `landed.txt`, and the task merged it
+    /// through `origin/integration/m11` while the local base ref stayed put.
+    fn clone_with_stale_local_base(temp: &Path) -> PathBuf {
+        let repo = temp.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_ok(temp, &["init", "--bare", "origin.git"]);
+        git_ok(&repo, &["init", "-b", "integration/m11"]);
+        git_ok(&repo, &["config", "user.name", "tests"]);
+        git_ok(&repo, &["config", "user.email", "tests@example.invalid"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        git_ok(&repo, &["remote", "add", "origin", "../origin.git"]);
+        commit_file(&repo, "seed.txt");
+        git_ok(&repo, &["push", "-q", "origin", "integration/m11"]);
+        git_ok(&repo, &["checkout", "-q", "-b", "task"]);
+        commit_file(&repo, "own.txt");
+        git_ok(&repo, &["checkout", "-q", "integration/m11"]);
+        commit_file(&repo, "landed.txt");
+        git_ok(&repo, &["push", "-q", "origin", "integration/m11"]);
+        git_ok(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        git_ok(&repo, &["checkout", "-q", "task"]);
+        git_ok(
+            &repo,
+            &[
+                "merge",
+                "--no-ff",
+                "-m",
+                "merge base",
+                "origin/integration/m11",
+            ],
+        );
+        // The remote base moves again after the merge, and nothing fetched it.
+        let other = temp.join("other");
+        git_ok(temp, &["clone", "-q", "origin.git", "other"]);
+        git_ok(&other, &["config", "user.name", "tests"]);
+        git_ok(&other, &["config", "user.email", "tests@example.invalid"]);
+        git_ok(&other, &["config", "commit.gpgsign", "false"]);
+        git_ok(&other, &["checkout", "-q", "integration/m11"]);
+        commit_file(&other, "later.txt");
+        git_ok(&other, &["push", "-q", "origin", "integration/m11"]);
+        repo
+    }
+
+    #[test]
+    fn the_packet_diff_excludes_the_base_when_the_local_base_ref_is_behind_origin() {
+        let temp = TempDir::new().unwrap();
+        let repo = clone_with_stale_local_base(temp.path());
+        let (diff, _, note) = diff_against_fetched_base(&repo, "integration/m11", "task").unwrap();
+        assert!(diff.contains("own.txt"), "{diff}");
+        assert!(!diff.contains("landed.txt"), "{diff}");
+        assert!(!diff.contains("later.txt"), "{diff}");
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn the_packet_says_so_when_the_base_cannot_be_fetched() {
+        let temp = TempDir::new().unwrap();
+        let repo = clone_with_stale_local_base(temp.path());
+        git_ok(&repo, &["remote", "set-url", "origin", "../missing.git"]);
+        let (diff, _, note) = diff_against_fetched_base(&repo, "integration/m11", "task").unwrap();
+        // The tracking ref fetched earlier still lets the diff be computed.
+        assert!(diff.contains("own.txt"), "{diff}");
+        let note = note.unwrap_or_default();
+        assert!(note.contains("could not be fetched"), "{note}");
     }
 
     #[test]
