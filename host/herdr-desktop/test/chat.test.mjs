@@ -1987,3 +1987,67 @@ test("rows past the first window already have row and Reply handles once the mes
   }
   assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past the first window shows Reply");
 });
+
+// Herdr refuses cx.focus_handle() while a view renders. The stub View enforces it at
+// runtime (test/stub-gpui.js), so these render the whole chat, not a source scan.
+function manyRows(n) {
+  return Array.from({ length: n }, (_, i) => ({ role: i % 2 ? "user" : "assistant", text: `message ${i}`, tools: [], at_ms: i + 1 }));
+}
+
+test("rendering a chat with more rows than WINDOW, keyboard focus past the first window, creates no focus handle", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  let made = 0;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    made += 1;
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.chat = fold(empty(), page({ messages: manyRows(WINDOW + 40) }));
+  view.rowHandles = [];
+  view.replyHandles = [];
+  view.syncHandles();
+  const before = made;
+  view.win = WINDOW + 30;
+  view.syncHandles();
+  focused.add(view.rowHandles[WINDOW + 5]);
+  focused.add(view.replyHandles[WINDOW + 20]);
+  const after = made;
+  view.render();
+  view.render();
+  assert.equal(made, after, "render made no handle");
+  assert.ok(after >= before && view.rowHandles.length >= WINDOW + 30);
+});
+
+test("the guard fails a render that calls ensureHandles", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  view.chat = fold(empty(), page({ messages: manyRows(3) }));
+  view.cx.focus_handle = () => ({ is_focused: () => false });
+  const render = view.render;
+  // A render that tops the pool up, as the regression did.
+  view.render = function bad(...a) {
+    return render.apply(this, a);
+  };
+  const View = Object.getPrototypeOf(Chat.prototype).constructor;
+  class Bad extends View {
+    render() {
+      this.rowHandles.length = 0;
+      this.ensureHandles(2);
+      return null;
+    }
+  }
+  Bad.prototype.ensureHandles = Chat.prototype.ensureHandles;
+  const bad = new Bad();
+  bad.cx = view.cx;
+  bad.rowHandles = [];
+  bad.replyHandles = [];
+  assert.throws(() => bad.render(), /focus_handle\(\) cannot run during render/);
+});

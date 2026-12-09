@@ -166,8 +166,33 @@ export function keydown(root, id, event) {
   return { ran, stopped };
 }
 
-/** The base `View` a mod extends: `render` is the mod's own. */
-export class View {}
+/**
+ * The base `View` a mod extends: `render` is the mod's own.
+ *
+ * Like Herdr, it refuses `cx.focus_handle()` while a render runs: the view's
+ * `render` is wrapped so that, for its duration, the view's `cx.focus_handle`
+ * throws. A mod that makes a handle in render (directly or through a helper)
+ * fails here, in every test that draws it.
+ */
+export class View {
+  constructor() {
+    const render = this.render;
+    if (typeof render !== "function") return;
+    this.render = function guardedRender(...args) {
+      const cx = this.cx;
+      const real = cx?.focus_handle;
+      if (typeof real !== "function") return render.apply(this, args);
+      cx.focus_handle = () => {
+        throw new Error("cx.focus_handle() cannot run during render");
+      };
+      try {
+        return render.apply(this, args);
+      } finally {
+        cx.focus_handle = real;
+      }
+    };
+  }
+}
 
 /**
  * One retained text state, as the app's `InputState.new` makes it.
