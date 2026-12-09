@@ -1339,11 +1339,14 @@ impl Forge for FakeForge {
             .next()
             .and_then(|tail| tail.parse::<u64>().ok())
             .unwrap_or(number);
-        Ok(Pr {
+        let pr = Pr {
             number,
             url,
             head: head.to_string(),
-        })
+        };
+        // A pull request the forge just opened is open: the next look finds it.
+        state.open.push(pr.clone());
+        Ok(pr)
     }
 
     fn edit_body(&self, number: u64, body_file: &Path) -> Result<(), ForgeError> {
