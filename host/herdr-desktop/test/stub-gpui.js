@@ -64,6 +64,12 @@ function element(src = null) {
           return proxy;
         };
       }
+      if (recording && name === "on_hover") {
+        return (fn) => {
+          node.hover = fn;
+          return proxy;
+        };
+      }
       if (recording && name === "on_drop") {
         return (fn) => {
           node.drop = fn;

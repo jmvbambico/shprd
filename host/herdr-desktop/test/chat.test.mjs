@@ -55,6 +55,7 @@ import {
   shrinkWindow,
   windowed,
   bubble,
+  splitQuote,
   empty,
   fold,
   foldOlder,
@@ -264,6 +265,7 @@ function panel(answers = [page()]) {
   };
   const view = new Chat();
   view.cx = run.cx;
+  view.cx.focus_handle ??= () => ({ is_focused: () => false });
   view.space = COORDINATOR;
   view.client = client;
   view.chat = empty();
@@ -1799,6 +1801,129 @@ test("bare-named spaces: served or coordinator-tab spaces are the coordinator's,
   assert.equal(taskView.space, "SHP-12");
   assert.equal(taskView.taskTab, true);
   assert.equal(taskView.canSwitch, true);
+});
+
+// ---- SHP-7: reply to a message ----
+
+/** Draws the row of `message` and answers its recorded elements. */
+function drawRow(view, message) {
+  const row = timeline(fold(empty(), page({ messages: [message] })), []).find((r) => r.kind === "message");
+  record(true);
+  try {
+    return { row, nodes: walk(view.message(herdr.theme(), row)) };
+  } finally {
+    record(false);
+  }
+}
+
+const SAID = { role: "assistant", text: "The build is\nfinished and green.", tools: [], at_ms: 1 };
+
+test("hovering a bubble shows Reply beside it, and pressing it quotes that message above the composer", () => {
+  const { view } = panel([page()]);
+  let drawn = drawRow(view, SAID);
+  assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false, "no Reply until the pointer is over the row");
+  const hover = drawn.nodes.find((n) => n.hover).hover;
+  hover(true, { notify() {} });
+  drawn = drawRow(view, SAID);
+  const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
+  assert.ok(reply?.click, "Reply is a button");
+  reply.click({}, { notify() {}, stop_propagation() {} });
+  assert.deepEqual(view.quote, { author: "the coordinator", excerpt: "The build is finished and green.", key: drawn.row.key });
+  record(true);
+  try {
+    const strip = walk(view.quoteStrip(herdr.theme()));
+    const words = strip.flatMap((n) => n.kids.filter((k) => typeof k === "string"));
+    assert.ok(words.includes("the coordinator") && words.includes("The build is finished and green."));
+    // The × cancels it, and so does Esc in the composer.
+    strip.find((n) => n.idv === "chat-quote-x").click({}, { notify() {}, stop_propagation() {} });
+    assert.equal(view.quote, null);
+    assert.equal(view.quoteStrip(herdr.theme()), null);
+  } finally {
+    record(false);
+  }
+  // The person's own message can be replied to too, and is named "You".
+  view.reply({ message: { role: "user", text: "ship it" }, key: "k" });
+  assert.equal(view.quote.author, "You");
+  view.cancelQuote();
+  assert.equal(view.quote, null);
+});
+
+test("the Reply control is labelled, focusable, and Enter or Space press it; a focused row shows it without hover", () => {
+  const { view } = panel([page()]);
+  view.handles = new Map();
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  let drawn = drawRow(view, SAID);
+  assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false);
+  focused.add(view.focusHandle(`row-${drawn.row.key}`));
+  drawn = drawRow(view, SAID);
+  const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
+  assert.ok(reply, "a focused row shows Reply with no hover");
+  assert.equal(reply.tip, "Reply to this message");
+  assert.ok(reply.keydown, "Reply handles keys");
+  for (const key of ["enter", " "]) {
+    view.cancelQuote();
+    reply.keydown({ key }, { notify() {}, stop_propagation() {} });
+    assert.equal(view.quote?.excerpt, "The build is finished and green.", `${JSON.stringify(key)} presses Reply`);
+  }
+  view.cancelQuote();
+  reply.keydown({ key: "a" }, { notify() {}, stop_propagation() {} });
+  assert.equal(view.quote, null);
+});
+
+test("Reply works from the keyboard: the quote command replies to the newest message", () => {
+  const { view } = panel([page()]);
+  view.chat = fold(empty(), page({ messages: [{ ...SAID, text: "older" }, { ...SAID, text: "newest", at_ms: 2 }] }));
+  view.shownRows = timeline(view.chat, []);
+  view.command("quote", view.cx);
+  assert.equal(view.quote.excerpt, "newest");
+  view.command("quote:2", view.cx);
+  assert.equal(view.quote.excerpt, "older");
+  view.command("unquote", view.cx);
+  assert.equal(view.quote, null);
+});
+
+test("a reply is sent with the quote as a '> ' block before the words, and the strip is cleared", async () => {
+  const { view, calls } = panel([page({ messages: [] })]);
+  view.quote = { author: "the coordinator", excerpt: "The build is finished and green.", key: "k" };
+  view.input.set_value("  great  ");
+  await view.send();
+  const posted = calls.find((call) => call.method === "POST");
+  assert.equal(posted.body.text, "> the coordinator: The build is finished and green.\n\ngreat");
+  assert.equal(view.quote, null);
+  assert.equal(outgoing(COORDINATOR, "", [], { author: "a", excerpt: "b" }), null, "a quote alone is not a message");
+  const withFile = outgoing(COORDINATOR, "see", [{ path: "/x/a.png", name: "a.png" }], { author: "a", excerpt: "b" });
+  assert.equal(withFile.text, "> a: b\n\nsee");
+  assert.equal(withFile.attachments.length, 1, "it works with attachments");
+});
+
+test("a refused reply gives the quote back with the words", async () => {
+  const { view } = panel([page({ messages: [] })]);
+  view.quote = { author: "You", excerpt: "x", key: "k" };
+  view.input.set_value("hello");
+  view.client.call = async () => {
+    const error = new Error("no open pane");
+    error.name = "ServiceError";
+    throw error;
+  };
+  await view.send();
+  assert.equal(view.input.value(), "hello");
+  assert.equal(view.quote.excerpt, "x");
+});
+
+test("a sent reply draws its quote compactly above the words and does not say it twice", () => {
+  const { view } = panel([page()]);
+  const sent = { role: "user", text: "> the coordinator: The build is finished.\n\ngreat work", tools: [], at_ms: 1 };
+  const { nodes } = drawRow(view, sent);
+  const words = nodes.flatMap((n) => n.kids.filter((k) => typeof k === "string"));
+  assert.equal(words.filter((w) => w.includes("The build is finished.")).length, 1, "the quote shows once");
+  assert.ok(nodes.some((n) => String(n.idv).startsWith("chat-quoted-")));
+  assert.equal(words.some((w) => w.includes("> ")), false, "no raw '> ' marker");
+  assert.deepEqual(splitQuote(sent.text), { quote: { author: "the coordinator", excerpt: "The build is finished." }, body: "great work" });
+  assert.deepEqual(splitQuote("plain"), { quote: null, body: "plain" });
 });
 
 test("SHP-4: an echo with an attachment is confirmed when the stored name and the blank lines differ", () => {
