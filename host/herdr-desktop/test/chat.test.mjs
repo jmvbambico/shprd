@@ -266,6 +266,9 @@ function panel(answers = [page()]) {
   const view = new Chat();
   view.cx = run.cx;
   view.cx.focus_handle ??= () => ({ is_focused: () => false });
+  view.rowHandles = [];
+  view.replyHandles = [];
+  view.ensureHandles(WINDOW);
   view.space = COORDINATOR;
   view.client = client;
   view.chat = empty();
@@ -1808,6 +1811,7 @@ test("bare-named spaces: served or coordinator-tab spaces are the coordinator's,
 /** Draws the row of `message` and answers its recorded elements. */
 function drawRow(view, message) {
   const row = timeline(fold(empty(), page({ messages: [message] })), []).find((r) => r.kind === "message");
+  view.handleSlot = 0;
   record(true);
   try {
     return { row, nodes: walk(view.message(herdr.theme(), row)) };
@@ -1850,15 +1854,20 @@ test("hovering a bubble shows Reply beside it, and pressing it quotes that messa
 
 test("the Reply control is labelled, focusable, and Enter or Space press it; a focused row shows it without hover", () => {
   const { view } = panel([page()]);
-  view.handles = new Map();
   const focused = new Set();
+  let rendering = false;
   view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
     const h = { is_focused: () => focused.has(h) };
     return h;
   };
+  view.rowHandles = [];
+  view.replyHandles = [];
+  view.ensureHandles(4);
+  rendering = true;
   let drawn = drawRow(view, SAID);
   assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false);
-  focused.add(view.focusHandle(`row-${drawn.row.key}`));
+  focused.add(view.rowHandles[0]);
   drawn = drawRow(view, SAID);
   const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
   assert.ok(reply, "a focused row shows Reply with no hover");

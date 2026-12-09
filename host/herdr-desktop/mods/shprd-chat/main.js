@@ -206,6 +206,11 @@ const REPLY_LABEL = "Reply to this message";
 export default class Chat extends View {
   init(_props, cx) {
     this.cx = cx;
+    /** Focus handles, made here and in event handlers only: Herdr refuses `cx.focus_handle()` during render. */
+    this.rowHandles = [];
+    this.replyHandles = [];
+    this.handleSlot = 0;
+    this.ensureHandles(WINDOW);
     /** The pane's width as the window reports it; Shepherdr starts at 600 too. */
     this.width = 600;
     this.thread = props()?.thread === true;
@@ -1598,6 +1603,7 @@ export default class Chat extends View {
     this.shown = list;
     const rows = timeline(this.windowOf(withEchoes(this.chat, this.myEchoes())), list);
     this.shownRows = rows;
+    this.handleSlot = 0;
     this.reveal(rows, list);
     const said =
       this.refusal ??
@@ -1865,6 +1871,7 @@ export default class Chat extends View {
     if (this.win < held) {
       this.hold = this.firstKey ?? null;
       this.win = growWindow(this.win, held, WINDOW_STEP);
+      this.ensureHandles(this.win);
       this.topMsg = null;
       this.cx.notify();
     } else if (this.chat?.older && mayRead) {
@@ -2050,13 +2057,15 @@ export default class Chat extends View {
       );
     }
     if (parts.length === 0) return div();
-    const rowFocus = this.focusHandle(`row-${row.key}`);
-    const shown_ = this.hoverKey === row.key || rowFocus.is_focused?.(this.cx) === true || this.focusHandle(`reply-${row.key}`).is_focused?.(this.cx) === true;
-    const reply = message.role !== "news" && shown_ ? this.replyButton(t, row) : null;
+    const slot = this.handleSlot++;
+    const rowFocus = this.rowHandles[slot] ?? null;
+    const replyFocus = this.replyHandles[slot] ?? null;
+    const shown_ = this.hoverKey === row.key || rowFocus?.is_focused?.(this.cx) === true || replyFocus?.is_focused?.(this.cx) === true;
+    const reply = message.role !== "news" && shown_ ? this.replyButton(t, row, replyFocus) : null;
     return this.column(
       h_flex()
       .id(`chat-row-${row.key}`)
-      .track_focus(rowFocus)
+      .when(rowFocus !== null, (el) => el.track_focus(rowFocus))
       .w_full()
       .py(5)
       .gap(6)
@@ -2064,6 +2073,7 @@ export default class Chat extends View {
       .justify_end()
       .when(!mine(message), (el) => el.justify_start())
       .on_hover((over, own) => {
+        this.ensureHandles(this.win);
         const next = over ? row.key : this.hoverKey === row.key ? null : this.hoverKey;
         if (next === this.hoverKey) return;
         this.hoverKey = next;
@@ -2096,8 +2106,7 @@ export default class Chat extends View {
   }
 
   /** The Reply action beside a bubble, shown while the pointer is over its row. */
-  replyButton(t, row) {
-    const handle = this.focusHandle(`reply-${row.key}`);
+  replyButton(t, row, handle) {
     return h_flex()
       .id(`chat-reply-${row.key}`)
       .h(22)
@@ -2110,7 +2119,7 @@ export default class Chat extends View {
       .text_color(t.muted)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .track_focus(handle)
+      .when(handle !== null, (el) => el.track_focus(handle))
       .tooltip(REPLY_LABEL)
       .on_key_down((e, cx) => {
         const key = String(e?.key ?? "").toLowerCase();
@@ -2122,11 +2131,17 @@ export default class Chat extends View {
       .child("↩ Reply");
   }
 
-  /** One focus handle per key, kept so a row and its Reply stay focusable across redraws. */
-  focusHandle(key) {
-    this.handles ??= new Map();
-    if (!this.handles.has(key)) this.handles.set(key, this.cx.focus_handle());
-    return this.handles.get(key);
+  /**
+   * Makes focus handles for the first `count` rows of the window. Only init and
+   * event handlers call it: Herdr refuses `cx.focus_handle()` while rendering,
+   * so render reads handles from these lists and a row past them is hover-only
+   * until the next event tops them up.
+   */
+  ensureHandles(count) {
+    while (this.rowHandles.length < count) {
+      this.rowHandles.push(this.cx.focus_handle());
+      this.replyHandles.push(this.cx.focus_handle());
+    }
   }
 
   /** The quote a sent reply carries, compact above the person's words. */
