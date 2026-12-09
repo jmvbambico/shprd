@@ -735,14 +735,17 @@ fn write_packet(
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
     // read it leaves nothing behind.
-    let (mut diff, head) =
-        diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
-    // The clash redo's delta reads the base the service decided it on.
+    // The base is the branch the task lands on (the run's integration branch
+    // for a local landing, its base branch for a pull request): a task that
+    // merged it shows only its own work, never what the base gained since the
+    // run began. The clash redo's delta reads the same base the service decided on.
     let local = crate::cmd::land::local_landing(&shprd_git::git::Git::new(&env.spawn.ctx.root));
     let review_base = env.spawn.ctx.state()?.run.as_ref().map_or_else(
         || env.spawn.base_branch.clone(),
         |run| run.review_base(local).to_string(),
     );
+    let (mut diff, head) =
+        diff_against_merge_base(&env.spawn.ctx.root, &review_base, &attempt.branch)?;
     // A redo of an attempt a person decided on, made only because it clashed,
     // is judged on what it changed beyond resolving the clash: the person's
     // decision stands for the rest. A delta git cannot compute is a full review.
@@ -5623,6 +5626,30 @@ project_dirs = []
         assert!(!diff.contains("landed.txt"), "{diff}");
         // The head the review request records is the commit the diff ends at.
         assert_eq!(head, git_ok(&repo, &["rev-parse", "task"]));
+    }
+
+    #[test]
+    fn the_packet_diff_of_a_task_that_merged_a_moved_base_holds_only_its_own_work() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_ok(&repo, &["init", "-b", "integration/m11"]);
+        git_ok(&repo, &["config", "user.name", "tests"]);
+        git_ok(&repo, &["config", "user.email", "tests@example.invalid"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        commit_file(&repo, "seed.txt");
+        git_ok(&repo, &["checkout", "-b", "task"]);
+        commit_file(&repo, "own.txt");
+        git_ok(&repo, &["checkout", "integration/m11"]);
+        commit_file(&repo, "landed.txt");
+        git_ok(&repo, &["checkout", "task"]);
+        git_ok(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge base", "integration/m11"],
+        );
+        let (diff, _) = diff_against_merge_base(&repo, "integration/m11", "task").unwrap();
+        assert!(diff.contains("own.txt"), "{diff}");
+        assert!(!diff.contains("landed.txt"), "{diff}");
     }
 
     #[test]

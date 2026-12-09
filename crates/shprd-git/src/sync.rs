@@ -512,4 +512,78 @@ mod attempt_base_tests {
         let diff = run(&repo, &["diff", "--name-only", &format!("{from}..task")]);
         assert_eq!(diff, "own.txt");
     }
+
+    /// A repo with no remote: `base` holds a seed, a task is cut from it with
+    /// one own commit, then `base` moves on by `landed.txt`. Returns the repo,
+    /// the seed and the new base tip.
+    fn moved_base_repo() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let temp = match tempfile::tempdir() {
+            Ok(temp) => temp,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let repo = temp.path().join("repo");
+        if let Err(err) = std::fs::create_dir_all(&repo) {
+            panic!("mkdir: {err}");
+        }
+        run(&repo, &["init", "-b", "integration/m11"]);
+        run(&repo, &["config", "user.name", "tests"]);
+        run(&repo, &["config", "user.email", "tests@example.invalid"]);
+        run(&repo, &["config", "commit.gpgsign", "false"]);
+        let seed = commit(&repo, "seed.txt", "seed\n");
+        run(&repo, &["checkout", "-q", "-b", "task"]);
+        commit(&repo, "own.txt", "own\n");
+        run(&repo, &["checkout", "-q", "integration/m11"]);
+        let landed = commit(&repo, "landed.txt", "landed\n");
+        run(&repo, &["checkout", "-q", "task"]);
+        (temp, repo, seed, landed)
+    }
+
+    #[test]
+    fn a_task_that_merged_a_moved_base_diffs_only_its_own_work() {
+        let (_temp, repo, _seed, landed) = moved_base_repo();
+        run(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge base", "integration/m11"],
+        );
+        // The base moves on again after the merge.
+        run(&repo, &["checkout", "-q", "integration/m11"]);
+        commit(&repo, "later.txt", "later\n");
+        run(&repo, &["checkout", "-q", "task"]);
+        let git = Git::new(&repo);
+        let from = match attempt_base(&git, "integration/m11", "task", false) {
+            Ok(from) => from,
+            Err(err) => panic!("must resolve: {err}"),
+        };
+        assert_eq!(from, landed);
+        let diff = run(&repo, &["diff", "--name-only", &format!("{from}..task")]);
+        assert_eq!(diff, "own.txt");
+    }
+
+    #[test]
+    fn a_task_that_merged_the_current_base_tip_diffs_only_its_own_work() {
+        let (_temp, repo, _seed, landed) = moved_base_repo();
+        run(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge base", "integration/m11"],
+        );
+        let git = Git::new(&repo);
+        let from = match attempt_base(&git, "integration/m11", "task", false) {
+            Ok(from) => from,
+            Err(err) => panic!("must resolve: {err}"),
+        };
+        assert_eq!(from, landed);
+        let diff = run(&repo, &["diff", "--name-only", &format!("{from}..task")]);
+        assert_eq!(diff, "own.txt");
+    }
+
+    #[test]
+    fn a_task_with_no_merge_keeps_the_commit_it_was_cut_from() {
+        let (_temp, repo, seed, _landed) = moved_base_repo();
+        let git = Git::new(&repo);
+        let from = match attempt_base(&git, "integration/m11", "task", false) {
+            Ok(from) => from,
+            Err(err) => panic!("must resolve: {err}"),
+        };
+        assert_eq!(from, seed);
+    }
 }
