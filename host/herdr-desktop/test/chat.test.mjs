@@ -265,6 +265,7 @@ function panel(answers = [page()]) {
   };
   const view = new Chat();
   view.cx = run.cx;
+  view.cx.focus_handle ??= () => ({ is_focused: () => false });
   view.space = COORDINATOR;
   view.client = client;
   view.chat = empty();
@@ -1844,6 +1845,32 @@ test("hovering a bubble shows Reply beside it, and pressing it quotes that messa
   view.reply({ message: { role: "user", text: "ship it" }, key: "k" });
   assert.equal(view.quote.author, "You");
   view.cancelQuote();
+  assert.equal(view.quote, null);
+});
+
+test("the Reply control is labelled, focusable, and Enter or Space press it; a focused row shows it without hover", () => {
+  const { view } = panel([page()]);
+  view.handles = new Map();
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  let drawn = drawRow(view, SAID);
+  assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false);
+  focused.add(view.focusHandle(`row-${drawn.row.key}`));
+  drawn = drawRow(view, SAID);
+  const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
+  assert.ok(reply, "a focused row shows Reply with no hover");
+  assert.equal(reply.tip, "Reply to this message");
+  assert.ok(reply.keydown, "Reply handles keys");
+  for (const key of ["enter", " "]) {
+    view.cancelQuote();
+    reply.keydown({ key }, { notify() {}, stop_propagation() {} });
+    assert.equal(view.quote?.excerpt, "The build is finished and green.", `${JSON.stringify(key)} presses Reply`);
+  }
+  view.cancelQuote();
+  reply.keydown({ key: "a" }, { notify() {}, stop_propagation() {} });
   assert.equal(view.quote, null);
 });
 

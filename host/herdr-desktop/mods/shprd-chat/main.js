@@ -200,6 +200,9 @@ const FOCUS_KEY = "shprd.chat.focus";
 const COMPOSER_KEY = "shprd.chat.composer";
 
 
+/** The Reply action's accessible label (its tooltip, and what a screen reader names it). */
+const REPLY_LABEL = "Reply to this message";
+
 export default class Chat extends View {
   init(_props, cx) {
     this.cx = cx;
@@ -2047,10 +2050,13 @@ export default class Chat extends View {
       );
     }
     if (parts.length === 0) return div();
-    const reply = message.role !== "news" && this.hoverKey === row.key ? this.replyButton(t, row) : null;
+    const rowFocus = this.focusHandle(`row-${row.key}`);
+    const shown_ = this.hoverKey === row.key || rowFocus.is_focused?.(this.cx) === true || this.focusHandle(`reply-${row.key}`).is_focused?.(this.cx) === true;
+    const reply = message.role !== "news" && shown_ ? this.replyButton(t, row) : null;
     return this.column(
       h_flex()
       .id(`chat-row-${row.key}`)
+      .track_focus(rowFocus)
       .w_full()
       .py(5)
       .gap(6)
@@ -2091,6 +2097,7 @@ export default class Chat extends View {
 
   /** The Reply action beside a bubble, shown while the pointer is over its row. */
   replyButton(t, row) {
+    const handle = this.focusHandle(`reply-${row.key}`);
     return h_flex()
       .id(`chat-reply-${row.key}`)
       .h(22)
@@ -2103,8 +2110,23 @@ export default class Chat extends View {
       .text_color(t.muted)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .track_focus(handle)
+      .tooltip(REPLY_LABEL)
+      .on_key_down((e, cx) => {
+        const key = String(e?.key ?? "").toLowerCase();
+        if (key !== "enter" && key !== " " && key !== "space") return;
+        cx.stop_propagation();
+        this.reply(row);
+      })
       .on_click(clickPress(() => this.reply(row)))
       .child("↩ Reply");
+  }
+
+  /** One focus handle per key, kept so a row and its Reply stay focusable across redraws. */
+  focusHandle(key) {
+    this.handles ??= new Map();
+    if (!this.handles.has(key)) this.handles.set(key, this.cx.focus_handle());
+    return this.handles.get(key);
   }
 
   /** The quote a sent reply carries, compact above the person's words. */
