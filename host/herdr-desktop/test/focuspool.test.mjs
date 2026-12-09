@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { FocusPool, POOL_CAP } from "../mods/lib/focuspool.js";
+import { FocusPool } from "../mods/lib/focuspool.js";
 
 test("ensure grows, never shrinks, and makes handles only when asked", () => {
   let made = 0;
@@ -16,12 +16,13 @@ test("ensure grows, never shrinks, and makes handles only when asked", () => {
   assert.equal(pool.get(3, 0), null);
 });
 
-test("sync covers every held row up to the cap", () => {
+test("sync covers every held row with no cap", () => {
   const pool = new FocusPool(() => ({}), 1);
   pool.sync(5, 2);
   assert.equal(pool.size, 5);
   pool.sync(5, 40);
   assert.equal(pool.size, 40);
-  pool.sync(5, POOL_CAP + 100);
-  assert.equal(pool.size, POOL_CAP);
+  pool.sync(5, 1500);
+  assert.equal(pool.size, 1500);
+  assert.notEqual(pool.get(1499, 0), null);
 });
