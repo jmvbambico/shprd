@@ -36,6 +36,7 @@ import { everyVisible } from "./lib/visible.js";
 import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
+import { FocusPool } from "./lib/focuspool.js";
 import { needsUserKey } from "./lib/userkey.js";
 import { button as panelButton, harnessIcons, iconButton, iconFile, openAccept, openSettings, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
@@ -206,6 +207,10 @@ const REPLY_LABEL = "Reply to this message";
 export default class Chat extends View {
   init(_props, cx) {
     this.cx = cx;
+    /** Focus handles, made here and in event handlers only: Herdr refuses `cx.focus_handle()` during render. */
+    this.handles = new FocusPool(() => cx.focus_handle(), 2);
+    this.handleSlot = 0;
+    this.ensureHandles(WINDOW);
     /** The pane's width as the window reports it; Shepherdr starts at 600 too. */
     this.width = 600;
     this.thread = props()?.thread === true;
@@ -640,6 +645,7 @@ export default class Chat extends View {
     this.chat = fold(this.chat, named, keep !== null && Date.now() < keep.until ? keep.text : null);
     // The question just answered is over, even while the record has not said so yet.
     if (this.chat.question && this.answered(this.chat.question.id)) this.chat = { ...this.chat, question: null };
+    this.syncHandles();
     if (keep !== null && (this.chat.session !== was || Date.now() >= keep.until)) this.keep = null;
     // A turn the transcript now holds is no longer an echo; a restart of the agent
     // starts another conversation, which no echo of the old one belongs to.
@@ -685,6 +691,7 @@ export default class Chat extends View {
         return;
       }
       this.chat = foldOlder(this.chat, answer);
+      this.syncHandles();
       this.cx.notify();
     } catch {
       // The timer's read reports a service that is down; the row stays to retry, and
@@ -740,6 +747,7 @@ export default class Chat extends View {
     setShared(CARRY_KEY, null);
     const note = normalize({ role: "news", text: String(held.text ?? ""), tools: [], at_ms: held.at });
     this.chat = { ...this.chat, messages: [...(held.messages ?? []), ...(note.text === "" ? [] : [note])] };
+    this.syncHandles();
   }
 
   /** Starts the conversation again: a new record names nothing the old cursor did. */
@@ -762,6 +770,7 @@ export default class Chat extends View {
     this.slot = now;
     this.slotSince = Date.now();
     this.chat = settle(kept?.chat) ?? empty(this.space ?? COORDINATOR);
+    this.syncHandles();
     this.win = WINDOW;
     this.topMsg = null;
     this.following = true;
@@ -1598,6 +1607,7 @@ export default class Chat extends View {
     this.shown = list;
     const rows = timeline(this.windowOf(withEchoes(this.chat, this.myEchoes())), list);
     this.shownRows = rows;
+    this.handleSlot = 0;
     this.reveal(rows, list);
     const said =
       this.refusal ??
@@ -1865,6 +1875,7 @@ export default class Chat extends View {
     if (this.win < held) {
       this.hold = this.firstKey ?? null;
       this.win = growWindow(this.win, held, WINDOW_STEP);
+      this.ensureHandles(this.win);
       this.topMsg = null;
       this.cx.notify();
     } else if (this.chat?.older && mayRead) {
@@ -2050,13 +2061,15 @@ export default class Chat extends View {
       );
     }
     if (parts.length === 0) return div();
-    const rowFocus = this.focusHandle(`row-${row.key}`);
-    const shown_ = this.hoverKey === row.key || rowFocus.is_focused?.(this.cx) === true || this.focusHandle(`reply-${row.key}`).is_focused?.(this.cx) === true;
-    const reply = message.role !== "news" && shown_ ? this.replyButton(t, row) : null;
+    const slot = this.handleSlot++;
+    const rowFocus = this.handles.get(slot, 0);
+    const replyFocus = this.handles.get(slot, 1);
+    const shown_ = this.hoverKey === row.key || rowFocus?.is_focused?.(this.cx) === true || replyFocus?.is_focused?.(this.cx) === true;
+    const reply = message.role !== "news" && shown_ ? this.replyButton(t, row, replyFocus) : null;
     return this.column(
       h_flex()
       .id(`chat-row-${row.key}`)
-      .track_focus(rowFocus)
+      .when(rowFocus !== null, (el) => el.track_focus(rowFocus))
       .w_full()
       .py(5)
       .gap(6)
@@ -2064,6 +2077,7 @@ export default class Chat extends View {
       .justify_end()
       .when(!mine(message), (el) => el.justify_start())
       .on_hover((over, own) => {
+        this.ensureHandles(this.win);
         const next = over ? row.key : this.hoverKey === row.key ? null : this.hoverKey;
         if (next === this.hoverKey) return;
         this.hoverKey = next;
@@ -2096,8 +2110,7 @@ export default class Chat extends View {
   }
 
   /** The Reply action beside a bubble, shown while the pointer is over its row. */
-  replyButton(t, row) {
-    const handle = this.focusHandle(`reply-${row.key}`);
+  replyButton(t, row, handle) {
     return h_flex()
       .id(`chat-reply-${row.key}`)
       .h(22)
@@ -2110,7 +2123,7 @@ export default class Chat extends View {
       .text_color(t.muted)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .track_focus(handle)
+      .when(handle !== null, (el) => el.track_focus(handle))
       .tooltip(REPLY_LABEL)
       .on_key_down((e, cx) => {
         const key = String(e?.key ?? "").toLowerCase();
@@ -2122,11 +2135,15 @@ export default class Chat extends View {
       .child("↩ Reply");
   }
 
-  /** One focus handle per key, kept so a row and its Reply stay focusable across redraws. */
-  focusHandle(key) {
-    this.handles ??= new Map();
-    if (!this.handles.has(key)) this.handles.set(key, this.cx.focus_handle());
-    return this.handles.get(key);
+  /** Grows the focus-handle pool to `count` rows. Only init and event handlers call it (see lib/focuspool.js). */
+  ensureHandles(count) {
+    this.handles.ensure(count);
+  }
+
+  /** Sizes the pool for every held row, capped. Called wherever the held messages change, never from render. */
+  syncHandles() {
+    if (!this.handles) return;
+    this.handles.sync(this.win ?? WINDOW, this.chat?.messages?.length ?? 0);
   }
 
   /** The quote a sent reply carries, compact above the person's words. */
