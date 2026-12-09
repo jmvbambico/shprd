@@ -36,6 +36,7 @@ import { everyVisible } from "./lib/visible.js";
 import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
+import { FocusPool } from "./lib/focuspool.js";
 import { needsUserKey } from "./lib/userkey.js";
 import { button as panelButton, harnessIcons, iconButton, iconFile, openAccept, openSettings, openTaskChat, openThread, popupAt, press as clickPress } from "./lib/panel.js";
 import {
@@ -203,15 +204,11 @@ const COMPOSER_KEY = "shprd.chat.composer";
 /** The Reply action's accessible label (its tooltip, and what a screen reader names it). */
 const REPLY_LABEL = "Reply to this message";
 
-/** The most rows whose focus handles are made ahead of render. */
-const HANDLE_CAP = 600;
-
 export default class Chat extends View {
   init(_props, cx) {
     this.cx = cx;
     /** Focus handles, made here and in event handlers only: Herdr refuses `cx.focus_handle()` during render. */
-    this.rowHandles = [];
-    this.replyHandles = [];
+    this.handles = new FocusPool(() => cx.focus_handle(), 2);
     this.handleSlot = 0;
     this.ensureHandles(WINDOW);
     /** The pane's width as the window reports it; Shepherdr starts at 600 too. */
@@ -2065,8 +2062,8 @@ export default class Chat extends View {
     }
     if (parts.length === 0) return div();
     const slot = this.handleSlot++;
-    const rowFocus = this.rowHandles[slot] ?? null;
-    const replyFocus = this.replyHandles[slot] ?? null;
+    const rowFocus = this.handles.get(slot, 0);
+    const replyFocus = this.handles.get(slot, 1);
     const shown_ = this.hoverKey === row.key || rowFocus?.is_focused?.(this.cx) === true || replyFocus?.is_focused?.(this.cx) === true;
     const reply = message.role !== "news" && shown_ ? this.replyButton(t, row, replyFocus) : null;
     return this.column(
@@ -2138,27 +2135,15 @@ export default class Chat extends View {
       .child("↩ Reply");
   }
 
-  /**
-   * Makes focus handles for the first `count` rows of the window. Only init and
-   * event handlers call it: Herdr refuses `cx.focus_handle()` while rendering,
-   * so render reads handles from these lists and a row past them is hover-only
-   * until the next event tops them up.
-   */
+  /** Grows the focus-handle pool to `count` rows. Only init and event handlers call it (see lib/focuspool.js). */
   ensureHandles(count) {
-    while (this.rowHandles.length < count) {
-      this.rowHandles.push(this.cx.focus_handle());
-      this.replyHandles.push(this.cx.focus_handle());
-    }
+    this.handles.ensure(count);
   }
 
-  /**
-   * Sizes the pool for every row the window can show (the held messages, capped),
-   * so a row reached by keyboard past the first window already has its handles.
-   * Called wherever the held messages change, never from render.
-   */
+  /** Sizes the pool for every held row, capped. Called wherever the held messages change, never from render. */
   syncHandles() {
-    if (!this.rowHandles || !this.replyHandles) return;
-    this.ensureHandles(Math.max(this.win ?? WINDOW, Math.min(this.chat?.messages?.length ?? 0, HANDLE_CAP)));
+    if (!this.handles) return;
+    this.handles.sync(this.win ?? WINDOW, this.chat?.messages?.length ?? 0);
   }
 
   /** The quote a sent reply carries, compact above the person's words. */

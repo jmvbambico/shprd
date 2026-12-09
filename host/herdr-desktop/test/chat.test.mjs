@@ -8,6 +8,7 @@
 // `send` and `refresh` with a client that records its calls, so nothing here
 // needs a window, a service or a transcript.
 
+import { FocusPool } from "../mods/lib/focuspool.js";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -266,8 +267,7 @@ function panel(answers = [page()]) {
   const view = new Chat();
   view.cx = run.cx;
   view.cx.focus_handle ??= () => ({ is_focused: () => false });
-  view.rowHandles = [];
-  view.replyHandles = [];
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
   view.ensureHandles(WINDOW);
   view.space = COORDINATOR;
   view.client = client;
@@ -1861,13 +1861,12 @@ test("the Reply control is labelled, focusable, and Enter or Space press it; a f
     const h = { is_focused: () => focused.has(h) };
     return h;
   };
-  view.rowHandles = [];
-  view.replyHandles = [];
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
   view.ensureHandles(4);
   rendering = true;
   let drawn = drawRow(view, SAID);
   assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false);
-  focused.add(view.rowHandles[0]);
+  focused.add(view.handles.get(0, 0));
   drawn = drawRow(view, SAID);
   const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
   assert.ok(reply, "a focused row shows Reply with no hover");
@@ -1966,15 +1965,14 @@ test("rows past the first window already have row and Reply handles once the mes
     const h = { is_focused: () => focused.has(h) };
     return h;
   };
-  view.rowHandles = [];
-  view.replyHandles = [];
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
   const messages = Array.from({ length: WINDOW + 40 }, (_, i) => ({ role: "assistant", text: `m${i}`, tools: [], at_ms: i + 1 }));
   view.chat = { ...view.chat, messages };
   view.syncHandles();
-  assert.ok(view.rowHandles.length >= WINDOW + 40 && view.replyHandles.length >= WINDOW + 40);
+  assert.ok(view.handles.size >= WINDOW + 40);
   // Keyboard focus reaches a row past the first window: render shows its Reply.
   const slot = WINDOW + 10;
-  focused.add(view.rowHandles[slot]);
+  focused.add(view.handles.get(slot, 0));
   const row = timeline(fold(empty(), page({ messages: [SAID] })), []).find((r) => r.kind === "message");
   view.handleSlot = slot;
   rendering = true;
@@ -2008,19 +2006,18 @@ test("rendering a chat with more rows than WINDOW, keyboard focus past the first
     return h;
   };
   view.chat = fold(empty(), page({ messages: manyRows(WINDOW + 40) }));
-  view.rowHandles = [];
-  view.replyHandles = [];
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
   view.syncHandles();
   const before = made;
   view.win = WINDOW + 30;
   view.syncHandles();
-  focused.add(view.rowHandles[WINDOW + 5]);
-  focused.add(view.replyHandles[WINDOW + 20]);
+  focused.add(view.handles.get(WINDOW + 5, 0));
+  focused.add(view.handles.get(WINDOW + 20, 1));
   const after = made;
   view.render();
   view.render();
   assert.equal(made, after, "render made no handle");
-  assert.ok(after >= before && view.rowHandles.length >= WINDOW + 30);
+  assert.ok(after >= before && view.handles.size >= WINDOW + 30);
 });
 
 test("the guard fails a render that calls ensureHandles", () => {
@@ -2039,7 +2036,7 @@ test("the guard fails a render that calls ensureHandles", () => {
   const View = Object.getPrototypeOf(Chat.prototype).constructor;
   class Bad extends View {
     render() {
-      this.rowHandles.length = 0;
+      this.handles = new FocusPool(() => this.cx.focus_handle(), 2);
       this.ensureHandles(2);
       return null;
     }
@@ -2047,7 +2044,6 @@ test("the guard fails a render that calls ensureHandles", () => {
   Bad.prototype.ensureHandles = Chat.prototype.ensureHandles;
   const bad = new Bad();
   bad.cx = view.cx;
-  bad.rowHandles = [];
-  bad.replyHandles = [];
+  bad.handles = new FocusPool(() => bad.cx.focus_handle(), 2);
   assert.throws(() => bad.render(), /focus_handle\(\) cannot run during render/);
 });
