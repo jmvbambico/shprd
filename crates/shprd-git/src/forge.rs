@@ -143,6 +143,16 @@ pub trait Forge {
         Ok(None)
     }
 
+    /// The base branch of the open pull request whose head is `head`, or `None`
+    /// when it has no open pull request (or the forge cannot say).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn open_base(&self, _head: &str) -> Result<Option<String>, ForgeError> {
+        Ok(None)
+    }
+
     /// Every merged pull request's head branch and the commit that head was at
     /// when it merged (`headRefOid`), in one listing rather than one call per
     /// branch. A forge that cannot list them answers with nothing.
@@ -809,6 +819,25 @@ impl Forge for GhForge {
         }))
     }
 
+    fn open_base(&self, head: &str) -> Result<Option<String>, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "list".to_string(),
+            "--head".to_string(),
+            head.to_string(),
+            "--state".to_string(),
+            "open".to_string(),
+            "--json".to_string(),
+            "baseRefName".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value = self.parse(&text, "pr list")?;
+        let Some(found) = value.as_array().and_then(|rows| rows.first()) else {
+            return Ok(None);
+        };
+        Ok(Some(self.text(found, "baseRefName")?))
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -1028,6 +1057,8 @@ pub struct FakeForge {
 struct FakeState {
     /// The pull requests `find_open` may answer with.
     open: Vec<Pr>,
+    /// The base branch `open_base` answers with, per head branch.
+    bases: BTreeMap<String, String>,
     /// The status `status` answers with, per number.
     statuses: BTreeMap<u64, PrStatus>,
     /// Every call made, in order.
@@ -1065,6 +1096,7 @@ impl Default for FakeState {
     fn default() -> Self {
         Self {
             open: Vec::new(),
+            bases: BTreeMap::new(),
             statuses: BTreeMap::new(),
             calls: Vec::new(),
             next_number: 1,
@@ -1221,6 +1253,15 @@ impl FakeForge {
         self.state.borrow_mut().failing.insert(number, checks);
     }
 
+    /// Scripts the base branch of `head`'s open pull request, which `open_base`
+    /// answers with.
+    pub fn set_open_base(&self, head: &str, base: &str) {
+        self.state
+            .borrow_mut()
+            .bases
+            .insert(head.to_string(), base.to_string());
+    }
+
     /// Scripts `pr` as the open pull request `find_open` answers with.
     pub fn add_open(&self, pr: Pr) {
         self.state.borrow_mut().open.push(pr);
@@ -1294,6 +1335,11 @@ impl Forge for FakeForge {
         // thing the tests read.
         let _ = head;
         Ok(self.state.borrow().newest.clone())
+    }
+
+    fn open_base(&self, head: &str) -> Result<Option<String>, ForgeError> {
+        self.record(format!("open_base {head}"));
+        Ok(self.state.borrow().bases.get(head).cloned())
     }
 
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {

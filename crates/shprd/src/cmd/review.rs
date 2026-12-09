@@ -250,6 +250,9 @@ pub struct ContractInput<'a> {
     /// the change beyond conflict resolution is under review: the head the
     /// person decided on. The contract says the diff is that delta alone.
     pub delta_since: Option<&'a str>,
+    /// The branch `diff.patch` is counted against (from its merge base with the
+    /// task's branch): the one the task lands into. The contract names it.
+    pub diff_base: Option<&'a str>,
 }
 
 /// Renders the contract a reviewer checks the diff against.
@@ -275,6 +278,14 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
                 None => String::new(),
             },
             attempt.branch
+        ));
+    }
+    if let Some(base) = input.diff_base {
+        out.push_str(&format!(
+            "## What the diff is counted against\n\n\
+             `diff.patch` runs from the merge base of this task's branch with `{base}`, the \
+             branch the task lands into, so it holds this task's own work and nothing other \
+             tasks landed there.\n\n"
         ));
     }
     if let Some(accepted) = input.delta_since {
@@ -720,6 +731,32 @@ fn diff_against_merge_base(
     Ok((diff, head))
 }
 
+/// The branch `branch` lands into: its open pull request's base when it has
+/// one, otherwise the run's landing target ([`shprd_core::state::RunInfo::review_base`]),
+/// and the spawn's base only when the log holds no run.
+fn landing_target_for(env: &ReviewEnv<'_>, branch: &str) -> Result<String, CliError> {
+    let git = shprd_git::git::Git::new(&env.spawn.ctx.root);
+    let local = crate::cmd::land::local_landing(&git);
+    let state = env.spawn.ctx.state()?;
+    let run_target = state.run.as_ref().map_or_else(
+        || env.spawn.base_branch.clone(),
+        |run| run.review_base(local).to_string(),
+    );
+    if local {
+        // No forge, so no pull request to ask.
+        return Ok(run_target);
+    }
+    let gh_user = crate::cmd::land::gh_user(&env.spawn.home, &env.spawn.ctx.root);
+    match crate::cmd::land::forge(&env.spawn.ctx.root, &gh_user) {
+        Ok(forge) => Ok(shprd_git::changed::landing_target(
+            forge.as_ref(),
+            branch,
+            &run_target,
+        )),
+        Err(_) => Ok(run_target),
+    }
+}
+
 /// Writes the packet a reviewer reads, and returns its folder.
 ///
 /// The attempt's branch is read from the log, never from the filesystem, so the
@@ -735,14 +772,12 @@ fn write_packet(
     let dir = packet_dir(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n);
     // The diff is read before the packet's folder exists: a review that cannot
     // read it leaves nothing behind.
-    let (mut diff, head) =
-        diff_against_merge_base(&env.spawn.ctx.root, &env.spawn.base_branch, &attempt.branch)?;
-    // The clash redo's delta reads the base the service decided it on.
-    let local = crate::cmd::land::local_landing(&shprd_git::git::Git::new(&env.spawn.ctx.root));
-    let review_base = env.spawn.ctx.state()?.run.as_ref().map_or_else(
-        || env.spawn.base_branch.clone(),
-        |run| run.review_base(local).to_string(),
-    );
+    // Counted against the branch the task lands into: its open pull request's
+    // base, else the run's landing target, else the run's recorded base.
+    let target = landing_target_for(env, &attempt.branch)?;
+    let (mut diff, head) = diff_against_merge_base(&env.spawn.ctx.root, &target, &attempt.branch)?;
+    // The clash redo's delta reads the same base.
+    let review_base = target.clone();
     // A redo of an attempt a person decided on, made only because it clashed,
     // is judged on what it changed beyond resolving the clash: the person's
     // decision stands for the rest. A delta git cannot compute is a full review.
@@ -768,7 +803,7 @@ fn write_packet(
     let protected = shprd_git::changed::protected_touches(
         &env.spawn.ctx.root,
         env.spawn.ctx.home.as_deref(),
-        &env.spawn.base_branch,
+        &target,
         &attempt.branch,
         &task.scope,
     )
@@ -803,6 +838,7 @@ fn write_packet(
             withheld_images: withheld,
             protected: &protected,
             delta_since: delta_since.as_deref(),
+            diff_base: Some(&target),
         }),
     )?;
     write_file(&dir.join("findings.schema.json"), &schema_text()?)?;
@@ -1597,7 +1633,7 @@ pub fn render_review_brief(input: &ReviewBrief<'_>) -> String {
     out.push_str("Read these, in this folder, in this order, and nothing else:\n\n");
     out.push_str("1. `contract.md` — the task, what \"done\" meant, what the agent reported, and the asks it raised with the person's answers\n");
     out.push_str(
-        "2. `diff.patch` — the whole change, against its merge base with the integration branch\n",
+        "2. `diff.patch` — the whole change, against its merge base with the branch the task lands into (`contract.md` names it)\n",
     );
     out.push_str("3. `proof/` — copies of the proof files the worker named, when it named any; `contract.md` says where each one is\n");
     out.push_str("4. `findings.schema.json` — the shape of what you write\n\n");
@@ -3369,6 +3405,7 @@ project_dirs = []
             withheld_images: &[],
             protected: &[],
             delta_since: None,
+            diff_base: None,
         })
     }
 
@@ -3387,6 +3424,7 @@ project_dirs = []
                 withheld_images: &[],
                 protected: &[],
                 delta_since,
+                diff_base: None,
             })
         };
         let delta = render(Some("abc1234"));
@@ -3418,6 +3456,7 @@ project_dirs = []
             withheld_images: &[],
             protected: &[],
             delta_since: None,
+            diff_base: None,
         });
         assert!(
             contract.contains("## Where the task was expected to work (a hint, not a limit)"),
@@ -3440,6 +3479,7 @@ project_dirs = []
             withheld_images: &[],
             protected: &["AGENTS.md".to_string()],
             delta_since: None,
+            diff_base: None,
         });
         assert!(
             flagged.contains("Touches protected paths: AGENTS.md. The task did not name them"),
@@ -5623,6 +5663,94 @@ project_dirs = []
         assert!(!diff.contains("landed.txt"), "{diff}");
         // The head the review request records is the commit the diff ends at.
         assert_eq!(head, git_ok(&repo, &["rev-parse", "task"]));
+    }
+
+    /// A repo whose run base `stale` stopped at the seed while `main` moved on
+    /// (an earlier task landed there), and a `task` branch cut from `main`.
+    fn stale_base_repo(temp: &TempDir) -> PathBuf {
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "tests"]);
+        git_ok(&repo, &["config", "user.email", "tests@example.invalid"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        commit_file(&repo, "seed.txt");
+        git_ok(&repo, &["branch", "stale"]);
+        // An earlier task's work landed straight into main.
+        commit_file(&repo, "earlier.txt");
+        git_ok(&repo, &["checkout", "-b", "task"]);
+        commit_file(&repo, "own.txt");
+        repo
+    }
+
+    #[test]
+    fn a_stale_run_base_does_not_put_other_tasks_work_in_the_diff() {
+        let temp = TempDir::new().unwrap();
+        let repo = stale_base_repo(&temp);
+        // Against the recorded base, every earlier task's work is in the diff.
+        let (stale, _) = diff_against_merge_base(&repo, "stale", "task").unwrap();
+        assert!(stale.contains("earlier.txt"), "{stale}");
+        // Against where the task lands, it is the task's own work alone.
+        let forge = shprd_git::forge::FakeForge::new();
+        forge.set_open_base("task", "main");
+        let target = shprd_git::changed::landing_target(&forge, "task", "stale");
+        assert_eq!(target, "main");
+        let (diff, _) = diff_against_merge_base(&repo, &target, "task").unwrap();
+        assert!(diff.contains("own.txt"), "{diff}");
+        assert!(!diff.contains("earlier.txt"), "{diff}");
+    }
+
+    #[test]
+    fn an_open_pull_request_on_another_base_decides_the_diff_base() {
+        let temp = TempDir::new().unwrap();
+        let repo = stale_base_repo(&temp);
+        git_ok(&repo, &["branch", "release", "main"]);
+        git_ok(&repo, &["checkout", "main"]);
+        commit_file(&repo, "main-only.txt");
+        git_ok(&repo, &["checkout", "task"]);
+        let forge = shprd_git::forge::FakeForge::new();
+        forge.set_open_base("task", "release");
+        // The run's own target is main, but the pull request is into release.
+        let target = shprd_git::changed::landing_target(&forge, "task", "main");
+        assert_eq!(target, "release");
+        let (diff, _) = diff_against_merge_base(&repo, &target, "task").unwrap();
+        assert!(diff.contains("own.txt"), "{diff}");
+        assert!(!diff.contains("main-only.txt"), "{diff}");
+    }
+
+    #[test]
+    fn with_no_pull_request_the_run_target_is_the_diff_base() {
+        let temp = TempDir::new().unwrap();
+        let repo = stale_base_repo(&temp);
+        let forge = shprd_git::forge::FakeForge::new();
+        let target = shprd_git::changed::landing_target(&forge, "task", "main");
+        assert_eq!(target, "main");
+        let (diff, _) = diff_against_merge_base(&repo, &target, "task").unwrap();
+        assert!(
+            diff.contains("own.txt") && !diff.contains("earlier.txt"),
+            "{diff}"
+        );
+    }
+
+    #[test]
+    fn the_contract_names_the_branch_the_diff_is_counted_against() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let text = render_contract(&ContractInput {
+            task: &state.tasks["T1"],
+            asks: &[],
+            proof_copies: &[],
+            withheld_images: &[],
+            protected: &[],
+            delta_since: None,
+            diff_base: Some("main"),
+        });
+        assert!(
+            text.contains("merge base of this task's branch with `main`"),
+            "{text}"
+        );
     }
 
     #[test]
