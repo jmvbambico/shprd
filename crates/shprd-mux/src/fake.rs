@@ -68,6 +68,8 @@ pub enum Call {
     ClosePane(PaneId),
     /// `show_chat(pane, chat_space)`.
     ShowChat(PaneId, String),
+    /// `reopen_tab(pane)`.
+    ReopenTab(PaneId),
     /// `write(pane, text, submit)`.
     Write(PaneId, String, bool),
     /// `keys(pane, keys)`.
@@ -115,6 +117,9 @@ struct Inner {
     coordinators: Vec<(Tab, AgentMeta)>,
     /// Tabs with the space that owns each, so listing stays scoped.
     tabs: Vec<(WorkspaceId, Tab)>,
+    /// Tabs the window closed while their terminal kept running: still listed
+    /// as running coordinators, until [`Host::reopen_tab`] gives them a tab.
+    detached: Vec<(WorkspaceId, Tab)>,
     /// Headless agents: terminals with no tab and no space, by handle.
     agents: Vec<(Tab, AgentMeta)>,
     panes: BTreeSet<PaneId>,
@@ -184,6 +189,7 @@ impl Inner {
             folders: HashMap::new(),
             coordinators: Vec::new(),
             tabs: Vec::new(),
+            detached: Vec::new(),
             agents: Vec::new(),
             panes: BTreeSet::new(),
             screens: HashMap::new(),
@@ -576,6 +582,21 @@ impl FakeMux {
         TabId::new(id)
     }
 
+    /// The person closes `tab` in the window: its terminal keeps running (a
+    /// coordinator stays listed as running) and the tab is gone from
+    /// [`Host::list_tabs`] until [`Host::reopen_tab`].
+    pub fn detach_tab(&self, tab: &TabId) {
+        if let Ok(mut inner) = self.lock()
+            && let Some(at) = inner
+                .tabs
+                .iter()
+                .position(|(_, existing)| &existing.id == tab)
+        {
+            let gone = inner.tabs.remove(at);
+            inner.detached.push(gone);
+        }
+    }
+
     /// Say another product's agent claims `tab` as its own
     /// ([`Host::foreign_agent_tabs`]).
     pub fn mark_foreign_tab(&self, tab: &TabId) {
@@ -802,7 +823,10 @@ impl Host for FakeMux {
             .coordinators
             .iter()
             .enumerate()
-            .filter(|(_, (tab, _))| inner.tabs.iter().any(|(_, kept)| kept.id == tab.id))
+            .filter(|(_, (tab, _))| {
+                inner.tabs.iter().any(|(_, kept)| kept.id == tab.id)
+                    || inner.detached.iter().any(|(_, gone)| gone.id == tab.id)
+            })
             // As the real host does, another product's agent is not listed.
             .filter(|(_, (tab, _))| !inner.foreign.contains(&tab.root_pane))
             .map(|(order, (tab, meta))| {
@@ -1191,6 +1215,21 @@ impl Host for FakeMux {
             .calls
             .push(Call::ShowChat(pane.clone(), chat_space.to_string()));
         inner.require_pane(pane)
+    }
+
+    fn reopen_tab(&self, pane: &PaneId) -> Result<()> {
+        let mut inner = self.lock()?;
+        inner.calls.push(Call::ReopenTab(pane.clone()));
+        let Some(at) = inner
+            .detached
+            .iter()
+            .position(|(_, tab)| &tab.root_pane == pane)
+        else {
+            return Err(MuxError::not_found("pane", pane));
+        };
+        let (space, tab) = inner.detached.remove(at);
+        inner.tabs.push((space, tab));
+        Ok(())
     }
 
     fn close_pane(&self, pane: &PaneId) -> Result<()> {

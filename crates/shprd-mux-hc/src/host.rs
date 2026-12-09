@@ -165,6 +165,13 @@ pub fn is_coordinator_tab(id: &str) -> bool {
             .strip_prefix(COORDINATOR_TAB)
             .is_some_and(|rest| rest.starts_with('-'))
 }
+/// The tab id a space's coordinator gets when its own tab is gone for good:
+/// [`COORDINATOR_TAB`] with the space after a dash, which is what
+/// [`HcHost::spawn_agent`] gives a coordinator's tab.
+pub fn coordinator_tab(space: &str) -> String {
+    format!("{COORDINATOR_TAB}-{}", model::bare(space))
+}
+
 /// The mod a chat pane is (`mods/shprd-chat`).
 const CHAT_MOD: &str = "shprd-chat";
 /// The label a parked agent carries, naming the chat pane that shows it
@@ -812,7 +819,7 @@ impl HcHost {
     }
 
     /// One call that finds `what` by `id`, mapping the core's `not_found`.
-    fn call_object(
+    pub(crate) fn call_object(
         &self,
         method: &str,
         params: Value,
@@ -871,7 +878,7 @@ impl HcHost {
     /// space listing, six readings a pass. The read is kept while nothing this
     /// host did can have changed it and the fold holds no `doc` event or reset
     /// that says otherwise.
-    fn refresh_layout(&self) -> Result<Arc<State>> {
+    pub(crate) fn refresh_layout(&self) -> Result<Arc<State>> {
         use std::sync::atomic::Ordering::SeqCst;
         let state = self.inner.client.state();
         // Only the layout document's own pending read makes the cache stale: a
@@ -911,7 +918,7 @@ impl HcHost {
     }
 
     /// Every space the layout holds, as the full model.
-    fn spaces(&self) -> Result<Vec<placement::Space>> {
+    pub(crate) fn spaces(&self) -> Result<Vec<placement::Space>> {
         Ok(self.refresh_layout()?.spaces.clone())
     }
 
@@ -960,7 +967,7 @@ impl HcHost {
 
     /// The window's answer, or the trait's "this host cannot do that" when no
     /// window is attached.
-    fn window_call(
+    pub(crate) fn window_call(
         &self,
         command: &str,
         args: &[(&str, &str)],
@@ -978,7 +985,7 @@ impl HcHost {
 
     /// The terminal `address`, from the core rather than the fold: a verb that
     /// acts on one terminal wants the current record, not the last event.
-    fn terminal(&self, pane: &PaneId) -> Result<Terminal> {
+    pub(crate) fn terminal(&self, pane: &PaneId) -> Result<Terminal> {
         let value = self.call_object(
             "terminal.get",
             json!({"terminal": pane.as_str()}),
@@ -1283,11 +1290,41 @@ impl Host for HcHost {
             .collect())
     }
 
+    /// A running terminal whose tab was closed gets a tab again.
+    ///
+    /// The terminal carries its `herdr.space` / `herdr.tab` labels, and setting
+    /// them again is what makes the window adopt the running terminal back into
+    /// that tab (the same id); a terminal the window kept without a pane is
+    /// given one with `terminal.keep` ([`HcHost::restore_coordinator`]). A
+    /// terminal the window ended with its tab cannot come back, which is why
+    /// [`Host::park`] keeps a coordinator's terminal out of its tab.
+    fn reopen_tab(&self, pane: &PaneId) -> Result<()> {
+        // The space comes from the terminal's record (or the only one open): a
+        // reopened tab is in the space the coordinator works in, whatever the
+        // caller half-guessed.
+        let space = self
+            .terminal(pane)
+            .ok()
+            .and_then(|terminal| terminal.labels.get(placement::SPACE_LABEL).cloned())
+            .or_else(|| {
+                self.spaces()
+                    .ok()
+                    .and_then(|all| all.first().map(|s| s.id.clone()))
+            })
+            .ok_or_else(|| MuxError::not_found("pane", pane.as_str()))?;
+        self.restore_coordinator(&space, pane.as_str()).map(|_| ())
+    }
+
     /// Chat · Terminal, done as the pane header's own switch does it
     /// (`mods/shprd-pane` `toChat`): split the chat mod in beside the agent's
     /// pane, label the agent's terminal with the chat's pane, then park the
     /// terminal — last, because parking removes its pane. The chat carries the
     /// terminal in its props, so the tab still names its agent.
+    ///
+    /// The park is also what keeps a coordinator alive when its tab is closed
+    /// (SHP-13): the window ends the programs in a tab it closes, and a parked
+    /// terminal is not in one, so it keeps running — and setting its placement
+    /// labels again later puts it back in the same tab.
     fn show_chat(&self, pane: &PaneId, chat_space: &str) -> Result<()> {
         if !self.window_attached() {
             return Err(MuxError::unsupported("showing a chat"));

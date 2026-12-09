@@ -74,7 +74,14 @@ class Env:
         self.zdotdir = f"{base}/shellrc"
         self.home = f"{base}/home"
         self.private_home = private_home
-        self.app = f"{base}/app"
+        # The window's home. It sits under XDG_CONFIG_HOME, which is Herdr's own
+        # default for it, because a `shprd serve` started from the window's footer
+        # runs in a terminal of that window's core and does NOT inherit
+        # HERDR_APP_HOME: with the home anywhere else the service cannot find the
+        # window ("no Herdr window at ...herdr-app.sock"), so no space is made and
+        # no coordinator starts. HERDR_APP_HOME is still set, for the commands
+        # started from here; the window's own children fall back to the same path.
+        self.app = f"{base}/cfg/herdr-app"
         self.shprd_home = f"{base}/shprdhome"
         self.dirs = {k: f"{base}/{k}" for k in ("cfg", "state", "data", "run", "cache", "tmp")}
         self.session = "e2e" + os.path.basename(base)[-6:].replace("-", "x")
@@ -669,7 +676,7 @@ def cleanup(base):
     assert base.startswith("/private/tmp/shpe2e-"), base
     env = Env.__new__(Env)
     env.base = base
-    env.app = f"{base}/app"
+    env.app = f"{base}/cfg/herdr-app"
     env.shprd_home = f"{base}/shprdhome"
     env.dirs = {k: f"{base}/{k}" for k in ("cfg", "state", "data", "run", "cache", "tmp")}
     env.session = "e2e" + os.path.basename(base)[-6:].replace("-", "x")

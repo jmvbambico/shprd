@@ -232,13 +232,55 @@ export default class Tasks extends View {
       // A 304 keeps the board held, the same object, and repaints nothing (D17, D19).
       const changed = await readBoard(this);
       this.failure = null;
+      const asked = JSON.stringify(this.question ?? null);
+      await this.readQuestion();
+      // A question that came or went repaints even when the board itself held (a 304).
+      const questionChanged = JSON.stringify(this.question ?? null) !== asked;
       if (this.countsAt === 0) this.readCounts(cx);
-      if (!changed && quiet) return;
+      if (!changed && quiet && !questionChanged) return;
       this.sync();
     } catch (err) {
       onReadError(this, err);
     }
     cx.notify();
+  }
+
+  /**
+   * Reads the question the coordinator's terminal waits on, while a coordinator runs:
+   * it is a card in "For you" even when the coordinator's tab is closed. A read that
+   * fails keeps what was known; no running coordinator is no question.
+   */
+  async readQuestion() {
+    const running = (this.state?.live_agents ?? this.cache.get()?.live_agents ?? []).some(
+      (agent) => agent.role === "coordinator" && !agent.ended_ms,
+    );
+    if (!running) {
+      this.question = null;
+      return;
+    }
+    try {
+      this.question = (await this.client.coordinatorQuestion()) ?? null;
+    } catch {
+      // Keep the question as it was.
+    }
+  }
+
+  /**
+   * Answers the coordinator's question by choice: `POST /api/chat/answer`, which presses
+   * the keys in the coordinator's terminal, tab open or not.
+   */
+  async answerQuestion(question, option) {
+    if (this.busy.has(`QUESTION:${question.id}`)) return;
+    this.busy.set(`QUESTION:${question.id}`, { id: String(option), label: "Sending…" });
+    this.cx.notify();
+    try {
+      await this.client.answerQuestion("coordinator", question.id, { option });
+      this.question = null;
+    } catch (err) {
+      this.actionError = `Answer: ${reason(err)}`;
+    }
+    this.busy.delete(`QUESTION:${question.id}`);
+    await this.refresh();
   }
 
   /**
@@ -333,8 +375,11 @@ export default class Tasks extends View {
   open(task, view = "chat") {
     // The integration pull request is no task: it opens the pull request on the
     // forge, and with no URL known opens nothing (never an empty thread).
-    if (task?.synthetic === "run_wide") {
-      openCoordinatorChat(String(task.id ?? "").replace(/^NEED:/, "") || null);
+    if (task?.synthetic === "run_wide" || task?.synthetic === "coordinator_question") {
+      // A coordinator whose tab was closed has none to select: the service gives it back.
+      if (openCoordinatorChat(String(task.id ?? "").replace(/^(NEED|QUESTION):/, "") || null) === null) {
+        Promise.resolve(this.client?.openCoordinator()).catch(() => {});
+      }
       return;
     }
     if (task?.synthetic) {
@@ -738,6 +783,7 @@ export default class Tasks extends View {
       allDone: this.allDone,
       groupBy: this.groupBy,
       spaces: spacesOf(this.state).map((space) => ({ id: space.id, name: space.name })),
+      coordinatorQuestion: this.question ?? null,
     });
     const pane = this.pane();
     const empty = view.groups.length === 0 && view.doneLine === null;
@@ -786,7 +832,7 @@ export default class Tasks extends View {
               : pane === "empty"
                 ? [note(t, "No tasks yet."), note(t, "Add one with + above; the engine starts it when it may.")]
                 : []
-            : (this.state.tasks ?? []).length === 0
+            : (this.state.tasks ?? []).length === 0 && !this.question
             ? [note(t, "No tasks yet."), note(t, "Add one with + above; the engine starts it when it may.")]
             : empty
               ? [note(t, query.trim() !== "" ? `No tasks match “${query.trim()}”.` : "Nothing here.")]
@@ -1293,6 +1339,12 @@ export default class Tasks extends View {
       .when(acts.length > 0, (el) =>
         el.child(this.act(t, task, acts[0])),
       )
+      // The coordinator's question: one pill per choice, answered where it is read.
+      .children(
+        task.synthetic === "coordinator_question" && task.question.answerable
+          ? task.question.options.slice(0, 3).map((option) => this.choice(t, task, option))
+          : [],
+      )
       // A second act (Drop beside Retry) is a pill of its own.
       .when(acts.length > 1, (el) => el.child(this.act(t, task, acts[1])))
       // Reopen, Override and Sync ride in the free slot where they apply.
@@ -1313,6 +1365,29 @@ export default class Tasks extends View {
           })
           .child("›"),
       );
+  }
+
+  /** One choice of the coordinator's question, a 24 px pill that answers it. */
+  choice(t, task, option) {
+    const busy = this.busy.get(task.id) ?? null;
+    return h_flex()
+      .id(`question-${task.question.id}-${option.answer}`)
+      .h(H.xs)
+      .flex_none()
+      .px(8)
+      .items_center()
+      .rounded(RADIUS.control)
+      .border_1()
+      .border_color(t.input)
+      .text_size(TEXT.label)
+      .text_color(t.foreground)
+      .when(busy === null, (e) => e.cursor_pointer().hover((style) => style.bg(t.hover)))
+      .when(busy !== null, (e) => e.opacity(0.4))
+      .child(option.label)
+      .on_click((_event, cx) => {
+        cx.stop_propagation();
+        this.answerQuestion(task.question, option.answer);
+      });
   }
 
   /**

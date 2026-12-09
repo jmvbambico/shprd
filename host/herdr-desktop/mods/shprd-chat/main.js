@@ -1923,7 +1923,25 @@ export default class Chat extends View {
       .items_center()
       .child(div().text_size(TEXT.body).font_medium().text_color(t.foreground).child(WORDS.emptyTitle))
       .child(div().text_size(TEXT.label).text_color(t.muted).child(said ?? emptyWords(this.space, this.space === null && this.lostTab())))
-      .when(said === SEND_REFUSED, (el) => el.child(this.button(t, "Show terminal", () => this.showTerminal(), false)));
+      .when(said === SEND_REFUSED, (el) => el.child(this.button(t, "Show terminal", () => this.showTerminal(), false)))
+      // No coordinator: the chat says so and offers to open the one that runs (its tab was
+      // closed) or start one — never another agent's conversation in its place.
+      .when(said === WORDS.coordinatorDown, (el) =>
+        el.child(this.button(t, "Open coordinator chat", () => this.openCoordinator(), true)),
+      );
+  }
+
+  /** Reattaches the running coordinator, or starts one (`POST /api/coordinator/open`). */
+  openCoordinator() {
+    this.cx.spawn(async () => {
+      try {
+        const next = await attach(this.client, { wait: (ms) => this.cx.sleep(ms) });
+        await next.client?.openCoordinator();
+      } catch (err) {
+        this.failure = reason(err);
+      }
+      this.cx.notify();
+    });
   }
 
   /** One row of the timeline. */

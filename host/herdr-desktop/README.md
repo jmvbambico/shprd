@@ -47,6 +47,7 @@ mods/shprd-chat/        the chat: bubbles, markdown, "Show more", the composer a
                         Terminal switch opens in an agent pane's place, the
                         coordinator's included (M11 U4)
 mods/shprd-toasts/      toasts over the work area  (M10.4)
+mods/shprd-welcome/     the centre's empty screen when the coordinator's tab is closed  (SHP-13)
 mods/lib/               the shared modules (`tree.js`: the sidebar tree, agent rows and graph
                         rows, and the `spaces` / `live_agents` contract; `test/serve-fixture.mjs`
                         serves `fixtures/proto.json` as a stand-in service): tokens, panel parts, the menus' rows

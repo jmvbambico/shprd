@@ -38,7 +38,7 @@ Clicks and keys:
 - Toasts: a task landed (green), an escalation or a question (amber), a failed gate (red), a failed pass (red). They stay 6 s (warning 10 s, error 12 s, alert 20 s); a click goes to the task; × on hover. Each event shows once.
 - Keys (`keys.json`):
   - global (Shepherdr's): `alt-1`…`alt-9` `tab.select:N`; `alt-left` / `alt-right` `tab.prev` / `tab.next`; `alt-down` / `alt-up` `space.next` / `space.prev`; `alt-enter` `pane.split:right`; `alt-shift-enter` `pane.split:down`; `alt-escape` `pane.close`; `ctrl-alt-left/down/up/right` `pane.go:<direction>`.
-  - `layout:shprd` (wins over `global` inside the layout): `ctrl-k` and `ctrl-shift-k` `mod.open:shprd-jump` (Jump, a 620 × 480 popup that finds the coordinator, spaces and tasks; ↑ ↓ Enter Esc); `ctrl-shift-/` and `ctrl-shift-?` `mod.open:shprd-keybinds` (every key, 560 × 620); `f2` `shprd-tabs.rename-tab`; `shift-f2` `shprd-tabs.rename-space`; `ctrl-shift-b` `layout.toggle:panel`; `ctrl-shift-a` `shprd-tabs.show-tasks`; `ctrl-shift-w` `tab.close`; `ctrl-shift-n` `shprd-tabs.new-task`.
+  - `layout:shprd` (wins over `global` inside the layout): `ctrl-k` and `ctrl-shift-k` `mod.open:shprd-jump` (Jump, a 620 × 480 popup that finds the coordinator, spaces and tasks; ↑ ↓ Enter Esc); `ctrl-shift-/` and `ctrl-shift-?` `mod.open:shprd-keybinds` (every key, 560 × 620); `f2` `shprd-tabs.rename-tab`; `shift-f2` `shprd-tabs.rename-space`; `ctrl-shift-b` `layout.toggle:panel`; `ctrl-shift-a` `shprd-tabs.show-tasks`; `ctrl-shift-w` `tab.close`; `ctrl-shift-n` `shprd-tabs.new-task`; `ctrl-shift-o` `shprd-tabs.open-coordinator`; `ctrl-shift-e` `shprd-tabs.new-space` (Add a folder).
 - Palette entries: "shprd: Accept task…", "shprd: Open task…", "shprd: New task…".
 - Look (layout `options`): **Pane gaps** Off (default) / 4 / 8 / 12 (each gap value puts the panes on `chrome` with 11 px rounded, 1 px `border`ed panes); **Sidebar button** Fold to rail (default) / Hide; **Space marks** Dots (default) / Letters / None; **Helpers** Show (default) / Folded.
 
@@ -56,7 +56,7 @@ row root
 │  └─ block sidebar-footer  mod shprd-chrome props {footer:true}, px 97
 └─ column work
    ├─ block tabs            mod shprd-tabs, px 46, window_drag
-   ├─ row work-body         floating [{id toasts, mod shprd-toasts, edge bottom, align end}]
+   ├─ row work-body         floating [{id toasts, mod shprd-toasts, edge bottom, align end}, {id welcome, mod shprd-welcome, edge top, align center}]
    │  ├─ row sheet          background, corners [11,11,11,11] outside chrome, divider 1 border
    │  │  ├─ block main      content {tab:"active", pane:{gap 1, background, border 1 background,
    │  │  │                  focus 1 accent, focus_lone false, veil 0.15, lone true,
@@ -91,7 +91,7 @@ Mods in `mods/` (every one `"place": "none"`; each has `main.js`, `mod.json`, `l
 - `shprd-accept` (`props.head`): the thread head, and the Accept card (overlay 640 × 640).
 - `shprd-chat` (`props.thread`, or `props.space: "coordinator"`): the chat (`title: Chat`, focusable).
 - `shprd-task-view` (`props.view`: `stream` or `artifacts`) and `shprd-task-pr`: the thread's other views.
-- `shprd-pane` the pane header; `shprd-status` the status row; `shprd-toasts` the toasts.
+- `shprd-pane` the pane header; `shprd-status` the status row; `shprd-toasts` the toasts; `shprd-welcome` the centre's empty screen (SHP-13): drawn over the work area only while a shprd space has no coordinator tab and nothing of shprd's on show — the logo, "Open coordinator chat" (the service reattaches the running coordinator, or starts one), "New task" and "Add a folder", each with its live key (`Ctrl+Shift+O` / `N` / `E`). The "+" menu's *Open coordinator chat* row is the same way back.
 - Overlays: `shprd-menu` (236 × 200, the tab, app and terminal menus), `shprd-new-menu` (250 × 262), `shprd-prompt` (400 × 196, Rename), `shprd-newspace` (460 × 252), `shprd-jump` (popup at top, offset 56, 620 × 480), `shprd-keybinds` (dialog, 560 × 620), `shprd-settings` (dialog, frame none, 860 × 0.92 of the window), `shprd-models` (model menu).
 - `shprd-link`: `link_handlers` for a url matching `/(pull|pulls|pull-requests|merge_requests)/[0-9]+` and a file matching `[A-Z][A-Z0-9]*-[0-9]+`.
 - Shipped by Herdr and used: `workspace-chrome`, `files`, `changes`, and the `machine-add` dialog (`mod.open` with `name: machine-add`).
@@ -117,7 +117,7 @@ Art: line icons in each mod's `icons/` (including a `shprd-mark` and the program
 
 ## Done when
 
-- `herdr-app check` passes for each mod: `shprd-spaces`, `shprd-agents`, `shprd-chrome`, `shprd-tabs`, `shprd-tasks`, `shprd-accept`, `shprd-chat`, `shprd-task-view`, `shprd-task-pr`, `shprd-pane`, `shprd-status`, `shprd-toasts`, `shprd-menu`, `shprd-new-menu`, `shprd-prompt`, `shprd-newspace`, `shprd-jump`, `shprd-keybinds`, `shprd-settings`, `shprd-models`, `shprd-link` (`bin/check` runs these against a scratch app home).
+- `herdr-app check` passes for each mod: `shprd-spaces`, `shprd-agents`, `shprd-chrome`, `shprd-tabs`, `shprd-tasks`, `shprd-accept`, `shprd-chat`, `shprd-task-view`, `shprd-task-pr`, `shprd-pane`, `shprd-status`, `shprd-toasts`, `shprd-welcome`, `shprd-menu`, `shprd-new-menu`, `shprd-prompt`, `shprd-newspace`, `shprd-jump`, `shprd-keybinds`, `shprd-settings`, `shprd-models`, `shprd-link` (`bin/check` runs these against a scratch app home).
 - `bin/sync-shared --check` and the unit tests in `test/` pass.
 - `layout.switch {"name": "shprd"}` shows the layout; `ctrl-shift-l` switches back.
 - With `shprd` installed, the status row's chip reads `shprd · up` within a few seconds, and the Tasks panel lists the repository's tasks with their status glyphs.

@@ -792,6 +792,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/updates", get(updates))
         .route("/api/updates/check", post(updates_check))
         .route("/api/coordinator/restart", post(restart_coordinator))
+        .route("/api/coordinator/open", post(open_coordinator))
         .route("/api/roster", get(roster))
         .route("/api/agents", post(open_agent))
         .route("/api/agents/{id}/output", get(agent_output))
@@ -1719,6 +1720,19 @@ async fn restart_coordinator(
     state.remote.require_fresh(&door).map_err(login::reject)?;
     let agents = state.agents.clone();
     blocking(move || agents.restart_coordinator()).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/coordinator/open`: open the coordinator's chat. A running
+/// coordinator whose tab was closed gets its tab back, one is started when none
+/// runs, and its tab is shown: the empty screen's "Open coordinator chat".
+async fn open_coordinator(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+) -> Result<StatusCode, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
+    let agents = state.agents.clone();
+    blocking(move || agents.open_coordinator()).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
