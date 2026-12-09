@@ -1612,7 +1612,7 @@ async fn accepting_is_refused_where_the_task_lands_by_itself() {
             .await;
         assert_eq!(
             reply.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::CONFLICT,
             "{policy}: {:?}",
             reply.body
         );
