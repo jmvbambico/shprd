@@ -4195,6 +4195,22 @@ fn checks_fixture_on(
     (TempDir, String, String),
     TempDir,
 ) {
+    checks_fixture_with(checks, base, true)
+}
+
+/// [`checks_fixture_on`], with the task's pull request open on the forge or not
+/// (`open_pr` false: nothing is open yet, so the service has to open it).
+fn checks_fixture_with(
+    checks: Option<bool>,
+    base: &str,
+    open_pr: bool,
+) -> (
+    Fixture,
+    Arc<SharedFake>,
+    Worker,
+    (TempDir, String, String),
+    TempDir,
+) {
     let mut tip = real_tip();
     let remote = TempDir::new().expect("remote dir");
     git_in(remote.path(), &["init", "--bare", "-b", "main"]);
@@ -4228,21 +4244,29 @@ fn checks_fixture_on(
         },
     )];
     log.extend(ready_at(2, &tip));
+    if !open_pr {
+        // The service has not opened the pull request yet: the log records none.
+        log.pop();
+    }
     let fixture = Fixture::new(log);
-    let forge = Arc::new(SharedFake::new(vec![(
-        Pr {
-            number: 1,
-            url: String::from("https://example.invalid/pull/1"),
-            head: String::from("shprd/r1/A"),
-        },
-        PrStatus {
-            approved: false,
-            checks_passed: checks,
-            merged: false,
-            head_sha: tip.2.clone(),
-            checks_detail: Default::default(),
-        },
-    )]));
+    let forge = Arc::new(SharedFake::new(if open_pr {
+        vec![(
+            Pr {
+                number: 1,
+                url: String::from("https://example.invalid/pull/1"),
+                head: String::from("shprd/r1/A"),
+            },
+            PrStatus {
+                approved: false,
+                checks_passed: checks,
+                merged: false,
+                head_sha: tip.2.clone(),
+                checks_detail: Default::default(),
+            },
+        )]
+    } else {
+        Vec::new()
+    }));
     forge.with(|f| {
         f.set_failing(
             1,
@@ -4288,6 +4312,131 @@ fn checks_policy_with_green_checks_lands() {
     assert_eq!(
         fixture.state().tasks.get("A").map(|task| task.status),
         Some(shprd_core::state::TaskStatus::Integrated)
+    );
+}
+
+/// A passed task under `checks` with no pull request yet: the service opens the
+/// pull request itself, waits while its checks run, and merges it once they are
+/// green, with no card for a person and no Accept.
+#[test]
+fn checks_policy_opens_the_pull_request_and_lands_it_when_checks_pass() {
+    for base in ["main", "integration/m8"] {
+        let (fixture, forge, worker, tip, _remote) = checks_fixture_with(None, base, false);
+        // The fake forge numbers the pull request it will open 1 and reads it at the
+        // branch tip with no checks reported yet, as GitHub does for a new one.
+        forge.with(|f| {
+            f.set_status(
+                1,
+                PrStatus {
+                    approved: false,
+                    checks_passed: None,
+                    merged: false,
+                    head_sha: tip.2.clone(),
+                    checks_detail: Default::default(),
+                },
+            )
+        });
+        let first = worker.tick().expect("the first pass ran");
+        assert!(
+            first.steps.iter().any(|s| s.action == "land" && s.ok),
+            "{base}: the pass opens the pull request: {:?}",
+            first.steps
+        );
+        assert!(
+            forge.calls().iter().any(|c| c.starts_with("create")),
+            "{base}: {:?}",
+            forge.calls()
+        );
+        assert!(!forge.calls().iter().any(|c| c.starts_with("merge")));
+        // The checks are still running: the next pass waits, quietly.
+        let waiting = worker.tick().expect("the waiting pass ran");
+        assert!(waiting.steps.is_empty(), "{base}: {:?}", waiting.steps);
+        // The checks go green: the next pass merges it.
+        forge.with(|f| {
+            f.set_status(
+                1,
+                PrStatus {
+                    approved: false,
+                    checks_passed: Some(true),
+                    merged: false,
+                    head_sha: tip.2.clone(),
+                    checks_detail: Default::default(),
+                },
+            )
+        });
+        let landed = worker.tick().expect("the landing pass ran");
+        assert!(
+            landed.steps.iter().any(|s| s.action == "land" && s.ok),
+            "{base}: {:?}",
+            landed.steps
+        );
+        assert!(
+            forge.calls().iter().any(|c| c.starts_with("merge 1")),
+            "{base}: {:?}",
+            forge.calls()
+        );
+        let state = fixture.state();
+        assert_eq!(
+            state.tasks.get("A").map(|task| task.status),
+            Some(shprd_core::state::TaskStatus::Integrated),
+            "{base}"
+        );
+        assert!(
+            state.escalations.is_empty(),
+            "{base}: nobody is asked: {:?}",
+            state.escalations
+        );
+    }
+}
+
+/// Red checks on the pull request the service opened send the task back, and
+/// nothing merges.
+#[test]
+fn checks_policy_sends_back_a_task_whose_opened_pull_request_fails_its_checks() {
+    let (fixture, forge, worker, tip, _remote) = checks_fixture_with(None, "main", false);
+    // The fake forge numbers the pull request it will open 1 and reads it at the
+    // branch tip with no checks reported yet, as GitHub does for a new one.
+    forge.with(|f| {
+        f.set_status(
+            1,
+            PrStatus {
+                approved: false,
+                checks_passed: None,
+                merged: false,
+                head_sha: tip.2.clone(),
+                checks_detail: Default::default(),
+            },
+        )
+    });
+    worker.tick().expect("the opening pass ran");
+    forge.with(|f| {
+        f.set_status(
+            1,
+            PrStatus {
+                approved: false,
+                checks_passed: Some(false),
+                merged: false,
+                head_sha: tip.2.clone(),
+                checks_detail: Default::default(),
+            },
+        );
+        f.set_failing(
+            1,
+            vec![(String::from("test (ubuntu)"), String::from("boom"))],
+        );
+    });
+    worker.tick().expect("the failing pass ran");
+    assert!(!forge.calls().iter().any(|c| c.starts_with("merge")));
+    let state = fixture.state();
+    let task = state.tasks.get("A").expect("task A");
+    assert!(shprd_core::rules::ci_failed(task), "a failed ci gate");
+    assert!(
+        !state
+            .escalations
+            .iter()
+            .any(|note| note.body.contains("merge policy asks")),
+        "{:?}",
+        state.escalations
     );
 }
 
