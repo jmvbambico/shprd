@@ -428,6 +428,11 @@ export function echoOf(body, now = Date.now()) {
   return { text, files, chips, shown: text, at_ms: now, sent: false };
 }
 
+/** Words with every run of whitespace one space: the transcript may fold a blank line the composer sent. */
+function squash(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
 /** How far before the send a transcript line may be stamped and still be its turn (clock slack). */
 const ECHO_SKEW_MS = 5000;
 
@@ -442,31 +447,33 @@ const ECHO_SKEW_MS = 5000;
 export function confirms(echo, message) {
   if (message?.role !== "user") return false;
   if (typeof message.at_ms === "number" && message.at_ms < echo.at_ms - ECHO_SKEW_MS) return false;
-  if (String(message?.text ?? "").trim() !== echo.text.trim()) return false;
+  if (squash(message?.text) !== squash(echo.text)) return false;
   const held = message.attachments ?? [];
   // A line with no files yet is a Claude line whose `[Image: source]` line has not been read: still this turn.
   if (echo.files.length === 0) return held.length === 0;
   if (held.length === 0) return true;
   if (held.length !== echo.files.length) return false;
-  // The service copies a file into the message's folder as `N-name` (and may tidy the name), so the files are
-  // matched by their tidied names, each used once, never by the full path.
-  const left = (echo.chips ?? []).map((chip) => tidyName(chip.name !== "" ? chip.name : chip.path));
-  if (left.length !== echo.files.length) return true;
-  for (const chip of attachmentsOf(held)) {
-    const at = left.indexOf(tidyName(chip.name));
-    if (at === -1) return false;
-    left.splice(at, 1);
-  }
+  // The stored copy's name is not the name the person saw (the service tidies it, a pasted screenshot is
+  // stored under its own capture time), so the files are matched by how many there are, never by name.
   return true;
 }
 
 /**
- * A file name as two copies of one file agree on it (the service's `safe_name`: other characters one `_`, no
- * leading `.` or `_`, at most 80 characters): compared in lower case, so either spelling meets the other.
+ * The transcript's messages with the files of each sent turn named as the person saw them: a message that
+ * an echo stands for (one echo per message) keeps the echo's file names, never the stored copy's (the service
+ * tidies a name, a pasted screenshot is stored under its capture time). Paths stay the stored ones.
  */
-function tidyName(name) {
-  const tidy = String(name).replace(/^\d+-/, "").toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/^[._]+/, "").replace(/_+$/, "");
-  return tidy.slice(0, 80);
+export function nameSent(echoes, messages) {
+  const left = (echoes ?? []).slice();
+  return (messages ?? []).map((message) => {
+    const at = left.findIndex((echo) => confirms(echo, message));
+    if (at === -1) return message;
+    const [echo] = left.splice(at, 1);
+    const held = message.attachments ?? [];
+    const sent = echo.chips ?? [];
+    if (held.length === 0 || held.length !== sent.length) return message;
+    return { ...message, attachments: held.map((chip, i) => ({ ...chip, name: sent[i].name !== "" ? sent[i].name : chip.name })) };
+  });
 }
 
 /** How long an echo waits for its own line before another line of the same turn replaces it. */

@@ -93,6 +93,7 @@ import {
   normalize,
   outgoing,
   safeLink,
+  nameSent,
   settleEchoes,
   failLatest,
   spaceOf,
@@ -630,7 +631,10 @@ export default class Chat extends View {
     if (nextCursor(this.chat) !== asked) return true;
     const was = this.chat.session;
     const keep = this.keep ?? null;
-    this.chat = fold(this.chat, answer, keep !== null && Date.now() < keep.until ? keep.text : null);
+    const hereEchoes = (this.echoes ?? []).filter((echo) => echo.slot === slot);
+    // A message the person sent keeps the file names they saw, not the stored copy's.
+    const named = answer?.messages ? { ...answer, messages: nameSent(hereEchoes, answer.messages) } : answer;
+    this.chat = fold(this.chat, named, keep !== null && Date.now() < keep.until ? keep.text : null);
     // The question just answered is over, even while the record has not said so yet.
     if (this.chat.question && this.answered(this.chat.question.id)) this.chat = { ...this.chat, question: null };
     if (keep !== null && (this.chat.session !== was || Date.now() >= keep.until)) this.keep = null;
