@@ -6081,6 +6081,16 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Reported);
         let attempt = task.latest_attempt().expect("attempt");
         assert!(attempt.reviews.is_empty() && attempt.gates.is_empty());
+        // The review is then requested for the new head and its verdict passes
+        // the task again: the re-report feeds the same review workflow.
+        let request = review_requested(8, "a", 1, "codex/m1", false);
+        assert!(state.check_as(&Actor::Engine, &request.kind, 8_000).is_ok());
+        log.push(request);
+        log.push(passed_review(9, "a", 1, 8));
+        let state = folded(&log);
+        assert_eq!(status(&state, "a"), TaskStatus::Passed);
+        let attempt = state.tasks.get("a").and_then(|t| t.latest_attempt());
+        assert_eq!(attempt.map(|a| a.reviews.len()), Some(1));
     }
 
     /// SHP-19: only a completed report may follow a verdict.

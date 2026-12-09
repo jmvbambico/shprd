@@ -5000,6 +5000,92 @@ fn a_merge_of_the_integration_branch_alone_re_pins_the_review_and_says_so() {
     );
 }
 
+/// SHP-19: a passed task whose branch moved gets a card; the worker's re-report
+/// at the new head clears it and the next pass starts the review for that head.
+#[test]
+fn a_re_report_on_a_passed_task_starts_a_review_at_the_new_head() {
+    let (guard, path, reviewed) = moved_branch();
+    std::fs::write(guard.path().join("own.txt"), "mine, changed\n").expect("write");
+    git_in(guard.path(), &["commit", "-a", "-m", "more task work"]);
+    let new_head = git_in(guard.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_ne!(reviewed, new_head);
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", &reviewed, &path, "task", 1));
+    let fixture = Fixture::plain(log);
+    fixture
+        .settings("version = 1\n\n[roles.reviewer]\nagent = \"codex\"\nmodel = \"gpt-5-codex\"\n");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let review: shprd_server::Reviewer = Arc::new(move |_repo: &Path, task: &str| {
+        recorded
+            .lock()
+            .map_err(|_| String::from("the call log is poisoned"))?
+            .push(task.to_string());
+        Ok(format!("started a reviewer on {task}"))
+    });
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Ask),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.review = Some(review);
+
+    // Before the re-report: a passed task with new commits raises its card and
+    // starts no review.
+    worker.tick().expect("the first pass ran");
+    let has_card = |fixture: &Fixture| {
+        fixture.state().escalations.iter().any(|e| {
+            e.body.contains("new commits after its review")
+                && !fixture.state().dismissed_needs.contains(&e.seq)
+        })
+    };
+    assert!(has_card(&fixture), "the moved branch raises its card");
+    assert!(calls.lock().expect("the call log").is_empty());
+
+    // The worker re-reports at the new head: the orchestrator's report is
+    // accepted on the passed task.
+    let report = EventKind::Reported {
+        task: String::from("A"),
+        attempt: 1,
+        status: ReportStatus::Completed,
+        summary: String::from("more work"),
+        tests: Vec::new(),
+        checks: vec![CheckReport {
+            gate: String::from("tests"),
+            command: String::from("cargo test"),
+            exit_code: Some(0),
+            output_tail: String::new(),
+            pre_existing: None,
+        }],
+        changed_paths: Vec::new(),
+        commit: Some(new_head.clone()),
+        skills_used: Vec::new(),
+        proofs: Vec::new(),
+    };
+    let log_path = fixture.repo.join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&log_path).expect("open the log");
+    log.append(Actor::Orchestrator, report, &SystemClock)
+        .expect("the re-report is accepted on a passed task");
+    drop(log);
+    assert_eq!(
+        fixture.state().tasks.get("A").map(|t| t.status),
+        Some(shprd_core::state::TaskStatus::Reported)
+    );
+
+    // The next pass starts the review for the new head and the card is gone.
+    let report = worker.tick().expect("the second pass ran");
+    assert!(
+        report.steps.iter().any(|s| s.action == "review" && s.ok),
+        "{:?}",
+        report.steps
+    );
+    assert_eq!(*calls.lock().expect("the call log"), vec!["A".to_string()]);
+    assert!(!has_card(&fixture), "the card clears once the review runs");
+}
+
 #[test]
 fn a_commit_of_the_tasks_own_after_the_review_is_not_re_pinned() {
     let (guard, path, reviewed) = moved_branch();
