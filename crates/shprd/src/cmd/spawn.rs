@@ -8062,6 +8062,41 @@ project_dirs = []
         );
     }
 
+    /// A person's reopen leaves the task Queued with nobody on it: a start
+    /// takes the attempt over, reusing its worktree and carrying its commits,
+    /// instead of refusing it as work in flight.
+    #[test]
+    fn a_start_after_a_reopen_replaces_the_attempt_and_keeps_its_worktree() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let tip = commit_in(&first.worktree, "one.txt", "one\n");
+        report_completed(&ctx, 1);
+        let person = Ctx::new(ctx.root.clone(), Actor::Human, false, true);
+        person
+            .commit(EventKind::TaskReopened {
+                task: "T1".to_string(),
+                attempt: 1,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(second.attempt, 2);
+        assert_eq!(second.worktree, first.worktree, "the worktree is reused");
+        assert_eq!(git_out(&second.worktree, &["rev-parse", "HEAD"]), tip);
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = state.tasks.get("T1").unwrap_or_else(|| panic!("T1"));
+        assert_eq!(task.status, TaskStatus::Working);
+        assert!(
+            !task
+                .latest_attempt()
+                .is_some_and(|attempt| attempt.reopened)
+        );
+    }
+
     /// An attempt that committed nothing leaves nothing to carry, so the retry
     /// starts from the integration branch's current head, not an older point.
     #[test]
@@ -10258,6 +10293,7 @@ off = ["--no-fast"]
             reviews: Vec::new(),
             spawn_seq: None,
             stopped: false,
+            reopened: false,
         });
         plan
     }

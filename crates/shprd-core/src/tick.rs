@@ -738,6 +738,17 @@ fn step_for(
     if !deps_landed(state, task) {
         return None;
     }
+    // A task a person reopened reads Queued until its agent starts on the
+    // worktree it has: not over a worker that is still live on it. With no slot
+    // free, or a host start that failed, it stays Queued and the next pass
+    // tries again, so the board never shows Working with no agent.
+    if task
+        .latest_attempt()
+        .is_some_and(|attempt| attempt.reopened)
+        && facts.is_live(&task.id)
+    {
+        return None;
+    }
     // A start spawns a worker and reads how many are alive: with the host
     // unreadable it is not planned, and the next pass tries again.
     if facts.live_unknown {
@@ -3178,6 +3189,90 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, Step::Review { task } if task == "A")),
             "{answered:?}"
+        );
+    }
+
+    /// A log where `A` handed in and the person then reopened it.
+    fn reopened_log() -> Vec<Event> {
+        let mut log = vec![
+            started(1),
+            added(2, "A", &[]),
+            spawned(3, "A", 1),
+            reported(4, "A", 1),
+        ];
+        log.push(Event {
+            seq: 5,
+            at_ms: 5_000,
+            actor: Actor::Human,
+            kind: EventKind::TaskReopened {
+                task: String::from("A"),
+                attempt: 1,
+            },
+        });
+        log
+    }
+
+    #[test]
+    fn a_reopened_task_with_no_agent_is_started_on_its_worktree() {
+        let state = folded(&reopened_log());
+        assert_eq!(
+            state.tasks.get("A").map(|task| task.status),
+            Some(TaskStatus::Queued),
+            "a reopen with no agent yet is not Working"
+        );
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert_eq!(
+            steps,
+            vec![Step::Start {
+                task: String::from("A")
+            }],
+            "{steps:?}"
+        );
+        // A start that failed leaves the task Queued, so the next pass plans
+        // the same start again.
+        let retry = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert_eq!(retry, steps);
+        // Not while the host cannot be asked, and not over a live worker.
+        let unknown = Facts {
+            live_unknown: true,
+            ..Facts::default()
+        };
+        assert!(plan_for(&state, &unknown, &config(MergePolicy::Auto, 1)).is_empty());
+        let live = Facts {
+            live: [String::from("A")].into_iter().collect(),
+            ..Facts::default()
+        };
+        assert!(plan_for(&state, &live, &config(MergePolicy::Auto, 1)).is_empty());
+    }
+
+    #[test]
+    fn a_reopened_task_waits_queued_until_a_slot_frees() {
+        let mut log = reopened_log();
+        log.push(added(6, "B", &[]));
+        log.push(spawned(7, "B", 1));
+        let state = folded(&log);
+        assert_eq!(
+            state.tasks.get("A").map(|task| task.status),
+            Some(TaskStatus::Queued)
+        );
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert!(steps.is_empty(), "{steps:?}");
+        // B hands in: the slot frees and A's agent starts.
+        log.push(reported(8, "B", 1));
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert!(
+            steps.contains(&Step::Start {
+                task: String::from("A")
+            }),
+            "{steps:?}"
+        );
+        // A spawn then makes it Working on a new attempt.
+        log.push(spawned(9, "A", 2));
+        let state = folded(&log);
+        assert_eq!(
+            state.tasks.get("A").map(|task| task.status),
+            Some(TaskStatus::Working)
         );
     }
 

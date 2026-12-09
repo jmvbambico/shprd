@@ -3548,6 +3548,7 @@ project_dirs = []
             reviews: Vec::new(),
             spawn_seq: Some(50),
             stopped: false,
+            reopened: false,
         };
         let asks: Vec<(TaskId, AskId, AskRecord)> = vec![
             ("dictation", Some("use mic")),

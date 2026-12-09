@@ -430,13 +430,35 @@ fn reopen(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
                 "{task} has no attempt to reopen: nothing has been started on it"
             ))
         })?;
-    commit(
+    let reply = commit(
         ctx,
         EventKind::TaskReopened {
             task: task.to_string(),
             attempt,
         },
-    )
+    )?;
+    start_reopened(ctx, task);
+    Ok(reply)
+}
+
+/// Starts an agent on a task a person just reopened, on the worktree it has.
+///
+/// A reopen that left the task Working with nobody on it is the board lying:
+/// the person asked for the work to go on. The start is the spawn path a retry
+/// uses, so the worktree is reused and the brief says why. A start that cannot
+/// be made now (the cap, a host that did not answer) is not an error of the
+/// reopen, which is recorded: the service's next pass plans the same start.
+fn start_reopened(ctx: &Context<'_>, task: &str) {
+    if let Some(engine) = ctx.engine
+        // The scheduler never starts a task that has a live worker, and neither
+        // does this path: a worker still running (or a host that cannot say)
+        // leaves the task Queued for the next pass.
+        && engine.is_live(ctx.repo, task) == Some(false)
+        && engine.start(ctx.repo, task).is_ok()
+        && let Ok(seq) = ledger::last_seq(ctx.repo)
+    {
+        ctx.hub.publish(seq);
+    }
 }
 
 /// Accepts a task's work at the head its branch is at, as `shprd approve` does.
@@ -653,6 +675,11 @@ pub(crate) fn answer_ask(
         answer: answer.to_string(),
     }];
     kinds.extend(followup);
+    // A confirmed reopen is acted on once it is recorded: an agent is started.
+    let reopened = match &proposal {
+        Some(Proposal::Event(EventKind::TaskReopened { task, .. })) => Some(task.clone()),
+        _ => None,
+    };
     let proposal = match proposal {
         Some(Proposal::Event(kind)) => {
             kinds.push(kind);
@@ -689,6 +716,9 @@ pub(crate) fn answer_ask(
     drop(answer_guard);
     for written in &events {
         ctx.hub.publish(written.seq);
+    }
+    if let Some(reopened) = reopened {
+        start_reopened(ctx, &reopened);
     }
     match proposal {
         // Written with the answer above.

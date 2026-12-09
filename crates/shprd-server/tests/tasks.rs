@@ -951,7 +951,7 @@ async fn a_reopen_moves_a_handed_in_task_back_to_working_and_refuses_a_working_o
         .act(json!({"kind": "task.reopen", "task": "T1"}))
         .await;
     assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
-    assert_eq!(reopened.json()["task"]["status"], json!("working"));
+    assert_eq!(reopened.json()["task"]["status"], json!("queued"));
     let recorded = fixture
         .events()
         .into_iter()
@@ -966,6 +966,145 @@ async fn a_reopen_moves_a_handed_in_task_back_to_working_and_refuses_a_working_o
         .act(json!({"kind": "task.reopen", "task": "nope"}))
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{:?}", unknown.body);
+}
+
+#[tokio::test]
+async fn a_reopen_starts_an_agent_on_the_task_and_a_start_that_fails_does_not_undo_it() {
+    for (answer, label) in [(Ok("started"), "starts"), (Err("no slot"), "fails")] {
+        let fixture = with_a_working_task();
+        append(
+            &fixture,
+            EventKind::Reported {
+                task: "T1".to_string(),
+                attempt: 1,
+                status: shprd_core::event::ReportStatus::Completed,
+                summary: "done".to_string(),
+                tests: Vec::new(),
+                checks: Vec::new(),
+                changed_paths: Vec::new(),
+                commit: None,
+                skills_used: Vec::new(),
+                proofs: Vec::new(),
+            },
+        );
+        let (engine, started, _) = recording_engine(answer);
+        let fixture = Fixture {
+            app: fixture.app.with_engine(engine),
+            ..fixture
+        };
+        let reopened = fixture
+            .act(json!({"kind": "task.reopen", "task": "T1"}))
+            .await;
+        assert_eq!(
+            reopened.status,
+            StatusCode::OK,
+            "{label}: {:?}",
+            reopened.body
+        );
+        assert_eq!(
+            calls(&started)
+                .iter()
+                .map(|(_, task)| task.as_str())
+                .collect::<Vec<_>>(),
+            vec!["T1"],
+            "{label}: the reopen asks the host for an agent on the task"
+        );
+        assert!(
+            fixture
+                .events()
+                .into_iter()
+                .any(|event| matches!(event.kind, EventKind::TaskReopened { .. })),
+            "{label}: the reopen is recorded"
+        );
+        // No agent was recorded as started, so the board must not read Working:
+        // the task waits Queued and the next pass retries the start.
+        let state = shprd_core::state::RunState::fold(&fixture.events()).expect("the log folds");
+        assert_eq!(
+            state.tasks.get("T1").map(|task| task.status),
+            Some(shprd_core::state::TaskStatus::Queued),
+            "{label}: a reopen with no agent yet is not Working"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reopen_whose_worker_is_still_live_starts_no_second_agent() {
+    let fixture = with_a_working_task();
+    append(
+        &fixture,
+        EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: shprd_core::event::ReportStatus::Completed,
+            summary: "done".to_string(),
+            tests: Vec::new(),
+            checks: Vec::new(),
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        },
+    );
+    let (engine, started, _) = recording_engine(Ok("started"));
+    let engine = engine.with_live_check(Arc::new(|_| Some(["T1".to_string()].into())));
+    let fixture = Fixture {
+        app: fixture.app.with_engine(engine),
+        ..fixture
+    };
+    let reopened = fixture
+        .act(json!({"kind": "task.reopen", "task": "T1"}))
+        .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    assert!(calls(&started).is_empty(), "no second agent is started");
+    assert!(
+        fixture
+            .events()
+            .into_iter()
+            .any(|event| matches!(event.kind, EventKind::TaskReopened { .. })),
+        "the reopen is recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_reopen_closes_the_proposal_card_that_asked_for_it() {
+    let fixture = with_a_working_task();
+    append(
+        &fixture,
+        EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: shprd_core::event::ReportStatus::Completed,
+            summary: "done".to_string(),
+            tests: Vec::new(),
+            checks: Vec::new(),
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        },
+    );
+    append(
+        &fixture,
+        EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "propose-reopen-1".to_string(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: "reopen T1?\nreason: more to do".to_string(),
+            options: vec!["confirm reopen".to_string(), "leave it".to_string()],
+            created_at_ms: 1,
+            expires_at_ms: None,
+        },
+    );
+    let reopened = fixture
+        .act(json!({"kind": "task.reopen", "task": "T1"}))
+        .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    let state = shprd_core::state::RunState::fold(&fixture.events()).expect("the log folds");
+    let card = state
+        .asks
+        .get(&("T1".to_string(), "propose-reopen-1".to_string()))
+        .expect("the card");
+    assert!(card.answer.is_some(), "the card is closed: {card:?}");
 }
 
 #[tokio::test]
