@@ -36,10 +36,67 @@ pub const DEBOUNCE: Duration = Duration::from_secs(30);
 pub struct Landing {
     /// The task that landed.
     pub task: String,
-    /// The head of the integration branch after the landing.
+    /// The head of the integration branch after the landing: for a pull request
+    /// merged outside shprd, the fetched tip of the branch it landed on.
     pub commit: String,
     /// The integration branch.
     pub branch: String,
+}
+
+/// The commit a task that was merged outside shprd actually landed as: the
+/// fetched tip of the branch it was merged into, never the task's own head.
+///
+/// A pull request merged on the forge lands as a merge commit (or a squash)
+/// that the task's head is not, and the head may sit on a stale base. The
+/// hook builds whatever commit it is given, so it must be given the base
+/// branch's tip as the forge now has it. The branch is fetched from `origin`
+/// first; only when there is no remote is the local branch read. `None` when the
+/// fetch fails or the branch cannot be resolved, in which case no hook should run.
+pub fn base_tip(repo: &Path, branch: &str) -> Option<String> {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let fetched = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "fetch",
+            "--quiet",
+            "origin",
+            &format!("+refs/heads/{branch}:{remote_ref}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if fetched {
+        return git(&["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")]);
+    }
+    // A failed fetch against a remote must never fall back to a local branch
+    // that may sit behind the merge. Only a repository with no `origin` at
+    // all reads its local branch.
+    if git(&["remote", "get-url", "origin"]).is_some() {
+        return None;
+    }
+    git(&[
+        "rev-parse",
+        "--verify",
+        &format!("refs/heads/{branch}^{{commit}}"),
+    ])
 }
 
 /// What runs a hook once its debounce window ends: the repository root, the
@@ -66,8 +123,24 @@ pub fn install(log_file: PathBuf) {
 /// `repo`. Does nothing, and costs one small file read, where the repository
 /// commits no hook.
 pub fn landed(repo: &Path, landing: Landing) {
-    schedule(repo, landing, DEBOUNCE, Arc::new(spawn_hook));
+    let window = match DEBOUNCE_OVERRIDE_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => DEBOUNCE,
+        ms => Duration::from_millis(ms),
+    };
+    schedule(repo, landing, window, Arc::new(spawn_hook));
 }
+
+/// Replaces the debounce window of [`landed`] for this process, so a test that
+/// drives a whole pass sees the hook run without waiting out the real window.
+#[doc(hidden)]
+pub fn set_debounce_for_test(window: Duration) {
+    let ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX - 1);
+    DEBOUNCE_OVERRIDE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The window [`set_debounce_for_test`] set; `u64::MAX` means the real one.
+static DEBOUNCE_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Like [`landed`], but runs the hook at once instead of after the debounce.
 ///
@@ -226,6 +299,82 @@ mod tests {
         schedule(repo.path(), landing("A-4"), window, Arc::clone(&run));
         std::thread::sleep(Duration::from_millis(900));
         assert_eq!(runs.lock().unwrap().len(), 2);
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn base_tip_is_the_fetched_remote_tip_not_the_stale_local_one() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        let work = root.path().join("work");
+        let other = root.path().join("other");
+        git(
+            root.path(),
+            &[
+                "init",
+                "--bare",
+                "-b",
+                "integration/m2",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["commit", "--allow-empty", "-m", "one"]);
+        git(&work, &["push", "-q", "origin", "HEAD:integration/m2"]);
+        let stale = git(&work, &["rev-parse", "HEAD"]);
+        // The forge merges a pull request: origin moves on, the clone does not.
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        git(
+            &other,
+            &["commit", "--allow-empty", "-m", "merge of the pull request"],
+        );
+        git(&other, &["push", "-q", "origin", "HEAD:integration/m2"]);
+        let merged = git(&other, &["rev-parse", "HEAD"]);
+        assert_ne!(stale, merged);
+        assert_eq!(
+            base_tip(&work, "integration/m2").as_deref(),
+            Some(merged.as_str())
+        );
+        assert_eq!(base_tip(&work, "integration/nope"), None);
+        // A failed fetch must not fall back to the stale local branch.
+        git(
+            &work,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        );
+        assert_eq!(base_tip(&work, "integration/m2"), None);
+        // With no remote at all, the local branch is read.
+        git(&work, &["remote", "remove", "origin"]);
+        assert_eq!(
+            base_tip(&work, "integration/m2").as_deref(),
+            Some(stale.as_str())
+        );
     }
 
     #[test]
