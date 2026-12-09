@@ -2038,7 +2038,11 @@ pub fn review(
     if req.again || rereview {
         // Refused before the first side effect, because a closed tab and a
         // removed file are not undone by an error on the next line.
-        check_restartable_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
+        // A passed task's findings belong to the verdict it already has, for
+        // the old head: they are not a review in flight, so they are replaced.
+        if !rereview {
+            check_restartable_findings(&env.reviews_dir, &env.spawn.run, &task.id, attempt.n)?;
+        }
         close_reviewer(
             mux,
             &env.spawn.briefs_dir,
@@ -4919,7 +4923,14 @@ project_dirs = []
 
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(state.tasks["T1"].status, TaskStatus::Passed);
+        // The old review's findings are still on disk (they decided the old
+        // head's verdict): they must not make the new review refuse.
+        let old_findings = wrote_findings(&env, WRITTEN_FINDINGS, Duration::ZERO);
         review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            !old_findings.exists(),
+            "the old head's findings are cleared"
+        );
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
         let task = &state.tasks["T1"];
         assert_eq!(task.status, TaskStatus::Reported, "the review is out again");

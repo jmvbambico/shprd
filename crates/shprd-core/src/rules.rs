@@ -508,6 +508,18 @@ pub enum RuleError {
         /// The task.
         task: TaskId,
     },
+    /// A reopen of a handed-in task came from something that is not a person.
+    ///
+    /// A hand-off of a handed-in task reopens it first, so it is refused here
+    /// too, and the refusal names the reopen rather than an approval.
+    #[error(
+        "{actor:?} cannot reopen a handed-in task: only a person can (a hand-off of a task \
+         that already reported or passed reopens it first); use Reopen in the Tasks pane"
+    )]
+    ReopenNotHuman {
+        /// Who tried.
+        actor: Actor,
+    },
     /// An approval was recorded by something that is not a human.
     #[error("{actor} cannot approve a pull request: only a human can")]
     NotHuman {
@@ -1400,7 +1412,7 @@ fn check_task_reopened(
     provenance: Provenance,
 ) -> Result<(), RuleError> {
     if provenance == Provenance::Required && !matches!(actor, Actor::Human) {
-        return Err(RuleError::NotHuman {
+        return Err(RuleError::ReopenNotHuman {
             actor: actor.clone(),
         });
     }
@@ -1736,7 +1748,11 @@ fn check_reported(
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
-    if found.status != TaskStatus::Working {
+    // A passed task whose worker is still at it may hand in again: the branch
+    // moved after the verdict, so the new head is reviewed afresh. Only a
+    // completed report does; anything else on a verdict is refused as before.
+    let rehand_in = found.status == TaskStatus::Passed && status == ReportStatus::Completed;
+    if found.status != TaskStatus::Working && !rehand_in {
         let expected = match found.status {
             TaskStatus::Failed | TaskStatus::Passed => {
                 "Working. This attempt already has a verdict, so the engine starts the next \
@@ -1752,7 +1768,7 @@ fn check_reported(
         });
     }
     let current = expect_current_attempt(task, found, attempt)?;
-    if current.report.is_some() {
+    if current.report.is_some() && !rehand_in {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "an unreported attempt",
@@ -6045,6 +6061,55 @@ mod tests {
         assert!(reported.check_as(&Actor::Human, &request, 9_000).is_ok());
     }
 
+    /// SHP-19: a passed task's worker may hand in again at a new head, and the
+    /// hand-in sets the old verdict aside so the review is owed again.
+    #[test]
+    fn a_passed_task_may_be_handed_in_again_and_is_owed_a_review() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        assert_eq!(status(&state, "a"), TaskStatus::Passed);
+        let again = reported(7, "a", 1, &["src/a/x.rs"]);
+        assert!(
+            state
+                .check_as(&Actor::Orchestrator, &again.kind, 7_000)
+                .is_ok()
+        );
+        log.push(again);
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert_eq!(task.status, TaskStatus::Reported);
+        let attempt = task.latest_attempt().expect("attempt");
+        assert!(attempt.reviews.is_empty() && attempt.gates.is_empty());
+        // The review is then requested for the new head and its verdict passes
+        // the task again: the re-report feeds the same review workflow.
+        let request = review_requested(8, "a", 1, "codex/m1", false);
+        assert!(state.check_as(&Actor::Engine, &request.kind, 8_000).is_ok());
+        log.push(request);
+        log.push(passed_review(9, "a", 1, 8));
+        let state = folded(&log);
+        assert_eq!(status(&state, "a"), TaskStatus::Passed);
+        let attempt = state.tasks.get("a").and_then(|t| t.latest_attempt());
+        assert_eq!(attempt.map(|a| a.reviews.len()), Some(1));
+    }
+
+    /// SHP-19: only a completed report may follow a verdict.
+    #[test]
+    fn a_blocked_report_on_a_passed_task_is_still_refused() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        let mut blocked = reported(7, "a", 1, &["src/a/x.rs"]);
+        if let EventKind::Reported { status, .. } = &mut blocked.kind {
+            *status = ReportStatus::Blocked;
+        }
+        assert!(
+            state
+                .check_as(&Actor::Orchestrator, &blocked.kind, 7_000)
+                .is_err()
+        );
+    }
+
     /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed
     /// task has a review to move.
     #[test]
@@ -6122,7 +6187,7 @@ mod tests {
         for actor in [Actor::Engine, Actor::Orchestrator] {
             assert!(matches!(
                 state.check_as(&actor, &kind, 9_000),
-                Err(RuleError::NotHuman { .. })
+                Err(RuleError::ReopenNotHuman { .. })
             ));
         }
         // Wrong attempt.
