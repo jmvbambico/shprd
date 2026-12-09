@@ -280,3 +280,29 @@ fn a_new_worktree_base_is_the_synced_tip_when_the_remote_is_ahead() {
     commit_in(&fixture.repo.path, "src/own.txt", "own\n", "local work");
     assert_eq!(sync::freshest_base(&git, "main"), "main");
 }
+
+/// A sync that merged the base, followed by the release the tick does, leaves
+/// the worktree detached at the branch tip; the next open re-attaches it.
+#[test]
+fn a_synced_and_released_worktree_opens_again_on_its_branch() {
+    let fixture = Fixture::new();
+    let int = fixture.integration();
+    commit_in(&int.path, "src/int.txt", "int\n", "the task's work");
+    fixture.move_main("src/base.txt", "base\n", "a merged pull request");
+    let int_sha = match synced(&int) {
+        SyncOutcome::Merged { int_sha, .. } => int_sha,
+        other => panic!("expected a merge, got {other:?}"),
+    };
+    if let Err(err) = shprd_git::integrate::release_integration(&int) {
+        panic!("release: {err}");
+    }
+    assert_eq!(Git::new(&int.path).current_branch().ok(), Some(None));
+    assert_eq!(head_in(&int.path), int_sha);
+
+    let again = fixture.integration();
+    assert!(!again.created);
+    assert_eq!(
+        Git::new(&again.path).current_branch().ok(),
+        Some(Some("shprd/r1/int".to_string()))
+    );
+}
