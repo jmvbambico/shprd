@@ -1897,6 +1897,7 @@ test("a sent reply draws its quote compactly above the words and does not say it
   assert.equal(words.some((w) => w.includes("> ")), false, "no raw '> ' marker");
   assert.deepEqual(splitQuote(sent.text), { quote: { author: "the coordinator", excerpt: "The build is finished." }, body: "great work" });
   assert.deepEqual(splitQuote("plain"), { quote: null, body: "plain" });
+});
 
 test("SHP-4: an echo with an attachment is confirmed when the stored name and the blank lines differ", () => {
   const sent = { text: "first\n\nsecond", attachments: [{ path: "/Users/x/Desktop/Screenshot 2026-12-09 at 11.54.10 AM.png", name: "Screenshot 2026-12-09 at 11.54.10 AM.png" }] };
