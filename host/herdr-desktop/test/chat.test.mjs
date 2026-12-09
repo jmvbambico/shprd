@@ -1956,3 +1956,34 @@ test("a confirmed message keeps the file name the person saw, with a blank line 
   assert.deepEqual(settleEchoes([sent], [shown], 100_300), [], "and the echo is gone: one bubble");
   assert.equal(nameSent([], [turn])[0], turn, "a message nobody sent is untouched");
 });
+
+test("rows past the first window already have row and Reply handles once the messages are held, none made in render", () => {
+  const { view } = panel([page()]);
+  let rendering = false;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.rowHandles = [];
+  view.replyHandles = [];
+  const messages = Array.from({ length: WINDOW + 40 }, (_, i) => ({ role: "assistant", text: `m${i}`, tools: [], at_ms: i + 1 }));
+  view.chat = { ...view.chat, messages };
+  view.syncHandles();
+  assert.ok(view.rowHandles.length >= WINDOW + 40 && view.replyHandles.length >= WINDOW + 40);
+  // Keyboard focus reaches a row past the first window: render shows its Reply.
+  const slot = WINDOW + 10;
+  focused.add(view.rowHandles[slot]);
+  const row = timeline(fold(empty(), page({ messages: [SAID] })), []).find((r) => r.kind === "message");
+  view.handleSlot = slot;
+  rendering = true;
+  record(true);
+  let nodes;
+  try {
+    nodes = walk(view.message(herdr.theme(), row));
+  } finally {
+    record(false);
+  }
+  assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past the first window shows Reply");
+});

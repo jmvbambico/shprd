@@ -203,6 +203,9 @@ const COMPOSER_KEY = "shprd.chat.composer";
 /** The Reply action's accessible label (its tooltip, and what a screen reader names it). */
 const REPLY_LABEL = "Reply to this message";
 
+/** The most rows whose focus handles are made ahead of render. */
+const HANDLE_CAP = 600;
+
 export default class Chat extends View {
   init(_props, cx) {
     this.cx = cx;
@@ -645,6 +648,7 @@ export default class Chat extends View {
     this.chat = fold(this.chat, named, keep !== null && Date.now() < keep.until ? keep.text : null);
     // The question just answered is over, even while the record has not said so yet.
     if (this.chat.question && this.answered(this.chat.question.id)) this.chat = { ...this.chat, question: null };
+    this.syncHandles();
     if (keep !== null && (this.chat.session !== was || Date.now() >= keep.until)) this.keep = null;
     // A turn the transcript now holds is no longer an echo; a restart of the agent
     // starts another conversation, which no echo of the old one belongs to.
@@ -690,6 +694,7 @@ export default class Chat extends View {
         return;
       }
       this.chat = foldOlder(this.chat, answer);
+      this.syncHandles();
       this.cx.notify();
     } catch {
       // The timer's read reports a service that is down; the row stays to retry, and
@@ -745,6 +750,7 @@ export default class Chat extends View {
     setShared(CARRY_KEY, null);
     const note = normalize({ role: "news", text: String(held.text ?? ""), tools: [], at_ms: held.at });
     this.chat = { ...this.chat, messages: [...(held.messages ?? []), ...(note.text === "" ? [] : [note])] };
+    this.syncHandles();
   }
 
   /** Starts the conversation again: a new record names nothing the old cursor did. */
@@ -767,6 +773,7 @@ export default class Chat extends View {
     this.slot = now;
     this.slotSince = Date.now();
     this.chat = settle(kept?.chat) ?? empty(this.space ?? COORDINATOR);
+    this.syncHandles();
     this.win = WINDOW;
     this.topMsg = null;
     this.following = true;
@@ -2142,6 +2149,16 @@ export default class Chat extends View {
       this.rowHandles.push(this.cx.focus_handle());
       this.replyHandles.push(this.cx.focus_handle());
     }
+  }
+
+  /**
+   * Sizes the pool for every row the window can show (the held messages, capped),
+   * so a row reached by keyboard past the first window already has its handles.
+   * Called wherever the held messages change, never from render.
+   */
+  syncHandles() {
+    if (!this.rowHandles || !this.replyHandles) return;
+    this.ensureHandles(Math.max(this.win ?? WINDOW, Math.min(this.chat?.messages?.length ?? 0, HANDLE_CAP)));
   }
 
   /** The quote a sent reply carries, compact above the person's words. */
