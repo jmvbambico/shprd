@@ -1654,7 +1654,13 @@ fn check_spawned(
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
-    if !matches!(found.status, TaskStatus::Queued | TaskStatus::Failed) {
+    // A reopened attempt reads Working with nobody on it: a new attempt may
+    // take it over, which is how a person's reopen gets a worker.
+    let reopened = found.status == TaskStatus::Working
+        && found
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.reopened);
+    if !reopened && !matches!(found.status, TaskStatus::Queued | TaskStatus::Failed) {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Queued or Failed",
