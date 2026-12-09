@@ -232,9 +232,12 @@ export default class Tasks extends View {
       // A 304 keeps the board held, the same object, and repaints nothing (D17, D19).
       const changed = await readBoard(this);
       this.failure = null;
+      const asked = JSON.stringify(this.question ?? null);
       await this.readQuestion();
+      // A question that came or went repaints even when the board itself held (a 304).
+      const questionChanged = JSON.stringify(this.question ?? null) !== asked;
       if (this.countsAt === 0) this.readCounts(cx);
-      if (!changed && quiet) return;
+      if (!changed && quiet && !questionChanged) return;
       this.sync();
     } catch (err) {
       onReadError(this, err);
