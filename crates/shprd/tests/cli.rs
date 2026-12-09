@@ -2649,3 +2649,48 @@ fn two_adds_at_once_never_share_an_id() {
         assert_eq!(status_of(&state, id), "queued", "{id}");
     }
 }
+
+/// A throwaway git repo with one commit on `main`, no run started.
+fn committed_repo() -> TempDir {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "tests"]);
+    git(root, &["config", "user.email", "tests@example.invalid"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(root.join("seed.txt"), "seed\n").unwrap_or_else(|err| panic!("{err}"));
+    git(root, &["add", "seed.txt"]);
+    git(root, &["commit", "-q", "-m", "seed"]);
+    dir
+}
+
+#[test]
+fn the_coordinators_first_task_add_opens_the_run_when_none_is_open() {
+    let dir = committed_repo();
+    let root = dir.path();
+    let output = run_as(
+        root,
+        "agent:claude",
+        &[
+            "agent",
+            "task",
+            "add",
+            "--id",
+            "T1",
+            "--title",
+            "a task",
+            "--scope",
+            "seed.txt",
+            "--acceptance",
+            "it works",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = read_log(root);
+    assert!(text.contains("run_started"), "run opened: {text}");
+    assert!(text.contains("task_added"), "task recorded: {text}");
+}

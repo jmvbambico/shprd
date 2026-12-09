@@ -110,6 +110,18 @@ pub enum Actor {
     Human,
 }
 
+impl std::fmt::Display for Actor {
+    /// Names the actor in plain words, for refusals a person reads.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Actor::Engine => f.write_str("the engine"),
+            Actor::Orchestrator => f.write_str("the orchestrator"),
+            Actor::Agent { id } => write!(f, "the agent {id}"),
+            Actor::Human => f.write_str("a person"),
+        }
+    }
+}
+
 /// One line of the append-only run log.
 ///
 /// `seq` starts at 1 and increases by exactly one per event. `at_ms` is the
