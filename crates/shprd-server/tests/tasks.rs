@@ -951,7 +951,7 @@ async fn a_reopen_moves_a_handed_in_task_back_to_working_and_refuses_a_working_o
         .act(json!({"kind": "task.reopen", "task": "T1"}))
         .await;
     assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
-    assert_eq!(reopened.json()["task"]["status"], json!("working"));
+    assert_eq!(reopened.json()["task"]["status"], json!("queued"));
     let recorded = fixture
         .events()
         .into_iter()
@@ -1015,6 +1015,14 @@ async fn a_reopen_starts_an_agent_on_the_task_and_a_start_that_fails_does_not_un
                 .into_iter()
                 .any(|event| matches!(event.kind, EventKind::TaskReopened { .. })),
             "{label}: the reopen is recorded"
+        );
+        // No agent was recorded as started, so the board must not read Working:
+        // the task waits Queued and the next pass retries the start.
+        let state = shprd_core::state::RunState::fold(&fixture.events()).expect("the log folds");
+        assert_eq!(
+            state.tasks.get("T1").map(|task| task.status),
+            Some(shprd_core::state::TaskStatus::Queued),
+            "{label}: a reopen with no agent yet is not Working"
         );
     }
 }

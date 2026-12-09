@@ -1171,7 +1171,10 @@ impl RunState {
                 // so they are cleared and the worker's next hand-in is judged
                 // afresh. The log keeps the earlier ones.
                 if let Some(entry) = self.task_mut(task) {
-                    entry.status = TaskStatus::Working;
+                    // Nobody is on the attempt yet: the task reads Queued until
+                    // a start puts an agent on its worktree, so the board never
+                    // shows Working with no agent behind it.
+                    entry.status = TaskStatus::Queued;
                     if let Some(current) = entry
                         .attempts
                         .iter_mut()
@@ -1227,6 +1230,10 @@ impl RunState {
                     // A stopped attempt handed on is running again.
                     if current.stopped && entry.status == TaskStatus::Failed {
                         current.stopped = false;
+                        entry.status = TaskStatus::Working;
+                    }
+                    // A reopened attempt handed on has its agent: it is Working.
+                    if current.reopened && entry.status == TaskStatus::Queued {
                         entry.status = TaskStatus::Working;
                     }
                     current.model = to_model.clone();

@@ -1654,13 +1654,7 @@ fn check_spawned(
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
-    // A reopened attempt reads Working with nobody on it: a new attempt may
-    // take it over, which is how a person's reopen gets a worker.
-    let reopened = found.status == TaskStatus::Working
-        && found
-            .latest_attempt()
-            .is_some_and(|attempt| attempt.reopened);
-    if !reopened && !matches!(found.status, TaskStatus::Queued | TaskStatus::Failed) {
+    if !matches!(found.status, TaskStatus::Queued | TaskStatus::Failed) {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Queued or Failed",
@@ -1742,7 +1736,13 @@ fn check_reported(
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
-    if found.status != TaskStatus::Working {
+    // A reopened attempt reads Queued until a start puts an agent on it, but the
+    // worker that handed in may still be live and hand in again.
+    let reopened = found.status == TaskStatus::Queued
+        && found
+            .latest_attempt()
+            .is_some_and(|current| current.reopened && current.n == attempt);
+    if found.status != TaskStatus::Working && !reopened {
         let expected = match found.status {
             TaskStatus::Failed | TaskStatus::Passed => {
                 "Working. This attempt already has a verdict, so the engine starts the next \
@@ -2603,7 +2603,12 @@ fn check_handed_off(
         && found
             .latest_attempt()
             .is_some_and(|attempt| attempt.stopped);
-    if found.status != TaskStatus::Working && !stopped_unreported {
+    // A reopened attempt waits Queued for an agent: handing it on is a start.
+    let reopened = found.status == TaskStatus::Queued
+        && found
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.reopened);
+    if found.status != TaskStatus::Working && !stopped_unreported && !reopened {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Working",
@@ -6104,7 +6109,7 @@ mod tests {
             assert!(state.check_as(&Actor::Human, &kind, 9_000).is_ok());
             log.push(reopened(9, "a", 1));
             let state = folded(&log);
-            assert_eq!(status(&state, "a"), TaskStatus::Working);
+            assert_eq!(status(&state, "a"), TaskStatus::Queued);
             let attempt = state.tasks.get("a").and_then(|t| t.latest_attempt());
             let Some(attempt) = attempt else {
                 panic!("the attempt stays")

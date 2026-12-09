@@ -710,13 +710,6 @@ fn step_for(
     if let Some(step) = after_failed_review(input, task, phase, running, max_running) {
         return Some(step);
     }
-    // A task a person reopened reads Working again, but the worker that handed
-    // in is gone (or idle and about to be closed): the reopen is the person's
-    // ask for a worker, so one is started on the task's worktree. It holds the
-    // slot it already counts for; with none free it waits for the next pass.
-    if let Some(step) = start_reopened(input, task, running, max_running) {
-        return Some(step);
-    }
     // A queued task whose dependencies have all landed is the `--after` wait
     // releasing, and the concurrency cap is what keeps one repository from
     // running every task of the plan at once.
@@ -745,6 +738,17 @@ fn step_for(
     if !deps_landed(state, task) {
         return None;
     }
+    // A task a person reopened reads Queued until its agent starts on the
+    // worktree it has: not over a worker that is still live on it. With no slot
+    // free, or a host start that failed, it stays Queued and the next pass
+    // tries again, so the board never shows Working with no agent.
+    if task
+        .latest_attempt()
+        .is_some_and(|attempt| attempt.reopened)
+        && facts.is_live(&task.id)
+    {
+        return None;
+    }
     // A start spawns a worker and reads how many are alive: with the host
     // unreadable it is not planned, and the next pass tries again.
     if facts.live_unknown {
@@ -757,43 +761,6 @@ fn step_for(
         return None;
     }
     *running += 1;
-    Some(Step::Start {
-        task: task.id.clone(),
-    })
-}
-
-/// The start a reopened task is owed: its newest attempt was reopened and no
-/// agent is live on it.
-///
-/// The start replaces the reopened attempt (its worktree is reused), which
-/// makes it a new attempt, so the next pass finds nothing left to plan.
-fn start_reopened(
-    input: &Input<'_>,
-    task: &Task,
-    running: &mut u32,
-    max_running: u32,
-) -> Option<Step> {
-    if task.status != TaskStatus::Working
-        || !task
-            .latest_attempt()
-            .is_some_and(|attempt| attempt.reopened)
-    {
-        return None;
-    }
-    // A start spawns a worker and counts the live ones: not while the host
-    // cannot be asked, and not over a worker that is already there.
-    if input.facts.live_unknown || input.facts.is_live(&task.id) {
-        return None;
-    }
-    // The task counted itself as running when it read Working, and that must
-    // not count against the slot it is asking for.
-    let own = u32::from(is_running(&task.id, task, input.facts, input.phases));
-    if running.saturating_sub(own) >= max_running {
-        return None;
-    }
-    if own == 0 {
-        *running += 1;
-    }
     Some(Step::Start {
         task: task.id.clone(),
     })
@@ -3250,7 +3217,8 @@ mod tests {
         let state = folded(&reopened_log());
         assert_eq!(
             state.tasks.get("A").map(|task| task.status),
-            Some(TaskStatus::Working)
+            Some(TaskStatus::Queued),
+            "a reopen with no agent yet is not Working"
         );
         let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
         assert_eq!(
@@ -3258,8 +3226,12 @@ mod tests {
             vec![Step::Start {
                 task: String::from("A")
             }],
-            "its own slot is not held against it: {steps:?}"
+            "{steps:?}"
         );
+        // A start that failed leaves the task Queued, so the next pass plans
+        // the same start again.
+        let retry = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert_eq!(retry, steps);
         // Not while the host cannot be asked, and not over a live worker.
         let unknown = Facts {
             live_unknown: true,
@@ -3274,13 +3246,34 @@ mod tests {
     }
 
     #[test]
-    fn a_reopened_task_waits_when_other_workers_hold_every_slot() {
+    fn a_reopened_task_waits_queued_until_a_slot_frees() {
         let mut log = reopened_log();
         log.push(added(6, "B", &[]));
         log.push(spawned(7, "B", 1));
         let state = folded(&log);
+        assert_eq!(
+            state.tasks.get("A").map(|task| task.status),
+            Some(TaskStatus::Queued)
+        );
         let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
         assert!(steps.is_empty(), "{steps:?}");
+        // B hands in: the slot frees and A's agent starts.
+        log.push(reported(8, "B", 1));
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert!(
+            steps.contains(&Step::Start {
+                task: String::from("A")
+            }),
+            "{steps:?}"
+        );
+        // A spawn then makes it Working on a new attempt.
+        log.push(spawned(9, "A", 2));
+        let state = folded(&log);
+        assert_eq!(
+            state.tasks.get("A").map(|task| task.status),
+            Some(TaskStatus::Working)
+        );
     }
 
     #[test]

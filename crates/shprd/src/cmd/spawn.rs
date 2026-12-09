@@ -344,7 +344,7 @@ pub(crate) fn spawn_locked(
         && let Some(busy) = state
             .tasks
             .values()
-            .find(|other| other.id != task.id && !replaceable(other))
+            .find(|other| other.id != task.id && !replaceable(other.status))
     {
         return Err(CliError::Invalid(anyhow!(
             "tasks.worktrees is off, so one task at a time works in the repository, and {:?} is \
@@ -1927,7 +1927,7 @@ fn replace_previous(
             proof_stash: left.is_dir().then_some(left),
         }));
     }
-    if !replaceable(task) {
+    if !replaceable(task.status) {
         return Err(CliError::Invalid(anyhow!(
             "task {:?} is {:?}: attempt {previous} cannot be archived and replaced \
              until it fails or is integrated",
@@ -2416,15 +2416,9 @@ fn plain_failure(task: &str, what: &str, detail: &dyn std::fmt::Display) -> CliE
 ///
 /// A failed attempt is finished and retryable; an integrated one is done. A
 /// task that is queued has no attempt to replace.
-fn replaceable(task: &Task) -> bool {
-    // A reopened attempt reads Working with nobody on it: the person's reopen
-    // is what asks for a worker, so it is the one in-flight state a start may
-    // take over (its branch is archived and its worktree reused).
-    if task.status == TaskStatus::Working && task.latest_attempt().is_some_and(|a| a.reopened) {
-        return true;
-    }
+fn replaceable(status: TaskStatus) -> bool {
     !matches!(
-        task.status,
+        status,
         TaskStatus::Working | TaskStatus::Reported | TaskStatus::Passed
     )
 }
@@ -8068,7 +8062,7 @@ project_dirs = []
         );
     }
 
-    /// A person's reopen leaves the task Working with nobody on it: a start
+    /// A person's reopen leaves the task Queued with nobody on it: a start
     /// takes the attempt over, reusing its worktree and carrying its commits,
     /// instead of refusing it as work in flight.
     #[test]
