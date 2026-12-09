@@ -65,9 +65,31 @@ design. Read [docs/plan.md](docs/plan.md) for what's being built now.
 - **Never** push to `main`, open or merge a PR, force-push a shared branch, or
   delete a branch you didn't create. Workers commit on their own
   `feature/` branch only. The orchestrator opens the milestone PR, and the
-  maintainer merges it.
+  maintainer merges it. The one exception is the coordinator's tag push and
+  formula-PR merge in the release steps under "Releases"; the rule is
+  unchanged for workers.
 - Worktrees live outside the repo at `~/projects/.worktrees/shprd/<task-slug>`.
   Never edit the main checkout from a worker.
+
+## Releases
+
+Once the maintainer approves a pull request into `main`, the coordinator does
+every release step without asking:
+
+1. Wait for CI on `main`'s head to pass.
+2. Tag the next patch version (`vX.Y.Z+1`) on that commit and push the tag.
+3. Watch `.github/workflows/release.yml` to the end.
+4. Check the release has both macOS tarballs and `SHA256SUMS`.
+5. Merge the formula PR the workflow opens (it changes only `Formula/shprd.rb`).
+6. Confirm `Formula/shprd.rb` on `main` points at the new version.
+7. Report back to the maintainer.
+
+The coordinator stops and asks the maintainer instead when:
+
+- CI fails for a code reason (not a runner that never started);
+- the release workflow fails;
+- the formula PR changes anything besides `Formula/shprd.rb`;
+- a minor or major bump looks warranted (patch is the default).
 
 ## Review
 
