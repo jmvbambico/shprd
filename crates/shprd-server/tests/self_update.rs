@@ -76,6 +76,11 @@ fn fixture() -> Fixture {
 
 /// Runs the script for `commit`; answers (exit success, its output).
 fn run(f: &Fixture, commit: &str, built: Option<&str>) -> (bool, String) {
+    run_on(f, commit, built, Some("integration/m2"))
+}
+
+/// Like [`run`], with the integration branch the hook names (or none).
+fn run_on(f: &Fixture, commit: &str, built: Option<&str>, branch: Option<&str>) -> (bool, String) {
     let bin = f.home.join("bin").join("shprd");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     if let Some(built) = built {
@@ -88,7 +93,8 @@ fn run(f: &Fixture, commit: &str, built: Option<&str>) -> (bool, String) {
         .env("HOME", &f.home)
         .env("SHPRD_REPO", &f.work)
         .env("SHPRD_LANDED_COMMIT", commit)
-        .env("SHPRD_INTEGRATION_BRANCH", "integration/m2")
+        .env_remove("SHPRD_INTEGRATION_BRANCH")
+        .envs(branch.map(|b| ("SHPRD_INTEGRATION_BRANCH", b)))
         .env("SHPRD_INSTALL_PATH", &bin)
         .env("SHPRD_UPDATE_WORK", f.home.join("work"))
         .output()
@@ -135,4 +141,31 @@ fn a_failed_fetch_refuses_even_a_commit_behind_the_cached_tip() {
     assert!(!ok, "{text}");
     assert!(text.contains("refusing to install"), "{text}");
     assert!(text.contains("fetch"), "{text}");
+}
+
+#[test]
+fn a_commit_that_is_only_on_a_task_branch_pushed_to_the_remote_is_refused() {
+    let f = fixture();
+    // The task branch reaches `origin` (as a pull request's head does), but the
+    // base was squash-merged: the head is on a branch, just not the base's.
+    git(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{}:refs/heads/task", f.stale),
+        ],
+    );
+    let (ok, text) = run(&f, &f.stale, None);
+    assert!(!ok, "{text}");
+    assert!(text.contains("not the tip of integration/m2"), "{text}");
+}
+
+#[test]
+fn no_named_branch_refuses_instead_of_skipping_the_guard() {
+    let f = fixture();
+    let (ok, text) = run_on(&f, &f.stale, None, None);
+    assert!(!ok, "{text}");
+    assert!(text.contains("refusing to install"), "{text}");
 }

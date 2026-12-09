@@ -99,6 +99,19 @@ pub fn base_tip(repo: &Path, branch: &str) -> Option<String> {
     ])
 }
 
+/// The landing the hook is told about, for any way a task landed: shprd's own
+/// squash, merge or rebase, or a merge made outside shprd. Its commit is the
+/// fetched tip of `branch` after the landing (the squash or merge commit), never
+/// the task's own head, which can be on no branch of the remote. `None` when the
+/// tip cannot be read, in which case no hook should run.
+pub fn landing_after(repo: &Path, task: &str, branch: &str) -> Option<Landing> {
+    Some(Landing {
+        task: task.to_string(),
+        commit: base_tip(repo, branch)?,
+        branch: branch.to_string(),
+    })
+}
+
 /// What runs a hook once its debounce window ends: the repository root, the
 /// command, the last landing.
 pub type Runner = Arc<dyn Fn(&Path, &str, &Landing) + Send + Sync>;
@@ -375,6 +388,56 @@ mod tests {
             base_tip(&work, "integration/m2").as_deref(),
             Some(stale.as_str())
         );
+    }
+
+    #[test]
+    fn a_squash_landing_through_shprds_own_accept_gives_the_hook_the_squash_commit() {
+        // shprd squash-merges the task's pull request on the forge: the base
+        // gains one new commit, and the task's head (551ab0e5 in SHP-8) is on
+        // no branch of the remote. The hook must get the squash commit.
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        let work = root.path().join("work");
+        let forge = root.path().join("forge");
+        git(
+            root.path(),
+            &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
+        );
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["commit", "--allow-empty", "-m", "base"]);
+        git(&work, &["push", "-q", "origin", "HEAD:main"]);
+        git(&work, &["checkout", "-q", "-b", "task"]);
+        git(&work, &["commit", "--allow-empty", "-m", "task work"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                forge.to_str().unwrap(),
+            ],
+        );
+        git(
+            &forge,
+            &["commit", "--allow-empty", "-m", "squash of task (#1)"],
+        );
+        git(&forge, &["push", "-q", "origin", "HEAD:main"]);
+        let squash = git(&forge, &["rev-parse", "HEAD"]);
+        assert_ne!(head, squash);
+        let landing = landing_after(&work, "A-1", "main").unwrap();
+        assert_eq!(landing.commit, squash, "the squash commit, not {head}");
+        assert_eq!(landing.branch, "main");
+        assert_eq!(landing.task, "A-1");
+        assert_eq!(landing_after(&work, "A-1", "nope"), None);
     }
 
     #[test]
