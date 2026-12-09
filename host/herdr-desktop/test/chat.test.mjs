@@ -1798,3 +1798,25 @@ test("bare-named spaces: served or coordinator-tab spaces are the coordinator's,
   assert.equal(taskView.taskTab, true);
   assert.equal(taskView.canSwitch, true);
 });
+
+test("SHP-20: the coordinator's chat switches to its terminal whatever the tab is named or the park label says", () => {
+  // Live: the space is bare-named `shprd`, the coordinator's terminal sits in a tab titled `Claude Code`,
+  // and the chat pane id changed with a layout reload, so no park label matches it.
+  const spaces = [{ id: "sp1", name: "shprd", folder: "/r/shprd", tabs: [{ id: "tab-9", name: "Claude Code" }] }];
+  const terminals = [
+    { address: "t3f4", state: "live", labels: { "shprd.role": "coordinator", "herdr.space": "sp1", "shprd.chat": "pOLD" } },
+    { address: "tx", state: "live", labels: { "shprd.role": "coordinator", "herdr.space": "sp2" } },
+  ];
+  const chat = { pane: "pNEW", mod: CHAT_MOD, tab: "tab-9", props: {} };
+  const view = paneChat({ pane: chat, terminals, spaces });
+  assert.equal(view.canSwitch, true);
+  assert.equal(view.agent, "t3f4");
+  assert.equal(view.chatOnly, false);
+  assert.equal(paneChat({ pane: chat, terminals: [{ ...terminals[0], state: "gone" }], spaces }).canSwitch, false, "not running: no switch");
+  // A task's chat is unchanged.
+  const task = [{ id: "sp1", name: "shprd", tabs: [{ id: "tbT", name: "T1" }] }];
+  const worker = [{ address: "tw", state: "live", labels: { "shprd.task": "T1", "shprd.role": "worker" } }, terminals[0]];
+  const t = paneChat({ pane: { pane: "p5", mod: CHAT_MOD, tab: "tbT" }, terminals: worker, spaces: task });
+  assert.equal(t.agent, "tw");
+  assert.equal(t.taskTab, true);
+});
