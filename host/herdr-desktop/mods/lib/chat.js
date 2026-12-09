@@ -910,6 +910,26 @@ export function agentOf(chat, terminals = []) {
 }
 
 /**
+ * The live coordinator terminal of the space a tab is in, found by what the terminal is
+ * (`shprd.role=coordinator`, placed in that space), not by the tab's name or by the chat
+ * pane it was parked behind: a reloaded layout gives the chat a new pane id and a tab
+ * takes its program's name (`Claude Code`), and neither may take the switch away. With no
+ * placement label to match, a lone live coordinator is the one.
+ */
+export function coordinatorTerminal(tabId, spaces = [], terminals = []) {
+  const space = (spaces ?? []).find((entry) => (entry?.tabs ?? []).some((tab) => tab?.id === tabId));
+  const mine = (terminals ?? []).filter(
+    (term) => term?.state === "live" && term?.labels?.[ROLE_LABEL] === "coordinator",
+  );
+  const bare = (value) => String(value ?? "").split("/").pop();
+  const placed = mine.filter((term) => term?.labels?.["herdr.space"] && space);
+  const here = placed.find((term) => bare(term.labels["herdr.space"]) === bare(space.id));
+  if (here) return here.address ?? null;
+  const unplaced = mine.filter((term) => !term?.labels?.["herdr.space"]);
+  return (placed.length === 0 ? unplaced : []).length === 1 ? (unplaced[0].address ?? null) : null;
+}
+
+/**
  * What a pane's header offers: whether it is a chat pane, which agent it shows,
  * which space the conversation is, and whether the switch is drawn.
  *
@@ -929,8 +949,10 @@ export function paneChat({ pane, terminals = [], spaces = [], served = [] } = {}
     const parked = agentOf(pane?.pane, terminals);
     // A task's chat can switch to its agent's terminal even when nothing is parked behind it
     // (the worker has no pane of its own): `taskTab`, and closing it must not end the agent.
-    const agent = parked ?? (tabTask ? taskTerminal(tabTask, terminals) : null);
-    return { chatMode, agent, space, canSwitch: agent !== null, chatOnly: parked === null, taskTab: tabTask !== null };
+    // The coordinator's chat finds its terminal by its role when no park label matches.
+    const coordinator = parked === null && tabTask === null && (space === COORDINATOR || (space === null && own === null)) ? coordinatorTerminal(pane?.tab, spaces, terminals) : null;
+    const agent = parked ?? coordinator ?? (tabTask ? taskTerminal(tabTask, terminals) : null);
+    return { chatMode, agent, space, canSwitch: agent !== null, chatOnly: parked === null && coordinator === null, taskTab: tabTask !== null };
   }
   const agent = pane?.terminal ?? null;
   const reports = pane?.status !== null && pane?.status !== undefined;
