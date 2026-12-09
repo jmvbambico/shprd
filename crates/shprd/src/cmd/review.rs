@@ -705,6 +705,7 @@ pub fn findings_schema() -> Value {
 /// one commit first and the diff is taken up to that commit, so the head a
 /// review request records is exactly what the reviewer was shown, even if the
 /// branch moves while the packet is written.
+#[cfg(test)]
 fn diff_against_merge_base(
     repo: &Path,
     base: &str,
