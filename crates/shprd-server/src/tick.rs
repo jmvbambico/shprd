@@ -3382,10 +3382,23 @@ impl Worker {
         if head == decision.head {
             return Ok(None);
         }
-        // The same base the review packet's delta reads.
-        let base = run.review_base(self.local);
-        let delta =
-            shprd_git::changed::beyond_conflict_resolution(&self.repo, base, &decision.head, &head);
+        // The same base the review packet's delta reads: the branch the task
+        // lands into.
+        let base = if self.local {
+            run.review_base(true).to_string()
+        } else {
+            shprd_git::changed::landing_target(
+                self.forge(),
+                &attempt.branch,
+                run.review_base(false),
+            )
+        };
+        let delta = shprd_git::changed::beyond_conflict_resolution(
+            &self.repo,
+            &base,
+            &decision.head,
+            &head,
+        );
         if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {
             return Ok(None);
         }
