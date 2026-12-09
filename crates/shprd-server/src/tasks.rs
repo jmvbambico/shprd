@@ -181,16 +181,29 @@ pub(crate) fn changes_in(
     // integration branch's name is fixed for the run, so merge-basing against its
     // current tip still gives the commit this attempt branched from, even after
     // other tasks landed ahead of it.
-    let base = run.integration_branch.clone();
-    let branch = attempt.branch.clone();
     let git = Git::new(repo);
-    let merge_base = shprd_git::sync::attempt_base(&git, &base, &branch, false)
-        .map_err(|err| git_failure(task_id, &base, &branch, &err.to_string()))?
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
+    // With a forge a task lands on the run's base branch by pull request, so
+    // that branch is the one its own work is measured from; the review packet
+    // reads the same one (`RunInfo::review_base`).
+    let base = run
+        .review_base(shprd_git::land::lands_locally(&git))
         .to_string();
+    let branch = attempt.branch.clone();
+    // Fetched first, bounded, through the helper the review packet uses: a
+    // stale base would count work that has already landed as the task's own.
+    let merge_base = shprd_git::sync::fetched_attempt_base(
+        &git,
+        &base,
+        &branch,
+        shprd_git::sync::BASE_FETCH_WAIT,
+    )
+    .map(|(mb, _)| mb)
+    .map_err(|err| git_failure(task_id, &base, &branch, &err.to_string()))?
+    .lines()
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_string();
     if merge_base.is_empty() {
         return Err(ApiReject::refused(format!(
             "{task_id}'s branch {branch} and {base} share no commit: there is nothing to compare"

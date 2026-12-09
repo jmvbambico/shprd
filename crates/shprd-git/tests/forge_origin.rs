@@ -102,6 +102,29 @@ fn a_review_diff_is_taken_against_origin_not_a_diverged_local_ref() {
 }
 
 #[test]
+fn a_fetched_base_leaves_work_that_already_landed_out_of_the_task() {
+    let (repo, bare) = forge_repo();
+    let (theirs, _ours) = diverge(&repo, &bare);
+    // The local base is behind origin: it holds only the seed.
+    repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let seed = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["switch", "-q", "-c", "task"]);
+    repo.commit("task.txt", "task\n", "task work");
+    // The task merged the landed work, then the tracking ref went stale.
+    repo.git(&["fetch", "-q", "origin", "main"]);
+    repo.git(&["merge", "-q", "--no-edit", "origin/main"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", &seed]);
+    let git = Git::new(&repo.path);
+    let (base, fetch) =
+        sync::fetched_attempt_base(&git, "main", "task", std::time::Duration::from_secs(20))
+            .unwrap();
+    assert_eq!(fetch, sync::BaseFetch::Fetched);
+    assert_eq!(base, theirs, "the landed commit is the base, not the seed");
+    let diff = repo.git(&["diff", "--name-only", &format!("{base}..task")]);
+    assert_eq!(diff.trim(), "task.txt", "only the task's own file");
+}
+
+#[test]
 fn realigning_keeps_a_local_ref_with_commits_origin_lacks_and_names_them() {
     let (repo, bare) = forge_repo();
     let (_theirs, ours) = diverge(&repo, &bare);
