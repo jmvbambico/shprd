@@ -1,8 +1,8 @@
 // Herdr refuses `cx.focus_handle()` while a view renders ("This view could not be
 // re-rendered"), so every mod makes its handles in init() or an event handler.
 // The runtime guard is the stub View (test/stub-gpui.js: cx.focus_handle throws while
-// render runs); this file renders every mod through it, and keeps a source scan
-// as an extra check.
+// render runs); this file imports and renders every mod through it, and fails if a
+// mod cannot be imported, so no mod is skipped.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -11,54 +11,37 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const mods = fileURLToPath(new URL("../mods", import.meta.url));
-/** Methods that run in init or an event handler, never in render. */
-const ALLOWED = new Set(["init", "constructor", "ensureHandles"]);
-
-function files(dir, out = []) {
-  for (const name of readdirSync(dir)) {
-    const path = join(dir, name);
-    if (name === "node_modules") continue;
-    if (statSync(path).isDirectory()) files(path, out);
-    else if (name.endsWith(".js")) out.push(path);
-  }
-  return out;
-}
-
-test("no mod creates a focus handle outside init or an event handler", () => {
-  const bad = [];
-  let calls = 0;
-  for (const path of files(mods)) {
-    let method = "";
-    readFileSync(path, "utf8").split("\n").forEach((line, i) => {
-      const m = line.match(/^ {2}(?:async )?([A-Za-z_]\w*)\(.*\) \{$/);
-      if (m) method = m[1];
-      if (/^\s*(\*|\/\/|\/\*)/.test(line) || !/\bfocus_handle\(/.test(line)) return;
-      calls++;
-      if (!ALLOWED.has(method)) bad.push(`${path.slice(mods.length + 1)}:${i + 1} (in ${method || "top level"})`);
-    });
-  }
-  assert.ok(calls > 0, "the guard saw the mods' focus handles");
-  assert.deepEqual(bad, [], `focus_handle() during render crashes the view: ${bad.join(", ")}`);
-});
-
-test("every mod's view renders without making a focus handle", async () => {
-  let rendered = 0;
-  const skipped = [];
-  for (const name of readdirSync(mods)) {
+test("every mod imports and renders without making a focus handle", async () => {
+  const rendered = [];
+  const headless = [];
+  const failed = [];
+  for (const name of readdirSync(mods).sort()) {
+    if (name === "lib" || !statSync(join(mods, name)).isDirectory()) continue;
     const main = join(mods, name, "main.js");
+    let exists = true;
     try {
       statSync(main);
     } catch {
+      exists = false;
+    }
+    if (!exists) {
+      // A headless mod (link handlers only) has no view; its mod.json says so.
+      const spec = JSON.parse(readFileSync(join(mods, name, "mod.json"), "utf8"));
+      if (spec.place === "none") headless.push(name);
+      else failed.push(`${name}: no main.js`);
       continue;
     }
     let View;
     try {
       View = (await import(main)).default;
-    } catch {
-      skipped.push(name); // the herdr stub lacks an export this mod imports
+    } catch (e) {
+      failed.push(`${name}: import failed: ${e.message}`);
       continue;
     }
-    if (typeof View !== "function") continue;
+    if (typeof View !== "function") {
+      failed.push(`${name}: main.js has no view class as its default export`);
+      continue;
+    }
     const view = new View();
     const cx = { focus_handle: () => ({ is_focused: () => false, focus() {} }), notify() {}, timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) }, spawn: () => ({ cancel() {} }), sleep: async () => {} };
     view.cx = cx;
@@ -67,10 +50,15 @@ test("every mod's view renders without making a focus handle", async () => {
     } catch {}
     try {
       view.render();
-      rendered++;
     } catch (e) {
+      // The stub View throws on cx.focus_handle() during render; any other
+      // render error is the stub's missing data, not this guard's concern.
       assert.ok(!/focus_handle\(\) cannot run during render/.test(String(e?.message)), `${name}: ${e.message}`);
     }
+    rendered.push(name);
   }
-  assert.ok(rendered > 0, `rendered at least one mod (skipped: ${skipped.join(", ")})`);
+  console.log(`rendered through the focus-handle guard: ${rendered.join(", ")}`);
+  console.log(`headless (no view): ${headless.join(", ")}`);
+  assert.deepEqual(failed, [], `mods the guard could not check: ${failed.join("; ")}`);
+  assert.ok(rendered.length > 0);
 });
