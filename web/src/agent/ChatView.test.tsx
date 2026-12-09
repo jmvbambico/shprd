@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { json, refusal, scripted, type Answer } from "../settings/testkit";
 import { ANSWER_GRACE_MS, ChatView } from "./ChatView";
+import { splitQuote, withQuote } from "./chatModel";
 
 afterEach(cleanup);
 
@@ -362,6 +363,82 @@ describe("ChatView", () => {
     // The new space's first read asks from the start, not from the old cursor.
     const asked = calls.filter((call) => call.url.includes("T2"));
     expect(asked[0]?.url).not.toContain("since=");
+  });
+});
+
+describe("ChatView: reply to a message (SHP-7)", () => {
+  const page = chatPage({
+    messages: [
+      { role: "assistant", text: "The build is\nfinished and green.", tools: [], at_ms: null },
+      { role: "user", text: "> Coordinator: older note\n\nthanks, ship it", tools: [], at_ms: null, attachments: ["/r/.shprd/attachments/1/1-a.png"] },
+    ],
+  });
+
+  it("gives every bubble a Reply button with an accessible label", async () => {
+    const { api } = scripted({ "GET /api/chat": firstRead(page), "GET /api/changes": QUIET });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("Start of conversation");
+    expect(screen.getAllByRole("button", { name: "Reply" })).toHaveLength(2);
+  });
+
+  it("puts a quote strip above the composer, clicking scrolls to the original, × and Esc cancel it", async () => {
+    const { api } = scripted({ "GET /api/chat": firstRead(page), "GET /api/changes": QUIET });
+    const { container } = render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("Start of conversation");
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+    const strip = screen.getByTestId("chat-quote");
+    expect(strip.textContent).toContain("the coordinator");
+    expect(strip.textContent).toContain("The build is finished and green.");
+    fireEvent.click(screen.getByRole("button", { name: /show the message/ }));
+    expect(scroll).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel reply" }));
+    expect(screen.queryByTestId("chat-quote")).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+    fireEvent.keyDown(screen.getByPlaceholderText("Message the coordinator"), { key: "Escape" });
+    expect(container.querySelector(".chat-quote")).toBeNull();
+  });
+
+  it("sends the quote as a '> ' block before the words, and clears the strip", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": firstRead(page),
+      "POST /api/chat": json(200, { space: "coordinator", sent: true }),
+      "GET /api/changes": QUIET,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("Start of conversation");
+    fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+    const box = screen.getByPlaceholderText("Message the coordinator") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "great" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(box.value).toBe(""));
+    expect(calls.find((call) => call.method === "POST")?.body).toEqual({
+      space: "coordinator",
+      text: "> the coordinator: The build is finished and green.\n\ngreat",
+    });
+    expect(screen.queryByTestId("chat-quote")).toBeNull();
+  });
+
+  it("draws a sent quote compactly above the words, once, next to the files", async () => {
+    const { api } = scripted({ "GET /api/chat": firstRead(page), "GET /api/changes": QUIET });
+    const { container } = render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("Start of conversation");
+    const mineBubble = container.querySelectorAll(".chat-bubble")[1]!;
+    expect(mineBubble.querySelectorAll("[data-testid='chat-quoted']")).toHaveLength(1);
+    expect(mineBubble.textContent).toContain("older note");
+    expect(mineBubble.querySelector(".md")?.textContent?.trim()).toBe("thanks, ship it");
+    expect(mineBubble.querySelectorAll(".chat-file")).toHaveLength(1);
+  });
+});
+
+describe("splitQuote and withQuote", () => {
+  it("round-trips and leaves ordinary messages alone", () => {
+    const text = withQuote({ author: "You", excerpt: "hi there", key: "k" }, "yes");
+    expect(text).toBe("> You: hi there\n\nyes");
+    expect(splitQuote(text)).toEqual({ quote: { author: "You", excerpt: "hi there" }, body: "yes" });
+    expect(splitQuote("plain words")).toEqual({ quote: null, body: "plain words" });
+    expect(splitQuote("> not closed\nby a blank line")).toEqual({ quote: null, body: "> not closed\nby a blank line" });
   });
 });
 
