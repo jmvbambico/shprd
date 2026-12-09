@@ -1985,6 +1985,92 @@ fn a_landing_closes_the_landed_tasks_worker_tab_and_no_others() {
 }
 
 #[test]
+fn a_pull_request_merged_outside_shprd_runs_after_land_with_the_base_tip_not_the_task_head() {
+    // SHP-9's pull request was merged on the forge into a base the task's head
+    // was stale against; after_land got the task's own head, and a self-update
+    // installed a build without everything the merge brought in. The hook now
+    // gets the commit the base branch is at on the forge, and that branch.
+    shprd_server::after_land::set_debounce_for_test(Duration::from_millis(0));
+    let mut log = vec![started()];
+    log.extend(ready(2, "abc123"));
+    let fixture = Fixture::new(log);
+    let out = fixture.repo.parent().expect("parent").join("hook.out");
+    let repo = fixture.repo.as_path();
+    git_in(repo, &["init", "-b", "main"]);
+    git_in(repo, &["commit", "--allow-empty", "-m", "base"]);
+    let origin = fixture.repo.parent().expect("parent").join("origin.git");
+    git_in(
+        repo,
+        &[
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            &origin.display().to_string(),
+        ],
+    );
+    git_in(
+        repo,
+        &["remote", "add", "origin", &origin.display().to_string()],
+    );
+    git_in(repo, &["push", "-q", "origin", "main"]);
+    let stale = git_in(repo, &["rev-parse", "HEAD"]).trim().to_string();
+    // The forge merges the pull request: origin's main moves, this clone's does not.
+    let other = fixture.repo.parent().expect("parent").join("other");
+    git_in(
+        repo,
+        &[
+            "clone",
+            "-q",
+            &origin.display().to_string(),
+            &other.display().to_string(),
+        ],
+    );
+    git_in(
+        &other,
+        &["commit", "--allow-empty", "-m", "merge of the pull request"],
+    );
+    git_in(&other, &["push", "-q", "origin", "main"]);
+    let merged = git_in(&other, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(stale, merged);
+    std::fs::write(
+        repo.join(".shprd").join("config.toml"),
+        format!(
+            "[hooks]\nafter_land = \"printf '%s %s %s' \\\"$SHPRD_LANDED_TASK\\\" \\\"$SHPRD_LANDED_COMMIT\\\" \\\"$SHPRD_INTEGRATION_BRANCH\\\" > {}\"\n",
+            out.display()
+        ),
+    )
+    .expect("write the hook");
+    let mut facts = Scripted::default();
+    facts.prs.insert(
+        String::from("A"),
+        PrFacts {
+            open: false,
+            merged: true,
+            checks: Some(true),
+            head: Some(String::from("abc123")),
+            number: Some(1),
+            ..Default::default()
+        },
+    );
+    let worker = fixture.worker(
+        Arc::new(facts),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+
+    worker.tick().expect("the pass ran");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !out.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let seen = std::fs::read_to_string(&out).expect("the hook ran");
+    assert_eq!(seen, format!("A {merged} main"), "never the head abc123");
+}
+
+#[test]
 fn a_failing_step_does_not_stop_the_loop() {
     // The loop's own property: a step that fails is logged and the next pass
     // runs anyway. Every start here fails, so the only thing that can make the

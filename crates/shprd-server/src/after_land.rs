@@ -119,8 +119,24 @@ pub fn install(log_file: PathBuf) {
 /// `repo`. Does nothing, and costs one small file read, where the repository
 /// commits no hook.
 pub fn landed(repo: &Path, landing: Landing) {
-    schedule(repo, landing, DEBOUNCE, Arc::new(spawn_hook));
+    let window = match DEBOUNCE_OVERRIDE_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => DEBOUNCE,
+        ms => Duration::from_millis(ms),
+    };
+    schedule(repo, landing, window, Arc::new(spawn_hook));
 }
+
+/// Replaces the debounce window of [`landed`] for this process, so a test that
+/// drives a whole pass sees the hook run without waiting out the real window.
+#[doc(hidden)]
+pub fn set_debounce_for_test(window: Duration) {
+    let ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX - 1);
+    DEBOUNCE_OVERRIDE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The window [`set_debounce_for_test`] set; `u64::MAX` means the real one.
+static DEBOUNCE_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Like [`landed`], but runs the hook at once instead of after the debounce.
 ///
