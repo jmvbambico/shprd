@@ -688,6 +688,43 @@ async fn changes_after_another_task_landed_list_only_this_tasks_files() {
     );
 }
 
+/// A task that merged the integration branch after another task landed on it
+/// is measured from that merge, so the card shows only its own files.
+#[tokio::test]
+async fn changes_of_a_task_that_merged_the_moved_base_list_only_its_own_files() {
+    let fixture = with_a_task_branch();
+    let root = fixture.repo.path().to_path_buf();
+    git(&root, &["checkout", "-q", "shprd/r1/T1"]);
+    git(
+        &root,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge base",
+            "integration/m10",
+        ],
+    );
+    git(&root, &["checkout", "-q", "integration/m10"]);
+    fs::write(root.join("later.txt"), "later\n").expect("a later file");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "landed after the merge"]);
+
+    let reply = fixture
+        .send(Method::GET, "/api/tasks/T1/changes", None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let body = reply.json();
+    let paths: Vec<&str> = body["files"]
+        .as_array()
+        .expect("the files")
+        .iter()
+        .map(|file| file["path"].as_str().expect("a path"))
+        .collect();
+    assert_eq!(paths, vec!["kept.txt", "new.txt"], "{body}");
+}
+
 #[tokio::test]
 async fn a_task_with_no_attempt_has_nothing_to_compare() {
     let fixture = Fixture::new();
