@@ -31,6 +31,8 @@
     "ctrl-shift-b": "layout.toggle:panel",
     "ctrl-shift-a": "shprd-tabs.show-tasks",
     "ctrl-shift-w": "tab.close",
-    "ctrl-shift-n": "shprd-tabs.new-task"
+    "ctrl-shift-n": "shprd-tabs.new-task",
+    "ctrl-shift-o": "shprd-tabs.open-coordinator",
+    "ctrl-shift-e": "shprd-tabs.new-space"
   }
 }

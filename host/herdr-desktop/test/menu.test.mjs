@@ -67,6 +67,7 @@ test("the + menu offers Terminal, New space, New task, then the roster", () => {
     NEW_WORDS.terminal,
     NEW_WORDS.newSpace,
     NEW_WORDS.newTask,
+    NEW_WORDS.openCoordinator,
     `# ${NEW_WORDS.agents}`,
     "Claude Code",
     "Codex",
@@ -83,6 +84,8 @@ test("the + menu offers Terminal, New space, New task, then the roster", () => {
   assert.deepEqual(rows[0].command, { name: "tab.new", args: {} });
   assert.equal(rows[1].id, "new-space");
   assert.equal(rows[2].id, "new-task");
+  assert.equal(rows[3].id, "open-coordinator", "the way back to a coordinator whose tab was closed");
+  assert.equal(rows[3].label, "Open coordinator chat");
   assert.equal(rows[1].command, undefined, "New space… is this window's dialog, not a command");
   assert.equal(rows[2].command, undefined, "New task… is this window's, not a command");
 });
@@ -192,8 +195,8 @@ test("a menu's height is its rows' own, so a popup is never taller than its cont
   const plus = newMenu({ roster: ROSTER });
   assert.equal(
     menuHeight(plus),
-    MENU.pad * 2 + MENU.row * 8 + MENU.heading + 1,
-    "three fixed rows, a heading and five programs",
+    MENU.pad * 2 + MENU.row * 9 + MENU.heading + 1,
+    "four fixed rows, a heading and five programs",
   );
   assert.equal(menuHeight([]), MENU.pad * 2 + 1);
 });
@@ -202,10 +205,10 @@ test("↑ and ↓ step over headings, notes, separators and dimmed rows, and wra
   const rows = newMenu({ roster: rosterWithout("opencode", "kilo", "pi") });
   const picks = rows.map((row, i) => (pickable(row) ? i : null)).filter((i) => i !== null);
   assert.ok(picks.every((i) => !rows[i].heading && !rows[i].note && !rows[i].disabled));
-  // Terminal, New space, New task: the heading after them is skipped.
+  // Terminal, New space, New task, Open coordinator chat: the heading after them is skipped.
   assert.equal(firstPickable(rows), 0);
-  assert.equal(stepPick(rows, 2, 1), 4, "down from New task lands past the heading");
-  assert.equal(stepPick(rows, 4, -1), 2, "up from the first program lands past the heading");
+  assert.equal(stepPick(rows, 3, 1), 5, "down from the last fixed row lands past the heading");
+  assert.equal(stepPick(rows, 5, -1), 3, "up from the first program lands past the heading");
   // At the last pickable row down wraps to the first; at the first up wraps to the last.
   assert.equal(stepPick(rows, picks.at(-1), 1), picks[0]);
   assert.equal(stepPick(rows, picks[0], -1), picks.at(-1));

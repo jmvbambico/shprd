@@ -167,6 +167,34 @@ export function runWideItems(state) {
   return out;
 }
 
+/**
+ * The coordinator's waiting question as a row of "For you", from `GET /api/chat`'s
+ * `question` (null when none waits). It is no task (`synthetic`): its pills answer
+ * the question through `POST /api/chat/answer`, which reaches the coordinator
+ * whether or not its tab is open; a dialog the chat cannot answer (several
+ * questions) opens the coordinator's chat instead.
+ */
+export function coordinatorQuestionRow(question) {
+  if (!question || typeof question !== "object" || !question.id) return null;
+  const text = String(question.question ?? "").split("\n")[0];
+  return {
+    id: `QUESTION:${question.id}`,
+    title: text === "" ? "The coordinator asks a question" : text,
+    status: "run_wide",
+    synthetic: "coordinator_question",
+    question: {
+      id: String(question.id),
+      answerable: question.answerable === true,
+      options: (question.options ?? []).map((option, at) => ({
+        label: String(option?.label ?? "").trim() || `Option ${at + 1}`,
+        answer: at + 1,
+      })),
+    },
+    derived: { status: "needs_you", need: "attention", reason: text, for_you: true },
+    added_at_ms: Number.MAX_SAFE_INTEGER - 2,
+  };
+}
+
 /** How many run-wide needs the person has: what the list below draws a row for. */
 export function runWideNeeds(state) {
   return runWideItems(state).length;
@@ -410,6 +438,7 @@ export function listView(
     spaces = [],
     now = Date.now(),
     olderOpen = false,
+    coordinatorQuestion = null,
   } = {},
 ) {
   const searching = String(query ?? "").trim() !== "";
@@ -490,7 +519,8 @@ export function listView(
     ]);
     const pr = searching ? null : integrationRow(state);
     const wide = searching ? [] : runWideRows(state);
-    const you = [...(pr ? [pr] : []), ...wide, ...mine];
+    const asked = searching ? null : coordinatorQuestionRow(coordinatorQuestion);
+    const you = [...(pr ? [pr] : []), ...(asked ? [asked] : []), ...wide, ...mine];
     if (you.length > 0) groups.push(make("you", "For you", you));
     // What the coordinator settles itself stays visible, under its own heading.
     const theirs = byRank(rest.filter((t) => word(t) === "needs_you" && !forYou(t)));

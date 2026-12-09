@@ -117,6 +117,17 @@ export default class NewMenu extends View {
       openAddTask();
       return;
     }
+    if (row.id === "open-coordinator") {
+      this.cx.spawn(async () => {
+        try {
+          const next = await attach(this.client, { wait: (ms) => this.cx.sleep(ms) });
+          await next.client?.openCoordinator();
+        } catch {
+          // The service says nothing here: the empty screen and the chat offer it again.
+        }
+      });
+      return;
+    }
     if (row.action === "agent" && row.program) this.start(row.program);
   }
 

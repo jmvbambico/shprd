@@ -64,6 +64,7 @@ import {
   tabMenu,
 } from "./lib/menu.js";
 import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpace, paletteCommand, sweepTaskTabs } from "./lib/panel.js";
+import { WELCOME_KEY, welcomeWanted } from "./lib/welcome.js";
 import { panelButtons, pillRelease, rememberPanel, seenWith, shownPanel, strayTab, tabRows, coordinatorProgram } from "./lib/tabstrip.js";
 import { RADIUS, TEXT, surfaceInk, tone } from "./lib/tokens.js";
 
@@ -169,6 +170,7 @@ export default class Tabs extends View {
         const command = await nextCommand();
         if (command === "new-task") openAddTask();
         if (command === "new-space") openNewSpace();
+        if (command === "open-coordinator") this.openCoordinator();
         // The command palette's shprd entries (`PALETTE` in `lib/jump.js`, `mod.json`).
         if (paletteCommand(command)) continue;
         // Ctrl+Shift+A: the Tasks panel, shown (never toggled away).
@@ -344,15 +346,33 @@ export default class Tabs extends View {
    */
   keepCoordinator(space) {
     try {
-      const stray = strayTab(space, panes());
+      const servedRows = this.state?.spaces ?? [];
+      const served = servedRows.some((row) =>
+        row?.herdr_id ? row.herdr_id === space?.id : Boolean(space?.folder) && row?.folder === space?.folder,
+      );
+      const stray = strayTab(space, panes(), { served });
       if (stray && Date.now() - (this.strayAt ?? 0) > 1000) {
         this.strayAt = Date.now();
         run("tab.select", { id: stray });
       }
-      const seen = seenWith(shared("coordinator.seen"), spaces());
+      const seen = seenWith(shared("coordinator.seen"), spaces(), servedRows);
       if (seen) setShared("coordinator.seen", seen);
+      // The centre's empty screen: published only when the verdict changes.
+      const want = welcomeWanted(space, panes(), servedRows);
+      const now = shared(WELCOME_KEY)?.space ?? null;
+      if (want !== now) setShared(WELCOME_KEY, want ? { space: want } : null);
     } catch {
       // A window that cannot answer now is asked again on the next draw.
+    }
+  }
+
+  /** Opens the coordinator's chat: its closed tab comes back, or one starts (the service's). */
+  async openCoordinator() {
+    try {
+      const next = await attach(this.client, { wait: (ms) => this.cx.sleep(ms) });
+      await next.client?.openCoordinator();
+    } catch {
+      // The empty screen and the chat say it when the service cannot.
     }
   }
 

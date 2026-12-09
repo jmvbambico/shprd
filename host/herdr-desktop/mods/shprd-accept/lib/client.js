@@ -1322,6 +1322,25 @@ export class Client {
     return this.call("POST", "/api/coordinator/restart", { body: {} });
   }
 
+  /**
+   * The question the coordinator's terminal waits on (`GET /api/chat`'s `question`), or
+   * null: the Tasks pane shows it as a card whether or not the coordinator's tab is open.
+   */
+  async coordinatorQuestion() {
+    const page = await this.call("GET", "/api/chat?space=coordinator");
+    return page?.question ?? null;
+  }
+
+  /**
+   * `POST /api/coordinator/open`: open the coordinator's chat. A running coordinator
+   * whose tab was closed gets its tab back (the same tab, the same conversation),
+   * one is started when none runs, and its tab is shown. It is the empty screen's
+   * "Open coordinator chat" and the "+" menu's row of the same name.
+   */
+  openCoordinator() {
+    return this.call("POST", "/api/coordinator/open", { body: {} });
+  }
+
   /** `GET /api/prompts`: every template this machine has, without its words. */
   prompts() {
     return this.call("GET", "/api/prompts");

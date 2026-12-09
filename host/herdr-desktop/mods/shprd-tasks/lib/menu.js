@@ -72,6 +72,7 @@ export const NEW_WORDS = {
   terminal: "Terminal",
   newSpace: "New space…",
   newTask: "New task…",
+  openCoordinator: "Open coordinator chat",
   agents: "Start an agent",
   notInstalled: "Not installed",
   loading: "Checking installed agents…",
@@ -194,6 +195,8 @@ export function newMenu({ roster = null, loading = false, failure = null } = {})
     },
     { id: "new-space", label: NEW_WORDS.newSpace, icon: "plus" },
     { id: "new-task", label: NEW_WORDS.newTask, icon: "plus" },
+    // The way back to the coordinator after its tab was closed: no command to type.
+    { id: "open-coordinator", label: NEW_WORDS.openCoordinator, icon: "plus" },
     { heading: NEW_WORDS.agents },
   ];
   if (failure) return [...rows, { note: failure }];

@@ -24,16 +24,16 @@ check=0
 mods_for() {
   case "$1" in
     panehead.js) echo "shprd-pane" ;;
-    tokens.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view shprd-link" ;;
-    status-table.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view shprd-link" ;;
-    panel.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-task-view shprd-link" ;;
-    board.js) echo "shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-chat shprd-tabs shprd-pane shprd-spaces shprd-toasts shprd-jump shprd-agents shprd-task-view shprd-menu shprd-new-menu shprd-prompt shprd-link" ;;
-    client.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link" ;;
-    visible.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link" ;;
-    userkey.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link" ;;
-    optimistic.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link" ;;
+    tokens.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view shprd-link shprd-welcome" ;;
+    status-table.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-newspace shprd-task-view shprd-link shprd-welcome" ;;
+    panel.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-prompt shprd-jump shprd-keybinds shprd-agents shprd-task-view shprd-link shprd-welcome" ;;
+    board.js) echo "shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-chat shprd-tabs shprd-pane shprd-spaces shprd-toasts shprd-jump shprd-agents shprd-task-view shprd-menu shprd-new-menu shprd-prompt shprd-link shprd-welcome" ;;
+    client.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link shprd-welcome" ;;
+    visible.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link shprd-welcome" ;;
+    userkey.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link shprd-welcome" ;;
+    optimistic.js) echo "shprd-models shprd-status shprd-tasks shprd-accept shprd-task-pr shprd-settings shprd-chat shprd-tabs shprd-pane shprd-chrome shprd-toasts shprd-spaces shprd-menu shprd-new-menu shprd-jump shprd-agents shprd-task-view shprd-newspace shprd-link shprd-welcome" ;;
     agentwatch.js) echo "shprd-agents shprd-tabs" ;;
-    watch.js) echo "shprd-tasks shprd-chat shprd-status shprd-spaces shprd-toasts shprd-accept shprd-task-pr shprd-agents shprd-task-view shprd-chrome shprd-tabs" ;;
+    watch.js) echo "shprd-tasks shprd-chat shprd-status shprd-spaces shprd-toasts shprd-accept shprd-task-pr shprd-agents shprd-task-view shprd-chrome shprd-tabs shprd-welcome" ;;
     picks.js) echo "shprd-tasks shprd-spaces shprd-agents" ;;
     feed.js) echo "shprd-chrome shprd-tasks shprd-chat shprd-status shprd-spaces shprd-toasts shprd-accept shprd-task-pr shprd-agents shprd-task-view shprd-tabs" ;;
     spaces.js) echo "shprd-status shprd-spaces shprd-toasts shprd-jump shprd-tasks shprd-accept shprd-chat shprd-pane" ;;
@@ -42,14 +42,15 @@ mods_for() {
     accept.js) echo "shprd-accept shprd-toasts shprd-task-view" ;;
     taskpr.js) echo "shprd-task-pr" ;;
     taskview.js) echo "shprd-task-view" ;;
-    tabstrip.js) echo "shprd-tabs shprd-prompt shprd-menu shprd-new-menu shprd-pane shprd-tasks" ;;
+    tabstrip.js) echo "shprd-tabs shprd-prompt shprd-menu shprd-new-menu shprd-pane shprd-tasks shprd-welcome" ;;
+    welcome.js) echo "shprd-tabs shprd-welcome" ;;
     toasts.js) echo "shprd-toasts" ;;
     sounds.js) echo "shprd-toasts" ;;
     settings.js) echo "shprd-settings shprd-models shprd-chat shprd-menu" ;;
     menu.js) echo "shprd-menu shprd-prompt shprd-new-menu shprd-pane shprd-tabs shprd-tasks" ;;
     link.js) echo "shprd-link" ;;
     jump.js) echo "shprd-jump" ;;
-    keybinds.js) echo "shprd-keybinds" ;;
+    keybinds.js) echo "shprd-keybinds shprd-welcome shprd-tabs" ;;
     focuspool.js) echo "shprd-chat" ;;
     asks.js) echo "shprd-chat shprd-status" ;;
     chat.js) echo "shprd-chat shprd-pane" ;;
