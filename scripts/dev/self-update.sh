@@ -7,6 +7,8 @@
 # engine runs it, detached, in the repository root after a task lands, with
 #
 #   SHPRD_LANDED_COMMIT       the integration branch's head after the landing
+#                             (refused unless it is the fetched tip of
+#                             SHPRD_INTEGRATION_BRANCH or an ancestor of it)
 #   SHPRD_INTEGRATION_BRANCH  the branch it landed on
 #   SHPRD_REPO                the repository root
 #
@@ -81,6 +83,22 @@ if ! git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null; then
   git -C "$repo" fetch --quiet origin ${branch:+"$branch"} || true
 fi
 git -C "$repo" cat-file -e "$commit^{commit}"
+
+# Never install a build that would replace a newer one: the commit must be the
+# fetched tip of the integration branch or one of its ancestors. A task merged
+# outside shprd once handed this script its own, stale head, and the installed
+# shprd lost every task landed before it.
+if [ -n "$branch" ]; then
+  git -C "$repo" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || true
+  if ! tip="$(git -C "$repo" rev-parse --verify --quiet "refs/remotes/origin/$branch^{commit}")"; then
+    say "refusing to install $commit: the tip of $branch could not be read, so it cannot be told whether $commit is behind it"
+    exit 1
+  fi
+  if ! git -C "$repo" merge-base --is-ancestor "$commit" "$tip"; then
+    say "refusing to install $commit: it is not the tip of $branch ($tip) or an ancestor of it, so installing it could replace a newer build"
+    exit 1
+  fi
+fi
 
 if [ -f "$bin.commit" ] && [ "$(cat "$bin.commit")" = "$commit" ]; then
   say "already built from $commit; nothing to do"
