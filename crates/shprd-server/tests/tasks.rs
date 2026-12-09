@@ -1425,7 +1425,7 @@ async fn accepting_a_task_with_no_attempt_is_refused() {
 
 #[tokio::test]
 async fn accepting_is_refused_where_nothing_waits_for_an_acceptance() {
-    let fixture = with_a_task_branch().settings("[tasks]\nmerge = \"auto\"\n");
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"auto\"\n");
     let reply = fixture
         .act(json!({"kind": "task.accept", "task": "T1"}))
         .await;
@@ -1596,6 +1596,43 @@ async fn a_ready_task_waits_for_the_person_where_the_policy_asks() {
 #[tokio::test]
 async fn accepting_is_allowed_where_the_policy_asks() {
     let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+#[tokio::test]
+async fn accepting_is_refused_where_the_task_lands_by_itself() {
+    for policy in ["checks", "auto"] {
+        let fixture =
+            passed(with_a_task_branch()).settings(&format!("[tasks]\nmerge = \"{policy}\"\n"));
+        let reply = fixture
+            .act(json!({"kind": "task.accept", "task": "T1"}))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::CONFLICT,
+            "{policy}: {:?}",
+            reply.body
+        );
+    }
+}
+
+/// A protected branch asks whatever `tasks.merge` says: the board offers the
+/// Accept and the Accept is taken, so the two agree.
+#[tokio::test]
+async fn accept_is_taken_where_a_protected_branch_asks_under_checks() {
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"checks\"\n");
+    std::fs::create_dir_all(fixture.repo.path().join(".shprd")).expect("dir");
+    std::fs::write(
+        fixture.repo.path().join(".shprd").join("config.toml"),
+        "[land]\nprotected = [\"integration/m10\"]\n",
+    )
+    .expect("config");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
     let reply = fixture
         .act(json!({"kind": "task.accept", "task": "T1"}))
         .await;

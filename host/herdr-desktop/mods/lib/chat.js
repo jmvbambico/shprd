@@ -361,19 +361,54 @@ export function status(chat) {
   return chat?.note || "Nothing yet.";
 }
 
+/** How many characters of a quoted message the quote keeps. */
+export const QUOTE_MAX = 200;
+
+/** The short one-line excerpt a quote carries: whitespace collapsed, cut at [`QUOTE_MAX`]. */
+export function excerptOf(text) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > QUOTE_MAX ? `${flat.slice(0, QUOTE_MAX - 1).trimEnd()}…` : flat;
+}
+
+/**
+ * The text a reply is sent as: the quoted message as a `> Author: excerpt`
+ * block, a blank line, then the person's words. The agent reads the block as the
+ * message being answered; the sent bubble takes it back out ([`splitQuote`]).
+ * `quote` is `{ author, excerpt }` or null.
+ */
+export function withQuote(quote, words) {
+  const line = quote ? `> ${quote.author}: ${quote.excerpt}` : "";
+  return quote ? `${line}\n\n${words}`.trimEnd() : words;
+}
+
+/** A sent message taken apart: `{ quote: { author, excerpt } | null, body }`. */
+export function splitQuote(text) {
+  const whole = String(text ?? "");
+  const lines = whole.split("\n");
+  let n = 0;
+  while (n < lines.length && (lines[n] ?? "").startsWith(">")) n += 1;
+  // A quote block is closed by a blank line (or is the whole message).
+  if (n === 0 || (n < lines.length && (lines[n] ?? "").trim() !== "")) return { quote: null, body: whole };
+  const quoted = lines.slice(0, n).map((line) => line.replace(/^>\s?/, "")).join(" ").trim();
+  const body = lines.slice(n).join("\n").trim();
+  const found = /^([^:\n]{1,40}): ([\s\S]*)$/.exec(quoted);
+  return { quote: found ? { author: found[1], excerpt: found[2] } : { author: "", excerpt: quoted }, body };
+}
+
 /**
  * The body `POST /api/chat` takes, or `null` when the person has typed nothing
  * worth sending.
  *
  * The words are trimmed and never sent empty: an empty turn is a submit of a
- * key that was pressed twice, not a message.
+ * key that was pressed twice, not a message. A `quote` (the message being
+ * replied to) goes before the words as a `> ` block; it is never a message alone.
  */
-export function outgoing(space, text, files = []) {
+export function outgoing(space, text, files = [], quote = null) {
   const words = String(text ?? "").trim();
   const attached = (files ?? []).filter((file) => (typeof file?.path === "string" && file.path !== "") || (typeof file?.upload === "string" && file.upload !== ""));
   // Files alone are a message: the service names them to the agent.
   if (words === "" && attached.length === 0) return null;
-  const body = { space: space || COORDINATOR, text: words };
+  const body = { space: space || COORDINATOR, text: withQuote(quote, words) };
   if (attached.length > 0) body.attachments = attached.map((file) => (file.upload ? { upload: file.upload, name: file.name } : { path: file.path, name: file.name }));
   return body;
 }
@@ -393,6 +428,11 @@ export function echoOf(body, now = Date.now()) {
   return { text, files, chips, shown: text, at_ms: now, sent: false };
 }
 
+/** Words with every run of whitespace one space: the transcript may fold a blank line the composer sent. */
+function squash(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
 /** How far before the send a transcript line may be stamped and still be its turn (clock slack). */
 const ECHO_SKEW_MS = 5000;
 
@@ -407,31 +447,33 @@ const ECHO_SKEW_MS = 5000;
 export function confirms(echo, message) {
   if (message?.role !== "user") return false;
   if (typeof message.at_ms === "number" && message.at_ms < echo.at_ms - ECHO_SKEW_MS) return false;
-  if (String(message?.text ?? "").trim() !== echo.text.trim()) return false;
+  if (squash(message?.text) !== squash(echo.text)) return false;
   const held = message.attachments ?? [];
   // A line with no files yet is a Claude line whose `[Image: source]` line has not been read: still this turn.
   if (echo.files.length === 0) return held.length === 0;
   if (held.length === 0) return true;
   if (held.length !== echo.files.length) return false;
-  // The service copies a file into the message's folder as `N-name` (and may tidy the name), so the files are
-  // matched by their tidied names, each used once, never by the full path.
-  const left = (echo.chips ?? []).map((chip) => tidyName(chip.name !== "" ? chip.name : chip.path));
-  if (left.length !== echo.files.length) return true;
-  for (const chip of attachmentsOf(held)) {
-    const at = left.indexOf(tidyName(chip.name));
-    if (at === -1) return false;
-    left.splice(at, 1);
-  }
+  // The stored copy's name is not the name the person saw (the service tidies it, a pasted screenshot is
+  // stored under its own capture time), so the files are matched by how many there are, never by name.
   return true;
 }
 
 /**
- * A file name as two copies of one file agree on it (the service's `safe_name`: other characters one `_`, no
- * leading `.` or `_`, at most 80 characters): compared in lower case, so either spelling meets the other.
+ * The transcript's messages with the files of each sent turn named as the person saw them: a message that
+ * an echo stands for (one echo per message) keeps the echo's file names, never the stored copy's (the service
+ * tidies a name, a pasted screenshot is stored under its capture time). Paths stay the stored ones.
  */
-function tidyName(name) {
-  const tidy = String(name).replace(/^\d+-/, "").toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/^[._]+/, "").replace(/_+$/, "");
-  return tidy.slice(0, 80);
+export function nameSent(echoes, messages) {
+  const left = (echoes ?? []).slice();
+  return (messages ?? []).map((message) => {
+    const at = left.findIndex((echo) => confirms(echo, message));
+    if (at === -1) return message;
+    const [echo] = left.splice(at, 1);
+    const held = message.attachments ?? [];
+    const sent = echo.chips ?? [];
+    if (held.length === 0 || held.length !== sent.length) return message;
+    return { ...message, attachments: held.map((chip, i) => ({ ...chip, name: sent[i].name !== "" ? sent[i].name : chip.name })) };
+  });
 }
 
 /** How long an echo waits for its own line before another line of the same turn replaces it. */
