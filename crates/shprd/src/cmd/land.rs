@@ -1035,7 +1035,7 @@ pub(crate) fn gh_user(home: &Path, repo: &Path) -> String {
 
 /// The forge to drive: `gh` here, or, in a debug build, the script
 /// `SHPRD_FAKE_FORGE` names.
-fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
+pub(crate) fn forge(dir: &Path, gh_user: &str) -> Result<Box<dyn Forge>, CliError> {
     #[cfg(debug_assertions)]
     {
         let env_value =

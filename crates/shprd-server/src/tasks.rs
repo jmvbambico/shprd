@@ -22,6 +22,7 @@ use axum::body::Bytes;
 use shprd_core::event::EventKind;
 use shprd_core::state::RunState;
 use shprd_git::changed;
+use shprd_git::forge::Forge;
 use shprd_git::git::Git;
 
 use crate::api::AppState;
@@ -154,7 +155,38 @@ pub(crate) fn add(
 pub(crate) fn changes(state: &AppState, task_id: &str) -> Result<TaskChangesDto, ApiReject> {
     let (folded, _) = ledger::load(&state.repo)
         .map_err(|err| ApiReject::internal(format!("could not read the run log: {err}")))?;
-    changes_in(&state.repo, state.home.as_deref(), &folded, task_id)
+    // The branch the task lands into is its open pull request's base, which
+    // only the forge knows. A repository that lands locally has none to ask.
+    let git = Git::new(&state.repo);
+    let local = shprd_git::land::lands_locally(&git);
+    let pr_base = match folded
+        .tasks
+        .get(task_id)
+        .and_then(|task| task.latest_attempt())
+    {
+        Some(attempt) if !local => {
+            let gh_user = state
+                .home
+                .as_deref()
+                .and_then(|home| shprd_core::settings::Loaded::read(home, Some(&state.repo)).ok())
+                .map(|loaded| loaded.resolve(None).tasks().gh_user)
+                .unwrap_or_default();
+            shprd_git::forge::GhForge::new(&state.repo)
+                .with_user(&gh_user)
+                .open_base(&attempt.branch)
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    changes_in(
+        &state.repo,
+        state.home.as_deref(),
+        &folded,
+        task_id,
+        local,
+        pr_base.as_deref(),
+    )
 }
 
 /// [`changes`] against an already-folded run, so a test drives it without a log.
@@ -163,6 +195,8 @@ pub(crate) fn changes_in(
     home: Option<&Path>,
     folded: &RunState,
     task_id: &str,
+    local: bool,
+    pr_base: Option<&str>,
 ) -> Result<TaskChangesDto, ApiReject> {
     let task = folded
         .tasks
@@ -176,34 +210,25 @@ pub(crate) fn changes_in(
             "{task_id} has no attempt yet: nothing has been written on its branch"
         ))
     })?;
-    // The attempt was cut from the run's integration branch (`SpawnEnv::base_branch`
-    // in `spawn.rs`), and that is also where a landing puts its commits. The
-    // integration branch's name is fixed for the run, so merge-basing against its
-    // current tip still gives the commit this attempt branched from, even after
-    // other tasks landed ahead of it.
-    let git = Git::new(repo);
-    // With a forge a task lands on the run's base branch by pull request, so
-    // that branch is the one its own work is measured from; the review packet
-    // reads the same one (`RunInfo::review_base`).
-    let base = run
-        .review_base(shprd_git::land::lands_locally(&git))
-        .to_string();
+    // The diff is counted against the branch the task lands into: its open
+    // pull request's base when it has one (`pr_base`), else the run's landing
+    // target. The run's recorded base is never used: it can be a stale branch
+    // the tasks never land on. The branch name is fixed, so merge-basing against
+    // its current tip still gives the commit this attempt branched from, even
+    // after other tasks landed ahead of it.
+    let base = match pr_base.map(str::trim).filter(|base| !base.is_empty()) {
+        Some(base) => base.to_string(),
+        None => run.review_base(local).to_string(),
+    };
     let branch = attempt.branch.clone();
-    // Fetched first, bounded, through the helper the review packet uses: a
-    // stale base would count work that has already landed as the task's own.
-    let merge_base = shprd_git::sync::fetched_attempt_base(
-        &git,
-        &base,
-        &branch,
-        shprd_git::sync::BASE_FETCH_WAIT,
-    )
-    .map(|(mb, _)| mb)
-    .map_err(|err| git_failure(task_id, &base, &branch, &err.to_string()))?
-    .lines()
-    .next()
-    .unwrap_or("")
-    .trim()
-    .to_string();
+    let git = Git::new(repo);
+    let merge_base = shprd_git::sync::attempt_base(&git, &base, &branch, false)
+        .map_err(|err| git_failure(task_id, &base, &branch, &err.to_string()))?
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if merge_base.is_empty() {
         return Err(ApiReject::refused(format!(
             "{task_id}'s branch {branch} and {base} share no commit: there is nothing to compare"
@@ -245,6 +270,8 @@ pub(crate) fn changes_in(
             })
         })
         .collect();
+    let protected =
+        changed::protected_touches(repo, home, &base, &branch, &task.scope).unwrap_or_default();
     Ok(TaskChangesDto {
         commit_count,
         commits,
@@ -255,7 +282,7 @@ pub(crate) fn changes_in(
         branch,
         merge_base,
         // The engine's own reading, so the card and the land step agree.
-        protected: changed::protected_for_task(repo, home, folded, task),
+        protected,
         files,
     })
 }
