@@ -1283,6 +1283,19 @@ impl Host for HcHost {
             .collect())
     }
 
+    /// A running terminal whose tab was closed gets a tab again (`terminal.keep`,
+    /// "give a running terminal without a pane a pane: a new tab"). The terminal
+    /// still carries its `herdr.space` / `herdr.tab` labels, so the window puts
+    /// it back under the same tab id.
+    fn reopen_tab(&self, pane: &PaneId) -> Result<()> {
+        self.window_call(
+            "terminal.keep",
+            &[("--terminal", pane.as_str()), ("--place", "tab")],
+            "reopening a tab",
+        )?;
+        Ok(())
+    }
+
     /// Chat · Terminal, done as the pane header's own switch does it
     /// (`mods/shprd-pane` `toChat`): split the chat mod in beside the agent's
     /// pane, label the agent's terminal with the chat's pane, then park the

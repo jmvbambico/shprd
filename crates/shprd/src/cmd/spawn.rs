@@ -3776,6 +3776,9 @@ pub(crate) fn ensure_coordinator(
         // never duplicated.
         let role = env.settings.resolve(None).role(COORDINATOR_ROLE);
         let wanted = coordinator_name(role.as_ref());
+        // A coordinator the person closed the tab of is still running, and is
+        // given its tab (and chat) back here: never left without a way back.
+        reattach_coordinator_tab(mux, space, &found.pane);
         rename_found_coordinator_tab(mux, space, &found.pane, &wanted);
         tidy_window_tabs(mux, env, space, None);
         return Ok(CoordinatorStart::Running(found.pane));
@@ -4247,6 +4250,75 @@ fn restart_coordinator_with(
         std::thread::sleep(Duration::from_millis(100));
     }
     ensure_coordinator(mux, env, &prepared, defer).map(|_| ())
+}
+
+/// Gives a running coordinator its tab back when the person closed the tab.
+///
+/// Closing the tab does not end the coordinator (the host keeps the terminal),
+/// so the coordinator runs with nobody able to see it or its questions. The tab
+/// is reopened under the terminal's own placement labels (the same tab id) and
+/// shows the chat again. A host that cannot say what tabs there are, or has no
+/// window, leaves things as they are. Returns whether a tab was reopened.
+pub(crate) fn reattach_coordinator_tab(
+    mux: &dyn Host,
+    space: &shprd_mux::Space,
+    pane: &PaneId,
+) -> bool {
+    let Ok(tabs) = mux.list_tabs(&space.id) else {
+        return false;
+    };
+    if tabs.iter().any(|tab| tab.root_pane == *pane) {
+        return false;
+    }
+    match mux.reopen_tab(pane) {
+        Ok(()) => {}
+        Err(shprd_mux::MuxError::Unsupported(_)) => return false,
+        Err(err) => {
+            tracing::warn!(%err, "the coordinator's closed tab was not reopened");
+            return false;
+        }
+    }
+    match mux.show_chat(pane, "coordinator") {
+        Ok(()) | Err(shprd_mux::MuxError::Unsupported(_)) => {}
+        Err(err) => tracing::warn!(%err, "the reopened coordinator's chat did not open"),
+    }
+    true
+}
+
+/// Opens the coordinator's chat: the running coordinator gets its tab back
+/// when it was closed, one is started when none runs, and its tab is shown.
+///
+/// It is the "Open coordinator chat" button of the window's empty screen, and
+/// the one way back that needs no command.
+pub(crate) fn open_coordinator(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    home: &Path,
+    defer: impl FnOnce(PendingPrompt),
+) -> Result<(), CliError> {
+    let data = crate::cmd::roster::resolve_data_dir();
+    let env = build_repo_env(ctx, Some(home), &data)?;
+    open_coordinator_with(mux, ctx, &env, defer)
+}
+
+/// [`open_coordinator`] with the environment it starts from already built.
+fn open_coordinator_with(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    env: &SpawnEnv<'_>,
+    defer: impl FnOnce(PendingPrompt),
+) -> Result<(), CliError> {
+    let prepared = ensure_repo_space(mux, &ctx.root)?;
+    let started = ensure_coordinator(mux, env, &prepared, defer)?;
+    if let Some(tab) = mux
+        .list_tabs(&prepared.space.id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|tab| tab.root_pane == *started.pane())
+    {
+        let _ = mux.focus_tab(&tab.id);
+    }
+    Ok(())
 }
 
 /// What the person calls the coordinator: its role's name, which is the
@@ -6276,6 +6348,95 @@ project_dirs = []
             matches!(replaced, CoordinatorStart::Started(_)),
             "{replaced:?}"
         );
+    }
+
+    /// The person closes the coordinator's tab by accident: the coordinator
+    /// keeps running, and the next start gives it its tab back (the same id, the
+    /// chat shown again) with no second coordinator.
+    #[test]
+    fn a_closed_coordinator_tab_comes_back_on_the_next_start() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let first = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let pane = first.pane().clone();
+        let tab = mux
+            .list_tabs(&prepared.space.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|tab| tab.root_pane == pane)
+            .map(|tab| tab.id)
+            .unwrap_or_else(|| panic!("the coordinator has a tab"));
+        mux.detach_tab(&tab);
+        assert!(
+            !mux.list_tabs(&prepared.space.id)
+                .unwrap_or_default()
+                .iter()
+                .any(|found| found.id == tab)
+        );
+        let _ = mux.take_calls();
+
+        let again = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(again, CoordinatorStart::Running(pane.clone()));
+        assert!(
+            mux.list_tabs(&prepared.space.id)
+                .unwrap_or_default()
+                .iter()
+                .any(|found| found.id == tab && found.root_pane == pane),
+            "the same tab id is back"
+        );
+        let calls = mux.calls();
+        assert!(calls.contains(&Call::ReopenTab(pane.clone())));
+        assert!(calls.contains(&Call::ShowChat(pane, "coordinator".to_owned())));
+        assert!(
+            !calls.iter().any(|call| matches!(call, Call::SpawnAgent(..))),
+            "no second coordinator"
+        );
+    }
+
+    /// "Open coordinator chat" with the tab closed reattaches and shows the
+    /// running coordinator; with none running it starts one.
+    #[test]
+    fn open_coordinator_reattaches_or_starts_and_shows_the_tab() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let run = |mux: &FakeMux| {
+            open_coordinator_with(mux, &ctx, &env, |pending| pending.deliver(mux))
+        };
+        // None runs: one is started and its tab shown.
+        run(&mux).unwrap_or_else(|err| panic!("{err}"));
+        let calls = mux.take_calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| matches!(call, Call::SpawnAgent(..)))
+                .count(),
+            1
+        );
+        assert!(calls.iter().any(|call| matches!(call, Call::FocusTab(_))));
+        // Its tab is closed: opening again brings the same coordinator back.
+        let space = ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let tab = mux
+            .list_tabs(&space.space.id)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(|tab| tab.id)
+            .unwrap_or_else(|| panic!("a coordinator tab"));
+        mux.detach_tab(&tab);
+        let _ = mux.take_calls();
+        run(&mux).unwrap_or_else(|err| panic!("{err}"));
+        let calls = mux.take_calls();
+        assert!(calls.iter().any(|call| matches!(call, Call::ReopenTab(_))));
+        assert!(calls.iter().any(|call| matches!(call, Call::FocusTab(id) if *id == tab)));
+        assert!(!calls.iter().any(|call| matches!(call, Call::SpawnAgent(..))));
     }
 
     /// An older shprd's coordinator is running in a tab titled "Assistant": a
