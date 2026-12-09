@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use shprd_git::git::Git;
 use shprd_git::integrate::{IntegrationWorktree, open_integration};
 use shprd_git::sync::{self, SyncError, SyncOutcome};
-use shprd_git::worktree::Layout;
+use shprd_git::worktree::{self, Layout};
 
 use support::{Repo, commit_in, git_in, head_in};
 
@@ -276,7 +276,59 @@ fn a_new_worktree_base_is_the_synced_tip_when_the_remote_is_ahead() {
     // The user's checkout has not seen that landing.
     git_in(&fixture.repo.path, &["reset", "--hard", "HEAD~1"]);
     assert_eq!(sync::freshest_base(&git, "main"), moved);
-    // A local base with work of its own is never replaced.
+    // A local base strictly ahead of the remote (unpushed work) is kept.
+    git_in(&fixture.repo.path, &["merge", "-q", "--ff-only", &moved]);
     commit_in(&fixture.repo.path, "src/own.txt", "own\n", "local work");
     assert_eq!(sync::freshest_base(&git, "main"), "main");
+    // A local base apart from the remote (a re-written copy) is not a base.
+    git_in(&fixture.repo.path, &["reset", "--hard", "HEAD~2"]);
+    commit_in(
+        &fixture.repo.path,
+        "src/landed.txt",
+        "copy\n",
+        "copy of the landing",
+    );
+    assert_eq!(sync::freshest_base(&git, "main"), moved);
+}
+
+/// The reproduction from SHP-18: a local integration branch holds copies of
+/// work under new SHAs while origin landed it as a squash. A new attempt is cut
+/// from origin's tip, so its merge base with `origin/main` is that tip and its
+/// diff holds only the task's own work.
+#[test]
+fn an_attempt_cut_after_a_squash_landing_holds_only_its_own_work() {
+    let fixture = Fixture::new();
+    let repo = &fixture.repo.path;
+    // Two task commits land locally on main (copies under local SHAs)...
+    commit_in(repo, "src/a.txt", "a\n", "task one, first");
+    commit_in(repo, "src/b.txt", "b\n", "task one, second");
+    // ...while origin gets them as a single squash commit.
+    git_in(repo, &["checkout", "-q", "-b", "squash", "origin/main"]);
+    commit_in(repo, "src/a.txt", "a\n", "task one (squash)");
+    commit_in(repo, "src/b.txt", "b\n", "task one (squash b)");
+    git_in(repo, &["reset", "--soft", "origin/main"]);
+    git_in(repo, &["commit", "-q", "-m", "task one (#1)"]);
+    let squash = head_in(repo);
+    git_in(repo, &["push", "-q", "origin", "squash:main"]);
+    git_in(repo, &["checkout", "-q", "main"]);
+    git_in(repo, &["branch", "-D", "squash"]);
+    assert_ne!(head_in(repo), squash, "main is apart from origin/main");
+
+    let created = match worktree::create(repo, &fixture.layout, "r2", "T1", "main") {
+        Ok(created) => created,
+        Err(err) => panic!("create: {err}"),
+    };
+    assert_eq!(created.base_sha, squash, "cut from origin's tip");
+    commit_in(&created.path, "src/own.txt", "own\n", "the task's work");
+    let git = Git::new(repo);
+    let base = match sync::attempt_base(&git, "main", &created.branch, false) {
+        Ok(base) => base,
+        Err(err) => panic!("attempt_base: {err}"),
+    };
+    assert_eq!(base, squash, "merge base with origin/main is its tip");
+    let files = git_in(
+        &created.path,
+        &["diff", "--name-only", &format!("{base}..HEAD")],
+    );
+    assert_eq!(files, "src/own.txt", "only the task's work");
 }

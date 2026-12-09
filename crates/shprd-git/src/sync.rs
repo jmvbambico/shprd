@@ -144,8 +144,8 @@ pub fn refresh_base(git: &Git, base: &str) {
 /// The freshest commit of `base` a new task worktree should be cut from.
 ///
 /// `base`'s remote-tracking ref is fetched first (best effort). When it holds
-/// commits the local `base` does not, and the local ref is behind it rather
-/// than apart from it, the tracking ref's commit is the synced tip: a task
+/// commits the local `base` does not, and the local ref is behind or apart from
+/// it (not strictly ahead), the tracking ref's commit is the synced tip: a task
 /// redone after a landing merged on the forge starts from that landing, not
 /// from a stale local ref. Otherwise `base` itself is the answer. The local ref
 /// is never moved.
@@ -163,9 +163,11 @@ pub fn freshest_base(git: &Git, base: &str) -> String {
     if crate::land::forge_expected(git) {
         return remote;
     }
-    match git.run(&["merge-base", "--is-ancestor", &local, &remote]) {
-        Ok(_) => remote,
-        Err(_) => base.to_string(),
+    // Without one the local ref wins only when strictly ahead of the remote;
+    // behind or apart (re-written or squash-landed copies) means the remote.
+    match git.run(&["merge-base", "--is-ancestor", &remote, &local]) {
+        Ok(_) => base.to_string(),
+        Err(_) => remote,
     }
 }
 
