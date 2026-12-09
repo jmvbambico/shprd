@@ -1986,8 +1986,12 @@ test("rows past the first window already have row and Reply handles once the mes
   assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past the first window shows Reply");
 });
 
-test("Reply is reachable by keyboard on a row past 600 (no pool cap), none made in render", () => {
+test("Reply is reachable by keyboard on a row past 600: Tab through the rows, Enter presses Reply, no handle made in render", () => {
   const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
   let rendering = false;
   const focused = new Set();
   view.cx.focus_handle = () => {
@@ -1997,23 +2001,48 @@ test("Reply is reachable by keyboard on a row past 600 (no pool cap), none made 
   };
   view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
   const messages = Array.from({ length: 700 }, (_, i) => ({ role: "assistant", text: `m${i}`, tools: [], at_ms: i + 1 }));
-  view.chat = { ...view.chat, messages };
+  view.chat = fold(empty(), page({ messages }));
   view.syncHandles();
-  assert.ok(view.handles.size >= 700);
-  // Keyboard focus reaches a row past the first window: render shows its Reply.
-  const slot = 650;
-  focused.add(view.handles.get(slot, 0));
-  const row = timeline(fold(empty(), page({ messages: [SAID] })), []).find((r) => r.kind === "message");
-  view.handleSlot = slot;
-  rendering = true;
-  record(true);
-  let nodes;
-  try {
-    nodes = walk(view.message(herdr.theme(), row));
-  } finally {
-    record(false);
+  // The person has scrolled up through the whole chat: the drawn window holds every row.
+  view.following = false;
+  view.win = 700;
+  view.topMsg = view.chat.messages[0];
+  // Draws the view and lists the controls that take focus, in draw order.
+  const drawStops = () => {
+    rendering = true;
+    record(true);
+    try {
+      return walk(view.render()).filter((n) => n.focus);
+    } finally {
+      record(false);
+      rendering = false;
+    }
+  };
+  // The window's Tab key: focus moves to the next control that tracks a handle.
+  const tab = () => {
+    const stops = drawStops();
+    const at = stops.findIndex((n) => focused.has(n.focus));
+    const next = stops[at + 1];
+    assert.ok(next, "Tab finds a next stop");
+    focused.clear();
+    focused.add(next.focus);
+  };
+  // Start on the first row past row 600 (message 600), then Tab forward to message 650's Reply.
+  drawStops();
+  const key650 = view.shownRows.filter((r) => r.kind === "message")[650].key;
+  focused.add(view.handles.get(600, 0));
+  let reply = null;
+  for (let step = 0; step < 200 && reply === null; step++) {
+    const on = drawStops().find((n) => focused.has(n.focus));
+    assert.ok(on, "a stop holds focus");
+    if (on.idv === `chat-reply-${key650}`) reply = on;
+    else tab();
   }
-  assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past 600 shows Reply");
+  assert.ok(reply, "Tab reaches the Reply of the row at 650");
+  assert.ok(reply.kids.includes("↩ Reply") && reply.keydown, "that Reply is shown and handles keys");
+  reply.keydown({ key: "enter" }, { notify() {}, stop_propagation() {} });
+  assert.equal(view.quote?.excerpt, "m650", "Enter on the focused Reply quotes message 650");
+  assert.ok(view.handles.size >= 700);
 });
 
 // Herdr refuses cx.focus_handle() while a view renders. The stub View enforces it at

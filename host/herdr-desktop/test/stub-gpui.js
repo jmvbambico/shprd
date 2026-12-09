@@ -64,6 +64,12 @@ function element(src = null) {
           return proxy;
         };
       }
+      if (recording && name === "track_focus") {
+        return (handle) => {
+          node.focus = handle;
+          return proxy;
+        };
+      }
       if (recording && name === "on_hover") {
         return (fn) => {
           node.hover = fn;
