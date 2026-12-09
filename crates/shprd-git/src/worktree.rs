@@ -553,11 +553,10 @@ pub fn remote_of(git: &Git) -> Option<String> {
 /// Where a new worktree on `base` starts.
 ///
 /// The base is fetched from the remote first, and the remote's tip is used when
-/// it holds everything the local branch has — which is the ordinary case, where
-/// the local branch is only behind. The local branch is used instead when it has
-/// work of its own that the remote lacks, when there is no remote, or when the
-/// remote has no such branch: a task then branches from what the repository
-/// actually has, and nothing is moved behind a human's back.
+/// it holds everything the local branch has or the local branch is apart from
+/// it. The local branch is used instead only when it is strictly ahead of the
+/// remote (a fast-forward of it), when there is no remote, or when the remote
+/// has no such branch. The local ref is never moved.
 ///
 /// This is Shepherdr's `fresh_start` (MIT): a task branches from the latest
 /// base, even when other work merged on the forge since the checkout was last
@@ -580,15 +579,17 @@ pub fn fresh_start(git: &Git, base: &str) -> String {
     if fetch.is_err() || git.rev_parse(&tracking).is_err() {
         return base.to_string();
     }
-    let behind = git
-        .run(&["merge-base", "--is-ancestor", base, &tracking])
+    // The local ref wins only when it is strictly ahead of the remote's tip
+    // (unpushed work that holds all of it). A ref that is behind, or apart
+    // from it (a landing re-written under new SHAs, or a squash landed on the
+    // remote), is never a base to cut from: the remote's tip is.
+    let ahead = git
+        .run(&["merge-base", "--is-ancestor", &tracking, base])
         .is_ok();
-    // With a forge, origin is the truth even when the local ref has commits of
-    // its own: those are a landing that never reached the forge.
-    if behind || crate::land::forge_expected(git) {
-        format!("{remote}/{base}")
-    } else {
+    if ahead && !crate::land::forge_expected(git) {
         base.to_string()
+    } else {
+        format!("{remote}/{base}")
     }
 }
 
