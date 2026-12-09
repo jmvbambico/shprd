@@ -89,7 +89,10 @@ git -C "$repo" cat-file -e "$commit^{commit}"
 # outside shprd once handed this script its own, stale head, and the installed
 # shprd lost every task landed before it.
 if [ -n "$branch" ]; then
-  git -C "$repo" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" || true
+  if ! git -C "$repo" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"; then
+    say "refusing to install $commit: the fetch of $branch failed, so the tip of $branch cannot be trusted and $commit might be behind it"
+    exit 1
+  fi
   if ! tip="$(git -C "$repo" rev-parse --verify --quiet "refs/remotes/origin/$branch^{commit}")"; then
     say "refusing to install $commit: the tip of $branch could not be read, so it cannot be told whether $commit is behind it"
     exit 1

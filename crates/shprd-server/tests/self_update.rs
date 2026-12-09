@@ -121,3 +121,18 @@ fn the_tip_and_its_ancestors_pass_the_guard() {
         assert!(text.contains("already built"), "{text}");
     }
 }
+
+#[test]
+fn a_failed_fetch_refuses_even_a_commit_behind_the_cached_tip() {
+    let f = fixture();
+    // A cached remote-tracking tip exists (the fixture pushed); break origin so
+    // the fetch fails. The cached ref must not be trusted.
+    git(
+        &f.work,
+        &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+    );
+    let (ok, text) = run(&f, &f.old, Some(&f.old));
+    assert!(!ok, "{text}");
+    assert!(text.contains("refusing to install"), "{text}");
+    assert!(text.contains("fetch"), "{text}");
+}

@@ -50,8 +50,8 @@ pub struct Landing {
 /// that the task's head is not, and the head may sit on a stale base. The
 /// hook builds whatever commit it is given, so it must be given the base
 /// branch's tip as the forge now has it. The branch is fetched from `origin`
-/// first; when there is no remote, the local branch is read. `None` when the
-/// branch cannot be resolved at all, in which case no hook should run.
+/// first; only when there is no remote is the local branch read. `None` when the
+/// fetch fails or the branch cannot be resolved, in which case no hook should run.
 pub fn base_tip(repo: &Path, branch: &str) -> Option<String> {
     let git = |args: &[&str]| -> Option<String> {
         let out = Command::new("git")
@@ -83,10 +83,14 @@ pub fn base_tip(repo: &Path, branch: &str) -> Option<String> {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
-    if fetched
-        && let Some(tip) = git(&["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")])
-    {
-        return Some(tip);
+    if fetched {
+        return git(&["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")]);
+    }
+    // A failed fetch against a remote must never fall back to a local branch
+    // that may sit behind the merge. Only a repository with no `origin` at
+    // all reads its local branch.
+    if git(&["remote", "get-url", "origin"]).is_some() {
+        return None;
     }
     git(&[
         "rev-parse",
@@ -359,6 +363,18 @@ mod tests {
             Some(merged.as_str())
         );
         assert_eq!(base_tip(&work, "integration/nope"), None);
+        // A failed fetch must not fall back to the stale local branch.
+        git(
+            &work,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        );
+        assert_eq!(base_tip(&work, "integration/m2"), None);
+        // With no remote at all, the local branch is read.
+        git(&work, &["remote", "remove", "origin"]);
+        assert_eq!(
+            base_tip(&work, "integration/m2").as_deref(),
+            Some(stale.as_str())
+        );
     }
 
     #[test]
