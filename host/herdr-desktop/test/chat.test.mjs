@@ -1358,12 +1358,14 @@ test("an image alone and two images each settle one echo", () => {
   assert.deepEqual(settleEchoes([two], [one], 100_200), [two], "a different number of files is another message");
 });
 
-test("an echo is matched on the file names, not just their count", () => {
+test("an echo is matched on the file count, not the names (SHP-4: the stored name is not the one the person saw)", () => {
   const sent = echoOf({ text: "see", attachments: [{ path: "/t/a.png", name: "a.png" }] }, 100_000);
   const same = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-a.png"] });
   const other = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-other.png"] });
   assert.deepEqual(settleEchoes([sent], [same], 100_200), []);
-  assert.deepEqual(settleEchoes([sent], [other], 100_200), [sent], "same words, another file: another turn");
+  assert.deepEqual(settleEchoes([sent], [other], 100_200), [], "a renamed stored copy is still this turn");
+  const two = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-a.png", "/x/2-b.png"] });
+  assert.deepEqual(settleEchoes([sent], [two], 100_200), [sent], "another number of files: another turn");
 });
 
 test("an echo no line matches is dropped after its grace once a line of its turn exists; a plain echo is not", () => {
@@ -1797,4 +1799,16 @@ test("bare-named spaces: served or coordinator-tab spaces are the coordinator's,
   assert.equal(taskView.space, "SHP-12");
   assert.equal(taskView.taskTab, true);
   assert.equal(taskView.canSwitch, true);
+});
+
+test("SHP-4: an echo with an attachment is confirmed when the stored name and the blank lines differ", () => {
+  const sent = { text: "first\n\nsecond", attachments: [{ path: "/Users/x/Desktop/Screenshot 2026-12-09 at 11.54.10 AM.png", name: "Screenshot 2026-12-09 at 11.54.10 AM.png" }] };
+  const echo = echoOf(sent, 1000);
+  const line = { role: "user", at_ms: 1500, text: "first\nsecond", attachments: ["/run/att/3-Screenshot_2026-12-09_at_11.58.35_AM.png"] };
+  assert.deepEqual(settleEchoes([echo], [line], 1600), [], "one bubble, not two");
+  // the same turn again with an uploaded file (no path)
+  const up = echoOf({ text: "hi", attachments: [{ upload: "u1", name: "Screenshot 2026-12-09 at 11.54.10 AM.png" }] }, 1000);
+  assert.deepEqual(settleEchoes([up], [{ role: "user", at_ms: 1500, text: "hi", attachments: ["/a/1-x_y.png"] }], 1600), []);
+  // a different number of files is another turn
+  assert.equal(settleEchoes([echo], [{ ...line, attachments: ["/a/1.png", "/a/2.png"] }], 1600).length, 1);
 });
