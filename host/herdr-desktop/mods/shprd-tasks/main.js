@@ -832,7 +832,7 @@ export default class Tasks extends View {
               : pane === "empty"
                 ? [note(t, "No tasks yet."), note(t, "Add one with + above; the engine starts it when it may.")]
                 : []
-            : (this.state.tasks ?? []).length === 0
+            : (this.state.tasks ?? []).length === 0 && !this.question
             ? [note(t, "No tasks yet."), note(t, "Add one with + above; the engine starts it when it may.")]
             : empty
               ? [note(t, query.trim() !== "" ? `No tasks match “${query.trim()}”.` : "Nothing here.")]
