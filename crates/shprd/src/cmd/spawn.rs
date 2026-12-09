@@ -344,7 +344,7 @@ pub(crate) fn spawn_locked(
         && let Some(busy) = state
             .tasks
             .values()
-            .find(|other| other.id != task.id && !replaceable(other.status))
+            .find(|other| other.id != task.id && !replaceable(other))
     {
         return Err(CliError::Invalid(anyhow!(
             "tasks.worktrees is off, so one task at a time works in the repository, and {:?} is \
@@ -1927,7 +1927,7 @@ fn replace_previous(
             proof_stash: left.is_dir().then_some(left),
         }));
     }
-    if !replaceable(task.status) {
+    if !replaceable(task) {
         return Err(CliError::Invalid(anyhow!(
             "task {:?} is {:?}: attempt {previous} cannot be archived and replaced \
              until it fails or is integrated",
@@ -2416,9 +2416,15 @@ fn plain_failure(task: &str, what: &str, detail: &dyn std::fmt::Display) -> CliE
 ///
 /// A failed attempt is finished and retryable; an integrated one is done. A
 /// task that is queued has no attempt to replace.
-fn replaceable(status: TaskStatus) -> bool {
+fn replaceable(task: &Task) -> bool {
+    // A reopened attempt reads Working with nobody on it: the person's reopen
+    // is what asks for a worker, so it is the one in-flight state a start may
+    // take over (its branch is archived and its worktree reused).
+    if task.status == TaskStatus::Working && task.latest_attempt().is_some_and(|a| a.reopened) {
+        return true;
+    }
     !matches!(
-        status,
+        task.status,
         TaskStatus::Working | TaskStatus::Reported | TaskStatus::Passed
     )
 }
@@ -8062,6 +8068,41 @@ project_dirs = []
         );
     }
 
+    /// A person's reopen leaves the task Working with nobody on it: a start
+    /// takes the attempt over, reusing its worktree and carrying its commits,
+    /// instead of refusing it as work in flight.
+    #[test]
+    fn a_start_after_a_reopen_replaces_the_attempt_and_keeps_its_worktree() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let tip = commit_in(&first.worktree, "one.txt", "one\n");
+        report_completed(&ctx, 1);
+        let person = Ctx::new(ctx.root.clone(), Actor::Human, false, true);
+        person
+            .commit(EventKind::TaskReopened {
+                task: "T1".to_string(),
+                attempt: 1,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(second.attempt, 2);
+        assert_eq!(second.worktree, first.worktree, "the worktree is reused");
+        assert_eq!(git_out(&second.worktree, &["rev-parse", "HEAD"]), tip);
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = state.tasks.get("T1").unwrap_or_else(|| panic!("T1"));
+        assert_eq!(task.status, TaskStatus::Working);
+        assert!(
+            !task
+                .latest_attempt()
+                .is_some_and(|attempt| attempt.reopened)
+        );
+    }
+
     /// An attempt that committed nothing leaves nothing to carry, so the retry
     /// starts from the integration branch's current head, not an older point.
     #[test]
@@ -10258,6 +10299,7 @@ off = ["--no-fast"]
             reviews: Vec::new(),
             spawn_seq: None,
             stopped: false,
+            reopened: false,
         });
         plan
     }

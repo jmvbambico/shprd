@@ -959,6 +959,7 @@ mod tests {
             reviews: Vec::new(),
             spawn_seq: None,
             stopped: false,
+            reopened: false,
         }
     }
 

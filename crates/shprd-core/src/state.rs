@@ -290,6 +290,19 @@ impl RunState {
         }
     }
 
+    /// Closes the open `shprd agent propose reopen` cards of `task`: the reopen
+    /// they ask for has happened, however it was pressed.
+    fn close_reopen_proposals(&mut self, task: &str, reason: &str, seq: u64) {
+        for record in self.open_asks_mut(task) {
+            if record.id.starts_with("propose-reopen-") {
+                record.answer = Some(AskAnswerRecord {
+                    text: reason.to_string(),
+                    seq,
+                });
+            }
+        }
+    }
+
     /// Closes the open stuck-checks cards of `task`: what they describe (a pull
     /// request at a head, an attempt) no longer exists.
     fn close_checks_stuck_asks(&mut self, task: &str, reason: &str, seq: u64) {
@@ -533,6 +546,13 @@ pub struct Attempt {
     /// derived because the host forgets a closed space, and a task that kept
     /// reading Working would never be startable again (M10 gate bug 1).
     pub stopped: bool,
+    /// True when a person reopened this attempt after it handed in.
+    ///
+    /// The attempt reads Working again but nobody is on it: the agent that
+    /// handed in has exited or sits idle. A start may replace it (reusing its
+    /// worktree) instead of being refused as work in flight; a new attempt
+    /// starts with this false.
+    pub reopened: bool,
 }
 
 /// A review handed to a reviewer for an attempt.
@@ -846,6 +866,7 @@ impl RunState {
                         gates: Vec::new(),
                         reviews: Vec::new(),
                         stopped: false,
+                        reopened: false,
                     });
                 }
             }
@@ -1159,8 +1180,11 @@ impl RunState {
                         current.report = None;
                         current.gates.clear();
                         current.reviews.clear();
+                        current.reopened = true;
                     }
                 }
+                // The card that proposed this reopen has been acted on.
+                self.close_reopen_proposals(task, CLOSED_REOPENED, event.seq);
                 // Its "branch moved" / "cannot be pinned" / "cannot be read"
                 // cards described the handed-in work, which is open again.
                 self.close_held_land_cards(task, CLOSED_REOPENED);
@@ -2376,6 +2400,83 @@ mod tests {
             state.closed_needs.get(&5).map(String::as_str),
             Some("task landed")
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_reopen_closes_the_proposal_card_that_asked_for_it_and_marks_the_attempt() {
+        let handed_in = |seq| {
+            ev(
+                seq,
+                EventKind::Reported {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    status: ReportStatus::Completed,
+                    summary: "done".to_string(),
+                    tests: Vec::new(),
+                    checks: vec![CheckReport {
+                        gate: "tests".to_string(),
+                        command: "cargo test".to_string(),
+                        exit_code: Some(0),
+                        output_tail: String::new(),
+                        pre_existing: None,
+                    }],
+                    changed_paths: Vec::new(),
+                    commit: None,
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            )
+        };
+        let reopen = |seq| {
+            ev(
+                seq,
+                EventKind::TaskReopened {
+                    task: "a".to_string(),
+                    attempt: 1,
+                },
+            )
+        };
+        let state = fold_extra(vec![
+            spawned(3, 1),
+            raise(4, "propose-reopen-1"),
+            raise(5, "propose-drop-1"),
+            handed_in(6),
+            reopen(7),
+        ])
+        .expect("folds");
+        let answer = |id: &str| {
+            state
+                .asks
+                .get(&("a".to_string(), id.to_string()))
+                .and_then(|ask| ask.answer.as_ref())
+                .map(|answer| answer.text.clone())
+        };
+        assert_eq!(
+            answer("propose-reopen-1").as_deref(),
+            Some(CLOSED_REOPENED),
+            "the card that asked for the reopen is closed"
+        );
+        assert_eq!(answer("propose-drop-1"), None, "another verb's card stays");
+        let task = state.tasks.get("a").expect("a");
+        assert!(task.latest_attempt().expect("attempt").reopened);
+        // A new attempt is not a reopened one.
+        let state = fold_extra(vec![
+            spawned(3, 1),
+            handed_in(4),
+            reopen(5),
+            ev(
+                6,
+                EventKind::TaskStopped {
+                    task: "a".to_string(),
+                    attempt: 1,
+                },
+            ),
+            spawned(7, 2),
+        ])
+        .expect("folds");
+        let task = state.tasks.get("a").expect("a");
+        assert!(!task.latest_attempt().expect("attempt").reopened);
     }
 
     #[test]

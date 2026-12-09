@@ -710,6 +710,13 @@ fn step_for(
     if let Some(step) = after_failed_review(input, task, phase, running, max_running) {
         return Some(step);
     }
+    // A task a person reopened reads Working again, but the worker that handed
+    // in is gone (or idle and about to be closed): the reopen is the person's
+    // ask for a worker, so one is started on the task's worktree. It holds the
+    // slot it already counts for; with none free it waits for the next pass.
+    if let Some(step) = start_reopened(input, task, running, max_running) {
+        return Some(step);
+    }
     // A queued task whose dependencies have all landed is the `--after` wait
     // releasing, and the concurrency cap is what keeps one repository from
     // running every task of the plan at once.
@@ -750,6 +757,43 @@ fn step_for(
         return None;
     }
     *running += 1;
+    Some(Step::Start {
+        task: task.id.clone(),
+    })
+}
+
+/// The start a reopened task is owed: its newest attempt was reopened and no
+/// agent is live on it.
+///
+/// The start replaces the reopened attempt (its worktree is reused), which
+/// makes it a new attempt, so the next pass finds nothing left to plan.
+fn start_reopened(
+    input: &Input<'_>,
+    task: &Task,
+    running: &mut u32,
+    max_running: u32,
+) -> Option<Step> {
+    if task.status != TaskStatus::Working
+        || !task
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.reopened)
+    {
+        return None;
+    }
+    // A start spawns a worker and counts the live ones: not while the host
+    // cannot be asked, and not over a worker that is already there.
+    if input.facts.live_unknown || input.facts.is_live(&task.id) {
+        return None;
+    }
+    // The task counted itself as running when it read Working, and that must
+    // not count against the slot it is asking for.
+    let own = u32::from(is_running(&task.id, task, input.facts, input.phases));
+    if running.saturating_sub(own) >= max_running {
+        return None;
+    }
+    if own == 0 {
+        *running += 1;
+    }
     Some(Step::Start {
         task: task.id.clone(),
     })
@@ -3179,6 +3223,64 @@ mod tests {
                 .any(|s| matches!(s, Step::Review { task } if task == "A")),
             "{answered:?}"
         );
+    }
+
+    /// A log where `A` handed in and the person then reopened it.
+    fn reopened_log() -> Vec<Event> {
+        let mut log = vec![
+            started(1),
+            added(2, "A", &[]),
+            spawned(3, "A", 1),
+            reported(4, "A", 1),
+        ];
+        log.push(Event {
+            seq: 5,
+            at_ms: 5_000,
+            actor: Actor::Human,
+            kind: EventKind::TaskReopened {
+                task: String::from("A"),
+                attempt: 1,
+            },
+        });
+        log
+    }
+
+    #[test]
+    fn a_reopened_task_with_no_agent_is_started_on_its_worktree() {
+        let state = folded(&reopened_log());
+        assert_eq!(
+            state.tasks.get("A").map(|task| task.status),
+            Some(TaskStatus::Working)
+        );
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert_eq!(
+            steps,
+            vec![Step::Start {
+                task: String::from("A")
+            }],
+            "its own slot is not held against it: {steps:?}"
+        );
+        // Not while the host cannot be asked, and not over a live worker.
+        let unknown = Facts {
+            live_unknown: true,
+            ..Facts::default()
+        };
+        assert!(plan_for(&state, &unknown, &config(MergePolicy::Auto, 1)).is_empty());
+        let live = Facts {
+            live: [String::from("A")].into_iter().collect(),
+            ..Facts::default()
+        };
+        assert!(plan_for(&state, &live, &config(MergePolicy::Auto, 1)).is_empty());
+    }
+
+    #[test]
+    fn a_reopened_task_waits_when_other_workers_hold_every_slot() {
+        let mut log = reopened_log();
+        log.push(added(6, "B", &[]));
+        log.push(spawned(7, "B", 1));
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 1));
+        assert!(steps.is_empty(), "{steps:?}");
     }
 
     #[test]
