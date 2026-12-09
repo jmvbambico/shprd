@@ -27,6 +27,14 @@ pub type ReportReader = std::sync::Arc<
 /// Types a task's latest brief into its agent again; answers one line.
 pub type Resender = std::sync::Arc<dyn Fn(&Path, &str) -> Result<String, String> + Send + Sync>;
 
+/// Whether a task has an agent running right now; `None` when the host could
+/// not be asked.
+pub type LiveCheck = std::sync::Arc<
+    dyn Fn(&shprd_core::state::RunState) -> Option<std::collections::BTreeSet<String>>
+        + Send
+        + Sync,
+>;
+
 /// The binary's spawn path, and its way of closing a task's space.
 #[derive(Clone)]
 pub struct Engine {
@@ -53,6 +61,8 @@ pub struct Engine {
     run_verb: Option<RunVerb>,
     /// Reads a reviewer's report, when the caller has a host.
     report: Option<ReportReader>,
+    /// Asks whether a task has a live agent, the same fact the scheduler reads.
+    live: Option<LiveCheck>,
     /// The state directory a marker is kept in while one of this engine's
     /// verbs runs, so `shprd service restart` waits for work an API request
     /// started the way it waits for a pass (S26).
@@ -107,8 +117,26 @@ impl Engine {
             review_again: None,
             run_verb: None,
             report: None,
+            live: None,
             marker_dir: None,
         }
+    }
+
+    /// The same engine, able to ask whether a task has a live agent.
+    pub fn with_live_check(mut self, live: LiveCheck) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    /// Whether `task` has an agent running now: `Some(false)` when no check is
+    /// wired (a caller without a host has none), `None` when the host could not
+    /// be asked.
+    pub fn is_live(&self, repo: &Path, task: &str) -> Option<bool> {
+        let Some(live) = &self.live else {
+            return Some(false);
+        };
+        let (state, _) = crate::ledger::load(repo).ok()?;
+        live(&state).map(|live| live.contains(task))
     }
 
     /// The same engine, marking `state_dir` while a verb it runs is in flight.

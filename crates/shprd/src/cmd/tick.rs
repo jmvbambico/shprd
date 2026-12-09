@@ -80,7 +80,10 @@ pub(crate) fn agent_roots(engine_home: &Path) -> shprd_agents::transcript::Roots
 /// Runs one advance pass.
 pub fn tick_verb(ctx: &Ctx, args: &TickArgs, home: Option<&Path>) -> Result<(), CliError> {
     let home = resolve_home(home)?;
-    crate::cmd::drive_guard::check(ctx, &home, "tick")?;
+    if crate::cmd::drive_guard::check_tick(ctx, &home)? {
+        println!("{}", crate::cmd::drive_guard::TICK_DEFERRED);
+        return Ok(());
+    }
     let config = load_config(ctx, &home)?;
     let worker = worker(ctx, &home, config)?;
     let report = worker

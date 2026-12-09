@@ -200,6 +200,21 @@ pub fn protected_touches(
     ))
 }
 
+/// The branch a task actually lands into, and so the one its diff is counted
+/// against.
+///
+/// The open pull request's base when `head` has one (a person or the forge may
+/// have retargeted it), otherwise `run_target`, the run's landing target. A
+/// forge that cannot answer is the same as no pull request. The run's recorded
+/// base branch is only ever the caller's `run_target` fallback: it can be a
+/// stale branch the tasks never land on.
+pub fn landing_target(forge: &dyn crate::forge::Forge, head: &str, run_target: &str) -> String {
+    match forge.open_base(head) {
+        Ok(Some(base)) if !base.trim().is_empty() => base.trim().to_string(),
+        _ => run_target.to_string(),
+    }
+}
+
 /// [`protected_touches`] for `task`'s latest attempt, against the run's
 /// integration branch: what its Accept card, its pull request and the merge
 /// policy read. Best effort: a branch git cannot read flags nothing.

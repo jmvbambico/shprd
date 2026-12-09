@@ -101,17 +101,101 @@ pub fn check_with(
             root.display()
         )));
     }
+    match rival_with(&root, state, default_state, own_pid) {
+        Some(message) => Err(CliError::Invalid(anyhow!(
+            "`shprd {verb}` refused: {message}. \
+             Stop it first, or pass --repo with a different repository."
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The one line `tick` prints when the service for this repository is running.
+pub const TICK_DEFERRED: &str = "the service for this repository starts and lands tasks";
+
+/// What `tick` does with the guard: `Ok(true)` when a running service already
+/// serves this repository (it starts and lands tasks itself, so the tick has
+/// nothing to do), `Ok(false)` to go on. A private home that does not hold the
+/// repository is still refused.
+///
+/// # Errors
+///
+/// [`CliError::Invalid`] for the sandbox refusal.
+pub fn check_tick(ctx: &Ctx, home: &Path) -> Result<bool, CliError> {
+    let own_home = std::env::var_os("HOME").map(PathBuf::from);
+    let default_state = own_home
+        .as_deref()
+        .map(|own| state_dir(&state_home(own, None)));
+    let explicit = EXPLICIT.get().cloned().flatten();
+    check_tick_with(
+        &ctx.root,
+        explicit.as_deref(),
+        home,
+        own_home.as_deref(),
+        &state_dir(&resolve_state_home(home)),
+        default_state.as_deref(),
+        std::process::id(),
+    )
+}
+
+/// [`check_tick`] with every input a value, so a test names its own.
+pub fn check_tick_with(
+    root: &Path,
+    explicit: Option<&Path>,
+    home: &Path,
+    own_home: Option<&Path>,
+    state: &Path,
+    default_state: Option<&Path>,
+    own_pid: u32,
+) -> Result<bool, CliError> {
+    match check_with(
+        root,
+        explicit,
+        home,
+        own_home,
+        state,
+        default_state,
+        "tick",
+        own_pid,
+    ) {
+        Ok(()) => Ok(false),
+        Err(err) => {
+            if rival_with(&canon(root), state, default_state, own_pid).is_some()
+                && sandbox_ok(root, explicit, home, own_home)
+            {
+                Ok(true)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Whether the private-home rule lets `root` through.
+fn sandbox_ok(root: &Path, explicit: Option<&Path>, home: &Path, own_home: Option<&Path>) -> bool {
+    let root = canon(root);
+    let private = own_home.is_none_or(|own| canon(own) != canon(home));
+    let named = explicit.is_some_and(|path| canon(path) == root);
+    !(private && !named && !root.starts_with(canon(home)))
+}
+
+/// A live service that already holds `root`, described for a refusal.
+fn rival_with(
+    root: &Path,
+    state: &Path,
+    default_state: Option<&Path>,
+    own_pid: u32,
+) -> Option<String> {
     // The repository's own claim: a service writes `<root>/.shprd/engine.json`
     // when it takes the run on, so a second engine finds the first from the
     // repository alone, whatever state directory or home either was given.
-    if let Some(claim) = live_claim(&root, own_pid) {
-        return Err(CliError::Invalid(anyhow!(
-            "`shprd {verb}` refused: another service (pid {}, home {}) is already running and serves {}. \
-             Stop it first, or pass --repo with a different repository.",
+    if let Some(claim) = live_claim(root, own_pid) {
+        return Some(format!(
+            "another service (pid {}, home {}) is already running and serves {}",
             claim.pid,
             claim.home,
             root.display()
-        )));
+        ));
     }
     let mut dirs = vec![state];
     if let Some(default) = default_state
@@ -123,16 +207,15 @@ pub fn check_with(
         if let Some(record) = live_other(dir, own_pid)
             && canon(Path::new(&record.root)) == root
         {
-            return Err(CliError::Invalid(anyhow!(
-                "`shprd {verb}` refused: another service (pid {}, port {}) is already running and serves {}. \
-                 Stop it first, or pass --repo with a different repository.",
+            return Some(format!(
+                "another service (pid {}, port {}) is already running and serves {}",
                 record.pid,
                 record.port,
                 root.display()
-            )));
+            ));
         }
     }
-    Ok(())
+    None
 }
 
 /// What a service writes in a repository when it takes its run on.
@@ -389,6 +472,34 @@ mod tests {
         release_claim(&repo);
         record(&state, 999_999_999, &repo);
         assert!(check_with(&repo, None, own, Some(own), &state, None, "tick", 0).is_ok());
+    }
+
+    #[test]
+    fn tick_defers_to_a_running_service_but_serve_and_watch_refuse() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap_or_else(|e| panic!("{e}"));
+        let state = tmp.path().join("state");
+        record(&state, std::process::id(), &repo);
+        let own = tmp.path();
+        let tick = check_tick_with(&repo, None, own, Some(own), &state, None, 0);
+        assert!(matches!(tick, Ok(true)), "tick defers");
+        for verb in ["serve", "watch"] {
+            let refused = check_with(&repo, None, own, Some(own), &state, None, verb, 0);
+            let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(message.contains("already running"), "{verb}: {message}");
+        }
+        // No service: the tick goes on.
+        let none = tmp.path().join("none");
+        assert!(matches!(
+            check_tick_with(&repo, None, own, Some(own), &none, None, 0),
+            Ok(false)
+        ));
+        // A private home that does not hold the repository still refuses.
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("{e}"));
+        let elsewhere = tmp.path().join("elsewhere");
+        assert!(check_tick_with(&repo, None, &home, Some(&elsewhere), &state, None, 0).is_err());
     }
 
     /// A claim file left by a crashed service names a pid that may since belong

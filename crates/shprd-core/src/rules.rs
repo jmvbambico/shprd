@@ -127,7 +127,7 @@ pub enum RuleError {
     },
     /// A re-admission was recorded by something the run does not let clear a
     /// cooldown.
-    #[error("{actor:?} cannot re-admit an agent: only the engine or a human can")]
+    #[error("{actor} cannot re-admit an agent: only the engine or a human can")]
     ReAdmitNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -144,7 +144,7 @@ pub enum RuleError {
     },
     /// A fact only the engine, the orchestrator or a human may record was
     /// recorded by an agent.
-    #[error("{actor:?} cannot record {kind}: only a human, the orchestrator or the engine can")]
+    #[error("{actor} cannot record {kind}: only a human, the orchestrator or the engine can")]
     ActorNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -166,7 +166,7 @@ pub enum RuleError {
         attempt: u32,
     },
     /// A base sync was recorded by something the run does not let run one.
-    #[error("{actor:?} cannot sync the base: only a human, the orchestrator or the engine can")]
+    #[error("{actor} cannot sync the base: only a human, the orchestrator or the engine can")]
     SyncNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -388,7 +388,7 @@ pub enum RuleError {
     /// orchestrator or an agent that recorded its own would make every rule
     /// advisory, including a failed review. History keeps what it already
     /// recorded, like every other actor-bound rule.
-    #[error("{actor:?} cannot override a rule: only a human can")]
+    #[error("{actor} cannot override a rule: only a human can")]
     OverrideNotHuman {
         /// Who tried.
         actor: Actor,
@@ -508,20 +508,32 @@ pub enum RuleError {
         /// The task.
         task: TaskId,
     },
+    /// A reopen of a handed-in task came from something that is not a person.
+    ///
+    /// A hand-off of a handed-in task reopens it first, so it is refused here
+    /// too, and the refusal names the reopen rather than an approval.
+    #[error(
+        "{actor:?} cannot reopen a handed-in task: only a person can (a hand-off of a task \
+         that already reported or passed reopens it first); use Reopen in the Tasks pane"
+    )]
+    ReopenNotHuman {
+        /// Who tried.
+        actor: Actor,
+    },
     /// An approval was recorded by something that is not a human.
-    #[error("{actor:?} cannot approve a pull request: only a human can")]
+    #[error("{actor} cannot approve a pull request: only a human can")]
     NotHuman {
         /// Who tried.
         actor: Actor,
     },
     /// A review was skipped by something that is not the engine.
-    #[error("{actor:?} cannot skip a review: only the engine can, when review is off")]
+    #[error("{actor} cannot skip a review: only the engine can, when review is off")]
     NotEngine {
         /// Who tried.
         actor: Actor,
     },
     /// A dismissal came from something that is not a person.
-    #[error("{actor:?} cannot dismiss a card: only a person or the engine can")]
+    #[error("{actor} cannot dismiss a card: only a person or the engine can")]
     DismissNotHuman {
         /// Who tried.
         actor: Actor,
@@ -583,7 +595,7 @@ pub enum RuleError {
     /// Dropping is how a task leaves the run's work without landing: the human
     /// decided nobody will do it. An orchestrator or an agent that could drop a
     /// task could mark away the work it was given, so only a human may.
-    #[error("{actor:?} cannot drop a task: only a human can")]
+    #[error("{actor} cannot drop a task: only a human can")]
     DropNotHuman {
         /// Who tried.
         actor: Actor,
@@ -615,7 +627,7 @@ pub enum RuleError {
     /// decision to strand that work, and their name is what the log keeps for
     /// it. An agent that could abandon its own run would close the tabs and
     /// walk away from the task it was given.
-    #[error("{actor:?} cannot abandon a run: only a human can")]
+    #[error("{actor} cannot abandon a run: only a human can")]
     AbandonNotHuman {
         /// Who tried.
         actor: Actor,
@@ -649,7 +661,7 @@ pub enum RuleError {
     /// A human ends a run, and so does the orchestrator, whose brief ends it
     /// with `shprd run finish` after the merge. An agent or the engine ending a
     /// run would close tabs nobody asked it to close.
-    #[error("{actor:?} cannot finish a run: only a human or the orchestrator can")]
+    #[error("{actor} cannot finish a run: only a human or the orchestrator can")]
     FinishNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -1400,7 +1412,7 @@ fn check_task_reopened(
     provenance: Provenance,
 ) -> Result<(), RuleError> {
     if provenance == Provenance::Required && !matches!(actor, Actor::Human) {
-        return Err(RuleError::NotHuman {
+        return Err(RuleError::ReopenNotHuman {
             actor: actor.clone(),
         });
     }
@@ -1736,7 +1748,17 @@ fn check_reported(
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
-    if found.status != TaskStatus::Working {
+    // A reopened attempt reads Queued until a start puts an agent on it, but the
+    // worker that handed in may still be live and hand in again.
+    let reopened = found.status == TaskStatus::Queued
+        && found
+            .latest_attempt()
+            .is_some_and(|current| current.reopened && current.n == attempt);
+    // A passed task whose worker is still at it may hand in again: the branch
+    // moved after the verdict, so the new head is reviewed afresh. Only a
+    // completed report does; anything else on a verdict is refused as before.
+    let rehand_in = found.status == TaskStatus::Passed && status == ReportStatus::Completed;
+    if found.status != TaskStatus::Working && !reopened && !rehand_in {
         let expected = match found.status {
             TaskStatus::Failed | TaskStatus::Passed => {
                 "Working. This attempt already has a verdict, so the engine starts the next \
@@ -1752,7 +1774,7 @@ fn check_reported(
         });
     }
     let current = expect_current_attempt(task, found, attempt)?;
-    if current.report.is_some() {
+    if current.report.is_some() && !rehand_in {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "an unreported attempt",
@@ -2597,7 +2619,12 @@ fn check_handed_off(
         && found
             .latest_attempt()
             .is_some_and(|attempt| attempt.stopped);
-    if found.status != TaskStatus::Working && !stopped_unreported {
+    // A reopened attempt waits Queued for an agent: handing it on is a start.
+    let reopened = found.status == TaskStatus::Queued
+        && found
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.reopened);
+    if found.status != TaskStatus::Working && !stopped_unreported && !reopened {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Working",
@@ -6045,6 +6072,55 @@ mod tests {
         assert!(reported.check_as(&Actor::Human, &request, 9_000).is_ok());
     }
 
+    /// SHP-19: a passed task's worker may hand in again at a new head, and the
+    /// hand-in sets the old verdict aside so the review is owed again.
+    #[test]
+    fn a_passed_task_may_be_handed_in_again_and_is_owed_a_review() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        assert_eq!(status(&state, "a"), TaskStatus::Passed);
+        let again = reported(7, "a", 1, &["src/a/x.rs"]);
+        assert!(
+            state
+                .check_as(&Actor::Orchestrator, &again.kind, 7_000)
+                .is_ok()
+        );
+        log.push(again);
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert_eq!(task.status, TaskStatus::Reported);
+        let attempt = task.latest_attempt().expect("attempt");
+        assert!(attempt.reviews.is_empty() && attempt.gates.is_empty());
+        // The review is then requested for the new head and its verdict passes
+        // the task again: the re-report feeds the same review workflow.
+        let request = review_requested(8, "a", 1, "codex/m1", false);
+        assert!(state.check_as(&Actor::Engine, &request.kind, 8_000).is_ok());
+        log.push(request);
+        log.push(passed_review(9, "a", 1, 8));
+        let state = folded(&log);
+        assert_eq!(status(&state, "a"), TaskStatus::Passed);
+        let attempt = state.tasks.get("a").and_then(|t| t.latest_attempt());
+        assert_eq!(attempt.map(|a| a.reviews.len()), Some(1));
+    }
+
+    /// SHP-19: only a completed report may follow a verdict.
+    #[test]
+    fn a_blocked_report_on_a_passed_task_is_still_refused() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        let state = folded(&log);
+        let mut blocked = reported(7, "a", 1, &["src/a/x.rs"]);
+        if let EventKind::Reported { status, .. } = &mut blocked.kind {
+            *status = ReportStatus::Blocked;
+        }
+        assert!(
+            state
+                .check_as(&Actor::Orchestrator, &blocked.kind, 7_000)
+                .is_err()
+        );
+    }
+
     /// SHP-118: the engine's re-pin moves the reviewed commit and only a passed
     /// task has a review to move.
     #[test]
@@ -6098,7 +6174,7 @@ mod tests {
             assert!(state.check_as(&Actor::Human, &kind, 9_000).is_ok());
             log.push(reopened(9, "a", 1));
             let state = folded(&log);
-            assert_eq!(status(&state, "a"), TaskStatus::Working);
+            assert_eq!(status(&state, "a"), TaskStatus::Queued);
             let attempt = state.tasks.get("a").and_then(|t| t.latest_attempt());
             let Some(attempt) = attempt else {
                 panic!("the attempt stays")
@@ -6122,7 +6198,7 @@ mod tests {
         for actor in [Actor::Engine, Actor::Orchestrator] {
             assert!(matches!(
                 state.check_as(&actor, &kind, 9_000),
-                Err(RuleError::NotHuman { .. })
+                Err(RuleError::ReopenNotHuman { .. })
             ));
         }
         // Wrong attempt.
@@ -6168,6 +6244,33 @@ mod tests {
         }
         let plain = ask_raised(3, "a", "q-1").kind;
         assert!(state.check_as(&agent, &plain, 9_000).is_ok());
+    }
+
+    /// SHP-3: an agent still cannot record a resource, and the refusal names
+    /// the actor in plain words rather than as a Rust debug value.
+    #[test]
+    fn an_agent_resource_record_is_refused_in_plain_words() {
+        let state = folded(&[started(1)]);
+        let kind = EventKind::Resource {
+            action: ResourceAction::Created,
+            kind: ResourceKind::Branch,
+            name: "integration/r1".to_string(),
+            task: None,
+        };
+        for id in ["claude", "worker-1"] {
+            let agent = Actor::Agent { id: id.to_string() };
+            let err = match state.check_as(&agent, &kind, 9_000) {
+                Err(err) => err,
+                Ok(()) => panic!("{id} recorded a resource"),
+            };
+            let text = err.to_string();
+            assert!(!text.contains("Agent {"), "{text}");
+            assert!(
+                text.starts_with(&format!("the agent {id} cannot record a resource")),
+                "{text}"
+            );
+        }
+        assert!(state.check_as(&Actor::Engine, &kind, 9_000).is_ok());
     }
 
     fn ask_raised(seq: u64, id: &str, ask: &str) -> Event {

@@ -501,7 +501,7 @@ test("SHP-236: the chat button sends the same single write", async () => {
   const herdr = await import("herdr");
   herdr.reset();
   const chat = new Chat();
-  chat.init({}, { sleep: async () => {}, notify: () => {}, timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) }, spawn: () => ({ cancel() {} }) });
+  chat.init({}, { focus_handle: () => ({ is_focused: () => false }), sleep: async () => {}, notify: () => {}, timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) }, spawn: () => ({ cancel() {} }) });
   chat.doc = ON_CODEX;
   chat.roster = ROSTER;
   chat.refresh = () => {};

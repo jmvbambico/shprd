@@ -22,6 +22,10 @@ import {
   growUp,
   mine,
   newestWindow,
+  excerptOf,
+  splitQuote,
+  withQuote,
+  type Quote,
   scrollDown,
   timeline,
   toolLine,
@@ -71,6 +75,8 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
   const [answerFailure, setAnswerFailure] = useState<string | null>(null);
   // A dialog answer the service refused for a stale password: held, asked inline, sent once after the login.
   const [heldAnswer, setHeldAnswer] = useState<{ id: string; option: number } | null>(null);
+  // The message the next send replies to, shown as a strip above the composer.
+  const [quote, setQuote] = useState<Quote | null>(null);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
@@ -113,6 +119,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
   // A different space starts with an empty composer and folds closed.
   useEffect(() => {
     setDraft("");
+    setQuote(null);
     setAnswered(null);
     setAnswerFailure(null);
     setOpened(new Set());
@@ -276,20 +283,40 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       return;
     }
     heldDraft.current = draft;
-    if (await send(draft)) {
+    if (await send(withQuote(quote, draft.trim()))) {
       setDraft("");
+      setQuote(null);
       pinned.current = true;
     }
   }
 
   async function sendAfterLogin() {
     if (await sendHeld()) {
+      setQuote(null);
       setDraft((now) => (now === heldDraft.current ? "" : now));
       pinned.current = true;
     }
   }
 
+  /** Reply to a message: its author and an excerpt go above the composer. */
+  function reply(message: ChatMessageDto, key: string) {
+    const author = mine(message) ? "You" : space === COORDINATOR ? coordinatorName : "Agent";
+    setQuote({ author, excerpt: excerptOf(splitQuote(message.text).body), key });
+    composer.current?.focus();
+  }
+
+  /** Scroll the quoted message into view, when it is among the rows drawn. */
+  function showQuoted(key: string) {
+    const node = Array.from(scroller.current?.querySelectorAll<HTMLElement>("[data-key]") ?? []).find((el) => el.dataset.key === key);
+    node?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }
+
   function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Escape" && quote !== null) {
+      event.preventDefault();
+      setQuote(null);
+      return;
+    }
     // Enter sends, as in the window's composer; Shift-Enter is a new line.
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -383,6 +410,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
                 message={row.message}
                 open={opened.has(row.key)}
                 onToggle={() => toggle(row.key)}
+                onReply={() => reply(row.message, row.key)}
               />
             ),
           )}
@@ -454,6 +482,23 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
 
       {needsPassword ? <InlinePassword client={client} onAccepted={() => void sendAfterLogin()} onCancel={dropHeld} /> : null}
 
+      {quote !== null ? (
+        <div className="chat-quote" data-testid="chat-quote" onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            setQuote(null);
+            composer.current?.focus();
+          }
+        }}>
+          <button type="button" className="chat-quote-body" aria-label={`Replying to ${quote.author}: show the message`} onClick={() => showQuoted(quote.key)}>
+            <strong className="chat-quote-author">{quote.author}</strong>
+            <span className="chat-quote-text">{quote.excerpt}</span>
+          </button>
+          <button type="button" className="quiet chat-quote-cancel" aria-label="Cancel reply" onClick={() => { setQuote(null); composer.current?.focus(); }}>
+            ×
+          </button>
+        </div>
+      ) : null}
+
       <form className="chat-composer" onSubmit={(event) => void submit(event)}>
         <textarea
           ref={composer}
@@ -474,17 +519,26 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
 }
 
 /** One message: its words, its tool calls, its time. */
-function Bubble({ message, rowKey, open, onToggle }: { message: ChatMessageDto; rowKey: string; open: boolean; onToggle: () => void }) {
-  const shown = useMemo(() => folding(message.text, open), [message.text, open]);
+function Bubble({ message, rowKey, open, onToggle, onReply }: { message: ChatMessageDto; rowKey: string; open: boolean; onToggle: () => void; onReply: () => void }) {
+  // A reply opens with its quote: drawn compactly above the words, not echoed in them.
+  const split = useMemo(() => (mine(message) ? splitQuote(message.text) : { quote: null, body: message.text }), [message]);
+  const shown = useMemo(() => folding(split.body, open), [split.body, open]);
   const html = useMemo(() => renderMarkdown(shown.text, mine(message)), [shown.text, message]);
   const time = when(message.at_ms);
   const files = message.attachments ?? [];
   return (
     <article className="chat-row" data-key={rowKey} data-from={message.role === "news" ? "news" : mine(message) ? "you" : "agent"}>
       {message.text.trim() !== "" || files.length > 0 ? (
+        <div className="chat-line">
         <div className="chat-bubble">
+          {split.quote !== null ? (
+            <blockquote className="chat-quoted" data-testid="chat-quoted">
+              {split.quote.author !== "" ? <strong>{split.quote.author}</strong> : null}
+              <span>{split.quote.excerpt}</span>
+            </blockquote>
+          ) : null}
           {/* The markup is DOMPurify's output: a short tag list, http(s) links only. */}
-          {message.text.trim() !== "" ? <div className="md" onClick={onCopyClick} dangerouslySetInnerHTML={{ __html: html }} /> : null}
+          {split.body.trim() !== "" ? <div className="md" onClick={onCopyClick} dangerouslySetInnerHTML={{ __html: html }} /> : null}
           {files.length > 0 ? (
             <ul className="chat-files">
               {files.map((path, index) => (
@@ -499,6 +553,12 @@ function Bubble({ message, rowKey, open, onToggle }: { message: ChatMessageDto; 
               {open ? WORDS.showLess : WORDS.showMore}
             </button>
           ) : null}
+        </div>
+        {message.role === "news" ? null : (
+          <button type="button" className="quiet chat-reply" aria-label="Reply" title="Reply" onClick={onReply}>
+            <span aria-hidden="true">↩</span> Reply
+          </button>
+        )}
         </div>
       ) : null}
       {message.tools.map((tool, index) => (

@@ -128,13 +128,55 @@ fn repair_state_excluded(path: &Path) -> Result<(), IntegrateError> {
     Ok(())
 }
 
+/// Puts a worktree that is not on the integration branch back on it, when that
+/// is safe.
+///
+/// A landing or a sync lets go of the branch by detaching `HEAD`
+/// ([`release_integration`]), so a detached `HEAD` at the branch's own tip in a
+/// clean worktree is the normal resting state, not a half state. Anything else
+/// — another branch, a detached `HEAD` at another commit, or uncommitted work —
+/// is refused with what is wrong and what to do about it.
+fn reattach_detached(
+    at: &Git,
+    path: &Path,
+    branch: &str,
+    checked_out: Option<&str>,
+) -> Result<(), IntegrateError> {
+    let bad = |detail: String| IntegrateError::BadState {
+        path: path.to_path_buf(),
+        branch: branch.to_string(),
+        detail,
+    };
+    if let Some(on) = checked_out {
+        return Err(bad(format!(
+            "it is on the branch {on:?}, not {branch:?}; switch it back or remove the worktree"
+        )));
+    }
+    let head = at.rev_parse("HEAD")?;
+    let tip = at.rev_parse(&format!("refs/heads/{branch}"))?;
+    if head != tip {
+        return Err(bad(format!(
+            "it is detached at {head}, but {branch:?} is at {tip}; the commits at the detached head would be lost, so move them onto the branch or remove the worktree"
+        )));
+    }
+    if !at.is_clean()? {
+        return Err(bad(
+            "it is detached and has uncommitted changes; commit or discard them, then try again"
+                .to_string(),
+        ));
+    }
+    at.run(&["switch", branch])?;
+    Ok(())
+}
+
 /// Opens, and on first use creates, the integration worktree of `run`.
 ///
 /// Both the branch `<namespace><run>/int` and the path
 /// `<root>/<repo_name>/<run>/_int` are created together or not at all, so a
 /// second call finds both and reports `created: false`. Anything in between —
 /// a branch with no worktree, a path with no branch, or a worktree sitting on
-/// another branch — is refused rather than repaired: shprd cannot tell whether
+/// another branch — is refused rather than repaired (a clean worktree detached
+/// at the branch's own tip is re-attached): shprd cannot tell whether
 /// a human is behind it.
 pub fn open_integration(
     repo: &Path,
@@ -150,13 +192,10 @@ pub fn open_integration(
     let path_exists = path.exists();
     match (branch_exists, path_exists) {
         (true, true) => {
-            let checked_out = Git::new(&path).current_branch()?;
+            let at = Git::new(&path);
+            let checked_out = at.current_branch()?;
             if checked_out.as_deref() != Some(branch.as_str()) {
-                return Err(IntegrateError::BadState {
-                    path,
-                    branch,
-                    detail: format!("it is on {checked_out:?}"),
-                });
+                reattach_detached(&at, &path, &branch, checked_out.as_deref())?;
             }
             repair_state_excluded(&path)?;
             Ok(IntegrationWorktree {

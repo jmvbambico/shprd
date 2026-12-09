@@ -248,6 +248,49 @@ export function outgoing(space: string, text: string): ChatSendDto | null {
   return words === "" ? null : { space: space || COORDINATOR, text: words };
 }
 
+/** How many characters of a quoted message the quote keeps. */
+export const QUOTE_MAX = 200;
+
+/** A message being replied to: who wrote it, a short excerpt, and which row it is. */
+export interface Quote {
+  author: string;
+  excerpt: string;
+  /** The row's key, so a click on the strip can scroll to the original. */
+  key: string;
+}
+
+/** The short one-line excerpt a quote carries: whitespace collapsed, cut at [`QUOTE_MAX`]. */
+export function excerptOf(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > QUOTE_MAX ? `${flat.slice(0, QUOTE_MAX - 1).trimEnd()}…` : flat;
+}
+
+/**
+ * The text a reply is sent as: the quoted message as a `> Author: excerpt`
+ * block, a blank line, then the person's words. The agent reads that block as
+ * the message being answered; the sent bubble takes it back out ([`splitQuote`]).
+ */
+export function withQuote(quote: Quote | null, words: string): string {
+  return quote === null ? words : `> ${quote.author}: ${quote.excerpt}\n\n${words}`;
+}
+
+/** A sent message taken apart: the quote it opens with (when it has one) and the person's own words. */
+export function splitQuote(text: string): { quote: { author: string; excerpt: string } | null; body: string } {
+  const lines = text.split("\n");
+  let n = 0;
+  while (n < lines.length && (lines[n] ?? "").startsWith(">")) {
+    n += 1;
+  }
+  // A quote block is closed by a blank line (or is the whole message).
+  if (n === 0 || (n < lines.length && (lines[n] ?? "").trim() !== "")) {
+    return { quote: null, body: text };
+  }
+  const quoted = lines.slice(0, n).map((line) => line.replace(/^>\s?/, "")).join(" ").trim();
+  const body = lines.slice(n).join("\n").trim();
+  const found = /^([^:\n]{1,40}): (.*)$/s.exec(quoted);
+  return { quote: found ? { author: found[1] ?? "", excerpt: found[2] ?? "" } : { author: "", excerpt: quoted }, body };
+}
+
 /** A stable key for a message, for its fold state and its row. */
 export function messageKey(message: ChatMessageDto): string {
   const tools = message.tools.map((tool) => `${tool.name}=${tool.summary}`).join("|");

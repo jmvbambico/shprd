@@ -486,3 +486,62 @@ fn a_branch_held_in_the_checkout_fails_with_gits_own_reason() {
         .and_then(|path| path.canonicalize().ok());
     assert_eq!(holder, repo.path.canonicalize().ok(), "the holder is found");
 }
+
+/// A clean worktree detached at its branch's own tip is the resting state
+/// after a release; opening re-attaches it with no error.
+#[test]
+fn open_integration_reattaches_a_clean_detached_head_at_the_tip() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let int = open(&repo, &layout);
+    git_in(&int.path, &["switch", "--detach"]);
+    let again = open(&repo, &layout);
+    assert!(!again.created);
+    assert_eq!(
+        shprd_git::git::Git::new(&again.path).current_branch().ok(),
+        Some(Some(int.branch.clone()))
+    );
+}
+
+/// A detached head at another commit holds work the branch does not: refused
+/// in words that say what is wrong and what to do.
+#[test]
+fn open_integration_refuses_a_detached_head_at_another_commit() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let int = open(&repo, &layout);
+    git_in(&int.path, &["switch", "--detach"]);
+    commit_in(&int.path, "stray.txt", "x\n", "stray");
+    match open_integration(&repo.path, &layout, "repo", "r1", "main") {
+        Ok(got) => panic!("must be refused, got {got:?}"),
+        Err(IntegrateError::BadState { detail, .. }) => {
+            assert!(detail.contains("detached at"), "{detail}");
+            assert!(detail.contains("move them onto the branch"), "{detail}");
+        }
+        Err(other) => panic!("expected BadState, got {other:?}"),
+    }
+}
+
+/// A dirty detached worktree is refused too, and left as it was.
+#[test]
+fn open_integration_refuses_a_dirty_detached_worktree() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let int = open(&repo, &layout);
+    git_in(&int.path, &["switch", "--detach"]);
+    if let Err(err) = std::fs::write(int.path.join("wip.txt"), "wip\n") {
+        panic!("write: {err}");
+    }
+    match open_integration(&repo.path, &layout, "repo", "r1", "main") {
+        Ok(got) => panic!("must be refused, got {got:?}"),
+        Err(IntegrateError::BadState { detail, .. }) => {
+            assert!(detail.contains("uncommitted changes"), "{detail}");
+        }
+        Err(other) => panic!("expected BadState, got {other:?}"),
+    }
+    assert!(int.path.join("wip.txt").exists());
+    assert_eq!(
+        shprd_git::git::Git::new(&int.path).current_branch().ok(),
+        Some(None)
+    );
+}

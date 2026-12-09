@@ -3382,10 +3382,23 @@ impl Worker {
         if head == decision.head {
             return Ok(None);
         }
-        // The same base the review packet's delta reads.
-        let base = run.review_base(self.local);
-        let delta =
-            shprd_git::changed::beyond_conflict_resolution(&self.repo, base, &decision.head, &head);
+        // The same base the review packet's delta reads: the branch the task
+        // lands into.
+        let base = if self.local {
+            run.review_base(true).to_string()
+        } else {
+            shprd_git::changed::landing_target(
+                self.forge(),
+                &attempt.branch,
+                run.review_base(false),
+            )
+        };
+        let delta = shprd_git::changed::beyond_conflict_resolution(
+            &self.repo,
+            &base,
+            &decision.head,
+            &head,
+        );
         if !matches!(&delta, Ok(Some(delta)) if delta.trim().is_empty()) {
             return Ok(None);
         }
@@ -4264,14 +4277,19 @@ impl Worker {
         // A landing is what a repository's `after_land` hook runs after: it is
         // read from the repository's committed file and does nothing without one.
         if outcome.is_landed() {
-            crate::after_land::landed(
-                &self.repo,
-                crate::after_land::Landing {
-                    task: task.to_string(),
-                    commit: head.to_string(),
-                    branch: base.to_string(),
-                },
-            );
+            // Whatever way the task landed (shprd's own squash, merge or
+            // rebase, or a merge made outside shprd), the hook gets the commit
+            // that is on the base branch afterwards: its fetched tip. The
+            // task's own head can be on no branch of the remote at all.
+            match crate::after_land::landing_after(&self.repo, task, base) {
+                Some(landing) => crate::after_land::landed(&self.repo, landing),
+                None => tracing::warn!(
+                    task,
+                    base,
+                    head,
+                    "the tip of the base branch could not be read; no after_land hook runs"
+                ),
+            }
         }
         Ok(event)
     }

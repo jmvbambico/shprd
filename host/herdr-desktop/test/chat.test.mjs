@@ -8,6 +8,7 @@
 // `send` and `refresh` with a client that records its calls, so nothing here
 // needs a window, a service or a transcript.
 
+import { FocusPool } from "../mods/lib/focuspool.js";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -55,6 +56,7 @@ import {
   shrinkWindow,
   windowed,
   bubble,
+  splitQuote,
   empty,
   fold,
   foldOlder,
@@ -264,6 +266,9 @@ function panel(answers = [page()]) {
   };
   const view = new Chat();
   view.cx = run.cx;
+  view.cx.focus_handle ??= () => ({ is_focused: () => false });
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  view.ensureHandles(WINDOW);
   view.space = COORDINATOR;
   view.client = client;
   view.chat = empty();
@@ -663,7 +668,7 @@ test("a read given up on changes nothing if it finishes late (SHPR-80)", async (
 
 // --- optimistic echo (m11-chat-latency) ---
 
-import { echoOf, normalize, settleEchoes, withEchoes } from "../mods/lib/chat.js";
+import { echoOf, nameSent, normalize, settleEchoes, withEchoes } from "../mods/lib/chat.js";
 
 test("a send shows the turn and empties the composer before the service answers", async () => {
   const { view } = panel([page({ messages: [] })]);
@@ -1358,12 +1363,14 @@ test("an image alone and two images each settle one echo", () => {
   assert.deepEqual(settleEchoes([two], [one], 100_200), [two], "a different number of files is another message");
 });
 
-test("an echo is matched on the file names, not just their count", () => {
+test("an echo is matched on the file count, not the names (SHP-4: the stored name is not the one the person saw)", () => {
   const sent = echoOf({ text: "see", attachments: [{ path: "/t/a.png", name: "a.png" }] }, 100_000);
   const same = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-a.png"] });
   const other = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-other.png"] });
   assert.deepEqual(settleEchoes([sent], [same], 100_200), []);
-  assert.deepEqual(settleEchoes([sent], [other], 100_200), [sent], "same words, another file: another turn");
+  assert.deepEqual(settleEchoes([sent], [other], 100_200), [], "a renamed stored copy is still this turn");
+  const two = normalize({ role: "user", text: "see", at_ms: 100_100, attachments: ["/x/1-a.png", "/x/2-b.png"] });
+  assert.deepEqual(settleEchoes([sent], [two], 100_200), [sent], "another number of files: another turn");
 });
 
 test("an echo no line matches is dropped after its grace once a line of its turn exists; a plain echo is not", () => {
@@ -1797,4 +1804,327 @@ test("bare-named spaces: served or coordinator-tab spaces are the coordinator's,
   assert.equal(taskView.space, "SHP-12");
   assert.equal(taskView.taskTab, true);
   assert.equal(taskView.canSwitch, true);
+});
+
+// ---- SHP-7: reply to a message ----
+
+/** Draws the row of `message` and answers its recorded elements. */
+function drawRow(view, message) {
+  const row = timeline(fold(empty(), page({ messages: [message] })), []).find((r) => r.kind === "message");
+  view.handleSlot = 0;
+  record(true);
+  try {
+    return { row, nodes: walk(view.message(herdr.theme(), row)) };
+  } finally {
+    record(false);
+  }
+}
+
+const SAID = { role: "assistant", text: "The build is\nfinished and green.", tools: [], at_ms: 1 };
+
+test("hovering a bubble shows Reply beside it, and pressing it quotes that message above the composer", () => {
+  const { view } = panel([page()]);
+  let drawn = drawRow(view, SAID);
+  assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false, "no Reply until the pointer is over the row");
+  const hover = drawn.nodes.find((n) => n.hover).hover;
+  hover(true, { notify() {} });
+  drawn = drawRow(view, SAID);
+  const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
+  assert.ok(reply?.click, "Reply is a button");
+  reply.click({}, { notify() {}, stop_propagation() {} });
+  assert.deepEqual(view.quote, { author: "the coordinator", excerpt: "The build is finished and green.", key: drawn.row.key });
+  record(true);
+  try {
+    const strip = walk(view.quoteStrip(herdr.theme()));
+    const words = strip.flatMap((n) => n.kids.filter((k) => typeof k === "string"));
+    assert.ok(words.includes("the coordinator") && words.includes("The build is finished and green."));
+    // The × cancels it, and so does Esc in the composer.
+    strip.find((n) => n.idv === "chat-quote-x").click({}, { notify() {}, stop_propagation() {} });
+    assert.equal(view.quote, null);
+    assert.equal(view.quoteStrip(herdr.theme()), null);
+  } finally {
+    record(false);
+  }
+  // The person's own message can be replied to too, and is named "You".
+  view.reply({ message: { role: "user", text: "ship it" }, key: "k" });
+  assert.equal(view.quote.author, "You");
+  view.cancelQuote();
+  assert.equal(view.quote, null);
+});
+
+test("the Reply control is labelled, focusable, and Enter or Space press it; a focused row shows it without hover", () => {
+  const { view } = panel([page()]);
+  const focused = new Set();
+  let rendering = false;
+  view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  view.ensureHandles(4);
+  rendering = true;
+  let drawn = drawRow(view, SAID);
+  assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false);
+  focused.add(view.handles.get(0, 0));
+  drawn = drawRow(view, SAID);
+  const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
+  assert.ok(reply, "a focused row shows Reply with no hover");
+  assert.equal(reply.tip, "Reply to this message");
+  assert.ok(reply.keydown, "Reply handles keys");
+  for (const key of ["enter", " "]) {
+    view.cancelQuote();
+    reply.keydown({ key }, { notify() {}, stop_propagation() {} });
+    assert.equal(view.quote?.excerpt, "The build is finished and green.", `${JSON.stringify(key)} presses Reply`);
+  }
+  view.cancelQuote();
+  reply.keydown({ key: "a" }, { notify() {}, stop_propagation() {} });
+  assert.equal(view.quote, null);
+});
+
+test("Reply works from the keyboard: the quote command replies to the newest message", () => {
+  const { view } = panel([page()]);
+  view.chat = fold(empty(), page({ messages: [{ ...SAID, text: "older" }, { ...SAID, text: "newest", at_ms: 2 }] }));
+  view.shownRows = timeline(view.chat, []);
+  view.command("quote", view.cx);
+  assert.equal(view.quote.excerpt, "newest");
+  view.command("quote:2", view.cx);
+  assert.equal(view.quote.excerpt, "older");
+  view.command("unquote", view.cx);
+  assert.equal(view.quote, null);
+});
+
+test("a reply is sent with the quote as a '> ' block before the words, and the strip is cleared", async () => {
+  const { view, calls } = panel([page({ messages: [] })]);
+  view.quote = { author: "the coordinator", excerpt: "The build is finished and green.", key: "k" };
+  view.input.set_value("  great  ");
+  await view.send();
+  const posted = calls.find((call) => call.method === "POST");
+  assert.equal(posted.body.text, "> the coordinator: The build is finished and green.\n\ngreat");
+  assert.equal(view.quote, null);
+  assert.equal(outgoing(COORDINATOR, "", [], { author: "a", excerpt: "b" }), null, "a quote alone is not a message");
+  const withFile = outgoing(COORDINATOR, "see", [{ path: "/x/a.png", name: "a.png" }], { author: "a", excerpt: "b" });
+  assert.equal(withFile.text, "> a: b\n\nsee");
+  assert.equal(withFile.attachments.length, 1, "it works with attachments");
+});
+
+test("a refused reply gives the quote back with the words", async () => {
+  const { view } = panel([page({ messages: [] })]);
+  view.quote = { author: "You", excerpt: "x", key: "k" };
+  view.input.set_value("hello");
+  view.client.call = async () => {
+    const error = new Error("no open pane");
+    error.name = "ServiceError";
+    throw error;
+  };
+  await view.send();
+  assert.equal(view.input.value(), "hello");
+  assert.equal(view.quote.excerpt, "x");
+});
+
+test("a sent reply draws its quote compactly above the words and does not say it twice", () => {
+  const { view } = panel([page()]);
+  const sent = { role: "user", text: "> the coordinator: The build is finished.\n\ngreat work", tools: [], at_ms: 1 };
+  const { nodes } = drawRow(view, sent);
+  const words = nodes.flatMap((n) => n.kids.filter((k) => typeof k === "string"));
+  assert.equal(words.filter((w) => w.includes("The build is finished.")).length, 1, "the quote shows once");
+  assert.ok(nodes.some((n) => String(n.idv).startsWith("chat-quoted-")));
+  assert.equal(words.some((w) => w.includes("> ")), false, "no raw '> ' marker");
+  assert.deepEqual(splitQuote(sent.text), { quote: { author: "the coordinator", excerpt: "The build is finished." }, body: "great work" });
+  assert.deepEqual(splitQuote("plain"), { quote: null, body: "plain" });
+});
+
+test("SHP-4: an echo with an attachment is confirmed when the stored name and the blank lines differ", () => {
+  const sent = { text: "first\n\nsecond", attachments: [{ path: "/Users/x/Desktop/Screenshot 2026-12-09 at 11.54.10 AM.png", name: "Screenshot 2026-12-09 at 11.54.10 AM.png" }] };
+  const echo = echoOf(sent, 1000);
+  const line = { role: "user", at_ms: 1500, text: "first\nsecond", attachments: ["/run/att/3-Screenshot_2026-12-09_at_11.58.35_AM.png"] };
+  assert.deepEqual(settleEchoes([echo], [line], 1600), [], "one bubble, not two");
+  // the same turn again with an uploaded file (no path)
+  const up = echoOf({ text: "hi", attachments: [{ upload: "u1", name: "Screenshot 2026-12-09 at 11.54.10 AM.png" }] }, 1000);
+  assert.deepEqual(settleEchoes([up], [{ role: "user", at_ms: 1500, text: "hi", attachments: ["/a/1-x_y.png"] }], 1600), []);
+  // a different number of files is another turn
+  assert.equal(settleEchoes([echo], [{ ...line, attachments: ["/a/1.png", "/a/2.png"] }], 1600).length, 1);
+});
+
+test("a confirmed message keeps the file name the person saw, with a blank line in the words", () => {
+  const seen = "Screenshot 2026-12-09 at 11.54.10 AM.png";
+  const sent = echoOf({ text: "look\n\nhere", attachments: [{ path: "/Users/x/Desktop/" + seen, name: seen }] }, 100_000);
+  const turn = normalize({ role: "user", text: "look\nhere", at_ms: 100_200, attachments: [SHOT] });
+  const [shown] = nameSent([sent], [turn]);
+  assert.deepEqual(shown.attachments, [{ path: SHOT, name: seen }], "the stored path, the sent name");
+  assert.deepEqual(settleEchoes([sent], [shown], 100_300), [], "and the echo is gone: one bubble");
+  assert.equal(nameSent([], [turn])[0], turn, "a message nobody sent is untouched");
+});
+
+test("rows past the first window already have row and Reply handles once the messages are held, none made in render", () => {
+  const { view } = panel([page()]);
+  let rendering = false;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  const messages = Array.from({ length: WINDOW + 40 }, (_, i) => ({ role: "assistant", text: `m${i}`, tools: [], at_ms: i + 1 }));
+  view.chat = { ...view.chat, messages };
+  view.syncHandles();
+  assert.ok(view.handles.size >= WINDOW + 40);
+  // Keyboard focus reaches a row past the first window: render shows its Reply.
+  const slot = WINDOW + 10;
+  focused.add(view.handles.get(slot, 0));
+  const row = timeline(fold(empty(), page({ messages: [SAID] })), []).find((r) => r.kind === "message");
+  view.handleSlot = slot;
+  rendering = true;
+  record(true);
+  let nodes;
+  try {
+    nodes = walk(view.message(herdr.theme(), row));
+  } finally {
+    record(false);
+  }
+  assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past the first window shows Reply");
+});
+
+test("Reply is reachable by keyboard on a row past 600: Tab through the rows, Enter presses Reply, no handle made in render", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  let rendering = false;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  const messages = Array.from({ length: 700 }, (_, i) => ({ role: "assistant", text: `m${i}`, tools: [], at_ms: i + 1 }));
+  view.chat = fold(empty(), page({ messages }));
+  view.syncHandles();
+  // The person has scrolled up through the whole chat: the drawn window holds every row.
+  view.following = false;
+  view.win = 700;
+  view.topMsg = view.chat.messages[0];
+  // Draws the view and lists the controls that take focus, in draw order.
+  const drawStops = () => {
+    rendering = true;
+    record(true);
+    try {
+      return walk(view.render()).filter((n) => n.focus);
+    } finally {
+      record(false);
+      rendering = false;
+    }
+  };
+  // The window's Tab key: focus moves to the next control that tracks a handle.
+  const tab = () => {
+    const stops = drawStops();
+    const at = stops.findIndex((n) => focused.has(n.focus));
+    const next = stops[at + 1];
+    assert.ok(next, "Tab finds a next stop");
+    focused.clear();
+    focused.add(next.focus);
+  };
+  // Start on the first row past row 600 (message 600), then Tab forward to message 650's Reply.
+  drawStops();
+  const key650 = view.shownRows.filter((r) => r.kind === "message")[650].key;
+  focused.add(view.handles.get(600, 0));
+  let reply = null;
+  for (let step = 0; step < 200 && reply === null; step++) {
+    const on = drawStops().find((n) => focused.has(n.focus));
+    assert.ok(on, "a stop holds focus");
+    if (on.idv === `chat-reply-${key650}`) reply = on;
+    else tab();
+  }
+  assert.ok(reply, "Tab reaches the Reply of the row at 650");
+  assert.ok(reply.kids.includes("↩ Reply") && reply.keydown, "that Reply is shown and handles keys");
+  reply.keydown({ key: "enter" }, { notify() {}, stop_propagation() {} });
+  assert.equal(view.quote?.excerpt, "m650", "Enter on the focused Reply quotes message 650");
+  assert.ok(view.handles.size >= 700);
+});
+
+// Herdr refuses cx.focus_handle() while a view renders. The stub View enforces it at
+// runtime (test/stub-gpui.js), so these render the whole chat, not a source scan.
+function manyRows(n) {
+  return Array.from({ length: n }, (_, i) => ({ role: i % 2 ? "user" : "assistant", text: `message ${i}`, tools: [], at_ms: i + 1 }));
+}
+
+test("rendering a chat with more rows than WINDOW, keyboard focus past the first window, creates no focus handle", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  let made = 0;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    made += 1;
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.chat = fold(empty(), page({ messages: manyRows(WINDOW + 40) }));
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  view.syncHandles();
+  const before = made;
+  view.win = WINDOW + 30;
+  view.syncHandles();
+  focused.add(view.handles.get(WINDOW + 5, 0));
+  focused.add(view.handles.get(WINDOW + 20, 1));
+  const after = made;
+  view.render();
+  view.render();
+  assert.equal(made, after, "render made no handle");
+  assert.ok(after >= before && view.handles.size >= WINDOW + 30);
+});
+
+test("the guard fails a render that calls ensureHandles", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  view.chat = fold(empty(), page({ messages: manyRows(3) }));
+  view.cx.focus_handle = () => ({ is_focused: () => false });
+  const render = view.render;
+  // A render that tops the pool up, as the regression did.
+  view.render = function bad(...a) {
+    return render.apply(this, a);
+  };
+  const View = Object.getPrototypeOf(Chat.prototype).constructor;
+  class Bad extends View {
+    render() {
+      this.handles = new FocusPool(() => this.cx.focus_handle(), 2);
+      this.ensureHandles(2);
+      return null;
+    }
+  }
+  Bad.prototype.ensureHandles = Chat.prototype.ensureHandles;
+  const bad = new Bad();
+  bad.cx = view.cx;
+  bad.handles = new FocusPool(() => bad.cx.focus_handle(), 2);
+  assert.throws(() => bad.render(), /focus_handle\(\) cannot run during render/);
+});
+
+test("SHP-20: the coordinator's chat switches to its terminal whatever the tab is named or the park label says", () => {
+  // Live: the space is bare-named `shprd`, the coordinator's terminal sits in a tab titled `Claude Code`,
+  // and the chat pane id changed with a layout reload, so no park label matches it.
+  const spaces = [{ id: "sp1", name: "shprd", folder: "/r/shprd", tabs: [{ id: "tab-9", name: "Claude Code" }] }];
+  const terminals = [
+    { address: "t3f4", state: "live", labels: { "shprd.role": "coordinator", "herdr.space": "sp1", "shprd.chat": "pOLD" } },
+    { address: "tx", state: "live", labels: { "shprd.role": "coordinator", "herdr.space": "sp2" } },
+  ];
+  const chat = { pane: "pNEW", mod: CHAT_MOD, tab: "tab-9", props: {} };
+  const view = paneChat({ pane: chat, terminals, spaces });
+  assert.equal(view.canSwitch, true);
+  assert.equal(view.agent, "t3f4");
+  assert.equal(view.chatOnly, false);
+  assert.equal(paneChat({ pane: chat, terminals: [{ ...terminals[0], state: "gone" }], spaces }).canSwitch, false, "not running: no switch");
+  // A task's chat is unchanged.
+  const task = [{ id: "sp1", name: "shprd", tabs: [{ id: "tbT", name: "T1" }] }];
+  const worker = [{ address: "tw", state: "live", labels: { "shprd.task": "T1", "shprd.role": "worker" } }, terminals[0]];
+  const t = paneChat({ pane: { pane: "p5", mod: CHAT_MOD, tab: "tbT" }, terminals: worker, spaces: task });
+  assert.equal(t.agent, "tw");
+  assert.equal(t.taskTab, true);
 });

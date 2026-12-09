@@ -654,13 +654,16 @@ export default class Tabs extends View {
     // The shown tab is the sheet's top edge: its program's surface, its ink.
     const t = row.active && surface ? surfaceInk(base, surface) : base;
     const fill = row.tone === "dim" ? t.dim : (colors[row.color ?? row.tone] ?? t.dim);
-    const sheet = row.active ? surface ?? t.background : t.chrome;
+    const sheet = row.active ? surface ?? t.background : t.hover;
     const line = sheet;
     return h_flex()
       .id(`tab-${row.id}`)
-      .h(row.active ? 36 : 24)
-      .when(row.active, (el) => el.self_end().px(14).rounded_t(10))
-      .when(!row.active, (el) => el.px(8).rounded(RADIUS.control))
+      // Every tab is the same shape on the same baseline: 36 px, rounded top corners,
+      // square bottom on the strip. The inactive ones are only dimmer.
+      .h(36)
+      .self_end()
+      .px(14)
+      .rounded_t(10)
       .flex_none()
       .gap(6)
       .items_center()
@@ -668,7 +671,9 @@ export default class Tabs extends View {
       .text_size(TEXT.body)
       .text_color(row.active ? t.foreground : t.muted)
       .cursor_pointer()
-      .when(!row.active, (el) => el.hover((style) => style.bg(t.hover)))
+      .when(!row.active, (el) =>
+        el.hover((style) => style.bg(t.selected).text_color(t.foreground)),
+      )
       .on_mouse_down("left", (event, cx) => {
         cx?.stop_propagation?.();
         this.pressed = row;

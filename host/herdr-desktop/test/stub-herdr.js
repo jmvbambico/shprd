@@ -302,6 +302,11 @@ export function keys() {
   return [];
 }
 
+/** `commands()`: Herdr's command list; none in a test. */
+export function commands() {
+  return [];
+}
+
 /** Herdr's own settings, as `settings()` answers: a test has none. */
 export let SETTINGS = {};
 export function setSettings(next) {

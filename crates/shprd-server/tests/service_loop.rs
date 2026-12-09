@@ -526,3 +526,33 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
         "an ask closes nothing"
     );
 }
+
+/// `tasks.merge = "checks"` named by the settings alone: a task that passed its
+/// review lands on its own pass, with no Accept and no card for a person (`ask`
+/// is covered above, and its Accept by `accepting_is_allowed_where_the_policy_asks`).
+#[test]
+fn a_passed_task_under_checks_lands_on_its_own_pass_with_no_card() {
+    let fixture = Fixture::new();
+    fixture.settings("checks");
+    fixture.add_task("T1");
+    let worker = fixture.worker();
+    worker.tick().expect("the review pass ran");
+    worker.tick().expect("the verdict pass ran");
+    assert_eq!(
+        fixture.state().tasks.get("T1").map(|task| task.status),
+        Some(TaskStatus::Passed)
+    );
+    let landing = worker.tick().expect("the landing pass ran");
+    assert_eq!(
+        actions(&landing),
+        vec!["land:T1".to_string()],
+        "{landing:?}"
+    );
+    assert!(landing.steps[0].ok, "{landing:?}");
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks.get("T1").map(|task| task.status),
+        Some(TaskStatus::Integrated)
+    );
+    assert!(state.escalations.is_empty(), "{:?}", state.escalations);
+}

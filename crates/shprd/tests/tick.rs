@@ -824,3 +824,40 @@ fn two_passes_at_once_start_a_queued_task_exactly_once() {
         assert!(!waiting, "no Waiting line: {events:?}");
     }
 }
+
+#[test]
+fn tick_defers_with_one_line_while_the_service_runs_and_serve_and_watch_refuse() {
+    let fixture = Fixture::new("auto");
+    // Stand in for the running service: hold the repository's engine lock from
+    // this process, as `shprd serve` does, and name a claim.
+    let dir = fixture.root.join(".shprd");
+    std::fs::create_dir_all(&dir).expect("mkdir .shprd");
+    let lock = std::fs::File::create(dir.join("engine.lock")).expect("create the lock");
+    lock.lock().expect("hold the engine lock");
+    std::fs::write(
+        dir.join("engine.json"),
+        format!("{{\"pid\":{},\"home\":\"x\"}}", std::process::id()),
+    )
+    .expect("write the claim");
+
+    let output = fixture.run(&["tick", "--once"]);
+    assert_eq!(output.status.code(), Some(0), "tick exits 0");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.trim_end(),
+        "the service for this repository starts and lands tasks"
+    );
+    assert!(!stdout.contains("refused") && !stdout.contains("pid"));
+    assert!(output.stderr.is_empty(), "tick prints nothing on stderr");
+
+    for verb in ["serve", "watch"] {
+        let output = fixture.run(&[verb]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{verb}: {stderr}");
+        assert!(
+            stderr.contains("refused") && stderr.contains("already running"),
+            "{verb}: {stderr}"
+        );
+    }
+    drop(lock);
+}

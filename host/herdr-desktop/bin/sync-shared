@@ -50,6 +50,7 @@ mods_for() {
     link.js) echo "shprd-link" ;;
     jump.js) echo "shprd-jump" ;;
     keybinds.js) echo "shprd-keybinds" ;;
+    focuspool.js) echo "shprd-chat" ;;
     asks.js) echo "shprd-chat shprd-status" ;;
     chat.js) echo "shprd-chat shprd-pane" ;;
     *) echo "no mod list for $1" >&2; exit 2 ;;

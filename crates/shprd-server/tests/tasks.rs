@@ -688,6 +688,43 @@ async fn changes_after_another_task_landed_list_only_this_tasks_files() {
     );
 }
 
+/// A task that merged the integration branch after another task landed on it
+/// is measured from that merge, so the card shows only its own files.
+#[tokio::test]
+async fn changes_of_a_task_that_merged_the_moved_base_list_only_its_own_files() {
+    let fixture = with_a_task_branch();
+    let root = fixture.repo.path().to_path_buf();
+    git(&root, &["checkout", "-q", "shprd/r1/T1"]);
+    git(
+        &root,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge base",
+            "integration/m10",
+        ],
+    );
+    git(&root, &["checkout", "-q", "integration/m10"]);
+    fs::write(root.join("later.txt"), "later\n").expect("a later file");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "landed after the merge"]);
+
+    let reply = fixture
+        .send(Method::GET, "/api/tasks/T1/changes", None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let body = reply.json();
+    let paths: Vec<&str> = body["files"]
+        .as_array()
+        .expect("the files")
+        .iter()
+        .map(|file| file["path"].as_str().expect("a path"))
+        .collect();
+    assert_eq!(paths, vec!["kept.txt", "new.txt"], "{body}");
+}
+
 #[tokio::test]
 async fn a_task_with_no_attempt_has_nothing_to_compare() {
     let fixture = Fixture::new();
@@ -914,7 +951,7 @@ async fn a_reopen_moves_a_handed_in_task_back_to_working_and_refuses_a_working_o
         .act(json!({"kind": "task.reopen", "task": "T1"}))
         .await;
     assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
-    assert_eq!(reopened.json()["task"]["status"], json!("working"));
+    assert_eq!(reopened.json()["task"]["status"], json!("queued"));
     let recorded = fixture
         .events()
         .into_iter()
@@ -929,6 +966,145 @@ async fn a_reopen_moves_a_handed_in_task_back_to_working_and_refuses_a_working_o
         .act(json!({"kind": "task.reopen", "task": "nope"}))
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{:?}", unknown.body);
+}
+
+#[tokio::test]
+async fn a_reopen_starts_an_agent_on_the_task_and_a_start_that_fails_does_not_undo_it() {
+    for (answer, label) in [(Ok("started"), "starts"), (Err("no slot"), "fails")] {
+        let fixture = with_a_working_task();
+        append(
+            &fixture,
+            EventKind::Reported {
+                task: "T1".to_string(),
+                attempt: 1,
+                status: shprd_core::event::ReportStatus::Completed,
+                summary: "done".to_string(),
+                tests: Vec::new(),
+                checks: Vec::new(),
+                changed_paths: Vec::new(),
+                commit: None,
+                skills_used: Vec::new(),
+                proofs: Vec::new(),
+            },
+        );
+        let (engine, started, _) = recording_engine(answer);
+        let fixture = Fixture {
+            app: fixture.app.with_engine(engine),
+            ..fixture
+        };
+        let reopened = fixture
+            .act(json!({"kind": "task.reopen", "task": "T1"}))
+            .await;
+        assert_eq!(
+            reopened.status,
+            StatusCode::OK,
+            "{label}: {:?}",
+            reopened.body
+        );
+        assert_eq!(
+            calls(&started)
+                .iter()
+                .map(|(_, task)| task.as_str())
+                .collect::<Vec<_>>(),
+            vec!["T1"],
+            "{label}: the reopen asks the host for an agent on the task"
+        );
+        assert!(
+            fixture
+                .events()
+                .into_iter()
+                .any(|event| matches!(event.kind, EventKind::TaskReopened { .. })),
+            "{label}: the reopen is recorded"
+        );
+        // No agent was recorded as started, so the board must not read Working:
+        // the task waits Queued and the next pass retries the start.
+        let state = shprd_core::state::RunState::fold(&fixture.events()).expect("the log folds");
+        assert_eq!(
+            state.tasks.get("T1").map(|task| task.status),
+            Some(shprd_core::state::TaskStatus::Queued),
+            "{label}: a reopen with no agent yet is not Working"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reopen_whose_worker_is_still_live_starts_no_second_agent() {
+    let fixture = with_a_working_task();
+    append(
+        &fixture,
+        EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: shprd_core::event::ReportStatus::Completed,
+            summary: "done".to_string(),
+            tests: Vec::new(),
+            checks: Vec::new(),
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        },
+    );
+    let (engine, started, _) = recording_engine(Ok("started"));
+    let engine = engine.with_live_check(Arc::new(|_| Some(["T1".to_string()].into())));
+    let fixture = Fixture {
+        app: fixture.app.with_engine(engine),
+        ..fixture
+    };
+    let reopened = fixture
+        .act(json!({"kind": "task.reopen", "task": "T1"}))
+        .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    assert!(calls(&started).is_empty(), "no second agent is started");
+    assert!(
+        fixture
+            .events()
+            .into_iter()
+            .any(|event| matches!(event.kind, EventKind::TaskReopened { .. })),
+        "the reopen is recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_reopen_closes_the_proposal_card_that_asked_for_it() {
+    let fixture = with_a_working_task();
+    append(
+        &fixture,
+        EventKind::Reported {
+            task: "T1".to_string(),
+            attempt: 1,
+            status: shprd_core::event::ReportStatus::Completed,
+            summary: "done".to_string(),
+            tests: Vec::new(),
+            checks: Vec::new(),
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        },
+    );
+    append(
+        &fixture,
+        EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "propose-reopen-1".to_string(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: "reopen T1?\nreason: more to do".to_string(),
+            options: vec!["confirm reopen".to_string(), "leave it".to_string()],
+            created_at_ms: 1,
+            expires_at_ms: None,
+        },
+    );
+    let reopened = fixture
+        .act(json!({"kind": "task.reopen", "task": "T1"}))
+        .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    let state = shprd_core::state::RunState::fold(&fixture.events()).expect("the log folds");
+    let card = state
+        .asks
+        .get(&("T1".to_string(), "propose-reopen-1".to_string()))
+        .expect("the card");
+    assert!(card.answer.is_some(), "the card is closed: {card:?}");
 }
 
 #[tokio::test]
@@ -1425,7 +1601,7 @@ async fn accepting_a_task_with_no_attempt_is_refused() {
 
 #[tokio::test]
 async fn accepting_is_refused_where_nothing_waits_for_an_acceptance() {
-    let fixture = with_a_task_branch().settings("[tasks]\nmerge = \"auto\"\n");
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"auto\"\n");
     let reply = fixture
         .act(json!({"kind": "task.accept", "task": "T1"}))
         .await;
@@ -1596,6 +1772,43 @@ async fn a_ready_task_waits_for_the_person_where_the_policy_asks() {
 #[tokio::test]
 async fn accepting_is_allowed_where_the_policy_asks() {
     let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+#[tokio::test]
+async fn accepting_is_refused_where_the_task_lands_by_itself() {
+    for policy in ["checks", "auto"] {
+        let fixture =
+            passed(with_a_task_branch()).settings(&format!("[tasks]\nmerge = \"{policy}\"\n"));
+        let reply = fixture
+            .act(json!({"kind": "task.accept", "task": "T1"}))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::CONFLICT,
+            "{policy}: {:?}",
+            reply.body
+        );
+    }
+}
+
+/// A protected branch asks whatever `tasks.merge` says: the board offers the
+/// Accept and the Accept is taken, so the two agree.
+#[tokio::test]
+async fn accept_is_taken_where_a_protected_branch_asks_under_checks() {
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"checks\"\n");
+    std::fs::create_dir_all(fixture.repo.path().join(".shprd")).expect("dir");
+    std::fs::write(
+        fixture.repo.path().join(".shprd").join("config.toml"),
+        "[land]\nprotected = [\"integration/m10\"]\n",
+    )
+    .expect("config");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["awaits_accept"], json!(true), "{task}");
     let reply = fixture
         .act(json!({"kind": "task.accept", "task": "T1"}))
         .await;
