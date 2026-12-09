@@ -66,6 +66,8 @@ import {
   coordinatorDown,
   echoOf,
   empty,
+  excerptOf,
+  splitQuote,
   firstCard,
   keyAction,
   lineCount,
@@ -301,6 +303,10 @@ export default class Chat extends View {
     }));
     /** What the person attached to the message being written: `{ path, name, image, temp }`. */
     this.files = [];
+    /** The message the next send replies to: `{ author, excerpt, key }`, or null. */
+    this.quote = null;
+    /** The row the pointer is over (its Reply action shows), or null. */
+    this.hoverKey = null;
     this.fileError = null;
     this.boxFocused = false;
     this.enterAt = 0;
@@ -350,7 +356,7 @@ export default class Chat extends View {
 
   /**
    * One command by name: `focus` (the keyboard goes to the box), `type:<words>` (as typing),
-   * `enter` (what the Enter key calls), `send` (what the send button calls), `attach:<path>`,
+   * `enter` (what the Enter key calls), `quote[:<n>]` (reply to the n-th newest message, as Reply and Alt+R do), `unquote` (cancel the reply, as the × and Esc do), `send` (what the send button calls), `attach:<path>`,
    * `menu` (the model menu), `pick:<agent>:<model>[:<effort>]` (what the menu's answer does),
    * `terminal` (the Terminal view of the switch), `choose:<n>` and `reply:<words>` (press the waiting terminal question's n-th button, or answer it
    * with words, as the card's own button and Send do), `button:<label>` (press the shown card's button of that name, as a click does), `stop`, `mic`.
@@ -362,6 +368,8 @@ export default class Chat extends View {
     else if (name === "type") this.input.replace(arg);
     else if (name === "enter") this.enter();
     else if (name === "send") this.send();
+    else if (name === "quote") this.replyTo(Number(arg) || 1);
+    else if (name === "unquote") this.cancelQuote();
     else if (name === "attach") this.addFiles(files.entries([arg]));
     else if (name === "menu") this.openModelMenu(this.pickRec.at ?? null);
     else if (name === "pick") {
@@ -752,6 +760,8 @@ export default class Chat extends View {
     this.following = true;
     this.hold = null;
     this.opened = kept?.opened ?? new Set();
+    this.quote = null;
+    this.hoverKey = null;
     this.refusal = null;
     this.answerRefusal = null;
     this.typing = null;
@@ -1011,6 +1021,47 @@ export default class Chat extends View {
     this.refresh();
   }
 
+  /**
+   * Reply to a message: its author and an excerpt go above the composer, and the
+   * next send quotes it. `back` counts from the newest message (1 is the newest).
+   */
+  replyTo(back = 1) {
+    const list = (this.shownRows ?? []).filter((row) => row.kind === "message" && row.message.role !== "news");
+    const row = list[list.length - Math.max(1, back)];
+    if (row) this.reply(row);
+  }
+
+  /** Puts a row's message above the composer as the one being replied to. */
+  reply(row) {
+    const message = row.message;
+    const author = mine(message) ? "You" : this.space === COORDINATOR ? this.coordinatorName() : "Agent";
+    this.quote = { author, excerpt: excerptOf(splitQuote(message.text).body), key: row.key };
+    this.input.focus();
+    this.cx.notify();
+  }
+
+  /** Takes the quote off the message being written. */
+  cancelQuote() {
+    this.quote = null;
+    this.input.focus();
+    this.cx.notify();
+  }
+
+  /** Scrolls to the quoted message, when it is among the rows drawn. */
+  showQuoted() {
+    const at = (this.shownRows ?? []).findIndex((row) => row.key === this.quote?.key);
+    if (at >= 0) {
+      this.scroll.scroll_to_item(at);
+      this.following = false;
+      this.cx.notify();
+    }
+  }
+
+  /** What the person calls the coordinator (its role's name), for a quote's author. */
+  coordinatorName() {
+    return "the coordinator";
+  }
+
   /** Adds files to the message being written (a path once). */
   addFiles(list) {
     for (const file of list) {
@@ -1120,7 +1171,8 @@ export default class Chat extends View {
    * files back to the composer, with the reason.
    */
   async send() {
-    const body = outgoing(this.space, this.input.value(), this.files ?? []);
+    const quoted = this.quote;
+    const body = outgoing(this.space, this.input.value(), this.files ?? [], quoted);
     if (body === null) return;
     if (!(this.client || (await ensureClient(this)))) {
       this.refusal = downNotice();
@@ -1146,6 +1198,7 @@ export default class Chat extends View {
     this.refusal = null;
     this.input.set_value("");
     this.files = [];
+    this.quote = null;
     this.fileError = null;
     this.pinned = "bottom";
     this.cx.notify();
@@ -1159,7 +1212,7 @@ export default class Chat extends View {
         // can, so it uploads the bytes and sends once more naming the uploads.
         if (!files.isSyncing(err)) throw err;
         sentFiles = await files.uploadBytes(this.client, taken);
-        reply = await this.client.call("POST", "/api/chat", { body: outgoing(this.space, typed, sentFiles) });
+        reply = await this.client.call("POST", "/api/chat", { body: outgoing(this.space, typed, sentFiles, quoted) });
       }
       echo.sent = true;
       // Sent: the service holds its own copies, so a pasted image's temporary file goes.
@@ -1177,6 +1230,7 @@ export default class Chat extends View {
         const now = this.input.value();
         this.input.set_value(now.trim() === "" ? typed : `${typed}\n${now}`);
         this.files = [...taken, ...(this.files ?? [])];
+        if (!this.quote) this.quote = quoted;
       }
       // The service saw a question the page had not shown yet: the same, held.
       if (err?.code === "question_waiting") {
@@ -1536,6 +1590,7 @@ export default class Chat extends View {
     const list = this.space === null ? [] : forSpace(every, this.space);
     this.shown = list;
     const rows = timeline(this.windowOf(withEchoes(this.chat, this.myEchoes())), list);
+    this.shownRows = rows;
     this.reveal(rows, list);
     const said =
       this.refusal ??
@@ -1947,7 +2002,9 @@ export default class Chat extends View {
   message(t, row) {
     const message = row.message;
     const open = this.opened.has(row.key);
-    const shown = folding(message.text, open);
+    // A reply opens with its quote: drawn compactly above the words, never echoed in them.
+    const split = mine(message) ? splitQuote(message.text) : { quote: null, body: message.text };
+    const shown = folding(split.body, open);
     const parts = [];
     const attached = message.attachments ?? [];
     if (message.text.trim() !== "" || attached.length > 0) {
@@ -1965,7 +2022,8 @@ export default class Chat extends View {
           // What the service told the agent is a quiet news line, not a bubble.
           .when(message.role === "news", (el) => el.px(4).py(2).text_color(t.muted).text_size(TEXT.label))
           .when(mine(message), (el) => el.bg(t.accent + "33").border_1().border_color(t.accent + "4d"))
-          .when(message.text.trim() !== "", (el) =>
+          .when(split.quote !== null, (el) => el.child(this.quoted(t, row.key, split.quote)))
+          .when(split.body.trim() !== "", (el) =>
             el.child(this.body(t, row.key + (open ? "" : shown.folded ? "-f" : ""), message, shown.text)),
           )
           .when(attached.length > 0, (el) => el.child(this.sentFiles(t, row.key, attached, message.text.trim() !== ""))),
@@ -1985,17 +2043,28 @@ export default class Chat extends View {
       );
     }
     if (parts.length === 0) return div();
+    const reply = message.role !== "news" && this.hoverKey === row.key ? this.replyButton(t, row) : null;
     return this.column(
       h_flex()
+      .id(`chat-row-${row.key}`)
       .w_full()
       .py(5)
+      .gap(6)
+      .items_center()
       .justify_end()
       .when(!mine(message), (el) => el.justify_start())
+      .on_hover((over, own) => {
+        const next = over ? row.key : this.hoverKey === row.key ? null : this.hoverKey;
+        if (next === this.hoverKey) return;
+        this.hoverKey = next;
+        (own ?? this.cx)?.notify?.();
+      })
+      .when(mine(message) && reply !== null, (el) => el.child(reply))
       .child(
         v_flex()
           // A definite width: sized by its content alone, a short message collapsed to one
           // letter per row (see `bubbleSpan`).
-          .w(bubbleSpan([shown.text, ...attached.map((file) => `    ${file.name}`)].join("\n"), this.width, mine(message)))
+          .w(bubbleSpan([shown.text, split.quote ? `${split.quote.author} ${split.quote.excerpt}` : "", ...attached.map((file) => `    ${file.name}`)].join("\n"), this.width, mine(message)))
           .min_w(0)
           .gap(3)
           .children(parts)
@@ -2011,8 +2080,42 @@ export default class Chat extends View {
                 .child(when(message.at_ms) || ""),
             ),
           ),
-      ),
+      )
+      .when(!mine(message) && reply !== null, (el) => el.child(reply)),
     );
+  }
+
+  /** The Reply action beside a bubble, shown while the pointer is over its row. */
+  replyButton(t, row) {
+    return h_flex()
+      .id(`chat-reply-${row.key}`)
+      .h(22)
+      .px(8)
+      .gap(4)
+      .flex_none()
+      .items_center()
+      .rounded(RADIUS.control)
+      .text_size(TEXT.label)
+      .text_color(t.muted)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click(clickPress(() => this.reply(row)))
+      .child("↩ Reply");
+  }
+
+  /** The quote a sent reply carries, compact above the person's words. */
+  quoted(t, key, quote) {
+    return h_flex()
+      .id(`chat-quoted-${key}`)
+      .w_full()
+      .min_w(0)
+      .mb(6)
+      .gap(6)
+      .text_size(TEXT.label)
+      .text_color(t.muted)
+      .child(div().w(3).h(14).flex_none().rounded(2).bg(t.accent))
+      .when(quote.author !== "", (el) => el.child(div().flex_none().font_medium().text_color(t.foreground).child(quote.author)))
+      .child(div().flex_1().min_w(0).max_h(32).overflow_hidden().child(quote.excerpt));
   }
 
   /** The files a sent message carried, as chips inside its bubble: a name that opens the file on a click. */
@@ -2288,6 +2391,49 @@ export default class Chat extends View {
     return el.cursor_pointer().on_click(clickPress(fn));
   }
 
+  /** The strip above the words: who wrote the message being replied to and an excerpt; a click shows it, × cancels. */
+  quoteStrip(t) {
+    if (!this.quote) return null;
+    return h_flex()
+      .id("chat-quote")
+      .w_full()
+      .mx(10)
+      .mt(8)
+      .px(8)
+      .py(4)
+      .gap(8)
+      .items_center()
+      .rounded(RADIUS.control)
+      .bg(t.raised)
+      .text_size(TEXT.label)
+      .child(div().w(3).h(26).flex_none().rounded(2).bg(t.accent))
+      .child(
+        v_flex()
+          .id("chat-quote-body")
+          .flex_1()
+          .min_w(0)
+          .cursor_pointer()
+          .on_click(clickPress(() => this.showQuoted()))
+          .child(div().truncate().font_medium().text_color(t.foreground).child(this.quote.author))
+          .child(div().max_h(32).overflow_hidden().text_color(t.muted).child(this.quote.excerpt)),
+      )
+      .child(
+        div()
+          .id("chat-quote-x")
+          .size(16)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(8)
+          .text_color(t.dim)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click(clickPress(() => this.cancelQuote()))
+          .child(svg(iconFile("x")).size(10).flex_none()),
+      );
+  }
+
   /** The attached files, as chips above the words: a name and a × to take it off. */
   tiles(t) {
     if ((this.files ?? []).length === 0) return null;
@@ -2402,6 +2548,19 @@ export default class Chat extends View {
                 cx.notify();
                 return;
               }
+              // Esc takes the quote off first; Alt+R replies to the newest message, again for the one before.
+              if (String(e?.key ?? "").toLowerCase() === "escape" && this.quote) {
+                cx.stop_propagation();
+                this.cancelQuote();
+                return;
+              }
+              if (e?.modifiers?.alt && String(e?.key ?? "").toLowerCase() === "r") {
+                cx.stop_propagation();
+                const held = this.quote ? (this.shownRows ?? []).filter((row) => row.kind === "message" && row.message.role !== "news") : [];
+                const at = held.findIndex((row) => row.key === this.quote?.key);
+                this.replyTo(this.quote && at > 0 ? held.length - at + 1 : 1);
+                return;
+              }
               if (String(e?.key ?? "").toLowerCase() === "escape" && this.working() && this.input.value().trim() === "") {
                 cx.stop_propagation();
                 this.stop();
@@ -2412,6 +2571,7 @@ export default class Chat extends View {
               this.input.focus();
               cx.notify();
             })
+            .child(this.quoteStrip(t) ?? div())
             .child(this.tiles(t) ?? div())
             .child(
               div()
