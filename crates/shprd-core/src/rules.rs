@@ -127,7 +127,7 @@ pub enum RuleError {
     },
     /// A re-admission was recorded by something the run does not let clear a
     /// cooldown.
-    #[error("{actor:?} cannot re-admit an agent: only the engine or a human can")]
+    #[error("{actor} cannot re-admit an agent: only the engine or a human can")]
     ReAdmitNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -144,7 +144,7 @@ pub enum RuleError {
     },
     /// A fact only the engine, the orchestrator or a human may record was
     /// recorded by an agent.
-    #[error("{actor:?} cannot record {kind}: only a human, the orchestrator or the engine can")]
+    #[error("{actor} cannot record {kind}: only a human, the orchestrator or the engine can")]
     ActorNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -166,7 +166,7 @@ pub enum RuleError {
         attempt: u32,
     },
     /// A base sync was recorded by something the run does not let run one.
-    #[error("{actor:?} cannot sync the base: only a human, the orchestrator or the engine can")]
+    #[error("{actor} cannot sync the base: only a human, the orchestrator or the engine can")]
     SyncNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -388,7 +388,7 @@ pub enum RuleError {
     /// orchestrator or an agent that recorded its own would make every rule
     /// advisory, including a failed review. History keeps what it already
     /// recorded, like every other actor-bound rule.
-    #[error("{actor:?} cannot override a rule: only a human can")]
+    #[error("{actor} cannot override a rule: only a human can")]
     OverrideNotHuman {
         /// Who tried.
         actor: Actor,
@@ -509,19 +509,19 @@ pub enum RuleError {
         task: TaskId,
     },
     /// An approval was recorded by something that is not a human.
-    #[error("{actor:?} cannot approve a pull request: only a human can")]
+    #[error("{actor} cannot approve a pull request: only a human can")]
     NotHuman {
         /// Who tried.
         actor: Actor,
     },
     /// A review was skipped by something that is not the engine.
-    #[error("{actor:?} cannot skip a review: only the engine can, when review is off")]
+    #[error("{actor} cannot skip a review: only the engine can, when review is off")]
     NotEngine {
         /// Who tried.
         actor: Actor,
     },
     /// A dismissal came from something that is not a person.
-    #[error("{actor:?} cannot dismiss a card: only a person or the engine can")]
+    #[error("{actor} cannot dismiss a card: only a person or the engine can")]
     DismissNotHuman {
         /// Who tried.
         actor: Actor,
@@ -583,7 +583,7 @@ pub enum RuleError {
     /// Dropping is how a task leaves the run's work without landing: the human
     /// decided nobody will do it. An orchestrator or an agent that could drop a
     /// task could mark away the work it was given, so only a human may.
-    #[error("{actor:?} cannot drop a task: only a human can")]
+    #[error("{actor} cannot drop a task: only a human can")]
     DropNotHuman {
         /// Who tried.
         actor: Actor,
@@ -615,7 +615,7 @@ pub enum RuleError {
     /// decision to strand that work, and their name is what the log keeps for
     /// it. An agent that could abandon its own run would close the tabs and
     /// walk away from the task it was given.
-    #[error("{actor:?} cannot abandon a run: only a human can")]
+    #[error("{actor} cannot abandon a run: only a human can")]
     AbandonNotHuman {
         /// Who tried.
         actor: Actor,
@@ -649,7 +649,7 @@ pub enum RuleError {
     /// A human ends a run, and so does the orchestrator, whose brief ends it
     /// with `shprd run finish` after the merge. An agent or the engine ending a
     /// run would close tabs nobody asked it to close.
-    #[error("{actor:?} cannot finish a run: only a human or the orchestrator can")]
+    #[error("{actor} cannot finish a run: only a human or the orchestrator can")]
     FinishNotAllowed {
         /// Who tried.
         actor: Actor,
@@ -6168,6 +6168,33 @@ mod tests {
         }
         let plain = ask_raised(3, "a", "q-1").kind;
         assert!(state.check_as(&agent, &plain, 9_000).is_ok());
+    }
+
+    /// SHP-3: an agent still cannot record a resource, and the refusal names
+    /// the actor in plain words rather than as a Rust debug value.
+    #[test]
+    fn an_agent_resource_record_is_refused_in_plain_words() {
+        let state = folded(&[started(1)]);
+        let kind = EventKind::Resource {
+            action: ResourceAction::Created,
+            kind: ResourceKind::Branch,
+            name: "integration/r1".to_string(),
+            task: None,
+        };
+        for id in ["claude", "worker-1"] {
+            let agent = Actor::Agent { id: id.to_string() };
+            let err = match state.check_as(&agent, &kind, 9_000) {
+                Err(err) => err,
+                Ok(()) => panic!("{id} recorded a resource"),
+            };
+            let text = err.to_string();
+            assert!(!text.contains("Agent {"), "{text}");
+            assert!(
+                text.starts_with(&format!("the agent {id} cannot record a resource")),
+                "{text}"
+            );
+        }
+        assert!(state.check_as(&Actor::Engine, &kind, 9_000).is_ok());
     }
 
     fn ask_raised(seq: u64, id: &str, ask: &str) -> Event {
