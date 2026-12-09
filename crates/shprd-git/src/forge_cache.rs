@@ -368,6 +368,11 @@ fn clock_text(ms: u64) -> String {
 }
 
 impl<F: Forge> Forge for CachingForge<F> {
+    fn open_base(&self, head: &str) -> Result<Option<String>, ForgeError> {
+        // Not cached: a pull request's base can be retargeted on the forge.
+        self.inner.open_base(head)
+    }
+
     fn merged_heads(&self) -> Result<MergedHeads, ForgeError> {
         self.read(
             |m| m.merged.clone(),
