@@ -8,6 +8,7 @@
 // `send` and `refresh` with a client that records its calls, so nothing here
 // needs a window, a service or a transcript.
 
+import { FocusPool } from "../mods/lib/focuspool.js";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -266,6 +267,8 @@ function panel(answers = [page()]) {
   const view = new Chat();
   view.cx = run.cx;
   view.cx.focus_handle ??= () => ({ is_focused: () => false });
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  view.ensureHandles(WINDOW);
   view.space = COORDINATOR;
   view.client = client;
   view.chat = empty();
@@ -1808,6 +1811,7 @@ test("bare-named spaces: served or coordinator-tab spaces are the coordinator's,
 /** Draws the row of `message` and answers its recorded elements. */
 function drawRow(view, message) {
   const row = timeline(fold(empty(), page({ messages: [message] })), []).find((r) => r.kind === "message");
+  view.handleSlot = 0;
   record(true);
   try {
     return { row, nodes: walk(view.message(herdr.theme(), row)) };
@@ -1850,15 +1854,19 @@ test("hovering a bubble shows Reply beside it, and pressing it quotes that messa
 
 test("the Reply control is labelled, focusable, and Enter or Space press it; a focused row shows it without hover", () => {
   const { view } = panel([page()]);
-  view.handles = new Map();
   const focused = new Set();
+  let rendering = false;
   view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
     const h = { is_focused: () => focused.has(h) };
     return h;
   };
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  view.ensureHandles(4);
+  rendering = true;
   let drawn = drawRow(view, SAID);
   assert.equal(drawn.nodes.some((n) => n.kids.includes("↩ Reply")), false);
-  focused.add(view.focusHandle(`row-${drawn.row.key}`));
+  focused.add(view.handles.get(0, 0));
   drawn = drawRow(view, SAID);
   const reply = drawn.nodes.find((n) => n.kids.includes("↩ Reply"));
   assert.ok(reply, "a focused row shows Reply with no hover");
@@ -1946,4 +1954,96 @@ test("a confirmed message keeps the file name the person saw, with a blank line 
   assert.deepEqual(shown.attachments, [{ path: SHOT, name: seen }], "the stored path, the sent name");
   assert.deepEqual(settleEchoes([sent], [shown], 100_300), [], "and the echo is gone: one bubble");
   assert.equal(nameSent([], [turn])[0], turn, "a message nobody sent is untouched");
+});
+
+test("rows past the first window already have row and Reply handles once the messages are held, none made in render", () => {
+  const { view } = panel([page()]);
+  let rendering = false;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    assert.equal(rendering, false, "no focus handle is created during render");
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  const messages = Array.from({ length: WINDOW + 40 }, (_, i) => ({ role: "assistant", text: `m${i}`, tools: [], at_ms: i + 1 }));
+  view.chat = { ...view.chat, messages };
+  view.syncHandles();
+  assert.ok(view.handles.size >= WINDOW + 40);
+  // Keyboard focus reaches a row past the first window: render shows its Reply.
+  const slot = WINDOW + 10;
+  focused.add(view.handles.get(slot, 0));
+  const row = timeline(fold(empty(), page({ messages: [SAID] })), []).find((r) => r.kind === "message");
+  view.handleSlot = slot;
+  rendering = true;
+  record(true);
+  let nodes;
+  try {
+    nodes = walk(view.message(herdr.theme(), row));
+  } finally {
+    record(false);
+  }
+  assert.ok(nodes.find((n) => n.kids.includes("↩ Reply")), "a keyboard-focused row past the first window shows Reply");
+});
+
+// Herdr refuses cx.focus_handle() while a view renders. The stub View enforces it at
+// runtime (test/stub-gpui.js), so these render the whole chat, not a source scan.
+function manyRows(n) {
+  return Array.from({ length: n }, (_, i) => ({ role: i % 2 ? "user" : "assistant", text: `message ${i}`, tools: [], at_ms: i + 1 }));
+}
+
+test("rendering a chat with more rows than WINDOW, keyboard focus past the first window, creates no focus handle", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  let made = 0;
+  const focused = new Set();
+  view.cx.focus_handle = () => {
+    made += 1;
+    const h = { is_focused: () => focused.has(h) };
+    return h;
+  };
+  view.chat = fold(empty(), page({ messages: manyRows(WINDOW + 40) }));
+  view.handles = new FocusPool(() => view.cx.focus_handle(), 2);
+  view.syncHandles();
+  const before = made;
+  view.win = WINDOW + 30;
+  view.syncHandles();
+  focused.add(view.handles.get(WINDOW + 5, 0));
+  focused.add(view.handles.get(WINDOW + 20, 1));
+  const after = made;
+  view.render();
+  view.render();
+  assert.equal(made, after, "render made no handle");
+  assert.ok(after >= before && view.handles.size >= WINDOW + 30);
+});
+
+test("the guard fails a render that calls ensureHandles", () => {
+  const { view } = panel([page()]);
+  view.thread = true;
+  view.fixed = null;
+  view.drawn = { rows: 0, cards: 0 };
+  view.pinned = null;
+  view.chat = fold(empty(), page({ messages: manyRows(3) }));
+  view.cx.focus_handle = () => ({ is_focused: () => false });
+  const render = view.render;
+  // A render that tops the pool up, as the regression did.
+  view.render = function bad(...a) {
+    return render.apply(this, a);
+  };
+  const View = Object.getPrototypeOf(Chat.prototype).constructor;
+  class Bad extends View {
+    render() {
+      this.handles = new FocusPool(() => this.cx.focus_handle(), 2);
+      this.ensureHandles(2);
+      return null;
+    }
+  }
+  Bad.prototype.ensureHandles = Chat.prototype.ensureHandles;
+  const bad = new Bad();
+  bad.cx = view.cx;
+  bad.handles = new FocusPool(() => bad.cx.focus_handle(), 2);
+  assert.throws(() => bad.render(), /focus_handle\(\) cannot run during render/);
 });
