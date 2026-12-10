@@ -145,10 +145,31 @@ pub(crate) fn close_stale_asks(
     let queue = shprd_core::ask::AskQueue::for_repo(&env.ctx.root);
     let engine = env.ctx.as_actor(Actor::Engine);
     for ((task, ask), record) in state.asks.iter() {
-        if record.answer.is_some() || record.expires_at_ms.is_some_and(|until| until <= now_ms) {
+        if let Some(answer) = &record.answer {
+            // The log closed it (a landing, a drop, a retry) or a person
+            // answered it, but the queue file has no answer: `ask list` and a
+            // waiting hook read the queue, so the card would stay open there
+            // for ever. The queue is brought in step with the log.
+            if matches!(queue.answer_of(task, ask), Ok(None))
+                && queue.read(task, ask).is_ok()
+                && queue.close(task, ask, &answer.text, now_ms).is_ok()
+            {
+                lines.push(format!("closed the card {ask} of {task} in the queue"));
+            }
+            continue;
+        }
+        if record.expires_at_ms.is_some_and(|until| until <= now_ms) {
             continue;
         }
         if matches!(queue.answer_of(task, ask), Ok(Some(_))) {
+            continue;
+        }
+        // A question is the agent asking the person for something only they
+        // know. Its hook may be gone (the worker's tab exited), but the card
+        // is the person's: it stays open so their answer is recorded and the
+        // next attempt's brief carries it. It closes when it expires, or when
+        // its task lands or is dropped.
+        if record.kind == shprd_core::ask::AskKind::Question {
             continue;
         }
         // A card with an owner closes only when that process has gone: a live
@@ -5061,6 +5082,75 @@ project_dirs = []
             "{lines:?}"
         );
         assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
+    }
+
+    /// SHP-23: a question whose hook is gone stays open for the person (their
+    /// answer is recorded and the next brief carries it); a card the log closed
+    /// (a landing) is closed in the queue too, so `ask list` no longer shows it.
+    #[test]
+    fn a_question_with_a_gone_hook_stays_open_and_a_log_closed_card_leaves_the_queue() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        let queue = AskQueue::for_repo(&ctx.root);
+        let mut gone = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|err| panic!("{err}"));
+        let dead = gone.id();
+        gone.wait().unwrap_or_else(|err| panic!("{err}"));
+        let ask = Ask::new("q1", "T1", AskKind::Question, "which one?", 1_000)
+            .with_options(vec!["a".to_string(), "b".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "q1", dead)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let raised = |id: &str| EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: id.to_string(),
+            ask_kind: AskKind::Question,
+            text: "which one?".to_string(),
+            options: vec!["a".to_string(), "b".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: Some(4_102_444_800_000),
+        };
+        ctx.commit(raised("q1"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // A second card the log answered without the queue knowing (a landing's
+        // closing is folded the same way).
+        let other = Ask::new("q2", "T1", AskKind::Question, "which one?", 1_000)
+            .with_options(vec!["a".to_string(), "b".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&other).unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(raised("q2"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskAnswered {
+            task: "T1".to_string(),
+            ask: "q2".to_string(),
+            answer: "a".to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let mut watcher = Watcher::new(Policy::default());
+        let lines = watcher.sweep(&mux, &env, 1_700_000_000_000);
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            state.asks[&("T1".to_string(), "q1".to_string())]
+                .answer
+                .is_none(),
+            "a question stays open after its hook is gone: {lines:?}"
+        );
+        assert!(
+            matches!(queue.answer_of("T1", "q1"), Ok(None)),
+            "no answer file was made for the open question"
+        );
+        let closed = queue
+            .answer_of("T1", "q2")
+            .unwrap_or_else(|err| panic!("{err}"))
+            .unwrap_or_else(|| panic!("the landed task's card has an answer file: {lines:?}"));
+        assert_eq!(closed.text, "a");
     }
 
     /// NS24: only the lines under the last marker count, so an answered prompt
