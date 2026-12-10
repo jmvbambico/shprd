@@ -1744,6 +1744,44 @@ mod tests {
                 .as_deref(),
             Some("Stale meeting_name")
         );
+        // The run brief reports the answer, and the next attempt's brief
+        // carries it so the worker never asks it again.
+        let (_, events) = ledger::load(repo).unwrap();
+        let plain: Vec<shprd_core::event::Event> = events.iter().map(|e| (**e).clone()).collect();
+        let run_brief = shprd_views::brief::brief(&state, &plain);
+        assert!(
+            run_brief.contains("the person answered \"Stale meeting_name\"")
+                && !run_brief.contains("not answered yet"),
+            "{run_brief}"
+        );
+        let task = &state.tasks["T1"];
+        let asks: Vec<_> = state.asks.values().cloned().collect();
+        let next = shprd_views::brief::task_brief_with_asks(
+            &shprd_views::brief::BriefInput {
+                task,
+                run: "r",
+                attempt: 2,
+                agent: "claude",
+                model: None,
+                branch: "b",
+                worktree: "/wt",
+                skills: &[],
+                gates: &[],
+                archive: None,
+                prompt: None,
+                ask: shprd_views::brief::AskRoute::Hook,
+                proof: false,
+                settings: None,
+                role: None,
+                warnings: &[],
+                program_line: None,
+            },
+            &asks,
+        );
+        assert!(
+            next.contains("which?") && next.contains("Stale meeting_name"),
+            "{next}"
+        );
     }
 
     /// Two different answers to one card sent together: the first stands in
