@@ -1657,6 +1657,133 @@ mod tests {
         );
     }
 
+    /// SHP-23: a person's answer to a question whose hook has exited (the worker's
+    /// tab is gone) is still recorded in the log and the answer file, and a typed
+    /// sentence that is no choice is refused with the choices named, not dropped.
+    #[test]
+    fn an_answer_to_an_orphaned_question_is_recorded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        let id = "1796901964372.93196.0";
+        let options = vec!["Stale meeting_name".to_string(), "Another row".to_string()];
+        for kind in [
+            EventKind::RunStarted {
+                run_id: "r".to_string(),
+                repo: repo.to_string_lossy().into_owned(),
+                base_branch: "main".to_string(),
+                integration_branch: "integration/m1".to_string(),
+            },
+            EventKind::TaskAdded {
+                task: "T1".to_string(),
+                title: "a task".to_string(),
+                scope: vec![],
+                acceptance: vec!["it works".to_string()],
+                tags: Vec::new(),
+                skills: Vec::new(),
+                deps: Vec::new(),
+            },
+            EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: id.to_string(),
+                ask_kind: AskKind::Question,
+                text: "which?".to_string(),
+                options: options.clone(),
+                created_at_ms: 1,
+                expires_at_ms: Some(SystemClock.now_ms() + 600_000),
+            },
+        ] {
+            ledger::commit(
+                repo,
+                &Actor::Agent {
+                    id: "claude".into(),
+                },
+                kind,
+            )
+            .unwrap();
+        }
+        let queue = shprd_core::ask::AskQueue::for_repo(repo);
+        queue
+            .raise(
+                &shprd_core::ask::Ask::new(id, "T1", AskKind::Question, "which?", 1)
+                    .with_options(options)
+                    .expires_at(SystemClock.now_ms() + 600_000),
+            )
+            .unwrap();
+        // The hook that raised it has exited: its pid is no process.
+        queue.set_owner("T1", id, u32::MAX - 1).unwrap();
+        let hub = Hub::new();
+        let actor = Actor::Human;
+        let ctx = Context {
+            repo,
+            actor: &actor,
+            hub: &hub,
+            after_write: None,
+            engine: None,
+            merge: None,
+            id_prefix: String::new(),
+            home: None,
+        };
+        let refused = answer_ask(&ctx, "T1", id, "it is probably the name").unwrap_err();
+        assert!(
+            refused.body.message.contains("Stale meeting_name"),
+            "a refusal names the choices: {refused:?}"
+        );
+        assert!(queue.answer_of("T1", id).unwrap().is_none());
+        answer_ask(&ctx, "T1", id, "Stale meeting_name").unwrap();
+        let (state, _) = ledger::load(repo).unwrap();
+        let record = &state.asks[&("T1".to_string(), id.to_string())];
+        assert_eq!(
+            record.answer.as_ref().map(|a| a.text.as_str()),
+            Some("Stale meeting_name")
+        );
+        assert_eq!(
+            queue
+                .answer_of("T1", id)
+                .unwrap()
+                .map(|a| a.text)
+                .as_deref(),
+            Some("Stale meeting_name")
+        );
+        // The run brief reports the answer, and the next attempt's brief
+        // carries it so the worker never asks it again.
+        let (_, events) = ledger::load(repo).unwrap();
+        let plain: Vec<shprd_core::event::Event> = events.iter().map(|e| (**e).clone()).collect();
+        let run_brief = shprd_views::brief::brief(&state, &plain);
+        assert!(
+            run_brief.contains("the person answered \"Stale meeting_name\"")
+                && !run_brief.contains("not answered yet"),
+            "{run_brief}"
+        );
+        let task = &state.tasks["T1"];
+        let asks: Vec<_> = state.asks.values().cloned().collect();
+        let next = shprd_views::brief::task_brief_with_asks(
+            &shprd_views::brief::BriefInput {
+                task,
+                run: "r",
+                attempt: 2,
+                agent: "claude",
+                model: None,
+                branch: "b",
+                worktree: "/wt",
+                skills: &[],
+                gates: &[],
+                archive: None,
+                prompt: None,
+                ask: shprd_views::brief::AskRoute::Hook,
+                proof: false,
+                settings: None,
+                role: None,
+                warnings: &[],
+                program_line: None,
+            },
+            &asks,
+        );
+        assert!(
+            next.contains("which?") && next.contains("Stale meeting_name"),
+            "{next}"
+        );
+    }
+
     /// Two different answers to one card sent together: the first stands in
     /// both the log and the answer file the hook reads.
     #[test]

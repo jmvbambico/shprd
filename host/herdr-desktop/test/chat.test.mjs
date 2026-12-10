@@ -519,6 +519,25 @@ test("the thread's chat reads the task it is shown and starts over for another",
   assert.equal(view.chat.cursor, "");
 });
 
+test("an answer turned away because another is still going out says so on the card (SHP-23)", async () => {
+  herdr.SHARED.clear();
+  const { view } = panel();
+  const card = { id: "ask:T1:a1", task: "T1", ask: "a1" };
+  let release;
+  view.client.answerAsk = () => new Promise((resolve) => (release = resolve));
+  const first = view.answer(card, "Yes");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // The same task, pressed again before the first came back: it is ignored by the
+  // op layer, and used to vanish without a word.
+  view.answering = null;
+  await view.answer(card, "Yes");
+  assert.match(view.answerRefusal?.text ?? "", /still being sent/);
+  assert.equal(view.answerRefusal.card, "ask:T1:a1");
+  release({});
+  await first;
+  herdr.SHARED.clear();
+});
+
 test("a card is answered through the service, once, and a refusal stays on the card", async () => {
   const { view, calls } = panel();
   const card = { id: "ask:T1:a1", task: "T1", ask: "a1" };

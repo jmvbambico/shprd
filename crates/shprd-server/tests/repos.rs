@@ -939,3 +939,132 @@ async fn repos_carry_a_display_name_and_the_current_branch() {
     assert_eq!(typed.repos[0].name, "shop");
     assert_eq!(typed.repos[0].branch, "feature/x");
 }
+
+/// Starts a run in `folder` with one task and one question of the given options.
+fn seed_question(folder: &str, ask: &str, options: &[&str], expires_at_ms: u64) {
+    use shprd_core::ask::{Ask, AskKind, AskQueue};
+    use shprd_core::event::{Actor, EventKind};
+    use shprd_core::log::{EventLog, SystemClock};
+    let root = Path::new(folder);
+    let mut log = EventLog::open(&root.join(".shprd").join("events.jsonl")).unwrap();
+    let agent = Actor::Agent {
+        id: "claude".into(),
+    };
+    let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+    let kinds = [
+        EventKind::RunStarted {
+            run_id: "r1".into(),
+            repo: folder.to_string(),
+            base_branch: "main".into(),
+            integration_branch: "integration/m1".into(),
+        },
+        EventKind::TaskAdded {
+            task: "T1".into(),
+            title: "a task".into(),
+            scope: vec![],
+            acceptance: vec!["it works".into()],
+            tags: Vec::new(),
+            skills: Vec::new(),
+            deps: Vec::new(),
+        },
+        EventKind::AskRaised {
+            task: "T1".into(),
+            ask: ask.into(),
+            ask_kind: AskKind::Question,
+            text: "which?".into(),
+            options: options.clone(),
+            created_at_ms: 1,
+            expires_at_ms: Some(expires_at_ms),
+        },
+    ];
+    for kind in kinds {
+        log.append(agent.clone(), kind, &SystemClock).unwrap();
+    }
+    AskQueue::for_repo(root)
+        .raise(
+            &Ask::new(ask, "T1", AskKind::Question, "which?", 1)
+                .with_options(options)
+                .expires_at(expires_at_ms),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_goes_to_the_repository_it_names_and_each_refusal_is_plain() {
+    use shprd_core::ask::AskQueue;
+    let fx = fixture().await;
+    let (_a, first) = folder("first");
+    let (_b, second) = folder("second");
+    let far = u64::MAX / 2;
+    // The very same task and ask ids in both repositories.
+    seed_question(&first, "q.1", &["alpha", "beta"], far);
+    seed_question(&second, "q.1", &["alpha", "beta"], far);
+    seed_question(&second, "q.old", &["alpha"], 2);
+    fx.call("POST", "/api/repos", Some(json!({"folder": first})))
+        .await;
+    fx.call("POST", "/api/repos", Some(json!({"folder": second})))
+        .await;
+    let enc = |p: &str| p.replace('/', "%2F");
+    let answer = |repo: String, ask: &str, text: &str| {
+        let body = json!({"task": "T1", "ask": ask, "answer": text});
+        (format!("/api/asks/answer?repo={repo}"), body)
+    };
+
+    // Typed text that is not a choice: 400 naming the choices, nothing stored.
+    let (uri, body) = answer(enc(&second), "q.1", "something else");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.to_string().contains("alpha"), "{reply}");
+    assert!(
+        AskQueue::for_repo(Path::new(&second))
+            .answer_of("T1", "q.1")
+            .unwrap()
+            .is_none()
+    );
+
+    // An expired ask: refused (403/409 class), nothing stored.
+    let (uri, body) = answer(enc(&second), "q.old", "alpha");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert!(
+        status.is_client_error() && status != StatusCode::NOT_FOUND,
+        "{status} {reply}"
+    );
+    assert!(reply.to_string().contains("expired"), "{reply}");
+
+    // An unregistered repository: 404 naming it, never the first repository.
+    let (uri, body) = answer(enc("/nowhere"), "q.1", "alpha");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    // No ?repo= with two served: 400, nothing stored anywhere.
+    let (_, body) = answer(String::new(), "q.1", "alpha");
+    let (status, _) = fx.call("POST", "/api/asks/answer", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The right answer to the second repository: stored there, not in the first.
+    let (uri, body) = answer(enc(&second), "q.1", "beta");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let stored = AskQueue::for_repo(Path::new(&second))
+        .answer_of("T1", "q.1")
+        .unwrap();
+    assert_eq!(stored.map(|a| a.text), Some("beta".to_string()));
+    assert!(
+        AskQueue::for_repo(Path::new(&first))
+            .answer_of("T1", "q.1")
+            .unwrap()
+            .is_none()
+    );
+    let logged = |folder: &str| {
+        std::fs::read_to_string(Path::new(folder).join(".shprd").join("events.jsonl"))
+            .unwrap()
+            .matches("AskAnswered")
+            .count()
+            + std::fs::read_to_string(Path::new(folder).join(".shprd").join("events.jsonl"))
+                .unwrap()
+                .matches("ask_answered")
+                .count()
+    };
+    assert_eq!(logged(&second), 1, "the second log records the answer");
+    assert_eq!(logged(&first), 0, "the first log is untouched");
+}
