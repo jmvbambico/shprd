@@ -1725,16 +1725,35 @@ fn uses_worktrees(env: &SpawnEnv<'_>) -> bool {
 }
 
 /// What a new worktree is cut from: `tasks.base` when it names one, else the
-/// run's integration branch, at its freshest commit
+/// branch the run's work lands on, at its freshest commit
 /// ([`shprd_git::sync::freshest_base`]): a task redone after a landing merged
 /// on the forge starts from that landing, not from a stale local ref.
+///
+/// The landing target is [`shprd_core::state::RunInfo::review_base`]: the run's
+/// integration branch for a local landing, and its base branch (the one a pull
+/// request merges into, `main` say) when the landing goes through a forge. A run
+/// whose integration branch is a local-only branch cut at the run's start would
+/// otherwise stay at that start commit however far the target moved on.
 fn base_for_new_work(env: &SpawnEnv<'_>) -> String {
     let tasks = env.settings.resolve(None).tasks();
+    let git = Git::new(&env.ctx.root);
     let base = match tasks.base.trim() {
-        "" => env.base_branch.clone(),
+        "" => landing_target(env, &git),
         base => base.to_owned(),
     };
-    shprd_git::sync::freshest_base(&Git::new(&env.ctx.root), &base)
+    shprd_git::sync::freshest_base(&git, &base)
+}
+
+/// The branch this run's landed work goes to.
+fn landing_target(env: &SpawnEnv<'_>, git: &Git) -> String {
+    let local = crate::cmd::land::local_landing(git);
+    match env.ctx.state() {
+        Ok(state) => state.run.as_ref().map_or_else(
+            || env.base_branch.clone(),
+            |run| run.review_base(local).to_string(),
+        ),
+        Err(_) => env.base_branch.clone(),
+    }
 }
 
 /// Where an attempt works and the branch it commits on.
@@ -8090,6 +8109,87 @@ project_dirs = []
             git_out(&second.worktree, &["rev-parse", "HEAD"]),
             git_out(scratch.root(), &["rev-parse", "integration/m4"])
         );
+    }
+
+    /// A run on a forge lands through pull requests on its base branch (`main`),
+    /// so the integration branch (local only, cut at the run's start commit `A`)
+    /// is not what a new attempt starts from: `main` on origin, moved on to `B`
+    /// by a pull request merged outside shprd, is.
+    fn forge_origin(scratch: &Scratch) -> PathBuf {
+        let bare = scratch.home.path().join("origin.git");
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .output()
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(out.status.success());
+        let url = "https://github.com/acme/widgets.git";
+        git(scratch.root(), &["remote", "add", "origin", url]);
+        git(
+            scratch.root(),
+            &["config", &format!("url.{}.insteadOf", bare.display()), url],
+        );
+        git(scratch.root(), &["push", "-q", "-u", "origin", "main"]);
+        bare
+    }
+
+    /// Lands a commit on origin's `main` from a clone of its own, as a merged
+    /// pull request would, and returns the new tip.
+    fn merge_outside(scratch: &Scratch, bare: &Path, file: &str) -> String {
+        let other = scratch.home.path().join(format!("other-{file}"));
+        let out = std::process::Command::new("git")
+            .args(["clone", "-q"])
+            .arg(bare)
+            .arg(&other)
+            .output()
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(out.status.success());
+        git(&other, &["config", "user.name", "t"]);
+        git(&other, &["config", "user.email", "t@example.invalid"]);
+        let tip = commit_in(&other, file, "landed\n");
+        git(&other, &["push", "-q", "origin", "main"]);
+        tip
+    }
+
+    #[test]
+    fn a_first_attempt_on_a_forge_run_is_cut_from_the_landing_targets_tip() {
+        let scratch = Scratch::new();
+        let bare = forge_origin(&scratch);
+        // The run started at A; the target moved to B afterwards.
+        let start = git_out(scratch.root(), &["rev-parse", "integration/m4"]);
+        let moved = merge_outside(&scratch, &bare, "b.txt");
+        assert_ne!(start, moved);
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(git_out(&first.worktree, &["rev-parse", "HEAD"]), moved);
+    }
+
+    #[test]
+    fn a_respawned_attempt_on_a_forge_run_is_cut_from_the_landing_targets_tip() {
+        let scratch = Scratch::new();
+        let bare = forge_origin(&scratch);
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let start = git_out(&first.worktree, &["rev-parse", "HEAD"]);
+        fail_review(&ctx, 1);
+        // A pull request lands while the attempt is down.
+        let moved = merge_outside(&scratch, &bare, "b.txt");
+        assert_ne!(start, moved);
+
+        let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(git_out(&second.worktree, &["rev-parse", "HEAD"]), moved);
+        // And a worktree that was replaced rather than kept is cut there too.
+        fail_review(&ctx, 2);
+        let again = merge_outside(&scratch, &bare, "c.txt");
+        let third = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(git_out(&third.worktree, &["rev-parse", "HEAD"]), again);
     }
 
     /// Blocker 6: the retry finds the old worktree by what git registered, so a
