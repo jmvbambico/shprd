@@ -329,16 +329,18 @@ fn read_record(state: &Path) -> Value {
     serde_json::from_str(&text).expect("the record is JSON")
 }
 
-/// The banner, once the service has printed it.
+/// The banner, once the service has printed the line containing `needle`.
 ///
-/// `service.json` is written before the banner, so the two are not the same
-/// signal: a test that read the file the instant the record appeared could see
-/// nothing, and flake on a busy machine.
-fn wait_for_banner(path: &Path) -> String {
+/// `service.json` is written before the banner, and the banner is several
+/// lines printed one after another, so neither the record nor the first line
+/// is the signal for a later line: a test that stopped at the first non-empty
+/// read could see only `ok serving …` and flake on a busy machine. Returns
+/// whatever was printed when the deadline passes, so the assert shows it.
+fn wait_for_banner(path: &Path, needle: &str) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let text = fs::read_to_string(path).unwrap_or_default();
-        if !text.trim().is_empty() || std::time::Instant::now() > deadline {
+        if text.contains(needle) || std::time::Instant::now() > deadline {
             return text;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -709,7 +711,7 @@ fn a_service_started_before_the_run_says_so_and_sees_it_without_a_restart() {
     // The banner names the verb, not an empty run. The record is written before
     // the banner is printed, so a start that returned the moment the record
     // appeared can find the banner still empty; wait for the sentence itself.
-    let text = wait_for_banner(&banner_path);
+    let text = wait_for_banner(&banner_path, "no tasks yet");
     assert!(text.contains("no tasks yet"), "the banner says so: {text}");
     assert!(
         !text.contains("shprd run start"),
