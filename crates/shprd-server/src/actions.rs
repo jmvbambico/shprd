@@ -1692,7 +1692,14 @@ mod tests {
                 expires_at_ms: Some(SystemClock.now_ms() + 600_000),
             },
         ] {
-            ledger::commit(repo, &Actor::Agent { id: "claude".into() }, kind).unwrap();
+            ledger::commit(
+                repo,
+                &Actor::Agent {
+                    id: "claude".into(),
+                },
+                kind,
+            )
+            .unwrap();
         }
         let queue = shprd_core::ask::AskQueue::for_repo(repo);
         queue
@@ -1730,7 +1737,11 @@ mod tests {
             Some("Stale meeting_name")
         );
         assert_eq!(
-            queue.answer_of("T1", id).unwrap().map(|a| a.text).as_deref(),
+            queue
+                .answer_of("T1", id)
+                .unwrap()
+                .map(|a| a.text)
+                .as_deref(),
             Some("Stale meeting_name")
         );
     }
