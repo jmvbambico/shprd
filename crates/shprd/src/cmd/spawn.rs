@@ -1117,7 +1117,7 @@ pub(crate) fn open_agent(
     super::deliver::check_brief_file(pick.launch.system_prompt_args.as_deref(), brief_path)
         .map_err(|why| CliError::other(anyhow!("cannot start the worker: {why}")))?;
     trust_launch_folder(&pick.agent, &worktree.path, &env.base_env, &mut argv);
-    let pairs = env_pairs(launch_env(
+    let mut pairs = env_pairs(launch_env(
         &env.base_env,
         EnvRole::Worker,
         &EnvContext {
@@ -1130,6 +1130,15 @@ pub(crate) fn open_agent(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
+    // An older coordinator launch left an edit-deny rule in its shell; a worker
+    // started from that shell must not inherit it.
+    if env
+        .base_env
+        .get("OPENCODE_PERMISSION")
+        .is_some_and(|value| value == "{\"edit\":\"deny\"}")
+    {
+        pairs.push(("OPENCODE_PERMISSION".to_string(), None));
+    }
     // The coordinator that is running in the repository's space is the agent's
     // parent, so the host can keep it under a restarted coordinator; none
     // running leaves it parentless, which is a worker all the same.
@@ -6921,6 +6930,28 @@ project_dirs = []
             serde_json::from_str(&text).unwrap_or_else(|err| panic!("{err}"));
         let key = report.worktree.display().to_string();
         assert_eq!(doc["projects"][&key]["hasTrustDialogAccepted"], true);
+    }
+
+    /// A worker started from a shell that still carries the old coordinator
+    /// edit-deny rule does not inherit it.
+    #[test]
+    fn a_worker_does_not_inherit_a_leftover_edit_deny_rule() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = scratch.spawn_env(&ctx);
+        env.base_env.insert(
+            "OPENCODE_PERMISSION".to_string(),
+            "{\"edit\":\"deny\"}".to_string(),
+        );
+        let mux = FakeMux::default().with_ready_agent();
+        mux.create_space(&repo_space_name(&scratch.repo_name()), scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            coordinator_env(&mux).contains(&("OPENCODE_PERMISSION".to_string(), None)),
+            "{:?}",
+            coordinator_env(&mux)
+        );
     }
 
     /// Coordinators of pi and opencode launch with no edit denial either.
