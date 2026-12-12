@@ -600,19 +600,29 @@ fn the_identity_era_coordinator_words_are_retired_and_upgrade() {
 fn the_coordinator_turns_every_ask_into_tasks_and_never_does_the_work() {
     let text = shipped_prompt("assistant").expect("shipped").text;
     for needed in [
-        "Every ask that changes the repository becomes tasks, however it is worded",
-        "\"Add a hello.py that prints hi\"",
+        "answered directly in chat",
+        "is not a request",
+        "Non-development work",
+        "hand it to that role instead",
+        "**Development work**",
+        "\"Just fix the typo\"",
         "\"do it yourself, it is one line\"",
-        "I'll make that a task",
-        "Never create, edit, move or delete a file",
-        "never run `git add`, `git commit`",
+        "a worker does it as a task",
+        "\"Add a login page\" becomes a task",
+        "a drafted reply in chat",
         "one task per item",
         "`--dep <ID>`",
         "asks the person that question before it changes anything",
         "Questions about the repository are yours to answer by reading it",
-        "do not look for a way around that with the shell",
     ] {
         assert!(text.contains(needed), "the brief must say {needed:?}");
+    }
+    for gone in [
+        "Never create, edit, move or delete a file",
+        "may refuse your edit tools",
+        "around that with the shell",
+    ] {
+        assert!(!text.contains(gone), "the brief must not say {gone:?}");
     }
 }
 
@@ -701,7 +711,7 @@ fn an_untouched_pre_shpr83_assistant_is_upgraded() {
 const PINNED: [(&str, &str); 4] = [
     (
         "assistant",
-        "e482982fc547944b949a371eb414a6e762aa976996db107ebbcf28f21ece1c23",
+        "ecf9614622abd56368c5dfe9a84fdec043cc31ff6fd6f927ea01c50cc1befcbd",
     ),
     (
         "worker",
@@ -1076,4 +1086,25 @@ fn no_shipped_template_carries_a_shprd_development_term() {
         "shprd-development terms in shipped templates:\n{}",
         hits.join("\n")
     );
+}
+
+/// SHP-25: the tasks-for-everything coordinator wording is retired and upgrades.
+#[test]
+fn the_pre_direct_help_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_DIRECT_HELP.as_bytes()),
+        ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST));
+    assert!(ASSISTANT_M14_PRE_DIRECT_HELP != shipped.text);
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_DIRECT_HELP,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
