@@ -235,16 +235,20 @@ test("inline rename: click opens the field, Enter saves, Esc cancels, blank is t
   assert.deepEqual(calls.at(-1), { key: "roles.worker.title", value: "", forRepo: false });
 });
 
-test("the restart notice shows only after the coordinator's own choice changed, while one runs", async () => {
+test("the restart link shows whenever a coordinator runs; the applies-notice only after its own choice changed", async () => {
   const { view, tree } = await drawn("agents", { coordRunning: true });
   const has = () => walk(tree()).some((node) => node.idv === "restart-coordinator");
-  assert.equal(has(), false, "not a permanent row");
-  // a worker change does not raise it
+  const says = () =>
+    walk(tree()).some((node) => node.kids.includes("Applies when the coordinator next starts."));
+  assert.equal(has(), true, "always there while a coordinator runs");
+  assert.equal(says(), false, "no notice before a change");
+  // a worker change does not raise the notice
   await view.apply("roles.worker.model", "opus");
-  assert.equal(has(), false);
+  assert.equal(says(), false);
   // the coordinator's does
   await view.apply("roles.coordinator.model", "opus");
   assert.equal(has(), true);
+  assert.equal(says(), true);
   // restarting puts it away, and its answer shows on the coordinator's row alone
   const notices = () => walk(tree()).filter((node) => node.idv === "restart-notice").length;
   assert.equal(notices(), 1);
@@ -253,7 +257,7 @@ test("the restart notice shows only after the coordinator's own choice changed, 
   assert.equal(has(), false);
   assert.equal(notices(), 1, "Restarted shows on the coordinator only");
 
-  // no coordinator running: a change never raises it
+  // no coordinator running: no link, and a change never raises it
   const idle = await drawn("agents", { coordRunning: false });
   await idle.view.apply("roles.coordinator.model", "opus");
   assert.equal(walk(idle.tree()).some((node) => node.idv === "restart-coordinator"), false);

@@ -24,12 +24,22 @@ const WIDTH = 440;
 const LOGO = 44;
 const LOGO_FILE = "mods/shprd-welcome/icons/shprd-mark.svg";
 
+/**
+ * End every running coordinator of the space and start one fresh (the service's
+ * restart path), then open its chat in the tab.
+ */
+export async function freshCoordinator(client) {
+  await client.restartCoordinator();
+  await client.openCoordinator();
+}
+
 export default class Welcome extends View {
   init(_props, cx) {
     this.cx = cx;
     this.client = null;
     this.busy = false;
     this.failure = null;
+    this.confirming = false;
   }
 
   /** What the tab bar published for the shown space, or null. */
@@ -61,8 +71,37 @@ export default class Welcome extends View {
     });
   }
 
+  /**
+   * "Start a new coordinator", after its one confirm: the service ends every
+   * running coordinator of the space and starts one fresh (the restart path, so
+   * the current binary's launch rules and prompt), then its chat is opened here.
+   */
+  startNew() {
+    if (this.busy) return;
+    this.busy = true;
+    this.failure = null;
+    this.confirming = false;
+    this.cx.notify();
+    this.cx.spawn(async () => {
+      try {
+        const next = await attach(this.client, { wait: (ms) => this.cx.sleep(ms) });
+        this.client = next.client;
+        if (!next.client) throw new Error("shprd's service isn't running yet");
+        await freshCoordinator(next.client);
+      } catch (err) {
+        this.failure = String(err?.message ?? err);
+      }
+      this.busy = false;
+      this.cx.notify();
+    });
+  }
+
   press(id) {
-    if (id === "coordinator") this.open();
+    if (id === "fresh") {
+      this.confirming = true;
+      this.failure = null;
+      this.cx.notify();
+    } else if (id === "coordinator") this.open();
     else if (id === "task") openAddTask();
     else if (id === "folder") openNewSpace();
   }
@@ -92,14 +131,45 @@ export default class Welcome extends View {
           .gap(8)
           .children(rows.map((row, at) => this.row(t, row, at === 0))),
       )
+      .when(this.confirming, (el) => el.child(this.confirmBlock(t)))
       .when(this.failure !== null, (el) =>
         el.child(div().text_size(TEXT.label).text_color(t.danger ?? t.foreground).child(this.failure)),
       );
   }
 
+  /** The warning and the one confirm click before a new coordinator replaces the running one. */
+  confirmBlock(t) {
+    return v_flex()
+      .id("welcome-fresh-confirm")
+      .w_full()
+      .gap(8)
+      .child(div().text_size(TEXT.label).text_color(t.foreground).child(WELCOME_WORDS.freshWarn))
+      .child(
+        h_flex()
+          .gap(8)
+          .child(
+            button(t, "welcome-fresh-yes", WELCOME_WORDS.freshConfirm, {
+              kind: "primary",
+              size: "lg",
+              onClick: () => this.startNew(),
+            }),
+          )
+          .child(
+            button(t, "welcome-fresh-no", WELCOME_WORDS.freshCancel, {
+              kind: "secondary",
+              size: "lg",
+              onClick: () => {
+                this.confirming = false;
+                this.cx.notify();
+              },
+            }),
+          ),
+      );
+  }
+
   /** One button with its key, the first one (the way back) solid. */
   row(t, row, primary) {
-    const label = this.busy && row.id === "coordinator" ? "Opening…" : row.label;
+    const label = this.busy && (row.id === "coordinator" || row.id === "fresh") ? "Working…" : row.label;
     return h_flex()
       .w_full()
       .gap(12)
