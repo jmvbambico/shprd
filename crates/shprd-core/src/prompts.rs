@@ -400,6 +400,16 @@ const ASSISTANT_M14_PRE_NEUTRAL: &str =
 const ASSISTANT_M14_PRE_NEUTRAL_DIGEST: &str =
     "6af9b3b7966957d6b69499d6258cfb842b538ac51e45fb908b68964c0f10214b";
 
+/// The coordinator wording that made every repository-changing ask a task and
+/// forbade any file edit or git verb.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_DIRECT_HELP: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-direct-help.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_DIRECT_HELP`].
+const ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST: &str =
+    "88b1167f3806d12ed622861b2a99c08e1fc7f071ad622471b295c4797f7adbfa";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -416,12 +426,16 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M11_PRE_BOARD_BUTTONS_DIGEST,
     ASSISTANT_M12_PRE_GIT_FLOW_DIGEST,
     ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
+    ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
 /// defaults were never installed by a release, so a build no longer carries them.
 #[cfg(not(test))]
-const ASSISTANT_OLD: &[&str] = &[ASSISTANT_M14_PRE_NEUTRAL_DIGEST];
+const ASSISTANT_OLD: &[&str] = &[
+    ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
+    ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
+];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
 /// now carries. A criterion about asking is only checkable from those, so
