@@ -123,11 +123,19 @@ describe("the restart notice", () => {
     fireEvent.click(await screen.findByRole("option", { name: /Sonnet/ }));
   }
 
-  it("is not a permanent row: nothing shows until the coordinator's choice changed", async () => {
+  it("is always there while a coordinator runs, with the notice only after a change", async () => {
     await dialog(live);
     const block = await screen.findByRole("region", { name: "Orchestrator" });
+    expect(await within(block).findByRole("button", { name: "Restart the coordinator now" })).toBeDefined();
+    expect(within(block).queryByText("Applies when the coordinator next starts.")).toBeNull();
+    await changeModel(block);
+    expect(await within(block).findByText("Applies when the coordinator next starts.")).toBeDefined();
+  });
+
+  it("is not there when no coordinator runs", async () => {
+    await dialog({ live_agents: [] });
+    const block = await screen.findByRole("region", { name: "Orchestrator" });
     expect(within(block).queryByText("Restart the coordinator now")).toBeNull();
-    expect(screen.queryByText("Restart the coordinator")).toBeNull();
   });
 
   it("shows after the coordinator's model changed while it runs, and restarts once", async () => {
