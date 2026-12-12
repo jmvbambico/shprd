@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 
 import * as herdr from "herdr";
 import { record, walk } from "gpui-kit";
-import Welcome from "../mods/shprd-welcome/main.js";
+import Welcome, { freshCoordinator } from "../mods/shprd-welcome/main.js";
 import Tasks from "../mods/shprd-tasks/main.js";
 import { Client, RepoCache } from "../mods/lib/client.js";
 import { WELCOME_KEY, WELCOME_WORDS, welcomeRows, welcomeWanted } from "../mods/lib/welcome.js";
@@ -53,7 +53,7 @@ test("with the tab closed the centre moves to the person's own tab, never to the
   assert.equal(seenWith([], list, []), null);
 });
 
-test("the screen's three buttons carry the live keys, and the keys exist", () => {
+test("the screen's four buttons carry the live keys, and the keys exist", () => {
   const keys = [
     { section: "layout:shprd", keys: "ctrl-shift-o", action: "shprd-tabs.open-coordinator" },
     { section: "layout:shprd", keys: "ctrl-shift-n", action: "shprd-tabs.new-task" },
@@ -62,6 +62,7 @@ test("the screen's three buttons carry the live keys, and the keys exist", () =>
   const rows = welcomeRows(keys, { mac: false });
   assert.deepEqual(rows.map((row) => [row.label, row.keys]), [
     ["Open coordinator chat", "Ctrl+Shift+O"],
+    ["Start a new coordinator", ""],
     ["New task", "Ctrl+Shift+N"],
     ["Add a folder", "Ctrl+Shift+E"],
   ]);
@@ -171,4 +172,46 @@ test("clicking the question with no coordinator tab asks the service to bring it
   pane.client = { openCoordinator: async () => { opened += 1; } };
   pane.open(coordinatorQuestionRow(QUESTION));
   assert.equal(opened, 1);
+});
+
+test("Start a new coordinator asks first, then restarts and opens the chat; a refusal is said", async () => {
+  herdr.reset();
+  herdr.setShared(WELCOME_KEY, { space: "sp" });
+  const view = new Welcome();
+  let spawned = null;
+  view.cx = { notify() {}, spawn(fn) { spawned = fn(); }, sleep: async () => {} };
+  view.confirming = false;
+  const calls = [];
+  const client = {
+    restartCoordinator: async () => calls.push("restart"),
+    openCoordinator: async () => calls.push("open"),
+  };
+  const text = () =>
+    walk(view.render(view.cx)).flatMap((node) => node.kids.filter((kid) => typeof kid === "string"));
+  record(true);
+  try {
+    assert.ok(text().includes("Start a new coordinator"), "offered beside Open coordinator chat");
+    assert.ok(text().includes("Open coordinator chat"));
+    assert.equal(text().includes(WELCOME_WORDS.freshWarn), false, "nothing is said until it is pressed");
+    view.press("fresh");
+    assert.deepEqual(calls, [], "pressing alone acts on nothing");
+    assert.ok(text().includes(WELCOME_WORDS.freshWarn));
+    assert.match(WELCOME_WORDS.freshWarn, /ends the current coordinator's chat/);
+    assert.match(WELCOME_WORDS.freshWarn, /tasks and the log are kept/);
+    // Keep it: nothing happens.
+    view.confirming = false;
+    assert.equal(text().includes(WELCOME_WORDS.freshWarn), false);
+  } finally {
+    record(false);
+  }
+  // The confirmed action: restart (ends every coordinator, starts one), then open its chat.
+  await freshCoordinator(client);
+  assert.deepEqual(calls, ["restart", "open"]);
+  // With no service running a confirm click says so and leaves nothing half-done.
+  view.client = null;
+  view.confirming = true;
+  view.startNew();
+  assert.equal(view.confirming, false, "the confirm is spent");
+  await spawned;
+  assert.equal(view.busy, false);
 });

@@ -228,7 +228,7 @@ function RoleRow({
       await setLines([...lines, line]);
     }
   }
-  const showNotice = role.kind === "coordinator" && (state.restartNotice || restarting !== null);
+  const showNotice = role.kind === "coordinator" && (state.coordinatorRunning || restarting !== null);
 
   return (
     <section className="role-row" data-role={role.id} aria-label={role.title}>
@@ -368,7 +368,9 @@ function RoleRow({
                 ? "Restarted"
                 : restarting?.startsWith("failed:")
                   ? restarting.slice(7)
-                  : "Applies when the coordinator next starts."}
+                  : state.restartNotice
+                    ? "Applies when the coordinator next starts."
+                    : ""}
           </span>
           {restarting !== "working" && restarting !== "done" ? (
             <button type="button" className="link" onClick={() => void restartNow()}>
