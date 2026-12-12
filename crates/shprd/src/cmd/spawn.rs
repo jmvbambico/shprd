@@ -1130,14 +1130,14 @@ pub(crate) fn open_agent(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
-    // A worker the coordinator's own `shprd tick` starts inherits the
-    // coordinator's shell, so a coordinator-only permission rule is removed.
+    // An older coordinator launch left an edit-deny rule in its shell; a worker
+    // started from that shell must not inherit it.
     if env
         .base_env
-        .get(folder_trust::OPENCODE_PERMISSION)
-        .is_some_and(|value| folder_trust::is_coordinator_rule(value))
+        .get("OPENCODE_PERMISSION")
+        .is_some_and(|value| value == "{\"edit\":\"deny\"}")
     {
-        pairs.push((folder_trust::OPENCODE_PERMISSION.to_string(), None));
+        pairs.push(("OPENCODE_PERMISSION".to_string(), None));
     }
     // The coordinator that is running in the repository's space is the agent's
     // parent, so the host can keep it under a restarted coordinator; none
@@ -3866,12 +3866,9 @@ pub(crate) fn ensure_coordinator(
         &prompt,
         &brief_path,
     )?;
-    // The repository is the person's own, so no first-run dialog asks about it;
-    // and the coordinator plans the work, it never edits it.
+    // The repository is the person's own, so no first-run dialog asks about it.
     trust_launch_folder(&pick.agent, &env.ctx.root, &env.base_env, &mut argv);
-    let guard = folder_trust::coordinator_guard(&pick.agent);
-    argv.extend(guard.args);
-    let mut pairs = env_pairs(launch_env(
+    let pairs = env_pairs(launch_env(
         &env.base_env,
         EnvRole::Orchestrator,
         &EnvContext {
@@ -3884,12 +3881,6 @@ pub(crate) fn ensure_coordinator(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
-    pairs.extend(
-        guard
-            .env
-            .into_iter()
-            .map(|(name, value)| (name, Some(value))),
-    );
     let tab = mux
         .spawn_agent(&shprd_mux::AgentLaunch {
             space: &space.id,
@@ -6878,10 +6869,10 @@ project_dirs = []
             .unwrap_or_default()
     }
 
-    /// SHPR-71: a claude coordinator is launched without its edit tools and in
-    /// a repository it already trusts, so no folder dialog opens.
+    /// A claude coordinator is launched with no tool denied and in a
+    /// repository it already trusts, so no folder dialog opens.
     #[test]
-    fn a_claude_coordinator_cannot_edit_and_its_folder_is_already_trusted() {
+    fn a_claude_coordinator_is_not_denied_any_tool_and_its_folder_is_already_trusted() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let home = tempfile::TempDir::new().unwrap_or_else(|err| panic!("{err}"));
@@ -6897,11 +6888,10 @@ project_dirs = []
         started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
 
         let argv = coordinator_argv(&mux);
-        let at = argv
-            .iter()
-            .position(|arg| arg == "--disallowedTools")
-            .unwrap_or_else(|| panic!("the edit tools are refused: {argv:?}"));
-        assert!(argv[at + 1].starts_with("Edit,Write"), "{argv:?}");
+        assert!(
+            !argv.iter().any(|arg| arg == "--disallowedTools"),
+            "{argv:?}"
+        );
         let text = std::fs::read_to_string(home.path().join(".claude.json"))
             .unwrap_or_else(|err| panic!("no trust entry written: {err}"));
         let doc: serde_json::Value =
@@ -6942,36 +6932,10 @@ project_dirs = []
         assert_eq!(doc["projects"][&key]["hasTrustDialogAccepted"], true);
     }
 
-    /// SHPR-71: an opencode coordinator is told by its environment to deny
-    /// edits; the workers it starts from its own shell are not.
+    /// A worker started from a shell that still carries the old coordinator
+    /// edit-deny rule does not inherit it.
     #[test]
-    fn an_opencode_coordinators_edit_rule_never_reaches_its_workers() {
-        let scratch = Scratch::new();
-        let ctx = scratch.ctx();
-        let mut env = scratch.spawn_env_with(&ctx, "[roles.coordinator]\nagent = \"opencode\"\n");
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness");
-        let opencode = shprd_agents::spec::load_dir(&dir)
-            .unwrap_or_else(|err| panic!("{err}"))
-            .into_iter()
-            .find(|spec| spec.id == "opencode")
-            .unwrap_or_else(|| panic!("no opencode spec"));
-        env.programs = vec![Program {
-            spec: opencode,
-            installed: true,
-        }];
-        env.workers = Vec::new();
-        let mux = FakeMux::default().with_ready_agent();
-        started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
-        assert!(
-            coordinator_env(&mux).contains(&(
-                "OPENCODE_PERMISSION".to_string(),
-                Some("{\"edit\":\"deny\"}".to_string())
-            )),
-            "{:?}",
-            coordinator_env(&mux)
-        );
-
-        // The worker inherits the coordinator's shell: its launch removes it.
+    fn a_worker_does_not_inherit_a_leftover_edit_deny_rule() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let mut env = scratch.spawn_env(&ctx);
@@ -6988,6 +6952,39 @@ project_dirs = []
             "{:?}",
             coordinator_env(&mux)
         );
+    }
+
+    /// Coordinators of pi and opencode launch with no edit denial either.
+    #[test]
+    fn pi_and_opencode_coordinators_are_not_denied_edits() {
+        for (program, role) in [("opencode", "opencode"), ("pi", "pi")] {
+            let scratch = Scratch::new();
+            let ctx = scratch.ctx();
+            let mut env =
+                scratch.spawn_env_with(&ctx, &format!("[roles.coordinator]\nagent = \"{role}\"\n"));
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness");
+            let spec = shprd_agents::spec::load_dir(&dir)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .into_iter()
+                .find(|spec| spec.id == program)
+                .unwrap_or_else(|| panic!("no {program} spec"));
+            env.programs = vec![Program {
+                spec,
+                installed: true,
+            }];
+            env.workers = Vec::new();
+            let mux = FakeMux::default().with_ready_agent();
+            started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
+            let argv = coordinator_argv(&mux);
+            assert!(!argv.iter().any(|arg| arg == "--exclude-tools"), "{argv:?}");
+            assert!(
+                !coordinator_env(&mux)
+                    .iter()
+                    .any(|(name, _)| name == "OPENCODE_PERMISSION"),
+                "{:?}",
+                coordinator_env(&mux)
+            );
+        }
     }
 
     /// A program that dies as it starts is an error with its exit and what it
