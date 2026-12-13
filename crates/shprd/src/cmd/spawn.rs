@@ -3763,6 +3763,18 @@ impl CoordinatorStart {
     }
 }
 
+/// The lock that makes starts of one repository's coordinator run one at a time.
+fn coordinator_start_lock(repo: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let table = LOCKS.get_or_init(Default::default);
+    let mut table = table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(table.entry(repo.to_path_buf()).or_default())
+}
+
 /// Starts the coordinator agent in the repository's space, unless one is
 /// already running there.
 ///
@@ -3780,6 +3792,14 @@ pub(crate) fn ensure_coordinator(
     defer: impl FnOnce(PendingPrompt),
 ) -> Result<CoordinatorStart, CliError> {
     let space = &prepared.space;
+    // One start of a repository's coordinator at a time: a second preparation of
+    // the same repository (the window registers a space the service just made)
+    // would otherwise not find the first one's coordinator yet, end it as an
+    // "other" one and clear its tab, leaving the space with none (SHP-28).
+    let start_lock = coordinator_start_lock(&env.ctx.root);
+    let _starting = start_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // What older shprd left behind goes first: a coordinator in a bare terminal
     // tab is replaced by the chat tab, never kept beside it.
     tidy_old_coordinator_tabs(mux, space);
@@ -6418,6 +6438,60 @@ project_dirs = []
                 .any(|call| matches!(call, Call::SpawnAgent(..))),
             "no second coordinator"
         );
+    }
+
+    /// SHP-28 (jmanager, 2026-12-13): the coordinator's tab was the space's only
+    /// tab and its terminal was not parked, so closing it ended the coordinator
+    /// and the window dropped the whole space. The service then made the space
+    /// again and started a new coordinator; the clean-up of the closed space and a
+    /// second preparation of the same repository (the window registers the new
+    /// space) must neither end it nor start another beside it.
+    #[test]
+    fn a_coordinator_started_after_its_only_tab_closed_is_the_one_that_stays() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let old = ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let first = ensure_coordinator(&mux, &env, &old, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // The person closes the coordinator's tab: its terminal ends with the tab
+        // and the window drops the space with its last tab.
+        let tab = mux
+            .list_tabs(&old.space.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|tab| tab.root_pane == *first.pane())
+            .map(|tab| tab.id)
+            .unwrap_or_else(|| panic!("the coordinator has a tab"));
+        mux.close_tab(&tab).unwrap_or_else(|err| panic!("{err}"));
+        mux.close_space(&old.space.id)
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        // The service makes the space again and starts the coordinator.
+        let fresh = ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        assert_ne!(
+            fresh.space.id, old.space.id,
+            "a new space, as in the record"
+        );
+        let second = ensure_coordinator(&mux, &env, &fresh, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        // The closed space's clean-up arrives late, and the window's registration
+        // prepares the same repository a second time.
+        let done = stop_repo_agents(&mux, &ctx, scratch.home.path(), scratch.root());
+        assert_eq!(done.stopped, 0, "nothing of the open space is stopped");
+        let again = ensure_coordinator(&mux, &env, &fresh, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(again.pane(), second.pane(), "the second start reuses it");
+        let running = running_coordinators(&mux, scratch.root(), &fresh.space);
+        assert_eq!(
+            running.len(),
+            1,
+            "exactly one coordinator runs: {running:?}"
+        );
+        assert_eq!(&running[0].tab.root_pane, second.pane());
     }
 
     /// "Open coordinator chat" with the tab closed reattaches and shows the

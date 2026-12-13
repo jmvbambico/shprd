@@ -590,6 +590,44 @@ async fn a_removed_space_stays_removed_after_a_restart_until_it_is_added_again()
     assert_eq!(registry.list().len(), 1, "and it stays once added again");
 }
 
+/// SHP-28: a space the window dropped (its last tab closed) is retired by the
+/// layout sync, not removed by the person: it is not on the removed list, so New
+/// space for the same folder serves it again with no flag, and a layout that lists
+/// it keeps it.
+#[tokio::test]
+async fn a_space_the_window_dropped_is_offered_again_without_the_restore_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (_dir, shop) = folder("shop");
+    let fx = with_home(state.path(), home.path()).await;
+    let registry = fx.service.registry();
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(registry.list().len(), 1);
+    // The window drops the space with its last tab: the layout no longer lists it.
+    registry.sync(&[]);
+    assert!(registry.list().is_empty(), "the dropped space is retired");
+    assert!(
+        !state
+            .path()
+            .join("shprd")
+            .join("removed-repos.json")
+            .exists(),
+        "a dropped space is not a removed one"
+    );
+    // New space for the folder: a plain add, as the dialog sends it first.
+    let (status, body) = fx
+        .call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(registry.list().len(), 1);
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(
+        registry.list().len(),
+        1,
+        "and a layout that lists it keeps it"
+    );
+}
+
 #[tokio::test]
 async fn one_read_lists_every_repositorys_space_and_a_held_version_answers_304() {
     let fx = fixture().await;
