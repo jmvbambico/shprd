@@ -63,7 +63,7 @@ import {
   restartable,
   tabMenu,
 } from "./lib/menu.js";
-import { clearStaleRequests, countsBadge, harnessIcons, openAddTask, openNewSpace, paletteCommand, sweepTaskTabs } from "./lib/panel.js";
+import { clearStaleRequests, closeTab, countsBadge, harnessIcons, openAddTask, openNewSpace, paletteCommand, sweepTaskTabs } from "./lib/panel.js";
 import { WELCOME_KEY, welcomeWanted } from "./lib/welcome.js";
 import { panelButtons, pillRelease, rememberPanel, seenWith, shownPanel, strayTab, tabRows, coordinatorProgram } from "./lib/tabstrip.js";
 import { RADIUS, TEXT, surfaceInk, tone } from "./lib/tokens.js";
@@ -171,6 +171,8 @@ export default class Tabs extends View {
         if (command === "new-task") openAddTask();
         if (command === "new-space") openNewSpace();
         if (command === "open-coordinator") this.openCoordinator();
+        // Ctrl+Shift+W: the shown tab closes, and a space's only tab (the coordinator's) leaves a keeper (SHP-28).
+        if (command === "close-tab") closeTab();
         // The command palette's shprd entries (`PALETTE` in `lib/jump.js`, `mod.json`).
         if (paletteCommand(command)) continue;
         // Ctrl+Shift+A: the Tasks panel, shown (never toggled away).
@@ -763,7 +765,7 @@ export default class Tabs extends View {
             .on_mouse_down("left", (_event, cx) => cx?.stop_propagation?.())
             .on_click((_event, cx) => {
               cx?.stop_propagation?.();
-              run("tab.close", { id: row.id });
+              closeTab(row.id);
             })
             .child(svg(CLOSE_ICON).size(12)),
         ),

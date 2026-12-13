@@ -378,7 +378,7 @@ fn an_m10_install_upgrades_to_the_new_keys_and_keeps_the_person_s_own() {
         "mod.open:shprd-keybinds"
     );
     assert_eq!(keys["global"]["alt-up"], "space.prev");
-    assert_eq!(keys["layout:shprd"]["ctrl-shift-w"], "tab.close");
+    assert_eq!(keys["layout:shprd"]["ctrl-shift-w"], "shprd-tabs.close-tab");
     assert_eq!(keys["layout:shprd"]["ctrl-shift-n"], "shprd-tabs.new-task");
     // Theirs stay: their global Ctrl+K and Herdr's own F2 are never touched; the
     // layout's own Ctrl+K and F2 win inside the shprd layout.

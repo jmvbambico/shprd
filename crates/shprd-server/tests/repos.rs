@@ -590,6 +590,66 @@ async fn a_removed_space_stays_removed_after_a_restart_until_it_is_added_again()
     assert_eq!(registry.list().len(), 1, "and it stays once added again");
 }
 
+/// SHP-28: a space the window dropped (its last tab closed) is retired by the
+/// layout sync, not removed by the person: it is not on the removed list, so New
+/// space for the same folder serves it again with no flag, and a layout that lists
+/// it keeps it.
+#[tokio::test]
+async fn a_space_the_window_dropped_is_offered_again_without_the_restore_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (_dir, shop) = folder("shop");
+    // The space has a run with a finished task (an unfinished one would keep the
+    // space served), so there is data to keep.
+    add_task(&shop, "T1", true);
+    let log_path = Path::new(&shop).join(".shprd").join("events.jsonl");
+    let log_before = std::fs::read(&log_path).unwrap();
+    assert!(!log_before.is_empty());
+    let fx = with_home(state.path(), home.path()).await;
+    let registry = fx.service.registry();
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(registry.list().len(), 1);
+    // The window drops the space with its last tab: the layout no longer lists it.
+    registry.sync(&[]);
+    assert!(registry.list().is_empty(), "the dropped space is retired");
+    assert!(
+        !state
+            .path()
+            .join("shprd")
+            .join("removed-repos.json")
+            .exists(),
+        "a dropped space is not a removed one"
+    );
+    // New space for the folder: a plain add, as the dialog sends it first.
+    let (status, body) = fx
+        .call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(registry.list().len(), 1);
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(
+        registry.list().len(),
+        1,
+        "and a layout that lists it keeps it"
+    );
+    // Its run, task and log are intact: the log file is byte-for-byte as it was,
+    // and the served view still lists the task.
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        log_before,
+        "dropping and re-adding never touches the run's log"
+    );
+    let (status, all) = fx.call("GET", "/api/live-agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let typed: shprd_server::dto::LiveAgentsDto = serde_json::from_value(all).unwrap();
+    let view = typed.repos[0].view.as_ref().expect("the run is read again");
+    let log_text = String::from_utf8(log_before).unwrap();
+    assert!(log_text.contains("RunStarted") || log_text.contains("run_started"));
+    assert!(log_text.contains("T1"), "the log keeps the task's events");
+    assert_eq!(view.tasks.len(), 1, "the task is still there");
+    assert_eq!(view.tasks[0].id, "T1");
+}
+
 #[tokio::test]
 async fn one_read_lists_every_repositorys_space_and_a_held_version_answers_304() {
     let fx = fixture().await;
