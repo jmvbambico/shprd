@@ -30,7 +30,7 @@
     "shift-f2": "shprd-tabs.rename-space",
     "ctrl-shift-b": "layout.toggle:panel",
     "ctrl-shift-a": "shprd-tabs.show-tasks",
-    "ctrl-shift-w": "tab.close",
+    "ctrl-shift-w": "shprd-tabs.close-tab",
     "ctrl-shift-n": "shprd-tabs.new-task",
     "ctrl-shift-o": "shprd-tabs.open-coordinator",
     "ctrl-shift-e": "shprd-tabs.new-space"

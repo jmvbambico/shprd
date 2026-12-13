@@ -215,3 +215,37 @@ test("Start a new coordinator asks first, then restarts and opens the chat; a re
   await spawned;
   assert.equal(view.busy, false);
 });
+
+// SHP-28: closing the Orchestrator tab of a space whose only tab it is closed the whole
+// space (the window drops a space with its last tab). Every close a person can reach now
+// opens a keeper tab first, so the space stays and the empty screen shows.
+import { closeTab, needsKeeper } from "../mods/lib/panel.js";
+
+test("closing a space's only tab, the coordinator's, opens a keeper first and then closes it", () => {
+  const only = space([{ id: "shprd-coordinator-sp", name: "Orchestrator", active: true }]);
+  herdr.setSpaces([only]);
+  closeTab("shprd-coordinator-sp");
+  assert.equal(herdr.RUNS.length, 2);
+  assert.equal(herdr.RUNS[0].name, "tab.new");
+  assert.deepEqual({ ...herdr.RUNS[0].args, props: undefined }, { space: "sp", name: "shprd", mod: "shprd-welcome", focus: true, props: undefined });
+  assert.deepEqual(herdr.RUNS[1], { name: "tab.close", args: { id: "shprd-coordinator-sp" } });
+});
+
+test("a close with the shown tab (Ctrl+Shift+W) does the same, and another tab or space is closed plainly", () => {
+  herdr.setSpaces([space([{ id: "shprd-coordinator-sp", name: "Orchestrator", active: true }])]);
+  closeTab();
+  assert.equal(herdr.RUNS[0].name, "tab.new");
+  herdr.reset();
+  const two = space([{ id: "shprd-coordinator-sp", name: "Orchestrator", active: true }, { id: "sh", name: "shell" }]);
+  herdr.setSpaces([two]);
+  closeTab("shprd-coordinator-sp");
+  assert.deepEqual(herdr.RUNS, [{ name: "tab.close", args: { id: "shprd-coordinator-sp" } }], "other tabs: no keeper");
+  assert.equal(needsKeeper(space([{ id: "sh", name: "shell" }]), "sh"), false, "a person's own sole tab is not the coordinator's");
+});
+
+test("the keeper tab has no pill and leaves the centre to the empty screen", () => {
+  const keeper = { tab: "keep", mod: "shprd-welcome" };
+  const closed = space([{ id: "keep", name: "shprd", active: true }]);
+  assert.equal(welcomeWanted(closed, [keeper], SERVED), "sp");
+  assert.equal(strayTab(closed, [keeper], { served: true }), null);
+});
