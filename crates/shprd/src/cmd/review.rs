@@ -3424,6 +3424,14 @@ project_dirs = []
             schema["oneOf"][0]["items"]["properties"]["severity"]["enum"][0],
             "critical"
         );
+        // The fields the reviewer prompt asks for are in the shipped schema.
+        let props = &schema["oneOf"][0]["items"]["properties"];
+        assert_eq!(props["pre_existing"]["type"], "boolean");
+        assert_eq!(props["proof"]["type"], "string");
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["findings"]["items"]["properties"]["proof"]["type"],
+            "string"
+        );
         // A reviewer may also write `{findings, decisions}`.
         assert_eq!(
             schema["oneOf"][1]["properties"]["decisions"]["items"]["required"][0],
