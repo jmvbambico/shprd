@@ -1,11 +1,12 @@
 # shprd's own gates. They live here, in the repository's own config, the same
 # way any other repository keeps its gates: the worker brief renders them, and
-# no code path carries shprd's own cargo commands.
+# no code path carries shprd's own cargo commands. Workers run
+# `cargo test -p <crate>` per changed crate (AGENTS.md, Gates), never the
+# workspace run, which CI does.
 [gates]
 worker = [
   "cargo fmt --all --check",
   "cargo clippy --workspace --all-targets -- -D warnings",
-  "cargo test --workspace",
 ]
 
 # shprd's own after-land hook: rebuild shprd from the landed commit and restart
