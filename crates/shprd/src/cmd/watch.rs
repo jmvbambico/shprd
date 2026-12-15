@@ -864,8 +864,13 @@ impl Watcher {
         lines: &mut Vec<String>,
     ) -> Result<(), CliError> {
         let (state, events) = env.ctx.load_owned()?;
-        let merge = env.settings.resolve(None).tasks().merge;
-        let wanted = notices(&events, state.notified_up_to_seq, merge);
+        let tasks = env.settings.resolve(None).tasks();
+        let run = Run {
+            merge: tasks.merge,
+            review_rounds: tasks.review_rounds,
+            now_ms,
+        };
+        let wanted = notices(&events, state.notified_up_to_seq, run);
         if wanted.is_empty() {
             self.orchestrator_blocked_since = None;
             self.orchestrator_escalated = false;
@@ -1016,40 +1021,104 @@ fn shorten(body: &str) -> String {
     format!("{head}\u{2026}")
 }
 
-/// The line that turns `kind` into an action for `task`, if it needs one.
+/// How long a completed hand-in may sit with no review requested before the
+/// review counts as not started. The tick requests the review within a pass or
+/// two, so a shorter silence is the ordinary gap, not news.
+const REVIEW_START_GRACE_MS: u64 = 2 * 60_000;
+
+/// What the watch knows about the run when it decides which news to send.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    /// The run's merge policy, which the passed-review line states so the
+    /// notice and the tick agree about who lands the task.
+    merge: MergePolicy,
+    /// The review rounds a task may spend (`tasks.review_rounds`); 0 is review off.
+    review_rounds: u32,
+    /// The wall clock, for how long a hand-in has waited on its review.
+    now_ms: u64,
+}
+
+/// How many attempts of `task` failed the review gate in `events`.
+fn failed_review_attempts(events: &[Event], task: &str) -> u32 {
+    let mut attempts: Vec<u32> = Vec::new();
+    for event in events {
+        if let EventKind::GateFailed {
+            task: of,
+            attempt,
+            gate,
+            ..
+        } = &event.kind
+            && of == task
+            && gate == REVIEW_GATE
+            && !attempts.contains(attempt)
+        {
+            attempts.push(*attempt);
+        }
+    }
+    u32::try_from(attempts.len()).unwrap_or(u32::MAX)
+}
+
+/// The line that turns `event` into an action for `task`, if it needs one.
 ///
-/// A passed review is the one notice that has to know the run's merge policy: the
-/// tick lands a ready task by itself, so the line says so and names the manual
-/// verb only when the policy is `ask` and the person is what it waits for.
-fn action_line(task: &str, kind: &EventKind, merge: MergePolicy, asked: &str) -> Option<String> {
-    // Which news wakes the coordinator is decided in one place,
-    // [`NewsEvent::reaches_coordinator`]: this only names the kind each log
-    // event is (a passed review under `ask` and an escalation are both
-    // "needs you") and asks that list.
+/// Which news wakes the coordinator is decided in one place,
+/// [`NewsEvent::reaches_coordinator`]: this only names the kind each log event
+/// is and asks that list. A passed review under `ask`, an escalation, a
+/// hand-in whose review has not started after a grace, and a failed review
+/// whose rounds are spent are "needs you"; every other hand-in or failed review
+/// is routine (the tick starts the review, or sends the task back).
+fn action_line(
+    task: &str,
+    event: &Event,
+    events: &[Event],
+    run: Run,
+    asked: &str,
+) -> Option<String> {
+    let kind = &event.kind;
     let news = match kind {
-        EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE && merge == MergePolicy::Ask => {
+        EventKind::GatePassed { gate, .. }
+            if gate == REVIEW_GATE && run.merge == MergePolicy::Ask =>
+        {
             NewsEvent::NeedsYou
         }
         EventKind::Escalated { .. } => NewsEvent::NeedsYou,
+        EventKind::Reported {
+            status: ReportStatus::Completed,
+            ..
+        } if run.review_rounds > 0
+            && run.now_ms.saturating_sub(event.at_ms) >= REVIEW_START_GRACE_MS =>
+        {
+            NewsEvent::NeedsYou
+        }
+        EventKind::Reported {
+            status: ReportStatus::Completed,
+            ..
+        } => NewsEvent::HandedIn,
+        EventKind::GateFailed { gate, .. } if gate == REVIEW_GATE => {
+            if failed_review_attempts(events, task) >= run.review_rounds {
+                NewsEvent::NeedsYou
+            } else {
+                NewsEvent::ReviewFailed
+            }
+        }
         _ => return None,
     };
     if !news.reaches_coordinator() {
         return None;
     }
     match kind {
-        // Routine news stays on the board and in the log, not in the coordinator's
-        // chat: a hand-in (the tick starts its review), a failed review (the tick
-        // sends it back, and asks once the rounds are spent, which is an
-        // escalation), and a review that passed under a policy that lands it
-        // without a person. What the coordinator must act on is a review that
-        // passed under `ask` (a task ready for the person) and an escalation.
-        EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE && merge == MergePolicy::Ask => {
-            Some(format!(
-                "[{task}] review passed: it is ready to land, and its merge policy is ask: \
-                 tell the person to Review and Accept it in the Tasks pane (they never type \
-                 a command){asked}"
-            ))
-        }
+        EventKind::GatePassed { .. } => Some(format!(
+            "[{task}] review passed: it is ready to land, and its merge policy is ask: \
+             tell the person to Review and Accept it in the Tasks pane (they never type \
+             a command){asked}"
+        )),
+        EventKind::Reported { .. } => Some(format!(
+            "[{task}] handed in, but its review has not started: ask the human whether to \
+             retry the review or take it as it is (the tick has not requested one){asked}"
+        )),
+        EventKind::GateFailed { .. } => Some(format!(
+            "[{task}] review failed and its review rounds are spent: ask the human whether \
+             to retry with another round, take it as it is, or drop it{asked}"
+        )),
         EventKind::Escalated {
             body,
             default_action,
@@ -1117,9 +1186,9 @@ fn ask_history(events: &[Event], task: &str) -> String {
 /// about it, never the log's history: a log that holds thousands of old
 /// escalations still yields one line per task at most. `since` is the last
 /// sequence the orchestrator was told about, so a restart replays nothing.
-/// `merge` is the run's merge policy, which the passed-review line states so the
-/// notice and the tick agree about who lands the task.
-fn notices(events: &[Event], since: Option<u64>, merge: MergePolicy) -> Vec<Notice> {
+/// `run` carries the merge policy (the passed-review line states it so the notice
+/// and the tick agree about who lands the task), the review rounds and the clock.
+fn notices(events: &[Event], since: Option<u64>, run: Run) -> Vec<Notice> {
     let older = |seq: u64| since.is_some_and(|since| seq <= since);
     let mut plan: Vec<String> = Vec::new();
     let mut newest: BTreeMap<String, &Event> = BTreeMap::new();
@@ -1164,7 +1233,7 @@ fn notices(events: &[Event], since: Option<u64>, merge: MergePolicy) -> Vec<Noti
         if repeats {
             continue;
         }
-        if let Some(line) = action_line(task, &event.kind, merge, &ask_history(events, task)) {
+        if let Some(line) = action_line(task, event, events, run, &ask_history(events, task)) {
             wanted.push(Notice { line });
         }
     }
@@ -4409,6 +4478,172 @@ project_dirs = []
         );
     }
 
+    /// The wall clock now, in ms, so a hand-in the real log stamped is past its grace.
+    fn wall_ms() -> u64 {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|since| since.as_millis())
+                .unwrap_or(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// Commits a completed hand-in for `T1` attempt `attempt`, nothing after it.
+    fn hand_in(ctx: &Ctx, attempt: u32) {
+        ctx.commit(EventKind::Spawned {
+            task: "T1".to_string(),
+            attempt,
+            agent: "codex".to_string(),
+            model: None,
+            worktree: "/tmp/wt".to_string(),
+            branch: "feature/x".to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::Reported {
+            task: "T1".to_string(),
+            attempt,
+            status: ReportStatus::Completed,
+            summary: "did it".to_string(),
+            tests: Vec::new(),
+            checks: vec![shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            )],
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// A hand-in whose review never started is told to the coordinator, once it
+    /// has waited past the grace; a fresh one, or one whose review was requested,
+    /// is routine and stays off the chat.
+    #[test]
+    fn a_hand_in_whose_review_did_not_start_wakes_the_orchestrator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        hand_in(&ctx, 1);
+
+        let mut watcher = Watcher::new(Policy::default());
+        let fresh = wall_ms();
+        watcher
+            .tick(&mux, &env, fresh)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            prompts(&mux).is_empty(),
+            "a hand-in the tick is about to review is routine: {:?}",
+            prompts(&mux)
+        );
+
+        watcher
+            .tick(&mux, &env, fresh + REVIEW_START_GRACE_MS + 1_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let sent = prompts(&mux);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0]
+                .1
+                .contains("[T1] handed in, but its review has not started"),
+            "{}",
+            sent[0].1
+        );
+    }
+
+    /// A review requested for the hand-in is the review starting: no notice.
+    #[test]
+    fn a_hand_in_with_its_review_requested_stays_quiet() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        hand_in(&ctx, 1);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "claude".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, wall_ms() + REVIEW_START_GRACE_MS + 1_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(prompts(&mux).is_empty(), "{:?}", prompts(&mux));
+    }
+
+    /// A review failing with a round left is the tick's to send back; failing on
+    /// the last round is told to the coordinator.
+    #[test]
+    fn a_review_failing_on_its_last_round_wakes_the_orchestrator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        let rounds = env.settings.resolve(None).tasks().review_rounds;
+        assert!(rounds >= 1);
+        let mut watcher = Watcher::new(Policy::default());
+        for attempt in 1..=rounds {
+            hand_in(&ctx, attempt);
+            let request = ctx
+                .as_actor(Actor::Engine)
+                .commit(EventKind::ReviewRequested {
+                    task: "T1".to_string(),
+                    attempt,
+                    reviewer: "claude".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: None,
+                })
+                .unwrap_or_else(|err| panic!("{err}"));
+            ctx.as_actor(Actor::Engine)
+                .commit(EventKind::GateFailed {
+                    task: "T1".to_string(),
+                    attempt,
+                    gate: REVIEW_GATE.to_string(),
+                    findings: vec![shprd_core::event::Finding {
+                        severity: shprd_core::event::Severity::Major,
+                        title: "wrong".to_string(),
+                        location: None,
+                        detail: "fix it".to_string(),
+                    }],
+                    source: Some(shprd_core::event::ReviewSource {
+                        reviewer: "claude".to_string(),
+                        findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                        request_seq: request.seq,
+                    }),
+                })
+                .unwrap_or_else(|err| panic!("{err}"));
+            let sent_before = prompts(&mux).len();
+            watcher
+                .tick(&mux, &env, 1_700_000_000_000 + u64::from(attempt))
+                .unwrap_or_else(|err| panic!("{err}"));
+            let sent = prompts(&mux);
+            if attempt < rounds {
+                assert_eq!(sent.len(), sent_before, "a round is left: {sent:?}");
+            } else {
+                assert_eq!(sent.len(), sent_before + 1, "{sent:?}");
+                assert!(
+                    sent[sent_before]
+                        .1
+                        .contains("[T1] review failed and its review rounds are spent"),
+                    "{}",
+                    sent[sent_before].1
+                );
+            }
+        }
+    }
+
     /// Two things to act on in one tick are one prompt, not two.
     #[test]
     fn two_notices_in_one_tick_are_one_prompt() {
@@ -4884,6 +5119,15 @@ project_dirs = []
         assert!(sent[0].1.contains("the reviewer's tab is gone as well"));
     }
 
+    /// A run with the default two review rounds, and a clock far past any grace.
+    fn run(merge: MergePolicy) -> Run {
+        Run {
+            merge,
+            review_rounds: 2,
+            now_ms: u64::MAX / 2,
+        }
+    }
+
     /// Every action the orchestrator can be told about names its own command.
     #[test]
     fn each_action_names_the_command_that_does_it() {
@@ -4921,13 +5165,25 @@ project_dirs = []
         );
         // Routine: the tick lands it (or sends it back) by itself, so neither a
         // passed review under `auto` nor a failed one is typed into the chat.
-        let passed = notices(&[plan.clone(), review(true, 2)], None, MergePolicy::Auto);
+        let passed = notices(
+            &[plan.clone(), review(true, 2)],
+            None,
+            run(MergePolicy::Auto),
+        );
         assert!(passed.is_empty(), "{passed:?}");
-        let failed = notices(&[plan.clone(), review(false, 2)], None, MergePolicy::Auto);
+        let failed = notices(
+            &[plan.clone(), review(false, 2)],
+            None,
+            run(MergePolicy::Auto),
+        );
         assert!(failed.is_empty(), "{failed:?}");
         // Under `ask` the person is the one who lands it, and in the desktop nobody
         // types a command: the line tells the coordinator to point at the Accept button.
-        let asked = notices(&[plan.clone(), review(true, 2)], None, MergePolicy::Ask);
+        let asked = notices(
+            &[plan.clone(), review(true, 2)],
+            None,
+            run(MergePolicy::Ask),
+        );
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert!(
             asked[0]
@@ -4958,7 +5214,7 @@ project_dirs = []
                 ),
             ],
             None,
-            MergePolicy::Auto,
+            run(MergePolicy::Auto),
         );
         assert_eq!(integrated.len(), 1, "{integrated:?}");
         assert_eq!(
