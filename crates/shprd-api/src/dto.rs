@@ -1281,6 +1281,10 @@ pub struct NewTaskDto {
     /// Tasks that must be integrated first.
     #[serde(default)]
     pub deps: Vec<String>,
+    /// Add the task and start it. Left out, or `false`, the task is only
+    /// queued: nothing starts it until a person presses Start on its row.
+    #[serde(default)]
+    pub start: bool,
 }
 
 /// The body of `POST /api/agents`: the program to start in a new tab.
@@ -1450,6 +1454,9 @@ pub enum Action {
         /// Task that must land first.
         #[serde(default)]
         deps: Vec<String>,
+        /// Add the task and start it; left out, the task is only queued.
+        #[serde(default)]
+        start: bool,
     },
     /// Record a short progress line for a task, as `shprd task status` does.
     ///
@@ -2792,6 +2799,7 @@ mod tests {
             tags: Vec::new(),
             skills: Vec::new(),
             deps: Vec::new(),
+            start: false,
         }
     }
 

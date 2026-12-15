@@ -261,25 +261,43 @@ impl Ctx {
     /// Appends a `TaskAdded` event, naming it the next free `<PREFIX>-<n>` (e.g. `SHP-12`) when `task`
     /// is `None`; the id is picked under the log's lock, so two adders at once
     /// never share one. `kind` must be a `TaskAdded`; its `task` is replaced.
+    ///
+    /// With `hold` the task is also held back from the engine's starts
+    /// (`TaskHold`), in the same write, so no pass can start it in between.
     pub fn commit_task_added(
         &self,
         task: Option<String>,
         kind: EventKind,
+        hold: bool,
     ) -> Result<Event, CliError> {
         let prefix = shprd_core::settings::task_id_prefix(self.home.as_deref(), &self.root);
         let mut log = EventLog::open(&self.log_path)
             .map_err(|err| CliError::other(anyhow!(err).context("opening the event log")))?;
         let actor = self.actor.clone();
-        log.append_built(self.actor.clone(), &SystemClock, move |snapshot, now_ms| {
-            let mut kind = kind;
-            if let EventKind::TaskAdded { task: slot, .. } = &mut kind {
-                *slot = task
-                    .unwrap_or_else(|| shprd_core::event::next_task_id(snapshot.events(), &prefix));
-            }
-            snapshot.state()?.check_as(&actor, &kind, now_ms)?;
-            Ok(kind)
-        })
-        .map_err(|err| self.append_error(err))
+        let mut events = log
+            .append_batch(self.actor.clone(), &SystemClock, move |snapshot, now_ms| {
+                let mut kind = kind;
+                if let EventKind::TaskAdded { task: slot, .. } = &mut kind {
+                    *slot = task.unwrap_or_else(|| {
+                        shprd_core::event::next_task_id(snapshot.events(), &prefix)
+                    });
+                }
+                let mut kinds = vec![kind];
+                if hold && let Some(id) = kinds[0].task() {
+                    let id = id.to_owned();
+                    kinds.push(EventKind::TaskHold {
+                        task: id,
+                        held: true,
+                    });
+                }
+                snapshot.check_batch(&actor, &kinds, now_ms)?;
+                Ok(kinds)
+            })
+            .map_err(|err| self.append_error(err))?;
+        if events.is_empty() {
+            return Err(CliError::other(anyhow!("an append wrote no event")));
+        }
+        Ok(events.remove(0))
     }
 }
 

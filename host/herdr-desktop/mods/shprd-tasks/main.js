@@ -694,6 +694,8 @@ export default class Tasks extends View {
     this.depsField = InputState.new({ placeholder: "After (optional): task ids it waits for, e.g. T1, T2" });
     for (const field of [this.titleField, this.scopeField, this.acceptanceField, this.depsField]) {
       field.on("change", (_e, cx) => cx.notify());
+      // Enter in a field adds the task and leaves it queued; Ctrl+S adds and starts it.
+      field.on("submit", () => this.submitAdd(false));
     }
     // A mod has no `setTimeout`: the form's first field takes the keyboard on the
     // app's own timer, exactly as the app's own prompt mod does it.
@@ -713,8 +715,8 @@ export default class Tasks extends View {
     this.cx.notify();
   }
 
-  /** Sends the form to `POST /api/tasks`. */
-  async submitAdd() {
+  /** Sends the form to `POST /api/tasks`; `start` also starts the task, otherwise it is only queued. */
+  async submitAdd(start = false) {
     if (this.sending) return;
     if (!(this.client || (await ensureClient(this)))) {
       this.addError = downNotice();
@@ -743,6 +745,7 @@ export default class Tasks extends View {
         scope: body.scope,
         acceptance: body.acceptance,
         ...(body.deps.length > 0 ? { deps: body.deps } : {}),
+        start,
       });
       await this.refresh();
       this.endAdd();
@@ -1087,6 +1090,13 @@ export default class Tasks extends View {
       return el;
     };
     return v_flex()
+      .id("tasks-add-form")
+      .on_key_down((e, cx) => {
+        if (e.key === "s" && (e.modifiers?.control || e.modifiers?.platform)) {
+          this.submitAdd(true);
+          cx.notify();
+        }
+      })
       .mx(12)
       .my(4)
       .p(10)
@@ -1115,14 +1125,11 @@ export default class Tasks extends View {
           )
           .child(this.button(t, "cancel", "Cancel", false, () => this.endAdd()))
           .child(
-            this.button(
-              t,
-              this.sending ? "adding" : "add",
-              this.sending ? "Adding…" : "Add task",
-              true,
-              () => this.submitAdd(),
+            this.button(t, this.sending ? "adding" : "add", this.sending ? "Adding…" : "Add task  Enter", false, () =>
+              this.submitAdd(false),
             ),
-          ),
+          )
+          .child(this.button(t, "add-start", "Add and start  Ctrl+S", true, () => this.submitAdd(true))),
       );
   }
 

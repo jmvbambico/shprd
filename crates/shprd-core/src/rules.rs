@@ -1016,6 +1016,18 @@ fn check_with(
         EventKind::TaskStopped { task, attempt } => {
             check_task_stopped(state, task, *attempt, provenance)
         }
+        EventKind::TaskHold { task, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            let found = task_in(state, task)?;
+            if found.status != TaskStatus::Queued {
+                return Err(RuleError::WrongStatus {
+                    task: task.to_string(),
+                    expected: "Queued",
+                    found: found.status,
+                });
+            }
+            Ok(())
+        }
         EventKind::TaskReopened { task, attempt } => {
             check_task_reopened(state, actor, task, *attempt, provenance)
         }

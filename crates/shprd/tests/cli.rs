@@ -2694,3 +2694,67 @@ fn the_coordinators_first_task_add_opens_the_run_when_none_is_open() {
     assert!(text.contains("run_started"), "run opened: {text}");
     assert!(text.contains("task_added"), "task recorded: {text}");
 }
+
+/// Runs `shprd agent task add` as the coordinator, with `extra` flags after the acceptance line.
+fn coordinator_adds(root: &Path, id: &str, extra: &[&str]) {
+    let mut args = vec![
+        "agent",
+        "task",
+        "add",
+        "--id",
+        id,
+        "--title",
+        "a task",
+        "--scope",
+        "seed.txt",
+        "--acceptance",
+        "it works",
+    ];
+    args.extend_from_slice(extra);
+    let output = run_as(root, "agent:claude", &args);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_task_added_without_start_is_queued_and_held() {
+    let dir = committed_repo();
+    let root = dir.path();
+    coordinator_adds(root, "T1", &[]);
+    let text = read_log(root);
+    assert!(text.contains("task_added"), "task recorded: {text}");
+    assert!(text.contains("task_hold"), "held: {text}");
+}
+
+#[test]
+fn a_task_added_with_start_is_not_held() {
+    let dir = committed_repo();
+    let root = dir.path();
+    coordinator_adds(root, "T1", &["--start"]);
+    let text = read_log(root);
+    assert!(text.contains("task_added"), "task recorded: {text}");
+    assert!(!text.contains("task_hold"), "not held: {text}");
+}
+
+#[test]
+fn starting_a_queued_task_releases_its_hold() {
+    let dir = committed_repo();
+    let root = dir.path();
+    coordinator_adds(root, "T1", &[]);
+    let output = run_as(root, "agent:claude", &["agent", "task", "start", "T1"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = read_log(root);
+    assert_eq!(
+        text.matches("task_hold").count(),
+        2,
+        "held, then released: {text}"
+    );
+    assert!(text.contains("\"held\":false"), "released: {text}");
+}

@@ -262,6 +262,7 @@ fn task_add(id: &str) -> Value {
         "title": format!("task {id}"),
         "scope": ["crates/shprd-core"],
         "acceptance": ["it works"],
+        "start": true,
     })
 }
 
