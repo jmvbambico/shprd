@@ -410,6 +410,16 @@ const ASSISTANT_M14_PRE_DIRECT_HELP: &str =
 const ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST: &str =
     "88b1167f3806d12ed622861b2a99c08e1fc7f071ad622471b295c4797f7adbfa";
 
+/// The coordinator wording that never made a change itself, even when asked
+/// plainly, and started every task it added.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_START_SPLIT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-start-split.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_START_SPLIT`].
+const ASSISTANT_M14_PRE_START_SPLIT_DIGEST: &str =
+    "ecf9614622abd56368c5dfe9a84fdec043cc31ff6fd6f927ea01c50cc1befcbd";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -427,6 +437,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M12_PRE_GIT_FLOW_DIGEST,
     ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
+    ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -435,6 +446,7 @@ const ASSISTANT_OLD: &[&str] = &[
 const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
+    ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

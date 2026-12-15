@@ -866,6 +866,8 @@ pub struct ProposeArgs {
 pub enum TaskCommand {
     /// Add a task to the run plan.
     Add(TaskAddArgs),
+    /// Start a queued task: release it so `shprd tick` begins it.
+    Start(TaskStartArgs),
     /// Hand the attempt in: what it did, and the checks it ran.
     ///
     /// The same verb as `shprd agent report`; this is the spelling a worker's
@@ -1072,6 +1074,20 @@ pub struct TaskAddArgs {
     /// Task that must land first; repeatable.
     #[arg(long = "dep", value_name = "ID")]
     pub deps: Vec<String>,
+    /// Add the task and start it: `shprd tick` and the service begin it as soon
+    /// as its dependencies have landed. Without it the task is only queued, and
+    /// nothing starts it until someone says so (`shprd agent task start <ID>`,
+    /// or Start on the board).
+    #[arg(long)]
+    pub start: bool,
+}
+
+/// Arguments for `agent task start`.
+#[derive(Debug, Args)]
+pub struct TaskStartArgs {
+    /// The queued task to release to the engine's starts.
+    #[arg(value_name = "TASK")]
+    pub task: String,
 }
 
 /// Arguments for `agent spawn`.

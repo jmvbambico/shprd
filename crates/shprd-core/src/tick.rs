@@ -716,6 +716,12 @@ fn step_for(
     if task.status != TaskStatus::Queued || !matches!(phase, Phase::ToDo | Phase::Queued) {
         return None;
     }
+    // A task that was only added, not started, waits for a person's Start (or the
+    // coordinator's, on their word): no pass begins it. A task queued before
+    // holds existed was never held, so it starts as it always did.
+    if task.held {
+        return None;
+    }
     // A dropped dependency never lands: one card per dependency asks the person
     // what to do, instead of the task waiting for ever without a word.
     for dep in &task.deps {
@@ -1636,6 +1642,45 @@ mod tests {
                 task: "SHP-30".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn a_held_task_is_left_alone_until_it_is_released_and_an_old_one_still_starts() {
+        let hold = |seq, task: &str, held| {
+            ev(
+                seq,
+                EventKind::TaskHold {
+                    task: task.to_string(),
+                    held,
+                },
+            )
+        };
+        let starts = |log: &[Event]| -> Vec<String> {
+            plan_for(
+                &folded(log),
+                &Facts::default(),
+                &config(MergePolicy::Ask, 3),
+            )
+            .iter()
+            .filter_map(|step| match step {
+                Step::Start { task } => Some(task.clone()),
+                _ => None,
+            })
+            .collect()
+        };
+        // SHP-1 was queued before holds existed, SHP-2 was only added, SHP-3 was
+        // added and started: no hold for the first and third.
+        let mut log = vec![
+            started(1),
+            added(2, "SHP-1", &[]),
+            added(3, "SHP-2", &[]),
+            hold(4, "SHP-2", true),
+            added(5, "SHP-3", &[]),
+        ];
+        assert_eq!(starts(&log), ["SHP-1", "SHP-3"]);
+        // Released, it starts like any other.
+        log.push(hold(6, "SHP-2", false));
+        assert_eq!(starts(&log), ["SHP-1", "SHP-2", "SHP-3"]);
     }
 
     #[test]

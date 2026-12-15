@@ -71,6 +71,7 @@ fn task() -> Task {
         pr: None,
         approved_head: None,
         nothing_to_merge: None,
+        held: false,
         fallbacks: Vec::new(),
         added_at_ms: 0,
         touched_at_ms: 0,
