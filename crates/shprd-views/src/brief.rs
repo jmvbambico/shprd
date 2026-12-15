@@ -816,6 +816,7 @@ pub fn settings_block(
         ("Tasks at once", TaskKey::MaxRunning, false, "10"),
         ("Start notes", TaskKey::StartNotes, false, "none"),
         ("Finish notes", TaskKey::FinishNotes, false, "none"),
+        ("Check command", TaskKey::CheckCommand, false, "none"),
     ] {
         out.push_str(&task_line(resolved, name, key, always, absent));
     }
@@ -834,7 +835,10 @@ fn task_line(resolved: &Resolved, name: &str, key: TaskKey, always: bool, absent
     }
     match sourced {
         Some(sourced) => {
-            let notes = matches!(key, TaskKey::StartNotes | TaskKey::FinishNotes);
+            let notes = matches!(
+                key,
+                TaskKey::StartNotes | TaskKey::FinishNotes | TaskKey::CheckCommand
+            );
             let words = match &sourced.value {
                 Value::Text(text) if text.trim().is_empty() => {
                     if notes {

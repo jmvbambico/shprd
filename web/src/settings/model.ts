@@ -593,6 +593,13 @@ export const WORKFLOW: WorkflowSpec[] = [
     kind: "notes",
   },
   {
+    key: "tasks.check_command",
+    title: "Checks after a hand-in",
+    about:
+      "Commands shprd runs itself in the task's worktree when a worker hands in, one per line (for example cargo test); a failing one sends the task back to its worker. Empty trusts the checks the worker reports.",
+    kind: "notes",
+  },
+  {
     key: "tasks.protected_paths",
     title: "Protected paths",
     about:

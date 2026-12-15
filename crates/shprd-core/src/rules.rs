@@ -900,7 +900,9 @@ fn check_with(
         return Err(RuleError::RunFinished);
     }
     match kind {
-        EventKind::RunStarted { .. } | EventKind::Unknown { .. } => Ok(()),
+        EventKind::RunStarted { .. }
+        | EventKind::Unknown { .. }
+        | EventKind::ChecksFailed { .. } => Ok(()),
         EventKind::TaskAdded {
             task,
             title,

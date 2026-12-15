@@ -285,6 +285,7 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::Spawned { .. } => "spawned",
         EventKind::Reported { .. } => "reported",
         EventKind::TaskStatus { .. } => "task_status",
+        EventKind::ChecksFailed { .. } => "checks_failed",
         EventKind::AskRaised { .. } => "ask_raised",
         EventKind::AskAnswered { .. } => "ask_answered",
         EventKind::GatePassed { .. } => "gate_passed",

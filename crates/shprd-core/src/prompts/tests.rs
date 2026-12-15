@@ -1108,6 +1108,18 @@ fn the_pre_direct_help_coordinator_words_are_retired_and_upgrade() {
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
+#[test]
+fn the_worker_before_engine_checks_is_upgraded() {
+    assert_eq!(
+        digest(WORKER_M14_PRE_ENGINE_CHECKS.as_bytes()),
+        WORKER_M14_PRE_ENGINE_CHECKS_DIGEST
+    );
+    let temp = dir();
+    std::fs::write(path_of(temp.path(), "worker"), WORKER_M14_PRE_ENGINE_CHECKS).expect("old");
+    let installed = ensure(temp.path(), "worker").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
 /// SHP-29: the never-do-it-yourself, always-start coordinator wording is retired and upgrades.
 #[test]
 fn the_pre_start_split_coordinator_words_are_retired_and_upgrade() {

@@ -774,6 +774,7 @@ impl RunState {
         let engine_note = matches!(
             event.kind,
             EventKind::TaskStatus { .. }
+                | EventKind::ChecksFailed { .. }
                 | EventKind::Escalated { .. }
                 | EventKind::Nudged { .. }
                 | EventKind::Backup { .. }
@@ -945,6 +946,8 @@ impl RunState {
                     self.close_held_land_cards(task, CLOSED_REOPENED);
                 }
             }
+            // A record of refused checks: the report and gates decide status.
+            EventKind::ChecksFailed { .. } => {}
             EventKind::TaskStatus {
                 task,
                 message,
