@@ -157,6 +157,59 @@ under their MIT option. When you adapt code:
 
 See [docs/licensing.md](docs/licensing.md).
 
+## Working in this repo
+
+Rules for any agent running, testing or screenshotting shprd itself.
+
+- **Isolation.** You run inside the person's Herdr desktop. Never touch their
+  real Herdr, `~/.config/herdr-app`, `~/.shprd`, `~/.local/state/shprd` or the
+  running shprd service (GETs are fine), and never rebuild, reinstall or restart
+  the installed shprd. Run anything that could reach them through
+  `scripts/dev/isolate <cmd>`; never hand-roll `env -u`. A live window or
+  `shprd serve` for a check gets a private home and temp repo, and is torn down
+  when done. Never run `shprd serve`, `tick` or `watch` from the repo or a
+  worktree without `--repo <temp repo> --home <temp home>`.
+- **Toolchain.** Run cargo with
+  `PATH="$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin:$PATH"`.
+- **Git.** `git fetch origin` first; merge the integration branch your worktree
+  was cut from before your final checks. Keep the target dir between rounds; run
+  `cargo clean` only when `df -h /` shows under 20 GB free.
+- **Tests.** Run `cargo test -p <crate>` per changed crate while working (and
+  `host/herdr-desktop/bin/check --no-app` for desktop changes). A test that
+  fails only under load: rerun it alone and say so. Never run
+  `cargo test --workspace`; see Gates.
+- **Web and DTOs.** A change under `web/`, or to a DTO that regenerates
+  `web/src/gen`, also needs the CI `web` job's commands (see Gates).
+- **Shared machine.** Other workers build at the same time. Write logs and
+  scratch under `/private/tmp/claude-501/<task id>/`. Never `pkill`, `killall`
+  or `kill` by name or pattern, and never wait on a broad `pgrep -f`; run your
+  command as `(cmd > <dir>/x.log 2>&1; echo $? > <dir>/x.rc) &` and poll the
+  `.rc` file. Delete temp files by literal absolute path; never `rm` with a
+  variable or relative glob (it raises a permission prompt nobody answers).
+- **Fake data.** Records are named "shprd test" with year 2099. Task ids are
+  `SHP-<n>`.
+- **Live window checks.** Use a private window opened only for the check, with a
+  trap that tears down the window, session, server and temp dir; `ps` must show
+  nothing of yours left. Desktop: `host/herdr-desktop/test/e2e/scenario.py`
+  starts a private window, `herdr-app shot` captures it, `realclick.py` clicks
+  only in it. Web: run your build of `shprd serve --repo <temp repo> --home
+  <temp home>`, seed the board, screenshot the served UI headless; never a stub
+  API. Terminals there must not read the person's shell files: set `HOME` and
+  `ZDOTDIR` to private folders.
+- **Stand-in programs.** A private window has no real agent. Put stand-ins named
+  `claude` / `codex` / `pi` first on its `PATH`, starting from
+  `host/herdr-desktop/test/e2e/fake_claude.py`: print the `[ready]` frame from
+  `data/harness/<program>.toml` before reading stdin, use a private
+  `CLAUDE_CONFIG_DIR`, set the private settings roles to them, and write any
+  chat transcript where the service reads it. For Settings > Remote, put a
+  stand-in `cloudflared` first on `PATH` that prints a fake trycloudflare link
+  in the format the tunnel manager parses (see the SHP-242/SHP-243 tests), and
+  set a test login password in the private home.
+- **Proof files** stay in `.shprd/proof/` and are never committed (see "What
+  ships"); no scenario scripts written for one task.
+- **Reviewers** raise no findings about how the worker operates (isolation,
+  toolchain, cleanup, fetch).
+
 ## Working unattended
 
 Nobody is watching a worker. Never stop on a question. When a choice is open,
