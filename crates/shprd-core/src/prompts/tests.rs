@@ -1108,3 +1108,15 @@ fn the_pre_direct_help_coordinator_words_are_retired_and_upgrade() {
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
+
+#[test]
+fn the_worker_before_engine_checks_is_upgraded() {
+    assert_eq!(
+        digest(WORKER_M14_PRE_ENGINE_CHECKS.as_bytes()),
+        WORKER_M14_PRE_ENGINE_CHECKS_DIGEST
+    );
+    let temp = dir();
+    std::fs::write(path_of(temp.path(), "worker"), WORKER_M14_PRE_ENGINE_CHECKS).expect("old");
+    let installed = ensure(temp.path(), "worker").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}

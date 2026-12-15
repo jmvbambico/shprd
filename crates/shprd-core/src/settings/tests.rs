@@ -1612,3 +1612,12 @@ fn protected_paths_are_lines_a_repo_may_name_and_fall_back_to_the_yaml() {
         ]
     );
 }
+
+#[test]
+fn the_check_command_is_a_person_setting_never_a_committed_one() {
+    assert_eq!(TaskKey::parse("check_command"), Some(TaskKey::CheckCommand));
+    assert!(
+        !TaskKey::CheckCommand.is_repo_allowed(),
+        "a committed file must not choose what shprd executes"
+    );
+}

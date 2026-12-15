@@ -36,11 +36,11 @@ pub fn dispatch(
     match cmd {
         AgentCommand::Task { cmd } => match cmd {
             TaskCommand::Add(args) => task_add(ctx, &args),
-            TaskCommand::Report(args) => report(ctx, &args),
+            TaskCommand::Report(args) => report(ctx, &args, home),
         },
         AgentCommand::Spawn(args) => spawn_cmd(ctx, &args, home),
         AgentCommand::Prompt(args) => prompt_cmd(ctx, &args, home),
-        AgentCommand::Report(args) => report(ctx, &args),
+        AgentCommand::Report(args) => report(ctx, &args, home),
         AgentCommand::Gate(args) => gate(ctx, &args),
         AgentCommand::ReviewVerdict(args) => crate::cmd::verdict::verdict_verb(ctx, &args, home),
         AgentCommand::Escalate(args) => escalate(ctx, &args),
@@ -586,12 +586,19 @@ pub fn task_status(ctx: &Ctx, args: &TaskStatusArgs) -> Result<(), CliError> {
 /// reviewer reads the packet from outside the worktree: a path outside the
 /// attempt's own worktree is refused, before anything is written, so a proof is
 /// always something the reviewer can open.
-fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
-    let checks = args
+fn report(ctx: &Ctx, args: &ReportArgs, home: Option<&Path>) -> Result<(), CliError> {
+    let mut checks = args
         .checks
         .iter()
         .map(|spec| parse_check(spec))
         .collect::<Result<Vec<CheckReport>, CliError>>()?;
+    // A repository that names its check commands has shprd run them: what the
+    // worker passed with `--check` is then not what is judged.
+    let engine_ran = matches!(args.status, crate::cli::StatusArg::Completed)
+        && !check_commands(ctx, home).is_empty();
+    if engine_ran {
+        checks = run_engine_checks(ctx, args, home)?;
+    }
     // Paths read relative to the worker's checkout, as the baseline's do.
     let checks = match std::env::current_dir() {
         Ok(here) => relativize_checks(checks, &here),
@@ -621,6 +628,111 @@ fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     };
     let event = ctx.commit(kind)?;
     emit(ctx, &event)
+}
+
+/// The repository's check commands (`tasks.check_command`, one per line).
+///
+/// Unreadable settings name none: the worker's own `--check` results are judged
+/// then, as for a repository that sets no command.
+fn check_commands(ctx: &Ctx, home: Option<&Path>) -> Vec<String> {
+    let home = match home {
+        Some(home) => home.to_path_buf(),
+        None => match crate::ctx::resolve_home(None) {
+            Ok(home) => home,
+            Err(_) => return Vec::new(),
+        },
+    };
+    shprd_core::settings::Loaded::read(&home, Some(&ctx.root))
+        .map(|loaded| loaded.resolve(None).tasks().check_command)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Seconds one check command may take before it is killed.
+const CHECK_STEP_SECS: u64 = 1800;
+
+/// Runs the repository's check commands in the attempt's worktree and returns
+/// what each did, or refuses the hand-in when one failed.
+///
+/// Every command runs even after a failure, so the worker gets all of the
+/// output in one go. A failing command that failed no worse on the base is
+/// labelled pre-existing and does not refuse. The refusal sends the task back
+/// to the worker (the verb returns an error its program shows) and records
+/// the failures as a status line, so no review round is spent and the log
+/// names what failed.
+fn run_engine_checks(
+    ctx: &Ctx,
+    args: &ReportArgs,
+    home: Option<&Path>,
+) -> Result<Vec<CheckReport>, CliError> {
+    let commands = check_commands(ctx, home);
+    let state = ctx.state().ok();
+    let worktree = state
+        .as_ref()
+        .and_then(|state| state.tasks.get(&args.task))
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+        .map(|attempt| std::path::PathBuf::from(&attempt.worktree))
+        .filter(|path| path.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| ctx.root.clone());
+    let ran: Vec<CheckReport> = commands
+        .iter()
+        .map(|command| {
+            let run = shprd_git::gate::run_gate(
+                &worktree,
+                std::slice::from_ref(command),
+                std::time::Duration::from_secs(CHECK_STEP_SECS),
+                &[],
+            );
+            let step = run.steps.into_iter().next();
+            CheckReport {
+                gate: String::from("check"),
+                command: command.clone(),
+                exit_code: step.as_ref().and_then(|step| step.exit_code),
+                output_tail: step.map(|step| step.output_tail).unwrap_or_default(),
+                pre_existing: None,
+            }
+        })
+        .collect();
+    let ran = relativize_checks(ran, &worktree);
+    let ran = match state {
+        Some(state) => label_pre_existing(&state.gate_baselines, ran),
+        None => ran,
+    };
+    let failed: Vec<&CheckReport> = ran
+        .iter()
+        .filter(|check| check.exit_code != Some(0) && check.pre_existing.is_none())
+        .collect();
+    if failed.is_empty() {
+        return Ok(ran);
+    }
+    let mut text = String::from("shprd ran the repository's checks and some failed:\n");
+    for check in &failed {
+        let exit = check
+            .exit_code
+            .map_or_else(|| String::from("timed out"), |code| format!("exit {code}"));
+        text.push_str(&format!(
+            "\n$ {} ({exit})\n{}\n",
+            check.command, check.output_tail
+        ));
+    }
+    text.push_str("\nFix them, commit, and hand in again; this did not use a review round.");
+    let names = failed
+        .iter()
+        .map(|check| check.command.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    // Best effort: the refusal below is what the worker acts on.
+    let _ = ctx.commit(EventKind::TaskStatus {
+        task: args.task.clone(),
+        message: status_line(&format!("hand-in checks failed: {names}")),
+        progress: None,
+    });
+    Err(CliError::Invalid(anyhow!(text)))
 }
 
 /// Strips the worker's checkout folder from each failing check's output, so its

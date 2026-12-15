@@ -523,6 +523,10 @@ pub enum TaskKey {
     StartNotes,
     /// Words put into a task's brief before it reports.
     FinishNotes,
+    /// The commands shprd runs itself in a task's worktree when a worker hands
+    /// in: one per line. Empty runs nothing and the worker's own `--check`
+    /// results are judged instead.
+    CheckCommand,
     /// Files copied or linked from the main checkout into every worktree.
     WorktreeFiles,
     /// Globs of paths the person must accept a change to, on top of the built-in
@@ -555,7 +559,7 @@ pub enum TaskKey {
 pub const DEFAULT_MIN_FREE_GB: u32 = 3;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 23] = [
+pub const TASK_KEYS: [TaskKey; 24] = [
     TaskKey::Merge,
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
@@ -568,6 +572,7 @@ pub const TASK_KEYS: [TaskKey; 23] = [
     TaskKey::Branch,
     TaskKey::StartNotes,
     TaskKey::FinishNotes,
+    TaskKey::CheckCommand,
     TaskKey::WorktreeFiles,
     TaskKey::ProtectedPaths,
     TaskKey::TickSecs,
@@ -597,6 +602,7 @@ impl TaskKey {
             Self::Branch => "branch",
             Self::StartNotes => "start_notes",
             Self::FinishNotes => "finish_notes",
+            Self::CheckCommand => "check_command",
             Self::WorktreeFiles => "worktree_files",
             Self::ProtectedPaths => "protected_paths",
             Self::TickSecs => "tick_secs",
@@ -1705,6 +1711,7 @@ pub fn builtin() -> Layer {
     );
     layer.set(Key::Task(TaskKey::StartNotes), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::FinishNotes), Value::Text(String::new()));
+    layer.set(Key::Task(TaskKey::CheckCommand), Value::Text(String::new()));
     layer.set(
         Key::Task(TaskKey::WorktreeFiles),
         Value::Text(String::new()),
@@ -2263,6 +2270,8 @@ pub struct Tasks {
     pub start_notes: String,
     /// Words put into a task's brief before it reports.
     pub finish_notes: String,
+    /// The commands run on a hand-in, one per line; empty runs none.
+    pub check_command: String,
     /// The files to copy or link from the main checkout into every worktree:
     /// one per line or comma-separated, `link:` before a path links it.
     pub worktree_files: String,
@@ -2511,6 +2520,10 @@ impl Resolved {
                 .to_owned(),
             finish_notes: self
                 .text(TaskKey::FinishNotes)
+                .unwrap_or_default()
+                .to_owned(),
+            check_command: self
+                .text(TaskKey::CheckCommand)
                 .unwrap_or_default()
                 .to_owned(),
             worktree_files: self
