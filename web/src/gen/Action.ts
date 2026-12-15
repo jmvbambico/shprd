@@ -37,7 +37,11 @@ skills: Array<string>,
 /**
  * Task that must land first.
  */
-deps: Array<string>, } | { "kind": "task.status", 
+deps: Array<string>, 
+/**
+ * Add the task and start it; left out, the task is only queued.
+ */
+start: boolean, } | { "kind": "task.status", 
 /**
  * The task.
  */

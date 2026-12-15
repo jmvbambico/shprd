@@ -373,6 +373,15 @@ impl shprd_server::RepoFactory for Factory {
                 {
                     entry.space = Some(workspace);
                 }
+                // The coordinator's rules file follows the installed prompt: an
+                // edit or an update rewrites it and tells the running coordinator.
+                watch_coordinator_rules(
+                    host.clone(),
+                    ctx.clone(),
+                    home.clone(),
+                    every,
+                    retired.clone(),
+                );
                 // A coordinator that could not start (its program missing, or
                 // ended as it started) is tried again every pass, so it comes up
                 // once the program is back, and the chat's reason follows each try.
@@ -487,6 +496,47 @@ fn retry_coordinator_once(
         }
     }
     started
+}
+
+/// The repositories whose coordinator rules are being watched, so a second
+/// preparation of one never starts a second watcher.
+static RULES_WATCHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Keeps one repository's coordinator rules file in step with the installed
+/// prompt: every `every` it rewrites the file when the prompt changed (a new
+/// shprd, `shprd prompts reset`, or an edit of the prompt file) and sends the
+/// running coordinator one line telling it to read the rules again.
+fn watch_coordinator_rules(
+    host: Arc<dyn Host>,
+    ctx: Ctx,
+    home: PathBuf,
+    every: Duration,
+    retired: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let root = ctx.root.clone();
+    {
+        let Ok(mut watched) = RULES_WATCHED.lock() else {
+            return;
+        };
+        if watched.contains(&root) {
+            return;
+        }
+        watched.push(root.clone());
+    }
+    std::thread::spawn(move || {
+        while !retired.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(every);
+            let data = crate::cmd::roster::resolve_data_dir();
+            let synced = crate::cmd::spawn::build_repo_env(&ctx, Some(&home), &data)
+                .and_then(|env| crate::cmd::spawn::sync_coordinator_rules(host.as_ref(), &env));
+            if let Err(err) = synced {
+                tracing::warn!(%err, "the coordinator's rules were not synced");
+            }
+        }
+        if let Ok(mut watched) = RULES_WATCHED.lock() {
+            watched.retain(|path| *path != root);
+        }
+    });
 }
 
 /// Tries again every `every` until the coordinator runs.

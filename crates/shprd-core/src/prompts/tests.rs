@@ -597,7 +597,7 @@ fn the_identity_era_coordinator_words_are_retired_and_upgrade() {
 /// edits; several items are several tasks; a dependency is `--dep`; a question
 /// the person wants asked is the task's first acceptance line.
 #[test]
-fn the_coordinator_turns_every_ask_into_tasks_and_never_does_the_work() {
+fn the_coordinator_turns_described_work_into_tasks() {
     let text = shipped_prompt("assistant").expect("shipped").text;
     for needed in [
         "answered directly in chat",
@@ -605,9 +605,8 @@ fn the_coordinator_turns_every_ask_into_tasks_and_never_does_the_work() {
         "Non-development work",
         "hand it to that role instead",
         "**Development work**",
-        "\"Just fix the typo\"",
-        "\"do it yourself, it is one line\"",
-        "a worker does it as a task",
+        "\"just fix this typo\"",
+        "add no task",
         "\"Add a login page\" becomes a task",
         "a drafted reply in chat",
         "one task per item",
@@ -1119,4 +1118,53 @@ fn the_worker_before_engine_checks_is_upgraded() {
     std::fs::write(path_of(temp.path(), "worker"), WORKER_M14_PRE_ENGINE_CHECKS).expect("old");
     let installed = ensure(temp.path(), "worker").expect("the upgrade runs");
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-29: the never-do-it-yourself, always-start coordinator wording is retired and upgrades.
+#[test]
+fn the_pre_start_split_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_START_SPLIT.as_bytes()),
+        ASSISTANT_M14_PRE_START_SPLIT_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_START_SPLIT_DIGEST));
+    assert!(ASSISTANT_M14_PRE_START_SPLIT != shipped.text);
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_START_SPLIT,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-29: the coordinator does a plain ask itself, turns described work into
+/// tasks, queues unless told to start, and says which it did.
+#[test]
+fn the_coordinator_prompt_does_plain_asks_and_splits_queue_from_start() {
+    let text = shipped_prompt("assistant").expect("shipped").text;
+    for needed in [
+        "plainly ask you to make the change yourself",
+        "\"Fix the typo in the readme, you do it\" you do yourself",
+        "\"Add a login page\" becomes a task",
+        "A task you add is only queued",
+        "\"queue it\"",
+        "\"start it\"",
+        "`--start`",
+        "`shprd agent task start <ID>`",
+        "say which in your one-line reply",
+        "Never start a task the person only asked you to queue",
+    ] {
+        assert!(
+            text.contains(needed),
+            "the coordinator prompt lacks {needed:?}"
+        );
+    }
+    assert!(
+        !text.contains("You never write product code, tests or docs yourself"),
+        "the old never-do-it-yourself line is gone"
+    );
 }

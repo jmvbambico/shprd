@@ -592,6 +592,19 @@ pub enum EventKind {
         /// Tasks that must land before this one.
         deps: Vec<TaskId>,
     },
+    /// A queued task was held back from, or released to, the engine's starts.
+    ///
+    /// The coordinator adds a task and starts it as two acts: a task added
+    /// without `--start` is held, and `shprd tick` and the service leave it
+    /// alone until a person (or the coordinator on their word) starts it, which
+    /// is `held: false`. A task that was queued before this event existed has no
+    /// hold, so it starts as it always did. A spawn or a reopen ends the hold.
+    TaskHold {
+        /// The task.
+        task: TaskId,
+        /// `true` holds it back, `false` releases it to the queue.
+        held: bool,
+    },
     /// An agent was spawned for a task attempt.
     Spawned {
         /// The task.
@@ -1295,6 +1308,7 @@ impl EventKind {
             | Self::ScopeWidened { task, .. }
             | Self::TaskStopped { task, .. }
             | Self::TaskReopened { task, .. }
+            | Self::TaskHold { task, .. }
             | Self::ReviewRequested { task, .. }
             | Self::ReviewRepinned { task, .. }
             | Self::ReviewSkipped { task, .. }

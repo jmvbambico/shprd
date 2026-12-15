@@ -617,6 +617,7 @@ fn serve_answers_the_api_and_leaves_no_record_behind() {
         "title": "from the test",
         "scope": ["crates/shprd"],
         "acceptance": ["it works"],
+        "start": true,
     });
     assert_eq!(
         post_action(&format!("{base}/api/action"), &token, false, &action),
@@ -797,6 +798,7 @@ fn a_failed_step_warns_on_the_services_stderr_and_reaches_the_board() {
             "a.txt",
             "--acceptance",
             "it works",
+            "--start",
         ],
     );
 
@@ -1130,6 +1132,7 @@ fn the_service_touches_a_change_file_a_herdr_mod_can_watch() {
         "title": "a task",
         "scope": ["crates/a"],
         "acceptance": ["it works"],
+        "start": true,
     });
     assert_eq!(
         post_action(&format!("{base}/api/action"), &token, true, &added),

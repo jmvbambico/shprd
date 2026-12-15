@@ -249,6 +249,7 @@ impl Fixture {
             scope,
             "--acceptance",
             "it works",
+            "--start",
         ];
         if let Some(dep) = dep {
             args.push("--dep");

@@ -260,6 +260,7 @@ pub fn commit_task_added(
     task: Option<String>,
     id_prefix: &str,
     kind: EventKind,
+    hold: bool,
 ) -> Result<Event, CommitError> {
     let prefix = if id_prefix.is_empty() {
         shprd_core::settings::task_id_prefix(None, repo)
@@ -269,16 +270,27 @@ pub fn commit_task_added(
     let path = log_path(repo);
     let mut log = EventLog::open(&path)?;
     let check_actor = actor.clone();
-    log.append_built(actor.clone(), &SystemClock, move |snapshot, now_ms| {
-        let mut kind = kind;
-        if let EventKind::TaskAdded { task: slot, .. } = &mut kind {
-            *slot =
-                task.unwrap_or_else(|| shprd_core::event::next_task_id(snapshot.events(), &prefix));
-        }
-        snapshot.state()?.check_as(&check_actor, &kind, now_ms)?;
-        Ok(kind)
-    })
-    .map_err(|err| commit_error(&path, err))
+    let mut events = log
+        .append_batch(actor.clone(), &SystemClock, move |snapshot, now_ms| {
+            let mut kind = kind;
+            if let EventKind::TaskAdded { task: slot, .. } = &mut kind {
+                *slot = task
+                    .unwrap_or_else(|| shprd_core::event::next_task_id(snapshot.events(), &prefix));
+            }
+            let mut kinds = vec![kind];
+            if hold && let Some(id) = kinds[0].task() {
+                let id = id.to_owned();
+                kinds.push(EventKind::TaskHold {
+                    task: id,
+                    held: true,
+                });
+            }
+            snapshot.check_batch(&check_actor, &kinds, now_ms)?;
+            Ok(kinds)
+        })
+        .map_err(|err| commit_error(&path, err))?;
+    // The batch always holds the `TaskAdded` first.
+    Ok(events.remove(0))
 }
 
 #[cfg(test)]
