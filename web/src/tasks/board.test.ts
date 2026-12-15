@@ -129,6 +129,14 @@ describe("newTask", () => {
   });
 });
 
+describe("newTask by mode", () => {
+  it("needs no paths for a research or chat task", () => {
+    expect(newTask({ title: "t", acceptance: "x", mode: "research" }).ready).toBe(true);
+    expect(newTask({ title: "t", acceptance: "x", mode: "chat" }).ready).toBe(true);
+    expect(newTask({ title: "t", acceptance: "x", mode: "code" }).why).toBe("Name the folder or path it may change");
+  });
+});
+
 describe("taskById", () => {
   it("answers null for a task that left the board", () => {
     expect(taskById(mixed, "T1")?.id).toBe("T1");

@@ -263,12 +263,14 @@ impl Ctx {
     /// never share one. `kind` must be a `TaskAdded`; its `task` is replaced.
     ///
     /// With `hold` the task is also held back from the engine's starts
-    /// (`TaskHold`), in the same write, so no pass can start it in between.
+    /// (`TaskHold`), in the same write, so no pass can start it in between. A
+    /// research or chat `mode` is recorded (`TaskModeSet`) in that same write.
     pub fn commit_task_added(
         &self,
         task: Option<String>,
         kind: EventKind,
         hold: bool,
+        mode: shprd_core::event::TaskMode,
     ) -> Result<Event, CliError> {
         let prefix = shprd_core::settings::task_id_prefix(self.home.as_deref(), &self.root);
         let mut log = EventLog::open(&self.log_path)
@@ -289,6 +291,12 @@ impl Ctx {
                         task: id,
                         held: true,
                     });
+                }
+                if !mode.changes_code()
+                    && let Some(id) = kinds[0].task()
+                {
+                    let id = id.to_owned();
+                    kinds.push(EventKind::TaskModeSet { task: id, mode });
                 }
                 snapshot.check_batch(&actor, &kinds, now_ms)?;
                 Ok(kinds)

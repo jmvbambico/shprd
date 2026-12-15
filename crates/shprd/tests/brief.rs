@@ -72,6 +72,8 @@ fn task() -> Task {
         approved_head: None,
         nothing_to_merge: None,
         held: false,
+        mode: shprd_core::event::TaskMode::Code,
+        findings: None,
         fallbacks: Vec::new(),
         added_at_ms: 0,
         touched_at_ms: 0,
@@ -175,4 +177,66 @@ fn every_shipped_program_gets_the_route_its_harness_names() {
             );
         }
     }
+}
+
+/// The brief of a research or chat task: read-only rules and a hand-in with no checks.
+fn brief_in_mode(mode: shprd_core::event::TaskMode) -> String {
+    let harness = harness("claude");
+    let mut plan = task();
+    plan.mode = mode;
+    task_brief(&BriefInput {
+        task: &plan,
+        run: "m9",
+        attempt: 1,
+        agent: harness.id(),
+        model: None,
+        branch: "shprd/m9/T1",
+        worktree: "/home/me/.shprd/wt/repo/m9/T1",
+        skills: &[],
+        gates: &["cargo test".to_string()],
+        archive: None,
+        prompt: None,
+        ask: AskRoute::of_harness(harness.asks().supported),
+        proof: true,
+        settings: None,
+        role: None,
+        warnings: &[],
+        program_line: None,
+    })
+}
+
+#[test]
+fn a_research_brief_says_to_report_findings_and_change_nothing() {
+    let text = brief_in_mode(shprd_core::event::TaskMode::Research);
+    for needed in [
+        "**research** task",
+        "change nothing in the repository",
+        "--findings-file",
+        "no checks, no review and nothing lands",
+    ] {
+        assert!(text.contains(needed), "{needed:?} missing: {text}");
+    }
+    assert!(
+        !text.contains("cargo test"),
+        "no gate rule for research: {text}"
+    );
+    assert!(!text.contains("commit on your branch"), "{text}");
+}
+
+#[test]
+fn a_chat_brief_only_talks_and_hands_in_with_a_summary() {
+    let text = brief_in_mode(shprd_core::event::TaskMode::Chat);
+    assert!(text.contains("**chat** task"), "{text}");
+    assert!(
+        !text.contains("--findings"),
+        "a chat has no findings: {text}"
+    );
+    assert!(!text.contains("--check"), "{text}");
+}
+
+#[test]
+fn a_code_brief_is_unchanged() {
+    let text = brief_in_mode(shprd_core::event::TaskMode::Code);
+    assert!(text.contains("commit on your branch"), "{text}");
+    assert!(!text.contains("**research**"), "{text}");
 }

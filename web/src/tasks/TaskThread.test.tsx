@@ -58,6 +58,19 @@ describe("TaskThread: a reviewer on a reported task", () => {
   });
 });
 
+describe("TaskThread: research and chat", () => {
+  it("shows a research task's findings, not a pull request", () => {
+    open([task("T1", "done", { mode: "research", findings: "The cache is stale after a restart." })]);
+    expect(screen.getByText("The cache is stale after a restart.")).toBeDefined();
+    expect(screen.getByText(/changes nothing and has nothing to land/)).toBeDefined();
+  });
+
+  it("says a chat task changes nothing", () => {
+    open([task("T1", "done", { mode: "chat" })]);
+    expect(screen.getByText(/A chat: it changes nothing/)).toBeDefined();
+  });
+});
+
 describe("TaskThread", () => {
   it("opens on the chat, with the agent's conversation and the head's words", async () => {
     open([task("T1", "working", { last_status: { message: "wiring", progress: 40, seq: 2 } })]);

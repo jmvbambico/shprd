@@ -16,7 +16,7 @@ import { useEffect, useState } from "react";
 import type { ApiClient } from "../api/client";
 import type { TaskChangesDto } from "../gen";
 import { PR_WORDS, canReview, openUrl, prSize, reportLine, taskPr, threadViews, type ThreadView } from "./accept";
-import { look, progressOf, ref, rowVerb, taskById } from "./board";
+import { look, modeLabel, progressOf, ref, rowVerb, taskById } from "./board";
 import { ChatView } from "../agent/ChatView";
 import { cards, forTask } from "./asks";
 import { Glyph } from "./Glyph";
@@ -85,6 +85,11 @@ export function TaskThread({ client, board, taskId, onBack, onReview, chatInPane
           <div className="thread-text">
             <p className="thread-title">
               {task ? <span className="mono dim">{ref(task.id)}</span> : null}
+              {task && modeLabel(task) ? (
+                <span className="task-mode" data-mode={task.mode}>
+                  {modeLabel(task)}
+                </span>
+              ) : null}
               <span className="thread-title-words">{task?.title ?? ""}</span>
             </p>
             <p className="thread-says">{said ?? ""}</p>
@@ -112,6 +117,8 @@ export function TaskThread({ client, board, taskId, onBack, onReview, chatInPane
           <p className="note">
             {board.phase === "loading" ? "Reading the task…" : "This task is no longer on the board."}
           </p>
+        ) : task.mode === "research" || task.mode === "chat" ? (
+          <Findings task={task} />
         ) : chatInPane ? (
           <PullRequest client={client} task={task} />
         ) : view === "chat" ? (
@@ -134,6 +141,30 @@ export function TaskThread({ client, board, taskId, onBack, onReview, chatInPane
         )}
       </div>
     </section>
+  );
+}
+
+/**
+ * A research task's findings, or the plain word for a chat task: neither has a pull
+ * request, because neither changes the code.
+ */
+function Findings({ task }: { task: NonNullable<ReturnType<typeof taskById>> }) {
+  if (task.mode === "chat") {
+    return (
+      <div className="note" data-view="findings">
+        <p>A chat: it changes nothing and has nothing to land.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="note findings" data-view="findings">
+      <p className="dim">Research: it changes nothing and has nothing to land.</p>
+      {task.findings ? (
+        <pre className="findings-text">{task.findings}</pre>
+      ) : (
+        <p>No findings yet.</p>
+      )}
+    </div>
   );
 }
 

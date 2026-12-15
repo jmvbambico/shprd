@@ -103,6 +103,13 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     ) {
         eprintln!("{line}");
     }
+    let mode = if args.research {
+        shprd_core::event::TaskMode::Research
+    } else if args.chat {
+        shprd_core::event::TaskMode::Chat
+    } else {
+        shprd_core::event::TaskMode::Code
+    };
     let kind = EventKind::TaskAdded {
         task: args.id.clone().unwrap_or_default(),
         title: args.title.clone(),
@@ -115,7 +122,7 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     // Without --id the id is picked under the log's lock, so two adders at
     // once never get the same one.
     // Added without --start, the task is queued and held in the same write.
-    let event = ctx.commit_task_added(args.id.clone(), kind, !args.start)?;
+    let event = ctx.commit_task_added(args.id.clone(), kind, !args.start, mode)?;
     if !ctx.json
         && let EventKind::TaskAdded { task, .. } = &event.kind
     {
@@ -614,6 +621,16 @@ pub fn task_status(ctx: &Ctx, args: &TaskStatusArgs) -> Result<(), CliError> {
 /// attempt's own worktree is refused, before anything is written, so a proof is
 /// always something the reviewer can open.
 fn report(ctx: &Ctx, args: &ReportArgs, home: Option<&Path>) -> Result<(), CliError> {
+    let mode = task_mode(ctx, &args.task);
+    if !mode.changes_code() {
+        return report_read_only(ctx, args, mode);
+    }
+    if args.findings.is_some() || args.findings_file.is_some() {
+        return Err(CliError::Invalid(anyhow!(
+            "--findings is for a research task; {} is a code task: describe the work in --summary",
+            args.task
+        )));
+    }
     let mut checks = args
         .checks
         .iter()
@@ -655,6 +672,149 @@ fn report(ctx: &Ctx, args: &ReportArgs, home: Option<&Path>) -> Result<(), CliEr
     };
     let event = ctx.commit(kind)?;
     emit(ctx, &event)
+}
+
+/// The mode of `task`, or code when the run or the task is not readable (the
+/// rules judge the rest).
+fn task_mode(ctx: &Ctx, task: &str) -> shprd_core::event::TaskMode {
+    ctx.state()
+        .ok()
+        .and_then(|state| state.tasks.get(task).map(|found| found.mode))
+        .unwrap_or_default()
+}
+
+/// A research or chat task's hand-in: no checks, no commit, nothing to land.
+///
+/// The worker investigates or talks and changes nothing, so the hand-in is its
+/// words: the summary, and for research the findings. A branch that is ahead
+/// of the run's integration branch is a stray commit and is refused, so the
+/// worker removes it and hands in again.
+fn report_read_only(
+    ctx: &Ctx,
+    args: &ReportArgs,
+    mode: shprd_core::event::TaskMode,
+) -> Result<(), CliError> {
+    let completed = matches!(args.status, crate::cli::StatusArg::Completed);
+    if completed {
+        refuse_stray_commits(ctx, args, mode)?;
+    }
+    let findings = read_research_findings(args)?;
+    if findings.is_some() && mode != shprd_core::event::TaskMode::Research {
+        return Err(CliError::Invalid(anyhow!(
+            "--findings is for a research task; {} is a {} task: say it in --summary",
+            args.task,
+            mode.as_str()
+        )));
+    }
+    let mut kinds = Vec::new();
+    if let Some(text) = findings {
+        kinds.push(EventKind::FindingsRecorded {
+            task: args.task.clone(),
+            attempt: args.attempt,
+            text,
+        });
+    }
+    kinds.push(EventKind::Reported {
+        task: args.task.clone(),
+        attempt: args.attempt,
+        status: args.status.into(),
+        summary: args.summary.clone(),
+        tests: args.tests.clone(),
+        checks: Vec::new(),
+        changed_paths: args.changed.clone(),
+        commit: args.commit.clone(),
+        skills_used: args.skills_used.clone(),
+        proofs: proof_paths(ctx, args)?,
+    });
+    let events = ctx.commit_batch(kinds)?;
+    match events.last() {
+        Some(event) => emit(ctx, event),
+        None => Ok(()),
+    }
+}
+
+/// The findings the hand-in carries: `--findings`, or the file `--findings-file`
+/// names. Empty text is none.
+fn read_research_findings(args: &ReportArgs) -> Result<Option<String>, CliError> {
+    let text = match (&args.findings, &args.findings_file) {
+        (Some(text), _) => text.clone(),
+        (None, Some(path)) => std::fs::read_to_string(path).map_err(|err| {
+            CliError::Invalid(anyhow!("cannot read --findings-file {path}: {err}"))
+        })?,
+        (None, None) => return Ok(None),
+    };
+    let text = text.trim().to_owned();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Refuses a research or chat hand-in whose branch carries a commit of its own:
+/// such a task changes nothing in the repository.
+fn refuse_stray_commits(
+    ctx: &Ctx,
+    args: &ReportArgs,
+    mode: shprd_core::event::TaskMode,
+) -> Result<(), CliError> {
+    let Ok(state) = ctx.state() else {
+        return Ok(());
+    };
+    let Some(run) = state.run.as_ref() else {
+        return Ok(());
+    };
+    let Some(attempt) = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+    else {
+        return Ok(());
+    };
+    let tree = Path::new(&attempt.worktree);
+    if !tree.is_dir() {
+        return Ok(());
+    }
+    let range = format!("{}..HEAD", run.integration_branch);
+    // Merges of the integration branch into the branch are not the worker's own work.
+    let own = shprd_git::git::Git::new(tree)
+        .run(&["log", "--no-merges", "--format=%h %s", &range])
+        .map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "task {} is not handed in: git could not say whether its branch holds commits ({err})",
+                args.task
+            ))
+        })?;
+    let own = own.trim();
+    if own.is_empty() {
+        return refuse_dirty_read_only(args, mode, tree);
+    }
+    Err(CliError::Invalid(anyhow!(
+        "task {} is a {} task and changes nothing in the repository, but its branch holds \
+         commits of its own:\n{own}\nRemove them (`git reset --hard {}`), then report again",
+        args.task,
+        mode.as_str(),
+        run.integration_branch
+    )))
+}
+
+/// Refuses a research or chat hand-in whose worktree holds staged, unstaged or
+/// untracked changes (git-ignored files such as `.shprd/` do not count).
+fn refuse_dirty_read_only(
+    args: &ReportArgs,
+    mode: shprd_core::event::TaskMode,
+    tree: &Path,
+) -> Result<(), CliError> {
+    match has_unrecorded_work(tree) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(CliError::Invalid(anyhow!(
+            "task {} is a {} task and changes nothing in the repository, but its worktree has \
+             staged, unstaged or untracked changes. Discard them (`git checkout -- . && git \
+             clean -fd`), then report again",
+            args.task,
+            mode.as_str()
+        ))),
+        Err(err) => Err(CliError::Invalid(anyhow!(
+            "task {} is not handed in: git could not say whether its worktree has changes ({err})",
+            args.task
+        ))),
+    }
 }
 
 /// The repository's check commands (`tasks.check_command`, one per line).

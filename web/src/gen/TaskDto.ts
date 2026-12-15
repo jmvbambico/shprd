@@ -2,6 +2,7 @@
 import type { AttemptDto } from "./AttemptDto";
 import type { RowActionDto } from "./RowActionDto";
 import type { TaskDerivedDto } from "./TaskDerivedDto";
+import type { TaskModeDto } from "./TaskModeDto";
 import type { TaskPrDto } from "./TaskPrDto";
 import type { TaskProgressDto } from "./TaskProgressDto";
 import type { TaskStatusDto } from "./TaskStatusDto";
@@ -22,6 +23,16 @@ title: string,
  * Where the task is in its lifecycle, as the log stores it.
  */
 status: TaskStatusDto, 
+/**
+ * What the task is for. A research or chat task changes no code: it runs no
+ * checks, is not reviewed and lands nothing, and the board labels it.
+ */
+mode: TaskModeDto, 
+/**
+ * A research worker's findings, for the person to read; absent for any
+ * other task.
+ */
+findings?: string, 
 /**
  * The word a person sees for it, from M8.5's status rules, with why it
  * needs them when it does.

@@ -243,8 +243,41 @@ describe("TasksScreen add a task", () => {
       skills: [],
       deps: [],
       start: false,
+      mode: "code",
     });
     expect(screen.queryByRole("form", { name: "New task" })).toBeNull();
+  });
+
+  it("offers research and chat, which need no paths, and posts the mode", async () => {
+    for (const mode of ["research", "chat"] as const) {
+      const { api, calls } = scripted({ "POST /api/tasks": json(200, { ok: true, seq: 6 }) });
+      const reload = vi.fn(async () => undefined);
+      const view = render(<TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: "Add a task" }));
+      const form = screen.getByRole("form", { name: "New task" });
+      const kind = within(form).getByLabelText("Kind of task") as HTMLSelectElement;
+      expect(Array.from(kind.options).map((o) => o.value)).toEqual(["code", "research", "chat"]);
+      fireEvent.change(kind, { target: { value: mode } });
+      fireEvent.change(within(form).getByLabelText("Title"), { target: { value: "Look into it" } });
+      fireEvent.change(within(form).getByLabelText("What must be true when it is done"), { target: { value: "we know" } });
+      fireEvent.click(within(form).getByRole("button", { name: /^Add task/ }));
+      await waitFor(() => expect(reload).toHaveBeenCalled());
+      expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ scope: [], mode });
+      view.unmount();
+    }
+  });
+
+  it("labels a research task's row", () => {
+    const { api } = scripted({});
+    render(
+      <TasksScreen
+        client={api}
+        board={board(snapshot([task("T1", "working", { mode: "research" }), task("T2", "working")]))}
+        onOpen={vi.fn()}
+        onReview={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByText("Research")).toHaveLength(1);
   });
 
   it("adds and starts from the second button, and from Ctrl+S, with the keys shown", async () => {

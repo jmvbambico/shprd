@@ -634,6 +634,11 @@ fn task_sections(input: &BriefInput<'_>, asks: &[AskRecord]) -> String {
         out.push_str(&format!("- {skill}\n"));
     }
     out.push_str("\n## Rules\n\n");
+    if !input.task.mode.changes_code() {
+        out.push_str(&read_only_rules(input));
+        out.push_str(&asking_section(input.ask));
+        return out;
+    }
     out.push_str(&format!(
         "- work only in `{}`; change what the task needs, wire it end to end, and leave protected \
          paths alone unless the task names them\n",
@@ -656,6 +661,47 @@ fn task_sections(input: &BriefInput<'_>, asks: &[AskRecord]) -> String {
         a = input.attempt
     ));
     out.push_str(&asking_section(input.ask));
+    out
+}
+
+/// The rules of a research or chat task: it changes nothing in the repository,
+/// runs no checks, is not reviewed and lands nothing.
+fn read_only_rules(input: &BriefInput<'_>) -> String {
+    let (id, attempt) = (&input.task.id, input.attempt);
+    let mut out = String::new();
+    if input.task.mode == shprd_core::event::TaskMode::Research {
+        out.push_str(
+            "- this is a **research** task: investigate and report what you find. Read the code, \
+             run read-only commands and search the web if you can, but change nothing in the \
+             repository: no edits, no commits, no new files in it. A commit on the branch makes \
+             your hand-in be refused\n",
+        );
+        out.push_str(
+            "- no checks, no review and nothing lands: your findings are what the person reads \
+             on the board, so make them stand alone (the question, what you found with where you \
+             found it, and what you recommend)\n",
+        );
+        out.push_str(&format!(
+            "- status: `shprd task status {id} --msg <one short line> [--progress 0-100]`\n"
+        ));
+        out.push_str(&format!(
+            "- hand in: `shprd agent report --task {id} --attempt {attempt} --status completed --summary <one line> --findings-file <path to your findings, markdown>` \
+             (or `--findings <text>`); `--status blocked` with the reason when you cannot answer. Leave scratch under `.shprd/`, never in the repository\n"
+        ));
+    } else {
+        out.push_str(
+            "- this is a **chat** task: the person wants to think something through with you. \
+             Talk with them in this terminal, ask what you need, and change nothing in the \
+             repository: no edits, no commits, no new files in it\n",
+        );
+        out.push_str(
+            "- no checks, no review, no findings to write and nothing lands: when the person \
+             is done, hand in with a one-line summary of where you ended up\n",
+        );
+        out.push_str(&format!(
+            "- hand in: `shprd agent report --task {id} --attempt {attempt} --status completed --summary <one line>`\n"
+        ));
+    }
     out
 }
 

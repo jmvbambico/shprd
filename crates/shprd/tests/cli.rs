@@ -2758,3 +2758,362 @@ fn starting_a_queued_task_releases_its_hold() {
     );
     assert!(text.contains("\"held\":false"), "released: {text}");
 }
+
+/// A repo whose checkout is the task's worktree: `feature/x` is checked out,
+/// cut from `integration/m1`, so a commit on it is the branch's own work.
+fn repo_on_feature_branch(root: &Path) {
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "tests"]);
+    git(root, &["config", "user.email", "tests@example.invalid"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(root.join("seed.txt"), "seed\n").unwrap_or_else(|err| panic!("{err}"));
+    git(root, &["add", "seed.txt"]);
+    git(root, &["commit", "-q", "-m", "seed"]);
+    git(root, &["branch", "integration/m1"]);
+    git(root, &["checkout", "-q", "-b", "feature/x"]);
+    // shprd's own state folders are git-ignored in a real worktree.
+    let exclude = root.join(".git/info/exclude");
+    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    text.push_str("\n.shprd/\n.dagr/\n");
+    std::fs::write(&exclude, text).unwrap_or_else(|err| panic!("{err}"));
+}
+
+/// Adds a task of the given mode flag (`--research` or `--chat`).
+fn add_mode_task(root: &Path, id: &str, flag: &str) {
+    ok(
+        root,
+        &[
+            "agent",
+            "task",
+            "add",
+            "--id",
+            id,
+            "--title",
+            "look into it",
+            flag,
+            "--acceptance",
+            "we know",
+        ],
+    );
+}
+
+/// Records an attempt for `id` in the checkout itself.
+fn spawn_in(root: &Path, id: &str) {
+    let tree = root.display().to_string();
+    ok(
+        root,
+        &[
+            "agent",
+            "spawn",
+            "--record-only",
+            "--task",
+            id,
+            "--attempt",
+            "1",
+            "--agent",
+            "w1",
+            "--worktree",
+            &tree,
+            "--branch",
+            "feature/x",
+        ],
+    );
+}
+
+#[test]
+fn a_research_task_hands_in_findings_with_no_checks_and_is_finished_not_landed() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_mode_task(root, "R1", "--research");
+    assert!(
+        read_log(root).contains("\"task_mode_set\""),
+        "the mode is on the log"
+    );
+    spawn_in(root, "R1");
+    ok(
+        root,
+        &[
+            "agent",
+            "report",
+            "--task",
+            "R1",
+            "--attempt",
+            "1",
+            "--status",
+            "completed",
+            "--summary",
+            "the cache is stale",
+            "--findings",
+            "The cache is never cleared on restart.",
+        ],
+    );
+    let after = state(root);
+    assert_eq!(
+        status_of(&after, "R1"),
+        "integrated",
+        "finished, with no review"
+    );
+    let log = read_log(root);
+    assert!(log.contains("\"findings_recorded\""), "{log}");
+    assert!(log.contains("never cleared on restart"));
+    assert!(!log.contains("\"review_requested\"") && !log.contains("\"task_landed\""));
+}
+
+#[test]
+fn a_research_workers_stray_commit_is_refused_until_it_is_removed() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_mode_task(root, "R1", "--research");
+    spawn_in(root, "R1");
+    std::fs::write(root.join("oops.txt"), "a change\n").unwrap_or_else(|err| panic!("{err}"));
+    git(root, &["add", "oops.txt"]);
+    git(root, &["commit", "-q", "-m", "a stray change"]);
+    let report = [
+        "agent",
+        "report",
+        "--task",
+        "R1",
+        "--attempt",
+        "1",
+        "--status",
+        "completed",
+        "--summary",
+        "found it",
+        "--findings",
+        "text",
+    ];
+    let refusal = run(root, &report);
+    assert!(!refusal.status.success(), "the stray commit is refused");
+    let stderr = String::from_utf8_lossy(&refusal.stderr).to_string();
+    assert!(
+        stderr.contains("research task") && stderr.contains("a stray change"),
+        "{stderr}"
+    );
+    assert_eq!(status_of(&state(root), "R1"), "working");
+    // Naming a commit or a changed path is refused by the rules too.
+    let named = run(
+        root,
+        &[
+            "agent",
+            "report",
+            "--task",
+            "R1",
+            "--attempt",
+            "1",
+            "--status",
+            "completed",
+            "--summary",
+            "x",
+            "--changed",
+            "oops.txt",
+        ],
+    );
+    assert!(!named.status.success());
+    git(root, &["reset", "-q", "--hard", "integration/m1"]);
+    ok(root, &report);
+    assert_eq!(status_of(&state(root), "R1"), "integrated");
+}
+
+#[test]
+fn a_research_workers_dirty_worktree_is_refused_until_it_is_clean() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_mode_task(root, "R2", "--research");
+    spawn_in(root, "R2");
+    let report = [
+        "agent",
+        "report",
+        "--task",
+        "R2",
+        "--attempt",
+        "1",
+        "--status",
+        "completed",
+        "--summary",
+        "found it",
+        "--findings",
+        "text",
+    ];
+    // Untracked file, then a staged one, then an unstaged edit: each is refused.
+    std::fs::write(root.join("loose.txt"), "x\n").unwrap_or_else(|err| panic!("{err}"));
+    let untracked = run(root, &report);
+    assert!(!untracked.status.success(), "untracked file is refused");
+    assert!(String::from_utf8_lossy(&untracked.stderr).contains("research task"));
+    git(root, &["add", "loose.txt"]);
+    assert!(
+        !run(root, &report).status.success(),
+        "staged file is refused"
+    );
+    git(root, &["reset", "-q"]);
+    git(root, &["clean", "-fdq"]);
+    std::fs::write(root.join("seed.txt"), "edited\n").unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        !run(root, &report).status.success(),
+        "unstaged edit is refused"
+    );
+    assert_eq!(status_of(&state(root), "R2"), "working");
+    git(root, &["checkout", "--", "."]);
+    ok(root, &report);
+    assert_eq!(status_of(&state(root), "R2"), "integrated");
+}
+
+#[test]
+fn a_chat_workers_dirty_worktree_is_refused_and_ignored_files_are_not() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_mode_task(root, "C2", "--chat");
+    spawn_in(root, "C2");
+    let report = [
+        "agent",
+        "report",
+        "--task",
+        "C2",
+        "--attempt",
+        "1",
+        "--status",
+        "completed",
+        "--summary",
+        "settled",
+    ];
+    std::fs::write(root.join("loose.txt"), "x\n").unwrap_or_else(|err| panic!("{err}"));
+    let refusal = run(root, &report);
+    assert!(!refusal.status.success(), "untracked file is refused");
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("chat task"));
+    git(root, &["add", "loose.txt"]);
+    assert!(
+        !run(root, &report).status.success(),
+        "staged file is refused"
+    );
+    git(root, &["reset", "-q"]);
+    git(root, &["clean", "-fdq"]);
+    std::fs::write(root.join("seed.txt"), "edited\n").unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        !run(root, &report).status.success(),
+        "unstaged edit is refused"
+    );
+    git(root, &["checkout", "--", "."]);
+    // An ignored file (like .shprd/proof) does not count.
+    std::fs::create_dir_all(root.join(".shprd/proof")).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(root.join(".shprd/proof/a.png"), "x").unwrap_or_else(|err| panic!("{err}"));
+    ok(root, &report);
+    assert_eq!(status_of(&state(root), "C2"), "integrated");
+}
+
+#[test]
+fn a_chat_task_hands_in_without_checks_and_takes_no_findings() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_mode_task(root, "C1", "--chat");
+    spawn_in(root, "C1");
+    let with_findings = run(
+        root,
+        &[
+            "agent",
+            "report",
+            "--task",
+            "C1",
+            "--attempt",
+            "1",
+            "--status",
+            "completed",
+            "--summary",
+            "settled on A",
+            "--findings",
+            "notes",
+        ],
+    );
+    assert!(!with_findings.status.success(), "a chat has no findings");
+    ok(
+        root,
+        &[
+            "agent",
+            "report",
+            "--task",
+            "C1",
+            "--attempt",
+            "1",
+            "--status",
+            "completed",
+            "--summary",
+            "settled on A",
+        ],
+    );
+    assert_eq!(status_of(&state(root), "C1"), "integrated");
+}
+
+#[test]
+fn a_code_task_still_needs_its_checks_and_takes_no_findings() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_task(root, "T1", "crates/shprd");
+    spawn_in(root, "T1");
+    let output = run(
+        root,
+        &[
+            "agent",
+            "report",
+            "--task",
+            "T1",
+            "--attempt",
+            "1",
+            "--status",
+            "completed",
+            "--summary",
+            "did it",
+            "--findings",
+            "notes",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("research task"));
+    let no_checks = run(
+        root,
+        &[
+            "agent",
+            "report",
+            "--task",
+            "T1",
+            "--attempt",
+            "1",
+            "--status",
+            "completed",
+            "--summary",
+            "did it",
+        ],
+    );
+    assert!(!no_checks.status.success(), "no checks, no hand-in");
+}
+
+#[test]
+fn research_and_chat_cannot_be_asked_together() {
+    let dir = repo();
+    let root = dir.path();
+    start(root);
+    let output = run(
+        root,
+        &[
+            "agent",
+            "task",
+            "add",
+            "--title",
+            "t",
+            "--acceptance",
+            "x",
+            "--research",
+            "--chat",
+        ],
+    );
+    assert!(!output.status.success());
+}

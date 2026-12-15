@@ -56,6 +56,45 @@ impl From<TaskStatus> for TaskStatusDto {
     }
 }
 
+/// What a task is for: the fold's [`shprd_core::event::TaskMode`] with a
+/// TypeScript type on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "export-ts", ts(export_to = "TaskModeDto.ts"))]
+pub enum TaskModeDto {
+    /// A change to the code: checks, review and landing apply.
+    #[default]
+    Code,
+    /// An investigation that reports findings and changes nothing.
+    Research,
+    /// A conversation with the person that changes nothing.
+    Chat,
+    /// A value this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<shprd_core::event::TaskMode> for TaskModeDto {
+    fn from(mode: shprd_core::event::TaskMode) -> Self {
+        match mode {
+            shprd_core::event::TaskMode::Code => Self::Code,
+            shprd_core::event::TaskMode::Research => Self::Research,
+            shprd_core::event::TaskMode::Chat => Self::Chat,
+        }
+    }
+}
+
+impl From<TaskModeDto> for shprd_core::event::TaskMode {
+    fn from(mode: TaskModeDto) -> Self {
+        match mode {
+            TaskModeDto::Research => Self::Research,
+            TaskModeDto::Chat => Self::Chat,
+            TaskModeDto::Code | TaskModeDto::Unknown => Self::Code,
+        }
+    }
+}
+
 /// The eight words a board row can show, from M8.5's status rules.
 ///
 /// It is [`shprd_views::derived::DerivedStatus`] with a TypeScript type on it:
@@ -260,6 +299,15 @@ pub struct TaskDto {
     pub title: String,
     /// Where the task is in its lifecycle, as the log stores it.
     pub status: TaskStatusDto,
+    /// What the task is for. A research or chat task changes no code: it runs no
+    /// checks, is not reviewed and lands nothing, and the board labels it.
+    #[serde(default)]
+    pub mode: TaskModeDto,
+    /// A research worker's findings, for the person to read; absent for any
+    /// other task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub findings: Option<String>,
     /// The word a person sees for it, from M8.5's status rules, with why it
     /// needs them when it does.
     pub derived: TaskDerivedDto,
@@ -1285,6 +1333,10 @@ pub struct NewTaskDto {
     /// queued: nothing starts it until a person presses Start on its row.
     #[serde(default)]
     pub start: bool,
+    /// What the task is for. Left out it is a code task; `research` and `chat`
+    /// change no code, run no checks, are not reviewed and land nothing.
+    #[serde(default)]
+    pub mode: TaskModeDto,
 }
 
 /// The body of `POST /api/agents`: the program to start in a new tab.
@@ -1457,6 +1509,9 @@ pub enum Action {
         /// Add the task and start it; left out, the task is only queued.
         #[serde(default)]
         start: bool,
+        /// What the task is for; left out, a code task.
+        #[serde(default)]
+        mode: TaskModeDto,
     },
     /// Record a short progress line for a task, as `shprd task status` does.
     ///
@@ -2614,6 +2669,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
     }
     Ok(vec![
         one::<TaskStatusDto>(cfg)?,
+        one::<TaskModeDto>(cfg)?,
         one::<DerivedStatusDto>(cfg)?,
         one::<RowActionDto>(cfg)?,
         one::<NeedKindDto>(cfg)?,
@@ -2800,6 +2856,7 @@ mod tests {
             skills: Vec::new(),
             deps: Vec::new(),
             start: false,
+            mode: TaskModeDto::Code,
         }
     }
 
