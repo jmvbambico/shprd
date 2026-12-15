@@ -3819,6 +3819,11 @@ pub(crate) fn ensure_coordinator(
         // given its tab (and chat) back here: never left without a way back.
         reattach_coordinator_tab(mux, space, &found.pane);
         rename_found_coordinator_tab(mux, space, &found.pane, &wanted);
+        // A coordinator started by an older shprd, or before the prompt was
+        // edited, is told once that its rules changed.
+        if let Err(err) = sync_rules_for(mux, env, Some(&found.pane)) {
+            tracing::warn!(%err, "the coordinator's rules file was not brought up to date");
+        }
         tidy_window_tabs(mux, env, space, None);
         return Ok(CoordinatorStart::Running(found.pane));
     }
@@ -3874,8 +3879,14 @@ pub(crate) fn ensure_coordinator(
         ),
         None => applied(&program.spec, None, false),
     };
-    let prompt = role_prompt(env, COORDINATOR_ROLE)?;
-    let brief_path = env.briefs_dir.join("coordinator.md");
+    // The standing rules live in a file the coordinator reads (and reads again
+    // when told they changed); the launch carries only a short fixed preamble
+    // that points at it, so a later edit or update reaches it with no restart.
+    let rules = role_prompt(env, COORDINATOR_ROLE)?;
+    let rules_path = coordinator_rules_path(&env.briefs_dir);
+    write_brief(&rules_path, &rules)?;
+    let prompt = coordinator_preamble(&rules_path);
+    let brief_path = env.briefs_dir.join(COORDINATOR_PREAMBLE_FILE);
     write_brief(&brief_path, &prompt)?;
     let (mut argv, brief_in_args) = launch_argv(
         &pick.launch,
@@ -4219,6 +4230,94 @@ impl PendingPrompt {
             eprintln!("warning: the coordinator's prompt was not delivered: {reason}");
         }
     }
+}
+
+/// The file the coordinator's standing rules are written to, under the briefs
+/// folder: the coordinator reads it at the start of each conversation and again
+/// when it is told the rules changed.
+pub(crate) fn coordinator_rules_path(briefs_dir: &Path) -> PathBuf {
+    briefs_dir.join("coordinator.md")
+}
+
+/// The file the launch's short preamble is written to.
+const COORDINATOR_PREAMBLE_FILE: &str = "coordinator-preamble.md";
+
+/// The short fixed words a coordinator is launched with: they only point at the
+/// rules file.
+pub(crate) fn coordinator_preamble(rules: &Path) -> String {
+    format!(
+        "You are shprd's coordinator. Your standing rules are in the file {path}. Read it now, \
+         before you answer anything, and read it again at the start of each conversation and \
+         whenever a line tells you the rules changed. Where it disagrees with anything else \
+         you were told earlier, the file wins.",
+        path = rules.display()
+    )
+}
+
+/// The one line a running coordinator is sent when its rules file was rewritten.
+pub(crate) fn rules_changed_line(rules: &Path) -> String {
+    format!(
+        "shprd: your standing rules changed. Read {} again and follow it from now on.",
+        rules.display()
+    )
+}
+
+/// What [`sync_coordinator_rules`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RulesSync {
+    /// The file already held the current rules.
+    Unchanged,
+    /// The file was written and no running coordinator needed telling.
+    Written,
+    /// The file was rewritten and this pane was sent the one-line notice.
+    Notified(PaneId),
+}
+
+/// Brings the rules file up to date with the installed coordinator prompt, and
+/// tells the running coordinator (when there is one) with one line if it held
+/// other words before.
+pub(crate) fn sync_coordinator_rules(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+) -> Result<RulesSync, CliError> {
+    sync_rules_for(mux, env, None)
+}
+
+/// [`sync_coordinator_rules`] for a coordinator already known to be at `pane`;
+/// with none given the repository's recorded one is looked up.
+fn sync_rules_for(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    pane: Option<&PaneId>,
+) -> Result<RulesSync, CliError> {
+    let rules = role_prompt(env, COORDINATOR_ROLE)?;
+    let path = coordinator_rules_path(&env.briefs_dir);
+    let before = std::fs::read_to_string(&path).ok();
+    if before.as_deref() == Some(rules.as_str()) {
+        return Ok(RulesSync::Unchanged);
+    }
+    write_brief(&path, &rules)?;
+    if before.is_none() {
+        return Ok(RulesSync::Written);
+    }
+    let pane = match pane {
+        Some(pane) => Some(pane.clone()),
+        None => {
+            let name = repo_space_name(&env.repo_name);
+            match shprd_mux::find_marked_space(mux, &name) {
+                Ok(Some(space)) => recorded_coordinator_pane(&env.home, &env.ctx.root, mux, &space),
+                _ => None,
+            }
+        }
+    };
+    let Some(pane) = pane else {
+        return Ok(RulesSync::Written);
+    };
+    mux.write(&pane, &rules_changed_line(&path), true)
+        .map_err(|err| {
+            CliError::other(anyhow!(err).context("telling the coordinator its rules changed"))
+        })?;
+    Ok(RulesSync::Notified(pane))
 }
 
 /// The settings role the repository's coordinator agent runs as.
@@ -6815,6 +6914,149 @@ project_dirs = []
         assert_eq!(
             coordinator_name(plain.role("coordinator").as_ref()),
             "Orchestrator"
+        );
+    }
+
+    /// SHP-30: the launch carries only a short preamble that names the rules
+    /// file, and the file holds the installed prompt in full.
+    #[test]
+    fn the_coordinator_launches_with_a_preamble_and_a_rules_file() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        let rules = coordinator_rules_path(&env.briefs_dir);
+        let text = std::fs::read_to_string(&rules).unwrap_or_default();
+        assert_eq!(
+            text,
+            role_prompt(&env, COORDINATOR_ROLE).unwrap_or_else(|err| panic!("{err}")),
+            "the rules file holds the installed prompt"
+        );
+        let preamble = std::fs::read_to_string(env.briefs_dir.join(COORDINATOR_PREAMBLE_FILE))
+            .unwrap_or_default();
+        assert_eq!(preamble, coordinator_preamble(&rules));
+        assert!(preamble.contains(&rules.display().to_string()));
+        assert!(preamble.len() < 600, "the preamble stays short");
+        let launched = std::fs::read_to_string(&rules).unwrap_or_default();
+        assert!(
+            !preamble.contains(launched.lines().nth(8).unwrap_or("\u{0}")),
+            "none of the rules are baked into the launch"
+        );
+    }
+
+    /// SHP-30: an edited prompt rewrites the file and sends the running
+    /// coordinator exactly one short line; an unchanged one sends nothing.
+    #[test]
+    fn a_changed_prompt_rewrites_the_rules_and_tells_the_coordinator_once() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let started = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let pane = started.pane().clone();
+        let _ = mux.take_calls();
+
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Unchanged
+        );
+        assert!(
+            mux.calls()
+                .iter()
+                .all(|call| !matches!(call, Call::Write(..)))
+        );
+
+        prompts::write(&env.prompts_dir, "assistant", "New rules: be brief.\n")
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Notified(pane.clone())
+        );
+        let rules = coordinator_rules_path(&env.briefs_dir);
+        assert_eq!(
+            std::fs::read_to_string(&rules).unwrap_or_default(),
+            "New rules: be brief.\n"
+        );
+        let writes: Vec<_> = mux
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Write(to, text, _) => Some((to, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec![(pane, rules_changed_line(&rules))]);
+        assert!(!writes[0].1.contains('\n'), "one line");
+
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Unchanged,
+            "told once"
+        );
+    }
+
+    /// SHP-30: a coordinator an older shprd started (its rules file holds the
+    /// older words) is told on the next start, and keeps running.
+    #[test]
+    fn a_coordinator_started_before_this_change_is_told_when_the_rules_differ() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let first = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        write_brief(&coordinator_rules_path(&env.briefs_dir), "older words")
+            .unwrap_or_else(|err| panic!("{err}"));
+        let _ = mux.take_calls();
+
+        let again = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(again, CoordinatorStart::Running(first.pane().clone()));
+        assert!(mux.calls().iter().any(|call| matches!(
+            call,
+            Call::Write(pane, text, _)
+                if pane == first.pane()
+                    && *text == rules_changed_line(&coordinator_rules_path(&env.briefs_dir))
+        )));
+        assert!(
+            !mux.calls()
+                .iter()
+                .any(|call| matches!(call, Call::SpawnAgent(..)))
+        );
+    }
+
+    /// SHP-30: with no coordinator running the file is rewritten and nobody is
+    /// told; the first write is no change.
+    #[test]
+    fn the_rules_are_written_without_a_notice_when_nobody_is_running() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Written
+        );
+        write_brief(&coordinator_rules_path(&env.briefs_dir), "older words")
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Written
+        );
+        assert!(
+            mux.calls()
+                .iter()
+                .all(|call| !matches!(call, Call::Write(..)))
         );
     }
 
