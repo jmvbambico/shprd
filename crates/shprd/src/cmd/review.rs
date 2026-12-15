@@ -297,6 +297,7 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
              Only a problem in that change is a finding: do not review the earlier work again.\n\n"
         ));
     }
+    out.push_str(&earlier_round_section(task));
     out.push_str("## Acceptance criteria\n\n");
     for item in &task.acceptance {
         out.push_str(&format!("- {item}\n"));
@@ -332,6 +333,88 @@ pub fn render_contract(input: &ContractInput<'_>) -> String {
         out.push_str(&format!("- commit: {commit}\n"));
     }
     out
+}
+
+/// The folder inside a packet that holds the disposable copy of the code.
+pub const COPY_DIR: &str = "worktree";
+
+/// The findings a later round checks, as a list, or nothing in a first round.
+///
+/// A round after a failed review does not re-review the change: it checks that
+/// each earlier finding was fixed, and accepts a new finding only when it is
+/// `critical` and carries proof.
+fn earlier_findings_list(task: &Task) -> String {
+    let earlier = shprd_core::gate::earlier_findings(task);
+    if earlier.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for finding in &earlier {
+        out.push_str(&format!(
+            "- [{:?}] {}{}: {}\n",
+            finding.severity,
+            finding.title,
+            finding
+                .location
+                .as_deref()
+                .map(|at| format!(" ({at})"))
+                .unwrap_or_default(),
+            finding.detail.replace('\n', " ")
+        ));
+    }
+    out
+}
+
+/// The contract's section for a round after a failed review; empty in round 1.
+fn earlier_round_section(task: &Task) -> String {
+    let list = earlier_findings_list(task);
+    if list.is_empty() {
+        return String::new();
+    }
+    format!(
+        "## This is a later round: check only these\n\n\
+         An earlier review failed on the findings below. Check whether each one is fixed in \
+         `diff.patch`, and report each that is not. Report a new finding only when it is \
+         `critical` and carries proof (a reproduction or test output); do not re-review the \
+         rest of the change.\n\n{list}\n"
+    )
+}
+
+/// Makes the disposable copy of the code a reviewer may build and run:
+/// `<packet>/worktree`, a detached checkout of `head`.
+///
+/// It is a git worktree of the repository, so it costs no clone, and
+/// [`discard_copy`] removes it when the review ends. Whatever the reviewer
+/// changes in it stays in it: the task's branch is not checked out there.
+pub fn make_copy(repo: &Path, packet: &Path, head: &str) -> Result<PathBuf, CliError> {
+    let copy = packet.join(COPY_DIR);
+    // A copy left by an earlier review of this attempt is not this review's.
+    discard_copy(repo, packet);
+    let path = copy
+        .to_str()
+        .ok_or_else(|| CliError::other(anyhow!("the review copy path is not UTF-8")))?;
+    Git::new(repo)
+        .run(&["worktree", "add", "--detach", "--force", path, head])
+        .map_err(|err| {
+            CliError::other(anyhow!(err).context(format!("making the review copy at {path}")))
+        })?;
+    Ok(copy)
+}
+
+/// Throws the disposable copy of a packet away, and everything the reviewer did
+/// in it. Nothing to throw away is fine.
+pub fn discard_copy(repo: &Path, packet: &Path) {
+    let copy = packet.join(COPY_DIR);
+    if !copy.exists() {
+        return;
+    }
+    if let Some(path) = copy.to_str() {
+        let _ = Git::new(repo).run(&["worktree", "remove", "--force", path]);
+    }
+    if copy.exists() {
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+    let _ = Git::new(repo).run(&["worktree", "prune"]);
 }
 
 /// The checks the hand-in named: gate, command, exit code and, when one was
@@ -1593,6 +1676,8 @@ pub struct ReviewBrief<'a> {
     pub images_withheld: bool,
     /// The reviewer role's standing words, when its prompt can be read.
     pub prompt: Option<&'a str>,
+    /// Whether the packet holds a disposable copy of the code ([`COPY_DIR`]).
+    pub copy: bool,
 }
 
 /// Renders the brief a reviewer reads before its first turn.
@@ -1630,14 +1715,29 @@ pub fn render_review_brief(input: &ReviewBrief<'_>) -> String {
         ));
     }
     out.push_str("## Files\n\n");
-    out.push_str("Read these, in this folder, in this order, and nothing else:\n\n");
+    out.push_str("Read these, in this folder, in this order:\n\n");
     out.push_str("1. `contract.md` — the task, what \"done\" meant, what the agent reported, and the asks it raised with the person's answers\n");
     out.push_str(
         "2. `diff.patch` — the whole change, against its merge base with the branch the task lands into (`contract.md` names it)\n",
     );
     out.push_str("3. `proof/` — copies of the proof files the worker named, when it named any; `contract.md` says where each one is\n");
-    out.push_str("4. `findings.schema.json` — the shape of what you write\n\n");
-    out.push_str("Write `findings.json` in this folder once: a JSON array of `{severity, title, location, detail}`, where severity is one of `critical`, `major`, `minor` or `trivial`. Write nothing else, and nothing outside this folder.\n");
+    out.push_str("4. `findings.schema.json` — the shape of what you write\n");
+    if !input.copy {
+        out.push('\n');
+    }
+    if input.copy {
+        out.push_str(&format!(
+            "5. `{COPY_DIR}/` — a disposable copy of the task's code at the head under review. You may read it, build it, run its tests and run the app there; whatever you change in it is thrown away and never reaches the task's branch.\n\n"
+        ));
+    }
+    let earlier = earlier_findings_list(input.task);
+    if !earlier.is_empty() {
+        out.push_str(&format!(
+            "## Later round: check only these\n\nAn earlier review failed. Check that each finding below is fixed and report the ones that are not. Report a new finding only when it is `critical` and carries proof; raise nothing else.\n\n{earlier}\n"
+        ));
+    }
+    out.push_str("Mark a fault that was already there before this task with `\"pre_existing\": true`: it is a note and never sends the work back. A `critical` finding needs a `proof` (a reproduction or test output) or it counts as major.\n");
+    out.push_str("Write `findings.json` in this folder once: a JSON array of `{severity, title, location, detail, pre_existing, proof}` (the last two optional), where severity is one of `critical`, `major`, `minor` or `trivial`. Write nothing else, and nothing outside this folder.\n");
     out.push_str("If you have no tool that writes a file, end your last message with that same JSON array in one fenced `json` block and nothing after it: the engine reads it from there and writes `findings.json` itself.\n");
     if input.images_withheld {
         out.push_str("\nYour model cannot read images, so the screenshots the worker named are not in this folder: you cannot see them. `contract.md` lists them; say in a finding which acceptance lines you could not check.\n");
@@ -2063,6 +2163,15 @@ pub fn review(
         _ => Vec::new(),
     };
     let (dir, head) = write_packet(env, task, attempt, &withheld)?;
+    // The reviewer gets a disposable copy of the code to build and run. A copy
+    // that cannot be made is a warning, not a refusal: the diff is still there.
+    let copy = match make_copy(&env.spawn.ctx.root, &dir, &head) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("warning: no review copy: {err}");
+            false
+        }
+    };
     let brief_path = brief_path(&env.spawn.briefs_dir, &env.spawn.run, &task.id, attempt.n);
     let brief = ReviewBrief {
         task,
@@ -2074,6 +2183,7 @@ pub fn review(
         degraded: reviewer.degraded,
         images_withheld: !withheld.is_empty(),
         prompt: Some(&prompt),
+        copy,
     };
     spawn::write_brief(&brief_path, &render_review_brief(&brief))?;
     // Who reviews, and whether the review can be independent, is a recorded
@@ -3341,6 +3451,94 @@ project_dirs = []
         );
         assert!(brief.contains("# REVIEW "), "{brief}");
         assert!(!brief.contains(DEGRADED_LABEL), "{brief}");
+
+        // The reviewer gets a disposable copy of the code at the reviewed head:
+        // it may change it, and discarding it leaves the repository as it was.
+        let copy = report.dir.join(COPY_DIR);
+        assert!(copy.join("README.md").is_file(), "the copy holds the code");
+        assert!(brief.contains("`worktree/` — a disposable copy"), "{brief}");
+        std::fs::write(copy.join("README.md"), "the reviewer scribbled").unwrap_or_default();
+        std::fs::write(copy.join("scratch.txt"), "x").unwrap_or_default();
+        discard_copy(&ctx.root, &report.dir);
+        assert!(!copy.exists(), "the copy is thrown away");
+        let listed = Git::new(&ctx.root)
+            .run(&["worktree", "list"])
+            .unwrap_or_default();
+        assert!(!listed.contains(COPY_DIR), "{listed}");
+        let branch_readme = Git::new(&ctx.root)
+            .run(&["show", "feature/t1:README.md"])
+            .unwrap_or_default();
+        assert!(
+            !branch_readme.contains("scribbled"),
+            "the branch is untouched"
+        );
+        discard_copy(&ctx.root, &report.dir); // nothing left is fine
+    }
+
+    #[test]
+    fn a_later_round_checks_only_the_earlier_findings() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let mut task = spawn::task_of(&ctx.state().unwrap_or_else(|e| panic!("{e}")), "T1")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .clone();
+        let contract = |task: &Task| {
+            render_contract(&ContractInput {
+                task,
+                asks: &[],
+                proof_copies: &[],
+                withheld_images: &[],
+                protected: &[],
+                delta_since: None,
+                diff_base: None,
+            })
+        };
+        assert!(
+            !contract(&task).contains("later round"),
+            "round 1 is a full review"
+        );
+        let brief_for = |task: &Task| {
+            render_review_brief(&ReviewBrief {
+                task,
+                run: "r",
+                attempt: 2,
+                agent: "codex",
+                model: None,
+                dir: "/p",
+                degraded: false,
+                images_withheld: false,
+                prompt: None,
+                copy: false,
+            })
+        };
+        assert!(!brief_for(&task).contains("Later round"));
+        let attempt = task
+            .attempts
+            .last_mut()
+            .unwrap_or_else(|| panic!("attempt"));
+        attempt.gates.push(shprd_core::state::GateResult {
+            gate: REVIEW_GATE.to_string(),
+            passed: false,
+            findings: vec![shprd_core::event::Finding {
+                severity: shprd_core::event::Severity::Major,
+                title: "the retry loop never stops".to_string(),
+                location: Some("a.rs:1".to_string()),
+                detail: "add a cap".to_string(),
+            }],
+            source: None,
+            seq: 9,
+        });
+        let later = contract(&task);
+        assert!(later.contains("later round: check only these"), "{later}");
+        assert!(later.contains("the retry loop never stops"), "{later}");
+        let brief = brief_for(&task);
+        assert!(brief.contains("Later round: check only these"), "{brief}");
+        assert!(
+            brief.contains("only when it is `critical` and carries proof"),
+            "{brief}"
+        );
+        assert!(brief.contains("\"pre_existing\": true"), "{brief}");
     }
 
     /// The contract for a task with one completed attempt, as text.
