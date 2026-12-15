@@ -198,6 +198,15 @@ const WORKER_M14_PRE_NEUTRAL: &str =
 const WORKER_M14_PRE_NEUTRAL_DIGEST: &str =
     "c59c7d220d8f6cb01ea8d132d06f732674964e519c4bfd18ac3273b2913dbb6d";
 
+/// The worker wording before shprd ran the repository's checks itself after a hand-in.
+#[cfg(test)]
+const WORKER_M14_PRE_ENGINE_CHECKS: &str =
+    include_str!("../../../data/templates/history/worker-m14-pre-engine-checks.md");
+
+/// The SHA-256 of [`WORKER_M14_PRE_ENGINE_CHECKS`].
+const WORKER_M14_PRE_ENGINE_CHECKS_DIGEST: &str =
+    "bb70521ee6bbe3264a6419fae6330a8a72013ba57de619062de7a7caf372e24e";
+
 /// The worker's retired defaults.
 #[cfg(test)]
 const WORKER_OLD: &[&str] = &[
@@ -213,12 +222,16 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M11_PRE_PROOF_UI_DIGEST,
     WORKER_M13_PRE_PRIVATE_EXEC_DIGEST,
     WORKER_M14_PRE_NEUTRAL_DIGEST,
+    WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
 /// defaults were never installed by a release, so a build no longer carries them.
 #[cfg(not(test))]
-const WORKER_OLD: &[&str] = &[WORKER_M14_PRE_NEUTRAL_DIGEST];
+const WORKER_OLD: &[&str] = &[
+    WORKER_M14_PRE_NEUTRAL_DIGEST,
+    WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
+];
 
 /// The backup wording M9.5 shipped, retired for the same reason as the worker's:
 /// the ask route is the program's, not one CLI tool's.
@@ -420,6 +433,15 @@ const ASSISTANT_M14_PRE_START_SPLIT: &str =
 const ASSISTANT_M14_PRE_START_SPLIT_DIGEST: &str =
     "ecf9614622abd56368c5dfe9a84fdec043cc31ff6fd6f927ea01c50cc1befcbd";
 
+/// The coordinator wording before research and chat tasks.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_MODES: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-modes.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_MODES`].
+const ASSISTANT_M14_PRE_MODES_DIGEST: &str =
+    "45a9f7dd76d7d09a2c5bb96b0475c346360920f8835e16620e591db5ee3dfd51";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -438,6 +460,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
+    ASSISTANT_M14_PRE_MODES_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -447,6 +470,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NEUTRAL_DIGEST,
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
+    ASSISTANT_M14_PRE_MODES_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

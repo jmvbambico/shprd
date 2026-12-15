@@ -37,11 +37,11 @@ pub fn dispatch(
         AgentCommand::Task { cmd } => match cmd {
             TaskCommand::Add(args) => task_add(ctx, &args),
             TaskCommand::Start(args) => task_start(ctx, &args),
-            TaskCommand::Report(args) => report(ctx, &args),
+            TaskCommand::Report(args) => report(ctx, &args, home),
         },
         AgentCommand::Spawn(args) => spawn_cmd(ctx, &args, home),
         AgentCommand::Prompt(args) => prompt_cmd(ctx, &args, home),
-        AgentCommand::Report(args) => report(ctx, &args),
+        AgentCommand::Report(args) => report(ctx, &args, home),
         AgentCommand::Gate(args) => gate(ctx, &args),
         AgentCommand::ReviewVerdict(args) => crate::cmd::verdict::verdict_verb(ctx, &args, home),
         AgentCommand::Escalate(args) => escalate(ctx, &args),
@@ -103,6 +103,13 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     ) {
         eprintln!("{line}");
     }
+    let mode = if args.research {
+        shprd_core::event::TaskMode::Research
+    } else if args.chat {
+        shprd_core::event::TaskMode::Chat
+    } else {
+        shprd_core::event::TaskMode::Code
+    };
     let kind = EventKind::TaskAdded {
         task: args.id.clone().unwrap_or_default(),
         title: args.title.clone(),
@@ -115,7 +122,7 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     // Without --id the id is picked under the log's lock, so two adders at
     // once never get the same one.
     // Added without --start, the task is queued and held in the same write.
-    let event = ctx.commit_task_added(args.id.clone(), kind, !args.start)?;
+    let event = ctx.commit_task_added(args.id.clone(), kind, !args.start, mode)?;
     if !ctx.json
         && let EventKind::TaskAdded { task, .. } = &event.kind
     {
@@ -613,12 +620,29 @@ pub fn task_status(ctx: &Ctx, args: &TaskStatusArgs) -> Result<(), CliError> {
 /// reviewer reads the packet from outside the worktree: a path outside the
 /// attempt's own worktree is refused, before anything is written, so a proof is
 /// always something the reviewer can open.
-fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
-    let checks = args
+fn report(ctx: &Ctx, args: &ReportArgs, home: Option<&Path>) -> Result<(), CliError> {
+    let mode = task_mode(ctx, &args.task);
+    if !mode.changes_code() {
+        return report_read_only(ctx, args, mode);
+    }
+    if args.findings.is_some() || args.findings_file.is_some() {
+        return Err(CliError::Invalid(anyhow!(
+            "--findings is for a research task; {} is a code task: describe the work in --summary",
+            args.task
+        )));
+    }
+    let mut checks = args
         .checks
         .iter()
         .map(|spec| parse_check(spec))
         .collect::<Result<Vec<CheckReport>, CliError>>()?;
+    // A repository that names its check commands has shprd run them: what the
+    // worker passed with `--check` is then not what is judged.
+    let engine_ran = matches!(args.status, crate::cli::StatusArg::Completed)
+        && !check_commands(ctx, home).is_empty();
+    if engine_ran {
+        checks = run_engine_checks(ctx, args, home)?;
+    }
     // Paths read relative to the worker's checkout, as the baseline's do.
     let checks = match std::env::current_dir() {
         Ok(here) => relativize_checks(checks, &here),
@@ -648,6 +672,271 @@ fn report(ctx: &Ctx, args: &ReportArgs) -> Result<(), CliError> {
     };
     let event = ctx.commit(kind)?;
     emit(ctx, &event)
+}
+
+/// The mode of `task`, or code when the run or the task is not readable (the
+/// rules judge the rest).
+fn task_mode(ctx: &Ctx, task: &str) -> shprd_core::event::TaskMode {
+    ctx.state()
+        .ok()
+        .and_then(|state| state.tasks.get(task).map(|found| found.mode))
+        .unwrap_or_default()
+}
+
+/// A research or chat task's hand-in: no checks, no commit, nothing to land.
+///
+/// The worker investigates or talks and changes nothing, so the hand-in is its
+/// words: the summary, and for research the findings. A branch that is ahead
+/// of the run's integration branch is a stray commit and is refused, so the
+/// worker removes it and hands in again.
+fn report_read_only(
+    ctx: &Ctx,
+    args: &ReportArgs,
+    mode: shprd_core::event::TaskMode,
+) -> Result<(), CliError> {
+    let completed = matches!(args.status, crate::cli::StatusArg::Completed);
+    if completed {
+        refuse_stray_commits(ctx, args, mode)?;
+    }
+    let findings = read_research_findings(args)?;
+    if findings.is_some() && mode != shprd_core::event::TaskMode::Research {
+        return Err(CliError::Invalid(anyhow!(
+            "--findings is for a research task; {} is a {} task: say it in --summary",
+            args.task,
+            mode.as_str()
+        )));
+    }
+    let mut kinds = Vec::new();
+    if let Some(text) = findings {
+        kinds.push(EventKind::FindingsRecorded {
+            task: args.task.clone(),
+            attempt: args.attempt,
+            text,
+        });
+    }
+    kinds.push(EventKind::Reported {
+        task: args.task.clone(),
+        attempt: args.attempt,
+        status: args.status.into(),
+        summary: args.summary.clone(),
+        tests: args.tests.clone(),
+        checks: Vec::new(),
+        changed_paths: args.changed.clone(),
+        commit: args.commit.clone(),
+        skills_used: args.skills_used.clone(),
+        proofs: proof_paths(ctx, args)?,
+    });
+    let events = ctx.commit_batch(kinds)?;
+    match events.last() {
+        Some(event) => emit(ctx, event),
+        None => Ok(()),
+    }
+}
+
+/// The findings the hand-in carries: `--findings`, or the file `--findings-file`
+/// names. Empty text is none.
+fn read_research_findings(args: &ReportArgs) -> Result<Option<String>, CliError> {
+    let text = match (&args.findings, &args.findings_file) {
+        (Some(text), _) => text.clone(),
+        (None, Some(path)) => std::fs::read_to_string(path).map_err(|err| {
+            CliError::Invalid(anyhow!("cannot read --findings-file {path}: {err}"))
+        })?,
+        (None, None) => return Ok(None),
+    };
+    let text = text.trim().to_owned();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Refuses a research or chat hand-in whose branch carries a commit of its own:
+/// such a task changes nothing in the repository.
+fn refuse_stray_commits(
+    ctx: &Ctx,
+    args: &ReportArgs,
+    mode: shprd_core::event::TaskMode,
+) -> Result<(), CliError> {
+    let Ok(state) = ctx.state() else {
+        return Ok(());
+    };
+    let Some(run) = state.run.as_ref() else {
+        return Ok(());
+    };
+    let Some(attempt) = state
+        .tasks
+        .get(&args.task)
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+    else {
+        return Ok(());
+    };
+    let tree = Path::new(&attempt.worktree);
+    if !tree.is_dir() {
+        return Ok(());
+    }
+    let range = format!("{}..HEAD", run.integration_branch);
+    // Merges of the integration branch into the branch are not the worker's own work.
+    let own = shprd_git::git::Git::new(tree)
+        .run(&["log", "--no-merges", "--format=%h %s", &range])
+        .map_err(|err| {
+            CliError::Invalid(anyhow!(
+                "task {} is not handed in: git could not say whether its branch holds commits ({err})",
+                args.task
+            ))
+        })?;
+    let own = own.trim();
+    if own.is_empty() {
+        return refuse_dirty_read_only(args, mode, tree);
+    }
+    Err(CliError::Invalid(anyhow!(
+        "task {} is a {} task and changes nothing in the repository, but its branch holds \
+         commits of its own:\n{own}\nRemove them (`git reset --hard {}`), then report again",
+        args.task,
+        mode.as_str(),
+        run.integration_branch
+    )))
+}
+
+/// Refuses a research or chat hand-in whose worktree holds staged, unstaged or
+/// untracked changes (git-ignored files such as `.shprd/` do not count).
+fn refuse_dirty_read_only(
+    args: &ReportArgs,
+    mode: shprd_core::event::TaskMode,
+    tree: &Path,
+) -> Result<(), CliError> {
+    match has_unrecorded_work(tree) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(CliError::Invalid(anyhow!(
+            "task {} is a {} task and changes nothing in the repository, but its worktree has \
+             staged, unstaged or untracked changes. Discard them (`git checkout -- . && git \
+             clean -fd`), then report again",
+            args.task,
+            mode.as_str()
+        ))),
+        Err(err) => Err(CliError::Invalid(anyhow!(
+            "task {} is not handed in: git could not say whether its worktree has changes ({err})",
+            args.task
+        ))),
+    }
+}
+
+/// The repository's check commands (`tasks.check_command`, one per line).
+///
+/// Unreadable settings name none: the worker's own `--check` results are judged
+/// then, as for a repository that sets no command.
+fn check_commands(ctx: &Ctx, home: Option<&Path>) -> Vec<String> {
+    let home = match home {
+        Some(home) => home.to_path_buf(),
+        None => match crate::ctx::resolve_home(None) {
+            Ok(home) => home,
+            Err(_) => return Vec::new(),
+        },
+    };
+    shprd_core::settings::Loaded::read(&home, Some(&ctx.root))
+        .map(|loaded| loaded.resolve(None).tasks().check_command)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Seconds one check command may take before it is killed.
+const CHECK_STEP_SECS: u64 = 1800;
+
+/// Runs the repository's check commands in the attempt's worktree and returns
+/// what each did, or refuses the hand-in when one failed.
+///
+/// Every command runs even after a failure, so the worker gets all of the
+/// output in one go. Any failing or timed-out command refuses, even one that
+/// also fails on the base (it is still labelled pre-existing in the output). The refusal sends the task back
+/// to the worker (the verb returns an error its program shows) and records
+/// the failures as a status line, so no review round is spent and the log
+/// names what failed.
+fn run_engine_checks(
+    ctx: &Ctx,
+    args: &ReportArgs,
+    home: Option<&Path>,
+) -> Result<Vec<CheckReport>, CliError> {
+    let commands = check_commands(ctx, home);
+    let state = ctx.state().ok();
+    let worktree = state
+        .as_ref()
+        .and_then(|state| state.tasks.get(&args.task))
+        .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
+        .map(|attempt| std::path::PathBuf::from(&attempt.worktree))
+        .filter(|path| path.is_dir());
+    let Some(worktree) = worktree else {
+        return Err(CliError::Invalid(anyhow!(
+            "cannot run the repository's checks: attempt {} of {} has no worktree on disk; \
+             hand in from the task's own worktree",
+            args.attempt,
+            args.task
+        )));
+    };
+    let ran: Vec<CheckReport> = commands
+        .iter()
+        .map(|command| {
+            let run = shprd_git::gate::run_gate(
+                &worktree,
+                std::slice::from_ref(command),
+                std::time::Duration::from_secs(CHECK_STEP_SECS),
+                &[],
+            );
+            let step = run.steps.into_iter().next();
+            CheckReport {
+                gate: String::from("check"),
+                command: command.clone(),
+                exit_code: step.as_ref().and_then(|step| step.exit_code),
+                output_tail: step.map(|step| step.output_tail).unwrap_or_default(),
+                pre_existing: None,
+            }
+        })
+        .collect();
+    let ran = relativize_checks(ran, &worktree);
+    let ran = match state {
+        Some(state) => label_pre_existing(&state.gate_baselines, ran),
+        None => ran,
+    };
+    let failed: Vec<&CheckReport> = ran
+        .iter()
+        .filter(|check| check.exit_code != Some(0))
+        .collect();
+    if failed.is_empty() {
+        return Ok(ran);
+    }
+    let mut text = String::from("shprd ran the repository's checks and some failed:\n");
+    for check in &failed {
+        let exit = check
+            .exit_code
+            .map_or_else(|| String::from("timed out"), |code| format!("exit {code}"));
+        text.push_str(&format!(
+            "\n$ {} ({exit})\n{}\n",
+            check.command, check.output_tail
+        ));
+    }
+    text.push_str("\nFix them, commit, and hand in again; this did not use a review round.");
+    let names = failed
+        .iter()
+        .map(|check| check.command.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    // Record every command, exit code and output tail in the log. If the write
+    // fails the error is returned together with the full output, so the details
+    // are never silently lost.
+    if let Err(err) = ctx.commit(EventKind::ChecksFailed {
+        task: args.task.clone(),
+        attempt: args.attempt,
+        checks: ran.clone(),
+    }) {
+        return Err(CliError::Other(anyhow!(
+            "could not record the failed checks in the log ({err}); the failures were:\n{text}"
+        )));
+    }
+    let _ = ctx.commit(EventKind::TaskStatus {
+        task: args.task.clone(),
+        message: status_line(&format!("hand-in checks failed: {names}")),
+        progress: None,
+    });
+    Err(CliError::Invalid(anyhow!(text)))
 }
 
 /// Strips the worker's checkout folder from each failing check's output, so its

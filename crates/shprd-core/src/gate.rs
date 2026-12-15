@@ -983,6 +983,8 @@ mod tests {
             last_status: None,
             nothing_to_merge: None,
             held: false,
+            mode: crate::event::TaskMode::Code,
+            findings: None,
             fallbacks: Vec::new(),
             added_at_ms: 0,
             touched_at_ms: 0,

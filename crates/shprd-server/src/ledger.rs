@@ -261,6 +261,7 @@ pub fn commit_task_added(
     id_prefix: &str,
     kind: EventKind,
     hold: bool,
+    mode: shprd_core::event::TaskMode,
 ) -> Result<Event, CommitError> {
     let prefix = if id_prefix.is_empty() {
         shprd_core::settings::task_id_prefix(None, repo)
@@ -284,6 +285,12 @@ pub fn commit_task_added(
                     task: id,
                     held: true,
                 });
+            }
+            if !mode.changes_code()
+                && let Some(id) = kinds[0].task()
+            {
+                let id = id.to_owned();
+                kinds.push(EventKind::TaskModeSet { task: id, mode });
             }
             snapshot.check_batch(&check_actor, &kinds, now_ms)?;
             Ok(kinds)

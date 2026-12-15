@@ -486,6 +486,40 @@ async fn the_person_adds_a_task_and_it_gets_a_prefixed_number() {
 }
 
 #[tokio::test]
+async fn the_board_adds_a_research_or_chat_task_and_labels_its_mode() {
+    let fixture = Fixture::new();
+    for (mode, id) in [("research", "R1"), ("chat", "C1")] {
+        let reply = fixture
+            .add(json!({
+                "id": id,
+                "title": "look into it",
+                "acceptance": ["we know"],
+                "mode": mode,
+            }))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.json()["task"]["mode"], json!(mode));
+    }
+    let code = fixture
+        .add(json!({"id": "T1", "title": "t", "scope": ["a"], "acceptance": ["x"]}))
+        .await;
+    assert_eq!(code.json()["task"]["mode"], json!("code"));
+    let modes: Vec<&str> = fixture
+        .events()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::TaskModeSet { mode, .. } => Some(mode.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        modes,
+        ["research", "chat"],
+        "a code task records no mode event"
+    );
+}
+
+#[tokio::test]
 async fn two_tasks_with_one_title_are_two_numbered_tasks() {
     let fixture = Fixture::new();
     let body = json!({

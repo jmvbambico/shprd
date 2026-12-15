@@ -267,6 +267,26 @@ pub enum RuleError {
         /// The attempt that was handed in.
         attempt: u32,
     },
+    /// Findings longer than the board shows.
+    #[error("task {task:?}: findings are over {max} bytes; say less")]
+    FindingsTooLong {
+        /// The task.
+        task: TaskId,
+        /// The cap.
+        max: usize,
+    },
+    /// A research or chat task's hand-in claims it changed the repository.
+    #[error(
+        "task {task:?} is a {mode} task: it changes nothing in the repository, so it cannot hand in changed paths ({path:?}) or a commit; report your findings with `--findings` and leave the branch as it was"
+    )]
+    ReadOnlyTaskChangedRepo {
+        /// The task.
+        task: TaskId,
+        /// Its mode, as the CLI spells it.
+        mode: &'static str,
+        /// A path (or the commit) it named.
+        path: String,
+    },
     /// A hand-in reported a gate that did not pass.
     #[error(
         "task {task:?} attempt {attempt}: gate {gate:?} exited {exit:?}, so the hand-in is refused until it passes"
@@ -900,7 +920,9 @@ fn check_with(
         return Err(RuleError::RunFinished);
     }
     match kind {
-        EventKind::RunStarted { .. } | EventKind::Unknown { .. } => Ok(()),
+        EventKind::RunStarted { .. }
+        | EventKind::Unknown { .. }
+        | EventKind::ChecksFailed { .. } => Ok(()),
         EventKind::TaskAdded {
             task,
             title,
@@ -926,6 +948,7 @@ fn check_with(
             status,
             checks,
             changed_paths,
+            commit,
             ..
         } => check_reported(
             state,
@@ -933,7 +956,7 @@ fn check_with(
             *attempt,
             *status,
             checks,
-            changed_paths,
+            (changed_paths, commit.as_deref()),
             provenance,
         ),
         EventKind::GatePassed {
@@ -1015,6 +1038,30 @@ fn check_with(
         }
         EventKind::TaskStopped { task, attempt } => {
             check_task_stopped(state, task, *attempt, provenance)
+        }
+        EventKind::TaskModeSet { task, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            let found = task_in(state, task)?;
+            if found.status != TaskStatus::Queued || !found.attempts.is_empty() {
+                return Err(RuleError::WrongStatus {
+                    task: task.to_string(),
+                    expected: "Queued, with no attempt yet",
+                    found: found.status,
+                });
+            }
+            Ok(())
+        }
+        EventKind::FindingsRecorded { task, text, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            task_in(state, task)?;
+            if provenance != Provenance::Historical && text.len() > crate::event::FINDINGS_MAX_BYTES
+            {
+                return Err(RuleError::FindingsTooLong {
+                    task: task.to_string(),
+                    max: crate::event::FINDINGS_MAX_BYTES,
+                });
+            }
+            Ok(())
         }
         EventKind::TaskHold { task, .. } => {
             check_not_dropped(state, task, provenance)?;
@@ -1755,7 +1802,7 @@ fn check_reported(
     attempt: u32,
     status: ReportStatus,
     checks: &[CheckReport],
-    changed_paths: &[String],
+    (changed_paths, commit): (&[String], Option<&str>),
     provenance: Provenance,
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
@@ -1815,6 +1862,22 @@ fn check_reported(
         }
     }
     if status != ReportStatus::Completed {
+        return Ok(());
+    }
+    // A research or chat task runs no checks and changes nothing: a path or a
+    // commit on its hand-in is the stray change the mode exists to refuse.
+    if !found.mode.changes_code() {
+        if let Some(path) = changed_paths
+            .first()
+            .cloned()
+            .or_else(|| commit.map(str::to_owned))
+        {
+            return Err(RuleError::ReadOnlyTaskChangedRepo {
+                task: task.to_string(),
+                mode: found.mode.as_str(),
+                path,
+            });
+        }
         return Ok(());
     }
     if checks.is_empty() {
@@ -6641,6 +6704,111 @@ mod tests {
         assert!(matches!(
             RunState::fold(&log),
             Err(RuleError::EmptyAsk { .. })
+        ));
+    }
+
+    fn mode_set(seq: u64, id: &str, mode: crate::event::TaskMode) -> Event {
+        ev(
+            seq,
+            EventKind::TaskModeSet {
+                task: id.to_string(),
+                mode,
+            },
+        )
+    }
+
+    #[test]
+    fn a_research_hand_in_needs_no_checks_and_finishes_the_task() {
+        use crate::event::TaskMode;
+        let mut log = vec![
+            started(1),
+            added(2, "r", &[], &[]),
+            mode_set(3, "r", TaskMode::Research),
+            added(4, "after", &[], &["r"]),
+            spawned(5, "r", 1, "agent-1"),
+        ];
+        let mut done = hand_in(6, "r", 1, Vec::new());
+        if let EventKind::Reported { changed_paths, .. } = &mut done.kind {
+            changed_paths.clear();
+        }
+        log.push(ev(
+            7,
+            EventKind::FindingsRecorded {
+                task: "r".to_string(),
+                attempt: 1,
+                text: "found it".to_string(),
+            },
+        ));
+        log.insert(5, done);
+        // Findings come before the hand-in in the log the verb writes.
+        log.swap(5, 6);
+        let state = folded(&log);
+        let task = &state.tasks["r"];
+        assert_eq!(task.mode, TaskMode::Research);
+        assert_eq!(task.status, TaskStatus::Integrated);
+        assert_eq!(task.findings.as_deref(), Some("found it"));
+    }
+
+    #[test]
+    fn a_research_or_chat_hand_in_that_names_a_change_is_refused() {
+        use crate::event::TaskMode;
+        for mode in [TaskMode::Research, TaskMode::Chat] {
+            let err = refused_append(&[
+                started(1),
+                added(2, "r", &[], &[]),
+                mode_set(3, "r", mode),
+                spawned(4, "r", 1, "agent-1"),
+                hand_in(5, "r", 1, Vec::new()),
+            ]);
+            assert!(
+                matches!(err, RuleError::ReadOnlyTaskChangedRepo { .. }),
+                "{err:?}"
+            );
+        }
+        let err = refused_append(&[
+            started(1),
+            added(2, "r", &[], &[]),
+            mode_set(3, "r", TaskMode::Research),
+            spawned(4, "r", 1, "agent-1"),
+            ev(
+                5,
+                EventKind::Reported {
+                    task: "r".to_string(),
+                    attempt: 1,
+                    status: ReportStatus::Completed,
+                    summary: "done".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: Some("abc123".to_string()),
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+        ]);
+        assert!(matches!(err, RuleError::ReadOnlyTaskChangedRepo { .. }));
+    }
+
+    #[test]
+    fn a_code_task_still_needs_checks_and_a_mode_is_set_before_work_starts() {
+        use crate::event::TaskMode;
+        assert!(matches!(
+            refused_append(&[
+                started(1),
+                added(2, "a", &["src/a"], &[]),
+                spawned(3, "a", 1, "agent-1"),
+                hand_in(4, "a", 1, Vec::new()),
+            ]),
+            RuleError::HandInWithoutChecks { .. }
+        ));
+        assert!(matches!(
+            refused_append(&[
+                started(1),
+                added(2, "a", &["src/a"], &[]),
+                spawned(3, "a", 1, "agent-1"),
+                mode_set(4, "a", TaskMode::Research),
+            ]),
+            RuleError::WrongStatus { .. }
         ));
     }
 }

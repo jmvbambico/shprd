@@ -39,7 +39,13 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
     let mut out: Vec<String> = Vec::new();
     out.push("## Tasks".to_string());
     out.push(String::new());
-    let tasks: Vec<&Task> = state.tasks.values().map(|t| &**t).collect();
+    // A research or chat task landed nothing, so the pull request does not list it.
+    let tasks: Vec<&Task> = state
+        .tasks
+        .values()
+        .map(|t| &**t)
+        .filter(|task| task.mode.changes_code())
+        .collect();
     if tasks.is_empty() {
         out.push("none".to_string());
     } else {

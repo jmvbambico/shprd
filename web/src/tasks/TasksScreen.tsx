@@ -16,8 +16,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import type { NewTaskDto, TaskDto } from "../gen";
-import { counts, filterChips, isLive, listView, look, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
+import type { NewTaskDto, TaskDto, TaskModeDto } from "../gen";
+import { counts, filterChips, isLive, listView, look, modeLabel, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
 import { reason, type Board } from "./useBoard";
@@ -459,6 +459,11 @@ function TaskRow({
           <span className="task-row-title">{task.title || task.id}</span>
           <span className="task-row-line">
             <span className="mono dim">{ref(task.id)}</span>
+            {modeLabel(task) ? (
+              <span className="task-mode" data-mode={task.mode}>
+                {modeLabel(task)}
+              </span>
+            ) : null}
             <span className="task-row-says">{secondLine(task)}</span>
           </span>
         </span>
@@ -513,12 +518,13 @@ function AddTask({
   const [scope, setScope] = useState("");
   const [acceptance, setAcceptance] = useState("");
   const [after, setAfter] = useState("");
+  const [mode, setMode] = useState<TaskModeDto>("code");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // The one request a stale password refused: sent once after the login the field takes.
   const [held, setHeld] = useState<NewTaskDto | null>(null);
   const id = useId();
-  const check = newTask({ title, scope, acceptance, deps: after }, known);
+  const check = newTask({ title, scope, acceptance, deps: after, mode }, known);
 
   /** Enter (or the form's submit) only adds; Ctrl+S, or the second button, adds and starts. */
   async function submit(event: FormEvent, start = false) {
@@ -538,6 +544,7 @@ function AddTask({
       skills: [],
       deps: check.deps,
       start,
+      mode,
     });
   }
 
@@ -570,6 +577,16 @@ function AddTask({
       aria-label="New task"
     >
       <p className="add-task-title">New task</p>
+      <select
+        className="input"
+        aria-label="Kind of task"
+        value={mode}
+        onChange={(event) => setMode(event.target.value as TaskModeDto)}
+      >
+        <option value="code">Change the code</option>
+        <option value="research">Research: look into it and report findings, change nothing</option>
+        <option value="chat">Chat: think it through with an agent, change nothing</option>
+      </select>
       <input
         id={`${id}-title`}
         className="input"
@@ -581,7 +598,7 @@ function AddTask({
       />
       <input
         className="input"
-        placeholder="src/parser, docs/usage.md"
+        placeholder={mode === "code" ? "src/parser, docs/usage.md" : "Where to look (optional)"}
         aria-label="Paths it may change"
         value={scope}
         onChange={(event) => setScope(event.target.value)}

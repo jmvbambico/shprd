@@ -95,7 +95,7 @@ pub(crate) fn integration_pr(state: &RunState) -> Option<IntegrationPrDto> {
     let landed = state
         .tasks
         .values()
-        .filter(|task| task.status == TaskStatus::Integrated)
+        .filter(|task| task.status == TaskStatus::Integrated && task.mode.changes_code())
         .count();
     let all_settled = state
         .tasks
@@ -721,6 +721,8 @@ fn task_of_indexed(
         id: task.id.clone(),
         title: task.title.clone(),
         status: task.status.into(),
+        mode: task.mode.into(),
+        findings: task.findings.clone(),
         derived: TaskDerivedDto {
             status: DerivedStatusDto::from(derived.status),
             need: derived.needs.map(NeedKindDto::from),

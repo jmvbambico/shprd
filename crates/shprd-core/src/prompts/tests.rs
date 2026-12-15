@@ -1108,6 +1108,18 @@ fn the_pre_direct_help_coordinator_words_are_retired_and_upgrade() {
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
+#[test]
+fn the_worker_before_engine_checks_is_upgraded() {
+    assert_eq!(
+        digest(WORKER_M14_PRE_ENGINE_CHECKS.as_bytes()),
+        WORKER_M14_PRE_ENGINE_CHECKS_DIGEST
+    );
+    let temp = dir();
+    std::fs::write(path_of(temp.path(), "worker"), WORKER_M14_PRE_ENGINE_CHECKS).expect("old");
+    let installed = ensure(temp.path(), "worker").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
 /// SHP-29: the never-do-it-yourself, always-start coordinator wording is retired and upgrades.
 #[test]
 fn the_pre_start_split_coordinator_words_are_retired_and_upgrade() {
@@ -1155,4 +1167,42 @@ fn the_coordinator_prompt_does_plain_asks_and_splits_queue_from_start() {
         !text.contains("You never write product code, tests or docs yourself"),
         "the old never-do-it-yourself line is gone"
     );
+}
+
+/// SHP-35: the coordinator wording before research and chat tasks is retired and upgrades.
+#[test]
+fn the_pre_modes_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_MODES.as_bytes()),
+        ASSISTANT_M14_PRE_MODES_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_MODES_DIGEST));
+    assert!(ASSISTANT_M14_PRE_MODES != shipped.text);
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(temp.path().join("assistant.md"), ASSISTANT_M14_PRE_MODES)
+        .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-35: the coordinator says when to use research and chat tasks.
+#[test]
+fn the_coordinator_prompt_says_when_to_use_research_and_chat() {
+    let text = shipped_prompt("assistant").expect("shipped").text;
+    for needed in [
+        "`--research`",
+        "\"look into X\"",
+        "reports findings without changing the repository",
+        "`--chat`",
+        "\"let's think it through\"",
+        "The worker only talks with the person",
+        "Never use either for work that should end in a change",
+    ] {
+        assert!(
+            text.contains(needed),
+            "the coordinator prompt lacks {needed:?}"
+        );
+    }
 }

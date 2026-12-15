@@ -99,6 +99,7 @@ export * from "./SpaceDto";
 export * from "./TaskChangesDto";
 export * from "./TaskDerivedDto";
 export * from "./TaskDto";
+export * from "./TaskModeDto";
 export * from "./TaskPrDto";
 export * from "./TaskProgressDto";
 export * from "./TaskStatusDto";

@@ -434,6 +434,11 @@ pub struct Task {
     /// engine's passes leave it alone. A spawn or a reopen clears it, and a task
     /// queued before holds existed never has it.
     pub held: bool,
+    /// What the task is for. A research or chat task changes no code: it runs no
+    /// checks, is not reviewed and lands nothing, and its hand-in finishes it.
+    pub mode: crate::event::TaskMode,
+    /// A research worker's latest findings, for the person to read.
+    pub findings: Option<String>,
     /// What the fallback ladder already did about provider cuts, in order.
     ///
     /// The ladder is idempotent by reading this: a nudge or a give-up names the
@@ -774,6 +779,7 @@ impl RunState {
         let engine_note = matches!(
             event.kind,
             EventKind::TaskStatus { .. }
+                | EventKind::ChecksFailed { .. }
                 | EventKind::Escalated { .. }
                 | EventKind::Nudged { .. }
                 | EventKind::Backup { .. }
@@ -837,6 +843,8 @@ impl RunState {
                         approved_head: None,
                         nothing_to_merge: None,
                         held: false,
+                        mode: crate::event::TaskMode::Code,
+                        findings: None,
                         fallbacks: Vec::new(),
                         added_at_ms: event.at_ms,
                         touched_at_ms: event.at_ms,
@@ -905,7 +913,15 @@ impl RunState {
                 // Only a completed report moves the task on to gating; a
                 // blocked or failed one leaves it retryable, so the task goes
                 // Failed even though the report itself is recorded below.
-                let next = if *status == ReportStatus::Completed {
+                // A research or chat task changes no code, so there is nothing to
+                // check, review or land: its completed hand-in finishes it.
+                let changes_code = self
+                    .tasks
+                    .get(task)
+                    .is_none_or(|entry| entry.mode.changes_code());
+                let next = if *status == ReportStatus::Completed && !changes_code {
+                    TaskStatus::Integrated
+                } else if *status == ReportStatus::Completed {
                     TaskStatus::Reported
                 } else {
                     TaskStatus::Failed
@@ -945,6 +961,8 @@ impl RunState {
                     self.close_held_land_cards(task, CLOSED_REOPENED);
                 }
             }
+            // A record of refused checks: the report and gates decide status.
+            EventKind::ChecksFailed { .. } => {}
             EventKind::TaskStatus {
                 task,
                 message,
@@ -1360,6 +1378,16 @@ impl RunState {
             EventKind::TaskHold { task, held } => {
                 if let Some(entry) = self.task_mut(task) {
                     entry.held = *held;
+                }
+            }
+            EventKind::TaskModeSet { task, mode } => {
+                if let Some(entry) = self.task_mut(task) {
+                    entry.mode = *mode;
+                }
+            }
+            EventKind::FindingsRecorded { task, text, .. } => {
+                if let Some(entry) = self.task_mut(task) {
+                    entry.findings = Some(text.clone());
                 }
             }
             EventKind::NeedDismissed { need } => {
