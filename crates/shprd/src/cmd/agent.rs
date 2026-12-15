@@ -732,13 +732,18 @@ fn run_engine_checks(
         .map(|check| check.command.as_str())
         .collect::<Vec<_>>()
         .join("; ");
-    // Record every command, exit code and output tail in the log. Best effort:
-    // the refusal below is what the worker acts on.
-    let _ = ctx.commit(EventKind::ChecksFailed {
+    // Record every command, exit code and output tail in the log. If the write
+    // fails the error is returned together with the full output, so the details
+    // are never silently lost.
+    if let Err(err) = ctx.commit(EventKind::ChecksFailed {
         task: args.task.clone(),
         attempt: args.attempt,
         checks: ran.clone(),
-    });
+    }) {
+        return Err(CliError::Other(anyhow!(
+            "could not record the failed checks in the log ({err}); the failures were:\n{text}"
+        )));
+    }
     let _ = ctx.commit(EventKind::TaskStatus {
         task: args.task.clone(),
         message: status_line(&format!("hand-in checks failed: {names}")),
