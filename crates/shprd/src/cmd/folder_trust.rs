@@ -1,23 +1,18 @@
-//! What shprd tells a launched CLI about the folder it starts in, and what it
-//! keeps a coordinator from doing there.
+//! What shprd tells a launched CLI about the folder it starts in.
 //!
-//! Two launch facts live here, both per program:
+//! **Folder trust.** Claude Code asks "Is this a project you created or one
+//! you trust" in every folder it has not seen, and the person had to answer by
+//! hand in the coordinator's pane. shprd starts the program in a folder the
+//! person chose (a repository) or made itself (a worktree), so the folder is
+//! already theirs: [`trust_folder`] says so up front. Claude has no flag for
+//! it, so the one thing it reads is its own per-project entry,
+//! `projects["<folder>"].hasTrustDialogAccepted` in `~/.claude.json` (or
+//! `$CLAUDE_CONFIG_DIR/.claude.json`). Codex takes the same fact as a `-c`
+//! argument, which writes nothing; pi takes `--approve`; opencode has no
+//! first-run prompt for a folder.
 //!
-//! * **Folder trust.** Claude Code asks "Is this a project you created or one
-//!   you trust" in every folder it has not seen, and the person had to answer by
-//!   hand in the coordinator's pane. shprd starts the program in a folder the
-//!   person chose (a repository) or made itself (a worktree), so the folder is
-//!   already theirs: [`trust_folder`] says so up front. Claude has no flag for
-//!   it, so the one thing it reads is its own per-project entry,
-//!   `projects["<folder>"].hasTrustDialogAccepted` in `~/.claude.json` (or
-//!   `$CLAUDE_CONFIG_DIR/.claude.json`). Codex takes the same fact as a `-c`
-//!   argument, which writes nothing; pi takes `--approve`; opencode has no
-//!   first-run prompt for a folder.
-//! * **The coordinator's hands.** The coordinator turns asks into tasks and
-//!   never changes a repository ([`coordinator_guard`]): where a CLI can refuse
-//!   its own edit tools at launch, it is launched that way. The shell stays,
-//!   because every `shprd` verb runs through it, so this narrows the program and
-//!   the brief does the rest.
+//! The coordinator is not denied any tool at launch: it does non-development
+//! work itself, and its prompt sets the rest.
 //!
 //! Nothing here reads the process environment: callers pass the environment the
 //! CLI will inherit, so a test never reaches the real `~/.claude.json`.
@@ -25,78 +20,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-
-/// The environment variable opencode reads inline permission rules from.
-pub(crate) const OPENCODE_PERMISSION: &str = "OPENCODE_PERMISSION";
-
-/// opencode's rules for a coordinator: file edits are denied, and `--auto`
-/// approves only what is not explicitly denied.
-const OPENCODE_COORDINATOR_RULES: &str = r#"{"edit":"deny"}"#;
-
-/// Tools claude refuses a coordinator: the file editors, and the git verbs that
-/// would turn an edit into history. The shell itself stays.
-const CLAUDE_COORDINATOR_DENIED: &[&str] = &[
-    "Edit",
-    "Write",
-    "NotebookEdit",
-    "Bash(git add *)",
-    "Bash(git commit *)",
-    "Bash(git push *)",
-    "Bash(git merge *)",
-    "Bash(git rebase *)",
-    "Bash(git reset *)",
-    "Bash(git checkout *)",
-    "Bash(git apply *)",
-    "Bash(git stash *)",
-    "Bash(rm *)",
-];
-
-/// What a coordinator's launch adds so the program cannot edit the repository.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CoordinatorGuard {
-    /// Arguments appended to the program's command line.
-    pub(crate) args: Vec<String>,
-    /// Environment variables set for the program.
-    pub(crate) env: Vec<(String, String)>,
-}
-
-/// The launch additions that keep `program`'s coordinator from editing the
-/// repository, or none where the program has no way to say so (codex's sandbox
-/// would also stop `shprd` writing its own log, so it is the brief alone).
-pub(crate) fn coordinator_guard(program: &str) -> CoordinatorGuard {
-    match program {
-        // `--disallowedTools` is variadic, so the list is one comma-joined
-        // argument: a following flag can never be read as another tool name.
-        "claude" => CoordinatorGuard {
-            args: vec![
-                "--disallowedTools".to_string(),
-                CLAUDE_COORDINATOR_DENIED.join(","),
-            ],
-            env: Vec::new(),
-        },
-        "pi" => CoordinatorGuard {
-            args: vec!["--exclude-tools".to_string(), "edit,write".to_string()],
-            env: Vec::new(),
-        },
-        "opencode" => CoordinatorGuard {
-            args: Vec::new(),
-            env: vec![(
-                OPENCODE_PERMISSION.to_string(),
-                OPENCODE_COORDINATOR_RULES.to_string(),
-            )],
-        },
-        _ => CoordinatorGuard::default(),
-    }
-}
-
-/// Whether `value` is the permission rule shprd gives a coordinator.
-///
-/// A worker started by the coordinator's own `shprd tick` inherits the
-/// coordinator's shell environment, so its launch removes exactly this value and
-/// never a rule the person set themselves.
-pub(crate) fn is_coordinator_rule(value: &str) -> bool {
-    value == OPENCODE_COORDINATOR_RULES
-}
 
 /// The launch arguments that mark `folder` as trusted for `program`, for the
 /// programs that take that as an argument (nothing is written for them).
@@ -825,40 +748,5 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&args[1]).expect("valid JSON");
         assert_eq!(value["trustedWorkspaces"][0], "/work/my \"shop\"");
         assert!(trust_args("opencode", Path::new("/w")).is_empty());
-    }
-
-    #[test]
-    fn the_claude_coordinator_cannot_edit_or_commit_but_keeps_its_shell() {
-        let guard = coordinator_guard("claude");
-        assert_eq!(guard.args[0], "--disallowedTools");
-        assert_eq!(guard.args.len(), 2, "one comma-joined argument");
-        let list: Vec<&str> = guard.args[1].split(',').collect();
-        for tool in ["Edit", "Write", "NotebookEdit", "Bash(git commit *)"] {
-            assert!(list.contains(&tool), "{tool} is denied: {list:?}");
-        }
-        assert!(
-            !list.contains(&"Bash"),
-            "the shell stays, every shprd verb runs through it"
-        );
-    }
-
-    #[test]
-    fn pi_and_opencode_coordinators_lose_their_edit_tools_and_codex_has_no_flag() {
-        assert_eq!(
-            coordinator_guard("pi").args,
-            ["--exclude-tools", "edit,write"]
-        );
-        let opencode = coordinator_guard("opencode");
-        assert!(opencode.args.is_empty());
-        assert_eq!(
-            opencode.env,
-            [(
-                "OPENCODE_PERMISSION".to_string(),
-                "{\"edit\":\"deny\"}".to_string()
-            )]
-        );
-        assert!(is_coordinator_rule(&opencode.env[0].1));
-        assert!(!is_coordinator_rule("{\"edit\":\"ask\"}"));
-        assert_eq!(coordinator_guard("codex"), CoordinatorGuard::default());
     }
 }

@@ -590,6 +590,66 @@ async fn a_removed_space_stays_removed_after_a_restart_until_it_is_added_again()
     assert_eq!(registry.list().len(), 1, "and it stays once added again");
 }
 
+/// SHP-28: a space the window dropped (its last tab closed) is retired by the
+/// layout sync, not removed by the person: it is not on the removed list, so New
+/// space for the same folder serves it again with no flag, and a layout that lists
+/// it keeps it.
+#[tokio::test]
+async fn a_space_the_window_dropped_is_offered_again_without_the_restore_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (_dir, shop) = folder("shop");
+    // The space has a run with a finished task (an unfinished one would keep the
+    // space served), so there is data to keep.
+    add_task(&shop, "T1", true);
+    let log_path = Path::new(&shop).join(".shprd").join("events.jsonl");
+    let log_before = std::fs::read(&log_path).unwrap();
+    assert!(!log_before.is_empty());
+    let fx = with_home(state.path(), home.path()).await;
+    let registry = fx.service.registry();
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(registry.list().len(), 1);
+    // The window drops the space with its last tab: the layout no longer lists it.
+    registry.sync(&[]);
+    assert!(registry.list().is_empty(), "the dropped space is retired");
+    assert!(
+        !state
+            .path()
+            .join("shprd")
+            .join("removed-repos.json")
+            .exists(),
+        "a dropped space is not a removed one"
+    );
+    // New space for the folder: a plain add, as the dialog sends it first.
+    let (status, body) = fx
+        .call("POST", "/api/repos", Some(json!({"folder": shop})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(registry.list().len(), 1);
+    registry.sync(&[shop.clone().into()]);
+    assert_eq!(
+        registry.list().len(),
+        1,
+        "and a layout that lists it keeps it"
+    );
+    // Its run, task and log are intact: the log file is byte-for-byte as it was,
+    // and the served view still lists the task.
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        log_before,
+        "dropping and re-adding never touches the run's log"
+    );
+    let (status, all) = fx.call("GET", "/api/live-agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let typed: shprd_server::dto::LiveAgentsDto = serde_json::from_value(all).unwrap();
+    let view = typed.repos[0].view.as_ref().expect("the run is read again");
+    let log_text = String::from_utf8(log_before).unwrap();
+    assert!(log_text.contains("RunStarted") || log_text.contains("run_started"));
+    assert!(log_text.contains("T1"), "the log keeps the task's events");
+    assert_eq!(view.tasks.len(), 1, "the task is still there");
+    assert_eq!(view.tasks[0].id, "T1");
+}
+
 #[tokio::test]
 async fn one_read_lists_every_repositorys_space_and_a_held_version_answers_304() {
     let fx = fixture().await;
@@ -938,4 +998,133 @@ async fn repos_carry_a_display_name_and_the_current_branch() {
     let typed: shprd_server::dto::ReposDto = serde_json::from_value(out).unwrap();
     assert_eq!(typed.repos[0].name, "shop");
     assert_eq!(typed.repos[0].branch, "feature/x");
+}
+
+/// Starts a run in `folder` with one task and one question of the given options.
+fn seed_question(folder: &str, ask: &str, options: &[&str], expires_at_ms: u64) {
+    use shprd_core::ask::{Ask, AskKind, AskQueue};
+    use shprd_core::event::{Actor, EventKind};
+    use shprd_core::log::{EventLog, SystemClock};
+    let root = Path::new(folder);
+    let mut log = EventLog::open(&root.join(".shprd").join("events.jsonl")).unwrap();
+    let agent = Actor::Agent {
+        id: "claude".into(),
+    };
+    let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+    let kinds = [
+        EventKind::RunStarted {
+            run_id: "r1".into(),
+            repo: folder.to_string(),
+            base_branch: "main".into(),
+            integration_branch: "integration/m1".into(),
+        },
+        EventKind::TaskAdded {
+            task: "T1".into(),
+            title: "a task".into(),
+            scope: vec![],
+            acceptance: vec!["it works".into()],
+            tags: Vec::new(),
+            skills: Vec::new(),
+            deps: Vec::new(),
+        },
+        EventKind::AskRaised {
+            task: "T1".into(),
+            ask: ask.into(),
+            ask_kind: AskKind::Question,
+            text: "which?".into(),
+            options: options.clone(),
+            created_at_ms: 1,
+            expires_at_ms: Some(expires_at_ms),
+        },
+    ];
+    for kind in kinds {
+        log.append(agent.clone(), kind, &SystemClock).unwrap();
+    }
+    AskQueue::for_repo(root)
+        .raise(
+            &Ask::new(ask, "T1", AskKind::Question, "which?", 1)
+                .with_options(options)
+                .expires_at(expires_at_ms),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_goes_to_the_repository_it_names_and_each_refusal_is_plain() {
+    use shprd_core::ask::AskQueue;
+    let fx = fixture().await;
+    let (_a, first) = folder("first");
+    let (_b, second) = folder("second");
+    let far = u64::MAX / 2;
+    // The very same task and ask ids in both repositories.
+    seed_question(&first, "q.1", &["alpha", "beta"], far);
+    seed_question(&second, "q.1", &["alpha", "beta"], far);
+    seed_question(&second, "q.old", &["alpha"], 2);
+    fx.call("POST", "/api/repos", Some(json!({"folder": first})))
+        .await;
+    fx.call("POST", "/api/repos", Some(json!({"folder": second})))
+        .await;
+    let enc = |p: &str| p.replace('/', "%2F");
+    let answer = |repo: String, ask: &str, text: &str| {
+        let body = json!({"task": "T1", "ask": ask, "answer": text});
+        (format!("/api/asks/answer?repo={repo}"), body)
+    };
+
+    // Typed text that is not a choice: 400 naming the choices, nothing stored.
+    let (uri, body) = answer(enc(&second), "q.1", "something else");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.to_string().contains("alpha"), "{reply}");
+    assert!(
+        AskQueue::for_repo(Path::new(&second))
+            .answer_of("T1", "q.1")
+            .unwrap()
+            .is_none()
+    );
+
+    // An expired ask: refused (403/409 class), nothing stored.
+    let (uri, body) = answer(enc(&second), "q.old", "alpha");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert!(
+        status.is_client_error() && status != StatusCode::NOT_FOUND,
+        "{status} {reply}"
+    );
+    assert!(reply.to_string().contains("expired"), "{reply}");
+
+    // An unregistered repository: 404 naming it, never the first repository.
+    let (uri, body) = answer(enc("/nowhere"), "q.1", "alpha");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+
+    // No ?repo= with two served: 400, nothing stored anywhere.
+    let (_, body) = answer(String::new(), "q.1", "alpha");
+    let (status, _) = fx.call("POST", "/api/asks/answer", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The right answer to the second repository: stored there, not in the first.
+    let (uri, body) = answer(enc(&second), "q.1", "beta");
+    let (status, reply) = fx.call("POST", &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let stored = AskQueue::for_repo(Path::new(&second))
+        .answer_of("T1", "q.1")
+        .unwrap();
+    assert_eq!(stored.map(|a| a.text), Some("beta".to_string()));
+    assert!(
+        AskQueue::for_repo(Path::new(&first))
+            .answer_of("T1", "q.1")
+            .unwrap()
+            .is_none()
+    );
+    let logged = |folder: &str| {
+        std::fs::read_to_string(Path::new(folder).join(".shprd").join("events.jsonl"))
+            .unwrap()
+            .matches("AskAnswered")
+            .count()
+            + std::fs::read_to_string(Path::new(folder).join(".shprd").join("events.jsonl"))
+                .unwrap()
+                .matches("ask_answered")
+                .count()
+    };
+    assert_eq!(logged(&second), 1, "the second log records the answer");
+    assert_eq!(logged(&first), 0, "the first log is untouched");
 }

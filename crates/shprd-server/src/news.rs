@@ -33,7 +33,7 @@ use shprd_core::event::{Event, FallbackAction};
 use shprd_core::log::Clock;
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_views::derived::{Derived, TaskSignal};
-use shprd_views::news::{Mark, News, Reading, Snapshot};
+use shprd_views::news::{Batch, Mark, News, Reading, Snapshot};
 
 /// The multiplexer seam news is delivered through.
 ///
@@ -144,11 +144,27 @@ pub fn tell(desk: &NewsDesk, repo: &Path, state: &RunState, snapshot: &Snapshot)
         && let Some(pane) = desk.coordinator.pane(state)
     {
         for batch in batches {
-            match desk.coordinator.tell(&pane, &batch.text()) {
+            // Routine news is settled like any other (the board and the log
+            // already show it) but never typed: only the kinds
+            // [`NewsEvent::reaches_coordinator`] lists wake the coordinator.
+            let wake = Batch {
+                space: batch.space.clone(),
+                items: batch
+                    .items
+                    .iter()
+                    .filter(|item| item.event.reaches_coordinator())
+                    .cloned()
+                    .collect(),
+            };
+            if wake.items.is_empty() {
+                news.told(&batch);
+                continue;
+            }
+            match desk.coordinator.tell(&pane, &wake.text()) {
                 Ok(()) => {
                     let report = NewsSent {
-                        space: batch.space.clone(),
-                        lines: batch.items.iter().map(|item| item.text.clone()).collect(),
+                        space: wake.space.clone(),
+                        lines: wake.items.iter().map(|item| item.text.clone()).collect(),
                     };
                     news.told(&batch);
                     sent.push(report);

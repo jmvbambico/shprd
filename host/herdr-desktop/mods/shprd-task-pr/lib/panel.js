@@ -514,6 +514,48 @@ function allTabs() {
   return (spaces() ?? []).flatMap((space) => (space?.tabs ?? []).map((tab) => ({ ...tab, space: space.id })));
 }
 
+/**
+ * The mod of the keeper tab: shprd's own welcome mod, which draws nothing but the
+ * closed-coordinator screen, so the tab never shows a shell or another agent.
+ */
+export const KEEPER_MOD = "shprd-welcome";
+
+/** The name of the keeper tab, which no pill ever shows. */
+export const KEEPER_NAME = "shprd";
+
+/**
+ * Whether closing tab `id` of `space` must first open a keeper tab: it is the
+ * space's only tab and it is the coordinator's. Closing it would otherwise close
+ * the whole space (the window drops a space with its last tab), when the person
+ * only meant to close the coordinator's chat.
+ */
+export function needsKeeper(space, id) {
+  const tabs = space?.tabs ?? [];
+  return tabs.length === 1 && tabs[0]?.id === id && isCoordinatorTab(tabs[0]);
+}
+
+/**
+ * Closes tab `id` (the shown tab when none is named) the way a person's close
+ * means it. When it is the coordinator's and the space's only tab, a keeper tab
+ * is opened first and shown, so the window keeps the space (it drops a space
+ * with its last tab) and the closed-coordinator screen shows in the centre
+ * (SHP-28). Every close the person can reach comes here: the pill's ×, the
+ * tab menu's *Close tab* and Ctrl+Shift+W.
+ */
+export function closeTab(id = null) {
+  const list = spaces() ?? [];
+  const target = id ?? list.flatMap((space) => space?.tabs ?? []).find((tab) => tab?.active)?.id ?? null;
+  if (!target) {
+    run("tab.close", {});
+    return;
+  }
+  const space = list.find((entry) => (entry?.tabs ?? []).some((tab) => tab?.id === target));
+  if (space && needsKeeper(space, target)) {
+    run("tab.new", { space: space.id, name: KEEPER_NAME, mod: KEEPER_MOD, focus: true });
+  }
+  run("tab.close", { id: target });
+}
+
 /** Whether a tab is the one shprd made for a space's coordinator. */
 const isCoordinatorTab = (tab) => /(^|\/)shprd-coordinator(-|$)/.test(String(tab?.id ?? ""));
 

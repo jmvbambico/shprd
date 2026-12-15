@@ -1130,14 +1130,14 @@ pub(crate) fn open_agent(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
-    // A worker the coordinator's own `shprd tick` starts inherits the
-    // coordinator's shell, so a coordinator-only permission rule is removed.
+    // An older coordinator launch left an edit-deny rule in its shell; a worker
+    // started from that shell must not inherit it.
     if env
         .base_env
-        .get(folder_trust::OPENCODE_PERMISSION)
-        .is_some_and(|value| folder_trust::is_coordinator_rule(value))
+        .get("OPENCODE_PERMISSION")
+        .is_some_and(|value| value == "{\"edit\":\"deny\"}")
     {
-        pairs.push((folder_trust::OPENCODE_PERMISSION.to_string(), None));
+        pairs.push(("OPENCODE_PERMISSION".to_string(), None));
     }
     // The coordinator that is running in the repository's space is the agent's
     // parent, so the host can keep it under a restarted coordinator; none
@@ -1725,16 +1725,35 @@ fn uses_worktrees(env: &SpawnEnv<'_>) -> bool {
 }
 
 /// What a new worktree is cut from: `tasks.base` when it names one, else the
-/// run's integration branch, at its freshest commit
+/// branch the run's work lands on, at its freshest commit
 /// ([`shprd_git::sync::freshest_base`]): a task redone after a landing merged
 /// on the forge starts from that landing, not from a stale local ref.
+///
+/// The landing target is [`shprd_core::state::RunInfo::review_base`]: the run's
+/// integration branch for a local landing, and its base branch (the one a pull
+/// request merges into, `main` say) when the landing goes through a forge. A run
+/// whose integration branch is a local-only branch cut at the run's start would
+/// otherwise stay at that start commit however far the target moved on.
 fn base_for_new_work(env: &SpawnEnv<'_>) -> String {
     let tasks = env.settings.resolve(None).tasks();
+    let git = Git::new(&env.ctx.root);
     let base = match tasks.base.trim() {
-        "" => env.base_branch.clone(),
+        "" => landing_target(env, &git),
         base => base.to_owned(),
     };
-    shprd_git::sync::freshest_base(&Git::new(&env.ctx.root), &base)
+    shprd_git::sync::freshest_base(&git, &base)
+}
+
+/// The branch this run's landed work goes to.
+fn landing_target(env: &SpawnEnv<'_>, git: &Git) -> String {
+    let local = crate::cmd::land::local_landing(git);
+    match env.ctx.state() {
+        Ok(state) => state.run.as_ref().map_or_else(
+            || env.base_branch.clone(),
+            |run| run.review_base(local).to_string(),
+        ),
+        Err(_) => env.base_branch.clone(),
+    }
 }
 
 /// Where an attempt works and the branch it commits on.
@@ -3744,6 +3763,18 @@ impl CoordinatorStart {
     }
 }
 
+/// The lock that makes starts of one repository's coordinator run one at a time.
+fn coordinator_start_lock(repo: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let table = LOCKS.get_or_init(Default::default);
+    let mut table = table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(table.entry(repo.to_path_buf()).or_default())
+}
+
 /// Starts the coordinator agent in the repository's space, unless one is
 /// already running there.
 ///
@@ -3761,6 +3792,14 @@ pub(crate) fn ensure_coordinator(
     defer: impl FnOnce(PendingPrompt),
 ) -> Result<CoordinatorStart, CliError> {
     let space = &prepared.space;
+    // One start of a repository's coordinator at a time: a second preparation of
+    // the same repository (the window registers a space the service just made)
+    // would otherwise not find the first one's coordinator yet, end it as an
+    // "other" one and clear its tab, leaving the space with none (SHP-28).
+    let start_lock = coordinator_start_lock(&env.ctx.root);
+    let _starting = start_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // What older shprd left behind goes first: a coordinator in a bare terminal
     // tab is replaced by the chat tab, never kept beside it.
     tidy_old_coordinator_tabs(mux, space);
@@ -3780,6 +3819,11 @@ pub(crate) fn ensure_coordinator(
         // given its tab (and chat) back here: never left without a way back.
         reattach_coordinator_tab(mux, space, &found.pane);
         rename_found_coordinator_tab(mux, space, &found.pane, &wanted);
+        // A coordinator started by an older shprd, or before the prompt was
+        // edited, is told once that its rules changed.
+        if let Err(err) = sync_rules_for(mux, env, Some(&found.pane)) {
+            tracing::warn!(%err, "the coordinator's rules file was not brought up to date");
+        }
         tidy_window_tabs(mux, env, space, None);
         return Ok(CoordinatorStart::Running(found.pane));
     }
@@ -3835,8 +3879,14 @@ pub(crate) fn ensure_coordinator(
         ),
         None => applied(&program.spec, None, false),
     };
-    let prompt = role_prompt(env, COORDINATOR_ROLE)?;
-    let brief_path = env.briefs_dir.join("coordinator.md");
+    // The standing rules live in a file the coordinator reads (and reads again
+    // when told they changed); the launch carries only a short fixed preamble
+    // that points at it, so a later edit or update reaches it with no restart.
+    let rules = role_prompt(env, COORDINATOR_ROLE)?;
+    let rules_path = coordinator_rules_path(&env.briefs_dir);
+    write_brief(&rules_path, &rules)?;
+    let prompt = coordinator_preamble(&rules_path);
+    let brief_path = env.briefs_dir.join(COORDINATOR_PREAMBLE_FILE);
     write_brief(&brief_path, &prompt)?;
     let (mut argv, brief_in_args) = launch_argv(
         &pick.launch,
@@ -3847,12 +3897,9 @@ pub(crate) fn ensure_coordinator(
         &prompt,
         &brief_path,
     )?;
-    // The repository is the person's own, so no first-run dialog asks about it;
-    // and the coordinator plans the work, it never edits it.
+    // The repository is the person's own, so no first-run dialog asks about it.
     trust_launch_folder(&pick.agent, &env.ctx.root, &env.base_env, &mut argv);
-    let guard = folder_trust::coordinator_guard(&pick.agent);
-    argv.extend(guard.args);
-    let mut pairs = env_pairs(launch_env(
+    let pairs = env_pairs(launch_env(
         &env.base_env,
         EnvRole::Orchestrator,
         &EnvContext {
@@ -3865,12 +3912,6 @@ pub(crate) fn ensure_coordinator(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
-    pairs.extend(
-        guard
-            .env
-            .into_iter()
-            .map(|(name, value)| (name, Some(value))),
-    );
     let tab = mux
         .spawn_agent(&shprd_mux::AgentLaunch {
             space: &space.id,
@@ -4189,6 +4230,94 @@ impl PendingPrompt {
             eprintln!("warning: the coordinator's prompt was not delivered: {reason}");
         }
     }
+}
+
+/// The file the coordinator's standing rules are written to, under the briefs
+/// folder: the coordinator reads it at the start of each conversation and again
+/// when it is told the rules changed.
+pub(crate) fn coordinator_rules_path(briefs_dir: &Path) -> PathBuf {
+    briefs_dir.join("coordinator.md")
+}
+
+/// The file the launch's short preamble is written to.
+const COORDINATOR_PREAMBLE_FILE: &str = "coordinator-preamble.md";
+
+/// The short fixed words a coordinator is launched with: they only point at the
+/// rules file.
+pub(crate) fn coordinator_preamble(rules: &Path) -> String {
+    format!(
+        "You are shprd's coordinator. Your standing rules are in the file {path}. Read it now, \
+         before you answer anything, and read it again at the start of each conversation and \
+         whenever a line tells you the rules changed. Where it disagrees with anything else \
+         you were told earlier, the file wins.",
+        path = rules.display()
+    )
+}
+
+/// The one line a running coordinator is sent when its rules file was rewritten.
+pub(crate) fn rules_changed_line(rules: &Path) -> String {
+    format!(
+        "shprd: your standing rules changed. Read {} again and follow it from now on.",
+        rules.display()
+    )
+}
+
+/// What [`sync_coordinator_rules`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RulesSync {
+    /// The file already held the current rules.
+    Unchanged,
+    /// The file was written and no running coordinator needed telling.
+    Written,
+    /// The file was rewritten and this pane was sent the one-line notice.
+    Notified(PaneId),
+}
+
+/// Brings the rules file up to date with the installed coordinator prompt, and
+/// tells the running coordinator (when there is one) with one line if it held
+/// other words before.
+pub(crate) fn sync_coordinator_rules(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+) -> Result<RulesSync, CliError> {
+    sync_rules_for(mux, env, None)
+}
+
+/// [`sync_coordinator_rules`] for a coordinator already known to be at `pane`;
+/// with none given the repository's recorded one is looked up.
+fn sync_rules_for(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    pane: Option<&PaneId>,
+) -> Result<RulesSync, CliError> {
+    let rules = role_prompt(env, COORDINATOR_ROLE)?;
+    let path = coordinator_rules_path(&env.briefs_dir);
+    let before = std::fs::read_to_string(&path).ok();
+    if before.as_deref() == Some(rules.as_str()) {
+        return Ok(RulesSync::Unchanged);
+    }
+    write_brief(&path, &rules)?;
+    if before.is_none() {
+        return Ok(RulesSync::Written);
+    }
+    let pane = match pane {
+        Some(pane) => Some(pane.clone()),
+        None => {
+            let name = repo_space_name(&env.repo_name);
+            match shprd_mux::find_marked_space(mux, &name) {
+                Ok(Some(space)) => recorded_coordinator_pane(&env.home, &env.ctx.root, mux, &space),
+                _ => None,
+            }
+        }
+    };
+    let Some(pane) = pane else {
+        return Ok(RulesSync::Written);
+    };
+    mux.write(&pane, &rules_changed_line(&path), true)
+        .map_err(|err| {
+            CliError::other(anyhow!(err).context("telling the coordinator its rules changed"))
+        })?;
+    Ok(RulesSync::Notified(pane))
 }
 
 /// The settings role the repository's coordinator agent runs as.
@@ -6410,6 +6539,60 @@ project_dirs = []
         );
     }
 
+    /// SHP-28 (jmanager, 2026-12-13): the coordinator's tab was the space's only
+    /// tab and its terminal was not parked, so closing it ended the coordinator
+    /// and the window dropped the whole space. The service then made the space
+    /// again and started a new coordinator; the clean-up of the closed space and a
+    /// second preparation of the same repository (the window registers the new
+    /// space) must neither end it nor start another beside it.
+    #[test]
+    fn a_coordinator_started_after_its_only_tab_closed_is_the_one_that_stays() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let old = ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let first = ensure_coordinator(&mux, &env, &old, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // The person closes the coordinator's tab: its terminal ends with the tab
+        // and the window drops the space with its last tab.
+        let tab = mux
+            .list_tabs(&old.space.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|tab| tab.root_pane == *first.pane())
+            .map(|tab| tab.id)
+            .unwrap_or_else(|| panic!("the coordinator has a tab"));
+        mux.close_tab(&tab).unwrap_or_else(|err| panic!("{err}"));
+        mux.close_space(&old.space.id)
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        // The service makes the space again and starts the coordinator.
+        let fresh = ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        assert_ne!(
+            fresh.space.id, old.space.id,
+            "a new space, as in the record"
+        );
+        let second = ensure_coordinator(&mux, &env, &fresh, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        // The closed space's clean-up arrives late, and the window's registration
+        // prepares the same repository a second time.
+        let done = stop_repo_agents(&mux, &ctx, scratch.home.path(), scratch.root());
+        assert_eq!(done.stopped, 0, "nothing of the open space is stopped");
+        let again = ensure_coordinator(&mux, &env, &fresh, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(again.pane(), second.pane(), "the second start reuses it");
+        let running = running_coordinators(&mux, scratch.root(), &fresh.space);
+        assert_eq!(
+            running.len(),
+            1,
+            "exactly one coordinator runs: {running:?}"
+        );
+        assert_eq!(&running[0].tab.root_pane, second.pane());
+    }
+
     /// "Open coordinator chat" with the tab closed reattaches and shows the
     /// running coordinator; with none running it starts one.
     #[test]
@@ -6734,6 +6917,149 @@ project_dirs = []
         );
     }
 
+    /// SHP-30: the launch carries only a short preamble that names the rules
+    /// file, and the file holds the installed prompt in full.
+    #[test]
+    fn the_coordinator_launches_with_a_preamble_and_a_rules_file() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        let rules = coordinator_rules_path(&env.briefs_dir);
+        let text = std::fs::read_to_string(&rules).unwrap_or_default();
+        assert_eq!(
+            text,
+            role_prompt(&env, COORDINATOR_ROLE).unwrap_or_else(|err| panic!("{err}")),
+            "the rules file holds the installed prompt"
+        );
+        let preamble = std::fs::read_to_string(env.briefs_dir.join(COORDINATOR_PREAMBLE_FILE))
+            .unwrap_or_default();
+        assert_eq!(preamble, coordinator_preamble(&rules));
+        assert!(preamble.contains(&rules.display().to_string()));
+        assert!(preamble.len() < 600, "the preamble stays short");
+        let launched = std::fs::read_to_string(&rules).unwrap_or_default();
+        assert!(
+            !preamble.contains(launched.lines().nth(8).unwrap_or("\u{0}")),
+            "none of the rules are baked into the launch"
+        );
+    }
+
+    /// SHP-30: an edited prompt rewrites the file and sends the running
+    /// coordinator exactly one short line; an unchanged one sends nothing.
+    #[test]
+    fn a_changed_prompt_rewrites_the_rules_and_tells_the_coordinator_once() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let started = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let pane = started.pane().clone();
+        let _ = mux.take_calls();
+
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Unchanged
+        );
+        assert!(
+            mux.calls()
+                .iter()
+                .all(|call| !matches!(call, Call::Write(..)))
+        );
+
+        prompts::write(&env.prompts_dir, "assistant", "New rules: be brief.\n")
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Notified(pane.clone())
+        );
+        let rules = coordinator_rules_path(&env.briefs_dir);
+        assert_eq!(
+            std::fs::read_to_string(&rules).unwrap_or_default(),
+            "New rules: be brief.\n"
+        );
+        let writes: Vec<_> = mux
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Write(to, text, _) => Some((to, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec![(pane, rules_changed_line(&rules))]);
+        assert!(!writes[0].1.contains('\n'), "one line");
+
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Unchanged,
+            "told once"
+        );
+    }
+
+    /// SHP-30: a coordinator an older shprd started (its rules file holds the
+    /// older words) is told on the next start, and keeps running.
+    #[test]
+    fn a_coordinator_started_before_this_change_is_told_when_the_rules_differ() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        let prepared =
+            ensure_repo_space(&mux, scratch.root()).unwrap_or_else(|err| panic!("{err}"));
+        let first = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        write_brief(&coordinator_rules_path(&env.briefs_dir), "older words")
+            .unwrap_or_else(|err| panic!("{err}"));
+        let _ = mux.take_calls();
+
+        let again = ensure_coordinator(&mux, &env, &prepared, |pending| pending.deliver(&mux))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(again, CoordinatorStart::Running(first.pane().clone()));
+        assert!(mux.calls().iter().any(|call| matches!(
+            call,
+            Call::Write(pane, text, _)
+                if pane == first.pane()
+                    && *text == rules_changed_line(&coordinator_rules_path(&env.briefs_dir))
+        )));
+        assert!(
+            !mux.calls()
+                .iter()
+                .any(|call| matches!(call, Call::SpawnAgent(..)))
+        );
+    }
+
+    /// SHP-30: with no coordinator running the file is rewritten and nobody is
+    /// told; the first write is no change.
+    #[test]
+    fn the_rules_are_written_without_a_notice_when_nobody_is_running() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = FakeMux::default().with_ready_agent();
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Written
+        );
+        write_brief(&coordinator_rules_path(&env.briefs_dir), "older words")
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            sync_coordinator_rules(&mux, &env).unwrap_or_else(|err| panic!("{err}")),
+            RulesSync::Written
+        );
+        assert!(
+            mux.calls()
+                .iter()
+                .all(|call| !matches!(call, Call::Write(..)))
+        );
+    }
+
     /// The settings SHPR-69 was found with: the coordinator is `claude` with a
     /// model only claude knows, the worker is another program.
     const COORDINATOR_ON_CLAUDE: &str = "[roles.coordinator]\nagent = \"claude\"\n\
@@ -6859,10 +7185,10 @@ project_dirs = []
             .unwrap_or_default()
     }
 
-    /// SHPR-71: a claude coordinator is launched without its edit tools and in
-    /// a repository it already trusts, so no folder dialog opens.
+    /// A claude coordinator is launched with no tool denied and in a
+    /// repository it already trusts, so no folder dialog opens.
     #[test]
-    fn a_claude_coordinator_cannot_edit_and_its_folder_is_already_trusted() {
+    fn a_claude_coordinator_is_not_denied_any_tool_and_its_folder_is_already_trusted() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let home = tempfile::TempDir::new().unwrap_or_else(|err| panic!("{err}"));
@@ -6878,11 +7204,10 @@ project_dirs = []
         started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
 
         let argv = coordinator_argv(&mux);
-        let at = argv
-            .iter()
-            .position(|arg| arg == "--disallowedTools")
-            .unwrap_or_else(|| panic!("the edit tools are refused: {argv:?}"));
-        assert!(argv[at + 1].starts_with("Edit,Write"), "{argv:?}");
+        assert!(
+            !argv.iter().any(|arg| arg == "--disallowedTools"),
+            "{argv:?}"
+        );
         let text = std::fs::read_to_string(home.path().join(".claude.json"))
             .unwrap_or_else(|err| panic!("no trust entry written: {err}"));
         let doc: serde_json::Value =
@@ -6923,36 +7248,10 @@ project_dirs = []
         assert_eq!(doc["projects"][&key]["hasTrustDialogAccepted"], true);
     }
 
-    /// SHPR-71: an opencode coordinator is told by its environment to deny
-    /// edits; the workers it starts from its own shell are not.
+    /// A worker started from a shell that still carries the old coordinator
+    /// edit-deny rule does not inherit it.
     #[test]
-    fn an_opencode_coordinators_edit_rule_never_reaches_its_workers() {
-        let scratch = Scratch::new();
-        let ctx = scratch.ctx();
-        let mut env = scratch.spawn_env_with(&ctx, "[roles.coordinator]\nagent = \"opencode\"\n");
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness");
-        let opencode = shprd_agents::spec::load_dir(&dir)
-            .unwrap_or_else(|err| panic!("{err}"))
-            .into_iter()
-            .find(|spec| spec.id == "opencode")
-            .unwrap_or_else(|| panic!("no opencode spec"));
-        env.programs = vec![Program {
-            spec: opencode,
-            installed: true,
-        }];
-        env.workers = Vec::new();
-        let mux = FakeMux::default().with_ready_agent();
-        started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
-        assert!(
-            coordinator_env(&mux).contains(&(
-                "OPENCODE_PERMISSION".to_string(),
-                Some("{\"edit\":\"deny\"}".to_string())
-            )),
-            "{:?}",
-            coordinator_env(&mux)
-        );
-
-        // The worker inherits the coordinator's shell: its launch removes it.
+    fn a_worker_does_not_inherit_a_leftover_edit_deny_rule() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let mut env = scratch.spawn_env(&ctx);
@@ -6969,6 +7268,39 @@ project_dirs = []
             "{:?}",
             coordinator_env(&mux)
         );
+    }
+
+    /// Coordinators of pi and opencode launch with no edit denial either.
+    #[test]
+    fn pi_and_opencode_coordinators_are_not_denied_edits() {
+        for (program, role) in [("opencode", "opencode"), ("pi", "pi")] {
+            let scratch = Scratch::new();
+            let ctx = scratch.ctx();
+            let mut env =
+                scratch.spawn_env_with(&ctx, &format!("[roles.coordinator]\nagent = \"{role}\"\n"));
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness");
+            let spec = shprd_agents::spec::load_dir(&dir)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .into_iter()
+                .find(|spec| spec.id == program)
+                .unwrap_or_else(|| panic!("no {program} spec"));
+            env.programs = vec![Program {
+                spec,
+                installed: true,
+            }];
+            env.workers = Vec::new();
+            let mux = FakeMux::default().with_ready_agent();
+            started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
+            let argv = coordinator_argv(&mux);
+            assert!(!argv.iter().any(|arg| arg == "--exclude-tools"), "{argv:?}");
+            assert!(
+                !coordinator_env(&mux)
+                    .iter()
+                    .any(|(name, _)| name == "OPENCODE_PERMISSION"),
+                "{:?}",
+                coordinator_env(&mux)
+            );
+        }
     }
 
     /// A program that dies as it starts is an error with its exit and what it
@@ -8304,6 +8636,87 @@ project_dirs = []
             git_out(&second.worktree, &["rev-parse", "HEAD"]),
             git_out(scratch.root(), &["rev-parse", "integration/m4"])
         );
+    }
+
+    /// A run on a forge lands through pull requests on its base branch (`main`),
+    /// so the integration branch (local only, cut at the run's start commit `A`)
+    /// is not what a new attempt starts from: `main` on origin, moved on to `B`
+    /// by a pull request merged outside shprd, is.
+    fn forge_origin(scratch: &Scratch) -> PathBuf {
+        let bare = scratch.home.path().join("origin.git");
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .output()
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(out.status.success());
+        let url = "https://github.com/acme/widgets.git";
+        git(scratch.root(), &["remote", "add", "origin", url]);
+        git(
+            scratch.root(),
+            &["config", &format!("url.{}.insteadOf", bare.display()), url],
+        );
+        git(scratch.root(), &["push", "-q", "-u", "origin", "main"]);
+        bare
+    }
+
+    /// Lands a commit on origin's `main` from a clone of its own, as a merged
+    /// pull request would, and returns the new tip.
+    fn merge_outside(scratch: &Scratch, bare: &Path, file: &str) -> String {
+        let other = scratch.home.path().join(format!("other-{file}"));
+        let out = std::process::Command::new("git")
+            .args(["clone", "-q"])
+            .arg(bare)
+            .arg(&other)
+            .output()
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(out.status.success());
+        git(&other, &["config", "user.name", "t"]);
+        git(&other, &["config", "user.email", "t@example.invalid"]);
+        let tip = commit_in(&other, file, "landed\n");
+        git(&other, &["push", "-q", "origin", "main"]);
+        tip
+    }
+
+    #[test]
+    fn a_first_attempt_on_a_forge_run_is_cut_from_the_landing_targets_tip() {
+        let scratch = Scratch::new();
+        let bare = forge_origin(&scratch);
+        // The run started at A; the target moved to B afterwards.
+        let start = git_out(scratch.root(), &["rev-parse", "integration/m4"]);
+        let moved = merge_outside(&scratch, &bare, "b.txt");
+        assert_ne!(start, moved);
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(git_out(&first.worktree, &["rev-parse", "HEAD"]), moved);
+    }
+
+    #[test]
+    fn a_respawned_attempt_on_a_forge_run_is_cut_from_the_landing_targets_tip() {
+        let scratch = Scratch::new();
+        let bare = forge_origin(&scratch);
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env(&ctx);
+        let mux = host(&scratch);
+        let first = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let start = git_out(&first.worktree, &["rev-parse", "HEAD"]);
+        fail_review(&ctx, 1);
+        // A pull request lands while the attempt is down.
+        let moved = merge_outside(&scratch, &bare, "b.txt");
+        assert_ne!(start, moved);
+
+        let second = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(git_out(&second.worktree, &["rev-parse", "HEAD"]), moved);
+        // And a worktree that was replaced rather than kept is cut there too.
+        fail_review(&ctx, 2);
+        let again = merge_outside(&scratch, &bare, "c.txt");
+        let third = spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(git_out(&third.worktree, &["rev-parse", "HEAD"]), again);
     }
 
     /// Blocker 6: the retry finds the old worktree by what git registered, so a
@@ -10207,6 +10620,7 @@ off = ["--no-fast"]
             approved_head: None,
             last_status: None,
             nothing_to_merge: None,
+            held: false,
             fallbacks: Vec::new(),
             added_at_ms: 0,
             touched_at_ms: 0,

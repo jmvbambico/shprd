@@ -2205,7 +2205,7 @@ export default class Settings extends View {
     // Only the coordinator's row, and only once its choice changed (or while a restart it asked for shows its answer).
     const notice =
       role.kind === "coordinator" &&
-      (restartNotice({ changed: this.coordChanged, running: this.coordRunning }) || typeof state === "string");
+      (this.coordRunning || typeof state === "string");
     return v_flex()
       .w_full()
       .gap(6)
@@ -2283,7 +2283,9 @@ export default class Settings extends View {
           ? "Restarted"
           : typeof state === "string" && state.startsWith("failed:")
             ? state.slice(7)
-            : "Applies when the coordinator next starts.";
+            : restartNotice({ changed: this.coordChanged, running: this.coordRunning })
+              ? "Applies when the coordinator next starts."
+              : "";
     const failed = typeof state === "string" && state.startsWith("failed:");
     return h_flex()
       .id("restart-notice")
@@ -2291,7 +2293,9 @@ export default class Settings extends View {
       .flex_wrap()
       .gap(8)
       .items_center()
-      .child(div().min_w(0).text_size(TEXT.label).text_color(failed ? colors.red : t.dim).child(word))
+      .when(word !== "", (el) =>
+        el.child(div().min_w(0).text_size(TEXT.label).text_color(failed ? colors.red : t.dim).child(word)),
+      )
       .when(state !== "working" && state !== "done", (el) =>
         el.child(link(t, "restart-coordinator", "Restart the coordinator now", () => this.restartCoordinator())),
       );

@@ -47,7 +47,7 @@ import {
   tabMenu,
   tasksMenu,
 } from "./lib/menu.js";
-import { menuRow, openAddTask, openNewSpace, openSettings } from "./lib/panel.js";
+import { closeTab, menuRow, openAddTask, openNewSpace, openSettings } from "./lib/panel.js";
 import { parseTabName } from "./lib/tabstrip.js";
 import { coordinatorSwitch, sendWrites, switchFailure } from "./lib/settings.js";
 import { RADIUS, TEXT } from "./lib/tokens.js";
@@ -188,6 +188,11 @@ export default class Menu extends View {
       return;
     }
     if (row.command) {
+      // Close tab: a space's only tab (the coordinator's) leaves a keeper, so the space stays (SHP-28).
+      if (row.command.name === "tab.close") {
+        closeTab(row.command.args?.id ?? null);
+        return;
+      }
       run(row.command.name, row.command.args ?? {});
       return;
     }

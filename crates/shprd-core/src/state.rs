@@ -430,6 +430,10 @@ pub struct Task {
     /// was "done, nothing to merge". A new attempt clears it, because fresh
     /// work is exactly what a landing has not looked at yet.
     pub nothing_to_merge: Option<String>,
+    /// A person (or the coordinator) has not started this queued task yet: the
+    /// engine's passes leave it alone. A spawn or a reopen clears it, and a task
+    /// queued before holds existed never has it.
+    pub held: bool,
     /// What the fallback ladder already did about provider cuts, in order.
     ///
     /// The ladder is idempotent by reading this: a nudge or a give-up names the
@@ -832,6 +836,7 @@ impl RunState {
                         pr: None,
                         approved_head: None,
                         nothing_to_merge: None,
+                        held: false,
                         fallbacks: Vec::new(),
                         added_at_ms: event.at_ms,
                         touched_at_ms: event.at_ms,
@@ -851,6 +856,7 @@ impl RunState {
                 self.close_checks_stuck_asks(task, crate::state::CLOSED_CHECKS_GONE, event.seq);
                 if let Some(entry) = self.task_mut(task) {
                     entry.status = TaskStatus::Working;
+                    entry.held = false;
                     // A fresh attempt is fresh work, so a "nothing to merge"
                     // a landing found on the attempt before it says nothing
                     // about this one.
@@ -1191,6 +1197,7 @@ impl RunState {
                     // a start puts an agent on its worktree, so the board never
                     // shows Working with no agent behind it.
                     entry.status = TaskStatus::Queued;
+                    entry.held = false;
                     if let Some(current) = entry
                         .attempts
                         .iter_mut()
@@ -1349,6 +1356,11 @@ impl RunState {
                     by_agent: matches!(event.actor, Actor::Agent { .. }),
                     at_ms: event.at_ms,
                 });
+            }
+            EventKind::TaskHold { task, held } => {
+                if let Some(entry) = self.task_mut(task) {
+                    entry.held = *held;
+                }
             }
             EventKind::NeedDismissed { need } => {
                 self.dismissed_needs.insert(*need);

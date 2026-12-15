@@ -1,6 +1,6 @@
 // The centre's empty screen: what a shprd space shows when its coordinator's tab
 // is closed (SHP-13). Never a blank area and never another product's agent: the
-// logo, three plain buttons and the keys that do the same.
+// logo, four plain buttons and the keys that do the same.
 //
 // Pure: the window's spaces, panes and keys in, a verdict and rows out. The tab
 // bar (`shprd-tabs`) decides and publishes it under [`WELCOME_KEY`]; the floating
@@ -20,6 +20,10 @@ export const WELCOME_WORDS = {
   title: "The coordinator's chat is closed",
   hint: "Nothing is lost: the coordinator keeps working and its questions wait here.",
   coordinator: "Open coordinator chat",
+  fresh: "Start a new coordinator",
+  freshWarn: "This ends the current coordinator's chat. Your tasks and the log are kept.",
+  freshConfirm: "End it and start a new coordinator",
+  freshCancel: "Keep it",
   task: "New task",
   folder: "Add a folder",
 };
@@ -27,6 +31,7 @@ export const WELCOME_WORDS = {
 /** The command each button runs and the keys.json action that has its key. */
 export const WELCOME_BUTTONS = [
   { id: "coordinator", label: WELCOME_WORDS.coordinator, action: "shprd-tabs.open-coordinator" },
+  { id: "fresh", label: WELCOME_WORDS.fresh, action: null },
   { id: "task", label: WELCOME_WORDS.task, action: "shprd-tabs.new-task" },
   { id: "folder", label: WELCOME_WORDS.folder, action: "shprd-tabs.new-space" },
 ];
@@ -69,8 +74,10 @@ export function welcomeWanted(space, panes, servedRows) {
 export function welcomeRows(list, { layout = "shprd", mac = false } = {}) {
   const shown = `layout:${layout}`;
   return WELCOME_BUTTONS.map((button) => {
-    const found = (list ?? []).find((key) => key?.action === button.action && key.section === shown)
-      ?? (list ?? []).find((key) => key?.action === button.action);
+    const found = button.action
+      ? ((list ?? []).find((key) => key?.action === button.action && key.section === shown)
+        ?? (list ?? []).find((key) => key?.action === button.action))
+      : null;
     return { ...button, keys: found ? keyText(found.keys ?? "", mac) : "" };
   });
 }

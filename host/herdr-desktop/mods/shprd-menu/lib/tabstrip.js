@@ -34,6 +34,7 @@
 // every mod folder that imports it. Edit the source, never a copy.
 
 import { runWideNeeds } from "./board.js";
+import { KEEPER_MOD } from "./panel.js";
 import { roleTitle, statusColor, status as statusOf } from "./tokens.js";
 
 /** The separator shprd's tab titles are built from (`worker_title`). */
@@ -284,9 +285,17 @@ export function coordinatorProgram(settings, icons) {
 /** The mod Shepherdr's Assistant chat pane is; shprd's own is `shprd-chat`. */
 export const FOREIGN_CHAT_MOD = "chat";
 
-/** Whether a tab is another product's Assistant (a pane of Shepherdr's chat mod). */
+/**
+ * Whether a tab is not shprd's to show: another product's Assistant (a pane of
+ * Shepherdr's chat mod), or the keeper tab shprd opens so a space never loses its
+ * last tab (the window drops a space with its last tab, which took a repository's
+ * whole space with the coordinator's tab, SHP-28). Such a tab has no pill, never
+ * counts as "the person's own" and leaves the centre to the closed-coordinator screen.
+ */
 export function foreignTab(tab, panes) {
-  return (panes ?? []).some((pane) => pane?.tab === tab?.id && pane?.mod === FOREIGN_CHAT_MOD);
+  return (panes ?? []).some(
+    (pane) => pane?.tab === tab?.id && (pane?.mod === FOREIGN_CHAT_MOD || pane?.mod === KEEPER_MOD),
+  );
 }
 
 /** Whether a tab is the one shprd made for a space's coordinator (`shprd-coordinator-<space>`). */

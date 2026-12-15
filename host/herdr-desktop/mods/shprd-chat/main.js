@@ -185,6 +185,9 @@ const ROUND = 28;
 /** What the send box says while a question waits above it. */
 const QUESTION_WAITING = "A question is waiting above: answer it, and your message is sent after. Your text is kept.";
 
+/** What a card says when its answer is turned away because the task still has an answer going out. */
+const ANSWER_BUSY = "Your last answer on this task is still being sent. Wait a moment and press again. Your text is kept.";
+
 /** How long a just-answered terminal question stays hidden while the record catches up. */
 const ANSWER_GRACE_MS = 6000;
 /** How long a card says "You chose: …" before a card the service still lists draws its buttons again, ms (ND23). */
@@ -1416,9 +1419,9 @@ export default class Chat extends View {
       return;
     }
     if (sent.ignored) {
-      this.held().delete(card.id);
-      this.answering = null;
-      this.cx.notify();
+      // Another press on this task is still being sent: say so on the card, keep the
+      // person's words, and never leave it looking as if the answer was taken.
+      this.restore(card, ANSWER_BUSY);
       return;
     }
     this.restore(card, sent.reason);

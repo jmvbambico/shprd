@@ -16,9 +16,9 @@ use shprd_core::config::MergePolicy;
 use shprd_core::event::{Actor, Event, EventKind, ReportStatus};
 use shprd_core::gate::REVIEW_GATE;
 use shprd_core::log::{Clock, SystemClock};
-use shprd_core::settings::merge_name;
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_mux::{AgentState, Host, MuxError, PaneId};
+use shprd_views::news::NewsEvent;
 use shprd_watch::machine::{Action, EXIT_REASON, Health, Inputs, ParkReason, Policy, Watch};
 use shprd_watch::records::RecordError;
 use shprd_watch::records::claude::scan_claude;
@@ -145,10 +145,31 @@ pub(crate) fn close_stale_asks(
     let queue = shprd_core::ask::AskQueue::for_repo(&env.ctx.root);
     let engine = env.ctx.as_actor(Actor::Engine);
     for ((task, ask), record) in state.asks.iter() {
-        if record.answer.is_some() || record.expires_at_ms.is_some_and(|until| until <= now_ms) {
+        if let Some(answer) = &record.answer {
+            // The log closed it (a landing, a drop, a retry) or a person
+            // answered it, but the queue file has no answer: `ask list` and a
+            // waiting hook read the queue, so the card would stay open there
+            // for ever. The queue is brought in step with the log.
+            if matches!(queue.answer_of(task, ask), Ok(None))
+                && queue.read(task, ask).is_ok()
+                && queue.close(task, ask, &answer.text, now_ms).is_ok()
+            {
+                lines.push(format!("closed the card {ask} of {task} in the queue"));
+            }
+            continue;
+        }
+        if record.expires_at_ms.is_some_and(|until| until <= now_ms) {
             continue;
         }
         if matches!(queue.answer_of(task, ask), Ok(Some(_))) {
+            continue;
+        }
+        // A question is the agent asking the person for something only they
+        // know. Its hook may be gone (the worker's tab exited), but the card
+        // is the person's: it stays open so their answer is recorded and the
+        // next attempt's brief carries it. It closes when it expires, or when
+        // its task lands or is dropped.
+        if record.kind == shprd_core::ask::AskKind::Question {
             continue;
         }
         // A card with an owner closes only when that process has gone: a live
@@ -843,8 +864,13 @@ impl Watcher {
         lines: &mut Vec<String>,
     ) -> Result<(), CliError> {
         let (state, events) = env.ctx.load_owned()?;
-        let merge = env.settings.resolve(None).tasks().merge;
-        let wanted = notices(&events, state.notified_up_to_seq, merge);
+        let tasks = env.settings.resolve(None).tasks();
+        let run = Run {
+            merge: tasks.merge,
+            review_rounds: tasks.review_rounds,
+            now_ms,
+        };
+        let wanted = notices(&events, state.notified_up_to_seq, run);
         if wanted.is_empty() {
             self.orchestrator_blocked_since = None;
             self.orchestrator_escalated = false;
@@ -995,39 +1021,117 @@ fn shorten(body: &str) -> String {
     format!("{head}\u{2026}")
 }
 
-/// The line that turns `kind` into an action for `task`, if it needs one.
+/// How long a completed hand-in may sit with no review requested before the
+/// review counts as not started. The tick requests the review within a pass or
+/// two, so a shorter silence is the ordinary gap, not news.
+const REVIEW_START_GRACE_MS: u64 = 2 * 60_000;
+
+/// What the watch knows about the run when it decides which news to send.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    /// The run's merge policy, which the passed-review line states so the
+    /// notice and the tick agree about who lands the task.
+    merge: MergePolicy,
+    /// The review rounds a task may spend (`tasks.review_rounds`); 0 is review off.
+    review_rounds: u32,
+    /// The wall clock, for how long a hand-in has waited on its review.
+    now_ms: u64,
+}
+
+/// How many attempts of `task` failed the review gate in `events`.
+fn failed_review_attempts(events: &[Event], task: &str) -> u32 {
+    let mut attempts: Vec<u32> = Vec::new();
+    for event in events {
+        if let EventKind::GateFailed {
+            task: of,
+            attempt,
+            gate,
+            ..
+        } = &event.kind
+            && of == task
+            && gate == REVIEW_GATE
+            && !attempts.contains(attempt)
+        {
+            attempts.push(*attempt);
+        }
+    }
+    u32::try_from(attempts.len()).unwrap_or(u32::MAX)
+}
+
+/// Whether a review was requested for this exact attempt of `task`: a request
+/// for an earlier attempt is no sign this hand-in's review started.
+fn review_requested_for(events: &[Event], task: &str, attempt: u32) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::ReviewRequested { task: of, attempt: at, .. }
+                if of == task && *at == attempt
+        )
+    })
+}
+
+/// The line that turns `event` into an action for `task`, if it needs one.
 ///
-/// A passed review is the one notice that has to know the run's merge policy: the
-/// tick lands a ready task by itself, so the line says so and names the manual
-/// verb only when the policy is `ask` and the person is what it waits for.
-fn action_line(task: &str, kind: &EventKind, merge: MergePolicy, asked: &str) -> Option<String> {
-    match kind {
-        // A worker reported: nothing has looked at it yet.
+/// Which news wakes the coordinator is decided in one place,
+/// [`NewsEvent::reaches_coordinator`]: this only names the kind each log event
+/// is and asks that list. A passed review under `ask`, an escalation, a
+/// hand-in whose review has not started after a grace, and a failed review
+/// whose rounds are spent are "needs you"; every other hand-in or failed review
+/// is routine (the tick starts the review, or sends the task back).
+fn action_line(
+    task: &str,
+    event: &Event,
+    events: &[Event],
+    run: Run,
+    asked: &str,
+) -> Option<String> {
+    let kind = &event.kind;
+    let news = match kind {
+        EventKind::GatePassed { gate, .. }
+            if gate == REVIEW_GATE && run.merge == MergePolicy::Ask =>
+        {
+            NewsEvent::NeedsYou
+        }
+        EventKind::Escalated { .. } => NewsEvent::NeedsYou,
+        EventKind::Reported {
+            status: ReportStatus::Completed,
+            attempt,
+            ..
+        } if run.review_rounds > 0
+            && run.now_ms.saturating_sub(event.at_ms) >= REVIEW_START_GRACE_MS
+            && !review_requested_for(events, task, *attempt) =>
+        {
+            NewsEvent::NeedsYou
+        }
         EventKind::Reported {
             status: ReportStatus::Completed,
             ..
-        } => Some(format!(
-            "[{task}] review it: shprd agent review --task {task}{asked}"
+        } => NewsEvent::HandedIn,
+        EventKind::GateFailed { gate, .. } if gate == REVIEW_GATE => {
+            if failed_review_attempts(events, task) >= run.review_rounds {
+                NewsEvent::NeedsYou
+            } else {
+                NewsEvent::ReviewFailed
+            }
+        }
+        _ => return None,
+    };
+    if !news.reaches_coordinator() {
+        return None;
+    }
+    match kind {
+        EventKind::GatePassed { .. } => Some(format!(
+            "[{task}] review passed: it is ready to land, and its merge policy is ask: \
+             tell the person to Review and Accept it in the Tasks pane (they never type \
+             a command){asked}"
         )),
-        // The review decided. Passed means it is ready to land, which the tick
-        // does on its own unless the policy waits for a person.
-        EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE => Some(match merge {
-            MergePolicy::Ask => format!(
-                "[{task}] review passed: it is ready to land, and its merge policy is ask: \
-                 tell the person to Review and Accept it in the Tasks pane (they never type \
-                 a command){asked}"
-            ),
-            other => format!(
-                "[{task}] review passed: it is ready to land, and the tick will land it under \
-                 its {} merge policy{asked}",
-                merge_name(other)
-            ),
-        }),
-        // A failed review is the tick's to answer: another attempt while its
-        // rounds are left, and a card for the person once they are spent.
-        EventKind::GateFailed { gate, .. } if gate == REVIEW_GATE => Some(format!(
-            "[{task}] review failed: the tick sends it back for another attempt while it has \
-             review rounds left, and asks you once they are spent"
+        EventKind::Reported { .. } => Some(format!(
+            "[{task}] handed in, but its review has not started: ask the human whether to \
+             retry the review or take it as it is (the tick has not requested one){asked}"
+        )),
+        EventKind::GateFailed { .. } => Some(format!(
+            "[{task}] review failed and its review rounds are spent: ask the human whether \
+             to retry with another round, take it as it is, or drop it{asked}"
         )),
         EventKind::Escalated {
             body,
@@ -1096,9 +1200,9 @@ fn ask_history(events: &[Event], task: &str) -> String {
 /// about it, never the log's history: a log that holds thousands of old
 /// escalations still yields one line per task at most. `since` is the last
 /// sequence the orchestrator was told about, so a restart replays nothing.
-/// `merge` is the run's merge policy, which the passed-review line states so the
-/// notice and the tick agree about who lands the task.
-fn notices(events: &[Event], since: Option<u64>, merge: MergePolicy) -> Vec<Notice> {
+/// `run` carries the merge policy (the passed-review line states it so the notice
+/// and the tick agree about who lands the task), the review rounds and the clock.
+fn notices(events: &[Event], since: Option<u64>, run: Run) -> Vec<Notice> {
     let older = |seq: u64| since.is_some_and(|since| seq <= since);
     let mut plan: Vec<String> = Vec::new();
     let mut newest: BTreeMap<String, &Event> = BTreeMap::new();
@@ -1143,7 +1247,7 @@ fn notices(events: &[Event], since: Option<u64>, merge: MergePolicy) -> Vec<Noti
         if repeats {
             continue;
         }
-        if let Some(line) = action_line(task, &event.kind, merge, &ask_history(events, task)) {
+        if let Some(line) = action_line(task, event, events, run, &ask_history(events, task)) {
             wanted.push(Notice { line });
         }
     }
@@ -4312,6 +4416,13 @@ project_dirs = []
             proofs: Vec::new(),
         })
         .unwrap_or_else(|err| panic!("{err}"));
+        // A hand-in is routine; the news a coordinator must act on is the ask.
+        ctx.commit(EventKind::Escalated {
+            task: Some("T1".to_string()),
+            body: "the review did not start".to_string(),
+            default_action: "retry".to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
     }
 
     /// Adds a second task `T2` to the plan.
@@ -4366,7 +4477,9 @@ project_dirs = []
             sent[0].1
         );
         assert!(
-            sent[0].1.contains("shprd agent review --task T1"),
+            sent[0]
+                .1
+                .contains("ask the human: the review did not start"),
             "{}",
             sent[0].1
         );
@@ -4377,6 +4490,214 @@ project_dirs = []
                 .is_some(),
             "delivery is recorded, or a restart would say it all again"
         );
+    }
+
+    /// The wall clock now, in ms, so a hand-in the real log stamped is past its grace.
+    fn wall_ms() -> u64 {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|since| since.as_millis())
+                .unwrap_or(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// Commits a completed hand-in for `T1` attempt `attempt`, nothing after it.
+    fn hand_in(ctx: &Ctx, attempt: u32) {
+        ctx.commit(EventKind::Spawned {
+            task: "T1".to_string(),
+            attempt,
+            agent: "codex".to_string(),
+            model: None,
+            worktree: "/tmp/wt".to_string(),
+            branch: "feature/x".to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::Reported {
+            task: "T1".to_string(),
+            attempt,
+            status: ReportStatus::Completed,
+            summary: "did it".to_string(),
+            tests: Vec::new(),
+            checks: vec![shprd_core::event::CheckReport::passed(
+                "tests",
+                "cargo test",
+            )],
+            changed_paths: Vec::new(),
+            commit: None,
+            skills_used: Vec::new(),
+            proofs: Vec::new(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// A hand-in whose review never started is told to the coordinator, once it
+    /// has waited past the grace; a fresh one, or one whose review was requested,
+    /// is routine and stays off the chat.
+    #[test]
+    fn a_hand_in_whose_review_did_not_start_wakes_the_orchestrator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        hand_in(&ctx, 1);
+
+        let mut watcher = Watcher::new(Policy::default());
+        let fresh = wall_ms();
+        watcher
+            .tick(&mux, &env, fresh)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            prompts(&mux).is_empty(),
+            "a hand-in the tick is about to review is routine: {:?}",
+            prompts(&mux)
+        );
+
+        watcher
+            .tick(&mux, &env, fresh + REVIEW_START_GRACE_MS + 1_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let sent = prompts(&mux);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0]
+                .1
+                .contains("[T1] handed in, but its review has not started"),
+            "{}",
+            sent[0].1
+        );
+    }
+
+    /// A review requested for the hand-in is the review starting: no notice.
+    #[test]
+    fn a_hand_in_with_its_review_requested_stays_quiet() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        hand_in(&ctx, 1);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "claude".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, wall_ms() + REVIEW_START_GRACE_MS + 1_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(prompts(&mux).is_empty(), "{:?}", prompts(&mux));
+    }
+
+    /// A review requested for an earlier attempt does not hide a later hand-in
+    /// whose own review never started.
+    #[test]
+    fn an_earlier_attempts_review_does_not_hide_a_later_hand_in() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        hand_in(&ctx, 1);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "claude".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::GateFailed {
+            task: "T1".to_string(),
+            attempt: 1,
+            gate: "tests".to_string(),
+            findings: Vec::new(),
+            source: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        hand_in(&ctx, 2);
+
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, wall_ms() + REVIEW_START_GRACE_MS + 1_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let sent = prompts(&mux);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].1.contains("review has not started"),
+            "{}",
+            sent[0].1
+        );
+    }
+
+    /// A review failing with a round left is the tick's to send back; failing on
+    /// the last round is told to the coordinator.
+    #[test]
+    fn a_review_failing_on_its_last_round_wakes_the_orchestrator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        let rounds = env.settings.resolve(None).tasks().review_rounds;
+        assert!(rounds >= 1);
+        let mut watcher = Watcher::new(Policy::default());
+        for attempt in 1..=rounds {
+            hand_in(&ctx, attempt);
+            let request = ctx
+                .as_actor(Actor::Engine)
+                .commit(EventKind::ReviewRequested {
+                    task: "T1".to_string(),
+                    attempt,
+                    reviewer: "claude".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: None,
+                })
+                .unwrap_or_else(|err| panic!("{err}"));
+            ctx.as_actor(Actor::Engine)
+                .commit(EventKind::GateFailed {
+                    task: "T1".to_string(),
+                    attempt,
+                    gate: REVIEW_GATE.to_string(),
+                    findings: vec![shprd_core::event::Finding {
+                        severity: shprd_core::event::Severity::Major,
+                        title: "wrong".to_string(),
+                        location: None,
+                        detail: "fix it".to_string(),
+                    }],
+                    source: Some(shprd_core::event::ReviewSource {
+                        reviewer: "claude".to_string(),
+                        findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                        request_seq: request.seq,
+                    }),
+                })
+                .unwrap_or_else(|err| panic!("{err}"));
+            let sent_before = prompts(&mux).len();
+            watcher
+                .tick(&mux, &env, 1_700_000_000_000 + u64::from(attempt))
+                .unwrap_or_else(|err| panic!("{err}"));
+            let sent = prompts(&mux);
+            if attempt < rounds {
+                assert_eq!(sent.len(), sent_before, "a round is left: {sent:?}");
+            } else {
+                assert_eq!(sent.len(), sent_before + 1, "{sent:?}");
+                assert!(
+                    sent[sent_before]
+                        .1
+                        .contains("[T1] review failed and its review rounds are spent"),
+                    "{}",
+                    sent[sent_before].1
+                );
+            }
+        }
     }
 
     /// Two things to act on in one tick are one prompt, not two.
@@ -4406,7 +4727,7 @@ project_dirs = []
         assert!(
             sent[0]
                 .1
-                .contains("review it: shprd agent review --task T1")
+                .contains("[T1] ask the human: the review did not start")
         );
         assert!(
             sent[0]
@@ -4500,7 +4821,15 @@ project_dirs = []
                 deps: Vec::new(),
             },
         ));
-        let oldest = base + 4;
+        log.push(ev(
+            base + 4,
+            EventKind::Escalated {
+                task: Some("T1".to_string()),
+                body: "the review did not start".to_string(),
+                default_action: "retry".to_string(),
+            },
+        ));
+        let oldest = base + 5;
         for n in 0..13_000u64 {
             log.push(ev(
                 oldest + n,
@@ -4526,7 +4855,7 @@ project_dirs = []
         assert_eq!(sent.len(), 1, "one prompt: {sent:?}");
         let text = &sent[0].1;
         assert!(
-            text.contains("shprd agent review --task T1"),
+            text.contains("ask the human: the review did not start"),
             "the current state was not told: {text}"
         );
         assert!(
@@ -4594,7 +4923,7 @@ project_dirs = []
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("shprd agent review --task T1")),
+                .any(|line| line.contains("ask the human: the review did not start")),
             "the notice was neither delivered nor printed: {lines:?}"
         );
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
@@ -4712,7 +5041,9 @@ project_dirs = []
 
         assert_eq!(prompts(&mux).len(), 1, "nothing was typed: {lines:?}");
         assert!(
-            prompts(&mux)[0].1.contains("shprd agent review --task T1"),
+            prompts(&mux)[0]
+                .1
+                .contains("ask the human: the review did not start"),
             "the wrong line was typed: {:?}",
             prompts(&mux)
         );
@@ -4844,6 +5175,15 @@ project_dirs = []
         assert!(sent[0].1.contains("the reviewer's tab is gone as well"));
     }
 
+    /// A run with the default two review rounds, and a clock far past any grace.
+    fn run(merge: MergePolicy) -> Run {
+        Run {
+            merge,
+            review_rounds: 2,
+            now_ms: u64::MAX / 2,
+        }
+    }
+
     /// Every action the orchestrator can be told about names its own command.
     #[test]
     fn each_action_names_the_command_that_does_it() {
@@ -4879,28 +5219,27 @@ project_dirs = []
                 deps: Vec::new(),
             },
         );
-        let passed = notices(&[plan.clone(), review(true, 2)], None, MergePolicy::Auto);
-        assert_eq!(passed.len(), 1, "{passed:?}");
-        assert!(
-            passed[0].line.contains("it is ready to land"),
-            "{}",
-            passed[0].line
+        // Routine: the tick lands it (or sends it back) by itself, so neither a
+        // passed review under `auto` nor a failed one is typed into the chat.
+        let passed = notices(
+            &[plan.clone(), review(true, 2)],
+            None,
+            run(MergePolicy::Auto),
         );
-        assert!(
-            passed[0]
-                .line
-                .contains("the tick will land it under its auto"),
-            "{}",
-            passed[0].line
+        assert!(passed.is_empty(), "{passed:?}");
+        let failed = notices(
+            &[plan.clone(), review(false, 2)],
+            None,
+            run(MergePolicy::Auto),
         );
-        assert!(
-            !passed[0].line.contains("shprd approve"),
-            "a landing nobody has to approve names no verb: {}",
-            passed[0].line
-        );
+        assert!(failed.is_empty(), "{failed:?}");
         // Under `ask` the person is the one who lands it, and in the desktop nobody
         // types a command: the line tells the coordinator to point at the Accept button.
-        let asked = notices(&[plan.clone(), review(true, 2)], None, MergePolicy::Ask);
+        let asked = notices(
+            &[plan.clone(), review(true, 2)],
+            None,
+            run(MergePolicy::Ask),
+        );
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert!(
             asked[0]
@@ -4919,18 +5258,6 @@ project_dirs = []
             "the pre-M9 flow is gone: {}",
             asked[0].line
         );
-        let failed = notices(&[plan.clone(), review(false, 2)], None, MergePolicy::Auto);
-        assert_eq!(failed.len(), 1, "{failed:?}");
-        assert!(
-            failed[0].line.contains("the tick sends it back"),
-            "the tick answers a failed review, not the person: {}",
-            failed[0].line
-        );
-        assert!(
-            !failed[0].line.contains("shprd agent spawn --task T1"),
-            "the pre-M9 hand work is gone: {}",
-            failed[0].line
-        );
         let integrated = notices(
             &[
                 plan,
@@ -4943,7 +5270,7 @@ project_dirs = []
                 ),
             ],
             None,
-            MergePolicy::Auto,
+            run(MergePolicy::Auto),
         );
         assert_eq!(integrated.len(), 1, "{integrated:?}");
         assert_eq!(
@@ -5061,6 +5388,75 @@ project_dirs = []
             "{lines:?}"
         );
         assert_eq!(answer_of("waiting"), None, "a live hook keeps its card");
+    }
+
+    /// SHP-23: a question whose hook is gone stays open for the person (their
+    /// answer is recorded and the next brief carries it); a card the log closed
+    /// (a landing) is closed in the queue too, so `ask list` no longer shows it.
+    #[test]
+    fn a_question_with_a_gone_hook_stays_open_and_a_log_closed_card_leaves_the_queue() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        let queue = AskQueue::for_repo(&ctx.root);
+        let mut gone = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|err| panic!("{err}"));
+        let dead = gone.id();
+        gone.wait().unwrap_or_else(|err| panic!("{err}"));
+        let ask = Ask::new("q1", "T1", AskKind::Question, "which one?", 1_000)
+            .with_options(vec!["a".to_string(), "b".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+        queue
+            .set_owner("T1", "q1", dead)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let raised = |id: &str| EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: id.to_string(),
+            ask_kind: AskKind::Question,
+            text: "which one?".to_string(),
+            options: vec!["a".to_string(), "b".to_string()],
+            created_at_ms: 1_000,
+            expires_at_ms: Some(4_102_444_800_000),
+        };
+        ctx.commit(raised("q1"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // A second card the log answered without the queue knowing (a landing's
+        // closing is folded the same way).
+        let other = Ask::new("q2", "T1", AskKind::Question, "which one?", 1_000)
+            .with_options(vec!["a".to_string(), "b".to_string()])
+            .expires_at(4_102_444_800_000);
+        queue.raise(&other).unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(raised("q2"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::AskAnswered {
+            task: "T1".to_string(),
+            ask: "q2".to_string(),
+            answer: "a".to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let mut watcher = Watcher::new(Policy::default());
+        let lines = watcher.sweep(&mux, &env, 1_700_000_000_000);
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            state.asks[&("T1".to_string(), "q1".to_string())]
+                .answer
+                .is_none(),
+            "a question stays open after its hook is gone: {lines:?}"
+        );
+        assert!(
+            matches!(queue.answer_of("T1", "q1"), Ok(None)),
+            "no answer file was made for the open question"
+        );
+        let closed = queue
+            .answer_of("T1", "q2")
+            .unwrap_or_else(|err| panic!("{err}"))
+            .unwrap_or_else(|| panic!("the landed task's card has an answer file: {lines:?}"));
+        assert_eq!(closed.text, "a");
     }
 
     /// NS24: only the lines under the last marker count, so an answered prompt

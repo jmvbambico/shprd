@@ -7,7 +7,7 @@ use shprd_core::event::{Actor, CheckReport, EventKind, Finding, output_tail, sta
 
 use crate::cli::{
     AgentCommand, EscalateArgs, GateArgs, GateOutcome, HandoffArgs, OverrideArgs, PromptArgs,
-    ReportArgs, SpawnArgs, TaskAddArgs, TaskCommand, TaskStatusArgs,
+    ReportArgs, SpawnArgs, TaskAddArgs, TaskCommand, TaskStartArgs, TaskStatusArgs,
 };
 use crate::cmd::{emit, handoff, spawn};
 use crate::ctx::{CliError, Ctx};
@@ -36,6 +36,7 @@ pub fn dispatch(
     match cmd {
         AgentCommand::Task { cmd } => match cmd {
             TaskCommand::Add(args) => task_add(ctx, &args),
+            TaskCommand::Start(args) => task_start(ctx, &args),
             TaskCommand::Report(args) => report(ctx, &args),
         },
         AgentCommand::Spawn(args) => spawn_cmd(ctx, &args, home),
@@ -113,12 +114,38 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     };
     // Without --id the id is picked under the log's lock, so two adders at
     // once never get the same one.
-    let event = ctx.commit_task_added(args.id.clone(), kind)?;
+    // Added without --start, the task is queued and held in the same write.
+    let event = ctx.commit_task_added(args.id.clone(), kind, !args.start)?;
     if !ctx.json
         && let EventKind::TaskAdded { task, .. } = &event.kind
     {
         // The coordinator reads the assigned id off this line.
         println!("task {task}");
+    }
+    emit(ctx, &event)
+}
+
+/// Releases a queued task's hold, so the next `shprd tick` starts it.
+fn task_start(ctx: &Ctx, args: &TaskStartArgs) -> Result<(), CliError> {
+    let state = ctx.state()?;
+    let task = state.tasks.get(&args.task).ok_or_else(|| {
+        CliError::Invalid(anyhow!(
+            "task {:?} is not in the run's plan: `shprd status` lists them",
+            args.task
+        ))
+    })?;
+    if !task.held {
+        if !ctx.json {
+            println!("task {} is not held: it starts on the next tick", args.task);
+        }
+        return Ok(());
+    }
+    let event = ctx.commit(EventKind::TaskHold {
+        task: args.task.clone(),
+        held: false,
+    })?;
+    if !ctx.json {
+        println!("task {} released: it starts on the next tick", args.task);
     }
     emit(ctx, &event)
 }

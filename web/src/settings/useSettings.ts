@@ -114,6 +114,8 @@ export interface SettingsState {
   writeAll: (writes: Write[], forRepo: boolean, pick?: { label: string; role: string }) => Promise<boolean>;
   /** Whether the inline "restart the coordinator" notice shows. */
   restartNotice: boolean;
+  /** Whether a coordinator is running: the restart link shows then, changed or not. */
+  coordinatorRunning: boolean;
   /** Clears the refusal and the saved word. */
   clearNotices: () => void;
   /** Restarts the coordinator; the service's sentence when it cannot, else null. */
@@ -424,6 +426,7 @@ export function useSettings(client: ApiClient, board?: Pick<SnapshotDto, "live_a
     write,
     writeAll,
     restartNotice: restartNotice({ changed: coordChanged, running: coordRunning }),
+    coordinatorRunning: coordRunning,
     reloadPrompts,
     reloadRoster,
     setPrompts,
