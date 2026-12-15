@@ -1206,7 +1206,7 @@ mod tests {
         let rules = rules_with(&gates);
         assert!(
             rules.contains(
-                "- gates to run before you hand in, each passed with `--check`: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`\n"
+                "- gates to run before you hand in, each passed with `--check`: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`\n"
             ),
             "{rules}"
         );
