@@ -18,6 +18,7 @@ use shprd_core::gate::REVIEW_GATE;
 use shprd_core::log::{Clock, SystemClock};
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_mux::{AgentState, Host, MuxError, PaneId};
+use shprd_views::news::NewsEvent;
 use shprd_watch::machine::{Action, EXIT_REASON, Health, Inputs, ParkReason, Policy, Watch};
 use shprd_watch::records::RecordError;
 use shprd_watch::records::claude::scan_claude;
@@ -1021,6 +1022,20 @@ fn shorten(body: &str) -> String {
 /// tick lands a ready task by itself, so the line says so and names the manual
 /// verb only when the policy is `ask` and the person is what it waits for.
 fn action_line(task: &str, kind: &EventKind, merge: MergePolicy, asked: &str) -> Option<String> {
+    // Which news wakes the coordinator is decided in one place,
+    // [`NewsEvent::reaches_coordinator`]: this only names the kind each log
+    // event is (a passed review under `ask` and an escalation are both
+    // "needs you") and asks that list.
+    let news = match kind {
+        EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE && merge == MergePolicy::Ask => {
+            NewsEvent::NeedsYou
+        }
+        EventKind::Escalated { .. } => NewsEvent::NeedsYou,
+        _ => return None,
+    };
+    if !news.reaches_coordinator() {
+        return None;
+    }
     match kind {
         // Routine news stays on the board and in the log, not in the coordinator's
         // chat: a hand-in (the tick starts its review), a failed review (the tick
