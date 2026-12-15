@@ -115,6 +115,39 @@ impl NewsEvent {
         }
     }
 
+    /// Every kind of news, the one list [`NewsEvent::reaches_coordinator`] is
+    /// tested against.
+    pub const ALL: [NewsEvent; 9] = [
+        Self::Started,
+        Self::NeedsYou,
+        Self::HandedIn,
+        Self::ReviewFailed,
+        Self::Landed,
+        Self::Failed,
+        Self::Stalled,
+        Self::WorkingAgain,
+        Self::Backup,
+    ];
+
+    /// Whether this kind is typed into the coordinator's chat.
+    ///
+    /// The one list of which news wakes the coordinator: only what it must act
+    /// on (a question, a clash or a task ready for the person, a stopped agent
+    /// or a provider that gave up, a quiet task that may have stopped). Routine
+    /// news (started, handed in, landed, working again, a backup taking over,
+    /// a review round the tick answers itself) stays on the board and in the log.
+    pub fn reaches_coordinator(self) -> bool {
+        match self {
+            Self::NeedsYou | Self::Failed | Self::Stalled => true,
+            Self::Started
+            | Self::HandedIn
+            | Self::ReviewFailed
+            | Self::Landed
+            | Self::WorkingAgain
+            | Self::Backup => false,
+        }
+    }
+
     /// What the line says when the task itself names no reason.
     fn otherwise(self) -> &'static str {
         match self {
@@ -1949,5 +1982,59 @@ mod tests {
         assert!(line.contains("yours to settle"), "{line}");
         assert!(line.ends_with("</shprd-news>"));
         assert_eq!(line.matches('<').count(), 2, "{line}");
+    }
+
+    /// The one list of what wakes the coordinator, a kind at a time.
+    #[test]
+    fn started_is_not_told_to_the_coordinator() {
+        assert!(!NewsEvent::Started.reaches_coordinator());
+    }
+
+    #[test]
+    fn needs_you_is_told_to_the_coordinator() {
+        assert!(NewsEvent::NeedsYou.reaches_coordinator());
+    }
+
+    #[test]
+    fn handed_in_is_not_told_to_the_coordinator() {
+        assert!(!NewsEvent::HandedIn.reaches_coordinator());
+    }
+
+    #[test]
+    fn a_review_round_the_tick_answers_is_not_told_to_the_coordinator() {
+        assert!(!NewsEvent::ReviewFailed.reaches_coordinator());
+    }
+
+    #[test]
+    fn landed_is_not_told_to_the_coordinator() {
+        assert!(!NewsEvent::Landed.reaches_coordinator());
+    }
+
+    #[test]
+    fn a_stopped_agent_or_gave_up_provider_is_told_to_the_coordinator() {
+        assert!(NewsEvent::Failed.reaches_coordinator());
+    }
+
+    #[test]
+    fn a_quiet_task_that_may_have_stopped_is_told_to_the_coordinator() {
+        assert!(NewsEvent::Stalled.reaches_coordinator());
+    }
+
+    #[test]
+    fn working_again_is_not_told_to_the_coordinator() {
+        assert!(!NewsEvent::WorkingAgain.reaches_coordinator());
+    }
+
+    #[test]
+    fn a_backup_taking_over_is_not_told_to_the_coordinator() {
+        assert!(!NewsEvent::Backup.reaches_coordinator());
+    }
+
+    #[test]
+    fn every_kind_is_in_the_list() {
+        assert_eq!(NewsEvent::ALL.len(), 9);
+        let names: std::collections::BTreeSet<_> =
+            NewsEvent::ALL.iter().map(|kind| kind.name()).collect();
+        assert_eq!(names.len(), 9);
     }
 }

@@ -117,6 +117,16 @@ impl Fixture {
         });
     }
 
+    /// Records that `task` asks the person something: news the coordinator
+    /// must act on.
+    fn escalate(&self, task: &str) {
+        self.append(EventKind::Escalated {
+            task: Some(task.to_string()),
+            body: String::from("which port?"),
+            default_action: String::from("wait"),
+        });
+    }
+
     /// A worker over this repository, with the given facts and news desk.
     fn worker(&self, live: &[&str], news: Option<NewsDesk>) -> Worker {
         let live: std::collections::BTreeSet<String> =
@@ -398,6 +408,8 @@ fn a_pass_tells_the_coordinator_once_with_the_lines_of_one_moment() {
     );
     fixture.spawn("A");
     fixture.spawn("B");
+    fixture.escalate("A");
+    fixture.escalate("B");
     clock.set(NOW + 1_000);
 
     let report = worker.tick().expect("the pass ran");
@@ -408,7 +420,7 @@ fn a_pass_tells_the_coordinator_once_with_the_lines_of_one_moment() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "both tasks in one message: {text:?}");
     assert!(
-        text.contains("A started: task A") && text.contains("B started: task B"),
+        text.contains("A needs you") && text.contains("B needs you"),
         "each line says what happened: {text:?}"
     );
     assert_eq!(
@@ -434,6 +446,8 @@ fn a_change_is_told_once_across_passes_and_restarts() {
     fixture.pass(&worker);
     fixture.spawn("A");
     fixture.spawn("B");
+    fixture.escalate("A");
+    fixture.escalate("B");
     clock.set(NOW + 1_000);
     worker.tick().expect("the pass that starts them ran");
     assert_eq!(host.told().len(), 1, "the change tells it once");
@@ -482,6 +496,8 @@ fn news_reaches_a_coordinator_the_host_finds_once_across_a_restart() {
     fixture.pass(&worker);
     fixture.spawn("A");
     fixture.spawn("B");
+    fixture.escalate("A");
+    fixture.escalate("B");
     clock.set(NOW + 1_000);
 
     let report = worker.tick().expect("the pass ran");
@@ -489,7 +505,7 @@ fn news_reaches_a_coordinator_the_host_finds_once_across_a_restart() {
     assert_eq!(told.len(), 1, "exactly one message: {told:?}");
     assert_eq!(told[0].0, "found-pane", "the pane the host found");
     assert!(
-        told[0].1.contains("A started") && told[0].1.contains("B started"),
+        told[0].1.contains("A needs you") && told[0].1.contains("B needs you"),
         "both lines go to the found coordinator: {:?}",
         told[0].1
     );
@@ -526,6 +542,7 @@ fn news_with_no_coordinator_pane_is_kept_until_one_is_found() {
 
     fixture.pass(&worker);
     fixture.spawn("A");
+    fixture.escalate("A");
     clock.set(NOW + 1_000);
     let report = worker.tick().expect("the pass with no coordinator ran");
     assert!(
@@ -544,7 +561,7 @@ fn news_with_no_coordinator_pane_is_kept_until_one_is_found() {
     assert_eq!(told.len(), 1, "the kept line went once: {told:?}");
     assert_eq!(told[0].0, "found-pane");
     assert!(
-        told[0].1.contains("A started"),
+        told[0].1.contains("A needs you"),
         "and it is the old line: {:?}",
         told[0].1
     );
@@ -564,6 +581,7 @@ fn a_change_waits_for_the_settle_window() {
 
     fixture.pass(&worker);
     fixture.spawn("A");
+    fixture.escalate("A");
     clock.set(NOW + 1_000);
     worker.tick().expect("the pass that made the news ran");
     assert!(host.told().is_empty(), "told before the window was over");
@@ -588,6 +606,7 @@ fn news_with_nobody_to_tell_is_kept_until_there_is_a_pane() {
 
     fixture.pass(&worker);
     fixture.spawn("A");
+    fixture.escalate("A");
     clock.set(NOW + 1_000);
     worker.tick().expect("the pass with no coordinator ran");
     assert!(host.told().is_empty(), "there was nobody to tell");
@@ -598,7 +617,7 @@ fn news_with_nobody_to_tell_is_kept_until_there_is_a_pane() {
     worker.tick().expect("the pass with a coordinator ran");
     let told = host.told();
     assert_eq!(told.len(), 1, "the kept line went once: {told:?}");
-    assert!(told[0].1.contains("A started"), "and it is the old line");
+    assert!(told[0].1.contains("A needs you"), "and it is the old line");
 }
 
 /// A refused write keeps the line: the next pass tries again.
@@ -613,6 +632,7 @@ fn a_refused_delivery_is_tried_again() {
 
     fixture.pass(&worker);
     fixture.spawn("A");
+    fixture.escalate("A");
     clock.set(NOW + 1_000);
     let report = worker.tick().expect("the pass ran with a refusing host");
     assert!(report.news.is_empty(), "nothing was told");
@@ -623,7 +643,7 @@ fn a_refused_delivery_is_tried_again() {
     retrying.tick().expect("the next pass ran");
     let told = host.told();
     assert_eq!(told.len(), 1, "the kept line went on the next pass");
-    assert!(told[0].1.contains("A started"));
+    assert!(told[0].1.contains("A needs you"));
 }
 
 /// A task just started is news as started, not as an agent that stopped: the
@@ -648,12 +668,10 @@ fn a_task_just_spawned_is_not_told_as_failed_before_the_host_sees_it() {
     fixture.pass(&worker);
     fixture.spawn("A");
     worker.tick().expect("the pass after the spawn ran");
-    let told = host.told();
-    assert_eq!(told.len(), 1, "one line: {told:?}");
     assert!(
-        told[0].1.contains("A started"),
-        "a just-started task is news as started: {:?}",
-        told[0].1
+        host.told().is_empty(),
+        "a just-started task is routine: neither a start nor a stop is typed into the chat: {:?}",
+        host.told()
     );
 }
 
@@ -673,19 +691,10 @@ fn a_live_agent_with_nothing_in_the_log_is_not_told_as_stalled() {
     fixture.pass(&worker);
     fixture.spawn("A");
     worker.tick().expect("the pass half an hour later ran");
-    let told = host.told();
-    assert_eq!(told.len(), 1, "one message: {told:?}");
-    let lines: Vec<&str> = told[0].1.lines().collect();
-    assert_eq!(
-        lines.len(),
-        1,
-        "the start is the only news, not a stall: {lines:?}"
-    );
-    assert!(lines[0].contains("A started"), "{:?}", lines[0]);
     assert!(
-        !told[0].1.contains("went quiet"),
-        "a working agent is not stalled: {:?}",
-        told[0].1
+        host.told().is_empty(),
+        "a start is routine and a working agent is not stalled: {:?}",
+        host.told()
     );
 }
 
@@ -700,14 +709,14 @@ fn a_memory_of_another_run_does_not_suppress_the_new_ones_news() {
     let clock = HandClock::at(NOW);
     let worker = fixture.worker(&["A"], Some(desk(host.clone(), clock.clone(), 0)));
 
-    // The first run: A starts and a backup takes over, both told.
+    // The first run: A starts and asks the person; only the ask is told.
     fixture.pass(&worker);
     fixture.spawn("A");
-    fixture.backup("A");
+    fixture.escalate("A");
     clock.set(NOW + 1_000);
     worker.tick().expect("the first run's pass ran");
     assert_eq!(host.told().len(), 1, "the first run's message");
-    assert!(host.told()[0].1.contains("A backup"));
+    assert!(host.told()[0].1.contains("A needs you"));
 
     // The repository is reset and run `r2` takes over the same log file, with
     // the same sequence numbers.
@@ -717,18 +726,14 @@ fn a_memory_of_another_run_does_not_suppress_the_new_ones_news() {
     worker.tick().expect("the new run's first pass ran");
     assert_eq!(host.told().len(), 1, "the new run's first look is not news");
     fixture.spawn("A");
-    fixture.backup("A");
+    fixture.escalate("A");
     clock.set(NOW + 40_000);
     worker.tick().expect("the new run's pass ran");
     let told = host.told();
-    assert_eq!(
-        told.len(),
-        2,
-        "the new run's backup is news again: {told:?}"
-    );
+    assert_eq!(told.len(), 2, "the new run's ask is news again: {told:?}");
     assert!(
-        told[1].1.contains("A backup"),
-        "the same sequence number in another run is another backup: {:?}",
+        told[1].1.contains("A needs you"),
+        "the same sequence number in another run is another ask: {:?}",
         told[1].1
     );
 }
@@ -847,4 +852,23 @@ fn a_host_that_cannot_be_asked_holds_the_stall_news() {
         "no news on a host nobody could ask: {:?}",
         host.told()
     );
+}
+
+/// A backup taking over, a start and a hand-in are routine: they stay on the
+/// board and in the log, and the chat hears nothing.
+#[test]
+fn routine_news_is_not_typed_into_the_chat() {
+    let fixture = Fixture::new();
+    fixture.plan(&["A"]);
+    fixture.coordinator("pane-1");
+    let host = FakeHost::new();
+    let clock = HandClock::at(NOW);
+    let worker = fixture.worker(&["A"], Some(desk(host.clone(), clock.clone(), 0)));
+    fixture.pass(&worker);
+    fixture.spawn("A");
+    fixture.backup("A");
+    clock.set(NOW + 1_000);
+    let report = worker.tick().expect("the pass ran");
+    assert!(host.told().is_empty(), "told: {:?}", host.told());
+    assert!(report.news.is_empty());
 }
