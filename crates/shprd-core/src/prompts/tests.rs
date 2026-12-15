@@ -829,7 +829,10 @@ fn the_condensed_reviewer_replaces_the_long_one() {
     let body = strip_leading_comment(shipped.text);
     assert!(!body.to_lowercase().contains("shepherdr"), "{body}");
     for needed in [
-        "never edit files",
+        "Never commit or push",
+        "disposable copy",
+        "needs proof",
+        "pre_existing",
         "ARE the gate evidence",
         "`answer: unanswered`",
         "`critical` and `major`",
@@ -1032,6 +1035,11 @@ fn the_m14_pre_neutral_digests_are_the_listed_ones() {
             "reviewer",
             REVIEWER_M14_PRE_NEUTRAL,
             REVIEWER_M14_PRE_NEUTRAL_DIGEST,
+        ),
+        (
+            "reviewer",
+            REVIEWER_M14_PRE_COPY,
+            REVIEWER_M14_PRE_COPY_DIGEST,
         ),
     ] {
         assert_eq!(digest(text.as_bytes()), listed, "{id}");
