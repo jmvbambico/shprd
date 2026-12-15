@@ -550,6 +550,15 @@ const REVIEWER_M14_PRE_NEUTRAL: &str =
 const REVIEWER_M14_PRE_NEUTRAL_DIGEST: &str =
     "581892204da267a1d07c9e04665cfb78a1adab0346e0017082182946e23b80d2";
 
+/// The reviewer wording from before it was given a disposable copy of the code.
+#[cfg(test)]
+const REVIEWER_M14_PRE_COPY: &str =
+    include_str!("../../../data/templates/history/reviewer-m14-pre-copy.md");
+
+/// The SHA-256 of [`REVIEWER_M14_PRE_COPY`].
+const REVIEWER_M14_PRE_COPY_DIGEST: &str =
+    "2640904461805f3d43105428049ee4c3fa9912b446139d3d9f95d2db0d8cbf50";
+
 /// The reviewer's retired defaults.
 #[cfg(test)]
 const REVIEWER_OLD: &[&str] = &[
@@ -560,12 +569,16 @@ const REVIEWER_OLD: &[&str] = &[
     REVIEWER_M11_LONG_DIGEST,
     REVIEWER_M11_SCOPE_DIGEST,
     REVIEWER_M14_PRE_NEUTRAL_DIGEST,
+    REVIEWER_M14_PRE_COPY_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
 /// defaults were never installed by a release, so a build no longer carries them.
 #[cfg(not(test))]
-const REVIEWER_OLD: &[&str] = &[REVIEWER_M14_PRE_NEUTRAL_DIGEST];
+const REVIEWER_OLD: &[&str] = &[
+    REVIEWER_M14_PRE_NEUTRAL_DIGEST,
+    REVIEWER_M14_PRE_COPY_DIGEST,
+];
 
 /// The prompts this build ships, in the order `shprd prompts list` prints them.
 pub const SHIPPED: [ShippedPrompt; 4] = [

@@ -188,6 +188,14 @@ fn close_reviewer(mux: &dyn Host, ctx: &Ctx, home: &Path, task: &str, attempt: u
     if let Err(err) = review::close_reviewer(mux, &briefs, &run, task, attempt) {
         eprintln!("warning: {err}");
     }
+    // The reviewer's disposable copy of the code goes with its tab.
+    let reviews = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map(|layout| layout.reviews_root())
+        .unwrap_or_else(|_| home.join(".shprd").join("reviews"));
+    review::discard_copy(
+        &ctx.root,
+        &review::packet_dir(&reviews, &run, task, attempt),
+    );
 }
 
 /// The run in flight's id, whether or not it has finished: a verdict for a

@@ -95,7 +95,13 @@ The coordinator stops and asks the maintainer instead when:
 
 - Every change is reviewed by an agent from a **different vendor** than the
   one that wrote it. The reviewer gets the diff and the task's acceptance
-  contract as text, never a worktree, and never edits.
+  contract as text, plus a disposable copy of the task's code that it may
+  build, test and run; whatever it changes there is thrown away and never
+  reaches the task branch.
+- A `critical` finding needs a reproduction or test output, or it counts as
+  `major`. A fault that was already there before the task is a note and never
+  sends the work back. Round 2 onward checks only the earlier findings plus
+  new `critical` findings that carry proof; it is not a full re-review.
 - If cross-vendor review is impossible, say so and label the PR
   `degraded-review`.
 - shprd's PR bodies say `Review: passed by <program>, a different vendor` (or
