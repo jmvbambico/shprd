@@ -783,7 +783,7 @@ fn refuse_stray_commits(
         })?;
     let own = own.trim();
     if own.is_empty() {
-        return Ok(());
+        return refuse_dirty_read_only(args, mode, tree);
     }
     Err(CliError::Invalid(anyhow!(
         "task {} is a {} task and changes nothing in the repository, but its branch holds \
@@ -792,6 +792,29 @@ fn refuse_stray_commits(
         mode.as_str(),
         run.integration_branch
     )))
+}
+
+/// Refuses a research or chat hand-in whose worktree holds staged, unstaged or
+/// untracked changes (git-ignored files such as `.shprd/` do not count).
+fn refuse_dirty_read_only(
+    args: &ReportArgs,
+    mode: shprd_core::event::TaskMode,
+    tree: &Path,
+) -> Result<(), CliError> {
+    match has_unrecorded_work(tree) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(CliError::Invalid(anyhow!(
+            "task {} is a {} task and changes nothing in the repository, but its worktree has \
+             staged, unstaged or untracked changes. Discard them (`git checkout -- . && git \
+             clean -fd`), then report again",
+            args.task,
+            mode.as_str()
+        ))),
+        Err(err) => Err(CliError::Invalid(anyhow!(
+            "task {} is not handed in: git could not say whether its worktree has changes ({err})",
+            args.task
+        ))),
+    }
 }
 
 /// The repository's check commands (`tasks.check_command`, one per line).

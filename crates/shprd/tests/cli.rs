@@ -2771,6 +2771,11 @@ fn repo_on_feature_branch(root: &Path) {
     git(root, &["commit", "-q", "-m", "seed"]);
     git(root, &["branch", "integration/m1"]);
     git(root, &["checkout", "-q", "-b", "feature/x"]);
+    // shprd's own state folders are git-ignored in a real worktree.
+    let exclude = root.join(".git/info/exclude");
+    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    text.push_str("\n.shprd/\n.dagr/\n");
+    std::fs::write(&exclude, text).unwrap_or_else(|err| panic!("{err}"));
 }
 
 /// Adds a task of the given mode flag (`--research` or `--chat`).
@@ -2911,6 +2916,95 @@ fn a_research_workers_stray_commit_is_refused_until_it_is_removed() {
     git(root, &["reset", "-q", "--hard", "integration/m1"]);
     ok(root, &report);
     assert_eq!(status_of(&state(root), "R1"), "integrated");
+}
+
+#[test]
+fn a_research_workers_dirty_worktree_is_refused_until_it_is_clean() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_mode_task(root, "R2", "--research");
+    spawn_in(root, "R2");
+    let report = [
+        "agent",
+        "report",
+        "--task",
+        "R2",
+        "--attempt",
+        "1",
+        "--status",
+        "completed",
+        "--summary",
+        "found it",
+        "--findings",
+        "text",
+    ];
+    // Untracked file, then a staged one, then an unstaged edit: each is refused.
+    std::fs::write(root.join("loose.txt"), "x\n").unwrap_or_else(|err| panic!("{err}"));
+    let untracked = run(root, &report);
+    assert!(!untracked.status.success(), "untracked file is refused");
+    assert!(String::from_utf8_lossy(&untracked.stderr).contains("research task"));
+    git(root, &["add", "loose.txt"]);
+    assert!(
+        !run(root, &report).status.success(),
+        "staged file is refused"
+    );
+    git(root, &["reset", "-q"]);
+    git(root, &["clean", "-fdq"]);
+    std::fs::write(root.join("seed.txt"), "edited\n").unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        !run(root, &report).status.success(),
+        "unstaged edit is refused"
+    );
+    assert_eq!(status_of(&state(root), "R2"), "working");
+    git(root, &["checkout", "--", "."]);
+    ok(root, &report);
+    assert_eq!(status_of(&state(root), "R2"), "integrated");
+}
+
+#[test]
+fn a_chat_workers_dirty_worktree_is_refused_and_ignored_files_are_not() {
+    let dir = repo();
+    let root = dir.path();
+    repo_on_feature_branch(root);
+    start(root);
+    add_mode_task(root, "C2", "--chat");
+    spawn_in(root, "C2");
+    let report = [
+        "agent",
+        "report",
+        "--task",
+        "C2",
+        "--attempt",
+        "1",
+        "--status",
+        "completed",
+        "--summary",
+        "settled",
+    ];
+    std::fs::write(root.join("loose.txt"), "x\n").unwrap_or_else(|err| panic!("{err}"));
+    let refusal = run(root, &report);
+    assert!(!refusal.status.success(), "untracked file is refused");
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("chat task"));
+    git(root, &["add", "loose.txt"]);
+    assert!(
+        !run(root, &report).status.success(),
+        "staged file is refused"
+    );
+    git(root, &["reset", "-q"]);
+    git(root, &["clean", "-fdq"]);
+    std::fs::write(root.join("seed.txt"), "edited\n").unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        !run(root, &report).status.success(),
+        "unstaged edit is refused"
+    );
+    git(root, &["checkout", "--", "."]);
+    // An ignored file (like .shprd/proof) does not count.
+    std::fs::create_dir_all(root.join(".shprd/proof")).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::write(root.join(".shprd/proof/a.png"), "x").unwrap_or_else(|err| panic!("{err}"));
+    ok(root, &report);
+    assert_eq!(status_of(&state(root), "C2"), "integrated");
 }
 
 #[test]
