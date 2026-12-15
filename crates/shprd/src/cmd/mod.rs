@@ -296,6 +296,8 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::TaskStopped { .. } => "task_stopped",
         EventKind::TaskReopened { .. } => "task_reopened",
         EventKind::TaskHold { .. } => "task_hold",
+        EventKind::TaskModeSet { .. } => "task_mode_set",
+        EventKind::FindingsRecorded { .. } => "findings_recorded",
         EventKind::ReviewRequested { .. } => "review_requested",
         EventKind::ReviewRepinned { .. } => "review_repinned",
         EventKind::ReviewSkipped { .. } => "review_skipped",

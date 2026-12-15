@@ -14,7 +14,7 @@
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
 import { STATUS_TABLE, type StatusGlyph, type StatusTone } from "../gen/statusTable";
-import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, NeedsYouDto, ReviewDto, SnapshotDto, TaskDto } from "../gen";
+import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, NeedsYouDto, ReviewDto, SnapshotDto, TaskDto, TaskModeDto } from "../gen";
 
 /** The tone a status is drawn in. */
 export type Tone = StatusTone | "red";
@@ -527,6 +527,18 @@ export function rowActions(task: TaskDto | null | undefined): RowAct[] {
   return drop;
 }
 
+/** The word a research or chat task wears on the board; null for a code task. */
+export function modeLabel(task: Pick<TaskDto, "mode"> | null | undefined): string | null {
+  switch (task?.mode) {
+    case "research":
+      return "Research";
+    case "chat":
+      return "Chat";
+    default:
+      return null;
+  }
+}
+
 /** What the add-task form says about its fields. */
 export interface NewTaskCheck {
   title: string;
@@ -542,7 +554,7 @@ export interface NewTaskCheck {
  * (comma separated) and what must be true when it is done (semicolon separated).
  */
 export function newTask(
-  body: { title?: string; scope?: string; acceptance?: string; deps?: string },
+  body: { title?: string; scope?: string; acceptance?: string; deps?: string; mode?: TaskModeDto },
   known: readonly string[] | null = null,
 ): NewTaskCheck {
   const title = String(body.title ?? "").trim();
@@ -558,7 +570,7 @@ export function newTask(
   const why =
     title === ""
       ? "A task needs a title"
-      : scope.length === 0
+      : scope.length === 0 && (body.mode ?? "code") === "code"
         ? "Name the folder or path it may change"
         : acceptance.length === 0
           ? "Say what must be true when it is done"

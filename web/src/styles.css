@@ -2656,6 +2656,22 @@ textarea.input {
   font-size: var(--text-id);
 }
 
+.task-mode {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-control);
+  font-size: var(--text-id);
+  color: var(--h-muted);
+}
+
+.findings-text {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
 .task-row-says {
   overflow: hidden;
   text-overflow: ellipsis;

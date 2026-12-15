@@ -153,6 +153,47 @@ pub enum ReportStatus {
     Failed,
 }
 
+/// What a task is for: a change to the code, an investigation, or a talk.
+///
+/// A research task's worker investigates and reports findings without changing
+/// the repository; a chat task's worker only talks with the person. Neither
+/// runs the repository's checks, neither is reviewed and neither lands
+/// anything: the worker's hand-in finishes the task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    /// A change to the code: checks, review and landing apply.
+    #[default]
+    Code,
+    /// An investigation that reports findings and changes nothing.
+    Research,
+    /// A conversation with the person that changes nothing.
+    Chat,
+}
+
+impl TaskMode {
+    /// The word the CLI, the log and the board use for the mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Research => "research",
+            Self::Chat => "chat",
+        }
+    }
+
+    /// Whether the mode changes the repository (and so is checked, reviewed
+    /// and landed).
+    pub fn changes_code(self) -> bool {
+        self == Self::Code
+    }
+}
+
+/// The longest findings text a research hand-in may carry, in bytes.
+///
+/// Findings are read by a person on the board, not a document store: past this
+/// the writer is asked to say less.
+pub const FINDINGS_MAX_BYTES: usize = 64 * 1024;
+
 /// How many characters a task's status line may carry.
 ///
 /// A status is a progress line, not a message: the cap is what keeps a pasted
@@ -604,6 +645,29 @@ pub enum EventKind {
         task: TaskId,
         /// `true` holds it back, `false` releases it to the queue.
         held: bool,
+    },
+    /// A task was made a research or chat task.
+    ///
+    /// Written in the same batch as the `TaskAdded` it follows, as `TaskHold`
+    /// is, so no pass sees the task as code first. A task with no such event is
+    /// a code task, as every task in a log written before modes was.
+    TaskModeSet {
+        /// The task.
+        task: TaskId,
+        /// Its mode.
+        mode: TaskMode,
+    },
+    /// A research worker's findings, for the person to read.
+    ///
+    /// Written with the hand-in that finishes a research task; the board shows
+    /// the latest one. It is not the summary, which stays one plain line.
+    FindingsRecorded {
+        /// The task.
+        task: TaskId,
+        /// Attempt number.
+        attempt: u32,
+        /// The findings, plain text or markdown.
+        text: String,
     },
     /// An agent was spawned for a task attempt.
     Spawned {
@@ -1309,6 +1373,8 @@ impl EventKind {
             | Self::TaskStopped { task, .. }
             | Self::TaskReopened { task, .. }
             | Self::TaskHold { task, .. }
+            | Self::TaskModeSet { task, .. }
+            | Self::FindingsRecorded { task, .. }
             | Self::ReviewRequested { task, .. }
             | Self::ReviewRepinned { task, .. }
             | Self::ReviewSkipped { task, .. }

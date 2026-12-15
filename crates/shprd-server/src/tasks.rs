@@ -137,7 +137,7 @@ pub(crate) fn add(
     };
     // No id given: the next free `<PREFIX>-<n>` is picked under the log's lock.
     let given = Some(id_given).filter(|id| !id.is_empty());
-    crate::actions::commit_new_task(&ctx, given, kind, !request.start)
+    crate::actions::commit_new_task(&ctx, given, kind, !request.start, request.mode.into())
 }
 
 /// `GET /api/tasks/{id}/changes`: the task's branch against its base.

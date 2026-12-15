@@ -74,6 +74,7 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             skills,
             deps,
             start,
+            mode,
         } => {
             ensure_run(ctx)?;
             let kind = EventKind::TaskAdded {
@@ -88,8 +89,16 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             // Without a `task` the id is the next free `<PREFIX>-<n>`, picked under the
             // log's lock so two adders at once never share one.
             let event =
-                ledger::commit_task_added(ctx.repo, ctx.actor, task, &ctx.id_prefix, kind, !start)
-                    .map_err(commit_error)?;
+                ledger::commit_task_added(
+                    ctx.repo,
+                    ctx.actor,
+                    task,
+                    &ctx.id_prefix,
+                    kind,
+                    !start,
+                    mode.into(),
+                )
+                .map_err(commit_error)?;
             published(ctx, &event)
         }
         Action::TaskStatus {
@@ -1096,9 +1105,11 @@ pub(crate) fn commit_new_task(
     task: Option<String>,
     kind: EventKind,
     hold: bool,
+    mode: shprd_core::event::TaskMode,
 ) -> Result<ActionReply, ApiReject> {
-    let event = ledger::commit_task_added(ctx.repo, ctx.actor, task, &ctx.id_prefix, kind, hold)
-        .map_err(commit_error)?;
+    let event =
+        ledger::commit_task_added(ctx.repo, ctx.actor, task, &ctx.id_prefix, kind, hold, mode)
+            .map_err(commit_error)?;
     published(ctx, &event)
 }
 

@@ -1080,6 +1080,15 @@ pub struct TaskAddArgs {
     /// or Start on the board).
     #[arg(long)]
     pub start: bool,
+    /// A research task: its worker investigates and reports findings without
+    /// changing the repository. No checks, no review, nothing lands; the
+    /// worker's `--findings` are what the person reads on the board.
+    #[arg(long, conflicts_with = "chat")]
+    pub research: bool,
+    /// A chat task: its worker only talks with the person (to think something
+    /// through) and changes nothing. No checks, no review, nothing lands.
+    #[arg(long)]
+    pub chat: bool,
 }
 
 /// Arguments for `agent task start`.
@@ -1228,6 +1237,13 @@ pub struct ReportArgs {
     /// refused.
     #[arg(long = "proof", value_name = "PATH")]
     pub proofs: Vec<String>,
+    /// A research task's findings, as plain text or markdown, for the person to
+    /// read on the board; the summary stays one plain line. Not for code tasks.
+    #[arg(long, value_name = "TEXT", conflicts_with = "findings_file")]
+    pub findings: Option<String>,
+    /// Read the findings from this file instead of `--findings`.
+    #[arg(long = "findings-file", value_name = "PATH")]
+    pub findings_file: Option<String>,
 }
 
 /// Arguments for `agent gate`.
