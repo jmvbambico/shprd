@@ -16,7 +16,6 @@ use shprd_core::config::MergePolicy;
 use shprd_core::event::{Actor, Event, EventKind, ReportStatus};
 use shprd_core::gate::REVIEW_GATE;
 use shprd_core::log::{Clock, SystemClock};
-use shprd_core::settings::merge_name;
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_mux::{AgentState, Host, MuxError, PaneId};
 use shprd_watch::machine::{Action, EXIT_REASON, Health, Inputs, ParkReason, Policy, Watch};
@@ -1023,33 +1022,19 @@ fn shorten(body: &str) -> String {
 /// verb only when the policy is `ask` and the person is what it waits for.
 fn action_line(task: &str, kind: &EventKind, merge: MergePolicy, asked: &str) -> Option<String> {
     match kind {
-        // A worker reported: nothing has looked at it yet.
-        EventKind::Reported {
-            status: ReportStatus::Completed,
-            ..
-        } => Some(format!(
-            "[{task}] review it: shprd agent review --task {task}{asked}"
-        )),
-        // The review decided. Passed means it is ready to land, which the tick
-        // does on its own unless the policy waits for a person.
-        EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE => Some(match merge {
-            MergePolicy::Ask => format!(
+        // Routine news stays on the board and in the log, not in the coordinator's
+        // chat: a hand-in (the tick starts its review), a failed review (the tick
+        // sends it back, and asks once the rounds are spent, which is an
+        // escalation), and a review that passed under a policy that lands it
+        // without a person. What the coordinator must act on is a review that
+        // passed under `ask` (a task ready for the person) and an escalation.
+        EventKind::GatePassed { gate, .. } if gate == REVIEW_GATE && merge == MergePolicy::Ask => {
+            Some(format!(
                 "[{task}] review passed: it is ready to land, and its merge policy is ask: \
                  tell the person to Review and Accept it in the Tasks pane (they never type \
                  a command){asked}"
-            ),
-            other => format!(
-                "[{task}] review passed: it is ready to land, and the tick will land it under \
-                 its {} merge policy{asked}",
-                merge_name(other)
-            ),
-        }),
-        // A failed review is the tick's to answer: another attempt while its
-        // rounds are left, and a card for the person once they are spent.
-        EventKind::GateFailed { gate, .. } if gate == REVIEW_GATE => Some(format!(
-            "[{task}] review failed: the tick sends it back for another attempt while it has \
-             review rounds left, and asks you once they are spent"
-        )),
+            ))
+        }
         EventKind::Escalated {
             body,
             default_action,
@@ -4333,6 +4318,13 @@ project_dirs = []
             proofs: Vec::new(),
         })
         .unwrap_or_else(|err| panic!("{err}"));
+        // A hand-in is routine; the news a coordinator must act on is the ask.
+        ctx.commit(EventKind::Escalated {
+            task: Some("T1".to_string()),
+            body: "the review did not start".to_string(),
+            default_action: "retry".to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
     }
 
     /// Adds a second task `T2` to the plan.
@@ -4387,7 +4379,9 @@ project_dirs = []
             sent[0].1
         );
         assert!(
-            sent[0].1.contains("shprd agent review --task T1"),
+            sent[0]
+                .1
+                .contains("ask the human: the review did not start"),
             "{}",
             sent[0].1
         );
@@ -4427,7 +4421,7 @@ project_dirs = []
         assert!(
             sent[0]
                 .1
-                .contains("review it: shprd agent review --task T1")
+                .contains("[T1] ask the human: the review did not start")
         );
         assert!(
             sent[0]
@@ -4521,7 +4515,15 @@ project_dirs = []
                 deps: Vec::new(),
             },
         ));
-        let oldest = base + 4;
+        log.push(ev(
+            base + 4,
+            EventKind::Escalated {
+                task: Some("T1".to_string()),
+                body: "the review did not start".to_string(),
+                default_action: "retry".to_string(),
+            },
+        ));
+        let oldest = base + 5;
         for n in 0..13_000u64 {
             log.push(ev(
                 oldest + n,
@@ -4547,7 +4549,7 @@ project_dirs = []
         assert_eq!(sent.len(), 1, "one prompt: {sent:?}");
         let text = &sent[0].1;
         assert!(
-            text.contains("shprd agent review --task T1"),
+            text.contains("ask the human: the review did not start"),
             "the current state was not told: {text}"
         );
         assert!(
@@ -4615,7 +4617,7 @@ project_dirs = []
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("shprd agent review --task T1")),
+                .any(|line| line.contains("ask the human: the review did not start")),
             "the notice was neither delivered nor printed: {lines:?}"
         );
         let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
@@ -4733,7 +4735,9 @@ project_dirs = []
 
         assert_eq!(prompts(&mux).len(), 1, "nothing was typed: {lines:?}");
         assert!(
-            prompts(&mux)[0].1.contains("shprd agent review --task T1"),
+            prompts(&mux)[0]
+                .1
+                .contains("ask the human: the review did not start"),
             "the wrong line was typed: {:?}",
             prompts(&mux)
         );
@@ -4900,25 +4904,12 @@ project_dirs = []
                 deps: Vec::new(),
             },
         );
+        // Routine: the tick lands it (or sends it back) by itself, so neither a
+        // passed review under `auto` nor a failed one is typed into the chat.
         let passed = notices(&[plan.clone(), review(true, 2)], None, MergePolicy::Auto);
-        assert_eq!(passed.len(), 1, "{passed:?}");
-        assert!(
-            passed[0].line.contains("it is ready to land"),
-            "{}",
-            passed[0].line
-        );
-        assert!(
-            passed[0]
-                .line
-                .contains("the tick will land it under its auto"),
-            "{}",
-            passed[0].line
-        );
-        assert!(
-            !passed[0].line.contains("shprd approve"),
-            "a landing nobody has to approve names no verb: {}",
-            passed[0].line
-        );
+        assert!(passed.is_empty(), "{passed:?}");
+        let failed = notices(&[plan.clone(), review(false, 2)], None, MergePolicy::Auto);
+        assert!(failed.is_empty(), "{failed:?}");
         // Under `ask` the person is the one who lands it, and in the desktop nobody
         // types a command: the line tells the coordinator to point at the Accept button.
         let asked = notices(&[plan.clone(), review(true, 2)], None, MergePolicy::Ask);
@@ -4939,18 +4930,6 @@ project_dirs = []
             !asked[0].line.contains("shprd agent integrate"),
             "the pre-M9 flow is gone: {}",
             asked[0].line
-        );
-        let failed = notices(&[plan.clone(), review(false, 2)], None, MergePolicy::Auto);
-        assert_eq!(failed.len(), 1, "{failed:?}");
-        assert!(
-            failed[0].line.contains("the tick sends it back"),
-            "the tick answers a failed review, not the person: {}",
-            failed[0].line
-        );
-        assert!(
-            !failed[0].line.contains("shprd agent spawn --task T1"),
-            "the pre-M9 hand work is gone: {}",
-            failed[0].line
         );
         let integrated = notices(
             &[
