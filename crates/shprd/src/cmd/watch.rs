@@ -1058,6 +1058,18 @@ fn failed_review_attempts(events: &[Event], task: &str) -> u32 {
     u32::try_from(attempts.len()).unwrap_or(u32::MAX)
 }
 
+/// Whether a review was requested for this exact attempt of `task`: a request
+/// for an earlier attempt is no sign this hand-in's review started.
+fn review_requested_for(events: &[Event], task: &str, attempt: u32) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::ReviewRequested { task: of, attempt: at, .. }
+                if of == task && *at == attempt
+        )
+    })
+}
+
 /// The line that turns `event` into an action for `task`, if it needs one.
 ///
 /// Which news wakes the coordinator is decided in one place,
@@ -1083,9 +1095,11 @@ fn action_line(
         EventKind::Escalated { .. } => NewsEvent::NeedsYou,
         EventKind::Reported {
             status: ReportStatus::Completed,
+            attempt,
             ..
         } if run.review_rounds > 0
-            && run.now_ms.saturating_sub(event.at_ms) >= REVIEW_START_GRACE_MS =>
+            && run.now_ms.saturating_sub(event.at_ms) >= REVIEW_START_GRACE_MS
+            && !review_requested_for(events, task, *attempt) =>
         {
             NewsEvent::NeedsYou
         }
@@ -4579,6 +4593,48 @@ project_dirs = []
             .tick(&mux, &env, wall_ms() + REVIEW_START_GRACE_MS + 1_000)
             .unwrap_or_else(|err| panic!("{err}"));
         assert!(prompts(&mux).is_empty(), "{:?}", prompts(&mux));
+    }
+
+    /// A review requested for an earlier attempt does not hide a later hand-in
+    /// whose own review never started.
+    #[test]
+    fn an_earlier_attempts_review_does_not_hide_a_later_hand_in() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        hand_in(&ctx, 1);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "claude".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        ctx.commit(EventKind::GateFailed {
+            task: "T1".to_string(),
+            attempt: 1,
+            gate: "tests".to_string(),
+            findings: Vec::new(),
+            source: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        hand_in(&ctx, 2);
+
+        let mut watcher = Watcher::new(Policy::default());
+        watcher
+            .tick(&mux, &env, wall_ms() + REVIEW_START_GRACE_MS + 1_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let sent = prompts(&mux);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].1.contains("review has not started"),
+            "{}",
+            sent[0].1
+        );
     }
 
     /// A review failing with a round left is the tick's to send back; failing on
