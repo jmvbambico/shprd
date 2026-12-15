@@ -167,10 +167,13 @@ fn a_failing_check_command_refuses_the_hand_in_with_its_output() {
         err.contains("BOOM-OUTPUT") && err.contains("exit 3"),
         "{err}"
     );
-    assert!(
-        !log(dir.path()).contains("\"reported\""),
-        "no hand-in was recorded"
-    );
+    let log = log(dir.path());
+    assert!(!log.contains("\"reported\""), "no hand-in was recorded");
+    // The failed run itself is in the log: command, exit code and output.
+    assert!(log.contains("checks_failed"), "{log}");
+    assert!(log.contains("echo BOOM-OUTPUT; exit 3"), "{log}");
+    assert!(log.contains("\"exit_code\":3"), "{log}");
+    assert!(log.contains("BOOM-OUTPUT"), "{log}");
 }
 
 #[test]

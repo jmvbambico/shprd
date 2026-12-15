@@ -732,7 +732,13 @@ fn run_engine_checks(
         .map(|check| check.command.as_str())
         .collect::<Vec<_>>()
         .join("; ");
-    // Best effort: the refusal below is what the worker acts on.
+    // Record every command, exit code and output tail in the log. Best effort:
+    // the refusal below is what the worker acts on.
+    let _ = ctx.commit(EventKind::ChecksFailed {
+        task: args.task.clone(),
+        attempt: args.attempt,
+        checks: ran.clone(),
+    });
     let _ = ctx.commit(EventKind::TaskStatus {
         task: args.task.clone(),
         message: status_line(&format!("hand-in checks failed: {names}")),

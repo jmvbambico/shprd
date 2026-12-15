@@ -653,6 +653,19 @@ pub enum EventKind {
         /// How far the agent says it has got, from 0 to 100.
         progress: Option<u8>,
     },
+    /// The engine ran the repository's check commands on a hand-in and some failed.
+    ///
+    /// A record only: it never moves the task's status. The hand-in was refused
+    /// and the worker told, so no review round was spent; this keeps each
+    /// command, exit code and output tail in the log for the person.
+    ChecksFailed {
+        /// The task.
+        task: TaskId,
+        /// Attempt number.
+        attempt: u32,
+        /// Every check the engine ran, passing and failing.
+        checks: Vec<CheckReport>,
+    },
     /// An agent raised a question, permission or plan and waits for an answer.
     ///
     /// The ask itself lives in the file queue beside the log
@@ -1272,6 +1285,7 @@ impl EventKind {
             | Self::Spawned { task, .. }
             | Self::Reported { task, .. }
             | Self::TaskStatus { task, .. }
+            | Self::ChecksFailed { task, .. }
             | Self::AskRaised { task, .. }
             | Self::AskAnswered { task, .. }
             | Self::GatePassed { task, .. }
