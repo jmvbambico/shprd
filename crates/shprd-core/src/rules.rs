@@ -956,8 +956,7 @@ fn check_with(
             *attempt,
             *status,
             checks,
-            changed_paths,
-            commit.as_deref(),
+            (changed_paths, commit.as_deref()),
             provenance,
         ),
         EventKind::GatePassed {
@@ -1803,8 +1802,7 @@ fn check_reported(
     attempt: u32,
     status: ReportStatus,
     checks: &[CheckReport],
-    changed_paths: &[String],
-    commit: Option<&str>,
+    (changed_paths, commit): (&[String], Option<&str>),
     provenance: Provenance,
 ) -> Result<(), RuleError> {
     check_not_dropped(state, task, provenance)?;
@@ -6706,6 +6704,111 @@ mod tests {
         assert!(matches!(
             RunState::fold(&log),
             Err(RuleError::EmptyAsk { .. })
+        ));
+    }
+
+    fn mode_set(seq: u64, id: &str, mode: crate::event::TaskMode) -> Event {
+        ev(
+            seq,
+            EventKind::TaskModeSet {
+                task: id.to_string(),
+                mode,
+            },
+        )
+    }
+
+    #[test]
+    fn a_research_hand_in_needs_no_checks_and_finishes_the_task() {
+        use crate::event::TaskMode;
+        let mut log = vec![
+            started(1),
+            added(2, "r", &[], &[]),
+            mode_set(3, "r", TaskMode::Research),
+            added(4, "after", &[], &["r"]),
+            spawned(5, "r", 1, "agent-1"),
+        ];
+        let mut done = hand_in(6, "r", 1, Vec::new());
+        if let EventKind::Reported { changed_paths, .. } = &mut done.kind {
+            changed_paths.clear();
+        }
+        log.push(ev(
+            7,
+            EventKind::FindingsRecorded {
+                task: "r".to_string(),
+                attempt: 1,
+                text: "found it".to_string(),
+            },
+        ));
+        log.insert(5, done);
+        // Findings come before the hand-in in the log the verb writes.
+        log.swap(5, 6);
+        let state = folded(&log);
+        let task = &state.tasks["r"];
+        assert_eq!(task.mode, TaskMode::Research);
+        assert_eq!(task.status, TaskStatus::Integrated);
+        assert_eq!(task.findings.as_deref(), Some("found it"));
+    }
+
+    #[test]
+    fn a_research_or_chat_hand_in_that_names_a_change_is_refused() {
+        use crate::event::TaskMode;
+        for mode in [TaskMode::Research, TaskMode::Chat] {
+            let err = refused_append(&[
+                started(1),
+                added(2, "r", &[], &[]),
+                mode_set(3, "r", mode),
+                spawned(4, "r", 1, "agent-1"),
+                hand_in(5, "r", 1, Vec::new()),
+            ]);
+            assert!(
+                matches!(err, RuleError::ReadOnlyTaskChangedRepo { .. }),
+                "{err:?}"
+            );
+        }
+        let err = refused_append(&[
+            started(1),
+            added(2, "r", &[], &[]),
+            mode_set(3, "r", TaskMode::Research),
+            spawned(4, "r", 1, "agent-1"),
+            ev(
+                5,
+                EventKind::Reported {
+                    task: "r".to_string(),
+                    attempt: 1,
+                    status: ReportStatus::Completed,
+                    summary: "done".to_string(),
+                    tests: Vec::new(),
+                    checks: Vec::new(),
+                    changed_paths: Vec::new(),
+                    commit: Some("abc123".to_string()),
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+        ]);
+        assert!(matches!(err, RuleError::ReadOnlyTaskChangedRepo { .. }));
+    }
+
+    #[test]
+    fn a_code_task_still_needs_checks_and_a_mode_is_set_before_work_starts() {
+        use crate::event::TaskMode;
+        assert!(matches!(
+            refused_append(&[
+                started(1),
+                added(2, "a", &["src/a"], &[]),
+                spawned(3, "a", 1, "agent-1"),
+                hand_in(4, "a", 1, Vec::new()),
+            ]),
+            RuleError::HandInWithoutChecks { .. }
+        ));
+        assert!(matches!(
+            refused_append(&[
+                started(1),
+                added(2, "a", &["src/a"], &[]),
+                spawned(3, "a", 1, "agent-1"),
+                mode_set(4, "a", TaskMode::Research),
+            ]),
+            RuleError::WrongStatus { .. }
         ));
     }
 }
