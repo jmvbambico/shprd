@@ -659,8 +659,8 @@ const CHECK_STEP_SECS: u64 = 1800;
 /// what each did, or refuses the hand-in when one failed.
 ///
 /// Every command runs even after a failure, so the worker gets all of the
-/// output in one go. A failing command that failed no worse on the base is
-/// labelled pre-existing and does not refuse. The refusal sends the task back
+/// output in one go. Any failing or timed-out command refuses, even one that
+/// also fails on the base (it is still labelled pre-existing in the output). The refusal sends the task back
 /// to the worker (the verb returns an error its program shows) and records
 /// the failures as a status line, so no review round is spent and the log
 /// names what failed.
@@ -676,9 +676,15 @@ fn run_engine_checks(
         .and_then(|state| state.tasks.get(&args.task))
         .and_then(|task| task.attempts.iter().find(|found| found.n == args.attempt))
         .map(|attempt| std::path::PathBuf::from(&attempt.worktree))
-        .filter(|path| path.is_dir())
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| ctx.root.clone());
+        .filter(|path| path.is_dir());
+    let Some(worktree) = worktree else {
+        return Err(CliError::Invalid(anyhow!(
+            "cannot run the repository's checks: attempt {} of {} has no worktree on disk; \
+             hand in from the task's own worktree",
+            args.attempt,
+            args.task
+        )));
+    };
     let ran: Vec<CheckReport> = commands
         .iter()
         .map(|command| {
@@ -705,7 +711,7 @@ fn run_engine_checks(
     };
     let failed: Vec<&CheckReport> = ran
         .iter()
-        .filter(|check| check.exit_code != Some(0) && check.pre_existing.is_none())
+        .filter(|check| check.exit_code != Some(0))
         .collect();
     if failed.is_empty() {
         return Ok(ran);

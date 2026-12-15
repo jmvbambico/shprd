@@ -184,3 +184,26 @@ fn no_check_command_judges_the_workers_check_flag() {
     let ok = report(dir.path(), &["--check", "tests|cargo test|0"]);
     assert!(ok.status.success(), "{ok:?}");
 }
+
+#[test]
+fn a_failing_check_refuses_even_when_it_is_old_breakage() {
+    let (dir, _wt) =
+        fixture("version = 1\n[tasks]\ncheck_command = \"echo OLD-BREAKAGE; exit 2\"\n");
+    let out = report(dir.path(), &[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("OLD-BREAKAGE"));
+    assert!(!log(dir.path()).contains("\"reported\""));
+}
+
+#[test]
+fn a_missing_worktree_refuses_instead_of_running_elsewhere() {
+    let (dir, wt) = fixture("version = 1\n[tasks]\ncheck_command = \"true\"\n");
+    let gone = wt.path().to_path_buf();
+    drop(wt); // removes the attempt's worktree folder
+    assert!(!gone.exists());
+    let out = report(dir.path(), &["--check", "tests|cargo test|0"]);
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no worktree on disk"), "{err}");
+    assert!(!log(dir.path()).contains("\"reported\""));
+}
