@@ -350,7 +350,7 @@ pub enum RuleError {
     /// The task's branch is not at the commit its review saw: commits made
     /// after the review were never reviewed.
     #[error(
-        "task {task:?} has commits after its review: it was reviewed at {} and its branch is at {}; it has to be handed in and reviewed again",
+        "task {task:?} has commits after its review: it was reviewed at {} and its branch is now at {}, so the worker's new work was never reviewed; it has to be handed in and reviewed again",
         crate::tick::short(reviewed),
         crate::tick::short(head)
     )]

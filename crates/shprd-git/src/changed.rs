@@ -39,6 +39,26 @@ pub fn only_base_merged_since(
     reviewed: &str,
     head: &str,
 ) -> Result<bool, GitError> {
+    only_merges_of(repo, Some(base), reviewed, head)
+}
+
+/// Like [`only_base_merged_since`] with no base name: the task's diff is
+/// judged against the commits the merges themselves brought in, so it reads
+/// nothing from the network and does not depend on where a branch points now.
+///
+/// # Errors
+///
+/// Fails when git cannot read one of the commits.
+pub fn only_merges_since(repo: &Path, reviewed: &str, head: &str) -> Result<bool, GitError> {
+    only_merges_of(repo, None, reviewed, head)
+}
+
+fn only_merges_of(
+    repo: &Path,
+    base: Option<&str>,
+    reviewed: &str,
+    head: &str,
+) -> Result<bool, GitError> {
     let git = Git::new(repo);
     if reviewed == head {
         return Ok(true);
@@ -54,16 +74,31 @@ pub fn only_base_merged_since(
     if !plain.trim().is_empty() {
         return Ok(false);
     }
-    let own = |rev: &str| -> Result<String, GitError> {
-        let diff = git.run(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            &format!("{base}...{rev}"),
-        ])?;
-        Ok(normalize_patch(&diff))
-    };
-    Ok(own(reviewed)? == own(head)?)
+    // The base as it is now, then each commit the merges brought in: a base
+    // that moved again since the merge (or a name that no longer points where
+    // it did) must not make a clean merge look like a change.
+    let merges = git.run(&["rev-list", "--first-parent", "--merges", "--parents", &range])?;
+    let merged: Vec<String> = merges
+        .lines()
+        .flat_map(|line| line.split_whitespace().skip(2).map(str::to_string))
+        .collect();
+    for base in base.map(str::to_string).iter().chain(&merged) {
+        if own_patch(&git, base, reviewed)? == own_patch(&git, base, head)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The task's diff against `base` at `rev`, comparable across merges.
+fn own_patch(git: &Git, base: &str, rev: &str) -> Result<String, GitError> {
+    let diff = git.run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        &format!("{base}...{rev}"),
+    ])?;
+    Ok(normalize_patch(&diff))
 }
 
 /// What a redo of an accepted attempt changed beyond merging the base.
