@@ -546,6 +546,30 @@ const PROOF_COPY_LIMIT: u64 = shprd_core::event::PROOF_MAX_BYTES;
 /// retina resolution reads at this size, and the copy stays a few hundred KB.
 const PROOF_IMAGE_SIDE: u32 = 1600;
 
+/// Where a named proof file really is, when it is one a packet can carry: inside
+/// the worktree, a regular file, within the size limit and a readable kind.
+fn resolve_proof(worktree: &Path, root: &Path, named: &str) -> Option<PathBuf> {
+    let path = Path::new(named);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        worktree.join(path)
+    };
+    absolute
+        .canonicalize()
+        .ok()
+        .filter(|real| real.starts_with(root))
+        .filter(|real| {
+            std::fs::metadata(real)
+                .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
+                .unwrap_or(false)
+        })
+        .filter(|real| shprd_core::event::is_packet_proof(real.strip_prefix(root).unwrap_or(real)))
+        // The hand-in refuses these, but a log may hold an older one: a proof
+        // the reader cannot open is not copied at all.
+        .filter(|real| shprd_core::event::is_proof_file(&real.display().to_string()))
+}
+
 /// Copies the proof files an attempt named from its worktree into
 /// `<packet>/proof/`, and returns where each one went.
 ///
@@ -564,58 +588,35 @@ fn copy_proofs(worktree: &Path, proofs: &[String], packet: &Path) -> Vec<(String
     let root = real_dir(worktree);
     let mut out = Vec::new();
     for (index, named) in proofs.iter().enumerate() {
-        let path = Path::new(named);
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            worktree.join(path)
-        };
-        let copied = absolute
-            .canonicalize()
-            .ok()
-            .filter(|real| real.starts_with(&root))
-            .filter(|real| {
-                std::fs::metadata(real)
-                    .map(|meta| meta.is_file() && meta.len() <= PROOF_COPY_LIMIT)
-                    .unwrap_or(false)
-            })
-            .filter(|real| {
-                shprd_core::event::is_packet_proof(real.strip_prefix(&root).unwrap_or(real))
-            })
-            .filter(|real| {
-                // The hand-in refuses these, but a log may hold an older one: a
-                // proof the reader cannot open is not copied at all.
-                shprd_core::event::is_proof_file(&real.display().to_string())
-            })
-            .and_then(|real| {
-                let name = real.file_name()?.to_string_lossy().into_owned();
-                std::fs::create_dir_all(&target).ok()?;
-                let relative = format!("proof/{index}-{name}");
-                let into = packet.join(&relative);
-                // An image is copied downscaled: a full-window screenshot is
-                // megabytes and a reader only needs to recognise what it shows.
-                // A copy still over the limit is made again at half the side.
-                let mut side = PROOF_IMAGE_SIDE;
-                let mut written = false;
-                loop {
-                    if write_smaller(&real, &into, side).is_err() {
-                        break;
-                    }
-                    written = true;
-                    let heavy = std::fs::metadata(&into)
-                        .map(|meta| meta.len() > shprd_core::event::PROOF_COPY_MAX_BYTES)
-                        .unwrap_or(false);
-                    if !heavy || side <= 400 {
-                        break;
-                    }
-                    side /= 2;
+        let copied = resolve_proof(worktree, &root, named).and_then(|real| {
+            let name = real.file_name()?.to_string_lossy().into_owned();
+            std::fs::create_dir_all(&target).ok()?;
+            let relative = format!("proof/{index}-{name}");
+            let into = packet.join(&relative);
+            // An image is copied downscaled: a full-window screenshot is
+            // megabytes and a reader only needs to recognise what it shows.
+            // A copy still over the limit is made again at half the side.
+            let mut side = PROOF_IMAGE_SIDE;
+            let mut written = false;
+            loop {
+                if write_smaller(&real, &into, side).is_err() {
+                    break;
                 }
-                if written {
-                    return Some(relative);
+                written = true;
+                let heavy = std::fs::metadata(&into)
+                    .map(|meta| meta.len() > shprd_core::event::PROOF_COPY_MAX_BYTES)
+                    .unwrap_or(false);
+                if !heavy || side <= 400 {
+                    break;
                 }
-                std::fs::copy(&real, &into).ok()?;
-                Some(relative)
-            });
+                side /= 2;
+            }
+            if written {
+                return Some(relative);
+            }
+            std::fs::copy(&real, &into).ok()?;
+            Some(relative)
+        });
         out.push((named.clone(), copied));
     }
     out
@@ -2225,7 +2226,13 @@ pub fn review(
     let withheld = match attempt.report.as_ref() {
         Some(report) if report.proofs.iter().any(|proof| is_image_path(proof)) => {
             let catalog = spawn::catalog_for(&env.spawn, &reviewer.agent);
+            // Only a proof that is really there is withheld for want of eyes;
+            // one that is missing altogether stays a finding.
+            let root = real_dir(Path::new(&attempt.worktree));
             withheld_images(&report.proofs, reviewer.model.as_deref(), catalog.as_ref())
+                .into_iter()
+                .filter(|proof| resolve_proof(Path::new(&attempt.worktree), &root, proof).is_some())
+                .collect()
         }
         _ => Vec::new(),
     };
@@ -7404,6 +7411,18 @@ project_dirs = []
             text.contains("cannot see") || text.contains("does not read images"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_named_image_proof_that_is_missing_is_not_withheld() {
+        let dir = std::env::temp_dir().join(format!("shprd-proof-{}", std::process::id()));
+        let proof = dir.join(".shprd/proof");
+        std::fs::create_dir_all(&proof).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(proof.join("ui.png"), b"png").unwrap_or_else(|e| panic!("{e}"));
+        let root = real_dir(&dir);
+        assert!(resolve_proof(&dir, &root, ".shprd/proof/ui.png").is_some());
+        assert!(resolve_proof(&dir, &root, ".shprd/proof/gone.png").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn brief_for_blindness(withheld: bool) -> String {
