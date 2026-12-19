@@ -272,6 +272,7 @@ impl Fixture {
             review: None,
             close_reviewer: Some(close_reviewer),
             switch_reviewers: None,
+            probe_stuck: None,
             close_worker: Some(close),
             sweep_asks: None,
             actor: Actor::Engine,

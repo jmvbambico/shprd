@@ -120,5 +120,5 @@ pub use terminal::{TermKey, TerminalHost, TerminalPort};
 pub use tick::{
     AskSweeper, CheckedLiveFn, FactsSource, FallbackSource, FallbackSourceArc, HostReading, IdleFn,
     LiveFacts, LiveFn, ReadingFn, ReviewCloser, ReviewSwitcher, Reviewer, SharedForge, Starter,
-    StatesFn, StepReport, TickReport, Worker, WorkerCloser,
+    StatesFn, StepReport, StuckProbe, StuckVerdict, TickReport, Worker, WorkerCloser,
 };

@@ -779,6 +779,27 @@ pub type Reviewer = Arc<dyn Fn(&Path, &str) -> Result<String, String> + Send + S
 /// the repository and reports what it did.
 pub type ReviewSwitcher = Arc<dyn Fn(&Path) -> Vec<shprd_core::review::ReviewSwitch> + Send + Sync>;
 
+/// What a look at a review that has been out past the stuck threshold found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckVerdict {
+    /// The reviewer is still working, or its output is still changing: nothing
+    /// is raised, however long the review has taken.
+    Alive,
+    /// The reviewer was gone, or idle with no verdict, and shprd started the
+    /// review again itself: no card.
+    Restarted,
+    /// The reviewer is not working and could not be started again: only now a
+    /// card is raised (and the coordinator is told it needs a decision).
+    Dead,
+}
+
+/// What the tick asks before it raises a stuck-review card: the repository, the
+/// task, the attempt and the reviewer the request named.
+///
+/// The binary passes `review::probe_stuck`, which reads the reviewer's pane and
+/// restarts a reviewer that is gone or idle with no verdict.
+pub type StuckProbe = Arc<dyn Fn(&Path, &str, u32, &str) -> StuckVerdict + Send + Sync>;
+
 /// What the tick needs to close a reviewer's tab once its verdict is recorded.
 ///
 /// The verdict itself is the service's to decide and record; the tab belongs to
@@ -851,6 +872,13 @@ pub struct Worker {
     ///
     /// `None` when the caller has no host (a test, a record-only pass).
     pub switch_reviewers: Option<ReviewSwitcher>,
+    /// Looks at a review that is past the stuck threshold before a card is
+    /// raised: a working reviewer raises nothing, a gone or idle one is
+    /// restarted once with no card.
+    ///
+    /// `None` when the caller has no host (a test, a record-only pass): the
+    /// card is raised as the clock says.
+    pub probe_stuck: Option<StuckProbe>,
     /// Closes a landed task's space once the landing is recorded.
     ///
     /// `None` when the caller has no host (a test, a record-only pass): a
@@ -1841,6 +1869,15 @@ impl Worker {
             now_ms,
             shprd_core::review::STUCK_AFTER_MS,
         ) {
+            // A reviewer still working is no card; one gone or idle is started
+            // again by shprd itself. Only a reviewer that cannot be restarted
+            // is a question, and the card reaches the coordinator first.
+            if let Some(probe) = &self.probe_stuck
+                && probe(&self.repo, &stuck.task, stuck.attempt, &stuck.reviewer)
+                    != StuckVerdict::Dead
+            {
+                continue;
+            }
             let text = shprd_core::review::stuck_body(
                 &stuck.task,
                 stuck.attempt,
