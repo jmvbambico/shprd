@@ -1499,6 +1499,25 @@ impl Host for HcHost {
         })
     }
 
+    /// The terminal a `term:<address>` handle names, from the core's fold, with
+    /// no regard to whether it also carries a tab placement.
+    fn agent_pane(&self, handle: &TabId) -> Result<Option<PaneId>> {
+        let Some(address) = handle.as_str().strip_prefix(HANDLE_PREFIX) else {
+            return Ok(None);
+        };
+        let state = self.inner.client.state();
+        if !state.synced {
+            return Err(MuxError::command(
+                "find an agent",
+                "herdr-core has not sent its terminals yet",
+            ));
+        }
+        Ok(state
+            .terminal(address)
+            .filter(|terminal| !is_foreign_agent(terminal))
+            .map(|terminal| PaneId::new(terminal.bare_address().to_string())))
+    }
+
     /// Every headless agent, from the core's own fold by label.
     fn list_agents(&self) -> Result<Vec<LiveAgent>> {
         let state = self.inner.client.state();

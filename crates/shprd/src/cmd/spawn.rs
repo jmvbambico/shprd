@@ -3263,11 +3263,37 @@ pub(crate) fn task_pane(
             "the host could not be asked for task {task:?}'s tab; try again"
         )))
     })?;
-    handles
-        .into_iter()
-        .find(|tab| tab.id.as_str() == wanted.trim())
-        .map(|tab| tab.root_pane)
-        .ok_or_else(|| no_open_tab(task))
+    let wanted = wanted.trim();
+    if let Some(tab) = handles.into_iter().find(|tab| tab.id.as_str() == wanted) {
+        return Ok(tab.root_pane);
+    }
+    // A worker whose terminal the host has since drawn into a tab (a person
+    // opened it, or its chat is showing) is no longer listed under its own
+    // handle, but it is still running at that address: ask for it directly.
+    let found = mux
+        .agent_pane(&shprd_mux::TabId::new(wanted))
+        .map_err(|err| {
+            CliError::other(anyhow!(err).context(format!(
+                "the host could not be asked for task {task:?}'s agent {wanted:?}; try again"
+            )))
+        })?;
+    found.ok_or_else(|| no_live_pane(task, &record, wanted))
+}
+
+/// The refusal an attempt whose recorded pane the host no longer has earns: it
+/// names the attempt and the address that was looked for.
+fn no_live_pane(task: &str, record: &Path, wanted: &str) -> CliError {
+    let attempt = record
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(&format!("{task}-a")))
+        .and_then(|rest| rest.strip_suffix(".tab"))
+        .unwrap_or("?");
+    CliError::Invalid(anyhow!(
+        "no open tab for task {task:?}: its latest attempt (a{attempt}) is recorded at \
+         {wanted:?}, and the host has no tab or agent there (the pane may have been closed): \
+         spawn it again with `shprd agent spawn --task {task}`"
+    ))
 }
 
 /// Every tab and every headless agent the host has, as the handles an attempt's
@@ -9704,6 +9730,102 @@ project_dirs = []
         );
         let closed = prompt_in(&mux, scratch.home.path(), &ctx, first, "hello");
         assert_eq!(closed.map(|_| ()).map_err(|err| err.exit_code()), Err(2));
+    }
+
+    /// Starts one worker as a headless agent, as `agent spawn` does.
+    fn headless_worker(mux: &FakeMux, scratch: &Scratch, task: &str) -> shprd_mux::Tab {
+        let space = mux
+            .create_space(&repo_space_name(&scratch.repo_name()), scratch.root())
+            .unwrap_or_else(|err| panic!("{err}"));
+        mux.spawn_agent(&shprd_mux::AgentLaunch {
+            space: &space.id,
+            title: &worker_title("sh", task),
+            argv: &["claude".to_string()],
+            env: &[],
+            cwd: scratch.root(),
+            role: shprd_mux::AgentRole::Worker,
+            task: Some(task),
+            program: "claude",
+            parent: None,
+        })
+        .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    fn written_to(mux: &FakeMux) -> Vec<(PaneId, String)> {
+        mux.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Write(pane, text, _) => Some((pane, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// SHP-59: a freshly spawned attempt takes a prompt at once, including once
+    /// the host has drawn its terminal into a tab and `list_agents` no longer
+    /// lists it under its handle.
+    #[test]
+    fn prompt_reaches_a_freshly_spawned_attempt_even_when_the_host_stopped_listing_it() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mux = FakeMux::default().with_ready_agent();
+        let tab = headless_worker(&mux, &scratch, "T1");
+        record_tab(&scratch, "t1", "T1", 1, &tab.id);
+        prompt_in(&mux, scratch.home.path(), &ctx, "T1", "one")
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        mux.unlist_agent(&tab.id);
+        assert!(all_handles(&mux).unwrap_or_default().is_empty());
+        prompt_in(&mux, scratch.home.path(), &ctx, "T1", "two")
+            .unwrap_or_else(|err| panic!("{err}"));
+        let writes = written_to(&mux);
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes.iter().all(|(pane, _)| pane == &tab.root_pane));
+    }
+
+    /// SHP-59: two attempts spawned back to back; a prompt reaches the latest
+    /// one's pane, whichever of the two the host still lists.
+    #[test]
+    fn prompt_reaches_the_latest_of_two_attempts_spawned_back_to_back() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mux = FakeMux::default().with_ready_agent();
+        let first = headless_worker(&mux, &scratch, "T1");
+        let second = headless_worker(&mux, &scratch, "T1");
+        record_tab(&scratch, "t1", "T1", 1, &first.id);
+        record_tab(&scratch, "t1", "T1", 2, &second.id);
+
+        prompt_in(&mux, scratch.home.path(), &ctx, "T1", "now")
+            .unwrap_or_else(|err| panic!("{err}"));
+        mux.unlist_agent(&second.id);
+        prompt_in(&mux, scratch.home.path(), &ctx, "T1", "again")
+            .unwrap_or_else(|err| panic!("{err}"));
+        let writes = written_to(&mux);
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes.iter().all(|(pane, _)| pane == &second.root_pane));
+    }
+
+    /// SHP-59: a pane that is truly gone is refused, and the refusal names the
+    /// attempt and the address it looked for.
+    #[test]
+    fn prompt_to_a_closed_pane_names_the_attempt_and_the_address() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mux = FakeMux::default().with_ready_agent();
+        let tab = headless_worker(&mux, &scratch, "T1");
+        record_tab(&scratch, "t1", "T1", 1, &tab.id);
+        mux.unlist_agent(&tab.id);
+        mux.close_tab(&tab.id).unwrap_or_else(|err| panic!("{err}"));
+
+        let err = match prompt_in(&mux, scratch.home.path(), &ctx, "T1", "hi") {
+            Ok(()) => panic!("a closed pane was prompted"),
+            Err(err) => err,
+        };
+        assert_eq!(err.exit_code(), 2);
+        let message = err.to_string();
+        assert!(message.contains("no open tab for task"), "{message}");
+        assert!(message.contains("a1"), "{message}");
+        assert!(message.contains(tab.id.as_str()), "{message}");
     }
 
     /// Two runs can each hold a tab record for the same task. A prompt belongs

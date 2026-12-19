@@ -122,6 +122,9 @@ struct Inner {
     detached: Vec<(WorkspaceId, Tab)>,
     /// Headless agents: terminals with no tab and no space, by handle.
     agents: Vec<(Tab, AgentMeta)>,
+    /// Headless agents `list_agents` no longer lists, because the host drew
+    /// them into a tab; [`Host::agent_pane`] still finds them.
+    unlisted_agents: BTreeSet<TabId>,
     panes: BTreeSet<PaneId>,
     /// What each pane's screen holds, and what a wait for output matches on.
     screens: HashMap<PaneId, String>,
@@ -191,6 +194,7 @@ impl Inner {
             tabs: Vec::new(),
             detached: Vec::new(),
             agents: Vec::new(),
+            unlisted_agents: BTreeSet::new(),
             panes: BTreeSet::new(),
             screens: HashMap::new(),
             states: HashMap::new(),
@@ -487,6 +491,14 @@ impl FakeMux {
     pub fn failing_call(&self, call: &'static str, times: Option<u32>, reason: impl Into<String>) {
         if let Ok(mut inner) = self.lock() {
             inner.call_failures.insert(call, (times, reason.into()));
+        }
+    }
+
+    /// Stop `list_agents` listing the headless agent `handle` while the agent
+    /// keeps running, as a real host does once the terminal is placed in a tab.
+    pub fn unlist_agent(&self, handle: &TabId) {
+        if let Ok(mut inner) = self.lock() {
+            inner.unlisted_agents.insert(handle.clone());
         }
     }
 
@@ -1161,6 +1173,15 @@ impl Host for FakeMux {
         Ok(tab)
     }
 
+    fn agent_pane(&self, handle: &TabId) -> Result<Option<PaneId>> {
+        let inner = self.lock()?;
+        Ok(inner
+            .agents
+            .iter()
+            .find(|(tab, _)| &tab.id == handle)
+            .map(|(tab, _)| tab.root_pane.clone()))
+    }
+
     fn list_agents(&self) -> Result<Vec<LiveAgent>> {
         let mut inner = self.lock()?;
         inner.calls.push(Call::ListAgents);
@@ -1168,6 +1189,7 @@ impl Host for FakeMux {
         let agents = inner.agents.clone();
         Ok(agents
             .into_iter()
+            .filter(|(tab, _)| !inner.unlisted_agents.contains(&tab.id))
             .map(|(tab, meta)| {
                 let state = inner
                     .states
