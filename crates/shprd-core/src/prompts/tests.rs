@@ -1220,6 +1220,43 @@ fn the_queue_by_default_coordinator_words_are_retired_and_upgrade() {
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
+/// SHP-38: the wording before documents became the coordinator's own work is retired.
+#[test]
+fn the_pre_documents_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_DOCUMENTS.as_bytes()),
+        ASSISTANT_M14_PRE_DOCUMENTS_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_DOCUMENTS_DIGEST));
+    assert!(ASSISTANT_M14_PRE_DOCUMENTS != shipped.text);
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_DOCUMENTS,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-38: documents the person asks for are the coordinator's own work.
+#[test]
+fn the_coordinator_writes_requested_documents_itself() {
+    let text = shipped_prompt("assistant").expect("shipped").text;
+    for needed in [
+        "**Documents the person asks for**",
+        "a progress report, a work log entry",
+        "write them directly in the person's checkout, or where the person says",
+        "No task, no worker, no review, no Accept",
+        "ask in chat before you write it, and never make a number up",
+        "\"add a login page\" or \"update the install guide\" goes to workers",
+    ] {
+        assert!(text.contains(needed), "the brief must say {needed:?}");
+    }
+}
+
 /// SHP-35: the coordinator says when to use research and chat tasks.
 #[test]
 fn the_coordinator_prompt_says_when_to_use_research_and_chat() {
