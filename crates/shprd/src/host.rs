@@ -1362,6 +1362,7 @@ impl Host for Reselecting {
         subscribe(&self, timeout: Duration) -> shprd_mux::Result<Vec<shprd_mux::MuxEvent>>;
         doc(&self, space: &shprd_mux::SpaceId, name: &str, body: &str) -> shprd_mux::Result<String>;
         exec(&self, argv: &[String], cwd: &Path) -> shprd_mux::Result<shprd_mux::Outcome>;
+        agent_pane(&self, handle: &shprd_mux::TabId) -> shprd_mux::Result<Option<shprd_mux::PaneId>>;
     }
 }
 
@@ -1428,5 +1429,40 @@ mod reselect_tests {
         );
         let _ = held.capabilities();
         assert_eq!(picks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_wrapper_asks_the_host_it_holds_for_an_agents_pane() {
+        let fake = FakeMux::new(shprd_mux::Capabilities {
+            headless_agents: true,
+            ..shprd_mux::Capabilities::minimal()
+        });
+        let space = fake.create_space("shprd test", Path::new("/work")).unwrap();
+        let tab = fake
+            .spawn_agent(&shprd_mux::AgentLaunch {
+                space: &space.id,
+                title: "agent",
+                argv: &["claude".to_string()],
+                env: &[],
+                cwd: Path::new("/work"),
+                role: shprd_mux::AgentRole::Worker,
+                task: Some("SHP-1#1"),
+                program: "claude",
+                parent: None,
+            })
+            .unwrap();
+        assert_eq!(
+            fake.agent_pane(&tab.id).unwrap(),
+            Some(tab.root_pane.clone()),
+            "fake itself"
+        );
+        fake.unlist_agent(&tab.id);
+        let held = Reselecting::new(
+            &res(true),
+            Arc::new(fake),
+            Box::new(|| unreachable!("a running host is kept")),
+            Duration::ZERO,
+        );
+        assert_eq!(held.agent_pane(&tab.id).unwrap(), Some(tab.root_pane));
     }
 }
