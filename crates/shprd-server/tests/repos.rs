@@ -1128,3 +1128,95 @@ async fn an_answer_goes_to_the_repository_it_names_and_each_refusal_is_plain() {
     assert_eq!(logged(&second), 1, "the second log records the answer");
     assert_eq!(logged(&first), 0, "the first log is untouched");
 }
+
+/// A factory whose `root_of` is slow (as git is) and counts its calls.
+#[derive(Debug)]
+struct Slow(Arc<std::sync::atomic::AtomicUsize>);
+
+impl RepoFactory for Slow {
+    fn root_of(&self, folder: &Path) -> PathBuf {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        folder.to_path_buf()
+    }
+
+    fn build(
+        &self,
+        _root: &Path,
+        _folder: &Path,
+        _hub: shprd_server::hub::Hub,
+        _dir: &Path,
+    ) -> Result<RepoParts, String> {
+        Ok(RepoParts::default())
+    }
+}
+
+async fn slow_service(calls: &Arc<std::sync::atomic::AtomicUsize>) -> (tempfile::TempDir, Service) {
+    let state = tempfile::tempdir().unwrap();
+    let service = Service::start(Config::service(
+        state.path().join("shprd"),
+        Arc::new(Slow(Arc::clone(calls))),
+    ))
+    .await
+    .expect("the service starts");
+    (state, service)
+}
+
+#[tokio::test]
+async fn a_repeat_register_is_a_map_read_with_no_git_call() {
+    // SHP-46: the second register of a folder never reaches the factory's git call.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (_dir, shop) = folder("shop");
+    let registry = service.registry();
+    let first = registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let start = std::time::Instant::now();
+    let again = registry.register_folder(Path::new(&shop), false).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_millis(5));
+    assert_eq!(again, first);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn eight_parallel_repeat_registers_do_not_queue() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (_dir, shop) = folder("shop");
+    let registry = service.registry().clone();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    let start = std::time::Instant::now();
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let registry = registry.clone();
+            let shop = shop.clone();
+            std::thread::spawn(move || registry.register_folder(Path::new(&shop), false).unwrap())
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(start.elapsed() < std::time::Duration::from_millis(30));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_moved_folder_is_registered_under_the_lock_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (dir, shop) = folder("shop");
+    let registry = service.registry();
+    let old = registry.register_folder(Path::new(&shop), false).unwrap();
+    let moved = dir.path().join("moved");
+    std::fs::rename(&shop, &moved).unwrap();
+    // The old path is gone: refused, not answered from the cache.
+    assert!(registry.register_folder(Path::new(&shop), false).is_err());
+    let new = registry.register_folder(&moved, false).unwrap();
+    assert_ne!(new.id, old.id);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // A repository dropped from the registry is built again, not served stale.
+    assert!(registry.unregister(&new.id));
+    let back = registry.register_folder(&moved, false).unwrap();
+    assert_eq!(back.id, new.id);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}

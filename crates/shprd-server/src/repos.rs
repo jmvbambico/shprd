@@ -275,6 +275,10 @@ pub struct Registry {
     slots: RwLock<BTreeMap<String, Arc<Slot>>>,
     /// Serialises registration, so two requests for one folder make one slot.
     registering: Mutex<()>,
+    /// The slot id each folder asked for last resolved to, so a repeat register
+    /// is a map read: no lock, no git. A stale entry is harmless: it is only
+    /// used while its slot is still registered and the folder is still there.
+    folders: RwLock<std::collections::HashMap<PathBuf, String>>,
     /// Whether the service is running its ticks yet.
     ticking: AtomicBool,
     global: Router,
@@ -326,6 +330,7 @@ impl Registry {
             factory,
             slots: RwLock::new(BTreeMap::new()),
             registering: Mutex::new(()),
+            folders: RwLock::new(std::collections::HashMap::new()),
             ticking: AtomicBool::new(false),
             global,
         });
@@ -404,6 +409,21 @@ impl Registry {
         slot
     }
 
+    /// The registered repository a folder was last resolved to, if its slot is
+    /// still served.
+    fn cached(&self, folder: &Path) -> Option<RepoInfo> {
+        let id = self.folders.read().ok()?.get(folder).cloned()?;
+        let slots = self.slots.read().ok()?;
+        slots.get(&id).map(|slot| info(slot))
+    }
+
+    /// Remembers that `folder` resolved to the slot `id`.
+    fn remember(&self, folder: &Path, id: &str) {
+        if let Ok(mut folders) = self.folders.write() {
+            folders.insert(folder.to_path_buf(), id.to_string());
+        }
+    }
+
     /// Registers the repository `folder` belongs to, through the factory.
     ///
     /// Idempotent and quick: a repository that is registered is answered from
@@ -434,6 +454,13 @@ impl Registry {
         let factory = self.factory.as_ref().ok_or_else(|| {
             "this service was started without a way to serve a repository".to_string()
         })?;
+        // A repeat register is answered from the cache before the lock and
+        // before any git call; the folder must still be there.
+        if let Some(found) = self.cached(folder) {
+            if folder.is_dir() {
+                return Ok(found);
+            }
+        }
         if !folder.is_dir() {
             return Err(format!(
                 "{} is not a folder this computer has",
@@ -455,6 +482,7 @@ impl Registry {
             .ok()
             .and_then(|slots| slots.get(&id).cloned())
         {
+            self.remember(&folder, &found.id);
             return Ok(info(&found));
         }
         std::fs::create_dir_all(&dir)
@@ -496,6 +524,7 @@ impl Registry {
         if let Ok(mut slots) = self.slots.write() {
             slots.insert(id, Arc::clone(&slot));
         }
+        self.remember(&folder, &slot.id);
         if self.ticking.load(Ordering::SeqCst) {
             slot.start(None);
         }
