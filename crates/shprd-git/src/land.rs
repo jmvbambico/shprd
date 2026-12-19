@@ -333,6 +333,14 @@ pub enum LandError {
         /// was found on a forge landing; a local landing has none.
         pr: Option<u64>,
     },
+    /// The person's own checkout is in the way of a landing onto its branch:
+    /// uncommitted changes sit in files the landing would touch, or it is no
+    /// longer on the branch the landing was for. Nothing was changed.
+    #[error("the checkout has uncommitted changes in {} file(s) the landing touches", files.len())]
+    CheckoutBusy {
+        /// The files in the way; empty when the checkout left the branch.
+        files: Vec<String>,
+    },
     /// A failed merge could not be undone, so the integration branch is not
     /// where the caller may assume it is.
     #[error("integration worktree is not back at {expected:?} after a failed merge")]
@@ -368,11 +376,25 @@ impl LandError {
                 String::from("the integration branch has changes nobody saved")
             }
             LandError::Conflict { .. } => conflict_words(task),
+            LandError::CheckoutBusy { files } => checkout_busy_words(files),
             LandError::NotRestored { .. } => {
                 String::from("a failed merge could not be undone cleanly")
             }
         };
         format!("Couldn't merge {task}: {reason}")
+    }
+}
+
+/// The one line the board shows while a person's uncommitted changes are in
+/// the way of a landing onto their branch.
+pub fn checkout_busy_words(files: &[String]) -> String {
+    match files {
+        [] => String::from("your checkout moved to another branch; it lands when you switch back"),
+        [one] => format!("{one} has changes you have not committed; commit or stash them"),
+        [first, rest @ ..] => format!(
+            "{first} and {} more have changes you have not committed; commit or stash them",
+            rest.len()
+        ),
     }
 }
 
@@ -785,6 +807,155 @@ pub fn land_local(
     let merged = merge_local(&git, &base, &head, landing)?;
     push_integration(&git, landing.base);
     Ok(LocalLanded::Merged { head: merged })
+}
+
+/// The branch a no-remote repository's landing goes onto: the one the person's
+/// own checkout is on. `None` when the repository has a remote, when the
+/// checkout is detached, or when it is on the run's integration branch (which
+/// shprd's own worktree then lands on, as before).
+pub fn checkout_target(repo: &Path, integration_branch: &str) -> Option<String> {
+    let git = Git::new(repo);
+    if crate::worktree::has_remote(&git) {
+        return None;
+    }
+    git.current_branch()
+        .ok()
+        .flatten()
+        .filter(|branch| branch != integration_branch)
+}
+
+/// Lands one task onto the branch the person's own checkout is on, with no
+/// forge involved, and brings that checkout's working tree along.
+///
+/// The decision is [`land_local`]'s (already landed, `ask`, `checks`). The
+/// merge runs in the checkout itself, as a fast-forward when it can be, else a
+/// merge commit. Nothing of the person's is overwritten: a clash is found first
+/// with a trial merge that touches nothing, and uncommitted changes in a file
+/// the landing would touch end in [`LandError::CheckoutBusy`] before anything
+/// moves, so the task can land on a later pass.
+///
+/// # Errors
+///
+/// Fails when git cannot be driven, when the checkout is not on `landing.base`
+/// or is in the way, or when the merge conflicts.
+pub fn land_local_checkout(
+    repo: &Path,
+    landing: &LocalLanding<'_>,
+    policy: MergePolicy,
+    approved: bool,
+    checks_passed: bool,
+) -> Result<LocalLanded, LandError> {
+    let git = Git::new(repo);
+    if git.current_branch()?.as_deref() != Some(landing.base) {
+        return Err(LandError::CheckoutBusy { files: Vec::new() });
+    }
+    let head = git.rev_parse_branch(landing.branch)?;
+    let base = git.head_sha()?;
+    if let Some(reached) = already_landed(&git, &head, &base, landing.has_work)? {
+        return Ok(match reached {
+            Reached::AlreadyMerged => LocalLanded::AlreadyMerged { head },
+            Reached::SquashMerged => LocalLanded::SquashMerged {
+                base: landing.base.to_string(),
+                head,
+            },
+            Reached::NothingToMerge => LocalLanded::NothingToMerge {
+                base: landing.base.to_string(),
+                head,
+            },
+        });
+    }
+    let reason = match policy {
+        MergePolicy::Auto => None,
+        MergePolicy::Ask if approved => None,
+        MergePolicy::Ask => Some(WaitReason::Approval),
+        MergePolicy::Checks if checks_passed => None,
+        MergePolicy::Checks => Some(WaitReason::Checks),
+    };
+    if let Some(reason) = reason {
+        return Ok(LocalLanded::Waiting { reason, head });
+    }
+    if let Some(files) = trial_conflicts(&git, &base, &head) {
+        return Err(LandError::Conflict {
+            commit: head,
+            files,
+            pr: None,
+        });
+    }
+    let can_fast_forward = git
+        .run(&["merge-base", "--is-ancestor", &base, &head])
+        .is_ok();
+    let in_the_way = checkout_in_the_way(&git, &base, &head, can_fast_forward)?;
+    if !in_the_way.is_empty() {
+        return Err(LandError::CheckoutBusy { files: in_the_way });
+    }
+    let message = format!(
+        "{}: merge {} into {}",
+        landing.task, landing.branch, landing.base
+    );
+    let result = if can_fast_forward {
+        git.run(&["merge", "--ff-only", &head])
+    } else {
+        git.run(&["merge", "--no-ff", "--no-edit", "-m", &message, &head])
+    };
+    if let Err(cause) = result {
+        // Never `reset --hard` here: the checkout is the person's, and a
+        // blanket reset would take their uncommitted work with it.
+        let files = git
+            .run(&["diff", "--name-only", "-z", "--diff-filter=U"])
+            .map(|raw| split_nul(&raw))
+            .unwrap_or_default();
+        let _ = git.run(&["merge", "--abort"]);
+        if git.head_sha().ok().as_deref() != Some(base.as_str()) {
+            return Err(LandError::NotRestored { expected: base });
+        }
+        if files.is_empty() {
+            return Err(LandError::Git(cause));
+        }
+        return Err(LandError::Conflict {
+            commit: head,
+            files,
+            pr: None,
+        });
+    }
+    Ok(LocalLanded::Merged {
+        head: git.head_sha()?,
+    })
+}
+
+/// The files of the person's checkout a landing of `head` would trample: the
+/// ones with uncommitted changes that the landing also changes. A merge commit
+/// is built from the index, so when `head` cannot fast-forward, anything
+/// staged is in the way too.
+fn checkout_in_the_way(
+    git: &Git,
+    base: &str,
+    head: &str,
+    can_fast_forward: bool,
+) -> Result<Vec<String>, GitError> {
+    let cut = git.run(&["merge-base", base, head])?;
+    let touched: std::collections::BTreeSet<String> =
+        split_nul(&git.run(&["diff", "--name-only", "-z", &cut, head])?)
+            .into_iter()
+            .collect();
+    let raw = git.run(&["status", "--porcelain", "-z", "--untracked-files=all"])?;
+    let mut fields = raw.split('\0');
+    let mut busy = std::collections::BTreeSet::new();
+    while let Some(entry) = fields.next() {
+        let (Some(status), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        let mut paths = vec![path.to_string()];
+        if status.contains(['R', 'C']) {
+            paths.extend(fields.next().map(str::to_string));
+        }
+        let staged = !status.starts_with([' ', '?']);
+        for path in paths {
+            if touched.contains(&path) || (staged && !can_fast_forward) {
+                busy.insert(path);
+            }
+        }
+    }
+    Ok(busy.into_iter().collect())
 }
 
 /// Pushes the integration branch to the repository's remote, when it has one.
@@ -2200,6 +2371,107 @@ mod tests {
         let fixture = LocalFixture::new("the task's work\n");
         let git = Git::new(&fixture.root);
         assert!(!uses_forge(&git, |host| panic!("asked about {host}")));
+    }
+
+    /// A landing of the task onto `main`, the branch the fixture's checkout is on.
+    fn onto_main<'a>(branch: &'a str) -> LocalLanding<'a> {
+        LocalLanding {
+            task: "T1",
+            branch,
+            base: "main",
+            has_work: true,
+        }
+    }
+
+    #[test]
+    fn a_no_remote_landing_goes_onto_the_checkouts_branch_and_its_working_tree() {
+        let fixture = LocalFixture::new("the task's work\n");
+        assert_eq!(
+            checkout_target(&fixture.root, "integration/m9").as_deref(),
+            Some("main")
+        );
+        let landed = match land_local_checkout(
+            &fixture.root,
+            &onto_main("shprd/r1/T1"),
+            MergePolicy::Auto,
+            false,
+            true,
+        ) {
+            Ok(landed) => landed,
+            Err(err) => panic!("a clean checkout must take the landing: {err}"),
+        };
+        assert_eq!(
+            landed,
+            LocalLanded::Merged {
+                head: fixture.task_head.clone()
+            }
+        );
+        assert_eq!(
+            fixture.rev(&fixture.root.clone(), "refs/heads/main"),
+            fixture.task_head
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("a.txt")).unwrap_or_default(),
+            "the task's work\n",
+            "the person's folder has the work"
+        );
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_dirty_checkout_in_the_landings_way_is_left_alone_and_the_landing_waits() {
+        let fixture = LocalFixture::new("the task's work\n");
+        std::fs::write(fixture.root.join("a.txt"), "my own edit\n").expect("write");
+        let err = match land_local_checkout(
+            &fixture.root,
+            &onto_main("shprd/r1/T1"),
+            MergePolicy::Auto,
+            false,
+            true,
+        ) {
+            Ok(landed) => panic!("a dirty file in the way must stop the landing: {landed:?}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, LandError::CheckoutBusy { files } if files == &["a.txt".to_string()]),
+            "{err:?}"
+        );
+        assert_eq!(
+            fixture.rev(&fixture.root.clone(), "refs/heads/main"),
+            fixture.seed
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("a.txt")).unwrap_or_default(),
+            "my own edit\n",
+            "nothing was overwritten"
+        );
+    }
+
+    #[test]
+    fn dirty_files_the_landing_does_not_touch_do_not_stop_it() {
+        let fixture = LocalFixture::new("the task's work\n");
+        std::fs::write(fixture.root.join("notes.txt"), "mine\n").expect("write");
+        let landed = land_local_checkout(
+            &fixture.root,
+            &onto_main("shprd/r1/T1"),
+            MergePolicy::Auto,
+            false,
+            true,
+        );
+        assert!(
+            matches!(landed, Ok(LocalLanded::Merged { .. })),
+            "{landed:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("notes.txt")).unwrap_or_default(),
+            "mine\n"
+        );
+    }
+
+    #[test]
+    fn a_repository_with_a_remote_has_no_checkout_target() {
+        let fixture = Fixture::new("shprd/r1/T1");
+        assert_eq!(checkout_target(&fixture.root, "integration/m9"), None);
     }
 
     #[test]

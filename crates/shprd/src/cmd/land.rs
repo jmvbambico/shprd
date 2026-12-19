@@ -322,6 +322,39 @@ fn land_task_local(
     // meanwhile would move the branch under the merge.
     let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let layout = resolve_layout(Some(&home), &ctx.root)?;
+    let policy = config.land.policy_for(&run.integration_branch);
+    // A repository with no remote lands on the branch the person's own
+    // checkout is on, so the work is in their folder without a manual merge.
+    if let Some(target) = land::checkout_target(&ctx.root, &run.integration_branch) {
+        let landing = land::LocalLanding {
+            task: task_id,
+            branch,
+            base: &target,
+            has_work,
+        };
+        let landed = match land::land_local_checkout(
+            &ctx.root,
+            &landing,
+            policy,
+            approved,
+            local_checks_passed(task),
+        ) {
+            Ok(landed) => landed,
+            Err(err @ land::LandError::Conflict { .. }) => {
+                record_conflict(ctx, task, task_id, &target, &err)?;
+                return Err(CliError::Invalid(anyhow!(conflict_message(task_id, &err))));
+            }
+            Err(err @ land::LandError::CheckoutBusy { .. }) => {
+                return Err(CliError::Invalid(anyhow!(err.plain(task_id))));
+            }
+            Err(err) => return Err(CliError::other(anyhow!(err.plain(task_id)))),
+        };
+        record_local_landing(ctx, events, task_id, &target, &landed)?;
+        if !ctx.json {
+            println!("{}", local_landing_line(task_id, &target, &landed));
+        }
+        return Ok(());
+    }
     let worktree = integrate::open_integration_branch(
         &ctx.root,
         &layout,
@@ -331,7 +364,6 @@ fn land_task_local(
         base,
     )
     .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;
-    let policy = config.land.policy_for(&run.integration_branch);
     let landing = land::LocalLanding {
         task: task_id,
         branch,
