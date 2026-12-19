@@ -1337,7 +1337,34 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
         dir.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+    // The engine's own merges (an update, a landing) run in these repositories
+    // with no identity of ours: a CI runner has none, so give the repo one.
+    if args.first() == Some(&"init") {
+        for (key, value) in [
+            ("user.name", "shprd tests"),
+            ("user.email", "tests@example.invalid"),
+        ] {
+            git_in(dir, &["config", key, value]);
+        }
+    }
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Gives `repo` a bare remote named `origin`, so a landing goes to the run's
+/// integration branch rather than the person's own checkout.
+fn add_remote(repo: &Path) -> TempDir {
+    let remote = TempDir::new().expect("remote dir");
+    git_in(remote.path(), &["init", "--bare", "-b", "main"]);
+    git_in(
+        repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &remote.path().display().to_string(),
+        ],
+    );
+    remote
 }
 
 /// Appends one event to `fixture`'s log as `actor`, the way a verb would.
@@ -1405,9 +1432,11 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
     // task back by itself, with the reviewer's findings in the new brief, and
     // the attempt after it lands under `auto` with no hand work at all.
     let fixture = Fixture::plain(vec![started(), added(2, "A")]);
-    // A repository a landing can merge into: no remote, so the run's own
-    // integration worktree is where `auto` lands.
+    // A repository a landing can merge into. It has a remote, so the run's own
+    // integration worktree is where `auto` lands (a repository with none lands
+    // on the person's own branch instead).
     git_in(&fixture.repo, &["init", "-b", "main"]);
+    let _remote = add_remote(&fixture.repo);
     std::fs::write(fixture.repo.join("seed.txt"), "the seed\n").expect("write the seed");
     git_in(&fixture.repo, &["add", "seed.txt"]);
     git_in(&fixture.repo, &["commit", "-m", "seed"]);
@@ -4065,6 +4094,11 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
     // very same pass: one task's failed landing never starves another's.
     let fixture = Fixture::plain(vec![started()]);
     let [(tree_a, head_a), (tree_b, head_b)] = clashing_and_clean(&fixture);
+    // A forge landing is a repository with a remote: the fixture has `origin`.
+    assert!(
+        git_in(&fixture.repo, &["remote", "get-url", "origin"]).ends_with("origin.git"),
+        "the fixture repository has a remote"
+    );
     // The integration branch the protected-path check diffs against.
     git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
     let mut log = Vec::new();
@@ -6111,6 +6145,74 @@ fn a_clash_sent_back_is_resolved_by_a_worker_and_only_the_resolution_is_reviewed
         std::fs::read_to_string(fixture.repo.join("shared.txt")).expect("landed"),
         "mine and theirs\n"
     );
+}
+
+/// `ready_repo` with a remote, where the integration branch (the base a task
+/// lands on) moves on by one commit writing `file`, and `main` stays put.
+fn ready_repo_with_remote(
+    tasks: &[(&str, &str, &str)],
+    file: &str,
+    body: &str,
+) -> (Fixture, TempDir) {
+    let fixture = ready_repo(tasks);
+    let remote = add_remote(&fixture.repo);
+    main_moves(&fixture, file, body);
+    git_in(&fixture.repo, &["branch", "-f", "integration/m8", "main"]);
+    git_in(&fixture.repo, &["reset", "--hard", "HEAD~1"]);
+    git_in(&fixture.repo, &["push", "origin", "main"]);
+    (fixture, remote)
+}
+
+#[test]
+fn with_a_remote_a_task_behind_the_integration_branch_is_updated_checked_and_landed() {
+    let (fixture, _remote) =
+        ready_repo_with_remote(&[("A", "a.txt", "a\n")], "other.txt", "landed meanwhile\n");
+    let worker = update_worker(&fixture, &["test -f other.txt && test -f a.txt"]);
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    assert_eq!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "{:?}",
+        fixture.events().iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    assert!(gate_findings(&fixture, "integrate").is_empty());
+    assert!(gate_findings(&fixture, "ci").is_empty());
+    assert!(fixture.state().escalations.is_empty());
+    for file in ["a.txt", "other.txt"] {
+        git_in(
+            &fixture.repo,
+            &["cat-file", "-e", &format!("integration/m8:{file}")],
+        );
+    }
+}
+
+#[test]
+fn with_a_remote_an_update_whose_checks_fail_sends_the_task_back_with_the_output() {
+    let (fixture, _remote) =
+        ready_repo_with_remote(&[("A", "a.txt", "a\n")], "other.txt", "landed meanwhile\n");
+    let worker = update_worker(&fixture, &["echo boom-after-merge >&2; exit 1"]);
+    let _ = worker.tick();
+    let failed = gate_findings(&fixture, "ci");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("boom-after-merge"), "{failed:?}");
+    assert_ne!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated
+    );
+}
+
+#[test]
+fn with_a_remote_a_clash_with_the_integration_branch_is_sent_back_with_the_files() {
+    let (fixture, _remote) =
+        ready_repo_with_remote(&[("A", "shared.txt", "mine\n")], "shared.txt", "theirs\n");
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("shared.txt"), "{clashes:?}");
+    assert_eq!(git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]), before);
+    assert!(fixture.state().asks.values().all(|ask| ask.task != "A"));
 }
 
 #[test]
