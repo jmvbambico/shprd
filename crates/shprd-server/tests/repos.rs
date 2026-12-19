@@ -1266,3 +1266,29 @@ async fn a_folder_replaced_in_place_is_resolved_again() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert!(again.root.ends_with("shop") || !again.id.is_empty());
 }
+
+#[tokio::test]
+async fn a_repository_reinitialised_in_place_is_resolved_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (_dir, shop) = repo_folder("shop");
+    let git = Path::new(&shop).join(".git");
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let registry = service.registry();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The metadata is deleted and made again: same path, a different repository.
+    // The old one is kept alive so the new directory cannot reuse its inode.
+    let old = Path::new(&shop).join("old-git");
+    std::fs::rename(&git, &old).unwrap();
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // A `.git` swapped for a file (a linked worktree) is a change too.
+    std::fs::remove_dir_all(&git).unwrap();
+    std::fs::write(&git, "gitdir: /elsewhere\n").unwrap();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}

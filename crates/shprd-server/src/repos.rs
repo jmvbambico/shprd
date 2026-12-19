@@ -107,6 +107,34 @@ impl std::fmt::Debug for RepoParts {
     }
 }
 
+/// What identifies a repository's own metadata on disk: stable while the
+/// repository lives, different once its `.git` is replaced or re-initialised.
+#[derive(Clone, PartialEq, Eq)]
+struct GitIdentity {
+    /// Device and inode of `.git`, and for a `.git` file (a linked worktree)
+    /// its size and modification time.
+    git: (u64, u64, Option<(u64, i64, i64)>),
+    /// Device and inode of `.git/HEAD` (absent for a `.git` file).
+    head: Option<(u64, u64)>,
+}
+
+/// The identity of the repository metadata under `root`, or `None` when there
+/// is no `.git` there.
+fn git_identity(root: &Path) -> Option<GitIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let git = std::fs::metadata(root.join(".git")).ok()?;
+    let file = git
+        .is_file()
+        .then(|| (git.size(), git.mtime(), git.mtime_nsec()));
+    let head = std::fs::metadata(root.join(".git").join("HEAD"))
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    Some(GitIdentity {
+        git: (git.dev(), git.ino(), file),
+        head,
+    })
+}
+
 /// One registered repository.
 pub(crate) struct Slot {
     /// The stable id: `<name>-<hash>`, the name of its data directory.
@@ -279,7 +307,7 @@ pub struct Registry {
     /// repeat register is a map read plus a few cheap stats: no lock, no git.
     /// An entry is only used while its slot is registered and the folder still
     /// resolves, by stat alone, to the same place under the same repository.
-    folders: RwLock<std::collections::HashMap<PathBuf, (PathBuf, String)>>,
+    folders: RwLock<std::collections::HashMap<PathBuf, (PathBuf, String, GitIdentity)>>,
     /// Whether the service is running its ticks yet.
     ticking: AtomicBool,
     global: Router,
@@ -413,7 +441,7 @@ impl Registry {
     /// The registered repository a folder was last resolved to, if its slot is
     /// still served.
     fn cached(&self, folder: &Path) -> Option<RepoInfo> {
-        let (canon, id) = self.folders.read().ok()?.get(folder).cloned()?;
+        let (canon, id, ident) = self.folders.read().ok()?.get(folder).cloned()?;
         let slot = self.slots.read().ok()?.get(&id).cloned()?;
         // The folder must still be the same place (moved, replaced or relinked
         // folders differ here) ...
@@ -429,7 +457,9 @@ impl Registry {
             }
             dir = dir.parent()?;
         }
-        if !slot.canon.join(".git").exists() {
+        // The repository's own metadata must be the same one that was resolved
+        // (deleted and re-initialised, or swapped in place, differs here).
+        if git_identity(&slot.canon)? != ident {
             return None;
         }
         Some(info(&slot))
@@ -440,8 +470,14 @@ impl Registry {
         let Ok(canon) = std::fs::canonicalize(folder) else {
             return;
         };
+        let Some(slot) = self.slots.read().ok().and_then(|s| s.get(id).cloned()) else {
+            return;
+        };
+        let Some(ident) = git_identity(&slot.canon) else {
+            return;
+        };
         if let Ok(mut folders) = self.folders.write() {
-            folders.insert(folder.to_path_buf(), (canon, id.to_string()));
+            folders.insert(folder.to_path_buf(), (canon, id.to_string(), ident));
         }
     }
 
