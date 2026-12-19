@@ -3083,6 +3083,36 @@ mod tests {
         );
         assert_eq!(pi.len(), 2);
         assert!(pi[0].1 < pi[1].1);
+        let agy = at(
+            &[
+                serde_json::json!({"type": "USER_INPUT", "created_at": "2026-12-19T09:56:00.000Z",
+                    "content": "<USER_REQUEST>also this</USER_REQUEST>"}),
+                serde_json::json!({"type": "PLANNER_RESPONSE", "created_at": "2026-12-19T09:57:00.000Z",
+                    "content": "done"}),
+            ],
+            TranscriptFormat::AntigravityJsonl,
+        );
+        assert_eq!(agy.len(), 2);
+        assert!(agy[0].1.is_some() && agy[0].1 < agy[1].1);
+    }
+
+    #[test]
+    fn an_opencode_mid_turn_message_keeps_its_own_send_time() {
+        // Both of OpenCode's shapes (folder and database) fold a header and its
+        // parts through `fold_opencode`, and the header's `time.created` is
+        // the send time.
+        let user = super::fold_opencode(
+            &serde_json::json!({"role": "user", "time": {"created": 1_797_674_160_000_i64}}),
+            &[serde_json::json!({"type": "text", "text": "also this"})],
+        )
+        .unwrap();
+        let reply = super::fold_opencode(
+            &serde_json::json!({"role": "assistant", "time": {"created": 1_797_674_220_000_i64}}),
+            &[serde_json::json!({"type": "text", "text": "done"})],
+        )
+        .unwrap();
+        assert_eq!(user.role, Role::User);
+        assert!(user.at_ms.is_some() && user.at_ms < reply.at_ms);
     }
 
     #[test]
