@@ -680,7 +680,6 @@ impl shprd_server::ChatWriter for HostChat {
                     let key = match key {
                         shprd_server::TermKey::Down => shprd_mux::Key::Down,
                         shprd_server::TermKey::Enter => shprd_mux::Key::Enter,
-                        shprd_server::TermKey::Right => shprd_mux::Key::Right,
                         shprd_server::TermKey::Space => shprd_mux::Key::Char(' '),
                         other => return Err(format!("{other:?} is not a key an answer presses")),
                     };

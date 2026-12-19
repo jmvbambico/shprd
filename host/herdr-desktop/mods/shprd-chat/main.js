@@ -779,6 +779,7 @@ export default class Chat extends View {
     this.slot = now;
     this.slotSince = Date.now();
     this.chat = settle(kept?.chat) ?? empty(this.space ?? COORDINATOR);
+    this.syncDialog();
     this.syncHandles();
     this.win = WINDOW;
     this.topMsg = null;

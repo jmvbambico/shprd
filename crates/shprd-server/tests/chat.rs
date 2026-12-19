@@ -1617,12 +1617,15 @@ async fn a_three_question_dialog_is_answered_in_order_with_ticks_words_and_a_sub
                 // Q1: Render.
                 Key(TermKey::Down),
                 Key(TermKey::Enter),
-                // Q2: Logs (row 0) and Alerts (row 2), then on to the next tab.
+                // Q2: Logs (row 0) and Alerts (row 2), then down past "Type
+                // something" (row 3) to Next (row 4), and Enter.
                 Key(TermKey::Space),
                 Key(TermKey::Down),
                 Key(TermKey::Down),
                 Key(TermKey::Space),
-                Key(TermKey::Right),
+                Key(TermKey::Down),
+                Key(TermKey::Down),
+                Key(TermKey::Enter),
                 // Q3: words, on the row after the two options.
                 Key(TermKey::Down),
                 Key(TermKey::Down),
@@ -1684,7 +1687,7 @@ async fn a_dialog_answered_in_the_terminal_meanwhile_presses_nothing_and_its_car
     assert!(fixture.chat("coordinator", "").await.body["question"].is_null());
 }
 
-/// A lone pick-several question is a dialog with a Submit tab too.
+/// A lone pick-several question has the Next row and the review tab too.
 #[tokio::test]
 async fn a_lone_pick_several_question_ticks_rows_then_moves_on_and_submits() {
     let fixture = Fixture::new("claude");
@@ -1711,8 +1714,51 @@ async fn a_lone_pick_several_question_ticks_rows_then_moves_on_and_submits() {
             vec![
                 AnswerStep::Key(TermKey::Down),
                 AnswerStep::Key(TermKey::Space),
-                AnswerStep::Key(TermKey::Right),
+                // Row 2 is "Type something", row 3 is Next.
+                AnswerStep::Key(TermKey::Down),
+                AnswerStep::Key(TermKey::Down),
                 AnswerStep::Key(TermKey::Enter),
+                // The review tab.
+                AnswerStep::Key(TermKey::Enter),
+            ]
+        )]
+    );
+}
+
+/// A pick-several question with a tick and words: the words go in the "Type
+/// something" row, then down one to Next.
+#[tokio::test]
+async fn a_pick_several_question_takes_ticks_and_words_together() {
+    let fixture = Fixture::new("claude");
+    fixture.write_session(fixture.repo.path(), "s1.jsonl", &[(true, "go")]);
+    fixture.append_line(json!({
+        "type": "assistant", "isSidechain": false,
+        "message": {"role": "assistant", "content": [{
+            "type": "tool_use", "id": "toolu_w", "name": "AskUserQuestion",
+            "input": {"questions": [{"header": "Extras", "question": "Which?", "multiSelect": true,
+                "options": [{"label": "A", "description": ""}, {"label": "B", "description": ""}]}]},
+        }]},
+    }));
+    let reply = fixture
+        .send(answer_call(
+            &fixture,
+            json!({"space": "coordinator", "id": "toolu_w", "answers": [{"options": [1], "text": "and C"}]}),
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    use AnswerStep::Key;
+    assert_eq!(
+        *fixture.recorder.answers.lock().unwrap(),
+        [(
+            None,
+            vec![
+                Key(TermKey::Space),
+                Key(TermKey::Down),
+                Key(TermKey::Down),
+                AnswerStep::Text("and C".to_string()),
+                Key(TermKey::Down),
+                Key(TermKey::Enter),
+                Key(TermKey::Enter),
             ]
         )]
     );

@@ -416,15 +416,17 @@ fn one_line(text: &str) -> String {
 /// presses them.
 ///
 /// A dialog of one pick-one question is [`answer_steps`]. Any other dialog is a
-/// row of tabs, one per question, then a *Submit* tab:
+/// row of tabs, one per question, then a review tab (claude 2.1.334, read from
+/// its question dialog: the review tab is hidden only for one pick-one question):
 ///
 /// - pick-one: Down to the row, Enter, which takes the answer and moves to the
 ///   next tab;
 /// - pick-several: Down to each picked row (in order) and Space to tick it, then
-///   Right to move to the next tab;
+///   Down to the question's own *Next* / *Submit* row (after the options and
+///   "Type something") and Enter, which moves to the next tab;
 /// - a typed answer: Down past the last option to the "Type something" row, the
-///   words, then Enter (pick-one) or Right (pick-several);
-/// - the *Submit* tab: Enter.
+///   words, then Enter (pick-one) or on to the *Next* row (pick-several);
+/// - the review tab: Enter on *Submit answers*.
 ///
 /// Every question needs an answer, a pick-one question takes one choice or
 /// words (not both), and a choice must be one the question lists; otherwise the
@@ -496,8 +498,12 @@ pub fn answer_plan(
             if let Some(text) = text {
                 steps.extend((row..question.options.len()).map(|_| AnswerStep::Key(TermKey::Down)));
                 steps.push(AnswerStep::Text(one_line(text)));
+                row = question.options.len();
             }
-            steps.push(AnswerStep::Key(TermKey::Right));
+            // The row after the options and "Type something" is the question's own
+            // Next / Submit row: Enter there takes the ticks and moves on.
+            steps.extend((row..question.options.len() + 1).map(|_| AnswerStep::Key(TermKey::Down)));
+            steps.push(AnswerStep::Key(TermKey::Enter));
         } else if let Some(index) = picked.first() {
             steps.extend(answer_steps(*index, None));
         } else {
@@ -747,9 +753,11 @@ pub(crate) fn answer(state: &AppState, body: &[u8]) -> Result<ChatAnswerReply, A
     };
     let dto = question_dto(&waiting);
     let steps = answer_plan(&dto, &request.answers).map_err(ApiReject::bad_request)?;
-    writer
-        .answer(space.target(), &steps)
-        .map_err(|reason| ApiReject::refused(format!("{reason}. Nothing was answered")))?;
+    writer.answer(space.target(), &steps).map_err(|reason| {
+        ApiReject::refused(format!(
+            "{reason}. Some keys may have reached the terminal: look at it before answering again"
+        ))
+    })?;
     state.hub.poke();
     Ok(ChatAnswerReply {
         space: space.name().to_owned(),
