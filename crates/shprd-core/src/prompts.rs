@@ -442,6 +442,15 @@ const ASSISTANT_M14_PRE_MODES: &str =
 const ASSISTANT_M14_PRE_MODES_DIGEST: &str =
     "45a9f7dd76d7d09a2c5bb96b0475c346360920f8835e16620e591db5ee3dfd51";
 
+/// The coordinator wording that only queued a task unless told to start it.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_START_DEFAULT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-start-default.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_START_DEFAULT`].
+const ASSISTANT_M14_PRE_START_DEFAULT_DIGEST: &str =
+    "9589f7bac254b414b1e17f9810c63e8f0b174502894331cd6001d4b411f799c9";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -461,6 +470,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
     ASSISTANT_M14_PRE_MODES_DIGEST,
+    ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -471,6 +481,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
     ASSISTANT_M14_PRE_MODES_DIGEST,
+    ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

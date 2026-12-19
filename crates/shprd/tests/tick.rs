@@ -777,6 +777,36 @@ fn the_pass_prints_a_document_a_script_can_read() {
     assert!(line.starts_with("ok nothing to advance"), "{line:?}");
 }
 
+/// A task added with `--queue` is held: a pass leaves it alone and spawns nothing.
+#[test]
+fn a_pass_leaves_a_queued_task_alone() {
+    let fixture = Fixture::new("auto");
+    fixture.start();
+    fixture.ok(&[
+        "agent",
+        "task",
+        "add",
+        "--id",
+        "Q1",
+        "--title",
+        "a task",
+        "--scope",
+        "task-Q.txt",
+        "--acceptance",
+        "it works",
+        "--queue",
+    ]);
+    fixture.script_forge(&serde_json::json!({}));
+    let line = fixture.ok(&["tick", "--once"]);
+    assert!(line.starts_with("ok nothing to advance"), "{line:?}");
+    let spawned = fixture
+        .events()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::Spawned { .. }))
+        .count();
+    assert_eq!(spawned, 0, "a queued task is not started");
+}
+
 /// Two passes at the same moment plan the same start. One starts the task; the
 /// other finds it running and leaves it alone, quietly: exactly one spawn, no
 /// failed step and no "Waiting:" line.

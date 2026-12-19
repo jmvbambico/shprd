@@ -710,7 +710,7 @@ fn an_untouched_pre_shpr83_assistant_is_upgraded() {
 const PINNED: [(&str, &str); 4] = [
     (
         "assistant",
-        "ecf9614622abd56368c5dfe9a84fdec043cc31ff6fd6f927ea01c50cc1befcbd",
+        "541294aa475f219726b3602d9a233e37e5362b5e8637818be0dd4d642b2452ed",
     ),
     (
         "worker",
@@ -1158,13 +1158,13 @@ fn the_coordinator_prompt_does_plain_asks_and_splits_queue_from_start() {
         "plainly ask you to make the change yourself",
         "\"Fix the typo in the readme, you do it\" you do yourself",
         "\"Add a login page\" becomes a task",
-        "A task you add is only queued",
+        "A task you add starts by default",
         "\"queue it\"",
-        "\"start it\"",
-        "`--start`",
+        "\"don't start yet\"",
+        "`--queue`",
         "`shprd agent task start <ID>`",
         "say which in your one-line reply",
-        "Never start a task the person only asked you to queue",
+        "Never start a task the person asked you to queue",
     ] {
         assert!(
             text.contains(needed),
@@ -1191,6 +1191,31 @@ fn the_pre_modes_coordinator_words_are_retired_and_upgrade() {
     std::fs::create_dir_all(temp.path()).expect("dir");
     std::fs::write(temp.path().join("assistant.md"), ASSISTANT_M14_PRE_MODES)
         .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-37: the wording that only queued a task by default is retired and upgrades.
+#[test]
+fn the_queue_by_default_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_START_DEFAULT.as_bytes()),
+        ASSISTANT_M14_PRE_START_DEFAULT_DIGEST
+    );
+    assert!(
+        shipped
+            .old
+            .contains(&ASSISTANT_M14_PRE_START_DEFAULT_DIGEST)
+    );
+    assert!(ASSISTANT_M14_PRE_START_DEFAULT != shipped.text);
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_START_DEFAULT,
+    )
+    .expect("an old install");
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }

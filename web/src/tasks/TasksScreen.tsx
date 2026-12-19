@@ -526,8 +526,8 @@ function AddTask({
   const id = useId();
   const check = newTask({ title, scope, acceptance, deps: after, mode }, known);
 
-  /** Enter (or the form's submit) only adds; Ctrl+S, or the second button, adds and starts. */
-  async function submit(event: FormEvent, start = false) {
+  /** Enter (or the form's submit) adds and starts; Ctrl+S, or the second button, only adds. */
+  async function submit(event: FormEvent, start = true) {
     event.preventDefault();
     if (sending) {
       return;
@@ -571,7 +571,7 @@ function AddTask({
       onSubmit={(event) => void submit(event)}
       onKeyDown={(event) => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-          void submit(event, true);
+          void submit(event, false);
         }
       }}
       aria-label="New task"
@@ -631,17 +631,17 @@ function AddTask({
         <button type="button" className="plain-button" onClick={onCancel}>
           Cancel
         </button>
-        <button type="submit" className="plain-button" disabled={sending} title="Queue it; Start it later from its row">
-          {sending ? "Adding…" : "Add task (Enter)"}
-        </button>
         <button
           type="button"
-          className="primary-button"
+          className="plain-button"
           disabled={sending}
-          title="Add it and start it now"
-          onClick={(event) => void submit(event, true)}
+          title="Add it and leave it waiting; Start it later from its row"
+          onClick={(event) => void submit(event, false)}
         >
-          Add and start (Ctrl+S)
+          Add only (Ctrl+S)
+        </button>
+        <button type="submit" className="primary-button" disabled={sending} title="Add it and start it now">
+          {sending ? "Adding…" : "Add and start (Enter)"}
         </button>
       </div>
     </form>
