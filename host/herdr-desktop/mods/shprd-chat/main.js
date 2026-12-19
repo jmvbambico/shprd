@@ -71,6 +71,8 @@ import {
   empty,
   excerptOf,
   splitQuote,
+  clipLines,
+  quoteHeight,
   firstCard,
   keyAction,
   lineCount,
@@ -2241,8 +2243,13 @@ export default class Chat extends View {
     this.handles.sync(this.win ?? WINDOW, this.chat?.messages?.length ?? 0);
   }
 
-  /** The quote a sent reply carries, compact above the person's words. */
+  /**
+   * The quote a sent reply carries, compact above the person's words: the author
+   * on a line of its own, then the quoted words as plain text clipped to two whole
+   * lines (ending in an ellipsis), with the accent bar along the whole quote.
+   */
   quoted(t, key, quote) {
+    const lines = clipLines(quote.excerpt, this.quoteChars(46), 2);
     return h_flex()
       .id(`chat-quoted-${key}`)
       .w_full()
@@ -2251,9 +2258,19 @@ export default class Chat extends View {
       .gap(6)
       .text_size(TEXT.label)
       .text_color(t.muted)
-      .child(div().w(3).h(14).flex_none().rounded(2).bg(t.accent))
-      .when(quote.author !== "", (el) => el.child(div().flex_none().font_medium().text_color(t.foreground).child(quote.author)))
-      .child(div().flex_1().min_w(0).max_h(32).overflow_hidden().child(quote.excerpt));
+      .child(div().w(3).h(quoteHeight(quote.author !== "", lines.length)).flex_none().rounded(2).bg(t.accent))
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .when(quote.author !== "", (el) => el.child(div().truncate().font_medium().text_color(t.foreground).child(quote.author)))
+          .children(lines.map((line) => div().whitespace_nowrap().truncate().child(line))),
+      );
+  }
+
+  /** How many label-size characters fit on a line of a quote, `pad` px of the pane being taken by the rest. */
+  quoteChars(pad) {
+    return Math.max(12, Math.floor((Math.min(Number(this.width) || 560, 560) - 2 * GUTTER - 24 - pad) / 6.5));
   }
 
   /** The files a sent message carried, as chips inside its bubble: a name that opens the file on a click. */
@@ -2591,6 +2608,7 @@ export default class Chat extends View {
   /** The strip above the words: who wrote the message being replied to and an excerpt; a click shows it, × cancels. */
   quoteStrip(t) {
     if (!this.quote) return null;
+    const quoteLines = clipLines(this.quote.excerpt, this.quoteChars(60), 2);
     return h_flex()
       .id("chat-quote")
       .w_full()
@@ -2603,7 +2621,7 @@ export default class Chat extends View {
       .rounded(RADIUS.control)
       .bg(t.raised)
       .text_size(TEXT.label)
-      .child(div().w(3).h(26).flex_none().rounded(2).bg(t.accent))
+      .child(div().w(3).h(quoteHeight(true, quoteLines.length)).flex_none().rounded(2).bg(t.accent))
       .child(
         v_flex()
           .id("chat-quote-body")
@@ -2612,7 +2630,7 @@ export default class Chat extends View {
           .cursor_pointer()
           .on_click(clickPress(() => this.showQuoted()))
           .child(div().truncate().font_medium().text_color(t.foreground).child(this.quote.author))
-          .child(div().max_h(32).overflow_hidden().text_color(t.muted).child(this.quote.excerpt)),
+          .children(quoteLines.map((line) => div().whitespace_nowrap().truncate().text_color(t.muted).child(line))),
       )
       .child(
         div()
