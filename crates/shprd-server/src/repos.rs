@@ -456,10 +456,10 @@ impl Registry {
         })?;
         // A repeat register is answered from the cache before the lock and
         // before any git call; the folder must still be there.
-        if let Some(found) = self.cached(folder) {
-            if folder.is_dir() {
-                return Ok(found);
-            }
+        if let Some(found) = self.cached(folder)
+            && folder.is_dir()
+        {
+            return Ok(found);
         }
         if !folder.is_dir() {
             return Err(format!(
