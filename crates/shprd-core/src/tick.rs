@@ -824,7 +824,11 @@ fn after_failed_review(
             Next::SendBack
         }
     } else {
-        gate::after_failure(task, allowed)
+        match gate::after_failure(task, allowed, input.config.review.must_fix) {
+            // A stall the coordinator answered with another round goes back.
+            Next::Escalate if gate::retry_granted_for(state, task, attempt) => Next::SendBack,
+            next => next,
+        }
     };
     match next {
         // A send-back is a spawn, so it takes a slot. An agent still listed as
@@ -1570,6 +1574,10 @@ mod tests {
             tick: Tick {
                 max_running,
                 ..Tick::default()
+            },
+            review: crate::config::Review {
+                rounds: 2,
+                ..Config::default().review
             },
             ..Config::default()
         }

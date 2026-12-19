@@ -132,16 +132,94 @@ pub fn latest_failed_review(task: &Task) -> Option<&GateResult> {
 pub enum Next {
     /// Send the task back to an agent for another attempt.
     SendBack,
-    /// Stop retrying and ask a human.
+    /// The review has stalled: tell the coordinator, who decides.
     Escalate,
 }
 
-/// Decides the next step after a failed review, given the allowed `rounds`.
+/// The key two findings are compared by: the same finding written twice reads
+/// the same however its case, spacing or detail changed.
+fn finding_key(finding: &Finding) -> String {
+    let words = |text: &str| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let at = finding.location.as_deref().map(words).unwrap_or_default();
+    format!("{}|{at}", words(&finding.title))
+}
+
+/// Whether the `newest` failed review repeats a finding the `previous` one
+/// already had: the same title at the same place. Only findings that block
+/// count, so a minor note coming back is not a stall.
+pub fn findings_repeat(previous: &[Finding], newest: &[Finding], must_fix: Severity) -> bool {
+    let blocking = |finding: &&Finding| {
+        !finding
+            .title
+            .starts_with(crate::review::PRE_EXISTING_PREFIX)
+            && rank(finding.severity) >= rank(must_fix)
+    };
+    let before: Vec<String> = previous.iter().filter(blocking).map(finding_key).collect();
+    newest
+        .iter()
+        .filter(blocking)
+        .any(|finding| before.contains(&finding_key(finding)))
+}
+
+/// The blocking findings the newest failed review of `task` shares with the
+/// failed review before it, when those two reviews are consecutive attempts.
 ///
-/// The task escalates once its failed review rounds reach the allowance, so
-/// `rounds` is the last round that still sends work back.
-pub fn after_failure(task: &Task, rounds: u32) -> Next {
-    if failed_review_rounds(task) >= rounds {
+/// Empty when the task has not had two failed reviews in a row, or when the
+/// newest one said something new.
+pub fn repeated_findings(task: &Task, must_fix: Severity) -> Vec<Finding> {
+    let failed: Vec<(u32, &GateResult)> = task
+        .attempts
+        .iter()
+        .filter_map(|attempt| {
+            attempt
+                .gates
+                .iter()
+                .rev()
+                .find(|gate| gate.gate == REVIEW_GATE)
+                .filter(|gate| !gate.passed)
+                .map(|gate| (attempt.n, gate))
+        })
+        .collect();
+    let [.., (before_n, before), (newest_n, newest)] = failed.as_slice() else {
+        return Vec::new();
+    };
+    // Consecutive: the attempt right after the one that failed with it.
+    if *newest_n != before_n.saturating_add(1) {
+        return Vec::new();
+    }
+    let seen: Vec<String> = before
+        .findings
+        .iter()
+        .filter(|finding| rank(finding.severity) >= rank(must_fix))
+        .map(finding_key)
+        .collect();
+    newest
+        .findings
+        .iter()
+        .filter(|finding| {
+            !finding
+                .title
+                .starts_with(crate::review::PRE_EXISTING_PREFIX)
+                && rank(finding.severity) >= rank(must_fix)
+                && seen.contains(&finding_key(finding))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Decides the next step after a failed review.
+///
+/// A failed review always sends the task back: the round count never stops the
+/// work. The stall guard is what asks the coordinator to look: the task stalls
+/// when `rounds` failed rounds are spent (`tasks.review_rounds`), or when the
+/// same blocking finding came back in two rounds in a row.
+pub fn after_failure(task: &Task, rounds: u32, must_fix: Severity) -> Next {
+    if failed_review_rounds(task) >= rounds || !repeated_findings(task, must_fix).is_empty() {
         Next::Escalate
     } else {
         Next::SendBack
@@ -876,6 +954,16 @@ pub fn granted_rounds(state: &RunState, task: &Task) -> u32 {
     u32::try_from(granted).unwrap_or(u32::MAX)
 }
 
+/// Whether the card of `attempt`'s stall was answered with another round: the
+/// answer that lets a task whose finding came back go on.
+pub fn retry_granted_for(state: &RunState, task: &Task, attempt: u32) -> bool {
+    state
+        .asks
+        .get(&(task.id.clone(), rounds_spent_ask(attempt)))
+        .and_then(|ask| ask.answer.as_ref())
+        .is_some_and(|answer| wants_another_round(&answer.text))
+}
+
 /// The review rounds `task` may spend: the configured allowance, plus one for
 /// every round a person granted by answering its card.
 pub fn allowance(state: &RunState, task: &Task, configured: u32) -> u32 {
@@ -959,7 +1047,7 @@ pub fn decide(
             seq: 0,
         });
     }
-    if after_failure(&after, policy.rounds) == Next::Escalate {
+    if after_failure(&after, policy.rounds, policy.must_fix) == Next::Escalate {
         events.push(EventKind::Escalated {
             task: Some(task.id.clone()),
             body: rounds_spent_body(&after, attempt, failed_review_rounds(&after)),
@@ -981,7 +1069,7 @@ mod tests {
         ESCALATION_ACTION, Next, REVIEW_GATE, ROUNDS_SPENT_OPTIONS, after_failure,
         answer_leaves_a_verb, answered_rounds_body, card_attempt, decide, failed_review_rounds,
         glob_matches, high_risk_globs_from_yaml, latest_failed_review, protected_line,
-        protected_undeclared, provenance, rounds_spent_answer, rounds_spent_ask, rounds_spent_body,
+        protected_undeclared, provenance, repeated_findings, rounds_spent_answer, rounds_spent_ask, rounds_spent_body,
         rounds_spent_followup, rounds_spent_prefix, rounds_spent_verb_ran,
         send_back_failure_prefix, verdict,
     };
@@ -1170,17 +1258,77 @@ mod tests {
     #[test]
     fn rounds_send_back_until_the_allowance_is_spent() {
         let one = task(vec![attempt(1, vec![gate(REVIEW_GATE, false)])]);
-        assert_eq!(after_failure(&one, 2), Next::SendBack);
-        assert_eq!(after_failure(&one, 1), Next::Escalate);
+        assert_eq!(after_failure(&one, 2, Severity::Major), Next::SendBack);
+        assert_eq!(after_failure(&one, 1, Severity::Major), Next::Escalate);
         let two = task(vec![
             attempt(1, vec![gate(REVIEW_GATE, false)]),
             attempt(2, vec![gate(REVIEW_GATE, false)]),
         ]);
-        assert_eq!(after_failure(&two, 2), Next::Escalate);
-        assert_eq!(after_failure(&two, 3), Next::SendBack);
+        assert_eq!(after_failure(&two, 2, Severity::Major), Next::Escalate);
+        assert_eq!(after_failure(&two, 3, Severity::Major), Next::SendBack);
         let none = task(Vec::new());
-        assert_eq!(after_failure(&none, 1), Next::SendBack);
-        assert_eq!(after_failure(&none, 0), Next::Escalate);
+        assert_eq!(after_failure(&none, 1, Severity::Major), Next::SendBack);
+        assert_eq!(after_failure(&none, 0, Severity::Major), Next::Escalate);
+    }
+
+    /// A failed review gate carrying one finding.
+    fn failed_with(title: &str, severity: Severity) -> GateResult {
+        let mut failed = gate(REVIEW_GATE, false);
+        failed.findings = vec![Finding {
+            severity,
+            title: title.to_string(),
+            location: Some(String::from("src/a.rs:1")),
+            detail: String::new(),
+        }];
+        failed
+    }
+
+    #[test]
+    fn the_same_finding_in_two_rounds_in_a_row_stalls_the_task() {
+        let repeated = task(vec![
+            attempt(1, vec![failed_with("Missing test", Severity::Major)]),
+            attempt(2, vec![failed_with("  missing   TEST ", Severity::Major)]),
+        ]);
+        assert_eq!(after_failure(&repeated, 6, Severity::Major), Next::Escalate);
+        assert_eq!(repeated_findings(&repeated, Severity::Major).len(), 1);
+        let new_one = task(vec![
+            attempt(1, vec![failed_with("Missing test", Severity::Major)]),
+            attempt(2, vec![failed_with("A bug", Severity::Major)]),
+        ]);
+        assert_eq!(after_failure(&new_one, 6, Severity::Major), Next::SendBack);
+        // A finding below the bar coming back is no stall.
+        let minor = task(vec![
+            attempt(1, vec![failed_with("Naming", Severity::Minor)]),
+            attempt(2, vec![failed_with("Naming", Severity::Minor)]),
+        ]);
+        assert_eq!(after_failure(&minor, 6, Severity::Major), Next::SendBack);
+        // Not consecutive: a round between did not carry it.
+        let gap = task(vec![
+            attempt(1, vec![failed_with("Missing test", Severity::Major)]),
+            attempt(2, vec![failed_with("A bug", Severity::Major)]),
+            attempt(3, vec![failed_with("Other", Severity::Major)]),
+        ]);
+        assert_eq!(after_failure(&gap, 6, Severity::Major), Next::SendBack);
+    }
+
+    #[test]
+    fn four_distinct_failed_rounds_still_send_back_under_six() {
+        let titles = ["one", "two", "three", "four"];
+        let task = task(
+            titles
+                .iter()
+                .enumerate()
+                .map(|(i, title)| {
+                    attempt(
+                        u32::try_from(i + 1).unwrap(),
+                        vec![failed_with(title, Severity::Major)],
+                    )
+                })
+                .collect(),
+        );
+        assert_eq!(failed_review_rounds(&task), 4);
+        assert_eq!(after_failure(&task, 6, Severity::Major), Next::SendBack);
+        assert_eq!(after_failure(&task, 4, Severity::Major), Next::Escalate);
     }
 
     /// A review source naming `request_seq` and the bytes it decided.

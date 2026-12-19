@@ -38,7 +38,7 @@ fn an_empty_file_resolves_to_the_built_in_values() {
     let resolved = resolve(&File::default(), &Request::default());
     assert_eq!(shown(&resolved, "tasks.merge"), "\"ask\"");
     assert_eq!(shown(&resolved, "tasks.max_running"), "4");
-    assert_eq!(shown(&resolved, "tasks.review_rounds"), "2");
+    assert_eq!(shown(&resolved, "tasks.review_rounds"), "6");
     assert_eq!(shown(&resolved, "tasks.must_fix"), "\"major\"");
     assert_eq!(shown(&resolved, "tasks.archive_after"), "14");
     assert_eq!(shown(&resolved, "tasks.archive_namespace"), "\"shprd/\"");
