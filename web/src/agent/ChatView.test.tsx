@@ -497,6 +497,8 @@ describe("a quote shows plain text", () => {
   const md = "**Changed now:**\n\n- **Review rounds**\n- `code` and [a link](http://x)\n\n# Head\n\n| a | b |\n|---|---|\n| 1 | 2 |";
   it("strips markdown markers and joins lines", () => {
     expect(plainText("**Changed now:**\n- **Review rounds**")).toBe("Changed now: Review rounds");
+    expect(plainText("before\n---\nafter")).toBe("before after");
+    expect(plainText("a\n***\n___\n- - -\nb")).toBe("a b");
     expect(excerptOf(md)).toBe("Changed now: Review rounds code and a link Head a b 1 2");
   });
   it("cleans a quote already sent with markers", () => {

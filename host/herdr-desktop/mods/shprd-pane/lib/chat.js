@@ -400,6 +400,7 @@ export const QUOTE_MAX = 200;
 export function plainText(text) {
   return String(text ?? "")
     .split("\n")
+    .filter((line) => !/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line))
     .filter((line) => !/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line) || !line.includes("|"))
     .map((line) =>
       line

@@ -268,6 +268,7 @@ export interface Quote {
 export function plainText(text: string): string {
   return text
     .split("\n")
+    .filter((line) => !/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line))
     .filter((line) => !(line.includes("|") && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)))
     .map((line) =>
       line

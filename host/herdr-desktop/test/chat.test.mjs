@@ -2271,6 +2271,8 @@ test("SHP-20: the coordinator's chat switches to its terminal whatever the tab i
 test("a quote is plain text, clipped to two whole lines ending in an ellipsis", async () => {
   const { plainText, excerptOf, clipLines, splitQuote } = await import("../mods/lib/chat.js");
   assert.equal(plainText("**Changed now:**\n- **Review rounds**"), "Changed now: Review rounds");
+  assert.equal(plainText("before\n---\nafter"), "before after");
+  assert.equal(plainText("a\n***\n___\n- - -\nb"), "a b");
   assert.equal(
     excerptOf("**Changed now:**\n\n- **Review rounds**\n- `code` [a link](http://x)\n\n# Head\n\n| a | b |\n|---|---|\n| 1 | 2 |"),
     "Changed now: Review rounds code a link Head a b 1 2",
