@@ -56,7 +56,7 @@
 //   `catch` drops the client, the next look rediscovers, and the panel fills in
 //   again.
 
-import { exec, home, readTextFile, shared, spaces } from "herdr";
+import { exec, home, readTextFile, setShared, shared, spaces } from "herdr";
 
 import { needsUserKey, settingNeedsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
@@ -933,6 +933,8 @@ export class Client {
     this.token = found.token;
     this.fetch = io.fetch ?? fetch;
     this.wait = io.wait ?? null;
+    /** While the window's reader is registering this folder: the promise, else null. */
+    this.registering = null;
   }
 
   /**
@@ -945,6 +947,7 @@ export class Client {
       folder: folder ?? null,
       repoId: repo?.id ?? null,
       dir: repo?.dir ?? this.serviceDir,
+      registering: null,
     });
     return next;
   }
@@ -1016,6 +1019,13 @@ export class Client {
       let text;
       try {
         answer = await this.fetch(url, init);
+        // A read that names a folder the window's reader has not registered yet (SHP-47) is
+        // refused as an unknown repo until its POST answers: ask again for a moment, so the
+        // pane never flashes a failure for a registration that is a few ms away.
+        for (let n = 0; n < 12 && answer.status === 404 && !write && !this.repoId && this.folder; n++) {
+          await new Promise((done) => setTimeout(done, 150));
+          answer = await this.fetch(url, init);
+        }
         // A conditional read whose version is current: nothing was sent, the
         // caller's copy stands ([`UNCHANGED`]).
         if (answer.status === 304) return UNCHANGED;
@@ -1415,15 +1425,24 @@ export async function attach(current, io = {}) {
   const folder = io.folder === undefined ? activeFolder() : io.folder;
   if (!current) {
     const found = await find();
-    return { client: found ? await shown(make(found), folder) : null, restarted: false };
+    return { client: found ? await shown(make(found), folder, io) : null, restarted: false };
   }
   const record = await readServiceRecord(serviceFile(current.serviceDir), read);
   if (!record || record.id !== current.id()) {
     const found = await find();
-    return { client: found ? await shown(make(found), folder) : null, restarted: true };
+    return { client: found ? await shown(make(found), folder, io) : null, restarted: true };
   }
   if ((folder ?? null) !== (current.folder ?? null)) {
-    return { client: await shown(current, folder), restarted: true };
+    return { client: await shown(current, folder, io), restarted: true };
+  }
+  if (folder && !current.repoId && !current.registering && io.register === true) {
+    // The reader's registration failed or answered no id: try again on this look.
+    return { client: await shown(current, folder, io), restarted: false };
+  }
+  if (folder && !current.repoId && !current.registering) {
+    // This client named the folder before the reader had published its id: take it now.
+    const entry = sharedRepo(current.id(), normalizeFolder(folder), io.get ?? shared);
+    if (entry) return { client: current.forFolder(folder, entry), restarted: true };
   }
   return { client: current, restarted: false };
 }
@@ -1433,7 +1452,7 @@ export async function attach(current, io = {}) {
  * copy sees it on this service. A folder that cannot be registered (not a folder)
  * is the error a panel shows.
  */
-async function shown(client, folder) {
+async function shown(client, folder, io = {}) {
   if (!folder) return client.forFolder(null);
   // The shown Herdr space is part of the key: a folder whose space was closed and added
   // again is a new space, and the service dropped the repository when the first one closed,
@@ -1444,14 +1463,77 @@ async function shown(client, folder) {
   } catch {
     space = "";
   }
-  const key = `${client.id()}|${normalizeFolder(folder)}|${space}`;
-  let repo = registered.get(key);
-  if (!repo) {
-    const answer = await client.forFolder(folder).register(folder);
-    repo = { id: answer?.id ?? null, dir: answer?.dir ?? null };
-    if (repo.id) registered.set(key, repo);
+  const folderKey = normalizeFolder(folder);
+  if (io.register !== true) {
+    // Every mod but the window's one reader (SHP-47): the repository id is read from
+    // the token the reader published. Until it is there the client names the folder
+    // (`?repo=<folder>`), which the service resolves once the reader has registered it;
+    // `attach` upgrades the client when the token appears.
+    const entry = sharedRepo(client.id(), folderKey, io.get ?? shared);
+    return entry ? client.forFolder(folder, entry) : client.forFolder(folder);
   }
-  return client.forFolder(folder, repo);
+  const key = `${client.id()}|${folderKey}|${space}`;
+  const repo = registered.get(key);
+  if (repo) {
+    publishRepo(client.id(), folderKey, repo, io);
+    return client.forFolder(folder, repo);
+  }
+  // The reader's first read does not wait for this: the client names the folder now, and
+  // takes the id and directory when the service answers (`registering`).
+  const next = client.forFolder(folder);
+  next.registering = client
+    .forFolder(folder)
+    .register(folder)
+    .then((answer) => {
+      const found = { id: answer?.id ?? null, dir: answer?.dir ?? null };
+      if (found.id) {
+        registered.set(key, found);
+        next.repoId = found.id;
+        next.dir = found.dir ?? next.dir;
+        publishRepo(client.id(), folderKey, found, io);
+      }
+    })
+    .finally(() => {
+      next.registering = null;
+    });
+  // A failure is the reader's to see (`Client.registered`); it is never an unhandled rejection.
+  next.registering.catch(() => {});
+  return next;
+}
+
+/** The shared key the reader publishes the repository ids it registered under. */
+export const REPOS = "board.repos";
+
+/** The `{id, dir}` the reader published for `key` on service `sid`, or null. */
+export function sharedRepo(sid, key, get = shared) {
+  let value = null;
+  try {
+    value = get(REPOS);
+  } catch {
+    return null;
+  }
+  const entry = value && value.sid === sid ? value.repos?.[key] : null;
+  return entry && typeof entry.id === "string" && entry.id !== "" ? { id: entry.id, dir: entry.dir ?? null } : null;
+}
+
+/** Publishes `repo` for `key` on `sid`, only when it moved: one write, then none. */
+export function publishRepo(sid, key, repo, io = {}) {
+  const get = io.get ?? shared;
+  const put = io.put ?? setShared;
+  const was = sharedRepo(sid, key, get);
+  if (was && was.id === repo.id && was.dir === (repo.dir ?? null)) return false;
+  let value = null;
+  try {
+    value = get(REPOS);
+  } catch {
+    value = null;
+  }
+  const repos = value && value.sid === sid ? { ...(value.repos ?? {}) } : {};
+  delete repos[key];
+  repos[key] = { id: repo.id, dir: repo.dir ?? null };
+  for (const old of Object.keys(repos).slice(0, -32)) delete repos[old];
+  put(REPOS, { sid, repos });
+  return true;
 }
 
 /** Forgets which repositories were registered, so the next look registers them again. */
