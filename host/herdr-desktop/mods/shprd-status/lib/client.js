@@ -1019,6 +1019,13 @@ export class Client {
       let text;
       try {
         answer = await this.fetch(url, init);
+        // A read that names a folder the window's reader has not registered yet (SHP-47) is
+        // refused as an unknown repo until its POST answers: ask again for a moment, so the
+        // pane never flashes a failure for a registration that is a few ms away.
+        for (let n = 0; n < 12 && answer.status === 404 && !write && !this.repoId && this.folder; n++) {
+          await new Promise((done) => setTimeout(done, 150));
+          answer = await this.fetch(url, init);
+        }
         // A conditional read whose version is current: nothing was sent, the
         // caller's copy stands ([`UNCHANGED`]).
         if (answer.status === 304) return UNCHANGED;
@@ -1462,7 +1469,7 @@ async function shown(client, folder, io = {}) {
     // the token the reader published. Until it is there the client names the folder
     // (`?repo=<folder>`), which the service resolves once the reader has registered it;
     // `attach` upgrades the client when the token appears.
-    const entry = sharedRepo(client.id(), folderKey);
+    const entry = sharedRepo(client.id(), folderKey, io.get ?? shared);
     return entry ? client.forFolder(folder, entry) : client.forFolder(folder);
   }
   const key = `${client.id()}|${folderKey}|${space}`;
