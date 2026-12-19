@@ -275,10 +275,11 @@ pub struct Registry {
     slots: RwLock<BTreeMap<String, Arc<Slot>>>,
     /// Serialises registration, so two requests for one folder make one slot.
     registering: Mutex<()>,
-    /// The slot id each folder asked for last resolved to, so a repeat register
-    /// is a map read: no lock, no git. A stale entry is harmless: it is only
-    /// used while its slot is still registered and the folder is still there.
-    folders: RwLock<std::collections::HashMap<PathBuf, String>>,
+    /// The folder's canonical path and the slot id it last resolved to, so a
+    /// repeat register is a map read plus a few cheap stats: no lock, no git.
+    /// An entry is only used while its slot is registered and the folder still
+    /// resolves, by stat alone, to the same place under the same repository.
+    folders: RwLock<std::collections::HashMap<PathBuf, (PathBuf, String)>>,
     /// Whether the service is running its ticks yet.
     ticking: AtomicBool,
     global: Router,
@@ -412,15 +413,35 @@ impl Registry {
     /// The registered repository a folder was last resolved to, if its slot is
     /// still served.
     fn cached(&self, folder: &Path) -> Option<RepoInfo> {
-        let id = self.folders.read().ok()?.get(folder).cloned()?;
-        let slots = self.slots.read().ok()?;
-        slots.get(&id).map(|slot| info(slot))
+        let (canon, id) = self.folders.read().ok()?.get(folder).cloned()?;
+        let slot = self.slots.read().ok()?.get(&id).cloned()?;
+        // The folder must still be the same place (moved, replaced or relinked
+        // folders differ here) ...
+        if std::fs::canonicalize(folder).ok()? != canon {
+            return None;
+        }
+        // ... inside the slot's repository, which must still be one, with no
+        // repository of its own started in between (a `git init` below it).
+        let mut dir = canon.as_path();
+        while dir != slot.canon {
+            if dir.join(".git").exists() {
+                return None;
+            }
+            dir = dir.parent()?;
+        }
+        if !slot.canon.join(".git").exists() {
+            return None;
+        }
+        Some(info(&slot))
     }
 
     /// Remembers that `folder` resolved to the slot `id`.
     fn remember(&self, folder: &Path, id: &str) {
+        let Ok(canon) = std::fs::canonicalize(folder) else {
+            return;
+        };
         if let Ok(mut folders) = self.folders.write() {
-            folders.insert(folder.to_path_buf(), id.to_string());
+            folders.insert(folder.to_path_buf(), (canon, id.to_string()));
         }
     }
 
@@ -456,9 +477,7 @@ impl Registry {
         })?;
         // A repeat register is answered from the cache before the lock and
         // before any git call; the folder must still be there.
-        if let Some(found) = self.cached(folder)
-            && folder.is_dir()
-        {
+        if let Some(found) = self.cached(folder) {
             return Ok(found);
         }
         if !folder.is_dir() {
