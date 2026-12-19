@@ -110,7 +110,7 @@ export class BoardReader {
   /** One conditional read of the shown repository's board, then the token. */
   async readOnce(cx) {
     try {
-      const next = await attach(this.client, { wait: (ms) => cx.sleep(ms), ...this.io });
+      const next = await attach(this.client, { wait: (ms) => cx.sleep(ms), ...this.io, register: true });
       if (!next.client) {
         this.client = null;
         return;
@@ -123,9 +123,23 @@ export class BoardReader {
       const client = this.client;
       const key = keyOf(client.folder);
       this.key = key;
-      if (client.folder) this.follow(cx, client);
+      // The first read names the folder and does not wait for the registration (SHP-47);
+      // the change file is followed once the service has said where it is.
+      const registering = client.registering;
+      if (client.folder && !registering) this.follow(cx, client);
+      else if (registering) registering.then(() => this.follow(cx, client), () => {});
       const held = this.boards.get(key) ?? null;
-      const answer = await client.state(typeof held?.version === "string" ? held.version : null);
+      const since = typeof held?.version === "string" ? held.version : null;
+      let answer;
+      try {
+        answer = await client.state(since);
+      } catch (err) {
+        // A folder the service has not registered yet is a 404: the registration is
+        // on its way, so ask again once it is there.
+        if (!registering || err?.status !== 404) throw err;
+        await registering;
+        answer = await client.state(since);
+      }
       const board = answer === UNCHANGED ? held : answer;
       if (!board || typeof board !== "object") return;
       if (answer !== UNCHANGED) {
