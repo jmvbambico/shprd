@@ -404,6 +404,94 @@ pub fn make_copy(repo: &Path, packet: &Path, head: &str) -> Result<PathBuf, CliE
     Ok(copy)
 }
 
+/// Starts the review copy's build output from the task worktree's, as a
+/// copy-on-write clone, so a reviewer that builds does not compile every
+/// dependency again into a second full `target/`.
+///
+/// Only a build tool's own cache folder is cloned: a `target/` that cargo tagged
+/// with `CACHEDIR.TAG`, the same test the janitor uses before removing one. The
+/// clone keeps the original modification times, so every source file the copy
+/// checked out is newer than the output built from the worker's tree and the
+/// build tool rebuilds the task's own code from the copy; only output nothing
+/// in the copy is newer than (third-party dependencies) is reused. A filesystem
+/// that cannot clone gets nothing rather than a full copy, and a clone that
+/// fails part way is removed: either way the reviewer builds from nothing, as
+/// before. Returns whether a clone was made.
+pub fn warm_copy(worktree: &Path, copy: &Path) -> bool {
+    let source = worktree.join("target");
+    let is_dir = std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_dir());
+    if !is_dir || !source.join("CACHEDIR.TAG").is_file() || !copy.is_dir() {
+        return false;
+    }
+    let dest = copy.join("target");
+    if dest.exists() {
+        return false;
+    }
+    // `-c` asks APFS for clonefile(2) and fails rather than copying bytes;
+    // GNU cp's `--reflink=always` is the same promise.
+    let clone_args: &[&str] = if cfg!(target_os = "macos") {
+        &["-c", "-R", "-p"]
+    } else {
+        &["--reflink=always", "-R", "-p"]
+    };
+    let cloned = std::process::Command::new("cp")
+        .args(clone_args)
+        .arg(&source)
+        .arg(&dest)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    // The clone is only safe while every record of what was built is older
+    // than the copy's checkout: cargo calls a unit fresh when its sources are
+    // older than its fingerprint, so a build in the task worktree that finished
+    // after the checkout would hand the reviewer the worker's binaries for the
+    // copy's code. `git worktree add` writes the copy's `.git` before it checks
+    // out a single file, so its time is the floor of every source's time.
+    let checked_out = std::fs::symlink_metadata(copy.join(".git")).and_then(|meta| meta.modified());
+    let safe = cloned
+        && checked_out
+            .as_ref()
+            .is_ok_and(|floor| newest_fingerprint(&dest).is_none_or(|newest| newest < *floor));
+    if !safe && dest.exists() {
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+    safe
+}
+
+/// The newest file modification time under any `.fingerprint` folder of a cargo
+/// build output (`target/<profile>/.fingerprint`, or one level deeper for a
+/// cross target), or `None` when it has none.
+fn newest_fingerprint(target: &Path) -> Option<std::time::SystemTime> {
+    fn newest_under(dir: &Path, newest: &mut Option<std::time::SystemTime>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                newest_under(&entry.path(), newest);
+            } else if let Ok(at) = meta.modified() {
+                *newest = Some(newest.map_or(at, |seen| seen.max(at)));
+            }
+        }
+    }
+    let mut newest = None;
+    let profiles = std::fs::read_dir(target).into_iter().flatten().flatten();
+    for profile in profiles.map(|entry| entry.path()) {
+        let nested = std::fs::read_dir(&profile).into_iter().flatten().flatten();
+        for dir in std::iter::once(profile.clone()).chain(nested.map(|entry| entry.path())) {
+            let fingerprint = dir.join(".fingerprint");
+            if fingerprint.is_dir() {
+                newest_under(&fingerprint, &mut newest);
+            }
+        }
+    }
+    newest
+}
+
 /// Throws the disposable copy of a packet away, and everything the reviewer did
 /// in it. Nothing to throw away is fine.
 pub fn discard_copy(repo: &Path, packet: &Path) {
@@ -2230,7 +2318,10 @@ pub fn review(
     // The reviewer gets a disposable copy of the code to build and run. A copy
     // that cannot be made is a warning, not a refusal: the diff is still there.
     let copy = match make_copy(&env.spawn.ctx.root, &dir, &head) {
-        Ok(_) => true,
+        Ok(copy) => {
+            warm_copy(Path::new(&attempt.worktree), &copy);
+            true
+        }
         Err(err) => {
             eprintln!("warning: no review copy: {err}");
             false
@@ -3703,6 +3794,60 @@ project_dirs = []
             "the branch is untouched"
         );
         discard_copy(&ctx.root, &report.dir); // nothing left is fine
+    }
+
+    #[test]
+    fn the_review_copy_starts_from_the_tasks_build_output_with_its_old_times() {
+        let set_time = |path: &Path, at: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        let worktree = TempDir::new().unwrap();
+        let copy = TempDir::new().unwrap();
+        // The copy's checkout: `.git` is written before any source file.
+        std::fs::write(copy.path().join(".git"), "gitdir: x").unwrap();
+        // A `target/` nobody tagged is not build output: nothing is cloned.
+        let target = worktree.path().join("target");
+        let fingerprints = target.join("debug").join(".fingerprint").join("dep-1");
+        std::fs::create_dir_all(&fingerprints).unwrap();
+        let artifact = target.join("debug").join("libdep.rlib");
+        std::fs::write(&artifact, "built").unwrap();
+        assert!(!warm_copy(worktree.path(), copy.path()));
+        assert!(!copy.path().join("target").exists());
+
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        // A build that finished after the copy was checked out is refused: its
+        // fingerprints would call the copy's older sources fresh.
+        let fingerprint = fingerprints.join("bin-dep");
+        std::fs::write(&fingerprint, "hash").unwrap();
+        let checkout = std::time::SystemTime::now() - Duration::from_secs(600);
+        set_time(&copy.path().join(".git"), checkout);
+        assert!(!warm_copy(worktree.path(), copy.path()), "newer build");
+        assert!(!copy.path().join("target").exists(), "the clone is removed");
+
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        set_time(&artifact, old);
+        set_time(&fingerprint, old);
+        assert!(warm_copy(worktree.path(), copy.path()), "cloned");
+        let cloned = copy.path().join("target").join("debug").join("libdep.rlib");
+        assert_eq!(std::fs::read_to_string(&cloned).unwrap(), "built");
+        // The output keeps its old time, so the copy's freshly checked-out
+        // sources are newer and the build tool rebuilds the task's own code.
+        let kept = std::fs::metadata(&cloned).unwrap().modified().unwrap();
+        assert!(
+            kept.duration_since(old).unwrap_or_default() < Duration::from_secs(2),
+            "{kept:?} vs {old:?}"
+        );
+        // A copy that already has build output is left as it is.
+        assert!(!warm_copy(worktree.path(), copy.path()));
     }
 
     #[test]
