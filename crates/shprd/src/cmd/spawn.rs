@@ -435,6 +435,7 @@ pub(crate) fn spawn_locked(
             role: context.role.as_ref(),
             warnings: &warnings,
             program_line: program_line.as_deref(),
+            reviewer_prompt: context.reviewer_prompt.as_deref(),
         },
         &earlier_asks,
     );
@@ -2892,6 +2893,10 @@ pub(crate) struct BriefContext {
     pub(crate) role: Option<ResolvedRole>,
     /// Whether the run asks every task for one proof, from `tasks.proof`.
     pub(crate) proof: bool,
+    /// The reviewer's standing words, which the worker reads to review its own
+    /// diff before handing in. `None` when that prompt cannot be read: the
+    /// worker is still given the checklist.
+    pub(crate) reviewer_prompt: Option<String>,
 }
 
 /// The role a worker's brief is written for.
@@ -2996,11 +3001,17 @@ pub(crate) fn brief_context(
         format!("{}\n{}", takeover.trim_end(), role_prompt(env, role_id)?)
     };
     let proof = settings.tasks().proof;
+    // The same words the reviewer is given, minus the comment that credits
+    // their source, so a worker applies the reviewer's own bar.
+    let reviewer_prompt = role_prompt(env, "reviewer")
+        .ok()
+        .map(|text| shprd_core::prompts::strip_leading_comment(&text).to_owned());
     Ok(BriefContext {
         prompt,
         settings,
         role,
         proof,
+        reviewer_prompt,
     })
 }
 
@@ -10713,6 +10724,7 @@ off = ["--no-fast"]
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         });
         for needle in [
             "# M4.4 Make spawn real",
@@ -10765,6 +10777,7 @@ off = ["--no-fast"]
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         });
         for needle in [
             "## Why the previous attempt was sent back",
@@ -10817,6 +10830,7 @@ off = ["--no-fast"]
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         });
         for needle in [
             "gate `ci` failed",
@@ -10857,6 +10871,7 @@ off = ["--no-fast"]
                 role: None,
                 warnings: &[],
                 program_line: None,
+                reviewer_prompt: None,
             })
         };
         assert!(!brief_for(1).contains("sent back"));

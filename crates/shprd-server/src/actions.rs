@@ -1788,6 +1788,7 @@ mod tests {
                 role: None,
                 warnings: &[],
                 program_line: None,
+                reviewer_prompt: None,
             },
             &asks,
         );

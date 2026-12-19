@@ -475,6 +475,10 @@ pub struct BriefInput<'a> {
     /// Which of the worker's program lines this task got and why, as one
     /// sentence, for the Settings block.
     pub program_line: Option<&'a str>,
+    /// The reviewer role's standing words, which a code-changing task's worker
+    /// reads to review its own diff before handing in. `None` when the reviewer
+    /// prompt is not at hand; the checklist is still given.
+    pub reviewer_prompt: Option<&'a str>,
 }
 
 /// The longest detail the brief keeps from a previous attempt's finding, so one
@@ -650,6 +654,9 @@ fn task_sections(input: &BriefInput<'_>, asks: &[AskRecord]) -> String {
          them to `.gitignore`\n",
     );
     out.push_str(&gate_rule(input.gates));
+    out.push_str(
+        "- before you hand in, review your own diff as the section below says, and fix what it finds\n",
+    );
     out.push_str(&format!(
         "- status: `shprd task status {t} --msg <one short line> [--progress 0-100]`\n",
         t = input.task.id
@@ -660,7 +667,49 @@ fn task_sections(input: &BriefInput<'_>, asks: &[AskRecord]) -> String {
         t = input.task.id,
         a = input.attempt
     ));
+    out.push_str(&self_review_section(input));
     out.push_str(&asking_section(input.ask));
+    out
+}
+
+/// The section that has a worker review its own diff before it hands in, with
+/// the reviewer's instructions and the Must fix line the reviewer will use.
+///
+/// It adds no step for the person and no round: the worker fixes what it finds
+/// itself, so the engine's review gets a diff that already passed this read.
+fn self_review_section(input: &BriefInput<'_>) -> String {
+    let must_fix = input
+        .settings
+        .map(|resolved| severity_word(resolved.tasks().must_fix))
+        .unwrap_or("major");
+    let mut out = String::from("\n## Review your own diff before you hand in\n\n");
+    out.push_str(&format!(
+        "Once the work is committed and the checks pass, read your full diff against the \
+         integration branch (`git diff <base>...HEAD`) as the reviewer will, then fix every \
+         finding at or above the Must fix line (**{must_fix}**), commit, and only then hand in. \
+         Check:\n\n\
+         - each acceptance criterion above is met, and you can point at where\n\
+         - each behaviour change has a test\n\
+         - nothing unrelated changed (a file the task did not need is a finding)\n\
+         - the checks pass\n\n\
+         A finding below the line, or one you judge wrong, goes in your summary with why. \
+         This is your own read: start no reviewer and write no findings file.\n"
+    ));
+    if let Some(prompt) = input
+        .reviewer_prompt
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        out.push_str(
+            "\nThe reviewer's instructions, which you apply to your own diff (the packet, \
+             `findings.json` and folder parts do not apply to you):\n\n",
+        );
+        for line in prompt.lines() {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -1152,6 +1201,7 @@ mod tests {
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         });
         match text.split_once("## Rules\n\n") {
             Some((_, rules)) => rules.to_string(),
@@ -1293,6 +1343,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
             role: Some(&role),
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         });
         let expected = "You work on one shprd task.
 Stay within scope.
@@ -1321,8 +1372,20 @@ branch `task/30-m9-4` in worktree `/home/me/.shprd/worktrees/shprd/m9/M9.4`
 - commit on your branch `task/30-m9-4`
 - `.shprd/` and `.dagr/` are shprd's own and git ignores them: never commit them or add them to `.gitignore`
 - gates to run before you hand in, each passed with `--check`: `cargo fmt --all --check`, `cargo test --workspace`
+- before you hand in, review your own diff as the section below says, and fix what it finds
 - status: `shprd task status M9.4 --msg <one short line> [--progress 0-100]`
 - hand in: `shprd agent report --task M9.4 --attempt 1 --status <completed|blocked|failed> --summary <one line>` with `--check`, `--test`, `--changed`, `--commit`, `--skill-used` and `--proof` as your instructions say
+
+## Review your own diff before you hand in
+
+Once the work is committed and the checks pass, read your full diff against the integration branch (`git diff <base>...HEAD`) as the reviewer will, then fix every finding at or above the Must fix line (**major**), commit, and only then hand in. Check:
+
+- each acceptance criterion above is met, and you can point at where
+- each behaviour change has a test
+- nothing unrelated changed (a file the task did not need is a finding)
+- the checks pass
+
+A finding below the line, or one you judge wrong, goes in your summary with why. This is your own read: start no reviewer and write no findings file.
 
 ## Asking the person
 
@@ -1365,12 +1428,59 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         });
         assert!(
             text.starts_with("# M9.4 role templates and a brief\n"),
             "{text}"
         );
         assert!(!text.contains("## Your settings"), "{text}");
+    }
+
+    #[test]
+    fn a_code_task_brief_has_the_worker_review_its_own_diff_with_the_reviewers_words() {
+        let plan = brief_task();
+        let reviewer = "You are a shprd reviewer.\n- Judge the diff against the task.\n";
+        let text = task_brief(&BriefInput {
+            task: &plan,
+            run: "m9",
+            attempt: 1,
+            agent: "claude",
+            model: None,
+            branch: "task/30-m9-4",
+            worktree: "/wt/M9.4",
+            skills: &[],
+            gates: &[],
+            archive: None,
+            prompt: None,
+            ask: AskRoute::Hook,
+            proof: false,
+            settings: None,
+            role: None,
+            warnings: &[],
+            program_line: None,
+            reviewer_prompt: Some(reviewer),
+        });
+        let (_, section) = text
+            .split_once("## Review your own diff before you hand in\n")
+            .unwrap_or_else(|| panic!("no self-review section: {text}"));
+        for needle in [
+            "read your full diff",
+            "at or above the Must fix line (**major**)",
+            "each acceptance criterion above is met",
+            "each behaviour change has a test",
+            "nothing unrelated changed",
+            "the checks pass",
+            "start no reviewer",
+            "> You are a shprd reviewer.",
+            "> - Judge the diff against the task.",
+        ] {
+            assert!(section.contains(needle), "missing {needle:?}: {section}");
+        }
+        assert!(
+            text.find("- hand in:") < text.find("## Review your own diff"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1398,6 +1508,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
             role: None,
             warnings: &warnings,
             program_line: None,
+            reviewer_prompt: None,
         });
         assert!(
             text.contains(
@@ -1428,6 +1539,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         });
         assert!(!text.contains("## Warnings"), "{text}");
     }
@@ -1472,6 +1584,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         };
         let retry = task_brief_with_asks(&input(2), &asks);
         assert!(
@@ -1504,6 +1617,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
             role: None,
             warnings: &[],
             program_line: None,
+            reviewer_prompt: None,
         })
     }
 
