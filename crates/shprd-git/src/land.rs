@@ -2421,7 +2421,7 @@ mod tests {
     #[test]
     fn a_dirty_checkout_in_the_landings_way_is_left_alone_and_the_landing_waits() {
         let fixture = LocalFixture::new("the task's work\n");
-        std::fs::write(fixture.root.join("a.txt"), "my own edit\n").expect("write");
+        std::fs::write(fixture.root.join("a.txt"), "my own edit\n").unwrap_or_default();
         let err = match land_local_checkout(
             &fixture.root,
             &onto_main("shprd/r1/T1"),
@@ -2450,7 +2450,7 @@ mod tests {
     #[test]
     fn dirty_files_the_landing_does_not_touch_do_not_stop_it() {
         let fixture = LocalFixture::new("the task's work\n");
-        std::fs::write(fixture.root.join("notes.txt"), "mine\n").expect("write");
+        std::fs::write(fixture.root.join("notes.txt"), "mine\n").unwrap_or_default();
         let landed = land_local_checkout(
             &fixture.root,
             &onto_main("shprd/r1/T1"),

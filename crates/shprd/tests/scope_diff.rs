@@ -64,6 +64,8 @@ impl Fixture {
         fixture.git(&["add", "--", "a.txt"]);
         fixture.git(&["commit", "-m", "the seed"]);
         fixture.git(&["branch", "integration/m9"]);
+        // Detached: these tests exercise the integration-branch landing.
+        fixture.git(&["checkout", "--detach"]);
         let seed = fixture.rev(&fixture.root.clone(), "HEAD");
         let mut fixture = fixture;
         fixture.seed = seed;
