@@ -91,6 +91,22 @@ pub fn propose_verb(ctx: &Ctx, args: &ProposeArgs) -> Result<(), CliError> {
     }
     let subject = match args.verb {
         ProposedVerb::Override => {
+            // A review that spent its rounds has `Accept anyway` on its row: no card.
+            if let Some(found) = state.tasks.get(&args.task)
+                && shprd_core::gate::spent_review_card(
+                    &state,
+                    found,
+                    shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+                )
+                .is_some()
+            {
+                return Err(CliError::Invalid(anyhow!(
+                    "{} has spent its review rounds: its row offers Accept anyway or Reopen, \
+                     so no override proposal is raised: tell the person in one line what the \
+                     last finding is and what you recommend",
+                    args.task
+                )));
+            }
             let rule = args.rule.as_deref().unwrap_or_default().trim();
             if !shprd_core::rules::is_override_rule(rule) {
                 return Err(CliError::Invalid(anyhow!(

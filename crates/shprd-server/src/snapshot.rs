@@ -717,6 +717,8 @@ fn task_of_indexed(
     now_ms: u64,
 ) -> TaskDto {
     let derived = status::reading_indexed(state, index, &task.id, now_ms).unwrap_or_default();
+    let accept_anyway = shprd_core::gate::spent_review_card(state, task, now_ms).is_some()
+        && !shprd_core::rules::accepted_after_failure(task);
     TaskDto {
         id: task.id.clone(),
         title: task.title.clone(),
@@ -752,6 +754,12 @@ fn task_of_indexed(
         accepted_failure: shprd_core::rules::accepted_after_failure(task),
         accept_blocked: accept_blocked(task),
         override_releases: override_releases(task),
+        accept_anyway,
+        spent_findings: if accept_anyway {
+            shprd_core::gate::spent_findings(task)
+        } else {
+            Vec::new()
+        },
         awaits_accept: false,
         row_action: RowActionDto::Review,
         added_at_ms: task.added_at_ms,

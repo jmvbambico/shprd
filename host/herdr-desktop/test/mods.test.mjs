@@ -79,6 +79,7 @@ import {
   STALE_MS,
   newTask,
   progressOf,
+  actionBody,
   rowActions,
   runLabel,
   runShort,
@@ -2149,4 +2150,23 @@ test("the row's Accept opens the popup, which presses it there, and the row post
   await view.verb(PROTECTED_TASK("K124-6"), "task.override");
   assert.equal(posted, 0);
   assert.equal(herdr.OVERLAYS.at(-1).props.press, undefined);
+});
+
+test("a task that spent its review rounds offers Accept anyway, Reopen and Drop on its row (SHP-50)", () => {
+  const spent = {
+    id: "S",
+    status: "failed",
+    accept_anyway: true,
+    spent_findings: ["major: shprd test finding"],
+    derived: { status: "needs_you", need: "asks" },
+  };
+  assert.deepEqual(rowActions(spent), [
+    { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
+    { id: "reopen", label: "Reopen", action: "task.retry" },
+    { id: "drop", label: "Drop", action: null },
+  ]);
+  // The one press is the Accept: its body names the task and nothing else.
+  assert.deepEqual(actionBody(rowActions(spent)[0], spent), { kind: "task.accept", task: "S" });
+  const plain = { ...spent, accept_anyway: false };
+  assert.ok(!rowActions(plain).some((act) => act.id === "accept_anyway"));
 });

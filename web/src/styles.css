@@ -2765,6 +2765,20 @@ textarea.input {
   font: inherit;
 }
 
+.task-row-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  color: var(--h-muted);
+  font-size: var(--text-label);
+}
+
+.task-row-finding {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .task-row-says {
   overflow: hidden;
   text-overflow: ellipsis;

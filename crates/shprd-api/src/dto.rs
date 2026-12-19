@@ -367,6 +367,15 @@ pub struct TaskDto {
     /// task, so a board offers the Override button for it.
     #[serde(default)]
     pub override_releases: bool,
+    /// True when the task's review failed with no round left and its card is
+    /// still open: the row then offers `Accept anyway` (one press records the
+    /// override and lands the task), beside Reopen and Drop.
+    #[serde(default)]
+    pub accept_anyway: bool,
+    /// The findings of that failed review still standing, one line each. Empty
+    /// unless `accept_anyway`.
+    #[serde(default)]
+    pub spent_findings: Vec<String>,
     /// True when the engine's land step waits for this task's Accept (the merge
     /// policy asks, or its diff touches a protected path it did not declare):
     /// exactly the tasks a board shows under For you, each with a working

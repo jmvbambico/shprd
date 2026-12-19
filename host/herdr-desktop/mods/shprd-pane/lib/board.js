@@ -807,6 +807,15 @@ export function rowActions(task, state = null) {
   const word = task?.derived?.status;
   const status = task?.status;
   if (!isLive(task) || task?.synthetic) return [];
+  // A review that spent its rounds: Accept anyway records the override and lands
+  // the task in one press; Reopen sends it back to a worker; Drop gives it up.
+  if (task?.accept_anyway === true) {
+    return [
+      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
+      { id: "reopen", label: "Reopen", action: "task.retry" },
+      { id: "drop", label: "Drop", action: null },
+    ];
+  }
   // A row that needs the person offers what its newest decision card offers: its
   // primary button, or Answer for an ask with options, and Drop (UXC-7).
   const card = word === "needs_you" && state ? cardActions(task, state) : null;
