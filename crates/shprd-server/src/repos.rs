@@ -107,6 +107,34 @@ impl std::fmt::Debug for RepoParts {
     }
 }
 
+/// What identifies a repository's own metadata on disk: stable while the
+/// repository lives, different once its `.git` is replaced or re-initialised.
+#[derive(Clone, PartialEq, Eq)]
+struct GitIdentity {
+    /// Device and inode of `.git`, and for a `.git` file (a linked worktree)
+    /// its size and modification time.
+    git: (u64, u64, Option<(u64, i64, i64)>),
+    /// Device and inode of `.git/HEAD` (absent for a `.git` file).
+    head: Option<(u64, u64)>,
+}
+
+/// The identity of the repository metadata under `root`, or `None` when there
+/// is no `.git` there.
+fn git_identity(root: &Path) -> Option<GitIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let git = std::fs::metadata(root.join(".git")).ok()?;
+    let file = git
+        .is_file()
+        .then(|| (git.size(), git.mtime(), git.mtime_nsec()));
+    let head = std::fs::metadata(root.join(".git").join("HEAD"))
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    Some(GitIdentity {
+        git: (git.dev(), git.ino(), file),
+        head,
+    })
+}
+
 /// One registered repository.
 pub(crate) struct Slot {
     /// The stable id: `<name>-<hash>`, the name of its data directory.
@@ -275,6 +303,11 @@ pub struct Registry {
     slots: RwLock<BTreeMap<String, Arc<Slot>>>,
     /// Serialises registration, so two requests for one folder make one slot.
     registering: Mutex<()>,
+    /// The folder's canonical path and the slot id it last resolved to, so a
+    /// repeat register is a map read plus a few cheap stats: no lock, no git.
+    /// An entry is only used while its slot is registered and the folder still
+    /// resolves, by stat alone, to the same place under the same repository.
+    folders: RwLock<std::collections::HashMap<PathBuf, (PathBuf, String, GitIdentity)>>,
     /// Whether the service is running its ticks yet.
     ticking: AtomicBool,
     global: Router,
@@ -326,6 +359,7 @@ impl Registry {
             factory,
             slots: RwLock::new(BTreeMap::new()),
             registering: Mutex::new(()),
+            folders: RwLock::new(std::collections::HashMap::new()),
             ticking: AtomicBool::new(false),
             global,
         });
@@ -404,6 +438,49 @@ impl Registry {
         slot
     }
 
+    /// The registered repository a folder was last resolved to, if its slot is
+    /// still served.
+    fn cached(&self, folder: &Path) -> Option<RepoInfo> {
+        let (canon, id, ident) = self.folders.read().ok()?.get(folder).cloned()?;
+        let slot = self.slots.read().ok()?.get(&id).cloned()?;
+        // The folder must still be the same place (moved, replaced or relinked
+        // folders differ here) ...
+        if std::fs::canonicalize(folder).ok()? != canon {
+            return None;
+        }
+        // ... inside the slot's repository, which must still be one, with no
+        // repository of its own started in between (a `git init` below it).
+        let mut dir = canon.as_path();
+        while dir != slot.canon {
+            if dir.join(".git").exists() {
+                return None;
+            }
+            dir = dir.parent()?;
+        }
+        // The repository's own metadata must be the same one that was resolved
+        // (deleted and re-initialised, or swapped in place, differs here).
+        if git_identity(&slot.canon)? != ident {
+            return None;
+        }
+        Some(info(&slot))
+    }
+
+    /// Remembers that `folder` resolved to the slot `id`.
+    fn remember(&self, folder: &Path, id: &str) {
+        let Ok(canon) = std::fs::canonicalize(folder) else {
+            return;
+        };
+        let Some(slot) = self.slots.read().ok().and_then(|s| s.get(id).cloned()) else {
+            return;
+        };
+        let Some(ident) = git_identity(&slot.canon) else {
+            return;
+        };
+        if let Ok(mut folders) = self.folders.write() {
+            folders.insert(folder.to_path_buf(), (canon, id.to_string(), ident));
+        }
+    }
+
     /// Registers the repository `folder` belongs to, through the factory.
     ///
     /// Idempotent and quick: a repository that is registered is answered from
@@ -434,6 +511,11 @@ impl Registry {
         let factory = self.factory.as_ref().ok_or_else(|| {
             "this service was started without a way to serve a repository".to_string()
         })?;
+        // A repeat register is answered from the cache before the lock and
+        // before any git call; the folder must still be there.
+        if let Some(found) = self.cached(folder) {
+            return Ok(found);
+        }
         if !folder.is_dir() {
             return Err(format!(
                 "{} is not a folder this computer has",
@@ -455,6 +537,7 @@ impl Registry {
             .ok()
             .and_then(|slots| slots.get(&id).cloned())
         {
+            self.remember(&folder, &found.id);
             return Ok(info(&found));
         }
         std::fs::create_dir_all(&dir)
@@ -496,6 +579,7 @@ impl Registry {
         if let Ok(mut slots) = self.slots.write() {
             slots.insert(id, Arc::clone(&slot));
         }
+        self.remember(&folder, &slot.id);
         if self.ticking.load(Ordering::SeqCst) {
             slot.start(None);
         }

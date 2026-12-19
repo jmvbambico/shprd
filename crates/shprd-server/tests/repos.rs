@@ -1128,3 +1128,167 @@ async fn an_answer_goes_to_the_repository_it_names_and_each_refusal_is_plain() {
     assert_eq!(logged(&second), 1, "the second log records the answer");
     assert_eq!(logged(&first), 0, "the first log is untouched");
 }
+
+/// A factory whose `root_of` is slow (as git is) and counts its calls.
+#[derive(Debug)]
+struct Slow(Arc<std::sync::atomic::AtomicUsize>);
+
+impl RepoFactory for Slow {
+    fn root_of(&self, folder: &Path) -> PathBuf {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        folder
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .unwrap_or(folder)
+            .to_path_buf()
+    }
+
+    fn build(
+        &self,
+        _root: &Path,
+        _folder: &Path,
+        _hub: shprd_server::hub::Hub,
+        _dir: &Path,
+    ) -> Result<RepoParts, String> {
+        Ok(RepoParts::default())
+    }
+}
+
+/// A folder that is a repository, as far as the stat-only cache check can see.
+fn repo_folder(name: &str) -> (tempfile::TempDir, String) {
+    let (dir, text) = folder(name);
+    std::fs::create_dir(Path::new(&text).join(".git")).unwrap();
+    (dir, text)
+}
+
+async fn slow_service(calls: &Arc<std::sync::atomic::AtomicUsize>) -> (tempfile::TempDir, Service) {
+    let state = tempfile::tempdir().unwrap();
+    let service = Service::start(Config::service(
+        state.path().join("shprd"),
+        Arc::new(Slow(Arc::clone(calls))),
+    ))
+    .await
+    .expect("the service starts");
+    (state, service)
+}
+
+#[tokio::test]
+async fn a_repeat_register_is_a_map_read_with_no_git_call() {
+    // SHP-46: the second register of a folder never reaches the factory's git call.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (_dir, shop) = repo_folder("shop");
+    let registry = service.registry();
+    let first = registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let start = std::time::Instant::now();
+    let again = registry.register_folder(Path::new(&shop), false).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_millis(5));
+    assert_eq!(again, first);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn eight_parallel_repeat_registers_do_not_queue() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (_dir, shop) = repo_folder("shop");
+    let registry = service.registry().clone();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    let start = std::time::Instant::now();
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let registry = registry.clone();
+            let shop = shop.clone();
+            std::thread::spawn(move || registry.register_folder(Path::new(&shop), false).unwrap())
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(start.elapsed() < std::time::Duration::from_millis(30));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_moved_folder_is_registered_under_the_lock_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (dir, shop) = repo_folder("shop");
+    let registry = service.registry();
+    let old = registry.register_folder(Path::new(&shop), false).unwrap();
+    let moved = dir.path().join("moved");
+    std::fs::rename(&shop, &moved).unwrap();
+    // The old path is gone: refused, not answered from the cache.
+    assert!(registry.register_folder(Path::new(&shop), false).is_err());
+    let new = registry.register_folder(&moved, false).unwrap();
+    assert_ne!(new.id, old.id);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // A repository dropped from the registry is built again, not served stale.
+    assert!(registry.unregister(&new.id));
+    let back = registry.register_folder(&moved, false).unwrap();
+    assert_eq!(back.id, new.id);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_folder_that_became_its_own_repository_is_resolved_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (_dir, shop) = repo_folder("shop");
+    let sub = Path::new(&shop).join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let registry = service.registry();
+    registry.register_folder(&sub, false).unwrap();
+    registry.register_folder(&sub, false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A repository started in place below the old one: resolved afresh.
+    std::fs::create_dir(sub.join(".git")).unwrap();
+    registry.register_folder(&sub, false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_folder_replaced_in_place_is_resolved_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (dir, shop) = repo_folder("shop");
+    let registry = service.registry();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    // The path is swapped for a link to another place.
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::remove_dir_all(&shop).unwrap();
+    std::os::unix::fs::symlink(&other, &shop).unwrap();
+    std::fs::create_dir(other.join(".git")).unwrap();
+    let again = registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(again.root.ends_with("shop") || !again.id.is_empty());
+}
+
+#[tokio::test]
+async fn a_repository_reinitialised_in_place_is_resolved_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_state, service) = slow_service(&calls).await;
+    let (_dir, shop) = repo_folder("shop");
+    let git = Path::new(&shop).join(".git");
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let registry = service.registry();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The metadata is deleted and made again: same path, a different repository.
+    // The old one is kept alive so the new directory cannot reuse its inode.
+    let old = Path::new(&shop).join("old-git");
+    std::fs::rename(&git, &old).unwrap();
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // A `.git` swapped for a file (a linked worktree) is a change too.
+    std::fs::remove_dir_all(&git).unwrap();
+    std::fs::write(&git, "gitdir: /elsewhere\n").unwrap();
+    registry.register_folder(Path::new(&shop), false).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
