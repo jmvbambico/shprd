@@ -77,6 +77,33 @@ export function bubbleSpan(text, paneWidth, mine = false) {
   return Math.min(bubbleWidth(paneWidth), Math.max(least, Math.ceil(longest * char + pad)));
 }
 
+/**
+ * The shared key the chat writes while it shows a dialog's cards: `{ [space]: at }`.
+ * The pane header's *Needs you* mark reads it, so the mark is there exactly
+ * while the cards are, and goes when they do (answered in the chat or in the
+ * terminal).
+ */
+export const ASKING_KEY = "shprd.chat.asking";
+
+/** How long a flag stays believed without the chat writing it again, ms. */
+export const ASKING_FRESH_MS = 15_000;
+
+/** The flags with `space` set (cards shown) or cleared, and stale ones dropped. */
+export function withAsking(flags, space, on, now = Date.now()) {
+  const next = {};
+  for (const [key, at] of Object.entries(flags ?? {})) {
+    if (key !== space && now - at < ASKING_FRESH_MS) next[key] = at;
+  }
+  if (on) next[space] = now;
+  return next;
+}
+
+/** Whether `space`'s chat is showing a dialog's cards right now. */
+export function isAsking(flags, space, now = Date.now()) {
+  const at = (flags ?? {})[space ?? COORDINATOR];
+  return Number.isFinite(at) && now - at < ASKING_FRESH_MS;
+}
+
 /** The space a panel shows when it was not told: the coordinator's. */
 export const COORDINATOR = "coordinator";
 

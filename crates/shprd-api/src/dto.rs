@@ -2424,8 +2424,8 @@ pub struct ChatDto {
     pub older: Option<String>,
     /// Why the page is empty, in words a panel shows, when it is.
     pub note: Option<String>,
-    /// The question the agent's terminal is waiting on, when it is: the chat
-    /// shows it as a card and answers it with `POST /api/chat/answer`.
+    /// The dialog the agent's terminal is waiting on, when it is: the chat shows
+    /// each of its questions as a card and answers them with `POST /api/chat/answer`.
     pub question: Option<ChatQuestionDto>,
     /// A message that failed delivery after the send had already been accepted,
     /// in words, said once on the next page. It is its own field, not the
@@ -2442,47 +2442,64 @@ pub struct ChatOptionDto {
     pub label: String,
     /// What choosing it means; empty when the dialog gives none.
     pub description: String,
+    /// The preview the dialog shows with this choice, as written; empty when it
+    /// has none.
+    pub preview: String,
 }
 
-/// A question the agent's terminal is waiting on.
+/// One question of a waiting dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "export-ts", derive(TS))]
-#[cfg_attr(feature = "export-ts", ts(export_to = "ChatQuestionDto.ts"))]
-pub struct ChatQuestionDto {
-    /// Names this question until it is answered; an answer carries it back.
-    pub id: String,
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatQuestionItemDto.ts"))]
+pub struct ChatQuestionItemDto {
     /// The short tag over the question; empty when there is none.
     pub header: String,
     /// The question.
     pub question: String,
     /// The choices, in the order the dialog numbers them.
     pub options: Vec<ChatOptionDto>,
-    /// Whether the dialog takes more than one choice.
+    /// Whether the dialog takes more than one choice for this question.
     pub multi_select: bool,
-    /// How many further questions the dialog holds after this one.
-    pub more: u32,
-    /// Whether the chat can answer it: one question, one choice. Anything else
-    /// is answered in the terminal.
-    pub answerable: bool,
 }
 
-/// An answer to the question a terminal waits on.
+/// The dialog an agent's terminal is waiting on: every question it holds (the
+/// question tool takes up to four), each answerable in the chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatQuestionDto.ts"))]
+pub struct ChatQuestionDto {
+    /// Names this dialog until it is answered; an answer carries it back.
+    pub id: String,
+    /// The dialog's questions, in the order the terminal asks them.
+    pub questions: Vec<ChatQuestionItemDto>,
+}
+
+/// The answer to one question of a dialog: choices, words, or both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ChatAnswerItemDto.ts"))]
+pub struct ChatAnswerItemDto {
+    /// The choices picked, each counted from 1 as the dialog numbers them. One
+    /// for a pick-one question, any number for a pick-several one.
+    #[serde(default)]
+    pub options: Vec<u32>,
+    /// Words typed as the dialog's own "Other" answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub text: Option<String>,
+}
+
+/// An answer to the dialog a terminal waits on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "export-ts", derive(TS))]
 #[cfg_attr(feature = "export-ts", ts(export_to = "ChatAnswerDto.ts"))]
 pub struct ChatAnswerDto {
     /// The space whose terminal waits: `coordinator`, or a task's id.
     pub space: String,
-    /// The question's id, as the page gave it.
+    /// The dialog's id, as the page gave it.
     pub id: String,
-    /// The choice, counted from 1 as the dialog numbers them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "export-ts", ts(optional))]
-    pub option: Option<u32>,
-    /// Words to answer with instead of a choice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "export-ts", ts(optional))]
-    pub text: Option<String>,
+    /// One answer per question, in the dialog's order; every question needs one.
+    pub answers: Vec<ChatAnswerItemDto>,
 }
 
 /// What one answer did.
@@ -2732,6 +2749,8 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<ChatSendReply>(cfg)?,
         one::<ChatOptionDto>(cfg)?,
         one::<ChatQuestionDto>(cfg)?,
+        one::<ChatQuestionItemDto>(cfg)?,
+        one::<ChatAnswerItemDto>(cfg)?,
         one::<ChatAnswerDto>(cfg)?,
         one::<ChatAnswerReply>(cfg)?,
         one::<ChatStopDto>(cfg)?,

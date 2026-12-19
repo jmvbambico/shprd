@@ -269,63 +269,90 @@ function fromAsk(ask) {
 export const TERMINAL_BUSY = "Answering\u2026";
 
 /**
- * The card for the question an agent's terminal waits on (`GET /api/chat`'s
- * `question`): its header, the question, and each option with what it means,
- * one button each, and a free-text answer. It is answered through
- * `POST /api/chat/answer`, which presses the dialog's own keys, so it is a
- * card of the chat's own space and not an ask of the run.
+ * The cards for the dialog an agent's terminal waits on (`GET /api/chat`'s
+ * `question`): one card per question, each with its header, the question, every
+ * option with what it means (and its preview), and a box for the person's own
+ * words. They are answered together through `POST /api/chat/answer`, which
+ * presses the dialog's own keys, so they are cards of the chat's own space and
+ * not asks of the run.
  *
- * A dialog the chat cannot answer (several questions, several choices at once)
- * is drawn with no buttons and says to answer it in the terminal.
+ * Every card carries the dialog's id (`question`), its place (`index` of
+ * `total`), whether it takes several choices (`multi`), and `last`, the card
+ * that holds the Send row. A dialog of one pick-one question is `lone`: a press
+ * on an option answers it at once.
  */
-export function questionCard(question, space) {
-  if (!question) return null;
+export function questionCards(dialog, space) {
+  const questions = Array.isArray(dialog?.questions) ? dialog.questions : [];
+  if (!dialog || questions.length === 0) return [];
   const task = space === "coordinator" ? null : space;
-  const options = (question.options ?? []).map((option, at) => ({
-    label: choiceLabel(option.label),
-    description: String(option.description ?? ""),
-    answer: at + 1,
-  }));
-  const answerable = question.answerable === true;
-  const more = Number(question.more ?? 0);
-  return {
-    id: `terminal:${question.id}`,
-    key: `terminal:${question.id}`,
-    from: "terminal",
-    task,
-    space,
-    ask: null,
-    asks: [],
-    question: question.id,
-    kind: "question",
-    notice: false,
-    title: String(question.header ?? "").trim() === "" ? "Question" : question.header,
-    text: question.question ?? "",
-    options,
-    buttons: answerable
-      ? options.map((option) => ({
-          id: `terminal:${question.id}:${option.answer}`,
-          label: option.label,
-          description: option.description,
-          busy: TERMINAL_BUSY,
-          chose: option.label,
-          kind: "terminal",
-          option: option.answer,
-        }))
-      : [],
-    freeText: answerable,
-    verb: null,
-    action: null,
-    actionLabel: "",
-    default_action: null,
-    ifNothing: answerable
-      ? ""
-      : more > 0
-        ? "This dialog has more questions: answer it in the terminal."
-        : "This dialog takes several choices: answer it in the terminal.",
-    at: null,
-    expires: null,
-  };
+  return questions.map((question, index) => {
+    const multi = question.multi_select === true;
+    const header = String(question.header ?? "").trim();
+    return {
+      id: `terminal:${dialog.id}:${index}`,
+      key: `terminal:${dialog.id}:${index}`,
+      from: "terminal",
+      task,
+      space,
+      ask: null,
+      asks: [],
+      question: dialog.id,
+      index,
+      total: questions.length,
+      multi,
+      last: index === questions.length - 1,
+      lone: questions.length === 1 && !multi,
+      kind: "question",
+      notice: false,
+      title: header === "" ? "Question" : header,
+      text: question.question ?? "",
+      options: (question.options ?? []).map((option, at) => ({
+        label: choiceLabel(option.label),
+        description: String(option.description ?? ""),
+        preview: String(option.preview ?? ""),
+        answer: at + 1,
+      })),
+      buttons: [],
+      freeText: false,
+      verb: null,
+      action: null,
+      actionLabel: "",
+      default_action: null,
+      ifNothing: "",
+      at: null,
+      expires: null,
+    };
+  });
+}
+
+/**
+ * What the person has answered so far, as the body `POST /api/chat/answer`
+ * takes, and which questions still lack an answer.
+ *
+ * `picks[i]` are question i's chosen option numbers (from 1) and `texts[i]` its
+ * typed words. A pick-one question answers with its words when it has any (a
+ * press on an option clears them, so the two never meet), else with its pick; a
+ * pick-several one sends its ticks and its words both.
+ */
+export function dialogAnswers(cards, picks, texts) {
+  const answers = [];
+  const missing = [];
+  cards.forEach((card, i) => {
+    const text = String(texts?.[i] ?? "").trim();
+    const chosen = [...new Set(picks?.[i] ?? [])].sort((a, b) => a - b);
+    if (card.multi) {
+      if (chosen.length === 0 && text === "") missing.push(i);
+      answers.push({ options: chosen, ...(text === "" ? {} : { text }) });
+    } else if (text !== "") {
+      answers.push({ options: [], text });
+    } else if (chosen.length > 0) {
+      answers.push({ options: [chosen[chosen.length - 1]] });
+    } else {
+      missing.push(i);
+      answers.push({ options: [] });
+    }
+  });
+  return { answers, missing };
 }
 
 /** The body a spawn records when the brief never reached the agent. */

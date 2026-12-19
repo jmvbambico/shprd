@@ -50,8 +50,8 @@ older: string | null,
  */
 note: string | null, 
 /**
- * The question the agent's terminal is waiting on, when it is: the chat
- * shows it as a card and answers it with `POST /api/chat/answer`.
+ * The dialog the agent's terminal is waiting on, when it is: the chat shows
+ * each of its questions as a card and answers them with `POST /api/chat/answer`.
  */
 question: ChatQuestionDto | null, 
 /**

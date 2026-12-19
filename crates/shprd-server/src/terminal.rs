@@ -131,6 +131,9 @@ pub enum TermKey {
     End,
     /// Ctrl-C.
     CtrlC,
+    /// The space bar, which ticks a row of a pick-several dialog. Only an
+    /// answer presses it; no word names it.
+    Space,
 }
 
 impl TermKey {
