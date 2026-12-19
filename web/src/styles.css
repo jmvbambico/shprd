@@ -2696,6 +2696,22 @@ textarea.input {
   border-radius: 8px;
 }
 
+/* A spent review lists its findings and carries three buttons: they wrap under the text. */
+.task-row[data-spent="true"] {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-bottom: 8px;
+}
+
+.task-row[data-spent="true"] .task-row-main {
+  flex: 1 1 100%;
+  min-height: 0;
+}
+
+.task-row[data-spent="true"] .task-row-finding {
+  white-space: normal;
+}
+
 .task-row:hover {
   background: var(--h-hover);
 }

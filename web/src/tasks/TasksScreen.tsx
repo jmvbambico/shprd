@@ -450,7 +450,7 @@ function TaskRow({
   const mains = acts.filter((a) => a.id !== "drop");
   const drop = acts.find((a) => a.id === "drop");
   return (
-    <li className="task-row" data-status={task.derived.status}>
+    <li className="task-row" data-status={task.derived.status} data-spent={task.accept_anyway === true ? "true" : undefined}>
       <button type="button" className="task-row-main" onClick={() => onOpen(task.id)}>
         <span className="task-row-glyph">
           <Glyph shape={shape.glyph} tone={shape.tone} progress={progressOf(task)} label={shape.word} />
