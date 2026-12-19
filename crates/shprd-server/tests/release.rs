@@ -254,6 +254,7 @@ impl World {
             review: None,
             close_reviewer: None,
             switch_reviewers: None,
+            probe_stuck: None,
             close_worker: None,
             sweep_asks: None,
             actor: Actor::Engine,

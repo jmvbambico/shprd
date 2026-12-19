@@ -2756,6 +2756,95 @@ pub fn switch_exhausted(
     switch_exhausted_in(mux, ctx, home, &env, &state, waiting, now_ms)
 }
 
+/// What the tick does before it raises a card for a review that has been out
+/// past the stuck threshold: a reviewer still working, or whose pane still
+/// changes, is alive and raises nothing; one that is gone, or idle with no
+/// verdict, is started again by shprd itself (the same retry-then-failover as
+/// any failed run), with no card. Only a reviewer that cannot be started again
+/// is [`StuckVerdict::Dead`](shprd_server::StuckVerdict::Dead), and that is the
+/// card the coordinator is told about.
+///
+/// `seen` is the pane hash last seen per `<task>-a<attempt>`: output that
+/// differs from it is a reviewer making progress even when the host calls it
+/// idle (a program the host cannot read the state of).
+pub fn probe_stuck(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    home: &Path,
+    (task, attempt, reviewer): (&str, u32, &str),
+    seen: &std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+) -> shprd_server::StuckVerdict {
+    use shprd_server::StuckVerdict;
+    let Ok(env) = ReviewEnv::build(ctx, Some(home)) else {
+        return StuckVerdict::Alive;
+    };
+    probe_stuck_in(mux, ctx, home, &env, (task, attempt, reviewer), seen)
+}
+
+/// The body of [`probe_stuck`] over an already built environment.
+fn probe_stuck_in(
+    mux: &dyn Host,
+    ctx: &Ctx,
+    home: &Path,
+    env: &ReviewEnv<'_>,
+    (task, attempt, reviewer): (&str, u32, &str),
+    seen: &std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+) -> shprd_server::StuckVerdict {
+    use shprd_server::StuckVerdict;
+    use std::hash::{Hash, Hasher};
+    // A verdict on its way is not a reviewer to restart.
+    if findings_path(&env.reviews_dir, &env.spawn.run, task, attempt).exists() {
+        return StuckVerdict::Alive;
+    }
+    let tab = std::fs::read_to_string(tab_record_path(
+        &env.spawn.briefs_dir,
+        &env.spawn.run,
+        task,
+        attempt,
+    ));
+    // No tab record, or a host that answered without the tab: the reviewer is
+    // gone. A host that failed to answer says nothing.
+    let pane = match tab {
+        Ok(tab) => match crate::cmd::watch::pane_for(mux, &env.spawn, tab.trim()) {
+            Ok(Some(pane)) => Some(pane),
+            Ok(None) => None,
+            Err(_) => return StuckVerdict::Alive,
+        },
+        Err(_) => None,
+    };
+    if let Some(pane) = &pane {
+        let (Ok(screen), Ok(state)) = (
+            mux.read(pane, shprd_watch::screen::WINDOW_LINES),
+            mux.agent_state(pane),
+        ) else {
+            return StuckVerdict::Alive;
+        };
+        if state == shprd_mux::AgentState::Working {
+            return StuckVerdict::Alive;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        screen.hash(&mut hasher);
+        let now = hasher.finish();
+        let key = format!("{task}-a{attempt}");
+        let changed = match seen.lock() {
+            Ok(mut seen) => seen.insert(key, now).is_none_or(|before| before != now),
+            Err(_) => true,
+        };
+        if changed {
+            return StuckVerdict::Alive;
+        }
+    }
+    // Gone, or idle and unchanged: a verdict in its record is collected (the
+    // review is no longer stuck); otherwise it is started again once.
+    let Some(ended) = reviewer_ended(env, task, attempt, reviewer, true) else {
+        return StuckVerdict::Alive;
+    };
+    match recover_ended(ctx, home, ended) {
+        Some(shprd_core::review::ReviewSwitch::Switched { .. }) => StuckVerdict::Restarted,
+        _ => StuckVerdict::Dead,
+    }
+}
+
 /// A review that failed to run (it did not start, its verdict was cut off or
 /// unreadable, or the reviewer ended with none) is started again by the engine:
 /// the same reviewer once, then the next program in the settings list. Neither
@@ -6656,6 +6745,149 @@ project_dirs = []
                 .is_some_and(|info| info.dry),
             "claude was marked dry from an old session's cut: {out:?}"
         );
+    }
+
+    /// A claude review out for a while, its tab recorded when `with_tab`, and the
+    /// pane that tab names.
+    fn stuck_fixture<'a>(
+        scratch: &'a Scratch,
+        ctx: &'a Ctx,
+        with_tab: bool,
+    ) -> (
+        shprd_mux::fake::FakeMux,
+        ReviewEnv<'a>,
+        Option<shprd_mux::PaneId>,
+    ) {
+        scratch.reported(ctx);
+        ctx.commit(EventKind::ReviewRequested {
+            task: "T1".to_string(),
+            attempt: 1,
+            reviewer: "claude".to_string(),
+            degraded: false,
+            note: None,
+            head: None,
+        })
+        .unwrap();
+        let env = program_env(scratch, ctx, "claude");
+        let mux = shprd_mux::fake::FakeMux::default()
+            .with_ready_agent()
+            .with_starter_tab();
+        let space = mux
+            .create_space(
+                &spawn::repo_space_name(&scratch.repo_name()),
+                scratch.root(),
+            )
+            .unwrap();
+        let tab = mux.list_tabs(&space.id).unwrap().remove(0);
+        if with_tab {
+            let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, "T1", 1);
+            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+            std::fs::write(&record, tab.id.as_str()).unwrap();
+        }
+        (mux, env, with_tab.then_some(tab.root_pane))
+    }
+
+    fn seen() -> std::sync::Mutex<std::collections::BTreeMap<String, u64>> {
+        std::sync::Mutex::new(std::collections::BTreeMap::new())
+    }
+
+    #[test]
+    fn a_stuck_review_whose_reviewer_is_still_working_raises_nothing() {
+        use shprd_server::StuckVerdict;
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let (mux, env, pane) = stuck_fixture(&scratch, &ctx, true);
+        mux.set_state(&pane.unwrap(), shprd_mux::AgentState::Working);
+        let seen = seen();
+        for _ in 0..3 {
+            assert_eq!(
+                probe_stuck_in(
+                    &mux,
+                    &ctx,
+                    scratch.home.path(),
+                    &env,
+                    ("T1", 1, "claude"),
+                    &seen
+                ),
+                StuckVerdict::Alive
+            );
+        }
+        // Nothing was restarted: still the one request.
+        let state = ctx.state().unwrap();
+        assert_eq!(state.tasks["T1"].latest_attempt().unwrap().reviews.len(), 1);
+    }
+
+    #[test]
+    fn a_stuck_review_whose_output_still_changes_raises_nothing() {
+        use shprd_server::StuckVerdict;
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let (mux, env, pane) = stuck_fixture(&scratch, &ctx, true);
+        let pane = pane.unwrap();
+        mux.set_state(&pane, shprd_mux::AgentState::Idle);
+        let seen = seen();
+        // The first look has nothing to compare with: the reviewer gets the
+        // benefit of the doubt.
+        assert_eq!(
+            probe_stuck_in(
+                &mux,
+                &ctx,
+                scratch.home.path(),
+                &env,
+                ("T1", 1, "claude"),
+                &seen
+            ),
+            StuckVerdict::Alive
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stuck_review_whose_reviewer_is_idle_with_no_verdict_is_started_again() {
+        use shprd_server::StuckVerdict;
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let (mux, env, pane) = stuck_fixture(&scratch, &ctx, true);
+        mux.set_state(&pane.unwrap(), shprd_mux::AgentState::Idle);
+        let seen = seen();
+        let first = probe_stuck_in(
+            &mux,
+            &ctx,
+            scratch.home.path(),
+            &env,
+            ("T1", 1, "claude"),
+            &seen,
+        );
+        assert_eq!(first, StuckVerdict::Alive);
+        // Same screen, still idle: it is finished without a verdict, so shprd
+        // tries to start it again rather than ask anyone.
+        let second = probe_stuck_in(
+            &mux,
+            &ctx,
+            scratch.home.path(),
+            &env,
+            ("T1", 1, "claude"),
+            &seen,
+        );
+        assert_ne!(second, StuckVerdict::Alive);
+    }
+
+    #[test]
+    fn a_stuck_review_whose_reviewer_is_gone_is_started_again() {
+        use shprd_server::StuckVerdict;
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let (mux, env, _) = stuck_fixture(&scratch, &ctx, false);
+        let seen = seen();
+        let verdict = probe_stuck_in(
+            &mux,
+            &ctx,
+            scratch.home.path(),
+            &env,
+            ("T1", 1, "claude"),
+            &seen,
+        );
+        assert_ne!(verdict, StuckVerdict::Alive);
     }
 
     #[test]

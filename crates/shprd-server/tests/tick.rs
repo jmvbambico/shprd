@@ -119,6 +119,7 @@ impl Fixture {
             review: None,
             close_reviewer: None,
             switch_reviewers: None,
+            probe_stuck: None,
             close_worker: None,
             sweep_asks: None,
             actor: Actor::Engine,
@@ -839,6 +840,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
         review: None,
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -1132,6 +1134,7 @@ fn a_hand_in_starts_the_engine_reviewer() {
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -1173,6 +1176,7 @@ fn a_pass_without_a_reviewer_passes_the_hand_in_on_its_checks() {
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -1206,6 +1210,7 @@ fn reviewing(fixture: &Fixture, review: shprd_server::Reviewer) -> Worker {
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -3653,6 +3658,31 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
     );
     worker.watch_reviews(later + shprd_core::review::STUCK_AFTER_MS + 1);
     assert_eq!(fixture.state().asks.len(), 2);
+}
+
+#[test]
+fn a_stuck_review_is_a_card_only_when_the_reviewer_is_dead() {
+    use shprd_server::StuckVerdict;
+    for (verdict, cards) in [
+        (StuckVerdict::Alive, 0),
+        (StuckVerdict::Restarted, 0),
+        (StuckVerdict::Dead, 1),
+    ] {
+        let fixture = reviewer_out();
+        let mut worker = reviewing(
+            &fixture,
+            Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+        );
+        worker.probe_stuck = Some(Arc::new(
+            move |_repo: &Path, task: &str, attempt, reviewer: &str| {
+                assert_eq!((task, attempt, reviewer), ("A", 1, "opencode"));
+                verdict
+            },
+        ));
+        let later = SystemClock.now_ms() + shprd_core::review::STUCK_AFTER_MS + 1;
+        worker.watch_reviews(later);
+        assert_eq!(fixture.state().asks.len(), cards, "{verdict:?}");
+    }
 }
 
 #[test]
