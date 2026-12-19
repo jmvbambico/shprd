@@ -282,8 +282,8 @@ impl Fixture {
             facts,
             fallback: None,
             forge,
-            // No remote: a landing goes to `integration/m9` in shprd's own
-            // integration worktree.
+            // No remote: a landing goes onto the branch the person's own
+            // checkout is on (`main`).
             local: true,
             start,
             review: Some(review),
@@ -413,25 +413,32 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
     );
 
     // Pass 3: `tasks.merge = "auto"` from the settings alone lands it on the
-    // run's integration branch, in shprd's own worktree.
+    // branch the person's checkout is on (no remote).
     let third = worker.tick().expect("the third pass ran");
     assert_eq!(actions(&third), vec!["land:T1".to_string()], "{third:?}");
     assert!(third.steps[0].ok, "{third:?}");
-    let head = fixture.integration_head();
-    assert_ne!(head, seed, "the integration branch moved");
+    // No remote: the landing goes onto the branch the person's own checkout is
+    // on (`main`), so the work is in their folder. The run's integration branch
+    // is not the target and stays where it was.
+    let head = fixture.git(&["rev-parse", "refs/heads/main"]);
+    assert_ne!(head, main_before, "the person's branch moved");
     assert_eq!(
         fixture.git(&["show", &format!("{head}:T1.txt")]),
         "T1's work",
-        "the task's work is on the integration branch"
+        "the task's work is on the person's branch"
+    );
+    assert_eq!(
+        fixture.integration_head(),
+        seed,
+        "the integration branch is not the target of a no-remote landing"
+    );
+    assert!(
+        fixture.root.join("T1.txt").exists(),
+        "the work is in the person's folder"
     );
     assert_eq!(
         fixture.state().tasks.get("T1").map(|task| task.status),
         Some(TaskStatus::Integrated)
-    );
-    assert_eq!(
-        fixture.git(&["rev-parse", "refs/heads/main"]),
-        main_before,
-        "the person's branch never moved"
     );
 
     // Pass 4: nothing is left to do, and the pass says so.
@@ -466,7 +473,7 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
     assert_eq!(landed.len(), 1, "the landing was recorded once");
     match &landed[0].kind {
         EventKind::TaskLanded { base, outcome, .. } => {
-            assert_eq!(base, "integration/m9", "the branch the landing wrote");
+            assert_eq!(base, "main", "the branch the landing wrote");
             assert_eq!(*outcome, shprd_core::event::LandOutcome::Merged);
         }
         other => panic!("expected a landing, got {other:?}"),
@@ -493,7 +500,7 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
         vec!["verdict:T2".to_string()],
         "{reviewed:?}"
     );
-    let before = fixture.integration_head();
+    let before = fixture.git(&["rev-parse", "refs/heads/main"]);
     let asked = worker
         .tick()
         .expect("the pass after the settings change ran");
@@ -509,7 +516,7 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
         "the person is told what lands it (the Accept button, no command): {asked:?}"
     );
     assert_eq!(
-        fixture.integration_head(),
+        fixture.git(&["rev-parse", "refs/heads/main"]),
         before,
         "an ask never lands anything"
     );
