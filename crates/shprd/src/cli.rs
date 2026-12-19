@@ -1074,10 +1074,13 @@ pub struct TaskAddArgs {
     /// Task that must land first; repeatable.
     #[arg(long = "dep", value_name = "ID")]
     pub deps: Vec<String>,
-    /// Add the task and start it: `shprd tick` and the service begin it as soon
-    /// as its dependencies have landed. Without it the task is only queued, and
-    /// nothing starts it until someone says so (`shprd agent task start <ID>`,
-    /// or Start on the board).
+    /// Add the task without starting it: it waits, and nothing starts it until
+    /// someone says so (`shprd agent task start <ID>`, or Start on the board).
+    /// Without it the task starts as soon as its dependencies have landed.
+    #[arg(long, conflicts_with = "start")]
+    pub queue: bool,
+    /// Add the task and start it. This is the default; the flag stays so older
+    /// scripts keep working, and it does nothing.
     #[arg(long)]
     pub start: bool,
     /// A research task: its worker investigates and reports findings without

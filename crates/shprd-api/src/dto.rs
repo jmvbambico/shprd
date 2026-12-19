@@ -1330,7 +1330,8 @@ pub struct NewTaskDto {
     #[serde(default)]
     pub deps: Vec<String>,
     /// Add the task and start it. Left out, or `false`, the task is only
-    /// queued: nothing starts it until a person presses Start on its row.
+    /// queued: nothing starts it until a person presses Start on its row. The
+    /// board's add form sends `true` for Add and start, its default.
     #[serde(default)]
     pub start: bool,
     /// What the task is for. Left out it is a code task; `research` and `chat`
