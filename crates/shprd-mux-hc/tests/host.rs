@@ -829,3 +829,25 @@ fn agents_carry_shprd_labels_not_shepherdrs() {
         assert_eq!(argv[2], "HC_TERMINAL_ID");
     }
 }
+
+/// SHP-59: a prompt finds the pane of an agent by its `term:<address>` handle
+/// even when the window already drew that terminal into a tab (t20 carries a
+/// tab placement), and a handle for a terminal the core does not hold finds
+/// nothing.
+#[test]
+fn an_agent_handle_finds_its_live_pane_and_a_gone_one_finds_nothing() {
+    use shprd_mux::TabId;
+    let (_fake, host) = host("normal");
+    let found = host
+        .agent_pane(&TabId::new("term:t20"))
+        .expect("the core answers");
+    assert_eq!(found, Some(PaneId::new("t20")));
+    let gone = host
+        .agent_pane(&TabId::new("term:nosuch"))
+        .expect("the core answers");
+    assert_eq!(gone, None);
+    let other = host
+        .agent_pane(&TabId::new("tab:1"))
+        .expect("not a term handle");
+    assert_eq!(other, None);
+}

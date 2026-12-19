@@ -518,6 +518,10 @@ macro_rules! forward_a_wrapper {
                     (**self).list_agents()
                 }
 
+                fn agent_pane(&self, handle: &TabId) -> Result<Option<PaneId>> {
+                    (**self).agent_pane(handle)
+                }
+
                 fn split(
                     &self,
                     pane: &PaneId,
