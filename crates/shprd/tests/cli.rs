@@ -2569,6 +2569,86 @@ fn a_proposal_raises_a_card_and_runs_nothing() {
     assert_eq!(last_event(root), before);
 }
 
+/// SHP-50: a task whose review rounds are spent has Accept anyway on its row, so
+/// no override proposal card is raised for it.
+#[test]
+fn no_override_card_is_raised_for_a_task_whose_review_rounds_are_spent() {
+    use shprd_core::event::{CheckReport, Finding, ReportStatus, Severity};
+    let dir = repo();
+    let root = dir.path();
+    start(root);
+    add_task(root, "T1", "crates/shprd");
+    let ask = shprd_core::gate::rounds_spent_ask(1);
+    append_events(
+        root,
+        vec![
+            EventKind::Spawned {
+                task: "T1".into(),
+                attempt: 1,
+                agent: "claude".into(),
+                model: None,
+                worktree: "/wt/T1".into(),
+                branch: "shprd/r1/T1".into(),
+            },
+            EventKind::Reported {
+                task: "T1".into(),
+                attempt: 1,
+                status: ReportStatus::Completed,
+                summary: "done".into(),
+                tests: Vec::new(),
+                checks: vec![CheckReport::passed("tests", "cargo test")],
+                changed_paths: Vec::new(),
+                commit: Some("abc123".into()),
+                skills_used: Vec::new(),
+                proofs: Vec::new(),
+            },
+            EventKind::GateFailed {
+                task: "T1".into(),
+                attempt: 1,
+                gate: shprd_core::gate::REVIEW_GATE.into(),
+                findings: vec![Finding {
+                    severity: Severity::Major,
+                    title: "shprd test finding".into(),
+                    location: None,
+                    detail: String::new(),
+                }],
+                source: None,
+            },
+            EventKind::AskRaised {
+                task: "T1".into(),
+                ask,
+                ask_kind: shprd_core::ask::AskKind::Question,
+                text: "T1: its review of attempt 1 failed 1 time(s) and no round is left".into(),
+                options: shprd_core::gate::ROUNDS_SPENT_OPTIONS
+                    .iter()
+                    .map(|choice| (*choice).to_string())
+                    .collect(),
+                created_at_ms: 1,
+                expires_at_ms: None,
+            },
+        ],
+    );
+    let before = last_event(root);
+    let output = run_as(
+        root,
+        "agent:w1",
+        &[
+            "agent",
+            "propose",
+            "override",
+            "T1",
+            "--reason",
+            "its review failed",
+            "--rule",
+            shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE,
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("Accept anyway"), "{stderr}");
+    assert_eq!(last_event(root), before, "no card was raised");
+}
+
 /// Adds a task with no `--id` and returns the id shprd printed.
 fn add_without_id(root: &Path, title: &str) -> String {
     let out = ok(
