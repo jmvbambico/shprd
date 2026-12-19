@@ -45,8 +45,9 @@ pub struct GateRun {
 /// Each command is run with `/bin/sh -c` and `timeout_per_step` to finish. A
 /// step that takes longer is killed, with the whole process group it leads, and
 /// counts as a failure: its `exit_code` is `None`. `env` starts from this
-/// process's environment, where a [`Some`] entry sets a variable and a [`None`]
-/// entry removes one.
+/// process's environment without its `HERDR_*` and `HC_*`
+/// variables (the service's own Herdr and core), where a [`Some`] entry sets a
+/// variable and a [`None`] entry removes one.
 pub fn run_gate(
     worktree: &Path,
     commands: &[String],
@@ -120,6 +121,17 @@ fn run_step(
         }
         None => {
             shell.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    // The service runs inside the person's Herdr, so its environment names the
+    // real desktop's socket and core. A gate must not see them: a test that
+    // reads `HERDR_SOCKET_PATH` would talk to the live desktop.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with("HERDR_") || name.starts_with("HC_"))
+        {
+            shell.env_remove(&key);
         }
     }
     for (key, value) in env {
@@ -406,6 +418,37 @@ mod tests {
             &env,
         );
         assert!(run.passed, "{run:?}");
+    }
+
+    #[test]
+    fn a_gate_does_not_see_the_services_herdr_or_hc_variables() {
+        if std::env::var_os("SHPRD_GATE_CHILD").is_some() {
+            let dir = worktree();
+            let run = run_gate(
+                dir.path(),
+                &commands(&[
+                    "test -z \"$HERDR_SOCKET_PATH\" && test -z \"$HC_SESSION\" && test \"$KEEP_ME\" = yes",
+                ]),
+                Duration::from_secs(10),
+                &[],
+            );
+            assert!(run.passed, "{run:?}");
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            panic!("no test binary");
+        };
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "gate::tests::a_gate_does_not_see_the_services_herdr_or_hc_variables",
+            ])
+            .env("SHPRD_GATE_CHILD", "1")
+            .env("HERDR_SOCKET_PATH", "/nonexistent/desktop.sock")
+            .env("HC_SESSION", "desktop")
+            .env("KEEP_ME", "yes")
+            .status();
+        assert!(status.is_ok_and(|status| status.success()));
     }
 
     #[test]

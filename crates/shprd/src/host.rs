@@ -841,7 +841,7 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let started = std::time::Instant::now();
         let answered = super::herdr_server_answers(
-            shprd_mux_herdr::HerdrMux::with_bin(&bin),
+            shprd_mux_herdr::HerdrMux::with_bin(&bin).with_environment(dir.join("none.sock"), &dir),
             std::time::Duration::from_millis(300),
         );
         assert!(!answered, "a silent herdr is not a running one");
@@ -1062,6 +1062,10 @@ mod tests {
     /// A `herdr` stand-in that answers `workspace list` as the real CLI does: a
     /// result from a herdr server's socket (`herdr.sock`), `server_not_running`
     /// from anything else, and from no listener at all.
+    /// Generous, so a loaded machine never turns a live server into "not running";
+    /// the "not running" cases answer at once and never wait for it.
+    const TEST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
     fn fake_herdr(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("herdr");
@@ -1099,7 +1103,7 @@ exit 1
             "the desktop socket accepts connections"
         );
         assert!(
-            !super::herdr_server_answers(mux(&desktop), std::time::Duration::from_secs(5)),
+            !super::herdr_server_answers(mux(&desktop), TEST_PROBE_TIMEOUT),
             "a listening desktop socket is not a herdr server"
         );
 
@@ -1107,21 +1111,21 @@ exit 1
         let tui = dir.path().join("herdr.sock");
         let listener = std::os::unix::net::UnixListener::bind(&tui).unwrap();
         assert!(
-            super::herdr_server_answers(mux(&tui), std::time::Duration::from_secs(5)),
+            super::herdr_server_answers(mux(&tui), TEST_PROBE_TIMEOUT),
             "a live herdr server"
         );
         drop(listener);
         assert!(tui.exists());
         assert!(
-            !super::herdr_server_answers(mux(&tui), std::time::Duration::from_secs(5)),
+            !super::herdr_server_answers(mux(&tui), TEST_PROBE_TIMEOUT),
             "a stale socket file is not a server"
         );
         // And no herdr binary at all.
-        let missing = shprd_mux_herdr::HerdrMux::with_bin(dir.path().join("none"));
-        assert!(!super::herdr_server_answers(
-            missing,
-            std::time::Duration::from_secs(5)
-        ));
+        // Pointed at a private socket: an unconfigured adapter reads the caller's
+        // `HERDR_SOCKET_PATH` and would reach the real server.
+        let missing = shprd_mux_herdr::HerdrMux::with_bin(dir.path().join("none"))
+            .with_environment(dir.path().join("none.sock"), &home);
+        assert!(!super::herdr_server_answers(missing, TEST_PROBE_TIMEOUT));
     }
 
     #[test]
