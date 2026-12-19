@@ -2260,10 +2260,6 @@ textarea.input {
 
 /* The quote a sent reply carries, above the person's words. */
 .chat-quoted {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
   margin: 0 0 6px;
   padding: 2px 8px;
   border-left: 3px solid var(--h-accent);
@@ -2272,8 +2268,16 @@ textarea.input {
 }
 
 .chat-quoted strong {
-  margin-right: 6px;
+  display: block;
   color: var(--h-foreground);
+}
+
+/* At most two whole lines, ending in an ellipsis. */
+.chat-quoted span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* The strip above the composer: the message being answered. */

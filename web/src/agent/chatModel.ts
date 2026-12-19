@@ -259,9 +259,41 @@ export interface Quote {
   key: string;
 }
 
-/** The short one-line excerpt a quote carries: whitespace collapsed, cut at [`QUOTE_MAX`]. */
+/**
+ * A message as plain words: code fences, headings, list and quote markers,
+ * bold/italic/code marks, link syntax and table pipes (and a table's rule row)
+ * removed, and every line break turned into a space, so
+ * `**Changed now:**\n- **Review rounds**` reads `Changed now: Review rounds`.
+ */
+export function plainText(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => !(line.includes("|") && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)))
+    .map((line) =>
+      line
+        .replace(/^\s*(```|~~~).*$/, "")
+        .replace(/^\s{0,3}#{1,6}\s+/, "")
+        .replace(/^\s*>+\s?/, "")
+        .replace(/^\s*([-*+]|\d+[.)])\s+/, "")
+        .replace(/^\s*\|/, "")
+        .replace(/\|\s*$/, "")
+        .replace(/\s*\|\s*/g, " "),
+    )
+    .join(" ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(\*|_)(?=\S)(.+?)(?<=\S)\1/g, "$2")
+    .replace(/~~(.+?)~~/g, "$1")
+    .replace(/`+([^`]*)`+/g, "$1")
+    .replace(/[*_`]{2,}/g, "")
+    .replace(/(^|\s)[-*+]\s+(?=\S)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** The short plain-text excerpt a quote carries: markdown removed, one line, cut at [`QUOTE_MAX`]. */
 export function excerptOf(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = plainText(text);
   return flat.length > QUOTE_MAX ? `${flat.slice(0, QUOTE_MAX - 1).trimEnd()}…` : flat;
 }
 
@@ -288,7 +320,7 @@ export function splitQuote(text: string): { quote: { author: string; excerpt: st
   const quoted = lines.slice(0, n).map((line) => line.replace(/^>\s?/, "")).join(" ").trim();
   const body = lines.slice(n).join("\n").trim();
   const found = /^([^:\n]{1,40}): (.*)$/s.exec(quoted);
-  return { quote: found ? { author: found[1] ?? "", excerpt: found[2] ?? "" } : { author: "", excerpt: quoted }, body };
+  return { quote: found ? { author: found[1] ?? "", excerpt: plainText(found[2] ?? "") } : { author: "", excerpt: plainText(quoted) }, body };
 }
 
 /** A stable key for a message, for its fold state and its row. */

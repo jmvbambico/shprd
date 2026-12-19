@@ -391,10 +391,91 @@ export function status(chat) {
 /** How many characters of a quoted message the quote keeps. */
 export const QUOTE_MAX = 200;
 
-/** The short one-line excerpt a quote carries: whitespace collapsed, cut at [`QUOTE_MAX`]. */
+/**
+ * A message as plain words: code fences, headings, list and quote markers,
+ * bold/italic/code marks, link syntax and table pipes (and the table's rule
+ * row) removed, and every line break turned into a space, so
+ * `**Changed now:**\n- **Review rounds**` reads `Changed now: Review rounds`.
+ */
+export function plainText(text) {
+  return String(text ?? "")
+    .split("\n")
+    .filter((line) => !/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line) || !line.includes("|"))
+    .map((line) =>
+      line
+        .replace(/^\s*(```|~~~).*$/, "")
+        .replace(/^\s{0,3}#{1,6}\s+/, "")
+        .replace(/^\s*>+\s?/, "")
+        .replace(/^\s*([-*+]|\d+[.)])\s+/, "")
+        .replace(/^\s*\|/, "")
+        .replace(/\|\s*$/, "")
+        .replace(/\s*\|\s*/g, " "),
+    )
+    .join(" ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(\*|_)(?=\S)(.+?)(?<=\S)\1/g, "$2")
+    .replace(/~~(.+?)~~/g, "$1")
+    .replace(/`+([^`]*)`+/g, "$1")
+    .replace(/[*_`]{2,}/g, "")
+    .replace(/(^|\s)[-*+]\s+(?=\S)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** The short plain-text excerpt a quote carries: markdown removed, one line, cut at [`QUOTE_MAX`]. */
 export function excerptOf(text) {
-  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  const flat = plainText(text);
   return flat.length > QUOTE_MAX ? `${flat.slice(0, QUOTE_MAX - 1).trimEnd()}…` : flat;
+}
+
+/**
+ * `text` wrapped at `perLine` characters (on word breaks) into at most
+ * `maxLines` whole lines. When more is left, the last line is shortened to
+ * leave room for an ellipsis, so a quote is never cut through the middle of a line.
+ */
+export function clipLines(text, perLine, maxLines = 2) {
+  const width = Number.isFinite(perLine) ? Math.max(4, Math.floor(perLine)) : 40;
+  const words = String(text ?? "").split(/\s+/).filter(Boolean);
+  const lines = [];
+  let line = "";
+  let at = 0;
+  for (; at < words.length; at += 1) {
+    let word = words[at];
+    if (word.length > width) {
+      // A word longer than a line is split at the line width.
+      if (line !== "") {
+        lines.push(line);
+        line = "";
+        if (lines.length === maxLines) break;
+      }
+      words.splice(at + 1, 0, word.slice(width));
+      word = word.slice(0, width);
+    }
+    const next = line === "" ? word : `${line} ${word}`;
+    if (next.length <= width) {
+      line = next;
+      continue;
+    }
+    lines.push(line);
+    line = word;
+    if (lines.length === maxLines) break;
+  }
+  if (lines.length < maxLines) {
+    if (line !== "") lines.push(line);
+    return lines;
+  }
+  // The last allowed line is full and more words follow: end it with an ellipsis.
+  let last = lines[maxLines - 1];
+  while (last.length + 1 > width && last.includes(" ")) last = last.slice(0, last.lastIndexOf(" "));
+  if (last.length + 1 > width) last = last.slice(0, width - 1);
+  lines[maxLines - 1] = `${last.replace(/[\s.,;:]+$/, "")}…`;
+  return lines;
+}
+
+/** The height in px of a quote's accent bar: one 16 px row for the author (when shown) and one per text line. */
+export function quoteHeight(author, lines) {
+  return 16 * ((author ? 1 : 0) + lines);
 }
 
 /**
@@ -419,7 +500,7 @@ export function splitQuote(text) {
   const quoted = lines.slice(0, n).map((line) => line.replace(/^>\s?/, "")).join(" ").trim();
   const body = lines.slice(n).join("\n").trim();
   const found = /^([^:\n]{1,40}): ([\s\S]*)$/.exec(quoted);
-  return { quote: found ? { author: found[1], excerpt: found[2] } : { author: "", excerpt: quoted }, body };
+  return { quote: found ? { author: found[1], excerpt: plainText(found[2]) } : { author: "", excerpt: plainText(quoted) }, body };
 }
 
 /**
