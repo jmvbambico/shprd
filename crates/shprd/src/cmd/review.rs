@@ -473,7 +473,7 @@ fn proof_section(copies: &[(String, Option<String>)]) -> String {
 
 /// What the task's card says when the reviewer's model cannot see the
 /// screenshots the worker named.
-const IMAGES_WITHHELD_NOTE: &str = "the reviewer cannot see the screenshots";
+const IMAGES_WITHHELD_NOTE: &str = shprd_core::review::SCREENSHOTS_UNSEEN_NOTE;
 
 /// Whether a proof path names an image by its extension.
 fn is_image_path(path: &str) -> bool {
@@ -523,8 +523,11 @@ fn withheld_section(withheld: &[String]) -> String {
     }
     let mut out = String::from(
         "\n## Screenshots you cannot see\n\nYour model does not read images, so these proof \
-         images are not in the packet. Do not judge a claim that rests on them; say in a finding \
-         which acceptance lines you could not check:\n\n",
+         images are not in the packet. They were named, so the proof is present: that is not a \
+         finding, and neither is your not seeing them. Do not judge a claim that rests only on \
+         them and raise no finding for it; the person checks them when they accept, and the \
+         verdict records that no reviewer saw them. A proof that is missing altogether is still \
+         a finding:\n\n",
     );
     for name in withheld {
         out.push_str(&format!("- `{name}`\n"));
@@ -1782,7 +1785,7 @@ pub fn render_review_brief(input: &ReviewBrief<'_>) -> String {
     out.push_str("Write `findings.json` in this folder once: a JSON array of `{severity, title, location, detail, pre_existing, proof}` (the last two optional), where severity is one of `critical`, `major`, `minor` or `trivial`. Write nothing else, and nothing outside this folder.\n");
     out.push_str("If you have no tool that writes a file, end your last message with that same JSON array in one fenced `json` block and nothing after it: the engine reads it from there and writes `findings.json` itself.\n");
     if input.images_withheld {
-        out.push_str("\nYour model cannot read images, so the screenshots the worker named are not in this folder: you cannot see them. `contract.md` lists them; say in a finding which acceptance lines you could not check.\n");
+        out.push_str("\nYour model cannot read images, so the screenshots the worker named are not in this folder: you cannot see them. `contract.md` lists them. Their being present is enough: raise no finding for screenshots you could not open, the person checks them at Accept. A proof that is missing altogether is still a finding.\n");
     }
     out
 }
@@ -7401,6 +7404,73 @@ project_dirs = []
             text.contains("cannot see") || text.contains("does not read images"),
             "{text}"
         );
+    }
+
+    fn brief_for_blindness(withheld: bool) -> String {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        let task = spawn::task_of(&ctx.state().unwrap_or_else(|e| panic!("{e}")), "T1")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .clone();
+        render_review_brief(&ReviewBrief {
+            task: &task,
+            run: "r",
+            attempt: 1,
+            agent: "pi",
+            model: Some("z-ai/glm-5.3-flash"),
+            dir: "/p",
+            degraded: false,
+            images_withheld: withheld,
+            prompt: None,
+            copy: false,
+        })
+    }
+
+    /// A blind reviewer with proof present is told it is no finding, and the
+    /// card records that no reviewer saw the screenshots.
+    #[test]
+    fn a_blind_reviewer_is_told_present_proof_is_not_a_finding() {
+        let brief = brief_for_blindness(true);
+        assert!(
+            brief.contains("raise no finding for screenshots"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("missing altogether is still a finding"),
+            "{brief}"
+        );
+        let text = withheld_section(&[".shprd/proof/ui.png".to_string()]);
+        assert!(text.contains("that is not a finding"), "{text}");
+        assert!(
+            text.contains("missing altogether is still a finding"),
+            "{text}"
+        );
+        assert!(IMAGES_WITHHELD_NOTE.contains("cannot see the screenshots"));
+    }
+
+    /// A reviewer that can see images gets no such instruction and no note.
+    #[test]
+    fn a_reviewer_that_sees_images_gets_no_blindness_text() {
+        assert!(!brief_for_blindness(false).contains("cannot read images"));
+        assert_eq!(withheld_section(&[]), "");
+        let proofs = vec![".shprd/proof/ui.png".to_string()];
+        assert!(withheld_images(&proofs, Some("claude-opus-5-5"), None).is_empty());
+    }
+
+    /// Proof missing altogether: nothing is withheld, and the contract names
+    /// the proof as not copied so the reviewer can raise it.
+    #[test]
+    fn missing_proof_is_named_in_the_contract_for_any_reviewer() {
+        let copies = vec![(".shprd/proof/gone.png".to_string(), None)];
+        let text = proof_section(&copies);
+        assert!(
+            text.contains("could not be copied into the packet"),
+            "{text}"
+        );
+        assert!(text.contains("it is missing"), "{text}");
+        let proofs: Vec<String> = Vec::new();
+        assert!(withheld_images(&proofs, Some("z-ai/glm-5.3-flash"), None).is_empty());
     }
 
     /// NA6: Claude's own limit wording matches no pane phrase; the record's cut

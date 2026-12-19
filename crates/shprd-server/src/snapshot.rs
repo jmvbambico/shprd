@@ -886,6 +886,10 @@ fn attempt(attempt: &shprd_core::state::Attempt) -> AttemptDto {
             .map(|review| ReviewDto {
                 reviewer: review.reviewer.clone(),
                 degraded: review.degraded,
+                screenshots_unseen: review
+                    .note
+                    .as_deref()
+                    .is_some_and(|note| note.contains(shprd_core::review::SCREENSHOTS_UNSEEN_NOTE)),
             })
             .collect(),
     }
@@ -940,6 +944,41 @@ mod tests {
             super::report(&report).proofs,
             vec![".shprd/proof/T5-usage.txt".to_string()]
         );
+    }
+
+    #[test]
+    fn a_review_says_when_no_reviewer_saw_the_screenshots() {
+        let review = |note: Option<&str>| shprd_core::state::ReviewRequest {
+            reviewer: String::from("pi"),
+            degraded: false,
+            note: note.map(str::to_string),
+            head: None,
+            seq: 1,
+            at_ms: 0,
+        };
+        let attempt = shprd_core::state::Attempt {
+            n: 1,
+            agent: String::from("claude"),
+            model: None,
+            worktree: String::from("/wt/T1"),
+            branch: String::from("shprd/r1/T1"),
+            spawn_seq: Some(1),
+            stopped: false,
+            reopened: false,
+            report: None,
+            gates: Vec::new(),
+            reviews: vec![
+                review(Some(shprd_core::review::SCREENSHOTS_UNSEEN_NOTE)),
+                review(Some("out of quota; moved on")),
+                review(None),
+            ],
+        };
+        let seen: Vec<bool> = super::attempt(&attempt)
+            .reviews
+            .iter()
+            .map(|r| r.screenshots_unseen)
+            .collect();
+        assert_eq!(seen, vec![true, false, false]);
     }
 
     /// The moment the tests read the snapshot at.

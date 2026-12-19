@@ -34,6 +34,11 @@ pub const STUCK_AFTER_MS: u64 = 30 * 60 * 1000;
 /// What every ask id of a stuck review's card begins with.
 pub const STUCK_ASK_PREFIX: &str = "review-stuck-";
 
+/// What a review's note says when its reviewer's model cannot read images: the
+/// screenshots the worker named were checked by no reviewer. The snapshot turns
+/// it into a flag so Accept can tell the person the screenshots are theirs.
+pub const SCREENSHOTS_UNSEEN_NOTE: &str = "the reviewer cannot see the screenshots";
+
 /// The choice that closes the reviewer and starts a new review.
 pub const REVIEW_AGAIN_CHOICE: &str = "review again";
 
