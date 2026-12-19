@@ -710,7 +710,7 @@ fn an_untouched_pre_shpr83_assistant_is_upgraded() {
 const PINNED: [(&str, &str); 4] = [
     (
         "assistant",
-        "ecf9614622abd56368c5dfe9a84fdec043cc31ff6fd6f927ea01c50cc1befcbd",
+        "541294aa475f219726b3602d9a233e37e5362b5e8637818be0dd4d642b2452ed",
     ),
     (
         "worker",
@@ -829,7 +829,10 @@ fn the_condensed_reviewer_replaces_the_long_one() {
     let body = strip_leading_comment(shipped.text);
     assert!(!body.to_lowercase().contains("shepherdr"), "{body}");
     for needed in [
-        "never edit files",
+        "Never commit or push",
+        "disposable copy",
+        "needs proof",
+        "pre_existing",
         "ARE the gate evidence",
         "`answer: unanswered`",
         "`critical` and `major`",
@@ -1033,6 +1036,11 @@ fn the_m14_pre_neutral_digests_are_the_listed_ones() {
             REVIEWER_M14_PRE_NEUTRAL,
             REVIEWER_M14_PRE_NEUTRAL_DIGEST,
         ),
+        (
+            "reviewer",
+            REVIEWER_M14_PRE_COPY,
+            REVIEWER_M14_PRE_COPY_DIGEST,
+        ),
     ] {
         assert_eq!(digest(text.as_bytes()), listed, "{id}");
         let prompt = shipped_prompt(id).expect("shipped");
@@ -1150,13 +1158,13 @@ fn the_coordinator_prompt_does_plain_asks_and_splits_queue_from_start() {
         "plainly ask you to make the change yourself",
         "\"Fix the typo in the readme, you do it\" you do yourself",
         "\"Add a login page\" becomes a task",
-        "A task you add is only queued",
+        "A task you add starts by default",
         "\"queue it\"",
-        "\"start it\"",
-        "`--start`",
+        "\"don't start yet\"",
+        "`--queue`",
         "`shprd agent task start <ID>`",
         "say which in your one-line reply",
-        "Never start a task the person only asked you to queue",
+        "Never start a task the person asked you to queue",
     ] {
         assert!(
             text.contains(needed),
@@ -1185,6 +1193,68 @@ fn the_pre_modes_coordinator_words_are_retired_and_upgrade() {
         .expect("an old install");
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-37: the wording that only queued a task by default is retired and upgrades.
+#[test]
+fn the_queue_by_default_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_START_DEFAULT.as_bytes()),
+        ASSISTANT_M14_PRE_START_DEFAULT_DIGEST
+    );
+    assert!(
+        shipped
+            .old
+            .contains(&ASSISTANT_M14_PRE_START_DEFAULT_DIGEST)
+    );
+    assert!(ASSISTANT_M14_PRE_START_DEFAULT != shipped.text);
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_START_DEFAULT,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-38: the wording before documents became the coordinator's own work is retired.
+#[test]
+fn the_pre_documents_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_DOCUMENTS.as_bytes()),
+        ASSISTANT_M14_PRE_DOCUMENTS_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_DOCUMENTS_DIGEST));
+    assert!(ASSISTANT_M14_PRE_DOCUMENTS != shipped.text);
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_DOCUMENTS,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-38: documents the person asks for are the coordinator's own work.
+#[test]
+fn the_coordinator_writes_requested_documents_itself() {
+    let text = shipped_prompt("assistant").expect("shipped").text;
+    for needed in [
+        "**Documents the person asks for**",
+        "a progress report, a work log entry",
+        "write them directly in the person's checkout, or where the person says",
+        "No task, no worker, no review, no Accept",
+        "ask in chat before you write it, and never make a number up",
+        "\"add a login page\" or \"update the install guide\" goes to workers",
+    ] {
+        assert!(text.contains(needed), "the brief must say {needed:?}");
+    }
 }
 
 /// SHP-35: the coordinator says when to use research and chat tasks.

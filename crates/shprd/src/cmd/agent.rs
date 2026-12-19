@@ -121,8 +121,8 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     };
     // Without --id the id is picked under the log's lock, so two adders at
     // once never get the same one.
-    // Added without --start, the task is queued and held in the same write.
-    let event = ctx.commit_task_added(args.id.clone(), kind, !args.start, mode)?;
+    // Added with --queue, the task is held in the same write; otherwise it starts.
+    let event = ctx.commit_task_added(args.id.clone(), kind, args.queue, mode)?;
     if !ctx.json
         && let EventKind::TaskAdded { task, .. } = &event.kind
     {

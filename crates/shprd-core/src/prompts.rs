@@ -442,6 +442,25 @@ const ASSISTANT_M14_PRE_MODES: &str =
 const ASSISTANT_M14_PRE_MODES_DIGEST: &str =
     "45a9f7dd76d7d09a2c5bb96b0475c346360920f8835e16620e591db5ee3dfd51";
 
+/// The coordinator wording that only queued a task unless told to start it.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_START_DEFAULT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-start-default.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_START_DEFAULT`].
+const ASSISTANT_M14_PRE_START_DEFAULT_DIGEST: &str =
+    "9589f7bac254b414b1e17f9810c63e8f0b174502894331cd6001d4b411f799c9";
+
+/// The coordinator wording that answered every document in chat and sent
+/// documents about the product to workers.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_DOCUMENTS: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-documents.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_DOCUMENTS`].
+const ASSISTANT_M14_PRE_DOCUMENTS_DIGEST: &str =
+    "541294aa475f219726b3602d9a233e37e5362b5e8637818be0dd4d642b2452ed";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -461,6 +480,8 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
     ASSISTANT_M14_PRE_MODES_DIGEST,
+    ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
+    ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -471,6 +492,8 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_DIRECT_HELP_DIGEST,
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
     ASSISTANT_M14_PRE_MODES_DIGEST,
+    ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
+    ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
@@ -550,6 +573,15 @@ const REVIEWER_M14_PRE_NEUTRAL: &str =
 const REVIEWER_M14_PRE_NEUTRAL_DIGEST: &str =
     "581892204da267a1d07c9e04665cfb78a1adab0346e0017082182946e23b80d2";
 
+/// The reviewer wording from before it was given a disposable copy of the code.
+#[cfg(test)]
+const REVIEWER_M14_PRE_COPY: &str =
+    include_str!("../../../data/templates/history/reviewer-m14-pre-copy.md");
+
+/// The SHA-256 of [`REVIEWER_M14_PRE_COPY`].
+const REVIEWER_M14_PRE_COPY_DIGEST: &str =
+    "2640904461805f3d43105428049ee4c3fa9912b446139d3d9f95d2db0d8cbf50";
+
 /// The reviewer's retired defaults.
 #[cfg(test)]
 const REVIEWER_OLD: &[&str] = &[
@@ -560,12 +592,16 @@ const REVIEWER_OLD: &[&str] = &[
     REVIEWER_M11_LONG_DIGEST,
     REVIEWER_M11_SCOPE_DIGEST,
     REVIEWER_M14_PRE_NEUTRAL_DIGEST,
+    REVIEWER_M14_PRE_COPY_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
 /// defaults were never installed by a release, so a build no longer carries them.
 #[cfg(not(test))]
-const REVIEWER_OLD: &[&str] = &[REVIEWER_M14_PRE_NEUTRAL_DIGEST];
+const REVIEWER_OLD: &[&str] = &[
+    REVIEWER_M14_PRE_NEUTRAL_DIGEST,
+    REVIEWER_M14_PRE_COPY_DIGEST,
+];
 
 /// The prompts this build ships, in the order `shprd prompts list` prints them.
 pub const SHIPPED: [ShippedPrompt; 4] = [

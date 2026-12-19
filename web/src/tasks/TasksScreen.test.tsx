@@ -233,7 +233,7 @@ describe("TasksScreen add a task", () => {
     fireEvent.change(within(form).getByLabelText("Title"), { target: { value: "Do it" } });
     fireEvent.change(within(form).getByLabelText("Paths it may change"), { target: { value: "crates/a, web" } });
     fireEvent.change(within(form).getByLabelText("What must be true when it is done"), { target: { value: "tests pass" } });
-    fireEvent.click(within(form).getByRole("button", { name: /^Add task/ }));
+    fireEvent.click(within(form).getByRole("button", { name: /^Add and start/ }));
     await waitFor(() => expect(reload).toHaveBeenCalled());
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({
       title: "Do it",
@@ -242,7 +242,7 @@ describe("TasksScreen add a task", () => {
       tags: [],
       skills: [],
       deps: [],
-      start: false,
+      start: true,
       mode: "code",
     });
     expect(screen.queryByRole("form", { name: "New task" })).toBeNull();
@@ -260,7 +260,7 @@ describe("TasksScreen add a task", () => {
       fireEvent.change(kind, { target: { value: mode } });
       fireEvent.change(within(form).getByLabelText("Title"), { target: { value: "Look into it" } });
       fireEvent.change(within(form).getByLabelText("What must be true when it is done"), { target: { value: "we know" } });
-      fireEvent.click(within(form).getByRole("button", { name: /^Add task/ }));
+      fireEvent.click(within(form).getByRole("button", { name: /^Add and start/ }));
       await waitFor(() => expect(reload).toHaveBeenCalled());
       expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({ scope: [], mode });
       view.unmount();
@@ -280,25 +280,29 @@ describe("TasksScreen add a task", () => {
     expect(screen.getAllByText("Research")).toHaveLength(1);
   });
 
-  it("adds and starts from the second button, and from Ctrl+S, with the keys shown", async () => {
-    for (const how of ["button", "key"] as const) {
+  it("adds and starts by default (button, Enter), and only adds from Add only and Ctrl+S, with the keys shown", async () => {
+    for (const how of ["start", "only", "key"] as const) {
       const { api, calls } = scripted({ "POST /api/tasks": json(200, { ok: true, seq: 6 }) });
       const reload = vi.fn(async () => undefined);
       const view = render(<TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
       fireEvent.click(screen.getByRole("button", { name: "Add a task" }));
       const form = screen.getByRole("form", { name: "New task" });
-      expect(within(form).getByRole("button", { name: /Enter/ })).toBeDefined();
-      expect(within(form).getByRole("button", { name: /Ctrl\+S/ })).toBeDefined();
+      const primary = within(form).getByRole("button", { name: /Enter/ });
+      expect(primary.textContent).toMatch(/^Add and start/);
+      expect(primary.getAttribute("type")).toBe("submit");
+      expect(within(form).getByRole("button", { name: /^Add only \(Ctrl\+S\)/ })).toBeDefined();
       fireEvent.change(within(form).getByLabelText("Title"), { target: { value: "Do it" } });
       fireEvent.change(within(form).getByLabelText("Paths it may change"), { target: { value: "web" } });
       fireEvent.change(within(form).getByLabelText("What must be true when it is done"), { target: { value: "tests pass" } });
-      if (how === "button") {
-        fireEvent.click(within(form).getByRole("button", { name: /^Add and start/ }));
+      if (how === "start") {
+        fireEvent.click(primary);
+      } else if (how === "only") {
+        fireEvent.click(within(form).getByRole("button", { name: /^Add only/ }));
       } else {
         fireEvent.keyDown(within(form).getByLabelText("Title"), { key: "s", ctrlKey: true });
       }
       await waitFor(() => expect(reload).toHaveBeenCalled());
-      expect((calls.find((c) => c.method === "POST")?.body as { start: boolean }).start).toBe(true);
+      expect((calls.find((c) => c.method === "POST")?.body as { start: boolean }).start).toBe(how === "start");
       view.unmount();
     }
   });
@@ -309,7 +313,7 @@ describe("TasksScreen add a task", () => {
     fireEvent.change(within(form).getByLabelText("Title"), { target: { value: "Do it" } });
     fireEvent.change(within(form).getByLabelText("Paths it may change"), { target: { value: "web" } });
     fireEvent.change(within(form).getByLabelText("What must be true when it is done"), { target: { value: "tests pass" } });
-    fireEvent.click(within(form).getByRole("button", { name: /^Add task/ }));
+    fireEvent.click(within(form).getByRole("button", { name: /^Add and start/ }));
   }
 
   it("holds a task refused for a stale password, asks inline, and adds it once after the login (MD10)", async () => {
@@ -356,7 +360,7 @@ describe("TasksScreen add a task", () => {
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "x" } });
     fireEvent.change(screen.getByLabelText("Paths it may change"), { target: { value: "../out" } });
     fireEvent.change(screen.getByLabelText("What must be true when it is done"), { target: { value: "y" } });
-    fireEvent.click(screen.getByRole("button", { name: /^Add task/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Add and start/ }));
     await waitFor(() => expect(screen.getByText("scope escapes the repo")).toBeDefined());
     expect(screen.getByRole("form", { name: "New task" })).toBeDefined();
   });

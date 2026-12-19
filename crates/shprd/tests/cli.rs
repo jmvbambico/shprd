@@ -2720,13 +2720,23 @@ fn coordinator_adds(root: &Path, id: &str, extra: &[&str]) {
 }
 
 #[test]
-fn a_task_added_without_start_is_queued_and_held() {
+fn a_task_added_with_queue_is_queued_and_held() {
+    let dir = committed_repo();
+    let root = dir.path();
+    coordinator_adds(root, "T1", &["--queue"]);
+    let text = read_log(root);
+    assert!(text.contains("task_added"), "task recorded: {text}");
+    assert!(text.contains("task_hold"), "held: {text}");
+}
+
+#[test]
+fn a_task_added_by_default_starts_and_is_not_held() {
     let dir = committed_repo();
     let root = dir.path();
     coordinator_adds(root, "T1", &[]);
     let text = read_log(root);
     assert!(text.contains("task_added"), "task recorded: {text}");
-    assert!(text.contains("task_hold"), "held: {text}");
+    assert!(!text.contains("task_hold"), "not held: {text}");
 }
 
 #[test]
@@ -2743,7 +2753,7 @@ fn a_task_added_with_start_is_not_held() {
 fn starting_a_queued_task_releases_its_hold() {
     let dir = committed_repo();
     let root = dir.path();
-    coordinator_adds(root, "T1", &[]);
+    coordinator_adds(root, "T1", &["--queue"]);
     let output = run_as(root, "agent:claude", &["agent", "task", "start", "T1"]);
     assert!(
         output.status.success(),

@@ -46,10 +46,16 @@ fn rank(severity: Severity) -> u8 {
 /// Decides a review from its findings.
 ///
 /// A finding blocks when its severity is at least as bad as `must_fix`; every
-/// other finding is advice. No findings is always a pass.
+/// other finding is advice, and so is one that was already there before the
+/// task (a [`crate::review::PRE_EXISTING_PREFIX`] title), whatever its severity. No findings is always a pass.
 pub fn verdict(findings: &[Finding], must_fix: Severity) -> Verdict {
     let blocking: Vec<Finding> = findings
         .iter()
+        .filter(|finding| {
+            !finding
+                .title
+                .starts_with(crate::review::PRE_EXISTING_PREFIX)
+        })
         .filter(|finding| rank(finding.severity) >= rank(must_fix))
         .cloned()
         .collect();
@@ -74,6 +80,20 @@ pub fn failed_review_rounds(task: &Task) -> u32 {
         })
         .count();
     u32::try_from(rounds).unwrap_or(u32::MAX)
+}
+
+/// The blocking findings of the newest failed review any attempt of `task`
+/// recorded: what a later round has to check was fixed.
+///
+/// Empty when no review failed, which is a first round.
+pub fn earlier_findings(task: &Task) -> Vec<Finding> {
+    task.attempts
+        .iter()
+        .rev()
+        .flat_map(|attempt| attempt.gates.iter().rev())
+        .find(|gate| gate.gate == REVIEW_GATE && !gate.passed)
+        .map(|gate| gate.findings.clone())
+        .unwrap_or_default()
 }
 
 /// How many attempts ended on a failed landing: a failed `integrate` or `ci`
@@ -1036,6 +1056,39 @@ mod tests {
             .map(|finding| finding.severity)
             .collect();
         assert_eq!(kept, vec![Severity::Critical, Severity::Major]);
+    }
+
+    #[test]
+    fn a_pre_existing_finding_never_fails_a_review_at_any_setting() {
+        let mut note = finding(Severity::Critical);
+        note.title = format!("{}a fault from before", crate::review::PRE_EXISTING_PREFIX);
+        for must_fix in ALL {
+            let decided = verdict(&[note.clone()], must_fix);
+            assert!(decided.passed, "{must_fix:?}");
+            assert!(decided.blocking.is_empty());
+        }
+        let decided = verdict(&[note, finding(Severity::Major)], Severity::Major);
+        assert_eq!(decided.blocking.len(), 1, "only the real finding blocks");
+    }
+
+    #[test]
+    fn earlier_findings_are_the_newest_failed_reviews_and_empty_in_round_one() {
+        let first = task(vec![attempt(1, vec![])]);
+        assert!(super::earlier_findings(&first).is_empty());
+        let mut old = gate(REVIEW_GATE, false);
+        old.findings = vec![finding(Severity::Major)];
+        let mut newer = gate(REVIEW_GATE, false);
+        let mut kept = finding(Severity::Critical);
+        kept.title = String::from("the newest");
+        newer.findings = vec![kept];
+        let task = task(vec![
+            attempt(1, vec![old]),
+            attempt(2, vec![newer]),
+            attempt(3, vec![]),
+        ]);
+        let found = super::earlier_findings(&task);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "the newest");
     }
 
     #[test]

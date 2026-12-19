@@ -540,12 +540,37 @@ pub fn parse_report(bytes: &[u8], path: &Path) -> Result<ReviewReport, FindingsE
         title: String,
         location: Option<String>,
         detail: String,
+        #[serde(default)]
+        pre_existing: bool,
+        proof: Option<String>,
     }
-    let finding = |strict: StrictFinding| Finding {
-        severity: strict.severity,
-        title: strict.title,
-        location: strict.location,
-        detail: strict.detail,
+    let finding = |strict: StrictFinding| {
+        let has_proof = strict
+            .proof
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        let mut finding = Finding {
+            severity: strict.severity,
+            title: strict.title,
+            location: strict.location,
+            detail: strict.detail,
+        };
+        if let Some(proof) = strict.proof.as_deref().filter(|p| !p.trim().is_empty()) {
+            finding.detail = format!("{}\n\nProof: {}", finding.detail, proof.trim());
+        }
+        if strict.pre_existing {
+            // A fault that was already there is a note: it never sends the work back.
+            finding.severity = crate::event::Severity::Trivial;
+            finding.title = format!("{PRE_EXISTING_PREFIX}{}", finding.title);
+        } else if finding.severity == crate::event::Severity::Critical && !has_proof {
+            // A critical finding with no reproduction or test output is major.
+            finding.severity = crate::event::Severity::Major;
+            finding.detail = format!(
+                "{}\n\n(Reported critical without proof: counted as major.)",
+                finding.detail
+            );
+        }
+        finding
     };
     let shape: Shape = serde_json::from_slice(bytes).map_err(|source| FindingsError::Parse {
         path: path.to_path_buf(),
@@ -695,6 +720,11 @@ pub fn remark_title(
     })
 }
 
+/// What a finding's title starts with when the fault was already there before
+/// the task: such a finding is a note and never fails a review
+/// ([`crate::gate::verdict`] skips it).
+pub const PRE_EXISTING_PREFIX: &str = "Pre-existing: ";
+
 /// The JSON Schema a reviewer's `findings.json` must match: the array of
 /// findings, or the object `{findings, decisions}` ([`parse_report`]).
 pub fn report_schema() -> serde_json::Value {
@@ -709,7 +739,9 @@ pub fn report_schema() -> serde_json::Value {
             },
             "title": { "type": "string", "minLength": 1 },
             "location": { "type": "string" },
-            "detail": { "type": "string", "minLength": 1 }
+            "detail": { "type": "string", "minLength": 1 },
+            "pre_existing": { "type": "boolean" },
+            "proof": { "type": "string" }
         }
     });
     serde_json::json!({
@@ -849,6 +881,33 @@ mod tests {
         let body = ended_body("T1", 1, "pi", false, true);
         assert!(body.contains(CUT_OFF_PHRASE), "{body}");
         assert!(!body.contains(ENDED_PHRASE), "{body}");
+    }
+
+    #[test]
+    fn a_critical_finding_needs_proof_and_a_pre_existing_one_is_a_note() {
+        use crate::event::Severity;
+        let path = std::path::Path::new("findings.json");
+        let report = parse_report(
+            br#"[
+              {"severity":"critical","title":"no proof","detail":"d"},
+              {"severity":"critical","title":"proved","detail":"d","proof":"ran X: got 500"},
+              {"severity":"critical","title":"old","detail":"d","pre_existing":true},
+              {"severity":"minor","title":"small","detail":"d","pre_existing":false}
+            ]"#,
+            path,
+        )
+        .expect("valid");
+        let found = report.findings;
+        assert_eq!(found[0].severity, Severity::Major, "no proof is major");
+        assert_eq!(found[1].severity, Severity::Critical);
+        assert!(found[1].detail.contains("Proof: ran X: got 500"));
+        assert_eq!(found[2].severity, Severity::Trivial);
+        assert!(found[2].title.starts_with(super::PRE_EXISTING_PREFIX));
+        assert_eq!(found[3].severity, Severity::Minor);
+        let schema = report_schema();
+        let props = &schema["oneOf"][0]["items"]["properties"];
+        assert_eq!(props["pre_existing"]["type"], "boolean");
+        assert_eq!(props["proof"]["type"], "string");
     }
 
     #[test]
