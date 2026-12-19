@@ -141,7 +141,7 @@ test("the one reader reads conditionally, publishes once per change and wakes a 
     fetch: doFetch,
     get: herdr.shared,
     put: (key, value) => {
-      writes.push(value);
+      if (key === FEED) writes.push(value);
       herdr.setShared(key, value);
     },
     watchIo: { read: async () => null, watch: () => new Promise(() => {}) },
@@ -222,7 +222,7 @@ test("a transcript poke is no read: no state request and no token for it (ND20)"
     fetch: doFetch,
     get: herdr.shared,
     put: (key, value) => {
-      writes.push(value);
+      if (key === FEED) writes.push(value);
       herdr.setShared(key, value);
     },
     watchIo: { read: async () => files[Math.min(at, files.length - 1)], watch: () => new Promise((resolve) => (at < files.length ? setTimeout(() => resolve([`${dir}/changes`]), 3) : undefined)) },

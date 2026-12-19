@@ -17,6 +17,8 @@ import {
   Client,
   attach,
   forgetRegistered,
+  REPOS,
+  sharedRepo,
   forgetWoken,
   WAKE_EVERY_MS,
   pendingDeadlines,
@@ -713,7 +715,8 @@ test("one record finds the one service whatever space the window shows", async (
 test("a repository's calls name it, and a global route does not", async () => {
   const doFetch = oneService();
   forgetRegistered();
-  const made = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const made = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
+  await made.client.registering;
   await made.client.state();
   await made.client.call("GET", "/api/roster");
   const urls = doFetch.calls.map((call) => call.url);
@@ -729,7 +732,8 @@ test("every client call about a repository names it and every write sends x-shpr
   // Only this test answers every route: the others fail on a call they did not expect.
   const doFetch = oneService({ "*": { body: {} } });
   forgetRegistered();
-  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
+  await client.registering;
   doFetch.calls.length = 0;
   const run = [
     () => client.graph(),
@@ -759,19 +763,19 @@ test("every client call about a repository names it and every write sends x-shpr
 test("switching to another space re-points the client: no discovery, no health check", async () => {
   const doFetch = oneService();
   forgetRegistered();
-  const made = await attach(null, { fetch: doFetch, folder: "/work/shop" });
-  const same = await attach(made.client, { fetch: doFetch, folder: "/work/shop" });
+  const made = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
+  const same = await attach(made.client, { fetch: doFetch, folder: "/work/shop", register: true });
   assert.equal(same.client, made.client);
   assert.equal(same.restarted, false);
 
-  const moved = await attach(made.client, { fetch: doFetch, folder: "/work/scratchpad" });
+  const moved = await attach(made.client, { fetch: doFetch, folder: "/work/scratchpad", register: true });
   assert.equal(moved.client.base, made.client.base, "the same service and token");
   assert.equal(moved.client.folder, "/work/scratchpad");
   assert.equal(moved.restarted, true, "everything kept for the repo left is thrown away");
   assert.deepEqual(doFetch.registered, ["/work/shop", "/work/scratchpad"], "each repo is registered on its first visit");
 
   const before = doFetch.calls.length;
-  const back = await attach(moved.client, { fetch: doFetch, folder: "/work/shop" });
+  const back = await attach(moved.client, { fetch: doFetch, folder: "/work/shop", register: true });
   assert.equal(back.client.folder, "/work/shop");
   assert.equal(doFetch.calls.length, before, "a return visit makes no call at all");
   assert.equal(doFetch.registered.length, 2, "and registers nothing again");
@@ -780,14 +784,14 @@ test("switching to another space re-points the client: no discovery, no health c
 test("a restarted service is found again and every repository registered again", async () => {
   const doFetch = oneService();
   forgetRegistered();
-  const made = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const made = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
   const dir = stateDir("/home/ana", {});
   herdr.putFile(serviceFile(dir), JSON.stringify({ port: 7001, id: "id-two", pid: 2 }));
   const fresh = fakeFetch({
     "/api/health": { body: { id: "id-two" } },
     "/api/repos": { body: { id: "shop-hash", root: "/work/shop", dir: `${dir}/repos/shop-hash` } },
   });
-  const next = await attach(made.client, { fetch: fresh, folder: "/work/shop" });
+  const next = await attach(made.client, { fetch: fresh, folder: "/work/shop", register: true });
   assert.equal(next.restarted, true);
   assert.equal(next.client.id(), "id-two");
   assert.ok(fresh.calls.some((call) => call.url.endsWith("/api/repos")), "the new service is told");
@@ -925,7 +929,7 @@ test("putSetting with no user key says where to set the password, not 'enter it 
         : { status: 401, body: { code: "reauth", message: "enter your password again to do this" } },
   });
   forgetRegistered();
-  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
   const { userKeyFile } = await import("../mods/lib/userkey.js");
   const { NO_USER_KEY } = await import("../mods/lib/client.js");
   herdr.FILES.delete(userKeyFile());
@@ -944,7 +948,7 @@ test("answerAsk carries the user key, and says where to set the password without
         : { status: 401, body: { code: "reauth", message: "enter your password again to do this" } },
   });
   forgetRegistered();
-  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
   const { userKeyFile } = await import("../mods/lib/userkey.js");
   const { NO_USER_KEY } = await import("../mods/lib/client.js");
   herdr.FILES.delete(userKeyFile());
@@ -958,4 +962,35 @@ test("answerAsk carries the user key, and says where to set the password without
   assert.deepEqual(await client.answerAsk("T1", "review-out-6", "take it as it is"), { ok: true });
   const sent = doFetch.calls.filter((c) => c.url.includes("/api/asks/answer")).pop();
   assert.equal(sent.init.headers["x-shprd-user-key"], "key-2099");
+});
+
+test("SHP-47: only the reader registers; every other mod reads the id from the shared token", async () => {
+  const doFetch = oneService();
+  forgetRegistered();
+  // The reader: the first client already names the folder and the POST is in flight.
+  const reader = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
+  assert.equal(reader.client.repoId, null, "the reader does not wait for the registration");
+  assert.ok(reader.client.registering);
+  await reader.client.registering;
+  assert.equal(reader.client.repoId, "shop-hash");
+  assert.equal(sharedRepo("id-one", "/work/shop")?.id, "shop-hash", "the id is published");
+  // Another mod: no POST at all, the id comes from the token.
+  doFetch.calls.length = 0;
+  const pane = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  assert.equal(pane.client.repoId, "shop-hash");
+  assert.equal(pane.client.dir, reader.client.dir);
+  assert.equal(doFetch.calls.filter((c) => c.url.endsWith("/api/repos")).length, 0, "a pane sends no POST /api/repos");
+});
+
+test("SHP-47: a pane that looked before the reader published takes the id on its next look, with no POST", async () => {
+  const doFetch = oneService();
+  forgetRegistered();
+  const pane = await attach(null, { fetch: doFetch, folder: "/work/shop" });
+  assert.equal(pane.client.repoId, null);
+  assert.equal(pane.client.folder, "/work/shop", "it names the folder meanwhile");
+  herdr.setShared(REPOS, { sid: "id-one", repos: { "/work/shop": { id: "shop-hash", dir: "/d/shop-hash" } } });
+  const next = await attach(pane.client, { fetch: doFetch, folder: "/work/shop" });
+  assert.equal(next.client.repoId, "shop-hash");
+  assert.equal(next.restarted, true);
+  assert.equal(doFetch.calls.filter((c) => c.url.endsWith("/api/repos")).length, 0);
 });
