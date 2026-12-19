@@ -40,6 +40,8 @@ export function task(
     accepted_failure: false,
     override_releases: false,
     awaits_accept: false,
+    accept_anyway: false,
+    spent_findings: [],
     row_action: "review",
     last_status: { message: `says ${id}`, seq: 1 },
     ...extra,

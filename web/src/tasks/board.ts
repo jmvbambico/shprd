@@ -477,9 +477,9 @@ export function review(task: TaskDto | null | undefined): ReviewDto | null {
 
 /** The one act a row offers. `action` is null for Review, which opens the Accept card. */
 export interface RowAct {
-  id: "review" | "start" | "retry" | "stop" | "drop";
+  id: "review" | "start" | "retry" | "stop" | "drop" | "accept_anyway" | "reopen";
   label: string;
-  action: "task.start" | "task.retry" | "task.stop" | null;
+  action: "task.start" | "task.retry" | "task.stop" | "task.accept" | null;
 }
 
 /** The word on a review button, on a row and in the thread head alike (the desktop's `rowVerb`). */
@@ -502,6 +502,15 @@ export function rowActions(task: TaskDto | null | undefined): RowAct[] {
   }
   const word = task.derived.status;
   const status = task.status;
+  // A review that spent its rounds: one press on Accept anyway records the override
+  // and lands the task. Reopen sends it back to a worker; Drop gives it up.
+  if (task.accept_anyway === true) {
+    return [
+      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
+      { id: "reopen", label: "Reopen", action: "task.retry" },
+      { id: "drop", label: "Drop", action: null },
+    ];
+  }
   // A task that is stuck (stopped, failed, waiting on the person) can be given
   // up from its row. Drop needs a reason, so it opens the card's Drop step.
   const drop: RowAct[] =

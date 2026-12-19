@@ -109,7 +109,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
 
   // The verb the service refused for a stale password: sent again once the person
   // has entered it, so the tap they made is not lost.
-  const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.stop" } | null>(null);
+  const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.stop" | "task.accept" } | null>(null);
   const seen = useRef(reauthed);
   useEffect(() => {
     if (reauthed === seen.current) {
@@ -134,7 +134,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     }
   }, [reauthCancelled]);
 
-  async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop") {
+  async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop" | "task.accept") {
     if (sending.current.has(task.id)) {
       return;
     }
@@ -443,14 +443,14 @@ function TaskRow({
   onOpen: (id: string) => void;
   onReview: (id: string) => void;
   onDrop?: (id: string) => void;
-  onVerb: (task: TaskDto, action: "task.start" | "task.retry" | "task.stop") => void;
+  onVerb: (task: TaskDto, action: "task.start" | "task.retry" | "task.stop" | "task.accept") => void;
 }) {
   const shape = look(task);
   const acts = rowActions(task);
-  const act = acts.find((a) => a.id !== "drop");
+  const mains = acts.filter((a) => a.id !== "drop");
   const drop = acts.find((a) => a.id === "drop");
   return (
-    <li className="task-row" data-status={task.derived.status}>
+    <li className="task-row" data-status={task.derived.status} data-spent={task.accept_anyway === true ? "true" : undefined}>
       <button type="button" className="task-row-main" onClick={() => onOpen(task.id)}>
         <span className="task-row-glyph">
           <Glyph shape={shape.glyph} tone={shape.tone} progress={progressOf(task)} label={shape.word} />
@@ -466,12 +466,23 @@ function TaskRow({
             ) : null}
             <span className="task-row-says">{secondLine(task)}</span>
           </span>
+          {task.accept_anyway === true && (task.spent_findings ?? []).length > 0 ? (
+            <span className="task-row-findings" aria-label={`Remaining findings for ${task.id}`}>
+              {(task.spent_findings ?? []).map((line) => (
+                <span key={line} className="task-row-finding">
+                  {line}
+                </span>
+              ))}
+            </span>
+          ) : null}
         </span>
       </button>
-      {act ? (
+      {mains.map((act) => (
         <button
+          key={act.id}
           type="button"
           className="pill"
+          data-act={act.id}
           aria-label={`${act.label} ${task.id}`}
           onClick={() => {
             if (act.action === null) {
@@ -483,7 +494,7 @@ function TaskRow({
         >
           {act.label}
         </button>
-      ) : null}
+      ))}
       {drop && onDrop ? (
         <button
           type="button"
