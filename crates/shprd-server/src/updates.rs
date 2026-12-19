@@ -31,6 +31,13 @@ use shprd_core::settings::Loaded;
 /// The project's releases on GitHub, newest first, as the API lists them.
 pub const RELEASES_URL: &str = "https://api.github.com/repos/jmvbambico/shprd/releases?per_page=30";
 
+/// The project's releases feed on github.com: not the API, so not under the
+/// API's rate limit. What a check falls back to while the API is limiting it.
+pub const RELEASES_FEED_URL: &str = "https://github.com/jmvbambico/shprd/releases.atom";
+
+/// How long a limit is waited out when GitHub does not say when it ends.
+pub const DEFAULT_LIMIT_WAIT_MS: u64 = 60 * 60 * 1000;
+
 /// Where a release's notes live, before its tag.
 pub const NOTES_URL_BASE: &str = "https://github.com/jmvbambico/shprd/releases/tag/";
 
@@ -238,6 +245,10 @@ pub struct Record {
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// While GitHub is limiting the API: no request goes to it before this
+    /// time, ms since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<u64>,
     /// What the last auto-update pass did or why it did not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -278,20 +289,100 @@ impl Record {
 
 /// Whether a check is due: none yet, one made by another version, or one more
 /// than a day old.
+///
+/// While GitHub is limiting the API nothing is due before the reset time, and a
+/// check that failed on the limit is due again as soon as it passes.
 pub fn due(record: Option<&Record>, installed: &str, now_ms: u64) -> bool {
-    match record {
-        None => true,
-        Some(record) => {
-            record.installed != installed
-                || now_ms.saturating_sub(record.checked_at_ms) >= CHECK_EVERY_MS
-        }
+    let Some(record) = record else {
+        return true;
+    };
+    if record.installed != installed {
+        return true;
     }
+    match record.retry_at_ms {
+        Some(retry) if now_ms < retry => false,
+        Some(_) if !record.ok => true,
+        _ => now_ms.saturating_sub(record.checked_at_ms) >= CHECK_EVERY_MS,
+    }
+}
+
+/// A release list that was had, and whether the API's limit was met on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// The JSON text of the release list.
+    pub body: String,
+    /// Set when the API refused and the list came from elsewhere: no request
+    /// goes to the API before this time.
+    pub limited_until_ms: Option<u64>,
+}
+
+/// A release list that could not be had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Why, in plain words.
+    pub message: String,
+    /// When asking again can work, when GitHub's limit is the reason.
+    pub retry_at_ms: Option<u64>,
+}
+
+/// The plain-words failure for a limit that lasts until `retry_at_ms`.
+pub fn rate_limited(retry_at_ms: u64) -> Failure {
+    let minutes = retry_at_ms / 60_000 % (24 * 60);
+    Failure {
+        message: format!(
+            "GitHub is limiting update checks from this network. shprd will try again around {:02}:{:02} UTC.",
+            minutes / 60,
+            minutes % 60
+        ),
+        retry_at_ms: Some(retry_at_ms),
+    }
+}
+
+/// The release list a releases feed (Atom) carries, in the shape of GitHub's
+/// API answer, so [`pick_latest`] reads it. The feed does not say which
+/// releases are pre-releases; their tags do.
+pub fn releases_from_feed(xml: &str) -> Result<String, String> {
+    const MARK: &str = "/releases/tag/";
+    let mut tags: Vec<serde_json::Value> = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find(MARK) {
+        let after = &rest[at + MARK.len()..];
+        let end = after
+            .find(|c: char| {
+                matches!(c, '"' | '\'' | '<' | '&' | '?' | '#' | '/') || c.is_whitespace()
+            })
+            .unwrap_or(after.len());
+        let tag = &after[..end];
+        if !tag.is_empty() && !tags.iter().any(|seen| seen["tag_name"] == tag) {
+            tags.push(serde_json::json!({ "tag_name": tag }));
+        }
+        rest = &after[end..];
+    }
+    if tags.is_empty() {
+        return Err("GitHub's releases feed lists no release".to_owned());
+    }
+    Ok(serde_json::Value::Array(tags).to_string())
 }
 
 /// Where the releases come from: the body of GitHub's `releases` answer.
 pub trait Source: Send + Sync {
     /// The JSON text of the release list, or why it could not be had.
     fn releases(&self) -> Result<String, String>;
+
+    /// The release list as of `now_ms`, with what the API's rate limit did to
+    /// it. A source that has no limit to report leaves this as it is.
+    fn releases_at(&self, now_ms: u64) -> Result<Fetched, Failure> {
+        let _ = now_ms;
+        self.releases()
+            .map(|body| Fetched {
+                body,
+                limited_until_ms: None,
+            })
+            .map_err(|message| Failure {
+                message,
+                retry_at_ms: None,
+            })
+    }
 }
 
 /// What the machine does for an upgrade.
@@ -351,6 +442,14 @@ impl Updates {
 
     fn check_locked(&self, state_dir: &Path, now_ms: u64) -> Record {
         let before = Record::read(state_dir);
+        // While GitHub is limiting the API, nothing is sent before the reset.
+        if let Some(held) = before
+            .as_ref()
+            .filter(|b| b.installed == self.installed && b.retry_at_ms.is_some_and(|t| now_ms < t))
+        {
+            return held.clone();
+        }
+        let mut retry_at_ms = None;
         let answered = Version::parse(&self.installed)
             .ok_or_else(|| {
                 format!(
@@ -359,8 +458,12 @@ impl Updates {
                 )
             })
             .and_then(|installed| {
-                let body = self.source.releases()?;
-                pick_latest(&body, &installed)
+                let fetched = self.source.releases_at(now_ms).map_err(|failure| {
+                    retry_at_ms = failure.retry_at_ms;
+                    failure.message
+                })?;
+                retry_at_ms = fetched.limited_until_ms;
+                pick_latest(&fetched.body, &installed)
             });
         let (ok, latest, error) = match answered {
             Ok(latest) => (true, latest, None),
@@ -389,6 +492,7 @@ impl Updates {
             ok,
             latest,
             error,
+            retry_at_ms,
             note,
             attempted,
         };
@@ -459,6 +563,7 @@ impl Updates {
             ok: false,
             latest: None,
             error: None,
+            retry_at_ms: None,
             note: None,
             attempted: None,
         }
@@ -881,5 +986,97 @@ mod tests {
         assert!(machine.log.lock().unwrap().is_empty());
         let seen = updates.view(state.path(), Some(home.path()));
         assert_eq!(seen.note.as_deref(), Some(WAIT_WORKING));
+    }
+
+    /// A source whose API is limiting: `Some` bodies are what the fallback gave.
+    struct Limited {
+        fallback: Option<String>,
+        until: u64,
+        calls: Mutex<u32>,
+    }
+
+    impl Source for Limited {
+        fn releases(&self) -> Result<String, String> {
+            unreachable!("the limit-aware path is used")
+        }
+        fn releases_at(&self, _now_ms: u64) -> Result<Fetched, Failure> {
+            *self.calls.lock().unwrap() += 1;
+            match &self.fallback {
+                Some(body) => Ok(Fetched {
+                    body: body.clone(),
+                    limited_until_ms: Some(self.until),
+                }),
+                None => Err(rate_limited(self.until)),
+            }
+        }
+    }
+
+    fn limited(fallback: Option<&str>) -> (Arc<Updates>, Arc<Limited>, tempfile::TempDir) {
+        let source = Arc::new(Limited {
+            fallback: fallback.map(str::to_owned),
+            until: 10_000_000,
+            calls: Mutex::new(0),
+        });
+        let machine = Arc::new(Machine {
+            install: Install::Homebrew,
+            upgrade: Ok(()),
+            log: Mutex::new(Vec::new()),
+        });
+        (
+            Updates::new("0.1.0", source.clone(), machine),
+            source,
+            tempfile::tempdir().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_limit_that_the_fallback_beats_still_finds_the_release() {
+        let (updates, source, state) = limited(Some(LIST));
+        let record = updates.check_now(state.path(), 1_000);
+        assert!(record.ok && record.error.is_none());
+        assert_eq!(record.retry_at_ms, Some(10_000_000));
+        assert!(updates.view(state.path(), None).available);
+        // A second press during the limit sends nothing.
+        updates.check_now(state.path(), 2_000);
+        assert_eq!(*source.calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_limit_with_no_fallback_says_when_it_retries_and_holds_check_now() {
+        let (updates, source, state) = limited(None);
+        updates.check_now(state.path(), 1_000);
+        let seen = updates.view(state.path(), None);
+        assert_eq!(seen.check_ok, Some(false));
+        let why = seen.error.unwrap();
+        assert!(why.contains("try again around 02:46 UTC"), "{why}");
+        assert!(!why.contains("403") && !why.contains("Forbidden"), "{why}");
+        updates.check_now(state.path(), 2_000);
+        updates.check_now(state.path(), 9_999_999);
+        assert_eq!(*source.calls.lock().unwrap(), 1, "nothing before the reset");
+        updates.check_now(state.path(), 10_000_000);
+        assert_eq!(*source.calls.lock().unwrap(), 2, "asked again at the reset");
+    }
+
+    #[test]
+    fn a_check_limited_by_github_is_due_again_at_the_reset_not_a_day_later() {
+        let (updates, _source, state) = limited(None);
+        updates.check_now(state.path(), 1_000);
+        let record = Record::read(state.path());
+        assert!(!due(record.as_ref(), "0.1.0", 9_999_999));
+        assert!(due(record.as_ref(), "0.1.0", 10_000_000));
+    }
+
+    #[test]
+    fn the_feed_becomes_a_release_list() {
+        let xml = r#"<feed><link href="https://github.com/o/r/releases"/>
+            <entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.2.0"/></entry>
+            <entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.3.0-alpha.1"/></entry>
+            <entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.1.0"/></entry></feed>"#;
+        let json = releases_from_feed(xml).unwrap();
+        let stable = pick_latest(&json, &Version::parse("0.1.0").unwrap()).unwrap();
+        assert_eq!(stable.unwrap().version, "0.2.0");
+        let pre = pick_latest(&json, &Version::parse("0.2.0-alpha.1").unwrap()).unwrap();
+        assert_eq!(pre.unwrap().version, "0.3.0-alpha.1");
+        assert!(releases_from_feed("<feed></feed>").is_err());
     }
 }
