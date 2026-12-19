@@ -146,6 +146,9 @@ pub struct ReviewRequest {
     pub degraded: bool,
     /// Restart a review that is already requested and not yet decided.
     pub again: bool,
+    /// Set when the engine itself starts the review again because the last
+    /// run failed: what it does, and the reason the log records.
+    pub recovery: Option<(shprd_core::review::Recovery, String)>,
 }
 
 /// What a review did.
@@ -1204,6 +1207,10 @@ pub struct ReviewerRole {
     pub line_perm: bool,
 }
 
+/// What a [`DryProgram`] records for a program whose review failed to run on
+/// this attempt (it is skipped for the failover, never remembered as spent).
+const FAILED_REASON: &str = "failed to review";
+
 /// A program the run recorded as out of quota, until a time or until someone
 /// re-admits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1221,6 +1228,9 @@ impl DryProgram {
     /// The plain words for this program's state: `codex is out of quota until
     /// Dec 18`.
     pub fn sentence(&self) -> String {
+        if self.reason == FAILED_REASON {
+            return format!("{} could not finish the review", self.agent);
+        }
         let state = if self.reason.starts_with("rate-limited") {
             "rate-limited"
         } else {
@@ -2151,13 +2161,35 @@ pub fn review(
         refuse_clashing_hand_in(env, &state, task, attempt)?;
         attempt
     };
-    let reviewer = choose_reviewer(
-        &env.reviewer,
+    // A failover skips the programs whose run already failed on this attempt.
+    let mut role = env.reviewer.clone();
+    if let Some((shprd_core::review::Recovery::Failover { tried }, _)) = &req.recovery {
+        for agent in tried {
+            role.dry.push(DryProgram {
+                agent: agent.clone(),
+                reason: String::from(FAILED_REASON),
+                until_ms: None,
+            });
+        }
+    }
+    let mut reviewer = choose_reviewer(
+        &role,
         &attempt.agent,
         attempt.model.as_deref(),
         &env.spawn.programs,
         req.degraded,
     )?;
+    if let Some((step, reason)) = &req.recovery {
+        let label = reviewer_label(&reviewer.agent, reviewer.model.as_deref());
+        let prefix = match step {
+            shprd_core::review::Recovery::Retry => shprd_core::review::RETRY_NOTE,
+            shprd_core::review::Recovery::Failover { .. } => shprd_core::review::FAILOVER_NOTE,
+        };
+        let line = format!("{prefix}{label} because {reason}");
+        // The log keeps the reason; the card shows the short line.
+        eprintln!("note: {}: {line}", req.task);
+        reviewer.card_note = Some(line);
+    }
     if let Some(note) = &reviewer.note {
         eprintln!("{note}");
     }
@@ -2294,6 +2326,7 @@ pub fn review_verb(ctx: &Ctx, args: &ReviewArgs, home: Option<&Path>) -> Result<
         task: args.task.clone(),
         degraded: args.degraded,
         again: args.again,
+        recovery: None,
     };
     let report = review(&mux, &env, &request)?;
     if ctx.json {
@@ -2346,6 +2379,18 @@ pub fn report_for_service(
 
 /// One review start for the service: [`review`] with the verb's own arguments.
 fn start_review(ctx: &Ctx, home: &Path, task: &str, again: bool) -> Result<String, String> {
+    start_review_as(ctx, home, task, again, None)
+}
+
+/// [`start_review`], optionally as the engine's own retry or failover of a
+/// review that failed to run.
+fn start_review_as(
+    ctx: &Ctx,
+    home: &Path,
+    task: &str,
+    again: bool,
+    recovery: Option<(shprd_core::review::Recovery, String)>,
+) -> Result<String, String> {
     let mux = spawn::real_mux();
     let env = ReviewEnv::build(ctx, Some(home)).map_err(|err| err.to_string())?;
     // `review again` on a task whose review never started (every reviewer was
@@ -2367,6 +2412,7 @@ fn start_review(ctx: &Ctx, home: &Path, task: &str, again: bool) -> Result<Strin
         task: task.to_string(),
         degraded: false,
         again: again && started,
+        recovery,
     };
     let report = review(&mux, &env, &request).map_err(|err| err.to_string())?;
     Ok(format!(
@@ -2710,6 +2756,117 @@ pub fn switch_exhausted(
     switch_exhausted_in(mux, ctx, home, &env, &state, waiting, now_ms)
 }
 
+/// A review that failed to run (it did not start, its verdict was cut off or
+/// unreadable, or the reviewer ended with none) is started again by the engine:
+/// the same reviewer once, then the next program in the settings list. Neither
+/// is a review round and neither is a card; only a review with nobody left to
+/// try comes back as the `Ended` the caller raises a card for.
+fn recover_ended(
+    ctx: &Ctx,
+    home: &Path,
+    ended: shprd_core::review::ReviewSwitch,
+) -> Option<shprd_core::review::ReviewSwitch> {
+    use shprd_core::review::ReviewSwitch;
+    let ReviewSwitch::Ended {
+        task,
+        cut_off,
+        reviewer,
+        ..
+    } = &ended
+    else {
+        return Some(ended);
+    };
+    let reviews = match ctx.state() {
+        Ok(state) => state.tasks.get(task)?.latest_attempt()?.reviews.clone(),
+        Err(_) => return Some(ended),
+    };
+    let step = shprd_core::review::next_recovery(&reviews);
+    let reason = if *cut_off {
+        "its verdict was cut off"
+    } else {
+        "it finished without a verdict"
+    };
+    let reason = format!("{reviewer} {reason}");
+    match restart_failed(ctx, home, task, reviewer, step, &reason) {
+        Ok(_) => {
+            let line = ctx
+                .state()
+                .ok()
+                .and_then(|state| {
+                    state
+                        .tasks
+                        .get(task)?
+                        .latest_attempt()?
+                        .reviews
+                        .last()?
+                        .note
+                        .clone()
+                })
+                .unwrap_or_else(|| format!("{reviewer} failed to review; the review moved on"));
+            Some(ReviewSwitch::Switched {
+                task: task.clone(),
+                line,
+            })
+        }
+        Err(message) => {
+            if !message.contains(NO_REVIEWER_LEFT) {
+                eprintln!("warning: could not start {task}'s review again: {message}");
+            }
+            Some(ended)
+        }
+    }
+}
+
+/// Starts the review again for `step`. A retry that cannot start (the tab or
+/// the packet failed) counts as the one retry spent and goes straight to the
+/// next program, so a start failure never waits on a card.
+fn restart_failed(
+    ctx: &Ctx,
+    home: &Path,
+    task: &str,
+    reviewer: &str,
+    step: shprd_core::review::Recovery,
+    reason: &str,
+) -> Result<String, String> {
+    use shprd_core::review::Recovery;
+    let retried = matches!(step, Recovery::Retry);
+    match start_review_as(ctx, home, task, true, Some((step, reason.to_owned()))) {
+        Err(message) if retried && !message.contains(NO_REVIEWER_LEFT) => {
+            let program = reviewer.split('/').next().unwrap_or(reviewer).to_owned();
+            eprintln!("note: {task}: could not start {reviewer} again ({message}); failing over");
+            start_review_as(
+                ctx,
+                home,
+                task,
+                true,
+                Some((
+                    Recovery::Failover {
+                        tried: vec![program],
+                    },
+                    format!("{reason} and it could not start again"),
+                )),
+            )
+        }
+        other => other,
+    }
+}
+
+/// The step for a review whose reviewer hit a spent account or limit: the
+/// same reviewer once (one attempt, no wait), then the next program, with the
+/// spent program among those skipped.
+fn quota_recovery(
+    reviews: &[shprd_core::state::ReviewRequest],
+    program: &str,
+) -> shprd_core::review::Recovery {
+    let mut step = shprd_core::review::next_recovery(reviews);
+    if let shprd_core::review::Recovery::Failover { tried } = &mut step
+        && !tried.iter().any(|name| name == program)
+    {
+        tried.push(program.to_owned());
+    }
+    step
+}
+
 /// The body of [`switch_exhausted`] over an already built environment and the
 /// reviews it found waiting.
 fn switch_exhausted_in(
@@ -2782,7 +2939,7 @@ fn switch_exhausted_in(
             // gone; one that failed to answer says nothing.
             Ok(None) => {
                 if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, true) {
-                    out.push(ended);
+                    out.extend(recover_ended(ctx, home, ended));
                 }
                 continue;
             }
@@ -2837,17 +2994,48 @@ fn switch_exhausted_in(
             if matches!(
                 agent_state,
                 shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
-            ) && let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false)
-            {
-                out.push(ended);
+            ) {
+                // A provider that erred (5xx, overloaded, network) is a failed
+                // run: the one retry, then the next program.
+                let provider_error = cut
+                    .as_ref()
+                    .is_some_and(|cut| cut.kind == shprd_watch::records::ErrorKind::Overloaded);
+                if provider_error && !findings.exists() {
+                    out.extend(recover_ended(
+                        ctx,
+                        home,
+                        shprd_core::review::ReviewSwitch::Ended {
+                            task: task.clone(),
+                            attempt,
+                            reviewer: reviewer.clone(),
+                            cut_off: false,
+                        },
+                    ));
+                } else if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false) {
+                    out.extend(recover_ended(ctx, home, ended));
+                }
             }
             continue;
         };
+        // A spent account or limit is a failed run like any other: the same
+        // reviewer once more, then the next program. Only the failover marks
+        // the account dry, so the retry reaches the same reviewer.
+        let program_name = reviewer.split('/').next().unwrap_or(&reviewer).to_owned();
+        let step = quota_recovery(
+            state
+                .tasks
+                .get(&task)
+                .and_then(|found| found.latest_attempt())
+                .map_or(&[][..], |found| found.reviews.as_slice()),
+            &program_name,
+        );
+        let failing_over = matches!(step, shprd_core::review::Recovery::Failover { .. });
         let already = state
             .agents
             .get(&reviewer)
             .is_some_and(|info| info.dry && info.dry_until_ms.is_none_or(|until| until > now_ms));
-        if !already
+        if failing_over
+            && !already
             && let Err(err) = ctx.commit(EventKind::Dry {
                 agent: reviewer.clone(),
                 reason: spent.reason.clone(),
@@ -2857,7 +3045,8 @@ fn switch_exhausted_in(
             eprintln!("warning: could not record that {reviewer} is dry: {err}");
             continue;
         }
-        match start_review(ctx, home, &task, true) {
+        let reason = format!("{reviewer} is {}", spent.reason);
+        match restart_failed(ctx, home, &task, &reviewer, step, &reason) {
             Ok(_) => {
                 let line = ctx
                     .state()
@@ -3410,6 +3599,7 @@ project_dirs = []
             task: "T1".to_string(),
             degraded,
             again: false,
+            recovery: None,
         }
     }
 
@@ -4772,6 +4962,7 @@ project_dirs = []
         review(&mux, &env, &request(false)).unwrap_or_else(|err| panic!("{err}"));
         let again = ReviewRequest {
             again: true,
+            recovery: None,
             ..request(false)
         };
         review(&mux, &env, &again).unwrap_or_else(|err| panic!("{err}"));
@@ -4981,6 +5172,7 @@ project_dirs = []
             task: "T1".to_string(),
             degraded: false,
             again: true,
+            recovery: None,
         }
     }
 
@@ -5609,6 +5801,109 @@ project_dirs = []
         // No fallback: the refusal is the main reviewer's own.
         role.fallbacks.clear();
         assert!(choose_reviewer(&role, "claude", None, &programs, false).is_err());
+    }
+
+    /// A spent account or limit retries the same reviewer once, then fails over.
+    #[test]
+    fn a_spent_reviewer_is_retried_once_before_it_fails_over() {
+        use shprd_core::review::Recovery;
+        let request = |note: Option<&str>| shprd_core::state::ReviewRequest {
+            reviewer: "codex".to_owned(),
+            degraded: false,
+            note: note.map(str::to_owned),
+            head: None,
+            seq: 1,
+            at_ms: 0,
+        };
+        let mut reviews = vec![request(None)];
+        assert_eq!(quota_recovery(&reviews, "codex"), Recovery::Retry);
+        reviews.push(request(Some(
+            "review retried on codex because codex is out of quota",
+        )));
+        assert_eq!(
+            quota_recovery(&reviews, "codex"),
+            Recovery::Failover {
+                tried: vec!["codex".to_owned()]
+            }
+        );
+    }
+
+    /// A review that failed to run is retried on the same reviewer once, then
+    /// moves to the next program, and only with none left comes back as a
+    /// failure for the person.
+    #[test]
+    fn a_failed_review_retries_once_then_fails_over_then_gives_up() {
+        use shprd_core::review::{Recovery, next_recovery};
+        let role = settings_reviewer(
+            "[roles.reviewer]\nagent = \"claude\"\nfallback = [\"codex/gpt-5\"]\n",
+        );
+        let programs = family_programs();
+        // A pi author: claude reviews first.
+        let author = ("pi", Some("deepseek/deepseek-v4.1-flash"));
+        let first = choose_reviewer(&role, author.0, author.1, &programs, false)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(first.agent, "claude");
+
+        let request = |reviewer: &str, note: Option<&str>| shprd_core::state::ReviewRequest {
+            reviewer: reviewer.to_owned(),
+            degraded: false,
+            note: note.map(str::to_owned),
+            head: None,
+            seq: 1,
+            at_ms: 0,
+        };
+        // Its first run fails: the same reviewer is tried once more.
+        let mut reviews = vec![request("claude", None)];
+        assert_eq!(next_recovery(&reviews), Recovery::Retry);
+        reviews.push(request(
+            "claude",
+            Some("review retried on claude because it finished without a verdict"),
+        ));
+        // The retry succeeding is a verdict: nothing else is asked of it. The
+        // retry failing too moves the review on, skipping what already failed.
+        let Recovery::Failover { tried } = next_recovery(&reviews) else {
+            panic!("a failed retry fails over");
+        };
+        assert_eq!(tried, ["claude"]);
+        let mut next = role.clone();
+        for agent in &tried {
+            next.dry.push(DryProgram {
+                agent: agent.clone(),
+                reason: String::from(FAILED_REASON),
+                until_ms: None,
+            });
+        }
+        let second = choose_reviewer(&next, author.0, author.1, &programs, false)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            second.agent, "codex",
+            "the next program in the list reviews"
+        );
+
+        // That fails too: every program was tried, so nobody is left.
+        reviews.push(request("codex", Some("review moved to codex because x")));
+        let Recovery::Failover { tried } = next_recovery(&reviews) else {
+            panic!("a failed failover fails over again");
+        };
+        assert_eq!(tried, ["claude", "codex"]);
+        let mut none = role.clone();
+        for agent in &tried {
+            none.dry.push(DryProgram {
+                agent: agent.clone(),
+                reason: String::from(FAILED_REASON),
+                until_ms: None,
+            });
+        }
+        let err = choose_reviewer(&none, author.0, author.1, &programs, false)
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default();
+        assert!(err.contains(NO_REVIEWER_LEFT), "{err}");
+        assert!(err.contains("claude could not finish the review"), "{err}");
+
+        // A person's own `review again` starts the count over.
+        reviews.push(request("claude", None));
+        assert_eq!(next_recovery(&reviews), Recovery::Retry);
     }
 
     #[test]
