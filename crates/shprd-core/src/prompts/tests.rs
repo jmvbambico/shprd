@@ -1129,6 +1129,28 @@ fn the_worker_before_engine_checks_is_upgraded() {
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
+#[test]
+fn the_worker_before_self_review_is_upgraded_and_the_new_words_ask_for_it() {
+    assert_eq!(
+        digest(WORKER_M14_PRE_SELF_REVIEW.as_bytes()),
+        WORKER_M14_PRE_SELF_REVIEW_DIGEST
+    );
+    let shipped = shipped_prompt("worker").expect("shipped");
+    assert!(shipped.old.contains(&WORKER_M14_PRE_SELF_REVIEW_DIGEST));
+    for needle in [
+        "review your own full diff against the task's acceptance",
+        "Must fix line",
+        "Fix every finding at or above that line",
+        "adds no step for the person",
+    ] {
+        assert!(shipped.text.contains(needle), "worker lacks {needle:?}");
+    }
+    let temp = dir();
+    std::fs::write(path_of(temp.path(), "worker"), WORKER_M14_PRE_SELF_REVIEW).expect("old");
+    let installed = ensure(temp.path(), "worker").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
 /// SHP-29: the never-do-it-yourself, always-start coordinator wording is retired and upgrades.
 #[test]
 fn the_pre_start_split_coordinator_words_are_retired_and_upgrade() {

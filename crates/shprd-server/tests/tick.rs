@@ -1571,6 +1571,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
         role: None,
         warnings: &[],
         program_line: None,
+        reviewer_prompt: None,
     });
     assert!(
         brief.contains("## Why the previous attempt was sent back"),
