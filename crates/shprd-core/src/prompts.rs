@@ -481,6 +481,16 @@ const ASSISTANT_M14_PRE_ACCEPT_ANYWAY: &str =
 const ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST: &str =
     "356d993ded2a66a584d74fe1663d832966cb44d25814143fd0ebdd31dcd4c887";
 
+/// The coordinator wording that left a task whose review rounds were spent to
+/// the person's Accept anyway button.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_STALL_GUARD: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-stall-guard.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_STALL_GUARD`].
+const ASSISTANT_M14_PRE_STALL_GUARD_DIGEST: &str =
+    "e4fd27e82e42bffde601cde430a3b6d81fcffe876078c41f7da7d88bb5d50eec";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -504,6 +514,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
     ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
+    ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -518,6 +529,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
     ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
+    ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

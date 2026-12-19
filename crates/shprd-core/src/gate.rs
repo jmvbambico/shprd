@@ -1069,8 +1069,8 @@ mod tests {
         ESCALATION_ACTION, Next, REVIEW_GATE, ROUNDS_SPENT_OPTIONS, after_failure,
         answer_leaves_a_verb, answered_rounds_body, card_attempt, decide, failed_review_rounds,
         glob_matches, high_risk_globs_from_yaml, latest_failed_review, protected_line,
-        protected_undeclared, provenance, repeated_findings, rounds_spent_answer, rounds_spent_ask, rounds_spent_body,
-        rounds_spent_followup, rounds_spent_prefix, rounds_spent_verb_ran,
+        protected_undeclared, provenance, repeated_findings, rounds_spent_answer, rounds_spent_ask,
+        rounds_spent_body, rounds_spent_followup, rounds_spent_prefix, rounds_spent_verb_ran,
         send_back_failure_prefix, verdict,
     };
     use crate::config::Review;

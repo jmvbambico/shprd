@@ -710,7 +710,7 @@ fn an_untouched_pre_shpr83_assistant_is_upgraded() {
 const PINNED: [(&str, &str); 4] = [
     (
         "assistant",
-        "e4fd27e82e42bffde601cde430a3b6d81fcffe876078c41f7da7d88bb5d50eec",
+        "8d275b5cff8a184a9e4f1782637fcd9b65b1360724de43df73dd38722438cd1b",
     ),
     (
         "worker",
@@ -1321,6 +1321,29 @@ fn the_pre_accept_anyway_coordinator_words_are_retired_and_upgrade() {
     std::fs::write(
         temp.path().join("assistant.md"),
         ASSISTANT_M14_PRE_ACCEPT_ANYWAY,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-52: a failed review always goes back; only a stalled task is the
+/// coordinator's, and it answers it itself.
+#[test]
+fn the_pre_stall_guard_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_STALL_GUARD.as_bytes()),
+        ASSISTANT_M14_PRE_STALL_GUARD_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_STALL_GUARD_DIGEST));
+    assert!(shipped.text.contains("Rounds before the coordinator looks"));
+    assert!(shipped.text.contains("only what you chose"));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_STALL_GUARD,
     )
     .expect("an old install");
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
