@@ -6242,3 +6242,59 @@ fn three_accepted_tasks_land_in_a_row_each_on_top_of_the_one_before() {
         assert!(fixture.repo.join(file).exists(), "{file} landed on main");
     }
 }
+
+#[test]
+fn an_update_whose_checks_run_out_of_disk_is_retried_not_sent_back() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    let flag = fixture.repo.join("space-is-back");
+    let check = format!(
+        "test -f {} || {{ echo 'error: No space left on device (os error 28)' >&2; exit 1; }}",
+        flag.display()
+    );
+    let worker = update_worker(&fixture, &[check.as_str()]);
+    let _ = worker.tick();
+    assert!(
+        gate_findings(&fixture, "ci").is_empty(),
+        "a full disk is not a code failure"
+    );
+    assert_ne!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated
+    );
+    std::fs::write(&flag, "ok").expect("space returns");
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    assert_eq!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "the update and its checks ran again once there was room"
+    );
+    assert!(gate_findings(&fixture, "ci").is_empty());
+}
+
+#[test]
+fn an_update_waits_while_the_disk_is_below_the_floor_and_runs_when_space_returns() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    let marker = fixture.repo.join("check-ran");
+    let check = format!("touch {}", marker.display());
+    let mut worker = update_worker(&fixture, &[check.as_str()]);
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(1024 * 1024 * 1024));
+    let reader_free = Arc::clone(&free);
+    worker.free_space = Some(Arc::new(move |_| {
+        Some(reader_free.load(std::sync::atomic::Ordering::SeqCst))
+    }));
+    for _ in 0..3 {
+        let _ = worker.tick();
+    }
+    assert!(!marker.exists(), "no re-check runs on a nearly full disk");
+    free.store(
+        100 * 1024 * 1024 * 1024,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    assert!(
+        marker.exists(),
+        "the re-check ran by itself once space was back"
+    );
+}

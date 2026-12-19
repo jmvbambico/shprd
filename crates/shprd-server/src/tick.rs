@@ -658,6 +658,13 @@ impl StepReport {
     }
 }
 
+/// Marks an update that waits for free disk space.
+#[derive(Debug)]
+struct DiskHeld;
+
+/// The error text an update returns when its checks ran out of disk.
+const NO_SPACE: &str = "the checks ran out of disk space";
+
 /// One task's update onto its base: what [`Worker::update_one`] reads.
 struct Update<'a> {
     config: &'a Config,
@@ -1408,16 +1415,24 @@ impl Worker {
             return;
         };
         let now_ms = SystemClock.now_ms();
-        for task in clean::lingering(&state, live) {
-            self.close_worker_task(&task);
+        // A tab that is still open does not keep a finished task's worktree: the
+        // pass closes it and cleans the task in the same pass. A tab that would
+        // not close keeps the task live until a later pass.
+        let mut live = live.clone();
+        for task in clean::lingering(&state, &live) {
+            let mut closed = self.close_worker_task(&task);
             // A reviewer tab keeps the task live as much as its worker's does,
             // so every attempt's reviewer is closed too.
             if let Some(entry) = state.tasks.get(&task) {
                 for attempt in &entry.attempts {
-                    self.close_reviewer_task(&task, attempt.n);
+                    closed &= self.close_reviewer_task(&task, attempt.n);
                 }
             }
+            if closed {
+                live.remove(&task);
+            }
         }
+        let live = &live;
         let layout = Layout::from_settings(&self.home, &self.repo);
         let ready = clean::eligible(&state, live, now_ms);
         let mut failed: Vec<(String, String, String)> = Vec::new();
@@ -2242,7 +2257,7 @@ impl Worker {
             let Ok(Some(_land)) = integrate::try_lock_land_in(&layout, &repo_name, &task.id) else {
                 continue;
             };
-            any |= self.update_if_behind(state, task, &target);
+            any |= self.update_if_behind(state, task, &target).unwrap_or(false);
         }
         any
     }
@@ -2262,27 +2277,40 @@ impl Worker {
     /// The caller holds the task's land lock. Returns whether the branch or the
     /// log changed, so a landing this pass waits for the next one (which
     /// re-pins the review to the merged head and lands it).
-    fn update_if_behind(&self, state: &RunState, task: &Task, base_name: &str) -> bool {
+    ///
+    /// `Err(DiskHeld)` says the update (or its checks) must wait for disk space:
+    /// nothing was recorded, and a landing must wait too.
+    fn update_if_behind(
+        &self,
+        state: &RunState,
+        task: &Task,
+        base_name: &str,
+    ) -> Result<bool, DiskHeld> {
         if task.status != TaskStatus::Passed
             || task.pr.as_ref().is_some_and(|pr| pr.merged)
             || shprd_core::rules::ready_to_land(task).is_err()
         {
-            return false;
+            return Ok(false);
         }
         let (Some(attempt), Some(reviewed)) = (
             task.latest_attempt(),
             shprd_core::rules::reviewed_head(task),
         ) else {
-            return false;
+            return Ok(false);
         };
         let worktree = PathBuf::from(&attempt.worktree);
         let Ok(tip) = land::task_tip(&self.repo, &worktree, &attempt.branch) else {
-            return false;
+            return Ok(false);
         };
         // A branch that moved after its review is the re-pin's to settle (or a
         // person's), never this step's.
         if !shprd_core::tick::same_commit(reviewed, &tip) || !worktree.is_dir() {
-            return false;
+            return Ok(false);
+        }
+        // The merge and the checks it re-runs build in the task's worktree: they
+        // wait for space like a start does, and run again once it is back.
+        if self.disk_held().is_some() {
+            return Err(DiskHeld);
         }
         let (config, _) = self.pass_config();
         let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), base_name);
@@ -2296,10 +2324,11 @@ impl Worker {
             base_ref: &base_ref,
         };
         match self.update_one(&one) {
-            Ok(changed) => changed,
+            Ok(changed) => Ok(changed),
+            Err(err) if err == NO_SPACE => Err(DiskHeld),
             Err(err) => {
                 tracing::warn!(task = %task.id, %err, "could not bring the task onto the base");
-                false
+                Ok(false)
             }
         }
     }
@@ -2350,6 +2379,16 @@ impl Worker {
                 let Some(failed) = run.steps.iter().rfind(|step| step.exit_code != Some(0)) else {
                     return Ok(true);
                 };
+                // A check that ran out of disk failed for no code reason: undo
+                // the merge so the update, and its checks, run again once the
+                // space is back, and send nobody back for it.
+                if crate::disk::is_no_space(&failed.output_tail) {
+                    tracing::warn!(task = %task.id, "the checks ran out of disk space; retrying once there is room");
+                    Git::new(worktree)
+                        .run(&["reset", "--hard", &from])
+                        .map_err(|err| err.to_string())?;
+                    return Err(String::from(NO_SPACE));
+                }
                 let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
                 let mut events = vec![EventKind::GateFailed {
                     task: task.id.clone(),
@@ -3852,12 +3891,16 @@ impl Worker {
     ///
     /// A close that fails is never fatal: the gate result is already recorded,
     /// and failing the step would report the review as undecided.
-    fn close_reviewer_task(&self, task: &str, attempt: u32) {
+    ///
+    /// Returns whether the tab is closed (or there was nothing to close).
+    fn close_reviewer_task(&self, task: &str, attempt: u32) -> bool {
         if let Some(close) = &self.close_reviewer
             && let Err(err) = close(&self.repo, task, attempt)
         {
             tracing::warn!(task, %err, "the reviewer's tab did not close after its verdict");
+            return false;
         }
+        true
     }
 
     /// The modification time of a task's findings file, in milliseconds.
@@ -4084,7 +4127,19 @@ impl Worker {
         // the current base with its checks rerun on the result. A clean merge
         // whose own lines are unchanged keeps its review (re-pinned here) and
         // lands in this same step; a send-back ends the step.
-        if self.update_if_behind(state, found, &self.update_target(run)) {
+        let updated = match self.update_if_behind(state, found, &self.update_target(run)) {
+            Ok(updated) => updated,
+            Err(DiskHeld) => {
+                return Ok(StepReport::done(
+                    &step,
+                    format!(
+                        "{task}: held: the disk is too full to bring it up to date and re-check it"
+                    ),
+                    None,
+                ));
+            }
+        };
+        if updated {
             self.repin_unchanged(state);
             let again = ledger::load(&self.repo).ok().and_then(|(fresh, _)| {
                 let ready = fresh
@@ -4618,12 +4673,16 @@ impl Worker {
     /// A close that fails is never fatal: the landing is recorded, and failing
     /// the step would report a merge that already happened as a failure. Run end
     /// sweeps whatever a refusal leaves behind.
-    fn close_worker_task(&self, task: &str) {
+    ///
+    /// Returns whether the space is closed (or there was nothing to close).
+    fn close_worker_task(&self, task: &str) -> bool {
         if let Some(close) = &self.close_worker
             && let Err(err) = close(&self.repo, task)
         {
             tracing::warn!(task, %err, "the task's space did not close after its landing");
+            return false;
         }
+        true
     }
 
     /// Records a merge the forge made outside shprd.
