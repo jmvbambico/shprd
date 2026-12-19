@@ -3023,6 +3023,68 @@ mod tests {
         assert_eq!(message.at_ms, Some(1_793_836_165_622));
     }
 
+    /// A mid-turn message as each program records it: Claude writes it after
+    /// the reply it interrupted but stamps it with the send time, so the page
+    /// is out of time order and the client places it; Codex and pi write it
+    /// when it is delivered, in time order, with their own stamp.
+    #[test]
+    fn a_mid_turn_message_keeps_its_own_send_time_for_each_program() {
+        let at = |lines: &[serde_json::Value], format| -> Vec<(Role, Option<i64>)> {
+            let mut bytes = Vec::new();
+            for value in lines {
+                bytes.extend(line(value));
+                bytes.push(b'\n');
+            }
+            let mut delivered = super::Delivered::default();
+            let mut out = Vec::new();
+            for raw in bytes.split(|b| *b == b'\n') {
+                let queued = super::is_queued_line(format, raw);
+                for message in super::parse_messages(format, raw) {
+                    if delivered.admit(&message, queued) {
+                        out.push((message.role, message.at_ms));
+                    }
+                }
+            }
+            out
+        };
+        let claude = at(
+            &[
+                serde_json::json!({"type": "assistant", "timestamp": "2026-12-19T09:57:00.000Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}}),
+                serde_json::json!({"type": "attachment", "timestamp": "2026-12-19T09:56:00.000Z",
+                    "attachment": {"type": "queued_command", "prompt": "also this"}}),
+            ],
+            TranscriptFormat::ClaudeJsonl,
+        );
+        assert_eq!(claude.len(), 2);
+        assert!(
+            claude[1].1 < claude[0].1,
+            "the queued line is stamped before the reply before it"
+        );
+        let codex = at(
+            &[
+                serde_json::json!({"type": "response_item", "timestamp": "2026-12-19T09:56:00.000Z",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "also this"}]}}),
+                serde_json::json!({"type": "response_item", "timestamp": "2026-12-19T09:57:00.000Z",
+                    "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}}),
+            ],
+            TranscriptFormat::CodexJsonl,
+        );
+        assert_eq!(codex.len(), 2);
+        assert!(codex[0].1 < codex[1].1);
+        let pi = at(
+            &[
+                serde_json::json!({"type": "message", "timestamp": "2026-12-19T09:56:00.000Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "also this"}]}}),
+                serde_json::json!({"type": "message", "timestamp": "2026-12-19T09:57:00.000Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}}),
+            ],
+            TranscriptFormat::PiJsonl,
+        );
+        assert_eq!(pi.len(), 2);
+        assert!(pi[0].1 < pi[1].1);
+    }
+
     #[test]
     fn a_claude_subagent_line_is_not_a_message() {
         let value = serde_json::json!({

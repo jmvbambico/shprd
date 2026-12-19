@@ -246,3 +246,15 @@ describe("a window that does not fill the scroller", () => {
     expect(fillStep(newestWindow(), 30, "", short)).toBeNull();
   });
 });
+
+describe("a message sent mid-turn", () => {
+  it("shows by its send time, none lost or doubled, and stays put as the turn streams in", () => {
+    const at = (text: string, at_ms: number | null, role = "assistant") => ({ role, text, tools: [], at_ms, attachments: [] });
+    let chat = fold(null, page({ messages: [at("step", 100), at("later reply", 300), at("news", null, "news")], cursor: "c1" }));
+    chat = fold(chat, page({ messages: [at("also this", 200, "user")], cursor: "c2" }));
+    const order = () => timeline(chat).flatMap((r) => (r.kind === "message" ? [r.message.text] : []));
+    expect(order()).toEqual(["step", "also this", "later reply", "news"]);
+    chat = fold(chat, page({ messages: [at("newest", 400)], cursor: "c3" }));
+    expect(order()).toEqual(["step", "also this", "later reply", "news", "newest"]);
+  });
+});

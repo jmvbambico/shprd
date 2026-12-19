@@ -330,13 +330,33 @@ export type Row =
   | { kind: "card"; key: string; card: Card };
 
 /**
+ * The messages in the order they happened: each timestamped message sits by its time, so a message the
+ * person sent while the agent was mid-turn (Claude Code records it after the reply it interrupted, stamped
+ * with the send time) shows between the steps written before and after it. A message with no time stays right
+ * after the message before it; equal times keep the record's order, so the order is stable as a turn streams in. Nothing
+ * is added or dropped.
+ */
+export function inTimeOrder(messages: ChatMessageDto[]): ChatMessageDto[] {
+  let last = -Infinity;
+  return messages
+    .map((message, at) => {
+      if (typeof message.at_ms === "number") {
+        last = message.at_ms;
+      }
+      return { message, at, time: last };
+    })
+    .sort((a, b) => a.time - b.time || a.at - b.at)
+    .map((entry) => entry.message);
+}
+
+/**
  * The timeline: the messages with the cards that wait for an answer among them.
  * A card with a time sits before the first message written after it; the rest end
  * the timeline, where the newest thing is.
  */
 export function timeline(chat: Chat | null, cards: Card[] = []): Row[] {
   const rows: Row[] = [];
-  const messages = chat?.messages ?? [];
+  const messages = inTimeOrder(chat?.messages ?? []);
   const waiting = cards.slice().sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
   let next = 0;
   const used = new Map<string, number>();
