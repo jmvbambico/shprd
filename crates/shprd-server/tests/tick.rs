@@ -5999,6 +5999,75 @@ fn an_update_that_clashes_is_sent_back_with_the_files_and_what_landed() {
 }
 
 #[test]
+fn a_clash_sent_back_is_resolved_by_a_worker_and_only_the_resolution_is_reviewed() {
+    let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    fixture
+        .settings("version = 1\n\n[roles.reviewer]\nagent = \"codex\"\nmodel = \"gpt-5-codex\"\n");
+    let (review, calls) = reviewer_calls();
+    let mut worker = update_worker(&fixture, &[]);
+    worker.review = Some(review);
+    // Pass 1 finds the clash and records it; pass 2 sends the task back.
+    let _ = worker.tick().expect("the pass ran");
+    assert_eq!(gate_findings(&fixture, "integrate").len(), 1);
+    let next = worker.tick().expect("the next pass ran");
+    assert!(
+        next.steps
+            .iter()
+            .any(|step| step.action == "send_back" && step.task == "A" && step.ok),
+        "A is sent back on its own: {next:?}"
+    );
+    assert!(
+        fixture.state().asks.values().all(|ask| ask.task != "A"),
+        "no card for the person"
+    );
+    // The worker of attempt 2 merges the base and resolves only the clash.
+    let tree = fixture.home.join("wt-A");
+    let _ = std::process::Command::new("git")
+        .args(["merge", "--no-edit", "main"])
+        .current_dir(&tree)
+        .env("GIT_AUTHOR_NAME", "shprd tests")
+        .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
+        .env("GIT_COMMITTER_NAME", "shprd tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
+        .output();
+    std::fs::write(tree.join("shared.txt"), "mine and theirs\n").expect("resolve");
+    git_in(&tree, &["add", "."]);
+    git_in(&tree, &["commit", "-m", "Merge main, resolve the clash"]);
+    if !fixture.events().iter().any(
+        |event| matches!(&event.kind, EventKind::Spawned { task, attempt: 2, .. } if task == "A"),
+    ) {
+        append(
+            &fixture,
+            Actor::Engine,
+            EventKind::Spawned {
+                task: String::from("A"),
+                attempt: 2,
+                agent: String::from("claude"),
+                model: None,
+                worktree: tree.display().to_string(),
+                branch: String::from("shprd/r1/A"),
+            },
+        );
+    }
+    let reported = handed_in_attempt(fixture.events().len() as u64 + 1, 2).remove(1);
+    append(&fixture, reported.actor, reported.kind);
+    // The follow-up review runs on the resolved head; the resolution is never
+    // carried over unreviewed (its packet is the resolution delta, covered in
+    // the review command's own tests).
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    assert_eq!(*calls.lock().expect("calls"), vec![String::from("A")]);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewCarriedOver { .. })),
+        "the resolution is reviewed, not carried over"
+    );
+}
+
+#[test]
 fn three_accepted_tasks_land_in_a_row_each_on_top_of_the_one_before() {
     let fixture = ready_repo(&[
         ("A", "a.txt", "a\n"),
