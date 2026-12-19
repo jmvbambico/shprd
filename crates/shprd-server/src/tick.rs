@@ -3968,6 +3968,47 @@ impl Worker {
             }
             Err(err) => return Err(LandFail::at(&task.id, "taking the run lock", err)),
         };
+        // A repository with no remote lands on the branch the person's own
+        // checkout is on, so the work is in their folder without a manual merge.
+        if let Some(target) = land::checkout_target(&self.repo, &run.integration_branch) {
+            let landing = LocalLanding {
+                task: &task.id,
+                branch,
+                base: &target,
+                has_work,
+            };
+            let landed = match land::land_local_checkout(
+                &self.repo,
+                &landing,
+                policy,
+                approved,
+                local_checks_passed(task),
+            ) {
+                Ok(landed) => landed,
+                Err(err @ LandError::Conflict { .. }) => {
+                    let seq = self.record_conflict(task, &target, &err, redone)?;
+                    return Ok(StepReport::done(
+                        step,
+                        conflict_message(&task.id, &err),
+                        seq,
+                    ));
+                }
+                // The task stays Ready; the line says what is in the way.
+                Err(LandError::CheckoutBusy { files }) => {
+                    return Ok(StepReport::failed(
+                        step,
+                        waiting_message(&land::checkout_busy_words(&files)),
+                    ));
+                }
+                Err(err) => return Err(land_fail(err, &task.id)),
+            };
+            let seq = self.record_local_landing(&task.id, &target, &landed)?;
+            return Ok(StepReport::done(
+                step,
+                local_landed_line(&task.id, &target, &landed),
+                seq,
+            ));
+        }
         let worktree = integrate::open_integration_branch(
             &self.repo,
             &layout,

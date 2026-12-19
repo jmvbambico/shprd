@@ -73,7 +73,15 @@ impl Fixture {
         let mut fixture = fixture;
         fixture.seed = seed;
         fixture.write_config("auto");
+        // Detached, so a landing goes to the integration branch; the tests of
+        // landing onto the person's own branch call `on_main`.
+        fixture.git(&["checkout", "--detach"]);
         fixture
+    }
+
+    /// Puts the person's checkout on `main`, as it is in an ordinary repository.
+    fn on_main(&self) {
+        self.git(&["checkout", "main"]);
     }
 
     /// Writes the person's `settings.toml` with `tasks.merge = merge`.
@@ -709,4 +717,66 @@ fn landing_through_the_cli_without_hooks_runs_nothing() {
     let (_fixture, _head, marker) = land_t1_through_the_cli("");
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(!marker.exists());
+}
+
+#[test]
+fn a_no_remote_landing_goes_onto_the_checkouts_branch_and_updates_its_folder() {
+    let fixture = Fixture::new();
+    fixture.on_main();
+    fixture.start();
+    let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
+
+    let steps = fixture.tick();
+    assert_eq!(actions(&steps), vec!["land:T1".to_string()], "{steps:?}");
+    assert_eq!(steps[0].get("ok"), Some(&Value::Bool(true)), "{steps:?}");
+    assert_eq!(fixture.rev(&fixture.root, "refs/heads/main"), head);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("a.txt")).expect("a.txt"),
+        "the task's work\n",
+        "the person's folder holds the landed work"
+    );
+    assert_eq!(
+        fixture.git(&["status", "--porcelain", "--untracked-files=no"]),
+        ""
+    );
+    assert_eq!(
+        fixture.integration_head(),
+        fixture.seed,
+        "the integration branch was not used"
+    );
+}
+
+#[test]
+fn a_dirty_checkout_keeps_the_task_ready_until_it_is_cleaned() {
+    let fixture = Fixture::new();
+    fixture.on_main();
+    fixture.start();
+    let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
+    std::fs::write(fixture.root.join("a.txt"), "my own edit\n").expect("dirty the file");
+
+    let steps = fixture.tick();
+    assert_eq!(actions(&steps), vec!["land:T1".to_string()], "{steps:?}");
+    assert_eq!(steps[0].get("ok"), Some(&Value::Bool(false)), "{steps:?}");
+    let detail = steps[0].get("detail").and_then(Value::as_str).unwrap_or("");
+    assert!(
+        detail.starts_with("Waiting:") && detail.contains("a.txt"),
+        "one line says what is in the way: {detail}"
+    );
+    assert_eq!(fixture.rev(&fixture.root, "refs/heads/main"), fixture.seed);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("a.txt")).expect("a.txt"),
+        "my own edit\n",
+        "nothing was overwritten"
+    );
+    let landed = fixture
+        .events()
+        .into_iter()
+        .any(|event| matches!(&event.kind, EventKind::TaskLanded { task, .. } if task == "T1"));
+    assert!(!landed, "the task is not recorded as landed");
+
+    // Once the person has committed or discarded the edit, the next pass lands.
+    fixture.git(&["checkout", "--", "a.txt"]);
+    let steps = fixture.tick();
+    assert_eq!(steps[0].get("ok"), Some(&Value::Bool(true)), "{steps:?}");
+    assert_eq!(fixture.rev(&fixture.root, "refs/heads/main"), head);
 }
