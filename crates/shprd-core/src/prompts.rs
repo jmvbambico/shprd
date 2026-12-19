@@ -461,6 +461,16 @@ const ASSISTANT_M14_PRE_DOCUMENTS: &str =
 const ASSISTANT_M14_PRE_DOCUMENTS_DIGEST: &str =
     "541294aa475f219726b3602d9a233e37e5362b5e8637818be0dd4d642b2452ed";
 
+/// The coordinator wording that proposed a sync and waited for the person's
+/// Confirm before a task landed on a moved base.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_AUTO_SYNC: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-auto-sync.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_AUTO_SYNC`].
+const ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST: &str =
+    "5ba57ee67eceeb32050a6bbe0bff7a06bfe69fa824ac35eb9c971a8e0b5bc94a";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -482,6 +492,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_MODES_DIGEST,
     ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
     ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
+    ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -494,6 +505,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_MODES_DIGEST,
     ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
     ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
+    ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

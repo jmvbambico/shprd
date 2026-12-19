@@ -723,7 +723,7 @@ pub fn clash_before_review(
 /// The files a merge of `head` into `base` would leave unmerged, found with
 /// `git merge-tree`, which writes objects but touches no worktree and no ref.
 /// `None` when the merge is clean or git could not tell.
-fn trial_conflicts(git: &Git, base: &str, head: &str) -> Option<Vec<String>> {
+pub(crate) fn trial_conflicts(git: &Git, base: &str, head: &str) -> Option<Vec<String>> {
     let mut command = std::process::Command::new("git");
     command
         .args(["merge-tree", "--write-tree", "--name-only", base, head])
@@ -1138,7 +1138,7 @@ fn merge_local(
 /// The worktree is put back on `base` and the result is verified rather than
 /// assumed, so a caller that sees [`LandError::Conflict`] can trust the
 /// integration branch is where it was.
-fn undo_failed_merge(git: &Git, base: &str, commit: &str, cause: GitError) -> LandError {
+pub(crate) fn undo_failed_merge(git: &Git, base: &str, commit: &str, cause: GitError) -> LandError {
     let files = match git.run(&["diff", "--name-only", "-z", "--diff-filter=U"]) {
         Ok(raw) => split_nul(&raw),
         Err(_) => Vec::new(),

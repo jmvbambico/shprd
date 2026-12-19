@@ -710,7 +710,7 @@ fn an_untouched_pre_shpr83_assistant_is_upgraded() {
 const PINNED: [(&str, &str); 4] = [
     (
         "assistant",
-        "541294aa475f219726b3602d9a233e37e5362b5e8637818be0dd4d642b2452ed",
+        "356d993ded2a66a584d74fe1663d832966cb44d25814143fd0ebdd31dcd4c887",
     ),
     (
         "worker",
@@ -982,7 +982,8 @@ fn worker_and_coordinator_wordings_are_current_and_retired_ones_upgrade() {
     let assistant = shipped_prompt("assistant").expect("shipped").text;
     assert!(!assistant.contains("they never type a command here"));
     assert!(assistant.contains("agent propose"));
-    assert!(assistant.contains("check whether the base moved"));
+    assert!(!assistant.contains("propose sync"));
+    assert!(assistant.contains("brought onto the current base by shprd itself"));
     for (id, old, old_digest) in [
         (
             "worker",
@@ -1275,4 +1276,26 @@ fn the_coordinator_prompt_says_when_to_use_research_and_chat() {
             "the coordinator prompt lacks {needed:?}"
         );
     }
+}
+
+/// SHP-40: a moved base is shprd's to handle; the coordinator proposes no sync.
+#[test]
+fn the_pre_auto_sync_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_AUTO_SYNC.as_bytes()),
+        ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST));
+    assert!(ASSISTANT_M14_PRE_AUTO_SYNC.contains("propose sync"));
+    assert!(!shipped.text.contains("propose sync"));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_AUTO_SYNC,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }

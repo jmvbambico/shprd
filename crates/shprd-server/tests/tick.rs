@@ -4097,31 +4097,31 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
         recording_start(Arc::new(Mutex::new(Vec::new()))),
     );
     let report = worker.tick().expect("the pass ran");
-    let land_a = report
-        .steps
-        .iter()
-        .find(|step| step.action == "land" && step.task == "A")
-        .expect("A was planned a landing");
+    // The clash is found as the pass starts, when A's branch is brought onto
+    // the base, so no landing of A is even planned; the task is on its way back.
     assert!(
-        land_a.ok,
-        "a clash is an outcome, not a failure: {land_a:?}"
+        !report
+            .steps
+            .iter()
+            .any(|step| step.action == "land" && step.task == "A"),
+        "A is not landed: {report:?}"
     );
-    let first_line = land_a.detail.lines().next().unwrap_or_default();
-    assert_eq!(
-        first_line,
-        "A clashed with work that landed after it; it is being redone on top of the latest (files in conflict: proof.log)",
-        "{land_a:?}"
-    );
+    // B merges cleanly, so it is brought onto the base and is not held up by
+    // A's clash. The scripted forge still shows B's pull request at the head it
+    // had before the merge, so this pass cannot finish the landing; a real
+    // forge follows the push.
+    let state = fixture.state();
+    let b = state.tasks.get("B").expect("B");
+    assert!(!shprd_core::rules::landing_conflict(b), "{:?}", b.attempts);
     assert!(
-        !land_a.detail.contains("problem on this machine"),
-        "{land_a:?}"
+        std::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", "main", "shprd/r1/B"])
+            .current_dir(&fixture.repo)
+            .status()
+            .expect("git runs")
+            .success(),
+        "B was brought onto the base"
     );
-    let land_b = report
-        .steps
-        .iter()
-        .find(|step| step.action == "land" && step.task == "B")
-        .unwrap_or_else(|| panic!("B was planned a landing: {report:?}"));
-    assert!(land_b.ok, "B still lands in the same pass: {land_b:?}");
     let calls = forge.calls();
     assert!(
         calls.iter().any(|call| call.starts_with("close 1 ")),
@@ -4132,11 +4132,6 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
         "the clashing task is never merged: {calls:?}"
     );
     let state = fixture.state();
-    assert_eq!(
-        state.tasks.get("B").map(|task| task.status),
-        Some(shprd_core::state::TaskStatus::Integrated),
-        "B landed"
-    );
     let a = state.tasks.get("A").expect("A");
     assert!(
         shprd_core::rules::landing_conflict(a),
@@ -5832,4 +5827,315 @@ fn a_pass_closes_the_no_checks_card_once_checks_start() {
         again.steps
     );
     drop(guard);
+}
+
+/// A repository with no remote, on `main`, holding a ready-to-land task for
+/// each `(id, file, body)`: its own worktree and branch cut from the seed, one
+/// commit that writes `file`, handed in green and reviewed at that commit.
+fn ready_repo(tasks: &[(&str, &str, &str)]) -> Fixture {
+    let fixture = Fixture::plain(vec![started()]);
+    let repo = &fixture.repo;
+    git_in(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("shared.txt"), "base\n").expect("seed");
+    git_in(repo, &["add", "shared.txt"]);
+    git_in(repo, &["commit", "-m", "seed"]);
+    git_in(repo, &["branch", "integration/m8", "main"]);
+    for (id, file, body) in tasks {
+        let tree = fixture.home.join(format!("wt-{id}"));
+        let branch = format!("shprd/r1/{id}");
+        git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                &tree.display().to_string(),
+                "main",
+            ],
+        );
+        std::fs::write(tree.join(file), body).expect("work");
+        git_in(&tree, &["add", "."]);
+        git_in(&tree, &["commit", "-m", &format!("work of {id}")]);
+        let sha = git_in(&tree, &["rev-parse", "HEAD"]);
+        // The verdict names its request's seq, so the first event takes the next.
+        let seq = fixture.events().len() as u64 + 1;
+        for event in ready_task(seq, id, &sha, &tree.display().to_string(), &branch, 1) {
+            if !matches!(event.kind, EventKind::TaskPrOpened { .. }) {
+                append(&fixture, event.actor, event.kind);
+            }
+        }
+    }
+    fixture
+}
+
+/// Moves `main` on after the tasks were cut: one commit writing `file`.
+fn main_moves(fixture: &Fixture, file: &str, body: &str) {
+    std::fs::write(fixture.repo.join(file), body).expect("landed work");
+    git_in(&fixture.repo, &["add", file]);
+    git_in(&fixture.repo, &["commit", "-m", "main moves"]);
+}
+
+fn update_worker(fixture: &Fixture, checks: &[&str]) -> Worker {
+    let mut cfg = config(shprd_core::config::MergePolicy::Auto);
+    cfg.gates.worker = checks.iter().map(|check| (*check).to_string()).collect();
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        Arc::new(NoForge),
+        cfg,
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.local = true;
+    worker
+}
+
+/// Passes until every task in `ids` is integrated, at most `limit` of them.
+fn tick_until_landed(fixture: &Fixture, worker: &Worker, ids: &[&str], limit: usize) {
+    for _ in 0..limit {
+        let _ = worker.tick();
+        let state = fixture.state();
+        if ids.iter().all(|id| {
+            state
+                .tasks
+                .get(*id)
+                .is_some_and(|task| task.status == shprd_core::state::TaskStatus::Integrated)
+        }) {
+            return;
+        }
+    }
+}
+
+fn gate_findings(fixture: &Fixture, gate: &str) -> Vec<String> {
+    fixture
+        .events()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::GateFailed {
+                gate: name,
+                findings,
+                ..
+            } if name == gate => Some(
+                findings
+                    .iter()
+                    .map(|finding| format!("{} {}", finding.title, finding.detail))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_task_behind_its_base_is_updated_checked_and_landed_with_no_card() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    // The check only passes on the merged result: it needs the base's file.
+    let worker = update_worker(&fixture, &["test -f other.txt && test -f a.txt"]);
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "{:?}",
+        fixture.events().iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    assert!(gate_findings(&fixture, "integrate").is_empty());
+    assert!(gate_findings(&fixture, "ci").is_empty());
+    assert!(state.escalations.is_empty(), "{:?}", state.escalations);
+    assert!(
+        fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewRepinned { .. })),
+        "the review moved to the merged head, with no new review"
+    );
+    for file in ["a.txt", "other.txt"] {
+        assert!(fixture.repo.join(file).exists(), "{file} landed on main");
+    }
+}
+
+#[test]
+fn an_update_whose_checks_fail_sends_the_task_back_with_the_output() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    let worker = update_worker(&fixture, &["echo boom-after-merge >&2; exit 1"]);
+    let _ = worker.tick();
+    let failed = gate_findings(&fixture, "ci");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("boom-after-merge"), "{failed:?}");
+    let state = fixture.state();
+    assert_ne!(
+        state.tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "a red merge does not land"
+    );
+    assert!(
+        state.asks.values().all(|ask| ask.task != "A"),
+        "no card for the person"
+    );
+}
+
+#[test]
+fn an_update_that_clashes_is_sent_back_with_the_files_and_what_landed() {
+    let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("shared.txt"), "{clashes:?}");
+    assert!(clashes[0].contains("main moves"), "{clashes:?}");
+    assert_eq!(
+        git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]),
+        before,
+        "a clash leaves the branch as it was"
+    );
+    assert!(
+        fixture.state().asks.values().all(|ask| ask.task != "A"),
+        "no card for the person"
+    );
+}
+
+#[test]
+fn a_clash_sent_back_is_resolved_by_a_worker_and_only_the_resolution_is_reviewed() {
+    let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    fixture
+        .settings("version = 1\n\n[roles.reviewer]\nagent = \"codex\"\nmodel = \"gpt-5-codex\"\n");
+    let (review, calls) = reviewer_calls();
+    let mut worker = update_worker(&fixture, &[]);
+    worker.review = Some(review);
+    // Pass 1 finds the clash and records it; pass 2 sends the task back.
+    let _ = worker.tick().expect("the pass ran");
+    assert_eq!(gate_findings(&fixture, "integrate").len(), 1);
+    let next = worker.tick().expect("the next pass ran");
+    assert!(
+        next.steps
+            .iter()
+            .any(|step| step.action == "send_back" && step.task == "A" && step.ok),
+        "A is sent back on its own: {next:?}"
+    );
+    assert!(
+        fixture.state().asks.values().all(|ask| ask.task != "A"),
+        "no card for the person"
+    );
+    // The worker of attempt 2 merges the base and resolves only the clash.
+    let tree = fixture.home.join("wt-A");
+    let _ = std::process::Command::new("git")
+        .args(["merge", "--no-edit", "main"])
+        .current_dir(&tree)
+        .env("GIT_AUTHOR_NAME", "shprd tests")
+        .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
+        .env("GIT_COMMITTER_NAME", "shprd tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
+        .output();
+    std::fs::write(tree.join("shared.txt"), "mine and theirs\n").expect("resolve");
+    git_in(&tree, &["add", "."]);
+    git_in(&tree, &["commit", "-m", "Merge main, resolve the clash"]);
+    if !fixture.events().iter().any(
+        |event| matches!(&event.kind, EventKind::Spawned { task, attempt: 2, .. } if task == "A"),
+    ) {
+        append(
+            &fixture,
+            Actor::Engine,
+            EventKind::Spawned {
+                task: String::from("A"),
+                attempt: 2,
+                agent: String::from("claude"),
+                model: None,
+                worktree: tree.display().to_string(),
+                branch: String::from("shprd/r1/A"),
+            },
+        );
+    }
+    let reported = handed_in_attempt(fixture.events().len() as u64 + 1, 2).remove(1);
+    append(&fixture, reported.actor, reported.kind);
+    // The follow-up review runs on the resolved head; the resolution is never
+    // carried over unreviewed (its packet is the resolution delta, covered in
+    // the review command's own tests).
+    let report = worker.tick().expect("the pass ran");
+    assert!(report.ok(), "{:?}", report.steps);
+    assert_eq!(*calls.lock().expect("calls"), vec![String::from("A")]);
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ReviewCarriedOver { .. })),
+        "the resolution is reviewed, not carried over"
+    );
+    // The review command (its own tests cover the packet: only the resolution
+    // delta) records the request on the resolved head of attempt 2.
+    let resolved = git_in(&tree, &["rev-parse", "HEAD"]);
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 2,
+            reviewer: String::from("codex"),
+            degraded: false,
+            note: None,
+            head: Some(resolved.trim().to_string()),
+        },
+    );
+    let state = fixture.state();
+    let attempt = state.tasks["A"].latest_attempt().expect("attempt");
+    assert_eq!(attempt.n, 2);
+    let request = attempt.reviews.last().cloned().expect("the request");
+    // The reviewer passes the resolution; the task then lands on main.
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: String::from("A"),
+            attempt: 2,
+            gate: String::from("review"),
+            findings: Vec::new(),
+            source: Some(ReviewSource {
+                reviewer: request.reviewer.clone(),
+                findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                request_seq: request.seq,
+            }),
+        },
+    );
+    tick_until_landed(&fixture, &worker, &["A"], 8);
+    assert_eq!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "{:?}",
+        fixture.events().iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("shared.txt")).expect("landed"),
+        "mine and theirs\n"
+    );
+}
+
+#[test]
+fn three_accepted_tasks_land_in_a_row_each_on_top_of_the_one_before() {
+    let fixture = ready_repo(&[
+        ("A", "a.txt", "a\n"),
+        ("B", "b.txt", "b\n"),
+        ("C", "c.txt", "c\n"),
+    ]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    let worker = update_worker(&fixture, &["test -f other.txt"]);
+    tick_until_landed(&fixture, &worker, &["A", "B", "C"], 20);
+    let state = fixture.state();
+    for id in ["A", "B", "C"] {
+        assert_eq!(
+            state.tasks[id].status,
+            shprd_core::state::TaskStatus::Integrated,
+            "{id}: {:?}",
+            fixture.events().iter().map(|e| &e.kind).collect::<Vec<_>>()
+        );
+    }
+    assert!(gate_findings(&fixture, "integrate").is_empty());
+    assert!(gate_findings(&fixture, "ci").is_empty());
+    assert!(state.escalations.is_empty(), "{:?}", state.escalations);
+    for file in ["a.txt", "b.txt", "c.txt", "other.txt"] {
+        assert!(fixture.repo.join(file).exists(), "{file} landed on main");
+    }
 }
