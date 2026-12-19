@@ -64,3 +64,9 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+
+# Agent worktrees build in parallel, each into its own target/, and the
+# incremental cache was about 40% of each one (6.7 of 16 GB). Release builds
+# are not incremental anyway.
+[profile.dev]
+incremental = false
