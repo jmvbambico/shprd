@@ -451,6 +451,16 @@ const ASSISTANT_M14_PRE_START_DEFAULT: &str =
 const ASSISTANT_M14_PRE_START_DEFAULT_DIGEST: &str =
     "9589f7bac254b414b1e17f9810c63e8f0b174502894331cd6001d4b411f799c9";
 
+/// The coordinator wording that answered every document in chat and sent
+/// documents about the product to workers.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_DOCUMENTS: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-documents.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_DOCUMENTS`].
+const ASSISTANT_M14_PRE_DOCUMENTS_DIGEST: &str =
+    "541294aa475f219726b3602d9a233e37e5362b5e8637818be0dd4d642b2452ed";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -471,6 +481,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
     ASSISTANT_M14_PRE_MODES_DIGEST,
     ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
+    ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -482,6 +493,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_START_SPLIT_DIGEST,
     ASSISTANT_M14_PRE_MODES_DIGEST,
     ASSISTANT_M14_PRE_START_DEFAULT_DIGEST,
+    ASSISTANT_M14_PRE_DOCUMENTS_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
