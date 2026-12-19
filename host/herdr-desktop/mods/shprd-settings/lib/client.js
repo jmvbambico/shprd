@@ -457,7 +457,34 @@ export function heldVersion(owner, client = owner.client) {
  * board changed ([`remember`]).
  */
 export async function readBoard(owner, client = owner.client) {
-  return remember(owner, client, await client.state(heldVersion(owner, client)));
+  const held = heldVersion(owner, client);
+  // The first read after a switch of space (SHP-48): when the reader's token already names
+  // the version this pane holds for that space, the board on screen is current and nothing
+  // is asked. Only a switch skips; every other read (a floor, an action) goes to the service.
+  const switched = owner.__switched === true;
+  owner.__switched = false;
+  if (switched && held !== null && tokenNames(client, held)) return remember(owner, client, UNCHANGED);
+  return remember(owner, client, await client.state(held));
+}
+
+/** The shared key the board reader publishes its token under (`lib/feed.js`). */
+export const FEED = "board.feed";
+
+/** Notes that `owner`'s next [`readBoard`] follows a switch of space, so it may use the token. */
+export function markSwitched(owner) {
+  owner.__switched = true;
+}
+
+/** Whether the reader's token says the board of `client`'s repository is at `version` on this service. */
+export function tokenNames(client, version, get = shared) {
+  let feed = null;
+  try {
+    feed = get(FEED);
+  } catch {
+    return false;
+  }
+  const key = client?.folder ? normalizeFolder(client.folder) : "";
+  return Boolean(feed && feed.sid === client.id() && feed.boards?.[key]?.v === version);
 }
 
 /**
@@ -481,6 +508,7 @@ export function watchSwitch(owner, cx) {
   everyVisible(cx, 300, (cx) => {
     if (!owner.cache || owner.cache.key() === owner.shownKey) return;
     syncRepo(owner);
+    markSwitched(owner);
     cx.notify();
     owner.refresh(cx);
   });

@@ -26,7 +26,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
-import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, press, readBoard, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, markSwitched, press, readBoard, reason, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
 import {
   counts,
@@ -143,9 +143,9 @@ export default class Tasks extends View {
       // once and read again now, not at the next 4 s floor.
       if (this.cache.key() !== this.shownKey) {
         this.sync();
+        markSwitched(this);
         cx.notify();
         this.refresh(cx);
-        this.readCounts(cx);
       }
     });
     // The app's own way into a focusable mod: every command is delivered here by
